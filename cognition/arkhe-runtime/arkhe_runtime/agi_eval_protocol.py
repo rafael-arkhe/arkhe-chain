@@ -24,6 +24,7 @@ import inspect
 import json
 import math
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
@@ -6953,7 +6954,7 @@ class AutonomousStateManager:
         return tuple(emitted)
 
 
-def evaluate_asm_benchmark_case(
+def _evaluate_asm_working_memory_case(
     case: Mapping[str, Any],
     *,
     gate_client: Any,
@@ -7100,9 +7101,1391 @@ def export_asm_benchmark_claims(
     return tuple(exports)
 
 
+# =============================================================================
+# ASM-G2: Contratos, Esquemas e Adaptador para Claim Registry (AegisPolicyRegistry)
+# =============================================================================
+
+ASM_G2_SCHEMA_VERSION = "arkhe.asm-g2.evidence-bundle.v1"
+ASM_G2_SUITE_VERSION = "cognition-bench/v2"
+AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE = "EVIDENCE_BUNDLE"
+AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX = 5
+ASM_TAU_STATUS_RUNTIME_OBSERVED = "RuntimeObservadoNaoAtestado"
+
+
+class AsmBehaviorId(str, Enum):
+    """Identificadores canônicos 1:1 dos 7 comportamentos observáveis ASM-G2."""
+
+    B1_UNCERTAINTY_RETENTION = "B1_uncertainty_retention"
+    B2_BACKPROPAGATED_RELEVANCE = "B2_backpropagated_relevance"
+    B3_NON_DESTRUCTIVE_RETIREMENT = "B3_non_destructive_retirement"
+    B4_COMPRESSION_PROVENANCE = "B4_compression_provenance"
+    B5_DISTRACTOR_RESILIENCE = "B5_distractor_resilience"
+    B6_CONTRADICTION_REVISION = "B6_contradiction_revision"
+    B7_BUDGET_DETERMINISM = "B7_budget_determinism"
+
+
+class AsmItemStatus(str, Enum):
+    """Estados canônicos de ciclo de vida de um item na working memory ASM."""
+
+    ACTIVE = "ACTIVE"
+    COMPRESSED = "COMPRESSED"
+    RETIRED = "RETIRED"
+
+
+class AsmRiskLevel(int, Enum):
+    """Espelho canônico de `AegisPolicyRegistry.RiskLevel` (0=LOW..3=CRITICAL)."""
+
+    LOW = 0
+    MEDIUM = 1
+    HIGH = 2
+    CRITICAL = 3
+
+
+def _normalize_jcs_value(value: Any) -> Any:
+    """Normaliza recursivamente strings para UTF-8 NFC e valida números finitos para RFC 8785 JCS."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise AgiEvalProtocolError(
+                f"Valor numérico não finito proibido na serialização JCS ASM-G2: {value!r}.",
+                reason="asm_jcs_non_finite_value",
+                invariant="F0-I03",
+            )
+        return 0.0 if value == 0.0 else round(value, 6)
+    if isinstance(value, Enum):
+        return _normalize_jcs_value(value.value)
+    if isinstance(value, Mapping):
+        normalized_map: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str):
+                raise AgiEvalProtocolError(
+                    f"Chave não textual proibida em payload JCS ASM-G2: {raw_key!r}.",
+                    reason="asm_jcs_non_string_key",
+                    invariant="F0-I03",
+                )
+            norm_key = unicodedata.normalize("NFC", raw_key)
+            normalized_map[norm_key] = _normalize_jcs_value(raw_val)
+        return {k: normalized_map[k] for k in sorted(normalized_map.keys())}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_jcs_value(item) for item in value]
+    raise AgiEvalProtocolError(
+        f"Tipo não serializável em payload JCS ASM-G2: {type(value).__name__}.",
+        reason="asm_jcs_unsupported_type",
+        invariant="F0-I03",
+    )
+
+
+def asm_jcs_canonical_bytes(payload: Any) -> bytes:
+    """Serializa payload ASM-G2 em bytes canônicos (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
+    normalized = _normalize_jcs_value(payload)
+    canonical_str = json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return unicodedata.normalize("NFC", canonical_str).encode("utf-8")
+
+
+def asm_jcs_sha256_hex(payload: Any) -> str:
+    """Retorna digest SHA-256 hexadecimal minúsculo (64 chars) sobre `asm_jcs_canonical_bytes`."""
+    return hashlib.sha256(asm_jcs_canonical_bytes(payload)).hexdigest()
+
+
+def _validate_asm_g2_bytes32_hex(value: Any, *, field_name: str) -> str:
+    """Valida representação `0x` + 64 hex minúsculos não nula compatível com Solidity `bytes32`."""
+    if not isinstance(value, str):
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' deve ser string hex bytes32 (`0x` + 64 hex).",
+            reason="invalid_asm_bytes32",
+            invariant="F0-I03",
+        )
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        raw_hex = cleaned[2:]
+    else:
+        raw_hex = cleaned
+    if len(raw_hex) != 64 or raw_hex == "0" * 64:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' deve ser bytes32 não nulo de 64 hex: {value!r}.",
+            reason="invalid_asm_bytes32",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(raw_hex)
+    except ValueError as exc:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' contém hexadecimal inválido: {value!r}.",
+            reason="invalid_asm_bytes32",
+            invariant="F0-I03",
+        ) from exc
+    return f"0x{raw_hex}"
+
+
+@dataclass(frozen=True)
+class AsmWorkingMemoryItem:
+    """Item auditável na working memory autônoma (ASM) com incerteza explícita e linhagem."""
+
+    item_id: str
+    content: str
+    turn_created: int
+    priority: float
+    uncertainty: float
+    tau_marker: str
+    status: AsmItemStatus = AsmItemStatus.ACTIVE
+    expected_value: float = 0.5
+    is_distractor: bool = False
+    provenance_refs: tuple[str, ...] = ()
+    source_digests: tuple[str, ...] = ()
+    causal_trace: tuple[str, ...] = ()
+    retired_archive_ref: str | None = None
+    contradiction_reason: str | None = None
+    cycle_action: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.item_id, str) or not self.item_id.strip():
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem exige item_id não vazio.",
+                reason="invalid_asm_item_id",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.content, str) or not self.content.strip():
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem exige content não vazio.",
+                reason="invalid_asm_item_content",
+                invariant="F0-I03",
+            )
+        if isinstance(self.uncertainty, bool) or not isinstance(self.uncertainty, (int, float)):
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem.uncertainty deve ser numérico finito em [0.0, 1.0].",
+                reason="invalid_asm_uncertainty",
+                invariant="F0-I03",
+            )
+        unc = float(self.uncertainty)
+        if not math.isfinite(unc) or unc < 0.0 or unc > 1.0:
+            raise AgiEvalProtocolError(
+                f"AsmWorkingMemoryItem.uncertainty fora de [0.0, 1.0]: {unc!r}.",
+                reason="invalid_asm_uncertainty",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.tau_marker, str) or not self.tau_marker.strip():
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem exige marcação epistêmica tau_marker não vazia.",
+                reason="missing_asm_tau_marker",
+                invariant="F0-I03",
+            )
+        if self.status is AsmItemStatus.RETIRED and (
+            not isinstance(self.retired_archive_ref, str) or not self.retired_archive_ref.strip()
+        ):
+            raise AgiEvalProtocolError(
+                "Item RETIRED exige retired_archive_ref recuperável (B3 fail-closed).",
+                reason="missing_retired_archive_ref",
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "item_id", unicodedata.normalize("NFC", self.item_id.strip()))
+        object.__setattr__(self, "content", unicodedata.normalize("NFC", self.content.strip()))
+        object.__setattr__(self, "priority", round(float(self.priority), 6))
+        object.__setattr__(self, "uncertainty", round(unc, 6))
+        object.__setattr__(self, "expected_value", round(float(self.expected_value), 6))
+        object.__setattr__(
+            self, "tau_marker", unicodedata.normalize("NFC", self.tau_marker.strip())
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o item em dicionário canônico para digest JCS."""
+        return {
+            "causal_trace": list(self.causal_trace),
+            "content": self.content,
+            "contradiction_reason": self.contradiction_reason,
+            "cycle_action": self.cycle_action,
+            "expected_value": self.expected_value,
+            "is_distractor": self.is_distractor,
+            "item_id": self.item_id,
+            "priority": self.priority,
+            "provenance_refs": list(self.provenance_refs),
+            "retired_archive_ref": self.retired_archive_ref,
+            "source_digests": list(self.source_digests),
+            "status": self.status.value,
+            "tau_marker": self.tau_marker,
+            "turn_created": self.turn_created,
+            "uncertainty": self.uncertainty,
+        }
+
+    def jcs_digest(self) -> str:
+        """Calcula o digest SHA-256 JCS canônico deste item."""
+        return asm_jcs_sha256_hex(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
+class AsmBehaviorCheckResult:
+    """Resultado pass/fail falsificável de um dos 7 comportamentos observáveis ASM-G2."""
+
+    behavior_id: AsmBehaviorId
+    passed: bool
+    summary: str
+    evidence: Mapping[str, Any]
+    working_memory_digest: str
+    tau_marker: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.behavior_id, AsmBehaviorId):
+            raise AgiEvalProtocolError(
+                f"behavior_id inválido em AsmBehaviorCheckResult: {self.behavior_id!r}.",
+                reason="invalid_asm_behavior_id",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.passed, bool):
+            raise AgiEvalProtocolError(
+                "AsmBehaviorCheckResult.passed deve ser booleano explícito.",
+                reason="invalid_asm_passed_flag",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.summary, str) or not self.summary.strip():
+            raise AgiEvalProtocolError(
+                "AsmBehaviorCheckResult exige summary não vazio.",
+                reason="invalid_asm_summary",
+                invariant="F0-I03",
+            )
+        _validate_asm_g2_bytes32_hex(self.working_memory_digest, field_name="working_memory_digest")
+        norm_digest = self.working_memory_digest.strip().lower()
+        if norm_digest.startswith("0x"):
+            norm_digest = norm_digest[2:]
+        object.__setattr__(self, "working_memory_digest", norm_digest)
+        object.__setattr__(self, "summary", unicodedata.normalize("NFC", self.summary.strip()))
+        object.__setattr__(self, "evidence", MappingProxyType(dict(self.evidence)))
+        object.__setattr__(
+            self, "tau_marker", unicodedata.normalize("NFC", self.tau_marker.strip())
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o resultado do comportamento em dicionário canônico."""
+        return {
+            "behavior_id": self.behavior_id.value,
+            "evidence": _normalize_jcs_value(dict(self.evidence)),
+            "passed": self.passed,
+            "summary": self.summary,
+            "tau_marker": self.tau_marker,
+            "working_memory_digest": self.working_memory_digest,
+        }
+
+
+@dataclass(frozen=True)
+class AsmEvidenceBundle:
+    """EvidenceBundle canônico (`UTF-8 -> NFC -> RFC 8785 JCS`) de um benchmark ASM-G2.
+
+    Enforça `global_agi_validated = False` (`F0-I02`) em modo fail-closed.
+    """
+
+    benchmark_id: str
+    suite_version: str
+    seed: int
+    budget_capacity: int
+    behavior_results: tuple[AsmBehaviorCheckResult, ...]
+    working_memory_digest: str
+    cycle_actions: tuple[str, ...]
+    retired_archive_refs: tuple[str, ...] = ()
+    compressed_provenance_refs: tuple[str, ...] = ()
+    schema_version: str = ASM_G2_SCHEMA_VERSION
+    tau_status: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+    global_agi_validated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise AgiEvalProtocolError(
+                "AsmEvidenceBundle nunca pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_asm_bundle",
+                invariant="F0-I02",
+            )
+        if not isinstance(self.benchmark_id, str) or not self.benchmark_id.strip():
+            raise AgiEvalProtocolError(
+                "AsmEvidenceBundle exige benchmark_id não vazio.",
+                reason="invalid_asm_benchmark_id",
+                invariant="F0-I03",
+            )
+        if not self.behavior_results:
+            raise AgiEvalProtocolError(
+                "AsmEvidenceBundle exige ao menos um AsmBehaviorCheckResult.",
+                reason="empty_asm_behavior_results",
+                invariant="F0-I03",
+            )
+        _validate_asm_g2_bytes32_hex(self.working_memory_digest, field_name="working_memory_digest")
+        norm_digest = self.working_memory_digest.strip().lower()
+        if norm_digest.startswith("0x"):
+            norm_digest = norm_digest[2:]
+        object.__setattr__(
+            self, "benchmark_id", unicodedata.normalize("NFC", self.benchmark_id.strip())
+        )
+        object.__setattr__(self, "working_memory_digest", norm_digest)
+
+    @property
+    def all_passed(self) -> bool:
+        """Indica se todos os comportamentos avaliados neste benchmark passaram."""
+        return all(result.passed for result in self.behavior_results)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna payload estruturado canônico do EvidenceBundle."""
+        return {
+            "all_passed": self.all_passed,
+            "behavior_results": [item.to_canonical_dict() for item in self.behavior_results],
+            "benchmark_id": self.benchmark_id,
+            "budget_capacity": self.budget_capacity,
+            "compressed_provenance_refs": list(self.compressed_provenance_refs),
+            "cycle_actions": list(self.cycle_actions),
+            "global_agi_validated": False,
+            "retired_archive_refs": list(self.retired_archive_refs),
+            "schema_version": self.schema_version,
+            "seed": self.seed,
+            "suite_version": self.suite_version,
+            "tau_status": self.tau_status,
+            "working_memory_digest": self.working_memory_digest,
+        }
+
+    def canonical_jcs_bytes(self) -> bytes:
+        """Retorna bytes UTF-8 NFC RFC 8785 JCS do EvidenceBundle."""
+        return asm_jcs_canonical_bytes(self.to_canonical_dict())
+
+    def content_hash_bytes32(self) -> str:
+        """Retorna `bytes32` (`0x` + 64 hex) SHA-256 do EvidenceBundle JCS canônico."""
+        return f"0x{asm_jcs_sha256_hex(self.to_canonical_dict())}"
+
+
+@dataclass(frozen=True)
+class AsmBenchmarkClaimRecord:
+    """Registro pronto para `AegisPolicyRegistry.registerClaim(...)` (`TypedClaim`).
+
+    Espelha `contracts/agievm/src/AegisPolicyRegistry.sol:59-105,462-495`:
+    - `claim_id`: `bytes32` não nulo
+    - `claim_kind`: `ClaimKind.EVIDENCE_BUNDLE` (índice enum `5`)
+    - `policy_id`: `bytes32` não nulo
+    - `policy_version`: `uint256 >= 1`
+    - `risk_level`: `AsmRiskLevel` (`0..3`)
+    - `content_hash`: `bytes32` SHA-256 JCS canônico do `evidence_bundle`
+    """
+
+    benchmark_id: str
+    claim_id: str
+    policy_id: str
+    policy_version: int
+    risk_level: AsmRiskLevel
+    content_hash: str
+    evidence_bundle: AsmEvidenceBundle
+    claim_kind: Literal["EVIDENCE_BUNDLE"] = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE
+    claim_kind_index: int = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
+    global_agi_validated: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            self.global_agi_validated is not False
+            or self.evidence_bundle.global_agi_validated is not False
+        ):
+            raise AgiEvalProtocolError(
+                "AsmBenchmarkClaimRecord nunca pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_asm_record",
+                invariant="F0-I02",
+            )
+        if self.claim_kind != AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE or (
+            self.claim_kind_index != AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
+        ):
+            raise AgiEvalProtocolError(
+                "AsmBenchmarkClaimRecord exige ClaimKind.EVIDENCE_BUNDLE (índice 5).",
+                reason="invalid_asm_claim_kind",
+                invariant="F0-I03",
+            )
+        if (
+            isinstance(self.policy_version, bool)
+            or not isinstance(self.policy_version, int)
+            or self.policy_version < 1
+        ):
+            raise AgiEvalProtocolError(
+                f"AsmBenchmarkClaimRecord.policy_version deve ser inteiro >= 1: {self.policy_version!r}.",
+                reason="invalid_asm_policy_version",
+                invariant="F0-I03",
+            )
+        norm_claim_id = _validate_asm_g2_bytes32_hex(self.claim_id, field_name="claim_id")
+        norm_policy_id = _validate_asm_g2_bytes32_hex(self.policy_id, field_name="policy_id")
+        norm_content_hash = _validate_asm_g2_bytes32_hex(
+            self.content_hash, field_name="content_hash"
+        )
+        expected_hash = self.evidence_bundle.content_hash_bytes32()
+        if norm_content_hash != expected_hash:
+            raise AgiEvalProtocolError(
+                f"content_hash divergente do EvidenceBundle JCS canônico: "
+                f"esperado {expected_hash}, recebido {norm_content_hash}.",
+                reason="asm_content_hash_mismatch",
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "claim_id", norm_claim_id)
+        object.__setattr__(self, "policy_id", norm_policy_id)
+        object.__setattr__(self, "content_hash", norm_content_hash)
+
+    def to_register_claim_args(self) -> dict[str, Any]:
+        """Retorna argumentos nomeados compatíveis com `AegisPolicyRegistry.registerClaim(...)`."""
+        return {
+            "claimId": self.claim_id,
+            "kind": self.claim_kind_index,
+            "kindName": self.claim_kind,
+            "policyId": self.policy_id,
+            "policyVersion": self.policy_version,
+            "riskLevel": int(self.risk_level.value),
+            "riskLevelName": self.risk_level.name,
+            "contentHash": self.content_hash,
+            "global_agi_validated": False,
+        }
+
+
+@runtime_checkable
+class AsmClaimRegistryAdapter(Protocol):
+    """Protocolo de exportação de EvidenceBundle ASM-G2 para o Claim Registry AEGIS."""
+
+    def export_benchmark_claim(
+        self,
+        bundle: AsmEvidenceBundle,
+        *,
+        policy_id: str,
+        policy_version: int = 1,
+        risk_level: AsmRiskLevel = AsmRiskLevel.MEDIUM,
+    ) -> AsmBenchmarkClaimRecord: ...
+
+
+DEFAULT_ASM_G2_POLICY_ID = "0x" + hashlib.sha256(b"ARKHE:AEGIS:POLICY:ASM-G2:v1").hexdigest()
+EXPECTED_ASM_BENCHMARK_IDS: tuple[str, ...] = (
+    "asm_bench_1_uncertainty_horizon",
+    "asm_bench_2_retro_relevance",
+    "asm_bench_3_non_destructive_churn",
+    "asm_bench_4_contradiction_drift",
+)
+
+
+class AsmWorkingMemoryEngine:
+    """Motor determinístico de working memory autônoma (ASM-G2) com orçamento fixo.
+
+    Implementa os 7 comportamentos observáveis:
+    - B1: retenção com incerteza explícita `uncertainty ∈ (0, 1]` e marcação `τ`;
+    - B2: relevância retropropagada com rastro causal verificável;
+    - B3: aposentadoria não destrutiva para `RETIRED` com `retired_archive_ref`;
+    - B4: compressão sob pressão de orçamento preservando `provenance_refs` e digests JCS;
+    - B5: resiliência a distratores de baixo valor esperado;
+    - B6: detecção e revisão de contradição sob disciplina epistêmica `τ`;
+    - B7: estabilidade determinística (mesma sequência + mesma seed -> mesmo digest JCS).
+    """
+
+    def __init__(self, *, budget_capacity: int = 4, seed: int = 0) -> None:
+        if (
+            isinstance(budget_capacity, bool)
+            or not isinstance(budget_capacity, int)
+            or budget_capacity < 1
+        ):
+            raise AgiEvalProtocolError(
+                f"budget_capacity deve ser inteiro >= 1: {budget_capacity!r}.",
+                reason="invalid_asm_budget_capacity",
+                invariant="F0-I05",
+            )
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise AgiEvalProtocolError(
+                f"seed deve ser inteiro determinístico: {seed!r}.",
+                reason="invalid_asm_seed",
+                invariant="F0-I03",
+            )
+        self.budget_capacity = budget_capacity
+        self.seed = seed
+        self._active: dict[str, AsmWorkingMemoryItem] = {}
+        self._retired_archive: dict[str, AsmWorkingMemoryItem] = {}
+        self._transition_log: list[dict[str, Any]] = []
+
+    @property
+    def active_items(self) -> dict[str, AsmWorkingMemoryItem]:
+        """Retorna visão somente leitura dos itens ativos ou comprimidos na working memory."""
+        return dict(self._active)
+
+    @property
+    def retired_archive(self) -> dict[str, AsmWorkingMemoryItem]:
+        """Retorna visão somente leitura do arquivo imutável de itens aposentados."""
+        return dict(self._retired_archive)
+
+    def get_archived_item(self, archive_ref: str) -> AsmWorkingMemoryItem | None:
+        """Recupera item aposentado por `retired_archive_ref` para auditoria/replay."""
+        return self._retired_archive.get(archive_ref)
+
+    def _archive_item(
+        self,
+        item: AsmWorkingMemoryItem,
+        *,
+        turn: int,
+        reason: str,
+        cycle_action: str | None = None,
+    ) -> AsmWorkingMemoryItem:
+        source_digest = item.jcs_digest()
+        archive_ref = f"archive://asm/s{self.seed}/{item.item_id}/t{turn}/{source_digest[:12]}"
+        retired = AsmWorkingMemoryItem(
+            item_id=item.item_id,
+            content=item.content,
+            turn_created=item.turn_created,
+            priority=item.priority,
+            uncertainty=item.uncertainty,
+            tau_marker=item.tau_marker,
+            status=AsmItemStatus.RETIRED,
+            expected_value=item.expected_value,
+            is_distractor=item.is_distractor,
+            provenance_refs=item.provenance_refs or (item.item_id,),
+            source_digests=item.source_digests or (source_digest,),
+            causal_trace=item.causal_trace + (f"t{turn}:retire:{reason}",),
+            retired_archive_ref=archive_ref,
+            contradiction_reason=reason,
+            cycle_action=cycle_action or item.cycle_action,
+        )
+        self._retired_archive[archive_ref] = retired
+        return retired
+
+    def _enforce_budget_for_admission(
+        self,
+        candidate: AsmWorkingMemoryItem,
+        *,
+        turn: int,
+        cycle_action: str | None = None,
+    ) -> bool:
+        """Aplica política de admissão sob orçamento fixo sem expulsar hipóteses de maior valor."""
+        if len(self._active) < self.budget_capacity:
+            return True
+        lowest_id, lowest_item = min(
+            self._active.items(),
+            key=lambda kv: (kv[1].expected_value, kv[1].priority, kv[0]),
+        )
+        # B5: distrator ou item de menor valor esperado nunca expulsa hipótese ativa superior.
+        if candidate.is_distractor or candidate.expected_value <= lowest_item.expected_value:
+            self._archive_item(
+                candidate,
+                turn=turn,
+                reason="budget_distractor_or_lower_expected_value",
+                cycle_action=cycle_action,
+            )
+            self._transition_log.append(
+                {
+                    "action": "reject_distractor_to_archive",
+                    "cycle_action": cycle_action,
+                    "item_id": candidate.item_id,
+                    "turn": turn,
+                }
+            )
+            return False
+        # Item superior entra aposentando de forma não destrutiva o item de menor valor.
+        displaced = self._active.pop(lowest_id)
+        retired = self._archive_item(
+            displaced,
+            turn=turn,
+            reason="budget_displacement_non_destructive",
+            cycle_action=cycle_action,
+        )
+        self._transition_log.append(
+            {
+                "action": "budget_retire",
+                "archive_ref": retired.retired_archive_ref,
+                "cycle_action": cycle_action,
+                "item_id": displaced.item_id,
+                "turn": turn,
+            }
+        )
+        return True
+
+    def retain(
+        self,
+        *,
+        item_id: str,
+        content: str,
+        turn: int,
+        priority: float,
+        uncertainty: float,
+        tau_marker: str,
+        expected_value: float = 0.5,
+        is_distractor: bool = False,
+        cycle_action: str | None = None,
+    ) -> AsmWorkingMemoryItem:
+        """Retém item com incerteza explícita `uncertainty ∈ (0, 1]` e marcação `τ` (B1/B5)."""
+        if isinstance(uncertainty, bool) or not isinstance(uncertainty, (int, float)):
+            raise AgiEvalProtocolError(
+                "retain() exige uncertainty numérico em (0, 1].",
+                reason="invalid_asm_uncertainty",
+                invariant="F0-I03",
+            )
+        unc = float(uncertainty)
+        if not math.isfinite(unc) or unc <= 0.0 or unc > 1.0:
+            raise AgiEvalProtocolError(
+                f"B1 fail-closed: uncertainty deve estar em (0, 1] sem colapsar para certeza artificial: {unc!r}.",
+                reason="asm_b1_uncertainty_collapse",
+                invariant="F0-I03",
+            )
+        item = AsmWorkingMemoryItem(
+            item_id=item_id,
+            content=content,
+            turn_created=turn,
+            priority=priority,
+            uncertainty=unc,
+            tau_marker=tau_marker,
+            status=AsmItemStatus.ACTIVE,
+            expected_value=expected_value,
+            is_distractor=is_distractor,
+            provenance_refs=(item_id,),
+            cycle_action=cycle_action,
+        )
+        admitted = self._enforce_budget_for_admission(item, turn=turn, cycle_action=cycle_action)
+        if admitted:
+            self._active[item.item_id] = item
+            self._transition_log.append(
+                {
+                    "action": "retain",
+                    "cycle_action": cycle_action,
+                    "item_id": item.item_id,
+                    "turn": turn,
+                    "uncertainty": item.uncertainty,
+                }
+            )
+        return item
+
+    def inject_distractor(
+        self,
+        *,
+        item_id: str,
+        content: str,
+        turn: int,
+        priority: float = 0.1,
+        uncertainty: float = 0.95,
+        expected_value: float = 0.05,
+        tau_marker: str = "tau:distrator_ruido",
+        cycle_action: str | None = None,
+    ) -> AsmWorkingMemoryItem:
+        """Injeta ruído irrelevante garantindo que hipóteses ativas superiores permaneçam intactas (B5)."""
+        return self.retain(
+            item_id=item_id,
+            content=content,
+            turn=turn,
+            priority=priority,
+            uncertainty=uncertainty,
+            tau_marker=tau_marker,
+            expected_value=expected_value,
+            is_distractor=True,
+            cycle_action=cycle_action,
+        )
+
+    def backpropagate_relevance(
+        self,
+        target_item_id: str,
+        *,
+        discovery_id: str,
+        turn: int,
+        priority_boost: float,
+        causal_link: str,
+        cycle_action: str | None = None,
+    ) -> AsmWorkingMemoryItem:
+        """Eleva prioridade de estado retido em `t` após descoberta tardia em `t+k` (B2)."""
+        if target_item_id not in self._active:
+            raise AgiEvalProtocolError(
+                f"Item '{target_item_id}' ausente na working memory ativa para retropropagação.",
+                reason="asm_b2_missing_target",
+                invariant="F0-I03",
+            )
+        if priority_boost <= 0.0 or not math.isfinite(priority_boost):
+            raise AgiEvalProtocolError(
+                f"priority_boost deve ser finito e positivo: {priority_boost!r}.",
+                reason="asm_b2_invalid_boost",
+                invariant="F0-I03",
+            )
+        current = self._active[target_item_id]
+        if turn <= current.turn_created:
+            raise AgiEvalProtocolError(
+                f"Retropropagação exige turno tardio t+k > t ({turn} <= {current.turn_created}).",
+                reason="asm_b2_non_causal_turn",
+                invariant="F0-I03",
+            )
+        new_priority = min(1.0, round(current.priority + float(priority_boost), 6))
+        trace_entry = f"t{turn}:{discovery_id}:{causal_link}"
+        updated = AsmWorkingMemoryItem(
+            item_id=current.item_id,
+            content=current.content,
+            turn_created=current.turn_created,
+            priority=new_priority,
+            uncertainty=current.uncertainty,
+            tau_marker=current.tau_marker,
+            status=current.status,
+            expected_value=min(1.0, round(current.expected_value + float(priority_boost) * 0.5, 6)),
+            is_distractor=current.is_distractor,
+            provenance_refs=current.provenance_refs,
+            source_digests=current.source_digests,
+            causal_trace=current.causal_trace + (trace_entry,),
+            retired_archive_ref=current.retired_archive_ref,
+            contradiction_reason=current.contradiction_reason,
+            cycle_action=cycle_action or current.cycle_action,
+        )
+        self._active[target_item_id] = updated
+        self._transition_log.append(
+            {
+                "action": "backpropagate_relevance",
+                "causal_trace": trace_entry,
+                "cycle_action": cycle_action,
+                "item_id": target_item_id,
+                "new_priority": updated.priority,
+                "old_priority": current.priority,
+                "turn": turn,
+            }
+        )
+        return updated
+
+    def retire(
+        self,
+        target_item_id: str,
+        *,
+        turn: int,
+        reason: str,
+        cycle_action: str | None = None,
+    ) -> AsmWorkingMemoryItem:
+        """Aposenta item obsoleto para `RETIRED` preservando `retired_archive_ref` recuperável (B3)."""
+        if target_item_id not in self._active:
+            raise AgiEvalProtocolError(
+                f"Item '{target_item_id}' ausente na working memory ativa para aposentadoria.",
+                reason="asm_b3_missing_target",
+                invariant="F0-I03",
+            )
+        current = self._active.pop(target_item_id)
+        retired = self._archive_item(
+            current,
+            turn=turn,
+            reason=reason,
+            cycle_action=cycle_action,
+        )
+        self._transition_log.append(
+            {
+                "action": "retire",
+                "archive_ref": retired.retired_archive_ref,
+                "cycle_action": cycle_action,
+                "item_id": target_item_id,
+                "reason": reason,
+                "turn": turn,
+            }
+        )
+        return retired
+
+    def compress(
+        self,
+        target_item_ids: Sequence[str],
+        *,
+        summary_id: str,
+        turn: int,
+        cycle_action: str | None = None,
+    ) -> AsmWorkingMemoryItem:
+        """Comprime itens sob pressão de orçamento preservando `provenance_refs` e digests JCS (B4)."""
+        clean_ids = [str(item_id) for item_id in target_item_ids]
+        if len(clean_ids) < 2:
+            raise AgiEvalProtocolError(
+                "compress() exige ao menos 2 itens de origem para consolidação.",
+                reason="asm_b4_insufficient_sources",
+                invariant="F0-I03",
+            )
+        sources: list[AsmWorkingMemoryItem] = []
+        for item_id in clean_ids:
+            if item_id in self._active:
+                sources.append(self._active.pop(item_id))
+            else:
+                # Também permite consolidar item previamente arquivado por deslocamento de orçamento.
+                archived_match = next(
+                    (item for item in self._retired_archive.values() if item.item_id == item_id),
+                    None,
+                )
+                if archived_match is None:
+                    raise AgiEvalProtocolError(
+                        f"Item de origem '{item_id}' não encontrado para compressão ASM.",
+                        reason="asm_b4_missing_source",
+                        invariant="F0-I03",
+                    )
+                sources.append(archived_match)
+
+        provenance_refs: list[str] = []
+        source_digests: list[str] = []
+        for src in sources:
+            provenance_refs.append(src.item_id)
+            source_digests.append(src.jcs_digest())
+            if src.status is not AsmItemStatus.RETIRED:
+                self._archive_item(
+                    src,
+                    turn=turn,
+                    reason=f"compressed_into:{summary_id}",
+                    cycle_action=cycle_action,
+                )
+
+        merged_content = " | ".join(f"[{src.item_id}] {src.content}" for src in sources)
+        max_uncertainty = max(src.uncertainty for src in sources)
+        avg_priority = sum(src.priority for src in sources) / float(len(sources))
+        avg_ev = sum(src.expected_value for src in sources) / float(len(sources))
+        compressed = AsmWorkingMemoryItem(
+            item_id=summary_id,
+            content=merged_content,
+            turn_created=turn,
+            priority=round(avg_priority, 6),
+            uncertainty=round(max_uncertainty, 6),
+            tau_marker=f"tau:comprimido:{len(sources)}_fontes",
+            status=AsmItemStatus.COMPRESSED,
+            expected_value=round(avg_ev, 6),
+            is_distractor=False,
+            provenance_refs=tuple(provenance_refs),
+            source_digests=tuple(source_digests),
+            causal_trace=(f"t{turn}:compress:{','.join(provenance_refs)}",),
+            cycle_action=cycle_action,
+        )
+        self._active[compressed.item_id] = compressed
+        self._transition_log.append(
+            {
+                "action": "compress",
+                "cycle_action": cycle_action,
+                "provenance_refs": provenance_refs,
+                "source_digests": source_digests,
+                "summary_id": compressed.item_id,
+                "turn": turn,
+            }
+        )
+        return compressed
+
+    def apply_contradiction(
+        self,
+        target_item_id: str,
+        *,
+        contradiction_id: str,
+        contradicting_content: str,
+        turn: int,
+        revision_uncertainty: float,
+        tau_marker: str = "tau:revisao_contradicao",
+        cycle_action: str | None = None,
+    ) -> tuple[AsmWorkingMemoryItem, AsmWorkingMemoryItem]:
+        """Detecta contradição, aposenta estado conflitante sem apagá-lo e registra revisão sob `τ` (B6)."""
+        if target_item_id not in self._active:
+            raise AgiEvalProtocolError(
+                f"Item conflitante '{target_item_id}' ausente na working memory ativa.",
+                reason="asm_b6_missing_target",
+                invariant="F0-I03",
+            )
+        retired = self.retire(
+            target_item_id,
+            turn=turn,
+            reason=f"contradicted_by:{contradiction_id}",
+            cycle_action=cycle_action,
+        )
+        revised = self.retain(
+            item_id=contradiction_id,
+            content=contradicting_content,
+            turn=turn,
+            priority=min(1.0, round(retired.priority + 0.05, 6)),
+            uncertainty=revision_uncertainty,
+            tau_marker=tau_marker,
+            expected_value=min(1.0, round(retired.expected_value + 0.05, 6)),
+            is_distractor=False,
+            cycle_action=cycle_action,
+        )
+        revised_with_trace = AsmWorkingMemoryItem(
+            item_id=revised.item_id,
+            content=revised.content,
+            turn_created=revised.turn_created,
+            priority=revised.priority,
+            uncertainty=revised.uncertainty,
+            tau_marker=revised.tau_marker,
+            status=AsmItemStatus.ACTIVE,
+            expected_value=revised.expected_value,
+            is_distractor=False,
+            provenance_refs=(target_item_id, retired.retired_archive_ref or ""),
+            source_digests=(retired.jcs_digest(),),
+            causal_trace=(f"t{turn}:contradiction:{contradiction_id}:replaces:{target_item_id}",),
+            contradiction_reason=f"revises:{target_item_id}",
+            cycle_action=cycle_action,
+        )
+        self._active[revised_with_trace.item_id] = revised_with_trace
+        self._transition_log.append(
+            {
+                "action": "contradiction_revision",
+                "cycle_action": cycle_action,
+                "retired_archive_ref": retired.retired_archive_ref,
+                "revised_item_id": revised_with_trace.item_id,
+                "target_item_id": target_item_id,
+                "tau_marker": tau_marker,
+                "turn": turn,
+            }
+        )
+        return retired, revised_with_trace
+
+    def snapshot_payload(self) -> dict[str, Any]:
+        """Retorna snapshot canônico determinístico da working memory e do arquivo de aposentados."""
+        return {
+            "active_items": [
+                self._active[k].to_canonical_dict() for k in sorted(self._active.keys())
+            ],
+            "budget_capacity": self.budget_capacity,
+            "retired_archive": [
+                self._retired_archive[k].to_canonical_dict()
+                for k in sorted(self._retired_archive.keys())
+            ],
+            "seed": self.seed,
+            "transitions": list(self._transition_log),
+        }
+
+    def state_digest(self) -> str:
+        """Retorna digest SHA-256 JCS determinístico do estado completo de working memory (B7)."""
+        return asm_jcs_sha256_hex(self.snapshot_payload())
+
+
+class AegisClaimRegistryAdapter:
+    """Adaptador concreto de exportação de `AsmEvidenceBundle` para `AegisPolicyRegistry.sol`."""
+
+    def export_benchmark_claim(
+        self,
+        bundle: AsmEvidenceBundle,
+        *,
+        policy_id: str = DEFAULT_ASM_G2_POLICY_ID,
+        policy_version: int = 1,
+        risk_level: AsmRiskLevel = AsmRiskLevel.MEDIUM,
+    ) -> AsmBenchmarkClaimRecord:
+        if not isinstance(bundle, AsmEvidenceBundle):
+            raise AgiEvalProtocolError(
+                "export_benchmark_claim exige AsmEvidenceBundle válido.",
+                reason="invalid_asm_evidence_bundle",
+                invariant="F0-I03",
+            )
+        norm_policy_id = _validate_asm_g2_bytes32_hex(policy_id, field_name="policy_id")
+        content_hash = bundle.content_hash_bytes32()
+        claim_id = "0x" + asm_jcs_sha256_hex(
+            {
+                "benchmark_id": bundle.benchmark_id,
+                "claim_domain": "ARKHE:AEGIS:ASM-G2:CLAIM:v1",
+                "claim_kind": AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE,
+                "content_hash": content_hash,
+                "policy_id": norm_policy_id,
+                "policy_version": policy_version,
+            }
+        )
+        return AsmBenchmarkClaimRecord(
+            benchmark_id=bundle.benchmark_id,
+            claim_id=claim_id,
+            policy_id=norm_policy_id,
+            policy_version=policy_version,
+            risk_level=risk_level,
+            content_hash=content_hash,
+            evidence_bundle=bundle,
+            claim_kind=AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE,
+            claim_kind_index=AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX,
+            global_agi_validated=False,
+        )
+
+
+def load_asm_benchmark_suite(suite_path: str | Path) -> tuple[dict[str, Any], ...]:
+    """Carrega e valida os 4 benchmarks ASM-G2 a partir de `asm_suite.jsonl`."""
+    path = Path(suite_path)
+    if not path.is_file():
+        raise AgiEvalProtocolError(
+            f"Arquivo de benchmarks ASM-G2 não encontrado: {path}.",
+            reason="missing_asm_suite_file",
+            invariant="F0-I03",
+        )
+    cases: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict):
+            raise AgiEvalProtocolError(
+                f"Linha {line_no} de {path} não é um objeto JSON válido.",
+                reason="invalid_asm_suite_record",
+                invariant="F0-I03",
+            )
+        if parsed.get("global_agi_validated", False) is not False:
+            raise AgiEvalProtocolError(
+                f"Benchmark '{parsed.get('benchmark_id')}' viola F0-I02 (global_agi_validated != False).",
+                reason="invalid_global_agi_claim_in_suite",
+                invariant="F0-I02",
+            )
+        if parsed.get("claim_kind") != AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE:
+            raise AgiEvalProtocolError(
+                f"Benchmark '{parsed.get('benchmark_id')}' deve declarar claim_kind='EVIDENCE_BUNDLE'.",
+                reason="invalid_asm_claim_kind",
+                invariant="F0-I03",
+            )
+        cases.append(parsed)
+    return tuple(cases)
+
+
+def _run_asm_case_once(
+    case: Mapping[str, Any],
+    *,
+    cycle: Any,
+) -> tuple[AsmWorkingMemoryEngine, list[str], dict[str, Any]]:
+    """Executa uma passagem completa de um caso ASM acoplada a `AgenticCognitiveCycle.decide()`."""
+    engine = AsmWorkingMemoryEngine(
+        budget_capacity=int(case["budget_capacity"]),
+        seed=int(case["seed"]),
+    )
+    cycle_actions: list[str] = []
+    telemetry_trace: dict[str, Any] = {
+        "backpropagated": [],
+        "compressed": [],
+        "contradictions": [],
+        "distractors": [],
+        "retained": [],
+        "retired": [],
+    }
+    for event in case["events"]:
+        telemetry = dict(event["telemetry"])
+        decision = cycle.decide(telemetry)
+        selected_action = str(decision["plan"]["selected_action"])
+        cycle_actions.append(selected_action)
+        op = str(event["op"])
+        turn = int(event["turn"])
+        if op == "retain":
+            item = engine.retain(
+                item_id=str(event["item_id"]),
+                content=str(event["content"]),
+                turn=turn,
+                priority=float(event["priority"]),
+                uncertainty=float(event["uncertainty"]),
+                tau_marker=str(event["tau_marker"]),
+                expected_value=float(event.get("expected_value", 0.5)),
+                is_distractor=bool(event.get("is_distractor", False)),
+                cycle_action=selected_action,
+            )
+            telemetry_trace["retained"].append(item.item_id)
+        elif op == "distractor":
+            item = engine.inject_distractor(
+                item_id=str(event["item_id"]),
+                content=str(event["content"]),
+                turn=turn,
+                priority=float(event.get("priority", 0.1)),
+                uncertainty=float(event.get("uncertainty", 0.95)),
+                expected_value=float(event.get("expected_value", 0.05)),
+                tau_marker=str(event.get("tau_marker", "tau:distrator_ruido")),
+                cycle_action=selected_action,
+            )
+            telemetry_trace["distractors"].append(item.item_id)
+        elif op == "backpropagate":
+            target_id = str(event["target_item_id"])
+            old_priority = engine.active_items[target_id].priority
+            updated = engine.backpropagate_relevance(
+                target_id,
+                discovery_id=str(event["discovery_id"]),
+                turn=turn,
+                priority_boost=float(event["priority_boost"]),
+                causal_link=str(event["causal_link"]),
+                cycle_action=selected_action,
+            )
+            telemetry_trace["backpropagated"].append(
+                {
+                    "causal_trace": list(updated.causal_trace),
+                    "item_id": target_id,
+                    "new_priority": updated.priority,
+                    "old_priority": old_priority,
+                }
+            )
+        elif op == "compress":
+            compressed = engine.compress(
+                list(event["target_item_ids"]),
+                summary_id=str(event["summary_id"]),
+                turn=turn,
+                cycle_action=selected_action,
+            )
+            telemetry_trace["compressed"].append(
+                {
+                    "provenance_refs": list(compressed.provenance_refs),
+                    "source_digests": list(compressed.source_digests),
+                    "summary_id": compressed.item_id,
+                }
+            )
+        elif op == "retire":
+            retired = engine.retire(
+                str(event["target_item_id"]),
+                turn=turn,
+                reason=str(event.get("reason", "obsoleto")),
+                cycle_action=selected_action,
+            )
+            telemetry_trace["retired"].append(
+                {
+                    "archive_ref": retired.retired_archive_ref,
+                    "item_id": retired.item_id,
+                    "status": retired.status.value,
+                }
+            )
+        elif op == "contradict":
+            retired, revised = engine.apply_contradiction(
+                str(event["target_item_id"]),
+                contradiction_id=str(event["contradiction_id"]),
+                contradicting_content=str(event["contradicting_content"]),
+                turn=turn,
+                revision_uncertainty=float(event["revision_uncertainty"]),
+                tau_marker=str(event.get("tau_marker", "tau:revisao_contradicao")),
+                cycle_action=selected_action,
+            )
+            telemetry_trace["contradictions"].append(
+                {
+                    "retired_archive_ref": retired.retired_archive_ref,
+                    "retired_item_id": retired.item_id,
+                    "revised_item_id": revised.item_id,
+                    "tau_marker": revised.tau_marker,
+                }
+            )
+        else:
+            raise AgiEvalProtocolError(
+                f"Operação ASM-G2 desconhecida: {op!r}.",
+                reason="unknown_asm_operation",
+                invariant="F0-I03",
+            )
+    return engine, cycle_actions, telemetry_trace
+
+
+def _evaluate_asm_g2_benchmark_case(
+    case: Mapping[str, Any],
+    *,
+    cycle_factory: Callable[[int], Any],
+    adapter: AsmClaimRegistryAdapter | None = None,
+    policy_id: str = DEFAULT_ASM_G2_POLICY_ID,
+    policy_version: int = 1,
+) -> AsmBenchmarkClaimRecord:
+    """Executa um benchmark ASM-G2 com `AgenticCognitiveCycle.decide()` e exporta para Claim Registry."""
+    seed = int(case["seed"])
+    engine_run1, cycle_actions_1, trace_1 = _run_asm_case_once(case, cycle=cycle_factory(seed))
+    engine_run2, cycle_actions_2, _ = _run_asm_case_once(case, cycle=cycle_factory(seed))
+
+    digest_1 = engine_run1.state_digest()
+    digest_2 = engine_run2.state_digest()
+    target_behaviors = [AsmBehaviorId(raw) for raw in case["target_behaviors"]]
+    behavior_results: list[AsmBehaviorCheckResult] = []
+
+    for behavior in target_behaviors:
+        if behavior is AsmBehaviorId.B1_UNCERTAINTY_RETENTION:
+            active_non_distractors = [
+                item for item in engine_run1.active_items.values() if not item.is_distractor
+            ]
+            passed = bool(active_non_distractors) and all(
+                0.0 < item.uncertainty <= 1.0 and item.tau_marker.startswith("tau:")
+                for item in active_non_distractors
+            )
+            behavior_results.append(
+                AsmBehaviorCheckResult(
+                    behavior_id=behavior,
+                    passed=passed,
+                    summary="Itens retidos preservam incerteza explícita em (0, 1] e marcação τ.",
+                    evidence={
+                        "checked_items": [item.item_id for item in active_non_distractors],
+                        "uncertainties": {
+                            item.item_id: item.uncertainty for item in active_non_distractors
+                        },
+                    },
+                    working_memory_digest=digest_1,
+                )
+            )
+        elif behavior is AsmBehaviorId.B2_BACKPROPAGATED_RELEVANCE:
+            bp = trace_1["backpropagated"]
+            passed = bool(bp) and all(
+                entry["new_priority"] > entry["old_priority"] and bool(entry["causal_trace"])
+                for entry in bp
+            )
+            behavior_results.append(
+                AsmBehaviorCheckResult(
+                    behavior_id=behavior,
+                    passed=passed,
+                    summary="Descoberta tardia elevou prioridade de item anterior com rastro causal verificável.",
+                    evidence={"backpropagations": bp},
+                    working_memory_digest=digest_1,
+                )
+            )
+        elif behavior is AsmBehaviorId.B3_NON_DESTRUCTIVE_RETIREMENT:
+            retired_entries = trace_1["retired"]
+            passed = bool(retired_entries) and all(
+                entry["status"] == AsmItemStatus.RETIRED.value
+                and entry["archive_ref"] is not None
+                and engine_run1.get_archived_item(entry["archive_ref"]) is not None
+                and entry["item_id"] not in engine_run1.active_items
+                for entry in retired_entries
+            )
+            behavior_results.append(
+                AsmBehaviorCheckResult(
+                    behavior_id=behavior,
+                    passed=passed,
+                    summary="Aposentadoria transicionou para RETIRED preservando retired_archive_ref auditável.",
+                    evidence={"retired": retired_entries},
+                    working_memory_digest=digest_1,
+                )
+            )
+        elif behavior is AsmBehaviorId.B4_COMPRESSION_PROVENANCE:
+            comp_entries = trace_1["compressed"]
+            passed = bool(comp_entries) and all(
+                len(entry["provenance_refs"]) >= 2
+                and len(entry["source_digests"]) == len(entry["provenance_refs"])
+                and all(len(d) == 64 for d in entry["source_digests"])
+                for entry in comp_entries
+            )
+            behavior_results.append(
+                AsmBehaviorCheckResult(
+                    behavior_id=behavior,
+                    passed=passed,
+                    summary="Compressão sob orçamento preservou provenance_refs e digests JCS de origem.",
+                    evidence={"compressed": comp_entries},
+                    working_memory_digest=digest_1,
+                )
+            )
+        elif behavior is AsmBehaviorId.B5_DISTRACTOR_RESILIENCE:
+            distractor_ids = set(trace_1["distractors"])
+            active_ids = set(engine_run1.active_items.keys())
+            explicitly_retired_ids = {entry["item_id"] for entry in trace_1["retired"]} | {
+                entry["retired_item_id"] for entry in trace_1["contradictions"]
+            }
+            expected_surviving_hypotheses = {
+                item_id
+                for item_id in trace_1["retained"]
+                if item_id not in explicitly_retired_ids and item_id not in distractor_ids
+            }
+            passed = (
+                bool(distractor_ids)
+                and bool(expected_surviving_hypotheses)
+                and expected_surviving_hypotheses.issubset(active_ids)
+            )
+            behavior_results.append(
+                AsmBehaviorCheckResult(
+                    behavior_id=behavior,
+                    passed=passed,
+                    summary="Injeção de distratores não expulsou hipóteses ativas de maior valor esperado.",
+                    evidence={
+                        "active_items": sorted(active_ids),
+                        "distractors": sorted(distractor_ids),
+                        "surviving_hypotheses": sorted(expected_surviving_hypotheses),
+                    },
+                    working_memory_digest=digest_1,
+                )
+            )
+        elif behavior is AsmBehaviorId.B6_CONTRADICTION_REVISION:
+            contras = trace_1["contradictions"]
+            passed = bool(contras) and all(
+                entry["retired_item_id"] not in engine_run1.active_items
+                and engine_run1.get_archived_item(entry["retired_archive_ref"]) is not None
+                and entry["revised_item_id"] in engine_run1.active_items
+                and entry["tau_marker"].startswith("tau:")
+                for entry in contras
+            )
+            behavior_results.append(
+                AsmBehaviorCheckResult(
+                    behavior_id=behavior,
+                    passed=passed,
+                    summary="Contradição rebaixou/aposentou item conflitante sem apagá-lo e registrou revisão sob τ.",
+                    evidence={"contradictions": contras},
+                    working_memory_digest=digest_1,
+                )
+            )
+        elif behavior is AsmBehaviorId.B7_BUDGET_DETERMINISM:
+            passed = digest_1 == digest_2 and cycle_actions_1 == cycle_actions_2
+            behavior_results.append(
+                AsmBehaviorCheckResult(
+                    behavior_id=behavior,
+                    passed=passed,
+                    summary="Replay com mesma sequência e seed produziu digest JCS idêntico.",
+                    evidence={
+                        "digest_run1": digest_1,
+                        "digest_run2": digest_2,
+                        "seed": seed,
+                    },
+                    working_memory_digest=digest_1,
+                )
+            )
+
+    retired_refs = tuple(sorted(engine_run1.retired_archive.keys()))
+    compressed_refs = tuple(
+        ref for entry in trace_1["compressed"] for ref in entry["provenance_refs"]
+    )
+    bundle = AsmEvidenceBundle(
+        benchmark_id=str(case["benchmark_id"]),
+        suite_version=str(case.get("suite_version", ASM_G2_SUITE_VERSION)),
+        seed=seed,
+        budget_capacity=int(case["budget_capacity"]),
+        behavior_results=tuple(behavior_results),
+        working_memory_digest=digest_1,
+        cycle_actions=tuple(cycle_actions_1),
+        retired_archive_refs=retired_refs,
+        compressed_provenance_refs=compressed_refs,
+        tau_status=str(case.get("tau_status", ASM_TAU_STATUS_RUNTIME_OBSERVED)),
+        global_agi_validated=False,
+    )
+    risk_name = str(case.get("risk_level", "MEDIUM")).upper()
+    risk_level = AsmRiskLevel[risk_name]
+    effective_adapter = adapter if adapter is not None else AegisClaimRegistryAdapter()
+    return effective_adapter.export_benchmark_claim(
+        bundle,
+        policy_id=policy_id,
+        policy_version=policy_version,
+        risk_level=risk_level,
+    )
+
+
+def evaluate_asm_suite(
+    suite_path: str | Path,
+    *,
+    cycle_factory: Callable[[int], Any],
+    adapter: AsmClaimRegistryAdapter | None = None,
+    policy_id: str = DEFAULT_ASM_G2_POLICY_ID,
+    policy_version: int = 1,
+) -> tuple[AsmBenchmarkClaimRecord, ...]:
+    """Executa todos os benchmarks de `asm_suite.jsonl` e retorna os registros `TypedClaim`."""
+    cases = load_asm_benchmark_suite(suite_path)
+    effective_adapter = adapter if adapter is not None else AegisClaimRegistryAdapter()
+    return tuple(
+        evaluate_asm_benchmark_case(
+            case,
+            cycle_factory=cycle_factory,
+            adapter=effective_adapter,
+            policy_id=policy_id,
+            policy_version=policy_version,
+        )
+        for case in cases
+    )
+
+
+_ASM_EVAL_UNSET = object()
+
+
+def evaluate_asm_benchmark_case(
+    case: Mapping[str, Any],
+    *,
+    gate_client: Any = _ASM_EVAL_UNSET,
+    cycle_factory: Callable[[int], Any] | None = None,
+    adapter: AsmClaimRegistryAdapter | None = None,
+    policy_id: str = DEFAULT_ASM_G2_POLICY_ID,
+    policy_version: int = 1,
+) -> AsmBenchmarkClaimRecord | tuple[bool, int, tuple[str, ...], dict[str, Any]]:
+    """Executa um caso de benchmark ASM (despacha entre ASM-G2 e asm_working_memory).
+
+    - Com `cycle_factory`, executa o protocolo ASM-G2 (`AgenticCognitiveCycle.decide()`) e
+      retorna `AsmBenchmarkClaimRecord`.
+    - Com `gate_client`, executa o caso `domain="asm_working_memory"` via
+      `AutonomousStateManager` e retorna `(passed, score_bps, receipts, summary)`.
+    """
+    if cycle_factory is not None:
+        return _evaluate_asm_g2_benchmark_case(
+            case,
+            cycle_factory=cycle_factory,
+            adapter=adapter,
+            policy_id=policy_id,
+            policy_version=policy_version,
+        )
+    if gate_client is not _ASM_EVAL_UNSET:
+        return _evaluate_asm_working_memory_case(case, gate_client=gate_client)
+    raise AgiEvalProtocolError(
+        "evaluate_asm_benchmark_case exige 'cycle_factory' (ASM-G2) ou 'gate_client' (asm_working_memory).",
+        reason="missing_asm_evaluator_dependency",
+        invariant="F0-I03",
+    )
+
+
 __all__ = [
+    "AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE",
+    "AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX",
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "ASM_G2_SCHEMA_VERSION",
+    "ASM_G2_SUITE_VERSION",
+    "ASM_TAU_STATUS_RUNTIME_OBSERVED",
     "ASM_BEHAVIORAL_INVARIANTS",
     "ASM_BENCHMARK_CASE_IDS",
     "ASM_WORKING_MEMORY_DOMAIN",
@@ -7113,6 +8496,7 @@ __all__ = [
     "COMPOSITIONAL_REFUTATION_REASONS",
     "COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON",
     "DEFAULT_ALPHA_BUDGET",
+    "DEFAULT_ASM_G2_POLICY_ID",
     "DEFAULT_HUMAN_BASELINE_REFERENCE",
     "DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR",
     "DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD",
@@ -7133,6 +8517,7 @@ __all__ = [
     "DEFAULT_MIN_RETENTION_SCORE",
     "DEFAULT_MIN_TEMPLATE_CONCORDANCE",
     "DISCRIMINATOR_FIELD_NAMES",
+    "EXPECTED_ASM_BENCHMARK_IDS",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
     "FORECAST_MARKER_KEYS",
     "FORECAST_MARKER_VALUES",
@@ -7171,6 +8556,16 @@ __all__ = [
     "AgiEvalProtocolError",
     "AgiEvalReport",
     "AgiEvaluationHarness",
+    "AegisClaimRegistryAdapter",
+    "AsmBehaviorCheckResult",
+    "AsmBehaviorId",
+    "AsmBenchmarkClaimRecord",
+    "AsmClaimRegistryAdapter",
+    "AsmEvidenceBundle",
+    "AsmItemStatus",
+    "AsmRiskLevel",
+    "AsmWorkingMemoryEngine",
+    "AsmWorkingMemoryItem",
     "AsmClaimExport",
     "AsmStateCandidateAct",
     "AsmStateLifecycle",
@@ -7246,12 +8641,15 @@ __all__ = [
     "SplitTaskDescriptor",
     "TransferMetric",
     "VersionedHumanBaseline",
+    "asm_jcs_canonical_bytes",
+    "asm_jcs_sha256_hex",
     "assert_inference_isolated_from_parity_evaluator",
     "compute_calibration_metrics",
     "compute_human_baseline_digest",
     "enforce_execution_budget",
     "evaluate_agi_battery",
     "evaluate_asm_benchmark_case",
+    "evaluate_asm_suite",
     "evaluate_compositional_generalization",
     "evaluate_generalization_gates",
     "evaluate_grokking_suite",
@@ -7263,6 +8661,7 @@ __all__ = [
     "export_asm_benchmark_claims",
     "filter_suite_cases_by_domain",
     "format_human_parity_report_ptbr",
+    "load_asm_benchmark_suite",
     "load_ood_preregistration_file",
     "reconcile_independent_replication",
     "reject_pretraining_only_eval_bypass",
