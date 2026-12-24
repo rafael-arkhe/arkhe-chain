@@ -1675,6 +1675,46 @@ def check_rust_members_against_registry(
     return errors
 
 
+def collect_pure_verifier_dependencies(manifest):
+    """Collect production/build dependency names from a Cargo manifest, including target.<cfg>.* tables.
+
+    Dev-dependencies (`[dev-dependencies]` and `[target.<cfg>.dev-dependencies]`) are excluded because
+    Cargo never links them into library/production artifacts (they are scoped to examples and tests).
+    """
+    deps = set()
+    if not isinstance(manifest, dict):
+        return deps
+
+    def _collect_group(table):
+        if not isinstance(table, dict):
+            return
+        for dep_name, dep_spec in table.items():
+            deps.add(dep_name)
+            if isinstance(dep_spec, dict):
+                pkg_name = dep_spec.get("package")
+                if isinstance(pkg_name, str) and pkg_name.strip():
+                    deps.add(pkg_name.strip())
+
+    for group in ("dependencies", "build-dependencies"):
+        _collect_group(manifest.get(group, {}))
+
+    targets = manifest.get("target", {})
+    if isinstance(targets, dict):
+        for target_table in targets.values():
+            if not isinstance(target_table, dict):
+                continue
+            for group in ("dependencies", "build-dependencies"):
+                _collect_group(target_table.get(group, {}))
+
+    return deps
+
+
+def check_pure_verifier_dependencies(manifest, forbid_dependencies):
+    """Return sorted forbidden production dependencies found in a pure verifier Cargo manifest."""
+    pure_deps = collect_pure_verifier_dependencies(manifest)
+    return sorted(pure_deps.intersection(forbid_dependencies))
+
+
 def main():
     architecture = json.loads((ROOT / "config/architecture.json").read_text())
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
@@ -1960,11 +2000,8 @@ def main():
                 )
     pure = architecture["pure_verifier"]
     pure_manifest = parsed_manifests.get(pure["member"], {})
-    pure_deps = set()
-    for group in ["dependencies", "dev-dependencies", "build-dependencies"]:
-        pure_deps.update(pure_manifest.get(group, {}))
-    crossed = pure_deps.intersection(pure["forbid_dependencies"])
-    check(not crossed, "pure verifier gained an effect dependency: " + ", ".join(sorted(crossed)))
+    crossed = check_pure_verifier_dependencies(pure_manifest, pure["forbid_dependencies"])
+    check(not crossed, "pure verifier gained an effect dependency: " + ", ".join(crossed))
     for directory, dirs, files in os.walk(ROOT / pure["member"] / "src"):
         dirs[:] = [d for d in dirs if d not in ["target"]]
         for name in files:

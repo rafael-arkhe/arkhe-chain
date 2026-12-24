@@ -647,7 +647,9 @@ pub enum MmrLeafKind {
     ContestationRecord,
     CorrectionRecord,
     ResolutionRecord,
+    /// Envelope canônico de evidência fotônica ou escalonamento Ring 6 (V1/H5).
     PhotonicEvidence,
+    /// Evento de escalonamento de tripwire `pre-FEC BER` (`PHOT-I12`) para `L2`/`L3`/`Ring6`.
     PhotonicTripwireEscalation,
 }
 
@@ -711,6 +713,8 @@ pub struct MmrLog {
     resolved_contestations: HashSet<[u8; 32]>,
     /// Resolution IDs already recorded (prevents replaying even `ContestationUpheld`).
     recorded_resolution_ids: HashSet<String>,
+    /// Envelopes de evidência ancorados diretamente no MMR V1/H5 (`record_hash -> (leaf_index, envelope)`).
+    evidence_envelopes: HashMap<Digest32, (u64, arkhe_core::evidence::EvidenceEnvelope)>,
 }
 
 impl MmrLog {
@@ -1173,6 +1177,43 @@ impl MmrLog {
         self.contestations
             .get(leaf_hash)
             .map(|s| (s.leaf_index, s.canonical_bytes.as_slice()))
+    }
+
+    /// Anexa de forma idempotente um [`arkhe_core::evidence::EvidenceEnvelope`] como folha
+    /// `MmrLeafKind::PhotonicEvidence` no log MMR V1/H5.
+    pub fn append_evidence_envelope(
+        &mut self,
+        envelope: &arkhe_core::evidence::EvidenceEnvelope,
+    ) -> Result<u64, OutboxError> {
+        let leaf = *envelope.record_hash.as_bytes();
+        let dedup_key = format!("evidence:{}", envelope.record_hash.to_hex());
+        if let Some((leaf_index, existing)) = self.evidence_envelopes.get(&envelope.record_hash) {
+            if existing != envelope {
+                return Err(OutboxError::IntegrityViolation {
+                    seq: 0,
+                    reason: format!(
+                        "envelope divergente para record_hash {}",
+                        envelope.record_hash
+                    ),
+                });
+            }
+            return Ok(*leaf_index);
+        }
+        let leaf_index =
+            self.append_idempotent(dedup_key, MmrLeafKind::PhotonicEvidence, leaf, 0)?;
+        self.evidence_envelopes
+            .insert(envelope.record_hash, (leaf_index, envelope.clone()));
+        Ok(leaf_index)
+    }
+
+    /// Recupera o `(leaf_index, &EvidenceEnvelope)` ancorado no log MMR V1/H5.
+    pub fn evidence_envelope(
+        &self,
+        record_hash: Digest32,
+    ) -> Option<(u64, &arkhe_core::evidence::EvidenceEnvelope)> {
+        self.evidence_envelopes
+            .get(&record_hash)
+            .map(|(idx, env)| (*idx, env))
     }
 
     pub fn root(&self) -> Result<[u8; 32], String> {

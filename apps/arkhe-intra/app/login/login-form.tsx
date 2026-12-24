@@ -7,7 +7,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2 } from 'lucide-react';
 import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import type { TurnstilePublicConfig } from '@/lib/auth-protection';
-import { api, ApiError } from '@/lib/client';
+import { api, ApiError, formatUiError } from '@/lib/client';
 import { Notice, PasswordField, PublicMain } from '@/components/ui';
 
 type TurnstileRenderOptions = {
@@ -212,7 +212,7 @@ export function LoginForm({
             ) {
               setTotpRequired(true);
             }
-            setError((err as Error).message);
+            setError(formatUiError(err, 'Não foi possível concluir o acesso. Tente novamente.'));
             if (turnstileEnabled) {
               resetTurnstileWidget();
             }

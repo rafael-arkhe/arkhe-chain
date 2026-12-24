@@ -16,12 +16,14 @@ import {
   DEFAULT_APP_SCOPE,
   SUPPORTED_APP_PROFILES,
   SUPPORTED_APP_SCOPES,
+  TRUSTED_TYPES_PHASES,
   auditSecurityHeaders,
   exportTelemetry7d,
   parseCliArgs,
   resolveAppProfile,
   run,
   scanSourceText,
+  validateAppProfile,
 } from '../scripts/xss-gate.mjs';
 import {
   DAY_MS,
@@ -902,16 +904,60 @@ test('G0/G2: xss-gate varre public/offline/*.mjs e falha ao detectar sink bruto 
 test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado e resolveAppProfile/parseCliArgs falham fechado para appScope desconhecido', () => {
   assert.equal(DEFAULT_APP_SCOPE, 'arkhe-intra');
   assert.deepEqual(SUPPORTED_APP_SCOPES, ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']);
+  assert.deepEqual(TRUSTED_TYPES_PHASES, ['enforce', 'report-only']);
   assert.equal(Object.isFrozen(SUPPORTED_APP_PROFILES), true);
+  assert.equal(Object.isFrozen(TRUSTED_TYPES_PHASES), true);
+
+  const expectedPhaseByScope = {
+    'arkhe-intra': 'enforce',
+    'arkhe-enterprise': 'report-only',
+    'arkhe-govtech': 'report-only',
+  };
 
   for (const slug of ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']) {
     const profile = resolveAppProfile(slug);
     assert.equal(profile.appScope, slug);
+    assert.equal(profile.trustedTypesPhase, expectedPhaseByScope[slug]);
+    assert.ok(Array.isArray(profile.scanDirs) && profile.scanDirs.length > 0);
+    assert.equal(Object.isFrozen(profile.scanDirs), true);
     assert.equal(profile.e2eSchema, `${slug}/trusted-types-e2e/v1`);
     assert.equal(profile.telemetrySchema, `${slug}/trusted-types-telemetry-7d/v1`);
     assert.equal(profile.reportFile, 'xss_audit_report.yaml');
     assert.equal(Object.isFrozen(profile), true);
   }
+
+  assert.ok(
+    resolveAppProfile('arkhe-govtech').scanDirs.includes('public/govtech'),
+    'perfil arkhe-govtech deve incluir public/govtech em scanDirs',
+  );
+
+  // Validação fail-closed do schema de perfil
+  assert.throws(
+    () =>
+      validateAppProfile({
+        ...resolveAppProfile('arkhe-govtech'),
+        trustedTypesPhase: 'disabled',
+      }),
+    /FAIL_CLOSED: trustedTypesPhase inválido/,
+    'validateAppProfile deve rejeitar trustedTypesPhase fora do enum fechado',
+  );
+  assert.throws(
+    () =>
+      validateAppProfile({
+        ...resolveAppProfile('arkhe-govtech'),
+        scanDirs: ['../escape'],
+      }),
+    /FAIL_CLOSED: scanDirs inválido/,
+    'validateAppProfile deve rejeitar scanDirs com path traversal',
+  );
+  assert.throws(
+    () =>
+      auditSecurityHeaders('', 'next.config.mjs', '', {
+        trustedTypesPhase: 'invalid-phase',
+      }),
+    /FAIL_CLOSED: trustedTypesPhase inválido/,
+    'auditSecurityHeaders deve falhar fechado para trustedTypesPhase inválido',
+  );
 
   for (const invalidScope of ['', '   ', 'arkhe-unknown', 'enterprise', null, undefined]) {
     assert.throws(
@@ -1094,5 +1140,158 @@ test('Multi-app G10/G15/G16: run() e CLI --app-dir/--app-scope validam schemas a
     if (prevTelemetry === undefined) delete process.env.ARKHE_TT_TELEMETRY_PATH;
     else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
     fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('G10/G15 consumidor multi-app real (arkhe-enterprise e arkhe-govtech): run() aceita Report-Only apenas em perfis report-only, falha fechado (G10 REJECTED_REPORT_ONLY_ONLY) em regressão de perfil enforce e varre public/govtech/verify.mjs', () => {
+  const prevEvidence = process.env.ARKHE_TT_EVIDENCE_PATH;
+  const prevTelemetry = process.env.ARKHE_TT_TELEMETRY_PATH;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-real-apps-'));
+
+  const makeEvidence = (slug) =>
+    JSON.stringify({
+      schema: `${slug}/trusted-types-e2e/v1`,
+      app: slug,
+      timestamp: new Date().toISOString(),
+      browser: 'chromium',
+      hydration_violations: 0,
+      isolated_worlds: {
+        iframe_about_blank_probed: true,
+        inner_html_blocked: true,
+        script_text_blocked: true,
+        worker_plain_string_blocked: true,
+        without_tt: 0,
+      },
+    });
+
+  const makeTelemetry = (slug) =>
+    JSON.stringify({
+      schema: `${slug}/trusted-types-telemetry-7d/v1`,
+      app_scope: slug,
+      window_days: 7,
+      violations_legitimate: 0,
+      sources_independent: ['csp_report_sqlite'],
+      eligible_for_enforce: true,
+    });
+
+  try {
+    // 1) Execução real-app em ../arkhe-enterprise e ../arkhe-govtech (perfis trustedTypesPhase: 'report-only')
+    for (const slug of ['arkhe-enterprise', 'arkhe-govtech']) {
+      const realAppDir = path.resolve(APP_ROOT, '..', slug);
+      const evidencePath = path.join(tmpDir, `${slug}-evidence.json`);
+      const telemetryPath = path.join(tmpDir, `${slug}-telemetry.json`);
+      const reportPath = path.join(tmpDir, `${slug}-report.yaml`);
+      fs.writeFileSync(evidencePath, makeEvidence(slug), 'utf8');
+      fs.writeFileSync(telemetryPath, makeTelemetry(slug), 'utf8');
+      process.env.ARKHE_TT_EVIDENCE_PATH = evidencePath;
+      process.env.ARKHE_TT_TELEMETRY_PATH = telemetryPath;
+
+      const res = run({
+        appDir: realAppDir,
+        appScope: slug,
+        reportPath,
+        exitOnFail: false,
+      });
+      assert.equal(
+        res.violations.some((v) => v.gate === 'G10' && v.code === 'REJECTED_REPORT_ONLY_ONLY'),
+        false,
+        `${slug} (trustedTypesPhase: report-only) não deve falhar com G10 REJECTED_REPORT_ONLY_ONLY`,
+      );
+      assert.equal(res.violations.length, 0, `${slug} deve passar sem violações: ${JSON.stringify(res.violations)}`);
+      assert.equal(res.verdict, 'PASS');
+      assert.match(res.yaml, /phase: "report-only"/);
+      assert.match(res.yaml, /enforced_header: false/);
+      assert.match(res.yaml, /report_only: true/);
+
+      if (slug === 'arkhe-govtech') {
+        assert.ok(
+          res.filesScanned >= 17,
+          `arkhe-govtech deve incluir public/govtech na varredura (esperado >= 17, obtido ${res.filesScanned})`,
+        );
+      }
+
+      // 2) Se o mesmo app real fosse auditado sob perfil enforce (como arkhe-intra), DEVE falhar fechado com G10: REJECTED_REPORT_ONLY_ONLY
+      const nextConfigSrc = fs.readFileSync(path.join(realAppDir, 'next.config.mjs'), 'utf8');
+      const middlewareSrc = fs.readFileSync(path.join(realAppDir, 'middleware.ts'), 'utf8');
+      const enforceAudit = auditSecurityHeaders(nextConfigSrc, 'next.config.mjs', middlewareSrc, {
+        requiredTrustedTypesPolicies: resolveAppProfile(slug).requiredTrustedTypesPolicies,
+        trustedTypesPhase: 'enforce',
+      });
+      assert.ok(
+        enforceAudit.violations.some(
+          (v) => v.gate === 'G10' && v.code === 'REJECTED_REPORT_ONLY_ONLY',
+        ),
+        `regressão de perfil enforce para Report-Only em ${slug} deve falhar fechado com G10 REJECTED_REPORT_ONLY_ONLY`,
+      );
+    }
+
+    // 3) Mesmo em perfil report-only, remover completamente require-trusted-types-for 'script' continua fail-closed (G2)
+    const noTtNextConfig = `export default { async headers() { return [{ source: '/:path*', headers: [{ key: 'X-Content-Type-Options', value: 'nosniff' }] }]; } };`;
+    const noTtMiddleware = `export function middleware(res) { res.headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'strict-dynamic'; script-src-attr 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; trusted-types nextjs nextjs#bundler"); }`;
+    const noTtAudit = auditSecurityHeaders(noTtNextConfig, 'next.config.mjs', noTtMiddleware, {
+      requiredTrustedTypesPolicies: ['nextjs', 'nextjs#bundler'],
+      trustedTypesPhase: 'report-only',
+    });
+    assert.ok(
+      noTtAudit.violations.some((v) => v.gate === 'G2' && v.code === 'REJECTED_TRUSTED_TYPES_DISABLED'),
+      'ausência total de require-trusted-types-for deve falhar com G2 mesmo em trustedTypesPhase: report-only',
+    );
+
+    // 4) Teste negativo: sink bruto em public/govtech/verify.mjs temporário deve ser capturado pela varredura scanDirs
+    const tmpGovtech = path.join(tmpDir, 'fixture-govtech-public-scan');
+    fs.mkdirSync(path.join(tmpGovtech, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(tmpGovtech, 'public', 'govtech'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpGovtech, 'package.json'),
+      JSON.stringify({ name: '@arkhe/govtech', dependencies: { next: '15.5.28', react: '19.3.0' } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpGovtech, 'app', 'layout.tsx'),
+      `import { headers } from 'next/headers';\nexport default async function RootLayout({ children }: { children: React.ReactNode }) { await headers(); return <html><body>{children}</body></html>; }\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpGovtech, 'next.config.mjs'),
+      fs.readFileSync(path.resolve(APP_ROOT, '..', 'arkhe-govtech', 'next.config.mjs'), 'utf8'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpGovtech, 'middleware.ts'),
+      fs.readFileSync(path.resolve(APP_ROOT, '..', 'arkhe-govtech', 'middleware.ts'), 'utf8'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpGovtech, 'public', 'govtech', 'verify.mjs'),
+      `export function unsafeGovRender(el, html) { el.innerHTML = html; }\n`,
+      'utf8',
+    );
+
+    const govEvidence = path.join(tmpDir, 'govtech-neg-evidence.json');
+    const govTelemetry = path.join(tmpDir, 'govtech-neg-telemetry.json');
+    fs.writeFileSync(govEvidence, makeEvidence('arkhe-govtech'), 'utf8');
+    fs.writeFileSync(govTelemetry, makeTelemetry('arkhe-govtech'), 'utf8');
+    process.env.ARKHE_TT_EVIDENCE_PATH = govEvidence;
+    process.env.ARKHE_TT_TELEMETRY_PATH = govTelemetry;
+
+    const govSinkRes = run({
+      appDir: tmpGovtech,
+      appScope: 'arkhe-govtech',
+      reportPath: path.join(tmpDir, 'govtech-neg-report.yaml'),
+      exitOnFail: false,
+    });
+    assert.ok(
+      govSinkRes.violations.some(
+        (v) => v.gate === 'G2' && v.code === 'REJECTED_UNSAFE_SINK' && v.file === 'public/govtech/verify.mjs',
+      ),
+      'run() deve varrer public/govtech/verify.mjs e rejeitar sink DOM bruto com G2 REJECTED_UNSAFE_SINK',
+    );
+    assert.equal(govSinkRes.verdict, 'FAIL_SINK');
+  } finally {
+    if (prevEvidence === undefined) delete process.env.ARKHE_TT_EVIDENCE_PATH;
+    else process.env.ARKHE_TT_EVIDENCE_PATH = prevEvidence;
+    if (prevTelemetry === undefined) delete process.env.ARKHE_TT_TELEMETRY_PATH;
+    else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

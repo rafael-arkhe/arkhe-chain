@@ -12,7 +12,7 @@ execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', im
   stdio: 'pipe',
 });
 
-const { db, auditIntegrity } = await import('../lib/store.mjs');
+const { db, auditIntegrity, transaction, getAuditSummaryAndFacets, queryEvents } = await import('../lib/store.mjs');
 const { login } = await import('../lib/auth.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { csvCell, sanitizeFilename } = await import('../lib/audit.mjs');
@@ -53,6 +53,22 @@ test('SQLite creates json_extract indexes on events and preserves append-only tr
   assert.equal(indexes.has('events_at'), true);
   assert.equal(indexes.has('events_actor'), true);
   assert.equal(indexes.has('events_action'), true);
+  assert.equal(indexes.has('events_document_id'), true);
+
+  const distinctPlan = conn
+    .prepare(
+      `EXPLAIN QUERY PLAN SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`,
+    )
+    .all();
+  assert.ok(
+    distinctPlan.some(row => row.detail.includes('USING COVERING INDEX events_document_id')),
+    `Expected covering index events_document_id in query plan, got: ${JSON.stringify(distinctPlan)}`,
+  );
+  assert.equal(
+    distinctPlan.some(row => row.detail === 'SCAN events' || row.detail.includes('TEMP B-TREE')),
+    false,
+    `Unexpected full table scan or temp B-tree in query plan: ${JSON.stringify(distinctPlan)}`,
+  );
 
   seedRawEvent('2026-11-01T10:00:00.000Z', 'owner-1', 'created', 'doc-11111111');
   assert.throws(() => conn.exec("UPDATE events SET value='{}' WHERE seq=1"), /append only/);
@@ -101,6 +117,7 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   const actionRes = await apiCall('audit?action=request_changes', 'owner');
   const actionData = await actionRes.json();
   assert.equal(actionData.total, 2);
+  assert.equal(actionData.summary.totalEvents, 5);
   assert.equal(actionData.events.every(row => row.event.action === 'request_changes'), true);
 
   // Filter by actor
@@ -124,6 +141,118 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   const qPixData = await qPixRes.json();
   assert.equal(qPixData.total, 1);
   assert.equal(qPixData.events[0].event.documentId, null);
+
+  // Cache hit when MAX(seq) does not advance: no DISTINCT recomputation, no delta scan, no duplicate COUNT(*)
+  const conn = db();
+  const origPrepare = conn.prepare.bind(conn);
+  const captureSql = async fn => {
+    const queries = [];
+    conn.prepare = sql => {
+      queries.push(sql);
+      return origPrepare(sql);
+    };
+    try {
+      const result = await fn();
+      return { result, queries };
+    } finally {
+      delete conn.prepare;
+    }
+  };
+
+  const warmHit = await captureSql(async () => {
+    const res = await apiCall('audit?page=1&pageSize=2&order=desc', 'owner');
+    assert.equal(res.status, 200);
+    return res.json();
+  });
+  assert.deepEqual(warmHit.result.facets, page1.facets);
+  assert.deepEqual(warmHit.result.summary, page1.summary);
+  assert.equal(warmHit.result.total, page1.total);
+  assert.equal(
+    warmHit.queries.some(sql => /SELECT\s+DISTINCT|COUNT\s*\(\s*DISTINCT/i.test(sql)),
+    false,
+    `Expected watermark cache hit without DISTINCT recomputation, saw: ${JSON.stringify(warmHit.queries)}`,
+  );
+  assert.equal(
+    warmHit.queries.some(sql => /json_extract[\s\S]*WHERE\s+seq\s*>\s*\?/i.test(sql)),
+    false,
+    `Expected watermark cache hit without audit summary delta query, saw: ${JSON.stringify(warmHit.queries)}`,
+  );
+  assert.equal(
+    warmHit.queries.some(sql => /^SELECT COUNT\(\*\) AS count FROM events\s*$/i.test(sql.trim())),
+    false,
+    `Expected where==='' to reuse summary.totalEvents without duplicate COUNT(*), saw: ${JSON.stringify(warmHit.queries)}`,
+  );
+
+  // Incremental inserts update facets & summary via delta (WHERE seq > ?) with exact SQL equivalence
+  seedRawEvent('2026-12-15T11:00:00.000Z', 'auditor-2', 'reviewed', 'doc-44444444', { note: 'ok' });
+  seedRawEvent('2026-12-16T12:00:00.000Z', 'auditor-2', 'published', 'session:ignored-doc', { note: 'colon-id' });
+  const incremental = await captureSql(async () => {
+    const res = await apiCall('audit?page=1&pageSize=2&order=desc', 'owner');
+    assert.equal(res.status, 200);
+    return res.json();
+  });
+  assert.equal(
+    incremental.queries.some(sql => /SELECT\s+DISTINCT|COUNT\s*\(\s*DISTINCT/i.test(sql)),
+    false,
+    `Expected incremental delta instead of full DISTINCT recomputation, saw: ${JSON.stringify(incremental.queries)}`,
+  );
+  assert.equal(
+    incremental.queries.some(sql => /json_extract[\s\S]*WHERE\s+seq\s*>\s*\?/i.test(sql)),
+    true,
+    `Expected incremental delta query WHERE seq > ?, saw: ${JSON.stringify(incremental.queries)}`,
+  );
+  assert.equal(incremental.result.total, 7);
+  assert.equal(incremental.result.summary.totalEvents, 7);
+  assert.equal(incremental.result.summary.distinctDocuments, 4);
+  assert.equal(incremental.result.summary.latestAt, '2026-12-16T12:00:00.000Z');
+  assert.deepEqual(
+    incremental.result.facets.actors,
+    conn
+      .prepare(`SELECT DISTINCT json_extract(value, '$.actor') AS actor FROM events WHERE json_extract(value, '$.actor') IS NOT NULL ORDER BY actor ASC`)
+      .all()
+      .map(r => r.actor),
+  );
+  assert.deepEqual(
+    incremental.result.facets.actions,
+    conn
+      .prepare(`SELECT DISTINCT json_extract(value, '$.action') AS action FROM events WHERE json_extract(value, '$.action') IS NOT NULL ORDER BY action ASC`)
+      .all()
+      .map(r => r.action),
+  );
+
+  // Rolled-back transaction must invalidate and never leak uncommitted facets/summary into the cache
+  assert.throws(() => {
+    transaction(() => {
+      seedRawEvent('2026-12-20T00:00:00.000Z', 'ghost-actor', 'published', 'doc-99999999');
+      const inTx = getAuditSummaryAndFacets(conn);
+      assert.equal(inTx.summary.totalEvents, 8);
+      assert.equal(inTx.summary.distinctDocuments, 5);
+      assert.equal(inTx.facets.actors.includes('ghost-actor'), true);
+      throw new Error('rollback-audit-cache-test');
+    });
+  }, /rollback-audit-cache-test/);
+  const afterRollback = await (await apiCall('audit?page=1&pageSize=2&order=desc', 'owner')).json();
+  assert.equal(afterRollback.summary.totalEvents, 7);
+  assert.equal(afterRollback.summary.distinctDocuments, 4);
+  assert.equal(afterRollback.facets.actors.includes('ghost-actor'), false);
+
+  // Regression in count/maxSeq explicitly invalidates cache and rebuilds cleanly
+  seedRawEvent('2026-12-21T00:00:00.000Z', 'transient-actor', 'published', 'doc-88888888');
+  const beforeShrink = await (await apiCall('audit?page=1&pageSize=2&order=desc', 'owner')).json();
+  assert.equal(beforeShrink.summary.totalEvents, 8);
+  assert.equal(beforeShrink.summary.distinctDocuments, 5);
+  assert.equal(beforeShrink.facets.actors.includes('transient-actor'), true);
+
+  conn.exec('DROP TRIGGER no_event_delete');
+  const maxSeq = conn.prepare('SELECT MAX(seq) AS seq FROM events').get().seq;
+  conn.prepare('DELETE FROM events WHERE seq = ?').run(maxSeq);
+  conn.exec("CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;");
+
+  const afterShrink = await (await apiCall('audit?page=1&pageSize=2&order=desc', 'owner')).json();
+  assert.equal(afterShrink.summary.totalEvents, 7);
+  assert.equal(afterShrink.summary.distinctDocuments, 4);
+  assert.equal(afterShrink.summary.latestAt, '2026-12-16T12:00:00.000Z');
+  assert.equal(afterShrink.facets.actors.includes('transient-actor'), false);
 });
 
 test('GET /api/audit and /api/audit/export reject invalid query parameters with HTTP 400 and Portuguese messages', async () => {
@@ -224,6 +353,31 @@ test('AUDIT_ACTION_LABELS covers request_changes and every static action emitted
       AUDIT_ACTION_LABELS[action],
       `Missing Portuguese label in AUDIT_ACTION_LABELS for emitted action: ${action}`,
     );
+  }
+});
+
+test('queryEvents skips duplicate SELECT COUNT(*) FROM events when unfiltered', () => {
+  const conn = db();
+  const originalPrepare = conn.prepare.bind(conn);
+  const countQueries = [];
+  conn.prepare = sql => {
+    if (/^\s*SELECT\s+COUNT\(\*\)\s+AS\s+count(?:\s*,\s*COALESCE\(MAX\(seq\),\s*0\)\s+AS\s+maxSeq)?\s+FROM\s+events\b/i.test(sql)) {
+      countQueries.push(sql.trim());
+    }
+    return originalPrepare(sql);
+  };
+  try {
+    const unfiltered = queryEvents({}, { page: 1, pageSize: 2 });
+    assert.equal(unfiltered.summary.totalEvents, unfiltered.total);
+    assert.equal(countQueries.length, 1);
+
+    countQueries.length = 0;
+    const filtered = queryEvents({ action: 'request_changes' }, { page: 1, pageSize: 2 });
+    assert.equal(filtered.total, 2);
+    assert.equal(filtered.summary.totalEvents, unfiltered.total);
+    assert.equal(countQueries.length, 2);
+  } finally {
+    conn.prepare = originalPrepare;
   }
 });
 

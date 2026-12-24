@@ -610,3 +610,362 @@ test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', asyn
     'handleCopyCurl deve delegar para curlCopy.copy(buildVerifyCurlSnippet(...))',
   );
 });
+
+test('infisical_secret_provider_bootstrap_fails_closed_without_leaking_secrets', async () => {
+  const { createServer } = await import('node:http');
+  const {
+    bootstrapSecretProvider,
+    redactSecretMaterial,
+    resolveSecretProvider,
+    SecretProviderError,
+  } = await import('../lib/secret-provider.mjs');
+
+  const clientSecret = 'infisical-super-secret-client-value-987654321';
+  const leakedToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret-payload-token';
+  const rawApiKey = 'ark_live_0123456789abcdef0123456789abcdef0123456789abcdef';
+
+  // 1. Redação estrita remove clientSecret, Bearer tokens e chaves ark_*
+  const redacted = redactSecretMaterial(
+    `Erro Authorization: Bearer ${leakedToken} clientSecret=${clientSecret} key=${rawApiKey}`,
+    [clientSecret, leakedToken],
+  );
+  assert.equal(redacted.includes(clientSecret), false);
+  assert.equal(redacted.includes(leakedToken), false);
+  assert.equal(redacted.includes(rawApiKey), false);
+  assert.match(redacted, /\[REDACTED\]/);
+
+  // 2. Credenciais ausentes quando Infisical está habilitado falham fechado sem vazar segredo
+  assert.throws(
+    () =>
+      resolveSecretProvider({
+        ARKHE_SECRET_PROVIDER: 'infisical',
+        INFISICAL_SITE_URL: 'https://app.infisical.com',
+        INFISICAL_CLIENT_SECRET: clientSecret,
+      }),
+    err => {
+      assert.ok(err instanceof SecretProviderError);
+      assert.equal(err.status, 503);
+      assert.match(err.message, /^FAIL_CLOSED:/);
+      assert.equal(err.message.includes(clientSecret), false);
+      return true;
+    },
+  );
+
+  // 3. Em produção, configuração parcial do Infisical falha fechado (nunca faz fallback silencioso)
+  assert.throws(
+    () =>
+      resolveSecretProvider({
+        NODE_ENV: 'production',
+        INFISICAL_PROJECT_ID: 'proj-prod-01',
+      }),
+    err => err instanceof SecretProviderError && err.code === 'SECRET_PROVIDER_MISCONFIGURED',
+  );
+
+  // 4. Proteção anti-SSRF / HTTP fora de loopback falha fechado
+  for (const badUrl of ['http://169.254.169.254', 'http://infisical.example.com']) {
+    assert.throws(
+      () =>
+        resolveSecretProvider({
+          ARKHE_SECRET_PROVIDER: 'infisical',
+          INFISICAL_SITE_URL: badUrl,
+          INFISICAL_CLIENT_ID: 'client-id-01',
+          INFISICAL_CLIENT_SECRET: clientSecret,
+          INFISICAL_PROJECT_ID: 'proj-01',
+          INFISICAL_ENVIRONMENT: 'prod',
+        }),
+      err =>
+        err instanceof SecretProviderError &&
+        err.code === 'SECRET_PROVIDER_MISCONFIGURED' &&
+        !err.message.includes(clientSecret),
+    );
+  }
+
+  // 5. Erro HTTP 401 no servidor Infisical falha fechado no bootstrap sem vazar segredos
+  const failingServer = createServer((req, res) => {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        message: `invalid clientSecret=${clientSecret} token=${leakedToken}`,
+        accessToken: leakedToken,
+      }),
+    );
+  });
+  await new Promise(resolve => failingServer.listen(0, '127.0.0.1', resolve));
+  const { port } = failingServer.address();
+
+  try {
+    await assert.rejects(
+      () =>
+        bootstrapSecretProvider({
+          ARKHE_SECRET_PROVIDER: 'infisical',
+          INFISICAL_SITE_URL: `http://127.0.0.1:${port}`,
+          INFISICAL_CLIENT_ID: 'client-id-01',
+          INFISICAL_CLIENT_SECRET: clientSecret,
+          INFISICAL_PROJECT_ID: 'proj-01',
+          INFISICAL_ENVIRONMENT: 'prod',
+        }),
+      err => {
+        assert.ok(err instanceof SecretProviderError);
+        assert.equal(err.code, 'SECRET_PROVIDER_AUTH_REJECTED');
+        assert.equal(err.message.includes(clientSecret), false);
+        assert.equal(err.message.includes(leakedToken), false);
+        return true;
+      },
+    );
+  } finally {
+    await new Promise(resolve => failingServer.close(resolve));
+  }
+
+  // 6. Erro de rede (porta fechada) falha fechado sem vazar clientSecret
+  await assert.rejects(
+    () =>
+      bootstrapSecretProvider({
+        ARKHE_SECRET_PROVIDER: 'infisical',
+        INFISICAL_SITE_URL: `http://127.0.0.1:${port}`,
+        INFISICAL_CLIENT_ID: 'client-id-01',
+        INFISICAL_CLIENT_SECRET: clientSecret,
+        INFISICAL_PROJECT_ID: 'proj-01',
+        INFISICAL_ENVIRONMENT: 'prod',
+        INFISICAL_TIMEOUT_MS: '1000',
+      }),
+    err => {
+      assert.ok(err instanceof SecretProviderError);
+      assert.equal(err.code, 'SECRET_PROVIDER_AUTH_NETWORK_ERROR');
+      assert.equal(err.message.includes(clientSecret), false);
+      return true;
+    },
+  );
+});
+
+test('api_key_rotation_e2e_with_infisical_sync_enforces_grace_and_revocation_without_secret_leak', async () => {
+  const { createServer } = await import('node:http');
+  const { verifyApiKey } = await import('../lib/api-keys.mjs');
+  const { bootstrapSecretProvider } = await import('../lib/secret-provider.mjs');
+
+  if (!ownerCookie) {
+    const loginRes = await request('login', {
+      method: 'POST',
+      cookie: '',
+      data: credentials.find(row => row.email.startsWith('owner@')),
+    });
+    assert.equal(loginRes.status, 200);
+    ownerCookie = loginRes.response.headers.get('set-cookie').split(';')[0];
+  }
+
+  const clientSecret = 'infisical-e2e-client-secret-abcdef123456';
+  const issuedAccessToken = 'infisical-e2e-bearer-token-xyz987654321';
+  const storedSecrets = new Map();
+  let failWriteMode = false;
+
+  const infisicalServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const bodyJson = bodyText ? JSON.parse(bodyText) : {};
+    const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+
+    if (req.method === 'POST' && parsedUrl.pathname === '/api/v1/auth/universal-auth/login') {
+      if (bodyJson.clientId === 'arkhe-client' && bodyJson.clientSecret === clientSecret) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ accessToken: issuedAccessToken, expiresIn: 600 }));
+        return;
+      }
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'unauthorized' }));
+      return;
+    }
+
+    if (req.headers.authorization !== `Bearer ${issuedAccessToken}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'invalid bearer' }));
+      return;
+    }
+
+    const secretMatch = /^\/api\/v3\/secrets\/raw\/([^/]+)$/.exec(parsedUrl.pathname);
+    if (secretMatch) {
+      const secretName = decodeURIComponent(secretMatch[1]);
+      if (req.method === 'GET') {
+        if (!storedSecrets.has(secretName)) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'not found' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ secret: { secretKey: secretName, secretValue: storedSecrets.get(secretName) } }));
+        return;
+      }
+      if (failWriteMode) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: `vault down for ${bodyJson.secretValue ?? ''}` }));
+        return;
+      }
+      if (req.method === 'POST') {
+        if (storedSecrets.has(secretName)) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'already exists' }));
+          return;
+        }
+        storedSecrets.set(secretName, bodyJson.secretValue);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ secret: { secretKey: secretName } }));
+        return;
+      }
+      if (req.method === 'PATCH') {
+        if (!storedSecrets.has(secretName)) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'not found' }));
+          return;
+        }
+        storedSecrets.set(secretName, bodyJson.secretValue);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ secret: { secretKey: secretName } }));
+        return;
+      }
+      if (req.method === 'DELETE') {
+        storedSecrets.delete(secretName);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ deleted: true }));
+        return;
+      }
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ message: 'route not found' }));
+  });
+
+  await new Promise(resolve => infisicalServer.listen(0, '127.0.0.1', resolve));
+  const { port } = infisicalServer.address();
+
+  const envSnapshot = {
+    ARKHE_SECRET_PROVIDER: process.env.ARKHE_SECRET_PROVIDER,
+    INFISICAL_SITE_URL: process.env.INFISICAL_SITE_URL,
+    INFISICAL_CLIENT_ID: process.env.INFISICAL_CLIENT_ID,
+    INFISICAL_CLIENT_SECRET: process.env.INFISICAL_CLIENT_SECRET,
+    INFISICAL_PROJECT_ID: process.env.INFISICAL_PROJECT_ID,
+    INFISICAL_ENVIRONMENT: process.env.INFISICAL_ENVIRONMENT,
+    INFISICAL_SECRET_PATH: process.env.INFISICAL_SECRET_PATH,
+  };
+
+  process.env.ARKHE_SECRET_PROVIDER = 'infisical';
+  process.env.INFISICAL_SITE_URL = `http://127.0.0.1:${port}`;
+  process.env.INFISICAL_CLIENT_ID = 'arkhe-client';
+  process.env.INFISICAL_CLIENT_SECRET = clientSecret;
+  process.env.INFISICAL_PROJECT_ID = 'arkhe-proj-01';
+  process.env.INFISICAL_ENVIRONMENT = 'prod';
+  process.env.INFISICAL_SECRET_PATH = '/arkhe/api-keys';
+
+  try {
+    // 1. Bootstrap bem-sucedido e provedor nunca serializa segredos privados
+    const { provider, health } = await bootstrapSecretProvider(process.env);
+    assert.equal(health.provider, 'infisical');
+    assert.equal(health.enabled, true);
+    assert.equal(health.ready, true);
+    const serializedProvider = JSON.stringify(provider);
+    assert.equal(serializedProvider.includes(clientSecret), false);
+    assert.equal(serializedProvider.includes(issuedAccessToken), false);
+
+    // 2. GET /api/credentials/api-keys expõe metadados não sensíveis do provedor
+    const listedBefore = await request('credentials/api-keys');
+    assert.equal(listedBefore.status, 200);
+    assert.equal(listedBefore.data.secretProvider.provider, 'infisical');
+    assert.equal(listedBefore.data.secretProvider.enabled, true);
+    const listedBeforeJson = JSON.stringify(listedBefore.data);
+    assert.equal(listedBeforeJson.includes(clientSecret), false);
+    assert.equal(listedBeforeJson.includes(issuedAccessToken), false);
+
+    // 3. Criar chave sincroniza no Infisical e verifyApiKey aceita a chave ativa
+    const created = await request('credentials/api-keys', {
+      method: 'POST',
+      data: {
+        name: 'Chave Infisical Produção',
+        seat: 'infisical-seat-01',
+        environment: 'live',
+        scopes: ['verify:read'],
+      },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.secretSync.provider, 'infisical');
+    assert.equal(created.data.secretSync.synced, true);
+    const secretName = 'ARKHE_API_KEY_LIVE_LOCAL_TENANT_INFISICAL_SEAT_01';
+    assert.equal(created.data.secretSync.secretName, secretName);
+    assert.equal(storedSecrets.get(secretName), created.data.secret);
+
+    const verifyInitial = verifyApiKey(created.data.secret, { requiredScope: 'verify:read' });
+    assert.equal(verifyInitial.valid, true);
+    assert.equal(verifyInitial.reason, 'active');
+    assert.equal(verifyInitial.key.id, created.data.key.id);
+    assert.equal(JSON.stringify(verifyInitial).includes(created.data.secret), false);
+
+    // 4. Rotacionar com janela de carência de 60s: Infisical recebe nova chave,
+    //    nova chave aceita, antiga aceita apenas durante carência e rejeitada após expiração
+    const rotateStartMs = Date.now();
+    const rotated = await request(`credentials/api-keys/${created.data.key.id}/rotate`, {
+      method: 'POST',
+      data: { graceSeconds: 60 },
+    });
+    assert.equal(rotated.status, 200);
+    assert.equal(rotated.data.secretSync.synced, true);
+    assert.equal(storedSecrets.get(secretName), rotated.data.secret);
+
+    const verifyNew = verifyApiKey(rotated.data.secret, { now: rotateStartMs + 10_000 });
+    assert.equal(verifyNew.valid, true);
+    assert.equal(verifyNew.reason, 'active');
+
+    const verifyOldDuringGrace = verifyApiKey(created.data.secret, { now: rotateStartMs + 10_000 });
+    assert.equal(verifyOldDuringGrace.valid, true);
+    assert.equal(verifyOldDuringGrace.reason, 'grace_window');
+
+    const verifyOldAfterGrace = verifyApiKey(created.data.secret, { now: rotateStartMs + 65_000 });
+    assert.equal(verifyOldAfterGrace.valid, false);
+    assert.equal(verifyOldAfterGrace.reason, 'grace_expired');
+    assert.equal(verifyOldAfterGrace.key, null);
+
+    // 5. Revogar chave antiga rejeita imediatamente mas preserva a nova chave ativa no Infisical
+    const revokedOld = await request(`credentials/api-keys/${created.data.key.id}`, { method: 'DELETE' });
+    assert.equal(revokedOld.status, 200);
+    const verifyOldRevoked = verifyApiKey(created.data.secret, { now: rotateStartMs + 10_000 });
+    assert.equal(verifyOldRevoked.valid, false);
+    assert.equal(verifyOldRevoked.reason, 'revoked');
+    assert.equal(storedSecrets.get(secretName), rotated.data.secret);
+
+    // 6. Falha do Infisical durante rotação falha fechado com rollback local e sem vazar segredos
+    failWriteMode = true;
+    const failedRotate = await request(`credentials/api-keys/${rotated.data.key.id}/rotate`, {
+      method: 'POST',
+      data: { graceSeconds: 900 },
+    });
+    assert.equal(failedRotate.status, 503);
+    const failedBody = JSON.stringify(failedRotate.data);
+    assert.equal(failedBody.includes(clientSecret), false);
+    assert.equal(failedBody.includes(issuedAccessToken), false);
+    assert.equal(/ark_live_[a-f0-9]{48}/.test(failedBody), false);
+
+    // A chave atual permanece ativa após compensação fail-closed
+    const verifyAfterFailedRotate = verifyApiKey(rotated.data.secret);
+    assert.equal(verifyAfterFailedRotate.valid, true);
+    assert.equal(verifyAfterFailedRotate.reason, 'active');
+
+    // 7. Nenhum segredo bruto persistido no SQLite, eventos ou listagem HTTP
+    const allKeysDb = JSON.stringify(db().prepare('SELECT * FROM api_keys').all());
+    const allEventsDb = JSON.stringify(db().prepare('SELECT * FROM events').all());
+    const listedAfter = JSON.stringify((await request('credentials/api-keys')).data);
+    for (const secret of [created.data.secret, rotated.data.secret, clientSecret, issuedAccessToken]) {
+      assert.equal(allKeysDb.includes(secret), false);
+      assert.equal(allEventsDb.includes(secret), false);
+      assert.equal(listedAfter.includes(secret), false);
+    }
+    assert.equal(auditIntegrity(), true);
+
+    // 8. Consumidor UI api-keys-tab.tsx integra secretProvider e secretSync em pt-BR
+    const tabSource = readFileSync(join(cwd, 'components/api-keys-tab.tsx'), 'utf8');
+    assert.match(tabSource, /secretProvider/);
+    assert.match(tabSource, /Cofre Infisical ativo/);
+    assert.match(tabSource, /Sincronizada no cofre Infisical/);
+  } finally {
+    for (const [key, value] of Object.entries(envSnapshot)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await new Promise(resolve => infisicalServer.close(resolve));
+  }
+});

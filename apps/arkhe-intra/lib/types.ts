@@ -511,7 +511,7 @@ export type EvaluationDecisionConfirmAction =
       readonly cycleId: string;
       readonly candidate: string;
     }
-  | {
+    | {
       readonly kind: 'rollback';
       readonly studyId: string;
       readonly studyName: string;
@@ -630,6 +630,31 @@ export type SuspiciousActivityPolicy = {
   readonly anomalousUtcStartHour?: number;
   readonly anomalousUtcEndHour?: number;
   readonly trustedOrigins?: readonly string[];
+};
+
+export type SecretProviderMode = 'local' | 'infisical';
+
+export type SecretProviderHealth = {
+  readonly provider: SecretProviderMode;
+  readonly enabled: boolean;
+  readonly ready: boolean;
+  readonly failClosed: boolean;
+  readonly environment: string | null;
+  readonly secretPath: string | null;
+};
+
+export type ApiKeySecretSyncStatus = {
+  readonly provider: SecretProviderMode;
+  readonly synced: boolean;
+  readonly secretName: string | null;
+  readonly secretPath: string | null;
+  readonly environment: string | null;
+};
+
+export type ApiKeyRotationContract = {
+  readonly rotatedKeyId: string;
+  readonly graceExpiresAt: string;
+  readonly secretSync?: ApiKeySecretSyncStatus;
 };
 
 

@@ -41,6 +41,45 @@ from arkhe_runtime.experiment_contract import (
 POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION = "arkhe.f4.political-economy-observatory.v1"
 POLITICAL_ECONOMY_DIGEST_DOMAIN = "ARKHE:F4:POLITICAL_ECONOMY_REPORT:v1"
 POLITICAL_ECONOMY_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+POL_G1_BPS_MAX = 10_000
+POL_G1_FORBIDDEN_UNSEGMENTED_CODES: frozenset[str] = frozenset(
+    {
+        "",
+        "001",
+        "ALL",
+        "ANY",
+        "GLOBAL",
+        "WORLD",
+        "UNSEGMENTED",
+        "UNKNOWN",
+        "GENERAL",
+        "N/A",
+        "NA",
+        "NONE",
+        "TBD",
+        "TODO",
+        "PLACEHOLDER",
+    }
+)
+
+
+class PowerConcentrationDimension(str, Enum):
+    """Dimensões obrigatórias de concentração de poder avaliadas em POL-G1."""
+
+    MARKET_SHARE = "market_share"
+    COMPUTE_CONTROL = "compute_control"
+    DATA_CONTROL = "data_control"
+    BARGAINING_POWER = "bargaining_power"
+
+
+REQUIRED_CONCENTRATION_DIMENSIONS: frozenset[PowerConcentrationDimension] = frozenset(
+    {
+        PowerConcentrationDimension.MARKET_SHARE,
+        PowerConcentrationDimension.COMPUTE_CONTROL,
+        PowerConcentrationDimension.DATA_CONTROL,
+        PowerConcentrationDimension.BARGAINING_POWER,
+    }
+)
 
 
 class EconomicRegimeDimension(str, Enum):
@@ -76,8 +115,8 @@ class PoliticalEconomyReportError(ExperimentContractError):
 
 
 @dataclass(frozen=True)
-class RegimeInstrument:
-    """Instrumento empírico declarado para identificação do regime econômico."""
+class EmpiricalRegimeInstrument:
+    """Instrumento empírico declarado para identificação do regime econômico (POL-G2)."""
 
     instrument_id: str
     instrument_name: str
@@ -85,6 +124,7 @@ class RegimeInstrument:
     covered_dimensions: tuple[EconomicRegimeDimension, ...]
     source_uri: str
     instrument_digest: str
+    economic_regime: str = "observed_empirical"
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o instrumento declarado em dicionário canônico determinístico."""
@@ -94,6 +134,7 @@ class RegimeInstrument:
         )
         return {
             "covered_dimensions": dims,
+            "economic_regime": self.economic_regime,
             "instrument_digest": self.instrument_digest,
             "instrument_id": self.instrument_id,
             "instrument_name": self.instrument_name,
@@ -102,9 +143,13 @@ class RegimeInstrument:
         }
 
 
+# Alias de compatibilidade para o instrumento empírico canônico (POL-G2).
+RegimeInstrument = EmpiricalRegimeInstrument
+
+
 @dataclass(frozen=True)
 class ConcentrationMetrics:
-    """Métricas normalizadas (`[0.0, 1.0]`) de concentração de mercado, compute e dados."""
+    """Métricas normalizadas (`[0.0, 1.0]`) nas 4 dimensões POL-G1: mercado, compute, dados e poder de barganha."""
 
     market_hhi: float
     compute_hhi: float
@@ -112,15 +157,19 @@ class ConcentrationMetrics:
     top_k_market_share: float
     top_k_compute_share: float
     top_k_data_share: float
+    bargaining_power_hhi: float
+    top_k_bargaining_power_share: float
     top_k: int = 4
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa as métricas de concentração em dicionário canônico determinístico."""
         return {
+            "bargaining_power_hhi": round(float(self.bargaining_power_hhi), 6),
             "compute_hhi": round(float(self.compute_hhi), 6),
             "data_hhi": round(float(self.data_hhi), 6),
             "market_hhi": round(float(self.market_hhi), 6),
             "top_k": int(self.top_k),
+            "top_k_bargaining_power_share": round(float(self.top_k_bargaining_power_share), 6),
             "top_k_compute_share": round(float(self.top_k_compute_share), 6),
             "top_k_data_share": round(float(self.top_k_data_share), 6),
             "top_k_market_share": round(float(self.top_k_market_share), 6),
@@ -152,7 +201,7 @@ class SkillAtrophyMetrics:
 
 @dataclass(frozen=True)
 class ResidualClaimRecord:
-    """Registro verificável de detentor e escopo de `residual claims`."""
+    """Registro verificável de detentor e escopo de `residual claims` (POL-G3, soma = 10_000 bps)."""
 
     claim_id: str
     holder_id: str
@@ -161,6 +210,13 @@ class ResidualClaimRecord:
     share_fraction: float
     governance_rights: tuple[str, ...]
     provenance_digest: str
+    share_bps: int | None = None
+
+    def resolved_share_bps(self) -> int:
+        """Retorna a participação em pontos-base inteiros (`1..=10_000`)."""
+        if self.share_bps is not None:
+            return int(self.share_bps)
+        return round(float(self.share_fraction) * POL_G1_BPS_MAX)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o registro de `residual claim` em dicionário canônico determinístico."""
@@ -171,6 +227,7 @@ class ResidualClaimRecord:
             "holder_class": self.holder_class,
             "holder_id": self.holder_id,
             "provenance_digest": self.provenance_digest,
+            "share_bps": self.resolved_share_bps(),
             "share_fraction": round(float(self.share_fraction), 6),
         }
 
@@ -187,7 +244,7 @@ class PoliticalEconomyReport:
     recorded_at: int
     regime_signals: Mapping[EconomicRegimeDimension | str, float]
     regime_label: str
-    regime_instrument: RegimeInstrument | None
+    regime_instrument: EmpiricalRegimeInstrument | None
     concentration: ConcentrationMetrics | None
     skill_atrophy: SkillAtrophyMetrics | None
     residual_claims: tuple[ResidualClaimRecord, ...]
@@ -273,9 +330,11 @@ class RegionSectorAggregate:
     mean_market_hhi: float
     mean_compute_hhi: float
     mean_data_hhi: float
+    mean_bargaining_power_hhi: float
     max_top_k_market_share: float
     max_top_k_compute_share: float
     max_top_k_data_share: float
+    max_top_k_bargaining_power_share: float
     mean_skill_atrophy_rate: float
     min_human_override_success_rate: float
     total_assessed_cohort: int
@@ -288,9 +347,13 @@ class RegionSectorAggregate:
         """Serializa o agregado região/setor em dicionário canônico determinístico."""
         return {
             "declared_instrument_ids": list(self.declared_instrument_ids),
+            "max_top_k_bargaining_power_share": round(
+                float(self.max_top_k_bargaining_power_share), 6
+            ),
             "max_top_k_compute_share": round(float(self.max_top_k_compute_share), 6),
             "max_top_k_data_share": round(float(self.max_top_k_data_share), 6),
             "max_top_k_market_share": round(float(self.max_top_k_market_share), 6),
+            "mean_bargaining_power_hhi": round(float(self.mean_bargaining_power_hhi), 6),
             "mean_compute_hhi": round(float(self.mean_compute_hhi), 6),
             "mean_data_hhi": round(float(self.mean_data_hhi), 6),
             "mean_market_hhi": round(float(self.mean_market_hhi), 6),
@@ -471,11 +534,84 @@ def _parse_regime_dimension(raw: Any) -> EconomicRegimeDimension:
     )
 
 
-def validate_regime_instrument(instrument: Any) -> RegimeInstrument:
-    """Valida em modo fail-closed o instrumento declarado do regime econômico."""
-    if not isinstance(instrument, RegimeInstrument):
+def compute_hhi_from_shares(
+    entity_shares: Mapping[str, float] | Sequence[tuple[str, float]],
+    *,
+    top_k: int = 4,
+    share_sum_tolerance: float = _SHARE_SUM_TOLERANCE,
+) -> tuple[float, float]:
+    """Valida participações individuais em `(0.0, 1.0]` somando `1.0` e calcula `(hhi, top_k_share)`."""
+    if isinstance(entity_shares, Mapping):
+        pairs: Sequence[tuple[Any, Any]] = tuple(entity_shares.items())
+    elif isinstance(entity_shares, (str, bytes)) or not isinstance(entity_shares, Sequence):
         raise PoliticalEconomyReportError(
-            "Relatório de regime econômico exige RegimeInstrument declarado válido.",
+            "entity_shares deve ser mapeamento ou sequência não vazia de pares (entity_id, share).",
+            reason="invalid_entity_shares",
+            invariant="F0-I03",
+        )
+    else:
+        pairs = entity_shares
+
+    if not pairs:
+        raise PoliticalEconomyReportError(
+            "entity_shares não pode ser vazio.",
+            reason="empty_entity_shares",
+            invariant="F0-I03",
+        )
+
+    _require_int(top_k, "top_k", min_value=1, reason="invalid_concentration_metric")
+
+    seen: set[str] = set()
+    shares: list[float] = []
+    total_share = 0.0
+    for item in pairs:
+        if isinstance(item, (str, bytes)) or not isinstance(item, Sequence) or len(item) != 2:
+            raise PoliticalEconomyReportError(
+                "Cada entrada de entity_shares deve ser um par (entity_id, share).",
+                reason="invalid_entity_shares",
+                invariant="F0-I03",
+            )
+        eid = _require_non_empty_str(
+            item[0], "entity_id", reason="invalid_entity_id", invariant="F0-I03"
+        )
+        if eid in seen:
+            raise PoliticalEconomyReportError(
+                f"Entidade duplicada em entity_shares: {eid!r}.",
+                reason="duplicate_entity_id",
+                invariant="F0-I03",
+            )
+        seen.add(eid)
+        share = _require_finite_float(
+            item[1],
+            f"entity_shares[{eid}]",
+            min_value=0.0,
+            max_value=1.0,
+            strict_min=True,
+            reason="invalid_concentration_metric",
+            invariant="F0-I03",
+        )
+        shares.append(share)
+        total_share += share
+
+    if abs(total_share - 1.0) > share_sum_tolerance:
+        raise PoliticalEconomyReportError(
+            f"Soma das participações em entity_shares deve ser 1.0 (±{share_sum_tolerance:g}), "
+            f"observado {total_share:.6f}.",
+            reason="entity_shares_sum_mismatch",
+            invariant="F0-I03",
+        )
+
+    desc_shares = sorted(shares, reverse=True)
+    hhi = round(sum(s * s for s in desc_shares), 6)
+    top_k_share = round(min(1.0, sum(desc_shares[:top_k])), 6)
+    return hhi, top_k_share
+
+
+def validate_regime_instrument(instrument: Any) -> EmpiricalRegimeInstrument:
+    """Valida em modo fail-closed o instrumento empírico declarado do regime econômico (POL-G2)."""
+    if not isinstance(instrument, EmpiricalRegimeInstrument):
+        raise PoliticalEconomyReportError(
+            "Relatório de regime econômico exige EmpiricalRegimeInstrument declarado válido.",
             reason="missing_regime_instrument",
             invariant="F0-I05",
         )
@@ -499,6 +635,17 @@ def validate_regime_instrument(instrument: Any) -> RegimeInstrument:
         "regime_instrument.source_uri",
         reason="invalid_regime_instrument",
     )
+    regime_norm = _require_non_empty_str(
+        instrument.economic_regime,
+        "regime_instrument.economic_regime",
+        reason="invalid_regime_instrument",
+    )
+    if regime_norm.upper() in POL_G1_FORBIDDEN_UNSEGMENTED_CODES:
+        raise PoliticalEconomyReportError(
+            f"economic_regime contém placeholder proibido: {instrument.economic_regime!r}.",
+            reason="invalid_regime_instrument",
+            invariant="F0-I05",
+        )
     _require_hex64(
         instrument.instrument_digest,
         "regime_instrument.instrument_digest",
@@ -511,7 +658,7 @@ def validate_regime_instrument(instrument: Any) -> RegimeInstrument:
         or not instrument.covered_dimensions
     ):
         raise PoliticalEconomyReportError(
-            "RegimeInstrument deve declarar covered_dimensions não vazio.",
+            "EmpiricalRegimeInstrument deve declarar covered_dimensions não vazio.",
             reason="incomplete_regime_instrument_dimensions",
             invariant="F0-I05",
         )
@@ -520,7 +667,7 @@ def validate_regime_instrument(instrument: Any) -> RegimeInstrument:
     if missing:
         missing_sorted = ", ".join(sorted(dim.value for dim in missing))
         raise PoliticalEconomyReportError(
-            f"RegimeInstrument omite dimensões obrigatórias do regime: {missing_sorted}.",
+            f"EmpiricalRegimeInstrument omite dimensões obrigatórias do regime: {missing_sorted}.",
             reason="incomplete_regime_instrument_dimensions",
             invariant="F0-I05",
         )
@@ -528,7 +675,7 @@ def validate_regime_instrument(instrument: Any) -> RegimeInstrument:
 
 
 def validate_concentration_metrics(metrics: Any) -> ConcentrationMetrics:
-    """Valida em modo fail-closed as métricas de concentração de mercado/compute/dados."""
+    """Valida em modo fail-closed as 4 dimensões POL-G1 (mercado, compute, dados e poder de barganha)."""
     if not isinstance(metrics, ConcentrationMetrics):
         raise PoliticalEconomyReportError(
             "Relatório de economia política exige ConcentrationMetrics válidas.",
@@ -539,9 +686,11 @@ def validate_concentration_metrics(metrics: Any) -> ConcentrationMetrics:
         "market_hhi",
         "compute_hhi",
         "data_hhi",
+        "bargaining_power_hhi",
         "top_k_market_share",
         "top_k_compute_share",
         "top_k_data_share",
+        "top_k_bargaining_power_share",
     ):
         _require_finite_float(
             getattr(metrics, field_name),
@@ -606,6 +755,7 @@ def validate_residual_claims(claims: Any) -> tuple[ResidualClaimRecord, ...]:
     seen_claim_ids: set[str] = set()
     validated: list[ResidualClaimRecord] = []
     total_share = 0.0
+    total_bps = 0
     for item in claims:
         if not isinstance(item, ResidualClaimRecord):
             raise PoliticalEconomyReportError(
@@ -648,6 +798,33 @@ def validate_residual_claims(claims: Any) -> tuple[ResidualClaimRecord, ...]:
             strict_min=True,
             reason="invalid_residual_claim_share",
         )
+        if item.share_bps is not None:
+            claim_bps = _require_int(
+                item.share_bps,
+                "residual_claims.share_bps",
+                min_value=1,
+                reason="invalid_residual_claim_share",
+            )
+            if claim_bps > POL_G1_BPS_MAX:
+                raise PoliticalEconomyReportError(
+                    f"residual_claims.share_bps fora do intervalo [1, {POL_G1_BPS_MAX}]: {claim_bps}.",
+                    reason="invalid_residual_claim_share",
+                    invariant="F0-I05",
+                )
+            if abs(share - (claim_bps / POL_G1_BPS_MAX)) > 1e-4:
+                raise PoliticalEconomyReportError(
+                    f"Inconsistência entre share_fraction ({share:.6f}) e share_bps ({claim_bps}).",
+                    reason="invalid_residual_claim_share",
+                    invariant="F0-I05",
+                )
+        else:
+            claim_bps = round(share * POL_G1_BPS_MAX)
+            if claim_bps < 1 or claim_bps > POL_G1_BPS_MAX:
+                raise PoliticalEconomyReportError(
+                    f"share_fraction ({share:.6f}) resulta em share_bps inválido ({claim_bps}).",
+                    reason="invalid_residual_claim_share",
+                    invariant="F0-I05",
+                )
         if (
             isinstance(item.governance_rights, (str, bytes))
             or not isinstance(item.governance_rights, Sequence)
@@ -671,12 +848,19 @@ def validate_residual_claims(claims: Any) -> tuple[ResidualClaimRecord, ...]:
             invariant="F0-I03",
         )
         total_share += share
+        total_bps += claim_bps
         validated.append(item)
 
-    if total_share > 1.0 + _SHARE_SUM_TOLERANCE:
+    if total_share > 1.0 + _SHARE_SUM_TOLERANCE or total_bps > POL_G1_BPS_MAX:
         raise PoliticalEconomyReportError(
-            f"Soma de share_fraction em residual_claims excede 1.0 ({total_share:.6f}).",
+            f"Soma de residual_claims excede {POL_G1_BPS_MAX} bps ({total_bps} bps / {total_share:.6f}).",
             reason="residual_claim_share_overflow",
+            invariant="F0-I05",
+        )
+    if total_bps != POL_G1_BPS_MAX:
+        raise PoliticalEconomyReportError(
+            f"Soma de residual_claims deve ser exatamente {POL_G1_BPS_MAX} bps (observado {total_bps} bps).",
+            reason="residual_claim_bps_sum_mismatch",
             invariant="F0-I05",
         )
     return tuple(validated)
@@ -725,8 +909,20 @@ def validate_political_economy_report(report: Any) -> PoliticalEconomyReport:
         )
 
     _require_non_empty_str(report.report_id, "report_id", reason="invalid_report_id")
-    _require_non_empty_str(report.region, "region", reason="invalid_region")
-    _require_non_empty_str(report.sector, "sector", reason="invalid_sector")
+    region_norm = _require_non_empty_str(report.region, "region", reason="invalid_region")
+    if region_norm.upper() in POL_G1_FORBIDDEN_UNSEGMENTED_CODES:
+        raise PoliticalEconomyReportError(
+            f"Região não segmentada ou proibida em POL-G1: {report.region!r}.",
+            reason="invalid_region",
+            invariant="F0-I05",
+        )
+    sector_norm = _require_non_empty_str(report.sector, "sector", reason="invalid_sector")
+    if sector_norm.upper() in POL_G1_FORBIDDEN_UNSEGMENTED_CODES:
+        raise PoliticalEconomyReportError(
+            f"Setor não segmentado ou proibido em POL-G1: {report.sector!r}.",
+            reason="invalid_sector",
+            invariant="F0-I05",
+        )
     _require_non_empty_str(report.regime_label, "regime_label", reason="invalid_regime_label")
 
     period_start = _require_int(
@@ -927,11 +1123,17 @@ def aggregate_political_economy_reports(
                 mean_market_hhi=round(sum(c.market_hhi for c in concentrations) / count, 6),
                 mean_compute_hhi=round(sum(c.compute_hhi for c in concentrations) / count, 6),
                 mean_data_hhi=round(sum(c.data_hhi for c in concentrations) / count, 6),
+                mean_bargaining_power_hhi=round(
+                    sum(c.bargaining_power_hhi for c in concentrations) / count, 6
+                ),
                 max_top_k_market_share=round(max(c.top_k_market_share for c in concentrations), 6),
                 max_top_k_compute_share=round(
                     max(c.top_k_compute_share for c in concentrations), 6
                 ),
                 max_top_k_data_share=round(max(c.top_k_data_share for c in concentrations), 6),
+                max_top_k_bargaining_power_share=round(
+                    max(c.top_k_bargaining_power_share for c in concentrations), 6
+                ),
                 mean_skill_atrophy_rate=round(sum(a.atrophy_rate for a in atrophies) / count, 6),
                 min_human_override_success_rate=round(
                     min(a.human_override_success_rate for a in atrophies), 6
@@ -1023,18 +1225,24 @@ __all__ = [
     "POLITICAL_ECONOMY_DIGEST_DOMAIN",
     "POLITICAL_ECONOMY_OBSERVATORY_VERSION",
     "POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION",
+    "POL_G1_BPS_MAX",
+    "POL_G1_FORBIDDEN_UNSEGMENTED_CODES",
+    "REQUIRED_CONCENTRATION_DIMENSIONS",
     "REQUIRED_REGIME_DIMENSIONS",
     "ConcentrationMetrics",
     "EconomicRegimeDimension",
+    "EmpiricalRegimeInstrument",
     "PoliticalEconomyAggregationReport",
     "PoliticalEconomyObservatory",
     "PoliticalEconomyReport",
     "PoliticalEconomyReportError",
+    "PowerConcentrationDimension",
     "RegimeInstrument",
     "RegionSectorAggregate",
     "ResidualClaimRecord",
     "SkillAtrophyMetrics",
     "aggregate_political_economy_reports",
+    "compute_hhi_from_shares",
     "validate_concentration_metrics",
     "validate_political_economy_report",
     "validate_regime_instrument",

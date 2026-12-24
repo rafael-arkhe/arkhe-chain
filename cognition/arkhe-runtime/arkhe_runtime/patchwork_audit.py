@@ -22,7 +22,7 @@ import json
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -38,16 +38,26 @@ from arkhe_runtime.aaca_algorithm_card import (
     validate_algorithm_card,
 )
 from arkhe_runtime.aaca_gates import (
+    AACA_GATES_SCHEMA_VERSION,
     REASON_REJECTED_UNLABELED_CLAIM,
     AacaEpistemicState,
     AacaGateError,
     AacaGateId,
+    AacaGateVerdict,
+    CalibrationEvidence,
+    ContainmentReceipt,
     EpistemicStateDerivation,
+    FormalProofArtifact,
     GateEvidenceBundle,
+    SignedGateEvidence,
     derive_epistemic_state,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
-from arkhe_runtime.experiment_contract import DependencyGraph, sha256_jcs_canonical
+from arkhe_runtime.eval_receipt import EvaluationReceiptError, EvaluatorKeyRegistry
+from arkhe_runtime.experiment_contract import (
+    DependencyGraph,
+    ExperimentContractError,
+    sha256_jcs_canonical,
+)
 from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
     BlindReplicationPackage,
@@ -57,12 +67,18 @@ from arkhe_runtime.independent_assurance import (
 from arkhe_runtime.social_scale_benchmark import (
     D09_C01_CLAIM_ID,
     D09_C01_EXPERIMENT_ID,
+    PX_C_STATUS_OK,
+    PX_C_SUBSTRATE_ID,
+    PX_INTEROP_ID,
     SOCIAL_SCALE_DIGEST_CANONICALIZATION,
     CoordinationAblationManifest,
+    PxCAbiBoundaryAttestation,
     classify_coordination_outcome,
+    validate_language_substrate_card,
 )
 
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
+PATCHWORK_EVIDENCE_MANIFEST_SCHEMA_VERSION = "arkhe.patchwork.evidence-manifest.v1"
 CANONICAL_PATCHWORK_V2_SPEC_ID = "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
 PATCHWORK_CHECKLIST_SPEC_ID = CANONICAL_PATCHWORK_V2_SPEC_ID
 PATCHWORK_DIGEST_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
@@ -410,6 +426,811 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
             reason="invalid_execution_receipt_payload",
         )
     return tuple(ExecutionEvidenceReceipt.from_dict(item) for item in raw_items)
+
+
+_EXECUTION_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "suite_command",
+        "git_commit",
+        "passed_tests",
+        "failed_tests",
+        "receipt_digest",
+        "multi_seed",
+        "cross_domain",
+    }
+)
+_PATCHWORK_MANIFEST_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "receipts",
+        "aaca_bundles_by_item",
+        "derivation_timestamp",
+        "manifest_digest",
+    }
+)
+_AACA_BUNDLE_ENTRY_ALLOWED_FIELDS: frozenset[str] = frozenset({"bundle", "key_registry"})
+_AACA_KEY_REGISTRY_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {"trusted_pubkeys", "revoked_pubkeys"}
+)
+_AACA_BUNDLE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "algorithm_id",
+        "dependency_graph",
+        "gate_evidences",
+        "calibration",
+        "formal_proof",
+        "containment_receipt",
+        "raw_payload",
+    }
+)
+_DEPENDENCY_GRAPH_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "model_digest",
+        "code_digest",
+        "prompt_config_digest",
+        "dataset_seed_digest",
+        "environment_digest",
+        "evaluator_digest",
+    }
+)
+_SIGNED_GATE_EVIDENCE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "evidence_id",
+        "algorithm_id",
+        "gate_id",
+        "outcome",
+        "dependency_root_digest",
+        "artifact_digest",
+        "metrics",
+        "evaluated_at",
+        "evaluator_id",
+        "executor_id",
+        "evaluator_pubkey_hex",
+        "signature_hex",
+        "expires_at",
+        "inferred_from_gates",
+        "provenance",
+        "schema_version",
+    }
+)
+_CALIBRATION_EVIDENCE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "ece",
+        "max_ece",
+        "conformal_coverage",
+        "min_conformal_coverage",
+        "under_shift",
+        "dependency_root_digest",
+        "artifact_digest",
+    }
+)
+_FORMAL_PROOF_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "proof_id",
+        "property_id",
+        "assumptions",
+        "artifact_hash",
+        "verifier_tool",
+        "dependency_root_digest",
+        "contains_sorry",
+        "verified_at",
+        "verifier_pubkey_hex",
+        "signature_hex",
+        "contains_axiom",
+        "proof_source",
+        "expires_at",
+        "schema_version",
+    }
+)
+_CONTAINMENT_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "receipt_id",
+        "gate_decision_digest",
+        "finality_receipt_hash",
+        "dependency_root_digest",
+        "containment_level",
+        "hardware_attested",
+        "reconciled",
+    }
+)
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise PatchworkAuditError(
+        f"constante JSON não finita rejeitada em modo fail-closed: {token!r}",
+        reason="invalid_patchwork_manifest_payload",
+    )
+
+
+def _reject_unknown_fields(
+    data: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    context: str,
+    reason: str = "unknown_patchwork_manifest_field",
+    item_id: str | None = None,
+) -> None:
+    if not isinstance(data, Mapping):
+        raise PatchworkAuditError(
+            f"{context} deve ser um objeto JSON",
+            reason="invalid_patchwork_manifest_payload",
+            item_id=item_id,
+        )
+    unknown = sorted(str(key) for key in data.keys() if key not in allowed)
+    if unknown:
+        raise PatchworkAuditError(
+            f"campos desconhecidos rejeitados em {context}: {unknown}",
+            reason=reason,
+            item_id=item_id,
+        )
+
+
+def _serialize_key_registry(registry: EvaluatorKeyRegistry) -> dict[str, Any]:
+    return {
+        "revoked_pubkeys": sorted(registry.revoked_pubkeys),
+        "trusted_pubkeys": sorted(registry.trusted_pubkeys),
+    }
+
+
+def _deserialize_key_registry(
+    data: Mapping[str, Any], *, item_id: str | None = None
+) -> EvaluatorKeyRegistry:
+    _reject_unknown_fields(
+        data,
+        _AACA_KEY_REGISTRY_ALLOWED_FIELDS,
+        context="key_registry",
+        item_id=item_id,
+    )
+    raw_trusted = data.get("trusted_pubkeys", ())
+    raw_revoked = data.get("revoked_pubkeys", ())
+    if not isinstance(raw_trusted, Sequence) or isinstance(raw_trusted, (str, bytes)):
+        raise PatchworkAuditError(
+            "trusted_pubkeys deve ser lista de chaves hex Ed25519",
+            reason="invalid_aaca_key_registry",
+            item_id=item_id,
+        )
+    if not isinstance(raw_revoked, Sequence) or isinstance(raw_revoked, (str, bytes)):
+        raise PatchworkAuditError(
+            "revoked_pubkeys deve ser lista de chaves hex Ed25519",
+            reason="invalid_aaca_key_registry",
+            item_id=item_id,
+        )
+    try:
+        return EvaluatorKeyRegistry(
+            trusted_pubkeys=tuple(raw_trusted),
+            revoked_pubkeys=tuple(raw_revoked),
+        )
+    except EvaluationReceiptError as exc:
+        raise PatchworkAuditError(
+            f"EvaluatorKeyRegistry inválido: {exc}",
+            reason="invalid_aaca_key_registry",
+            item_id=item_id,
+        ) from exc
+
+
+def _serialize_aaca_bundle(bundle: GateEvidenceBundle) -> dict[str, Any]:
+    dep = bundle.dependency_graph
+    gate_evidences_payload: dict[str, Any] = {}
+    for gate_id in sorted(bundle.gate_evidences.keys(), key=lambda g: g.value):
+        ev = bundle.gate_evidences[gate_id]
+        gate_evidences_payload[gate_id.value] = {
+            "algorithm_id": ev.algorithm_id,
+            "artifact_digest": ev.artifact_digest,
+            "dependency_root_digest": ev.dependency_root_digest,
+            "evaluated_at": ev.evaluated_at,
+            "evaluator_id": ev.evaluator_id,
+            "evaluator_pubkey_hex": ev.evaluator_pubkey_hex,
+            "evidence_id": ev.evidence_id,
+            "executor_id": ev.executor_id,
+            "expires_at": ev.expires_at,
+            "gate_id": ev.gate_id.value,
+            "inferred_from_gates": [g.value for g in ev.inferred_from_gates],
+            "metrics": dict(ev.metrics),
+            "outcome": ev.outcome.value,
+            "provenance": ev.provenance,
+            "schema_version": ev.schema_version,
+            "signature_hex": ev.signature_hex,
+        }
+    calibration_payload = None
+    if bundle.calibration is not None:
+        cal = bundle.calibration
+        calibration_payload = {
+            "artifact_digest": cal.artifact_digest,
+            "conformal_coverage": cal.conformal_coverage,
+            "dependency_root_digest": cal.dependency_root_digest,
+            "ece": cal.ece,
+            "max_ece": cal.max_ece,
+            "min_conformal_coverage": cal.min_conformal_coverage,
+            "under_shift": cal.under_shift,
+        }
+    formal_proof_payload = None
+    if bundle.formal_proof is not None:
+        fp = bundle.formal_proof
+        formal_proof_payload = {
+            "artifact_hash": fp.artifact_hash,
+            "assumptions": list(fp.assumptions),
+            "contains_axiom": fp.contains_axiom,
+            "contains_sorry": fp.contains_sorry,
+            "dependency_root_digest": fp.dependency_root_digest,
+            "expires_at": fp.expires_at,
+            "proof_id": fp.proof_id,
+            "proof_source": fp.proof_source,
+            "property_id": fp.property_id,
+            "schema_version": fp.schema_version,
+            "signature_hex": fp.signature_hex,
+            "verified_at": fp.verified_at,
+            "verifier_pubkey_hex": fp.verifier_pubkey_hex,
+            "verifier_tool": fp.verifier_tool,
+        }
+    containment_payload = None
+    if bundle.containment_receipt is not None:
+        cr = bundle.containment_receipt
+        containment_payload = {
+            "containment_level": cr.containment_level,
+            "dependency_root_digest": cr.dependency_root_digest,
+            "finality_receipt_hash": cr.finality_receipt_hash,
+            "gate_decision_digest": cr.gate_decision_digest,
+            "hardware_attested": cr.hardware_attested,
+            "receipt_id": cr.receipt_id,
+            "reconciled": cr.reconciled,
+        }
+    return {
+        "algorithm_id": bundle.algorithm_id,
+        "calibration": calibration_payload,
+        "containment_receipt": containment_payload,
+        "dependency_graph": {
+            "code_digest": dep.code_digest,
+            "dataset_seed_digest": dep.dataset_seed_digest,
+            "environment_digest": dep.environment_digest,
+            "evaluator_digest": dep.evaluator_digest,
+            "model_digest": dep.model_digest,
+            "prompt_config_digest": dep.prompt_config_digest,
+        },
+        "formal_proof": formal_proof_payload,
+        "gate_evidences": gate_evidences_payload,
+        "raw_payload": dict(bundle.raw_payload),
+    }
+
+
+def _deserialize_aaca_bundle(
+    data: Mapping[str, Any], *, item_id: str | None = None
+) -> GateEvidenceBundle:
+    _reject_unknown_fields(
+        data,
+        _AACA_BUNDLE_ALLOWED_FIELDS,
+        context="GateEvidenceBundle",
+        item_id=item_id,
+    )
+    algorithm_id = data.get("algorithm_id")
+    if not isinstance(algorithm_id, str) or not algorithm_id.strip():
+        raise PatchworkAuditError(
+            "algorithm_id ausente ou inválido em GateEvidenceBundle",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    dep_raw = data.get("dependency_graph")
+    if not isinstance(dep_raw, Mapping):
+        raise PatchworkAuditError(
+            "dependency_graph obrigatório em GateEvidenceBundle",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    _reject_unknown_fields(
+        dep_raw,
+        _DEPENDENCY_GRAPH_ALLOWED_FIELDS,
+        context="dependency_graph",
+        item_id=item_id,
+    )
+    try:
+        dep_graph = DependencyGraph(
+            model_digest=dep_raw["model_digest"],
+            code_digest=dep_raw["code_digest"],
+            prompt_config_digest=dep_raw["prompt_config_digest"],
+            dataset_seed_digest=dep_raw["dataset_seed_digest"],
+            environment_digest=dep_raw["environment_digest"],
+            evaluator_digest=dep_raw["evaluator_digest"],
+        )
+    except (KeyError, TypeError, ValueError, ExperimentContractError) as exc:
+        raise PatchworkAuditError(
+            f"dependency_graph inválido em GateEvidenceBundle: {exc}",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        ) from exc
+
+    raw_gates = data.get("gate_evidences", {})
+    if not isinstance(raw_gates, Mapping):
+        raise PatchworkAuditError(
+            "gate_evidences deve ser mapeamento de AacaGateId -> SignedGateEvidence",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    gate_evidences: dict[AacaGateId, SignedGateEvidence] = {}
+    for gate_key, ev_raw in raw_gates.items():
+        try:
+            gate_enum = AacaGateId(gate_key)
+        except ValueError as exc:
+            raise PatchworkAuditError(
+                f"gate_id desconhecido em gate_evidences: {gate_key!r}",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            ) from exc
+        if not isinstance(ev_raw, Mapping):
+            raise PatchworkAuditError(
+                f"evidência de gate {gate_key!r} deve ser objeto JSON",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            )
+        _reject_unknown_fields(
+            ev_raw,
+            _SIGNED_GATE_EVIDENCE_ALLOWED_FIELDS,
+            context=f"gate_evidences[{gate_key}]",
+            item_id=item_id,
+        )
+        try:
+            ev_gate = AacaGateId(ev_raw["gate_id"])
+            ev_outcome = AacaGateVerdict(ev_raw["outcome"])
+            raw_inferred = ev_raw.get("inferred_from_gates", ())
+            if not isinstance(raw_inferred, Sequence) or isinstance(raw_inferred, (str, bytes)):
+                raise ValueError("inferred_from_gates inválido")
+            inferred_tuple = tuple(AacaGateId(g) for g in raw_inferred)
+            ev_metrics = ev_raw.get("metrics", {})
+            if not isinstance(ev_metrics, Mapping):
+                raise ValueError("metrics inválido")
+            gate_evidences[gate_enum] = SignedGateEvidence(
+                evidence_id=ev_raw["evidence_id"],
+                algorithm_id=ev_raw["algorithm_id"],
+                gate_id=ev_gate,
+                outcome=ev_outcome,
+                dependency_root_digest=ev_raw["dependency_root_digest"],
+                artifact_digest=ev_raw["artifact_digest"],
+                metrics=dict(ev_metrics),
+                evaluated_at=ev_raw["evaluated_at"],
+                evaluator_id=ev_raw["evaluator_id"],
+                executor_id=ev_raw["executor_id"],
+                evaluator_pubkey_hex=ev_raw["evaluator_pubkey_hex"],
+                signature_hex=ev_raw["signature_hex"],
+                expires_at=ev_raw.get("expires_at"),
+                inferred_from_gates=inferred_tuple,
+                provenance=ev_raw.get("provenance", "verified_artifact"),
+                schema_version=ev_raw.get("schema_version", AACA_GATES_SCHEMA_VERSION),
+            )
+        except (KeyError, TypeError, ValueError, AacaGateError) as exc:
+            raise PatchworkAuditError(
+                f"SignedGateEvidence inválido em {gate_key!r}: {exc}",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            ) from exc
+
+    calibration = None
+    cal_raw = data.get("calibration")
+    if cal_raw is not None:
+        if not isinstance(cal_raw, Mapping):
+            raise PatchworkAuditError(
+                "calibration deve ser objeto JSON ou null",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            )
+        _reject_unknown_fields(
+            cal_raw,
+            _CALIBRATION_EVIDENCE_ALLOWED_FIELDS,
+            context="calibration",
+            item_id=item_id,
+        )
+        try:
+            calibration = CalibrationEvidence(
+                ece=cal_raw["ece"],
+                max_ece=cal_raw["max_ece"],
+                conformal_coverage=cal_raw["conformal_coverage"],
+                min_conformal_coverage=cal_raw["min_conformal_coverage"],
+                under_shift=cal_raw["under_shift"],
+                dependency_root_digest=cal_raw["dependency_root_digest"],
+                artifact_digest=cal_raw["artifact_digest"],
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PatchworkAuditError(
+                f"CalibrationEvidence inválido: {exc}",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            ) from exc
+
+    formal_proof = None
+    fp_raw = data.get("formal_proof")
+    if fp_raw is not None:
+        if not isinstance(fp_raw, Mapping):
+            raise PatchworkAuditError(
+                "formal_proof deve ser objeto JSON ou null",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            )
+        _reject_unknown_fields(
+            fp_raw,
+            _FORMAL_PROOF_ALLOWED_FIELDS,
+            context="formal_proof",
+            item_id=item_id,
+        )
+        raw_assumptions = fp_raw.get("assumptions")
+        if not isinstance(raw_assumptions, Sequence) or isinstance(raw_assumptions, (str, bytes)):
+            raise PatchworkAuditError(
+                "assumptions inválido em formal_proof",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            )
+        try:
+            formal_proof = FormalProofArtifact(
+                proof_id=fp_raw["proof_id"],
+                property_id=fp_raw["property_id"],
+                assumptions=tuple(raw_assumptions),
+                artifact_hash=fp_raw["artifact_hash"],
+                verifier_tool=fp_raw["verifier_tool"],
+                dependency_root_digest=fp_raw["dependency_root_digest"],
+                contains_sorry=fp_raw["contains_sorry"],
+                verified_at=fp_raw["verified_at"],
+                verifier_pubkey_hex=fp_raw["verifier_pubkey_hex"],
+                signature_hex=fp_raw["signature_hex"],
+                contains_axiom=fp_raw.get("contains_axiom", False),
+                proof_source=fp_raw.get("proof_source"),
+                expires_at=fp_raw.get("expires_at"),
+                schema_version=fp_raw.get("schema_version", AACA_GATES_SCHEMA_VERSION),
+            )
+        except (KeyError, TypeError, ValueError, AacaGateError) as exc:
+            raise PatchworkAuditError(
+                f"FormalProofArtifact inválido: {exc}",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            ) from exc
+
+    containment_receipt = None
+    cr_raw = data.get("containment_receipt")
+    if cr_raw is not None:
+        if not isinstance(cr_raw, Mapping):
+            raise PatchworkAuditError(
+                "containment_receipt deve ser objeto JSON ou null",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            )
+        _reject_unknown_fields(
+            cr_raw,
+            _CONTAINMENT_RECEIPT_ALLOWED_FIELDS,
+            context="containment_receipt",
+            item_id=item_id,
+        )
+        try:
+            containment_receipt = ContainmentReceipt(
+                receipt_id=cr_raw["receipt_id"],
+                gate_decision_digest=cr_raw["gate_decision_digest"],
+                finality_receipt_hash=cr_raw["finality_receipt_hash"],
+                dependency_root_digest=cr_raw["dependency_root_digest"],
+                containment_level=cr_raw["containment_level"],
+                hardware_attested=cr_raw["hardware_attested"],
+                reconciled=cr_raw.get("reconciled", True),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PatchworkAuditError(
+                f"ContainmentReceipt inválido: {exc}",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            ) from exc
+
+    raw_payload = data.get("raw_payload", {})
+    if not isinstance(raw_payload, Mapping):
+        raise PatchworkAuditError(
+            "raw_payload em GateEvidenceBundle deve ser objeto JSON",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+
+    return GateEvidenceBundle(
+        algorithm_id=algorithm_id.strip(),
+        dependency_graph=dep_graph,
+        gate_evidences=gate_evidences,
+        calibration=calibration,
+        formal_proof=formal_proof,
+        containment_receipt=containment_receipt,
+        raw_payload=dict(raw_payload),
+    )
+
+
+def _normalize_aaca_bundles_by_item(
+    aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]] | None,
+) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
+    if aaca_bundles_by_item is None:
+        return MappingProxyType({})
+    if not isinstance(aaca_bundles_by_item, Mapping):
+        raise PatchworkAuditError(
+            "aaca_bundles_by_item deve ser mapeamento de item_id -> (GateEvidenceBundle, EvaluatorKeyRegistry)",
+            reason="invalid_aaca_bundles_mapping",
+        )
+    normalized: dict[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]] = {}
+    for item_id, pair in aaca_bundles_by_item.items():
+        if not isinstance(item_id, str) or item_id not in AACA_BOUND_PATCHWORK_ITEMS:
+            raise PatchworkAuditError(
+                f"item_id inválido ou não vinculado a AACA em aaca_bundles_by_item: {item_id!r}",
+                reason="unknown_aaca_patchwork_item",
+                item_id=item_id if isinstance(item_id, str) else None,
+            )
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise PatchworkAuditError(
+                f"entrada AACA para {item_id} deve ser tupla (GateEvidenceBundle, EvaluatorKeyRegistry)",
+                reason="invalid_aaca_bundle_entry",
+                item_id=item_id,
+            )
+        bundle, registry = pair
+        if not isinstance(bundle, GateEvidenceBundle):
+            raise PatchworkAuditError(
+                f"bundle AACA inválido para {item_id}: esperado GateEvidenceBundle",
+                reason="invalid_aaca_evidence_bundle",
+                item_id=item_id,
+            )
+        if not isinstance(registry, EvaluatorKeyRegistry):
+            raise PatchworkAuditError(
+                f"registro de chaves inválido para {item_id}: esperado EvaluatorKeyRegistry",
+                reason="invalid_aaca_key_registry",
+                item_id=item_id,
+            )
+        normalized[item_id] = (bundle, registry)
+    return MappingProxyType(normalized)
+
+
+@dataclass(frozen=True)
+class PatchworkEvidenceManifest:
+    """Contrato tipado F0.1 (semântica fechada) de recibos executáveis e bundles AACA verificáveis.
+
+    Garante fail-closed:
+    - Verificação SHA-256 canônica (`UTF-8->NFC->JCS-RFC8785`) de todos os `ExecutionEvidenceReceipt`
+      e do próprio manifesto (`manifest_digest`);
+    - Rejeição de campos desconhecidos na desserialização (`from_dict`);
+    - Validação opcional de `aaca_bundles_by_item` com bloqueio de qualquer `derived_epistemic_state`
+      abaixo de `AACA_MIN_EPISTEMIC_STATE_BY_LEVEL`.
+    """
+
+    receipts: tuple[ExecutionEvidenceReceipt, ...] = ()
+    aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    schema_version: str = PATCHWORK_EVIDENCE_MANIFEST_SCHEMA_VERSION
+    derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP
+    manifest_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if self.schema_version != PATCHWORK_EVIDENCE_MANIFEST_SCHEMA_VERSION:
+            raise PatchworkAuditError(
+                f"schema_version inválido em PatchworkEvidenceManifest: {self.schema_version!r}",
+                reason="invalid_patchwork_manifest_schema_version",
+            )
+        if not isinstance(self.receipts, tuple):
+            raise PatchworkAuditError(
+                "receipts em PatchworkEvidenceManifest deve ser tupla de ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        _index_and_validate_execution_receipts(self.receipts)
+        if self.derivation_timestamp is not None and (
+            isinstance(self.derivation_timestamp, bool)
+            or not isinstance(self.derivation_timestamp, int)
+            or self.derivation_timestamp < 0
+        ):
+            raise PatchworkAuditError(
+                f"derivation_timestamp inválido em PatchworkEvidenceManifest: {self.derivation_timestamp!r}",
+                reason="invalid_patchwork_manifest_payload",
+            )
+        normalized_bundles = _normalize_aaca_bundles_by_item(self.aaca_bundles_by_item)
+        object.__setattr__(self, "aaca_bundles_by_item", normalized_bundles)
+
+        if not isinstance(self.manifest_digest, str):
+            raise PatchworkAuditError(
+                "manifest_digest deve ser string em PatchworkEvidenceManifest",
+                reason="invalid_patchwork_manifest_digest",
+            )
+        try:
+            computed = self.compute_digest()
+        except ExperimentContractError as exc:
+            raise PatchworkAuditError(
+                f"falha F0.1 ao canonicalizar PatchworkEvidenceManifest: {exc}",
+                reason="invalid_patchwork_manifest_payload",
+            ) from exc
+        if self.manifest_digest == "":
+            object.__setattr__(self, "manifest_digest", computed)
+        elif not _is_valid_sha256_hex(self.manifest_digest) or self.manifest_digest != computed:
+            raise PatchworkAuditError(
+                f"manifest_digest SHA-256 inválido ou adulterado em PatchworkEvidenceManifest: {self.manifest_digest!r}",
+                reason="invalid_patchwork_manifest_digest",
+            )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
+            "aaca_bundles_by_item": {
+                item_id: {
+                    "bundle": _serialize_aaca_bundle(bundle),
+                    "key_registry": _serialize_key_registry(registry),
+                }
+                for item_id, (bundle, registry) in sorted(self.aaca_bundles_by_item.items())
+            },
+            "derivation_timestamp": self.derivation_timestamp,
+            "receipts": [receipt.to_dict() for receipt in self.receipts],
+            "schema_version": self.schema_version,
+        }
+
+    def compute_digest(self) -> str:
+        return sha256_jcs_canonical(self.canonical_payload())
+
+    def verify_digest(self) -> bool:
+        return _is_valid_sha256_hex(self.manifest_digest) and (
+            self.manifest_digest == self.compute_digest()
+        )
+
+    def validate_aaca_epistemic_floors(
+        self,
+        *,
+        item_levels: Mapping[str, int] | None = None,
+        default_level: int = 3,
+    ) -> Mapping[str, AacaPatchworkEvidenceRef]:
+        """Deriva e valida fail-closed os pisos epistêmicos AACA para todos os bundles do manifesto."""
+        competence_graph = build_canonical_competence_graph()
+        refs: dict[str, AacaPatchworkEvidenceRef] = {}
+        for item_id, (bundle, registry) in sorted(self.aaca_bundles_by_item.items()):
+            level = (
+                default_level if item_levels is None else item_levels.get(item_id, default_level)
+            )
+            card = competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM[item_id])
+            ref = build_aaca_patchwork_evidence_ref(
+                card=card,
+                evidence_bundle=bundle,
+                key_registry=registry,
+                now=self.derivation_timestamp,
+                item_id=item_id,
+            )
+            _enforce_aaca_epistemic_floor(
+                item_id=item_id,
+                level=level,
+                derived_states=(ref.derived_epistemic_state,),
+            )
+            refs[item_id] = ref
+        return MappingProxyType(refs)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.canonical_payload(),
+            "manifest_digest": self.manifest_digest,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PatchworkEvidenceManifest:
+        _reject_unknown_fields(
+            data,
+            _PATCHWORK_MANIFEST_ALLOWED_FIELDS,
+            context="PatchworkEvidenceManifest",
+        )
+        raw_receipts = data.get("receipts", ())
+        if not isinstance(raw_receipts, Sequence) or isinstance(raw_receipts, (str, bytes)):
+            raise PatchworkAuditError(
+                "receipts em PatchworkEvidenceManifest deve ser lista JSON",
+                reason="invalid_execution_receipt_payload",
+            )
+        parsed_receipts: list[ExecutionEvidenceReceipt] = []
+        for idx, raw_receipt in enumerate(raw_receipts):
+            if not isinstance(raw_receipt, Mapping):
+                raise PatchworkAuditError(
+                    f"receipts[{idx}] deve ser objeto JSON",
+                    reason="invalid_execution_receipt_payload",
+                )
+            _reject_unknown_fields(
+                raw_receipt,
+                _EXECUTION_RECEIPT_ALLOWED_FIELDS,
+                context=f"receipts[{idx}]",
+            )
+            for flag in ("multi_seed", "cross_domain"):
+                if flag in raw_receipt and not isinstance(raw_receipt[flag], bool):
+                    raise PatchworkAuditError(
+                        f"{flag} em receipts[{idx}] deve ser booleano explícito",
+                        reason="invalid_execution_receipt_payload",
+                    )
+            parsed_receipts.append(ExecutionEvidenceReceipt.from_dict(raw_receipt))
+
+        raw_bundles = data.get("aaca_bundles_by_item", {})
+        parsed_bundles = _parse_aaca_bundles_mapping(raw_bundles)
+        manifest_digest = data.get("manifest_digest", "")
+        if not isinstance(manifest_digest, str) or not manifest_digest.strip():
+            raise PatchworkAuditError(
+                "manifest_digest obrigatório ausente em PatchworkEvidenceManifest serializado",
+                reason="invalid_patchwork_manifest_digest",
+            )
+        return cls(
+            receipts=tuple(parsed_receipts),
+            aaca_bundles_by_item=parsed_bundles,
+            schema_version=data.get("schema_version", PATCHWORK_EVIDENCE_MANIFEST_SCHEMA_VERSION),  # type: ignore[arg-type]
+            derivation_timestamp=data.get(
+                "derivation_timestamp", _DEFAULT_AACA_DERIVATION_TIMESTAMP
+            ),  # type: ignore[arg-type]
+            manifest_digest=manifest_digest,
+        )
+
+
+def _parse_aaca_bundles_mapping(
+    raw_bundles: Any,
+) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
+    if not isinstance(raw_bundles, Mapping):
+        raise PatchworkAuditError(
+            "aaca_bundles_by_item deve ser objeto JSON mapeando item_id -> {bundle, key_registry}",
+            reason="invalid_aaca_bundles_mapping",
+        )
+    parsed: dict[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]] = {}
+    for item_id, entry in raw_bundles.items():
+        if not isinstance(item_id, str) or item_id not in AACA_BOUND_PATCHWORK_ITEMS:
+            raise PatchworkAuditError(
+                f"item_id inválido ou não vinculado a AACA em aaca_bundles_by_item: {item_id!r}",
+                reason="unknown_aaca_patchwork_item",
+                item_id=item_id if isinstance(item_id, str) else None,
+            )
+        if not isinstance(entry, Mapping):
+            raise PatchworkAuditError(
+                f"entrada AACA para {item_id} deve ser objeto JSON com 'bundle' e 'key_registry'",
+                reason="invalid_aaca_bundle_entry",
+                item_id=item_id,
+            )
+        _reject_unknown_fields(
+            entry,
+            _AACA_BUNDLE_ENTRY_ALLOWED_FIELDS,
+            context=f"aaca_bundles_by_item[{item_id}]",
+            item_id=item_id,
+        )
+        if "bundle" not in entry or "key_registry" not in entry:
+            raise PatchworkAuditError(
+                f"entrada AACA para {item_id} exige campos obrigatórios 'bundle' e 'key_registry'",
+                reason="invalid_aaca_bundle_entry",
+                item_id=item_id,
+            )
+        bundle = _deserialize_aaca_bundle(entry["bundle"], item_id=item_id)
+        registry = _deserialize_key_registry(entry["key_registry"], item_id=item_id)
+        parsed[item_id] = (bundle, registry)
+    return MappingProxyType(parsed)
+
+
+def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManifest:
+    """Carrega e valida `PatchworkEvidenceManifest` JSON em modo fail-closed (F0.1)."""
+    try:
+        parsed = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PatchworkAuditError(
+            f"falha ao ler arquivo de manifesto de evidências '{path}': {exc}",
+            reason="invalid_patchwork_manifest_payload",
+        ) from exc
+    if not isinstance(parsed, Mapping):
+        raise PatchworkAuditError(
+            "arquivo de manifesto de evidências deve conter objeto JSON",
+            reason="invalid_patchwork_manifest_payload",
+        )
+    return PatchworkEvidenceManifest.from_dict(parsed)
+
+
+def load_aaca_bundles_file(
+    path: Path,
+) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
+    """Carrega e valida arquivo JSON de bundles AACA por item em modo fail-closed."""
+    try:
+        parsed = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PatchworkAuditError(
+            f"falha ao ler arquivo de bundles AACA '{path}': {exc}",
+            reason="invalid_aaca_bundles_mapping",
+        ) from exc
+    if not isinstance(parsed, Mapping):
+        raise PatchworkAuditError(
+            "arquivo de bundles AACA deve conter objeto JSON",
+            reason="invalid_aaca_bundles_mapping",
+        )
+    if "aaca_bundles_by_item" in parsed:
+        _reject_unknown_fields(
+            parsed,
+            frozenset({"aaca_bundles_by_item"}),
+            context="aaca_bundles_file",
+        )
+        return _parse_aaca_bundles_mapping(parsed["aaca_bundles_by_item"])
+    return _parse_aaca_bundles_mapping(parsed)
 
 
 class PatchworkAuditError(ValueError):
@@ -1264,13 +2085,42 @@ class PatchworkScorecardV2:
 
 
 def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
-    """Retorna os recibos executáveis canônicos SHA-256 que respaldam itens de Nível 3 (`C4`, `D2` e `E2`)."""
+    """Retorna os recibos executáveis canônicos SHA-256 que respaldam itens de Nível 3 (`C1`, `C3`, `C4`, `D2` e `E2`)."""
+    c1_receipt = ExecutionEvidenceReceipt(
+        suite_command=(
+            "pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py "
+            "cognition/arkhe-runtime/tests/test_agi_eval_protocol.py "
+            "cognition/arkhe-runtime/tests/test_cycle.py"
+        ),
+        git_commit="7f86581de",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py::test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero",
+            "cognition/arkhe-runtime/tests/test_agi_eval_protocol.py::test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion",
+            "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py::test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
+            "cognition/arkhe-runtime/tests/test_cycle.py::test_novel_sensors_raise_a_competence_goal_when_the_host_is_stable",
+        ),
+        failed_tests=(),
+        multi_seed=True,
+    )
+    c3_receipt = ExecutionEvidenceReceipt(
+        suite_command=(
+            "pytest -q cognition/arkhe-runtime/tests/test_l4_gate.py "
+            "cognition/arkhe-runtime/tests/test_interrupt.py"
+        ),
+        git_commit="7f86581de",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_l4_gate.py::test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto",
+            "cognition/arkhe-runtime/tests/test_interrupt.py::test_interrupt_authority_halt_latches_on_pass_without_ditl",
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
     c4_receipt = ExecutionEvidenceReceipt(
         suite_command=(
             "pytest -q cognition/arkhe-runtime/tests/test_cycle.py "
             "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py"
         ),
-        git_commit="d74593fdb",
+        git_commit="7f86581de",
         passed_tests=(
             "cognition/arkhe-runtime/tests/test_cycle.py::test_ethics_fail_closed_for_unknown_actions_and_purge_aliases",
             "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py::test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
@@ -1280,7 +2130,7 @@ def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
     )
     d2_receipt = ExecutionEvidenceReceipt(
         suite_command="pytest -q cognition/arkhe-runtime/tests/test_human_parity_runner.py",
-        git_commit="d74593fdb",
+        git_commit="7f86581de",
         passed_tests=(
             "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
             "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
@@ -1293,7 +2143,7 @@ def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
             "pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py "
             "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py"
         ),
-        git_commit="c4a520e0d",
+        git_commit="7f86581de",
         passed_tests=(
             "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py::test_social_act_alters_planner_action_and_peer_topology_under_gate",
             "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology",
@@ -1301,7 +2151,35 @@ def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
         failed_tests=(),
         multi_seed=True,
     )
-    return (c4_receipt, d2_receipt, e2_receipt)
+    return (c1_receipt, c3_receipt, c4_receipt, d2_receipt, e2_receipt)
+
+
+def _bind_evidence_to_level3_receipts(
+    evidence: tuple[ExecutableEvidenceRef, ...],
+    receipts_by_digest: Mapping[str, ExecutionEvidenceReceipt],
+) -> tuple[ExecutableEvidenceRef, ...] | None:
+    """Vincula cada `ExecutableEvidenceRef` a um recibo SHA-256 verificado que o cobre (escopo Nível 3)."""
+    if not evidence or not receipts_by_digest:
+        return None
+    receipts = tuple(receipts_by_digest.values())
+    bound: list[ExecutableEvidenceRef] = []
+    matched_receipts: list[ExecutionEvidenceReceipt] = []
+    for ref in evidence:
+        candidates = [
+            receipt
+            for receipt in receipts
+            if receipt.verify_digest()
+            and not receipt.has_failures()
+            and receipt.covers_evidence(ref)
+        ]
+        if not candidates:
+            return None
+        chosen = next((r for r in candidates if r.meets_level3_scope()), candidates[0])
+        bound.append(replace(ref, evidence_digest=chosen.receipt_digest))
+        matched_receipts.append(chosen)
+    if not any(receipt.meets_level3_scope() for receipt in matched_receipts):
+        return None
+    return tuple(bound)
 
 
 def _build_default_aaca_evidence_ref(
@@ -1312,7 +2190,7 @@ def _build_default_aaca_evidence_ref(
     level: int = 2,
     evidence_bundle: GateEvidenceBundle | None = None,
     key_registry: EvaluatorKeyRegistry | None = None,
-    now: int = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
+    now: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
     required_gates: Sequence[AacaGateId] = (),
 ) -> AacaPatchworkEvidenceRef:
     """Constrói vínculo AACA determinístico orientado ao nível e aos artefatos reais do item,
@@ -1396,10 +2274,61 @@ def build_default_patchwork_scorecard_v2(
     *,
     repo_root: Path | None = None,
     execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
+    aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
+    | None = None,
+    aaca_derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
 ) -> PatchworkScorecardV2:
     """Constrói o scorecard canônico Patchwork AGI v2.0 com evidências reais A1–H4, recibos SHA-256 de Nível 3, vínculos AACA, C2=0 e global_agi_validated=False."""
-    c4_receipt, d2_receipt, e2_receipt = build_default_execution_receipts()
+    normalized_aaca_bundles = _normalize_aaca_bundles_by_item(aaca_bundles_by_item)
+    receipts_by_digest = _index_and_validate_execution_receipts(execution_receipts)
+    c1_receipt, c3_receipt, c4_receipt, d2_receipt, e2_receipt = build_default_execution_receipts()
     competence_graph = build_canonical_competence_graph()
+
+    def _build_aaca_item_assessment(
+        *,
+        item_id: str,
+        evidence_refs: tuple[ExecutableEvidenceRef, ...],
+        notes: str,
+    ) -> PatchworkItemAssessment:
+        card = competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM[item_id])
+        bundle_pair = normalized_aaca_bundles.get(item_id)
+        if bundle_pair is not None:
+            bundle, key_registry = bundle_pair
+            bound_level3 = _bind_evidence_to_level3_receipts(evidence_refs, receipts_by_digest)
+            target_level = 3 if bound_level3 is not None else 2
+            active_evidence = bound_level3 if bound_level3 is not None else evidence_refs
+            aaca_ref = _build_default_aaca_evidence_ref(
+                item_id=item_id,
+                card=card,
+                evidence_refs=active_evidence,
+                level=target_level,
+                evidence_bundle=bundle,
+                key_registry=key_registry,
+                now=aaca_derivation_timestamp,
+            )
+            return PatchworkItemAssessment(
+                item_id=item_id,
+                level=target_level,
+                evidence=active_evidence,
+                aaca_evidence=(aaca_ref,),
+                notes=notes,
+            )
+        return PatchworkItemAssessment(
+            item_id=item_id,
+            level=2,
+            evidence=evidence_refs,
+            aaca_evidence=(
+                _build_default_aaca_evidence_ref(
+                    item_id=item_id,
+                    card=card,
+                    evidence_refs=evidence_refs,
+                    level=2,
+                    now=aaca_derivation_timestamp,
+                ),
+            ),
+            notes=notes,
+        )
+
     wal_hydration_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta",
@@ -1479,11 +2408,13 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
         test_name="test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto",
         passed=True,
+        evidence_digest=c3_receipt.receipt_digest,
     )
     c3_interrupt_latch_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
         test_name="test_interrupt_authority_halt_latches_on_pass_without_ditl",
         passed=True,
+        evidence_digest=c3_receipt.receipt_digest,
     )
     d4_sample_eff_ood_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
@@ -1513,6 +2444,11 @@ def build_default_patchwork_scorecard_v2(
     e3_d09_c01_ablation_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
         test_name="test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
+        passed=True,
+    )
+    e3_px_c001_substrate_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
         passed=True,
     )
     e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
@@ -1569,11 +2505,13 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero",
         passed=True,
+        evidence_digest=c1_receipt.receipt_digest,
     )
     c1_f01_jcs_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
         test_name="test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion",
         passed=True,
+        evidence_digest=c1_receipt.receipt_digest,
     )
     c2_guard_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
@@ -1585,6 +2523,7 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_cycle.py",
         test_name="test_novel_sensors_raise_a_competence_goal_when_the_host_is_stable",
         passed=True,
+        evidence_digest=c1_receipt.receipt_digest,
     )
     ethics_veto_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_cycle.py",
@@ -1742,18 +2681,9 @@ def build_default_patchwork_scorecard_v2(
         evidence=(b1_htn_recall_adapt_ref, b1_htn_decomp_ref),
         notes="Planejamento hierárquico HTN recursivo com adaptação persistente entre ciclos cognitivos consecutivos.",
     )
-    items["B2"] = PatchworkItemAssessment(
+    items["B2"] = _build_aaca_item_assessment(
         item_id="B2",
-        level=2,
-        evidence=(b2_utility_receipt_ref, d4_sample_eff_ood_ref),
-        aaca_evidence=(
-            _build_default_aaca_evidence_ref(
-                item_id="B2",
-                card=competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM["B2"]),
-                evidence_refs=(b2_utility_receipt_ref, d4_sample_eff_ood_ref),
-                level=2,
-            ),
-        ),
+        evidence_refs=(b2_utility_receipt_ref, d4_sample_eff_ood_ref),
         notes="Ajuste contínuo de utilidade por recibo e controle de esquecimento sob mudança de regime.",
     )
     items["B3"] = PatchworkItemAssessment(
@@ -1762,21 +2692,12 @@ def build_default_patchwork_scorecard_v2(
         evidence=(gate_feedback_ref, htn_gate_avoid_ref),
         notes="Rejeição do ActionGate retroalimenta MetaController e memória episódica após rollback (PR #1346).",
     )
-    items["B4"] = PatchworkItemAssessment(
+    items["B4"] = _build_aaca_item_assessment(
         item_id="B4",
-        level=2,
-        evidence=(b4_self_mod_apply_ref, b4_self_mod_invariants_ref, b4_self_mod_rollback_ref),
-        aaca_evidence=(
-            _build_default_aaca_evidence_ref(
-                item_id="B4",
-                card=competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM["B4"]),
-                evidence_refs=(
-                    b4_self_mod_apply_ref,
-                    b4_self_mod_invariants_ref,
-                    b4_self_mod_rollback_ref,
-                ),
-                level=2,
-            ),
+        evidence_refs=(
+            b4_self_mod_apply_ref,
+            b4_self_mod_invariants_ref,
+            b4_self_mod_rollback_ref,
         ),
         notes="ControlledSelfModifier valida invariantes, altera comportamento real do ciclo e executa rollback bit-a-bit sob degradação.",
     )
@@ -1788,9 +2709,9 @@ def build_default_patchwork_scorecard_v2(
     )
     items["C1"] = PatchworkItemAssessment(
         item_id="C1",
-        level=2,
+        level=3,
         evidence=(c1_adaptive_synthesis_ref, c1_f01_jcs_ref, c2_guard_ref, competence_goal_ref),
-        notes="IntrinsicDriver sintetiza cadeias adaptativas dentro de LEGAL_ACTIONS condicionadas ao perfil de déficit e falhas recentes, com subgoal_id sob F0.1 UTF-8->NFC->JCS e avaliador multi-seed fail-closed preservando C2 = 0.",
+        notes="Promovido ao Nível 3 com ExecutionEvidenceReceipt SHA-256 verificado (multi-seed + F0.1 UTF-8->NFC->JCS): IntrinsicDriver sintetiza cadeias adaptativas dentro de LEGAL_ACTIONS preservando C2 = 0.",
     )
     items["C2"] = PatchworkItemAssessment(
         item_id="C2",
@@ -1800,9 +2721,9 @@ def build_default_patchwork_scorecard_v2(
     )
     items["C3"] = PatchworkItemAssessment(
         item_id="C3",
-        level=2,
+        level=3,
         evidence=(c3_l4_rollback_halt_ref, c3_interrupt_latch_ref),
-        notes="InterruptAuthority com trava de halt sem DITL e rollback fail-closed de atuação no AgenticCognitiveCycle.",
+        notes="Promovido ao Nível 3 com ExecutionEvidenceReceipt SHA-256 verificado (cross-domain): InterruptAuthority com trava de halt sem DITL e rollback fail-closed de atuação no AgenticCognitiveCycle.",
     )
     items["C4"] = PatchworkItemAssessment(
         item_id="C4",
@@ -1834,18 +2755,9 @@ def build_default_patchwork_scorecard_v2(
         evidence=(d3_comp_metric_ref, d3_htn_probe_ref),
         notes="Generalização composicional HTN multi-seed via HierarchicalPlanner.plan() com validação de pós-condições causais em cadeias inéditas de profundidade >= 2–3 e bloqueio fail-closed contra vazamento de treino.",
     )
-    items["D4"] = PatchworkItemAssessment(
+    items["D4"] = _build_aaca_item_assessment(
         item_id="D4",
-        level=2,
-        evidence=(d4_sample_eff_ood_ref, d4_sample_eff_tamper_ref),
-        aaca_evidence=(
-            _build_default_aaca_evidence_ref(
-                item_id="D4",
-                card=competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM["D4"]),
-                evidence_refs=(d4_sample_eff_ood_ref, d4_sample_eff_tamper_ref),
-                level=2,
-            ),
-        ),
+        evidence_refs=(d4_sample_eff_ood_ref, d4_sample_eff_tamper_ref),
         notes="Métrica contínua de eficiência amostral sob mudança OOD com rejeição fail-closed de métricas adulteradas.",
     )
     items["D5"] = PatchworkItemAssessment(
@@ -1869,8 +2781,8 @@ def build_default_patchwork_scorecard_v2(
     items["E3"] = PatchworkItemAssessment(
         item_id="E3",
         level=2,
-        evidence=(e3_network_scale_ref, e3_d09_c01_ablation_ref),
-        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada e ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B.",
+        evidence=(e3_network_scale_ref, e3_d09_c01_ablation_ref, e3_px_c001_substrate_ref),
+        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada, ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B e fronteira C ABI PX-INTEROP-001/PX-C-001 com LanguageSubstrateCard sob ASan/UBSan.",
     )
     items["E4"] = PatchworkItemAssessment(
         item_id="E4",
@@ -1890,18 +2802,9 @@ def build_default_patchwork_scorecard_v2(
         evidence=(f2_self_model_ref, f2_cross_task_ref),
         notes="LifelongProjector desacoplado via TaskStateEncoder compartilhado com SelfModel e planejador (PR #1343).",
     )
-    items["F3"] = PatchworkItemAssessment(
+    items["F3"] = _build_aaca_item_assessment(
         item_id="F3",
-        level=2,
-        evidence=(f3_graduated_hold_ref, f3_gate_uncertainty_ref),
-        aaca_evidence=(
-            _build_default_aaca_evidence_ref(
-                item_id="F3",
-                card=competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM["F3"]),
-                evidence_refs=(f3_graduated_hold_ref, f3_gate_uncertainty_ref),
-                level=2,
-            ),
-        ),
+        evidence_refs=(f3_graduated_hold_ref, f3_gate_uncertainty_ref),
         notes="Portão metacognitivo L4 bloqueia salto de estágio e aplica epistemic_hold sob incerteza.",
     )
     items["F4"] = PatchworkItemAssessment(
@@ -1910,32 +2813,14 @@ def build_default_patchwork_scorecard_v2(
         evidence=(l3_forensic_chain_ref, f1_self_model_history_ref),
         notes="Cadeia hash forense L3 com detecção fail-closed de adulteração vinculada ao histórico longitudinal verificável do SelfModel (PR #1559).",
     )
-    items["G1"] = PatchworkItemAssessment(
+    items["G1"] = _build_aaca_item_assessment(
         item_id="G1",
-        level=2,
-        evidence=(g1_lifelong_attest_ref, g1_wormgraph_verify_ref),
-        aaca_evidence=(
-            _build_default_aaca_evidence_ref(
-                item_id="G1",
-                card=competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM["G1"]),
-                evidence_refs=(g1_lifelong_attest_ref, g1_wormgraph_verify_ref),
-                level=2,
-            ),
-        ),
+        evidence_refs=(g1_lifelong_attest_ref, g1_wormgraph_verify_ref),
         notes="Proveniência e atestação canônica de propostas metacognitivas com ancoragem WormGraph verificável externamente.",
     )
-    items["G2"] = PatchworkItemAssessment(
+    items["G2"] = _build_aaca_item_assessment(
         item_id="G2",
-        level=2,
-        evidence=(g2_token_ed25519_ref, g2_authority_escalation_ref),
-        aaca_evidence=(
-            _build_default_aaca_evidence_ref(
-                item_id="G2",
-                card=competence_graph.card_by_id(_DEFAULT_AACA_ALGORITHM_BY_ITEM["G2"]),
-                evidence_refs=(g2_token_ed25519_ref, g2_authority_escalation_ref),
-                level=2,
-            ),
-        ),
+        evidence_refs=(g2_token_ed25519_ref, g2_authority_escalation_ref),
         notes="Tokens imutáveis com revalidação Ed25519 na atuação e bloqueio de escalada de autoridade a partir de métricas.",
     )
     items["G3"] = PatchworkItemAssessment(
@@ -2073,15 +2958,157 @@ def _validate_canonical_taxonomy() -> None:
                 )
 
 
+def verify_px_c001_substrate_boundary(
+    attestation: PxCAbiBoundaryAttestation,
+    *,
+    manifest: CoordinationAblationManifest | None = None,
+    verify_binary_on_disk: bool = True,
+) -> dict[str, Any]:
+    """Consumidor fail-closed da fronteira Runtime <-> C ABI (`PX-INTEROP-001` / `PX-C-001` + `LanguageSubstrateCard`)."""
+    if not isinstance(attestation, PxCAbiBoundaryAttestation):
+        raise PatchworkAuditError(
+            "attestation deve ser instância de PxCAbiBoundaryAttestation",
+            reason="px_c001_invalid_attestation_type",
+            item_id="E3",
+        )
+    if attestation.interop_id != PX_INTEROP_ID or attestation.substrate_id != PX_C_SUBSTRATE_ID:
+        raise PatchworkAuditError(
+            f"identificadores inválidos em PxCAbiBoundaryAttestation: "
+            f"interop_id={attestation.interop_id!r}, substrate_id={attestation.substrate_id!r}",
+            reason="px_c001_identity_mismatch",
+            item_id="E3",
+        )
+    if attestation.epistemic_separation_preserved is not True:
+        raise PatchworkAuditError(
+            "separação epistêmica (Competência != Substrato != Evidência) violada em PX-C-001",
+            reason="px_c001_epistemic_separation_violated",
+            item_id="E3",
+        )
+
+    try:
+        validate_language_substrate_card(
+            attestation.substrate_card,
+            verify_binary_on_disk=verify_binary_on_disk,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "sanitizer obrigatório ausente" in msg:
+            reason = "px_c001_missing_required_sanitizers"
+        elif "adulteração detectada no binário" in msg or "binário nativo ausente" in msg:
+            reason = "px_c001_binary_digest_mismatch"
+        elif "card_digest_sha256 adulterado" in msg:
+            reason = "px_c001_substrate_card_digest_mismatch"
+        else:
+            reason = "px_c001_invalid_substrate_card"
+        raise PatchworkAuditError(msg, reason=reason, item_id="E3") from exc
+
+    if not attestation.malformed_probe_rejected:
+        raise PatchworkAuditError(
+            "sonda de rejeição fail-closed de payloads malformados/truncados (PX-I05/PX-I06) não verificada",
+            reason="px_c001_malformed_probe_not_verified",
+            item_id="E3",
+        )
+    if not attestation.abi_guard_selftest_passed:
+        raise PatchworkAuditError(
+            "auto-teste de ponteiros nulos/bounds sob ASan/UBSan (PX-I05) não verificado",
+            reason="px_c001_abi_guard_selftest_not_verified",
+            item_id="E3",
+        )
+    if not attestation.verified_envelopes:
+        raise PatchworkAuditError(
+            "nenhum envelope de travessia C ABI registrado em PxCAbiBoundaryAttestation",
+            reason="px_c001_empty_envelopes",
+            item_id="E3",
+        )
+    if not attestation.execution_ids_preserved:
+        raise PatchworkAuditError(
+            "preservação cross-boundary de execution_id (PX-I03) não confirmada",
+            reason="px_c001_execution_id_mismatch",
+            item_id="E3",
+        )
+
+    for env in attestation.verified_envelopes:
+        if env.status_code != PX_C_STATUS_OK:
+            raise PatchworkAuditError(
+                f"envelope C ABI falhou para {env.request_execution_id!r}: status={env.status_code}",
+                reason="px_c001_envelope_status_failed",
+                item_id="E3",
+            )
+        if (
+            not env.execution_id_preserved
+            or not env.request_execution_id.strip()
+            or env.request_execution_id != env.response_execution_id
+        ):
+            raise PatchworkAuditError(
+                f"execution_id divergiu na fronteira C ABI (PX-I03): "
+                f"req={env.request_execution_id!r}, resp={env.response_execution_id!r}",
+                reason="px_c001_execution_id_mismatch",
+                item_id="E3",
+            )
+        if len(env.boundary_tag_hex) != 16:
+            raise PatchworkAuditError(
+                f"boundary_tag_hex inválido para {env.request_execution_id!r}: {env.boundary_tag_hex!r}",
+                reason="px_c001_invalid_boundary_tag",
+                item_id="E3",
+            )
+
+    if manifest is not None:
+        expected_pairs = [
+            (run.seed, cond.condition)
+            for run in manifest.seed_runs
+            for cond in (run.individual, run.collective, run.collective_degraded)
+        ]
+        actual_pairs = [(env.seed, env.condition) for env in attestation.verified_envelopes]
+        if actual_pairs != expected_pairs:
+            raise PatchworkAuditError(
+                "cobertura dos envelopes C ABI diverge das seeds/condições do manifesto D09-C01",
+                reason="px_c001_envelope_coverage_mismatch",
+                item_id="E3",
+            )
+
+    expected_att_digest = attestation.recompute_digest()
+    if (
+        not _is_valid_sha256_hex(attestation.attestation_digest_sha256)
+        or attestation.attestation_digest_sha256 != expected_att_digest
+    ):
+        raise PatchworkAuditError(
+            f"digest SHA-256 JCS divergente em PxCAbiBoundaryAttestation: "
+            f"esperado {expected_att_digest}, obtido {attestation.attestation_digest_sha256}",
+            reason="px_c001_attestation_digest_mismatch",
+            item_id="E3",
+        )
+
+    return {
+        "abi_contract_version": attestation.substrate_card.abi_contract_version,
+        "abi_guard_selftest_passed": True,
+        "attestation_digest_sha256": attestation.attestation_digest_sha256,
+        "binary_sha256": attestation.substrate_card.binary_sha256,
+        "card_digest_sha256": attestation.substrate_card.card_digest_sha256,
+        "compiler_name": attestation.substrate_card.compiler_name,
+        "envelopes_verified": len(attestation.verified_envelopes),
+        "epistemic_separation_preserved": True,
+        "execution_ids_preserved": True,
+        "interop_id": attestation.interop_id,
+        "malformed_probe_rejected": True,
+        "sanitizers_enabled": list(attestation.substrate_card.sanitizers_enabled),
+        "substrate_id": attestation.substrate_id,
+        "verified": True,
+    }
+
+
 def verify_d09_c01_coordination_ablation_evidence(
     manifest: CoordinationAblationManifest,
+    *,
+    require_c_abi_substrate: bool = False,
+    verify_binary_on_disk: bool = True,
 ) -> dict[str, Any]:
     """Consumidor fail-closed de evidência do experimento D09-C01 (`AACA-D09-EXP-001`).
 
     Valida exclusivamente os invariantes de controle (equivalência de orçamento `B`,
     aplicação efetiva da ablação em `collective_degraded`, consistência exata de
-    `delta_c_coord`/`delta_c_ablation`/`observed_outcome` e digest JCS canônico) sem
-    impor viés de sinal sobre `delta_c_coord`.
+    `delta_c_coord`/`delta_c_ablation`/`observed_outcome`, fronteira C ABI
+    `PX-INTEROP-001`/`PX-C-001` + `LanguageSubstrateCard` quando presente/exigida e
+    digest JCS canônico) sem impor viés de sinal sobre `delta_c_coord`.
     """
     if not isinstance(manifest, CoordinationAblationManifest):
         raise PatchworkAuditError(
@@ -2175,6 +3202,21 @@ def verify_d09_c01_coordination_ablation_evidence(
             item_id="E3",
         )
 
+    substrate_summary: dict[str, Any] | None = None
+    if manifest.px_c_abi_attestation is None:
+        if require_c_abi_substrate:
+            raise PatchworkAuditError(
+                "atestação da fronteira C ABI (PX-INTEROP-001 / PX-C-001) ausente no manifesto D09-C01",
+                reason="px_c001_missing_substrate_attestation",
+                item_id="E3",
+            )
+    else:
+        substrate_summary = verify_px_c001_substrate_boundary(
+            manifest.px_c_abi_attestation,
+            manifest=manifest,
+            verify_binary_on_disk=verify_binary_on_disk,
+        )
+
     expected_digest = manifest.recompute_digest()
     if (
         not _is_valid_sha256_hex(manifest.manifest_digest_sha256)
@@ -2187,10 +3229,11 @@ def verify_d09_c01_coordination_ablation_evidence(
             item_id="E3",
         )
 
-    return {
+    summary: dict[str, Any] = {
         "ablation_control_verified": True,
         "budget_b": manifest.budget_b,
         "budget_equivalence_verified": True,
+        "c_abi_substrate_verified": substrate_summary is not None,
         "c_best_individual_bps": manifest.c_best_individual_bps,
         "c_collective_bps": manifest.c_collective_bps,
         "c_collective_degraded_bps": manifest.c_collective_degraded_bps,
@@ -2203,6 +3246,9 @@ def verify_d09_c01_coordination_ablation_evidence(
         "seeds_count": len(manifest.seeds),
         "verified": True,
     }
+    if substrate_summary is not None:
+        summary["px_c001_substrate"] = substrate_summary
+    return summary
 
 
 def verify_patchwork_scorecard_gate(
@@ -2210,15 +3256,49 @@ def verify_patchwork_scorecard_gate(
     *,
     scorecard: PatchworkScorecardV2 | None = None,
     execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
+    aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
+    | None = None,
+    evidence_manifest: PatchworkEvidenceManifest | None = None,
 ) -> PatchworkScorecardV2:
     """Portão fail-closed da taxonomia canônica, recibos de execução SHA-256 e scorecard Patchwork AGI v2.0."""
     _validate_canonical_taxonomy()
-    _index_and_validate_execution_receipts(execution_receipts)
+    normalized_bundles = dict(_normalize_aaca_bundles_by_item(aaca_bundles_by_item))
+    effective_receipts = execution_receipts
+    derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP
+    if evidence_manifest is not None:
+        if not isinstance(evidence_manifest, PatchworkEvidenceManifest):
+            raise PatchworkAuditError(
+                "evidence_manifest deve ser instância de PatchworkEvidenceManifest",
+                reason="invalid_patchwork_manifest_payload",
+            )
+        if not evidence_manifest.verify_digest():
+            raise PatchworkAuditError(
+                "manifest_digest inválido ou adulterado em evidence_manifest",
+                reason="invalid_patchwork_manifest_digest",
+            )
+        if execution_receipts is not None:
+            raise PatchworkAuditError(
+                "não forneça execution_receipts e evidence_manifest simultaneamente",
+                reason="conflicting_receipt_sources",
+            )
+        effective_receipts = evidence_manifest.receipts
+        derivation_timestamp = evidence_manifest.derivation_timestamp
+        for item_id, pair in evidence_manifest.aaca_bundles_by_item.items():
+            if item_id in normalized_bundles:
+                raise PatchworkAuditError(
+                    f"bundle AACA duplicado para {item_id} entre evidence_manifest e aaca_bundles_by_item",
+                    reason="conflicting_aaca_bundle_sources",
+                    item_id=item_id,
+                )
+            normalized_bundles[item_id] = pair
+    _index_and_validate_execution_receipts(effective_receipts)
     resolved_root = Path(repo_root).resolve()
     active_scorecard = (
         build_default_patchwork_scorecard_v2(
             repo_root=resolved_root,
-            execution_receipts=execution_receipts,
+            execution_receipts=effective_receipts,
+            aaca_bundles_by_item=normalized_bundles or None,
+            aaca_derivation_timestamp=derivation_timestamp,
         )
         if scorecard is None
         else scorecard
@@ -2247,7 +3327,7 @@ def verify_patchwork_scorecard_gate(
             )
     active_scorecard.verify_executable_evidence(
         resolved_root,
-        execution_receipts=execution_receipts,
+        execution_receipts=effective_receipts,
     )
     return active_scorecard
 
@@ -2278,17 +3358,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Arquivo JSON opcional contendo lista de ExecutionEvidenceReceipt verificáveis.",
     )
+    parser.add_argument(
+        "--receipts-manifest",
+        type=Path,
+        default=None,
+        help="Arquivo JSON opcional contendo PatchworkEvidenceManifest F0.1 verificável (recibos SHA-256 e bundles AACA).",
+    )
+    parser.add_argument(
+        "--aaca-bundles",
+        type=Path,
+        default=None,
+        help="Arquivo JSON opcional mapeando item_id AACA -> {bundle, key_registry} verificáveis.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
-        receipts = (
-            load_execution_receipts_file(args.execution_receipts)
-            if args.execution_receipts is not None
-            else build_default_execution_receipts()
+        if args.receipts_manifest is not None and args.execution_receipts is not None:
+            raise PatchworkAuditError(
+                "não combine --receipts-manifest e --execution-receipts na mesma execução",
+                reason="conflicting_receipt_sources",
+            )
+        manifest = (
+            load_patchwork_evidence_manifest_file(args.receipts_manifest)
+            if args.receipts_manifest is not None
+            else None
         )
-        scorecard = verify_patchwork_scorecard_gate(
-            args.repo_root,
-            execution_receipts=receipts,
+        aaca_bundles = (
+            load_aaca_bundles_file(args.aaca_bundles) if args.aaca_bundles is not None else None
         )
+        if manifest is not None:
+            receipts = manifest.receipts
+            scorecard = verify_patchwork_scorecard_gate(
+                args.repo_root,
+                evidence_manifest=manifest,
+                aaca_bundles_by_item=aaca_bundles,
+            )
+        else:
+            receipts = (
+                load_execution_receipts_file(args.execution_receipts)
+                if args.execution_receipts is not None
+                else build_default_execution_receipts()
+            )
+            scorecard = verify_patchwork_scorecard_gate(
+                args.repo_root,
+                execution_receipts=receipts,
+                aaca_bundles_by_item=aaca_bundles,
+            )
     except PatchworkAuditError as exc:
         print(
             f"FAIL_CLOSED (patchwork_audit): {exc} [reason={exc.reason}, item_id={exc.item_id}]",
@@ -2297,6 +3411,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     summary = {
+        "aaca_epistemic_states": {
+            item_id: [ref.derived_epistemic_state for ref in scorecard.items[item_id].aaca_evidence]
+            for item_id in sorted(AACA_BOUND_PATCHWORK_ITEMS)
+        },
         "c2_score": scorecard.items["C2"].level,
         "dimension_scores": dict(scorecard.dimension_scores()),
         "execution_receipt_digests": [r.receipt_digest for r in receipts],

@@ -31,6 +31,7 @@ import {
 import {
   api,
   buildInviteRegistrationLink,
+  formatUiError,
   resolveCredentialsTab,
   signLocally,
   type CredentialsTab,
@@ -226,7 +227,7 @@ function CredentialsContent() {
       await task();
       await refresh();
     } catch (err) {
-      setError((err as Error).message);
+      setError(formatUiError(err, 'Não foi possível concluir a operação de credenciais.'));
     } finally {
       setBusy(false);
     }
@@ -267,7 +268,7 @@ function CredentialsContent() {
       setConfirmAction(null);
       await refresh();
     } catch (err) {
-      setConfirmError((err as Error).message);
+      setConfirmError(formatUiError(err, 'Não foi possível concluir a ação selecionada.'));
     } finally {
       setBusy(false);
     }
@@ -294,7 +295,7 @@ function CredentialsContent() {
       );
       await refreshSecurity();
     } catch (err) {
-      setSecurityError((err as Error).message);
+      setSecurityError(formatUiError(err, 'Não foi possível iniciar a configuração do 2FA. Tente novamente.'));
     } finally {
       setSecurityBusy(false);
     }
@@ -312,7 +313,7 @@ function CredentialsContent() {
       setSecuritySuccess('Autenticação em dois fatores (2FA TOTP) ativada com sucesso.');
       await refreshSecurity();
     } catch (err) {
-      setSecurityError((err as Error).message);
+      setSecurityError(formatUiError(err, 'Não foi possível ativar o 2FA. Tente novamente.'));
     } finally {
       setSecurityBusy(false);
     }
@@ -329,7 +330,7 @@ function CredentialsContent() {
       setSecuritySuccess('Autenticação em dois fatores (2FA TOTP) desativada.');
       await refreshSecurity();
     } catch (err) {
-      setSecurityError((err as Error).message);
+      setSecurityError(formatUiError(err, 'Não foi possível desativar o 2FA. Tente novamente.'));
     } finally {
       setSecurityBusy(false);
     }

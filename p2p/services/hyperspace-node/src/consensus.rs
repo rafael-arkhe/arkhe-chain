@@ -1978,6 +1978,10 @@ impl MysticetiConsensusEngine {
                     HyperspaceResponse::Rejected {
                         reason: "unauthorized submitter".into(),
                     }
+                } else if !self.rate_limiter.check_and_consume(&frame.sender_pubkey) {
+                    HyperspaceResponse::Rejected {
+                        reason: ConsensusAdmissionError::RateLimited.to_string(),
+                    }
                 } else {
                     let status_result: Result<HyperspaceResponse, ConsensusAdmissionError> =
                         (|| {
@@ -4906,11 +4910,12 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut engine = MysticetiConsensusEngine::new("node-handshake-anti-replay".into());
-        // Balde autenticado do validador com exatamente 2 tokens e sem recarga:
+        // Balde autenticado do validador com exatamente 3 tokens e sem recarga:
         // - token 1: handshake inicial legítimo
         // - token 2: handshake fresco subsequente do validador
+        // - token 3: consulta QueryStatus autenticada pós-handshake
         // Qualquer débito por replay esgotaria o balde e bloquearia o validador legítimo.
-        engine.rate_limiter = TokenBucketRateLimiter::new(2, 0.0);
+        engine.rate_limiter = TokenBucketRateLimiter::new(3, 0.0);
 
         let validator_sk = SigningKey::generate(&mut OsRng);
         let validator_pubkey = validator_sk.verifying_key().to_bytes();
@@ -5030,13 +5035,167 @@ mod tests {
             .unwrap()
             .expect("segunda conexão legítima deve encerrar limpo após EOF");
 
-        // 4. Confirma que os 2 tokens exatos foram consumidos apenas pelos 2 handshakes legítimos
-        // e o 3º handshake fresco atinge RateLimited.
+        // 4. Confirma que os 3 tokens exatos foram consumidos apenas pelas 3 operações legítimas
+        // (2 handshakes + 1 QueryStatus) e o próximo handshake fresco atinge RateLimited.
         let over_budget = P2pHandshakeV2::new_signed(&validator_sk, now, [0x7C; 16]);
         let over_err = engine
             .validate_handshake(&over_budget, now)
-            .expect_err("após os 2 tokens legítimos, próximo handshake deve atingir RateLimited");
+            .expect_err("após os 3 tokens legítimos, próximo handshake deve atingir RateLimited");
         assert!(matches!(over_err, HandshakeError::RateLimited));
+    }
+
+    #[tokio::test]
+    async fn test_query_status_enforces_rate_limiter_and_rejects_unknown_frame_fields() {
+        use std::net::Ipv4Addr;
+        use tokio::io::AsyncWriteExt;
+
+        let mut engine = MysticetiConsensusEngine::new("node-query-status-rl".into());
+        // 3 tokens sem recarga:
+        // - token 1: handshake P2pHandshakeV2 da conexão TCP
+        // - token 2: 1º QueryStatus pós-handshake -> Status
+        // - token 3: 2º QueryStatus pós-handshake -> Status
+        // - 3º QueryStatus pós-handshake -> Rejected(RateLimited)
+        engine.rate_limiter = TokenBucketRateLimiter::new(3, 0.0);
+
+        let client_sk = SigningKey::generate(&mut OsRng);
+        let client_pubkey = client_sk.verifying_key().to_bytes();
+        engine.allow_client(client_pubkey);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77));
+        let now = MysticetiConsensusEngine::now_unix_secs();
+
+        let server_engine = engine.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            server_engine.handle_connection(stream, client_ip).await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let hs = P2pHandshakeV2::new_signed(&client_sk, now, [0x51; 16]);
+        stream.write_all(&hs.to_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // 1. Envia 3 QueryStatus autenticados na conexão TCP pós-handshake:
+        // os 2 primeiros devem retornar Status e o 3º deve ser rejeitado por RateLimited.
+        let query_payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap();
+        for idx in 1..=2 {
+            let frame = sign_frame("client-rl", &client_sk, query_payload.clone(), now);
+            write_frame(&mut stream, &frame).await.unwrap();
+            let resp_frame = read_frame(&mut stream).await.unwrap();
+            let resp: HyperspaceResponse = serde_json::from_slice(&resp_frame.payload).unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    HyperspaceResponse::Status { ref node_id, .. }
+                        if node_id == "node-query-status-rl"
+                ),
+                "QueryStatus #{idx} dentro do burst deve retornar Status, obteve {resp:?}"
+            );
+        }
+
+        let third_frame = sign_frame("client-rl", &client_sk, query_payload.clone(), now);
+        write_frame(&mut stream, &third_frame).await.unwrap();
+        let third_resp_frame = read_frame(&mut stream).await.unwrap();
+        let third_resp: HyperspaceResponse =
+            serde_json::from_slice(&third_resp_frame.payload).unwrap();
+        let expected_rate_limit_reason = ConsensusAdmissionError::RateLimited.to_string();
+        assert!(
+            matches!(
+                third_resp,
+                HyperspaceResponse::Rejected { ref reason }
+                    if reason == &expected_rate_limit_reason
+            ),
+            "3º QueryStatus pós-handshake deve ser rejeitado por RateLimited, obteve {third_resp:?}"
+        );
+
+        // 2. Payload HyperspaceMessage com campo JSON desconhecido deve falhar fechado na desserialização.
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
+        let base_msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-extra-field".into(),
+                1,
+                arkhe_core::hash_blake3(b"peak-extra-field"),
+                4,
+                &mmr_pqc,
+                &mmr_ed,
+            ),
+        };
+        let mut msg_val = serde_json::to_value(&base_msg).unwrap();
+        msg_val
+            .get_mut("SubmitMmrAnchor")
+            .and_then(|v| v.as_object_mut())
+            .unwrap()
+            .insert(
+                "unexpected_payload_field".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        let bad_msg_payload = serde_json::to_vec(&msg_val).unwrap();
+        let msg_deser_err = serde_json::from_slice::<HyperspaceMessage>(&bad_msg_payload)
+            .expect_err("HyperspaceMessage deve rejeitar campo JSON desconhecido");
+        assert!(
+            msg_deser_err.to_string().contains("unknown field"),
+            "erro de desserialização de HyperspaceMessage deve citar unknown field: {msg_deser_err}"
+        );
+
+        let bad_msg_frame = sign_frame("client-rl", &client_sk, bad_msg_payload, now);
+        write_frame(&mut stream, &bad_msg_frame).await.unwrap();
+        let bad_msg_resp_frame = read_frame(&mut stream).await.unwrap();
+        let bad_msg_resp: HyperspaceResponse =
+            serde_json::from_slice(&bad_msg_resp_frame.payload).unwrap();
+        assert!(
+            matches!(
+                bad_msg_resp,
+                HyperspaceResponse::Rejected { ref reason }
+                    if reason.contains("payload inválido") && reason.contains("unknown field")
+            ),
+            "HyperspaceMessage com campo extra deve ser rejeitado fail-closed, obteve {bad_msg_resp:?}"
+        );
+
+        // 3. Envelope SignedP2pFrame com campo JSON desconhecido deve falhar fechado na desserialização
+        // e derrubar a conexão com P2pError::Serialization.
+        let valid_frame = sign_frame("client-rl", &client_sk, query_payload, now);
+        let mut frame_val = serde_json::to_value(&valid_frame).unwrap();
+        frame_val.as_object_mut().unwrap().insert(
+            "unexpected_frame_field".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        let bad_frame_bytes = serde_json::to_vec(&frame_val).unwrap();
+        let frame_deser_err = serde_json::from_slice::<SignedP2pFrame>(&bad_frame_bytes)
+            .expect_err("SignedP2pFrame deve rejeitar campo JSON desconhecido");
+        assert!(
+            frame_deser_err.to_string().contains("unknown field"),
+            "erro de desserialização de SignedP2pFrame deve citar unknown field: {frame_deser_err}"
+        );
+
+        let len_prefix = (bad_frame_bytes.len() as u32).to_be_bytes();
+        stream.write_all(&len_prefix).await.unwrap();
+        stream.write_all(&bad_frame_bytes).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let bad_frame_resp_frame = read_frame(&mut stream).await.unwrap();
+        let bad_frame_resp: HyperspaceResponse =
+            serde_json::from_slice(&bad_frame_resp_frame.payload).unwrap();
+        assert!(
+            matches!(
+                bad_frame_resp,
+                HyperspaceResponse::Rejected { ref reason }
+                    if reason.contains("unknown field")
+            ),
+            "SignedP2pFrame com campo extra deve retornar Rejected, obteve {bad_frame_resp:?}"
+        );
+        drop(stream);
+
+        let server_err = server_task
+            .await
+            .unwrap()
+            .expect_err("handle_connection deve rejeitar SignedP2pFrame com campo extra");
+        assert!(
+            matches!(server_err, P2pError::Serialization(_)),
+            "esperado P2pError::Serialization para campo desconhecido em SignedP2pFrame, obteve {server_err:?}"
+        );
     }
 
     #[test]

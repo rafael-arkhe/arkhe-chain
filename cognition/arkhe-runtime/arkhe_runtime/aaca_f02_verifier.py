@@ -19,7 +19,9 @@ Implementa integralmente:
    auxiliares compartilhadas com `PythonReferenceF02Verifier`) + `RustIndependentF02Verifier`
    (binário Rust compilado de `verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs`).
 6. `CrossVerifierComparator`: exige equivalência **byte-a-byte** entre dois verificadores
-   independentes antes de emitir `INDEPENDENTLY_VERIFIED`.
+   de linguagens/runtimes distintos antes de emitir `INDEPENDENTLY_VERIFIED` (emitindo
+   `VERIFIED` — nunca `INDEPENDENTLY_VERIFIED` — para comparações no mesmo runtime, como
+   Python ↔ Python).
 """
 
 from __future__ import annotations
@@ -279,6 +281,11 @@ class F02VerifierProtocol(Protocol):
     @property
     def verifier_id(self) -> str:
         """Identificador único e imutável da implementação do verificador."""
+        ...
+
+    @property
+    def runtime_language(self) -> str:
+        """Linguagem/runtime de execução do verificador (ex.: `'python'`, `'rust'`)."""
         ...
 
     def canonicalize_json_bytes(
@@ -782,8 +789,12 @@ class A3MutationRunner:
             EvidenceBundle,
             GateDecision,
             GateId,
-            compute_conformal_coverage_report,
             derive_epistemic_state,
+        )
+        from arkhe_runtime.aaca_calibration_conformal import (
+            ConformalMethod,
+            ConformalShiftSpec,
+            evaluate_conformal_shift,
         )
 
         # Dataset linearmente separável determinístico para M01/M02/M03/M04
@@ -837,15 +848,21 @@ class A3MutationRunner:
             detail = "probabilidade fora de [0, 1] rejeitada"
         elif mutant_id == "M05":
             # Mutante M05: erosão de cobertura conformal sob shift (AACA-I11)
-            conf = compute_conformal_coverage_report(
-                cal_probs=[0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89],
-                cal_labels=[1, 1, 1, 1, 1, 1, 1, 1],
-                test_id_probs=[0.94, 0.91, 0.89, 0.87, 0.86, 0.92, 0.90, 0.88],
-                test_id_labels=[1, 1, 1, 1, 1, 1, 1, 1],
-                test_shift_probs=[0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89],
-                test_shift_labels=[0, 0, 0, 0, 0, 0, 0, 0],
-                alpha=0.1,
-                max_coverage_erosion=0.05,
+            cal_probs = [0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89]
+            cal_labels = [1, 1, 1, 1, 1, 1, 1, 1]
+            id_probs = [0.94, 0.91, 0.89, 0.87, 0.86, 0.92, 0.90, 0.88]
+            id_labels = [1, 1, 1, 1, 1, 1, 1, 1]
+            shift_probs = [0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89]
+            shift_labels = [0, 0, 0, 0, 0, 0, 0, 0]
+            conf = evaluate_conformal_shift(
+                calibration_scores=[abs(p - y) for p, y in zip(cal_probs, cal_labels)],
+                eval_scores=[abs(p - y) for p, y in zip(shift_probs, shift_labels)],
+                spec=ConformalShiftSpec(
+                    method=ConformalMethod.SPLIT,
+                    alpha=0.1,
+                    coverage_margin=0.05,
+                ),
+                baseline_scores=[abs(p - y) for p, y in zip(id_probs, id_labels)],
             )
             killed = not conf.passed
             verdict = MutationVerdict.KILLED if killed else MutationVerdict.SURVIVED
@@ -1453,6 +1470,10 @@ class PythonReferenceF02Verifier:
     @property
     def verifier_id(self) -> str:
         return "python-reference-aaca-f02-v1"
+
+    @property
+    def runtime_language(self) -> str:
+        return "python"
 
     def canonicalize_json_bytes(
         self,
@@ -2291,13 +2312,18 @@ class RustIndependentF02Verifier:
         if resolved is None or not resolved.is_file():
             raise FileNotFoundError(
                 "Binário Rust independente `aaca_f02_verifier_cli` não encontrado. "
-                "Compile com `cargo build -p arkhe-verify-core --example aaca_f02_verifier_cli`."
+                "Compile com `cargo build -p arkhe-verify-core --no-default-features "
+                "--features f02-verifier --example aaca_f02_verifier_cli`."
             )
         self._binary_path = resolved
 
     @property
     def verifier_id(self) -> str:
         return "rust-independent-arkhe-verify-core-aaca-f02-v1"
+
+    @property
+    def runtime_language(self) -> str:
+        return "rust"
 
     def _invoke(self, request: Mapping[str, Any]) -> Any:
         proc = subprocess.run(
@@ -2412,6 +2438,10 @@ class IsolatedCleanRoomF02Verifier:
     @property
     def verifier_id(self) -> str:
         return "python-cleanroom-isolated-aaca-f02-v1"
+
+    @property
+    def runtime_language(self) -> str:
+        return "python"
 
     def canonicalize_json_bytes(
         self,
@@ -3208,8 +3238,54 @@ class IsolatedCleanRoomF02Verifier:
 
 
 # ---------------------------------------------------------------------------
-# Comparador Cruzado (emite `INDEPENDENTLY_VERIFIED` apenas se byte-a-byte idêntico)
+# Comparador Cruzado (emite `INDEPENDENTLY_VERIFIED` apenas entre runtimes distintos)
 # ---------------------------------------------------------------------------
+
+_KNOWN_RUNTIME_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("python", "python"),
+    ("rust", "rust"),
+    ("lean4", "lean"),
+    ("lean", "lean"),
+    ("wasm", "wasm"),
+    ("go", "go"),
+    ("cpp", "cpp"),
+    ("c", "c"),
+)
+
+
+def _normalize_runtime_label(label: str | None) -> str | None:
+    """Normaliza rótulo explícito de linguagem/runtime (fail-closed se vazio)."""
+    if label is None:
+        return None
+    cleaned = label.strip().lower()
+    return cleaned or None
+
+
+def _infer_verifier_runtime(verifier_id: str) -> str | None:
+    """Infere a linguagem/runtime a partir do prefixo canônico de `verifier_id`."""
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", verifier_id.strip().lower()) if tok]
+    if not tokens:
+        return None
+    head = tokens[0]
+    for prefix, canonical in _KNOWN_RUNTIME_PREFIXES:
+        if head == prefix:
+            return canonical
+    return None
+
+
+def _has_distinct_runtimes(
+    *,
+    verifier_a_id: str,
+    verifier_b_id: str,
+    verifier_a_runtime: str | None = None,
+    verifier_b_runtime: str | None = None,
+) -> bool:
+    """Retorna `True` somente se ambos os verificadores tiverem runtimes conhecidos e distintos."""
+    rt_a = _normalize_runtime_label(verifier_a_runtime) or _infer_verifier_runtime(verifier_a_id)
+    rt_b = _normalize_runtime_label(verifier_b_runtime) or _infer_verifier_runtime(verifier_b_id)
+    if rt_a is None or rt_b is None:
+        return False
+    return rt_a != rt_b
 
 
 def serialize_matrix_canonical_bytes(cases: Sequence[VerificationCaseResult]) -> bytes:
@@ -3231,6 +3307,8 @@ class CrossVerifierComparator:
         verifier_b_id: str,
         results_b: Sequence[VerificationCaseResult],
         required_tc_ids: Sequence[str] = NORMATIVE_TC_IDS,
+        verifier_a_runtime: str | None = None,
+        verifier_b_runtime: str | None = None,
     ) -> CrossVerificationReport:
         bytes_a = serialize_matrix_canonical_bytes(results_a)
         bytes_b = serialize_matrix_canonical_bytes(results_b)
@@ -3300,6 +3378,17 @@ class CrossVerifierComparator:
                 rejection_code="REJECTED_FAILED_NORMATIVE_CASE",
             )
 
+        stage = (
+            EpistemicStage.INDEPENDENTLY_VERIFIED
+            if _has_distinct_runtimes(
+                verifier_a_id=verifier_a_id,
+                verifier_b_id=verifier_b_id,
+                verifier_a_runtime=verifier_a_runtime,
+                verifier_b_runtime=verifier_b_runtime,
+            )
+            else EpistemicStage.VERIFIED
+        )
+
         return CrossVerificationReport(
             verifier_a_id=verifier_a_id,
             verifier_b_id=verifier_b_id,
@@ -3310,7 +3399,7 @@ class CrossVerifierComparator:
             verifier_a_output_sha256=sha_a,
             verifier_b_output_sha256=sha_b,
             byte_for_byte_equal=True,
-            epistemic_stage=EpistemicStage.INDEPENDENTLY_VERIFIED,
+            epistemic_stage=stage,
             rejection_code=None,
         )
 
@@ -3331,4 +3420,6 @@ class CrossVerifierComparator:
             verifier_b_id=verifier_b.verifier_id,
             results_b=results_b,
             required_tc_ids=required_tc_ids,
+            verifier_a_runtime=getattr(verifier_a, "runtime_language", None),
+            verifier_b_runtime=getattr(verifier_b, "runtime_language", None),
         )

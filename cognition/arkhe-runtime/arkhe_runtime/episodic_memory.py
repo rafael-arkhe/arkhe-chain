@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -21,7 +22,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 try:
     import fcntl
@@ -2581,3 +2582,677 @@ class EpisodicMemoryWormGraphAdapter:
                 continue
             matched.append(episode)
         return matched
+
+
+# =============================================================================
+# Autonomous State Management (ASM) — Interfaces de Working Memory (ASM-G1..G3)
+# =============================================================================
+
+
+class AsmStateError(ValueError):
+    """Falha fechada em transições de working memory ASM (NaN, deleção destrutiva ou contrato inválido)."""
+
+
+class AsmLifecycleState(str, Enum):
+    """Estados explícitos do ciclo de vida de um slot de working memory ASM (`ASM-G1`)."""
+
+    ACTIVE = "active"
+    UNCERTAIN_RETAINED = "uncertain_retained"
+    COMPRESSED = "compressed"
+    RETIRED = "retired"
+
+
+class AsmTransitionKind(str, Enum):
+    """Tipos canônicos de transição de estado que emitem `Candidate Act` verificável (`ASM-G3`)."""
+
+    ADMIT = "admit"
+    RETAIN_UNCERTAIN = "retain_uncertain"
+    BACKPROPAGATE_RELEVANCE = "backpropagate_relevance"
+    COMPRESS = "compress"
+    RETIRE = "retire"
+
+
+def _validate_unit_float(value: float, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AsmStateError(f"FAIL_CLOSED:ASM_INVALID_{field_name.upper()}:tipo_invalido")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        raise AsmStateError(
+            f"FAIL_CLOSED:ASM_INVALID_{field_name.upper()}:fora_do_intervalo_unitario:{numeric!r}"
+        )
+    return numeric
+
+
+@dataclass(frozen=True)
+class AsmSlot:
+    """Slot imutável de working memory ASM com relevância, incerteza explícita e proveniência."""
+
+    slot_id: str
+    content: str
+    relevance: float
+    uncertainty: float
+    state: AsmLifecycleState = AsmLifecycleState.ACTIVE
+    step_index: int = 0
+    provenance_hash: str = ""
+    causal_parents: tuple[str, ...] = ()
+    source_slot_ids: tuple[str, ...] = ()
+    retired_reason: str | None = None
+    tainted: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.slot_id, str) or not self.slot_id.strip():
+            raise AsmStateError("FAIL_CLOSED:ASM_EMPTY_SLOT_ID")
+        _validate_unit_float(self.relevance, field_name="relevance")
+        _validate_unit_float(self.uncertainty, field_name="uncertainty")
+        if self.state == AsmLifecycleState.RETIRED and not (
+            isinstance(self.retired_reason, str) and self.retired_reason.strip()
+        ):
+            raise AsmStateError("FAIL_CLOSED:ASM_RETIRED_WITHOUT_REASON")
+
+
+@dataclass(frozen=True)
+class AsmCandidateAct:
+    """Candidate Act determinístico emitido para cada transição de working memory (`ASM-G3`)."""
+
+    act_id: str
+    transition: AsmTransitionKind
+    target_slot_ids: tuple[str, ...]
+    resulting_slot_id: str | None
+    from_states: tuple[AsmLifecycleState, ...]
+    to_state: AsmLifecycleState
+    reason: str
+    relevance: float
+    uncertainty: float
+    provenance_hash: str
+    receipt_hash: str
+    non_destructive: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.non_destructive:
+            raise AsmStateError("FAIL_CLOSED:ASM_DESTRUCTIVE_TRANSITION_FORBIDDEN")
+        _validate_unit_float(self.relevance, field_name="relevance")
+        _validate_unit_float(self.uncertainty, field_name="uncertainty")
+        if not self.receipt_hash or not self.receipt_hash.startswith("0x"):
+            raise AsmStateError("FAIL_CLOSED:ASM_MISSING_RECEIPT_HASH")
+
+
+@dataclass(frozen=True)
+class AsmEvaluationResult:
+    """Resultado consolidado de uma avaliação ASM dentro de um ciclo cognitivo."""
+
+    admitted_slot: AsmSlot | None
+    candidate_acts: tuple[AsmCandidateAct, ...]
+    active_slot_ids: tuple[str, ...]
+    retired_slot_ids: tuple[str, ...]
+    compressed_slot_ids: tuple[str, ...]
+    non_destructive: bool = True
+    mutated: bool = False
+
+
+@runtime_checkable
+class AsmPolicyProtocol(Protocol):
+    """Contrato canônico do controlador autônomo de working memory (`ASM-G1..G3`)."""
+
+    def admit(
+        self,
+        slot_id: str,
+        content: str,
+        *,
+        relevance: float,
+        uncertainty: float,
+        step_index: int = 0,
+        causal_parents: Sequence[str] = (),
+        tainted: bool = False,
+        reason: str = "admit_working_memory",
+    ) -> tuple[AsmSlot, tuple[AsmCandidateAct, ...]]:
+        """Admite um slot em working memory, retendo sob incerteza ou aposentando excedentes sem deleção."""
+        ...
+
+    def backpropagate_relevance(
+        self,
+        target_slot_id: str,
+        delta: float,
+        *,
+        reason: str = "relevance_backpropagation",
+    ) -> tuple[AsmCandidateAct, ...]:
+        """Retropropaga relevância do slot alvo para seus predecessores causais."""
+        ...
+
+    def compress(
+        self,
+        slot_ids: Sequence[str],
+        *,
+        summary_slot_id: str,
+        summary_content: str,
+        step_index: int = 0,
+        reason: str = "compress_with_provenance",
+    ) -> tuple[AsmSlot, tuple[AsmCandidateAct, ...]]:
+        """Comprime slots preservando proveniência criptográfica e aposentando originais sem deleção."""
+        ...
+
+    def retire(
+        self,
+        slot_id: str,
+        *,
+        reason: str,
+    ) -> tuple[AsmSlot, AsmCandidateAct]:
+        """Aposenta um slot de forma estritamente não destrutiva emitindo `Candidate Act`."""
+        ...
+
+    def evaluate_cycle(
+        self,
+        *,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+        retrieved_memories: Sequence[Any] | None = None,
+        mutate: bool = False,
+    ) -> AsmEvaluationResult:
+        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()`."""
+        ...
+
+    def get_slot(self, slot_id: str) -> AsmSlot | None:
+        """Recupera qualquer slot por ID, incluindo slots comprimidos ou aposentados."""
+        ...
+
+    def active_slots(self) -> tuple[AsmSlot, ...]:
+        """Retorna os slots ativos (incluindo `ACTIVE`, `UNCERTAIN_RETAINED` e `COMPRESSED`)."""
+        ...
+
+    def retired_slots(self) -> tuple[AsmSlot, ...]:
+        """Retorna os slots aposentados não destrutivamente (`RETIRED`)."""
+        ...
+
+    def candidate_acts(self) -> tuple[AsmCandidateAct, ...]:
+        """Retorna o log append-only de `Candidate Act`s emitidos pelo controlador."""
+        ...
+
+
+# =============================================================================
+# Autonomous State Management (ASM) — Implementação WorkingMemoryAsmEngine
+# =============================================================================
+
+
+class WorkingMemoryAsmEngine:
+    """Motor autônomo de working memory em tempo real (`ASM-G1..G3`).
+
+    Garante retenção explícita sob incerteza, retropropagação de relevância para
+    predecessores causais, compressão com proveniência criptográfica e aposentadoria
+    estritamente não destrutiva com emissão de `AsmCandidateAct` verificável.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_active_slots: int = 8,
+        uncertainty_retention_threshold: float = 0.55,
+        backprop_decay: float = 0.5,
+    ) -> None:
+        if isinstance(max_active_slots, bool) or int(max_active_slots) < 1:
+            raise AsmStateError("FAIL_CLOSED:ASM_INVALID_MAX_ACTIVE_SLOTS")
+        self.max_active_slots = int(max_active_slots)
+        self.uncertainty_retention_threshold = _validate_unit_float(
+            uncertainty_retention_threshold,
+            field_name="uncertainty_retention_threshold",
+        )
+        self.backprop_decay = _validate_unit_float(
+            backprop_decay,
+            field_name="backprop_decay",
+        )
+        self._slots: dict[str, AsmSlot] = {}
+        self._insertion_order: list[str] = []
+        self._candidate_acts: list[AsmCandidateAct] = []
+        self._act_seq: int = 0
+        self._cycle_seq: int = 0
+
+    def _clone(self) -> WorkingMemoryAsmEngine:
+        cloned = WorkingMemoryAsmEngine(
+            max_active_slots=self.max_active_slots,
+            uncertainty_retention_threshold=self.uncertainty_retention_threshold,
+            backprop_decay=self.backprop_decay,
+        )
+        cloned._slots = dict(self._slots)
+        cloned._insertion_order = list(self._insertion_order)
+        cloned._candidate_acts = list(self._candidate_acts)
+        cloned._act_seq = self._act_seq
+        cloned._cycle_seq = self._cycle_seq
+        return cloned
+
+    @staticmethod
+    def _is_active_state(state: AsmLifecycleState) -> bool:
+        return state in (
+            AsmLifecycleState.ACTIVE,
+            AsmLifecycleState.UNCERTAIN_RETAINED,
+            AsmLifecycleState.COMPRESSED,
+        )
+
+    @staticmethod
+    def _compute_provenance_hash(payload: Mapping[str, Any]) -> str:
+        return "0x" + _canonical_sha256(payload)
+
+    def _emit_candidate_act(
+        self,
+        *,
+        transition: AsmTransitionKind,
+        target_slot_ids: Sequence[str],
+        resulting_slot_id: str | None,
+        from_states: Sequence[AsmLifecycleState],
+        to_state: AsmLifecycleState,
+        reason: str,
+        relevance: float,
+        uncertainty: float,
+        provenance_hash: str,
+    ) -> AsmCandidateAct:
+        if not isinstance(reason, str) or not reason.strip():
+            raise AsmStateError("FAIL_CLOSED:ASM_EMPTY_REASON")
+        self._act_seq += 1
+        act_id = f"asm-act-{self._act_seq:06d}"
+        norm_targets = tuple(str(sid) for sid in target_slot_ids)
+        norm_from = tuple(from_states)
+        receipt_payload = {
+            "act_id": act_id,
+            "transition": transition.value,
+            "target_slot_ids": list(norm_targets),
+            "resulting_slot_id": resulting_slot_id,
+            "from_states": [st.value for st in norm_from],
+            "to_state": to_state.value,
+            "reason": reason.strip(),
+            "relevance": round(float(relevance), 6),
+            "uncertainty": round(float(uncertainty), 6),
+            "provenance_hash": provenance_hash,
+            "non_destructive": True,
+        }
+        receipt_hash = "0x" + _canonical_sha256(receipt_payload)
+        act = AsmCandidateAct(
+            act_id=act_id,
+            transition=transition,
+            target_slot_ids=norm_targets,
+            resulting_slot_id=resulting_slot_id,
+            from_states=norm_from,
+            to_state=to_state,
+            reason=reason.strip(),
+            relevance=float(relevance),
+            uncertainty=float(uncertainty),
+            provenance_hash=provenance_hash,
+            receipt_hash=receipt_hash,
+            non_destructive=True,
+        )
+        self._candidate_acts.append(act)
+        return act
+
+    def delete(self, slot_id: str) -> None:
+        """Falha fechado em qualquer tentativa de deleção destrutiva (`ASM-G1`)."""
+        raise AsmStateError(f"FAIL_CLOSED:ASM_DESTRUCTIVE_DELETE_FORBIDDEN:{slot_id}")
+
+    def admit(
+        self,
+        slot_id: str,
+        content: str,
+        *,
+        relevance: float,
+        uncertainty: float,
+        step_index: int = 0,
+        causal_parents: Sequence[str] = (),
+        tainted: bool = False,
+        reason: str = "admit_working_memory",
+    ) -> tuple[AsmSlot, tuple[AsmCandidateAct, ...]]:
+        if not isinstance(slot_id, str) or not slot_id.strip():
+            raise AsmStateError("FAIL_CLOSED:ASM_EMPTY_SLOT_ID")
+        clean_id = slot_id.strip()
+        existing = self._slots.get(clean_id)
+        if existing is not None and existing.state == AsmLifecycleState.RETIRED:
+            raise AsmStateError(f"FAIL_CLOSED:ASM_CANNOT_OVERWRITE_RETIRED_SLOT:{clean_id}")
+
+        valid_rel = _validate_unit_float(relevance, field_name="relevance")
+        valid_unc = _validate_unit_float(uncertainty, field_name="uncertainty")
+        parents = tuple(str(p).strip() for p in causal_parents if str(p).strip())
+
+        if valid_unc >= self.uncertainty_retention_threshold:
+            target_state = AsmLifecycleState.UNCERTAIN_RETAINED
+            transition_kind = AsmTransitionKind.RETAIN_UNCERTAIN
+            effective_reason = (
+                reason if reason != "admit_working_memory" else "retain_under_epistemic_uncertainty"
+            )
+        else:
+            target_state = AsmLifecycleState.ACTIVE
+            transition_kind = AsmTransitionKind.ADMIT
+            effective_reason = reason
+
+        prov_hash = self._compute_provenance_hash(
+            {
+                "slot_id": clean_id,
+                "content": str(content),
+                "relevance": round(valid_rel, 6),
+                "uncertainty": round(valid_unc, 6),
+                "step_index": int(step_index),
+                "causal_parents": list(parents),
+                "tainted": bool(tainted),
+            }
+        )
+        slot = AsmSlot(
+            slot_id=clean_id,
+            content=str(content),
+            relevance=valid_rel,
+            uncertainty=valid_unc,
+            state=target_state,
+            step_index=int(step_index),
+            provenance_hash=prov_hash,
+            causal_parents=parents,
+            source_slot_ids=(),
+            retired_reason=None,
+            tainted=bool(tainted),
+        )
+        if clean_id not in self._slots:
+            self._insertion_order.append(clean_id)
+        self._slots[clean_id] = slot
+
+        emitted: list[AsmCandidateAct] = [
+            self._emit_candidate_act(
+                transition=transition_kind,
+                target_slot_ids=(clean_id,),
+                resulting_slot_id=clean_id,
+                from_states=((existing.state,) if existing is not None else ()),
+                to_state=target_state,
+                reason=effective_reason,
+                relevance=valid_rel,
+                uncertainty=valid_unc,
+                provenance_hash=prov_hash,
+            )
+        ]
+
+        # Enforce capacity via non-destructive retirement (never delete).
+        while len(self.active_slots()) > self.max_active_slots:
+            candidates = [
+                (idx, self._slots[sid])
+                for idx, sid in enumerate(self._insertion_order)
+                if sid != clean_id and self._is_active_state(self._slots[sid].state)
+            ]
+            if not candidates:
+                break
+            # Prefer retiring lower-uncertainty, lower-relevance, older slots first.
+            candidates.sort(
+                key=lambda item: (
+                    1 if item[1].state == AsmLifecycleState.UNCERTAIN_RETAINED else 0,
+                    item[1].relevance,
+                    item[0],
+                )
+            )
+            victim = candidates[0][1]
+            _, retire_act = self.retire(
+                victim.slot_id,
+                reason="working_memory_capacity_non_destructive_retire",
+            )
+            emitted.append(retire_act)
+
+        return slot, tuple(emitted)
+
+    def backpropagate_relevance(
+        self,
+        target_slot_id: str,
+        delta: float,
+        *,
+        reason: str = "relevance_backpropagation",
+    ) -> tuple[AsmCandidateAct, ...]:
+        if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+            raise AsmStateError("FAIL_CLOSED:ASM_INVALID_BACKPROP_DELTA:tipo_invalido")
+        numeric_delta = float(delta)
+        if not math.isfinite(numeric_delta) or numeric_delta < -1.0 or numeric_delta > 1.0:
+            raise AsmStateError(
+                f"FAIL_CLOSED:ASM_INVALID_BACKPROP_DELTA:fora_do_intervalo:{numeric_delta!r}"
+            )
+        root = self._slots.get(target_slot_id)
+        if root is None:
+            raise AsmStateError(f"FAIL_CLOSED:ASM_SLOT_NOT_FOUND:{target_slot_id}")
+
+        emitted: list[AsmCandidateAct] = []
+        visited: set[str] = {target_slot_id}
+        frontier: list[tuple[str, float]] = [
+            (parent_id, numeric_delta * self.backprop_decay) for parent_id in root.causal_parents
+        ]
+        while frontier:
+            parent_id, propagated = frontier.pop(0)
+            if parent_id in visited or abs(propagated) < 1e-6:
+                continue
+            visited.add(parent_id)
+            parent = self._slots.get(parent_id)
+            if parent is None:
+                continue
+            new_rel = max(0.0, min(1.0, parent.relevance + propagated))
+            updated = AsmSlot(
+                slot_id=parent.slot_id,
+                content=parent.content,
+                relevance=new_rel,
+                uncertainty=parent.uncertainty,
+                state=parent.state,
+                step_index=parent.step_index,
+                provenance_hash=parent.provenance_hash,
+                causal_parents=parent.causal_parents,
+                source_slot_ids=parent.source_slot_ids,
+                retired_reason=parent.retired_reason,
+                tainted=parent.tainted,
+            )
+            self._slots[parent_id] = updated
+            emitted.append(
+                self._emit_candidate_act(
+                    transition=AsmTransitionKind.BACKPROPAGATE_RELEVANCE,
+                    target_slot_ids=(target_slot_id, parent_id),
+                    resulting_slot_id=parent_id,
+                    from_states=(parent.state,),
+                    to_state=updated.state,
+                    reason=reason,
+                    relevance=new_rel,
+                    uncertainty=updated.uncertainty,
+                    provenance_hash=updated.provenance_hash,
+                )
+            )
+            for grand_parent in parent.causal_parents:
+                if grand_parent not in visited:
+                    frontier.append((grand_parent, propagated * self.backprop_decay))
+        return tuple(emitted)
+
+    def compress(
+        self,
+        slot_ids: Sequence[str],
+        *,
+        summary_slot_id: str,
+        summary_content: str,
+        step_index: int = 0,
+        reason: str = "compress_with_provenance",
+    ) -> tuple[AsmSlot, tuple[AsmCandidateAct, ...]]:
+        if not isinstance(summary_slot_id, str) or not summary_slot_id.strip():
+            raise AsmStateError("FAIL_CLOSED:ASM_EMPTY_SLOT_ID")
+        clean_summary_id = summary_slot_id.strip()
+        unique_ids: list[str] = []
+        for sid in slot_ids:
+            if sid not in unique_ids:
+                unique_ids.append(sid)
+        if len(unique_ids) < 2:
+            raise AsmStateError("FAIL_CLOSED:ASM_COMPRESS_REQUIRES_AT_LEAST_TWO_SLOTS")
+
+        sources: list[AsmSlot] = []
+        for sid in unique_ids:
+            slot = self._slots.get(sid)
+            if slot is None:
+                raise AsmStateError(f"FAIL_CLOSED:ASM_SLOT_NOT_FOUND:{sid}")
+            if slot.state == AsmLifecycleState.RETIRED:
+                raise AsmStateError(f"FAIL_CLOSED:ASM_CANNOT_COMPRESS_RETIRED_SLOT:{sid}")
+            sources.append(slot)
+
+        emitted: list[AsmCandidateAct] = []
+        for src in sources:
+            _, retire_act = self.retire(
+                src.slot_id,
+                reason=f"compressed_into:{clean_summary_id}",
+            )
+            emitted.append(retire_act)
+
+        agg_relevance = max(src.relevance for src in sources)
+        agg_uncertainty = sum(src.uncertainty for src in sources) / len(sources)
+        agg_tainted = any(src.tainted for src in sources)
+        prov_hash = self._compute_provenance_hash(
+            {
+                "summary_slot_id": clean_summary_id,
+                "summary_content": str(summary_content),
+                "sources": [
+                    {"slot_id": src.slot_id, "provenance_hash": src.provenance_hash}
+                    for src in sources
+                ],
+                "step_index": int(step_index),
+            }
+        )
+        compressed = AsmSlot(
+            slot_id=clean_summary_id,
+            content=str(summary_content),
+            relevance=agg_relevance,
+            uncertainty=agg_uncertainty,
+            state=AsmLifecycleState.COMPRESSED,
+            step_index=int(step_index),
+            provenance_hash=prov_hash,
+            causal_parents=tuple(src.slot_id for src in sources),
+            source_slot_ids=tuple(src.slot_id for src in sources),
+            retired_reason=None,
+            tainted=agg_tainted,
+        )
+        if clean_summary_id not in self._slots:
+            self._insertion_order.append(clean_summary_id)
+        self._slots[clean_summary_id] = compressed
+        emitted.append(
+            self._emit_candidate_act(
+                transition=AsmTransitionKind.COMPRESS,
+                target_slot_ids=tuple(src.slot_id for src in sources),
+                resulting_slot_id=clean_summary_id,
+                from_states=tuple(src.state for src in sources),
+                to_state=AsmLifecycleState.COMPRESSED,
+                reason=reason,
+                relevance=agg_relevance,
+                uncertainty=agg_uncertainty,
+                provenance_hash=prov_hash,
+            )
+        )
+        return compressed, tuple(emitted)
+
+    def retire(
+        self,
+        slot_id: str,
+        *,
+        reason: str,
+    ) -> tuple[AsmSlot, AsmCandidateAct]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise AsmStateError("FAIL_CLOSED:ASM_EMPTY_RETIRE_REASON")
+        existing = self._slots.get(slot_id)
+        if existing is None:
+            raise AsmStateError(f"FAIL_CLOSED:ASM_SLOT_NOT_FOUND:{slot_id}")
+        if existing.state == AsmLifecycleState.RETIRED:
+            raise AsmStateError(f"FAIL_CLOSED:ASM_SLOT_ALREADY_RETIRED:{slot_id}")
+
+        retired = AsmSlot(
+            slot_id=existing.slot_id,
+            content=existing.content,
+            relevance=existing.relevance,
+            uncertainty=existing.uncertainty,
+            state=AsmLifecycleState.RETIRED,
+            step_index=existing.step_index,
+            provenance_hash=existing.provenance_hash,
+            causal_parents=existing.causal_parents,
+            source_slot_ids=existing.source_slot_ids,
+            retired_reason=reason.strip(),
+            tainted=existing.tainted,
+        )
+        # Non-destructive: slot remains addressable in self._slots forever.
+        self._slots[slot_id] = retired
+        act = self._emit_candidate_act(
+            transition=AsmTransitionKind.RETIRE,
+            target_slot_ids=(slot_id,),
+            resulting_slot_id=slot_id,
+            from_states=(existing.state,),
+            to_state=AsmLifecycleState.RETIRED,
+            reason=reason.strip(),
+            relevance=retired.relevance,
+            uncertainty=retired.uncertainty,
+            provenance_hash=retired.provenance_hash,
+        )
+        return retired, act
+
+    def evaluate_cycle(
+        self,
+        *,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+        retrieved_memories: Sequence[Any] | None = None,
+        mutate: bool = False,
+    ) -> AsmEvaluationResult:
+        engine = self if mutate else self._clone()
+        engine._cycle_seq += 1
+        slot_id = f"wm:{anchor}:step-{int(step_index)}:seq-{engine._cycle_seq:04d}"
+
+        cpu = float(telemetry.get("cpu_usage", 0.0)) if isinstance(telemetry, Mapping) else 0.0
+        mem = float(telemetry.get("memory_usage", 0.0)) if isinstance(telemetry, Mapping) else 0.0
+        lat = (
+            float(telemetry.get("network_latency", 0.0)) if isinstance(telemetry, Mapping) else 0.0
+        )
+        if not (math.isfinite(cpu) and math.isfinite(mem) and math.isfinite(lat)):
+            raise AsmStateError("FAIL_CLOSED:ASM_NON_FINITE_TELEMETRY")
+
+        load_norm = max(0.0, min(1.0, (cpu + mem) / 200.0))
+        relevance = max(0.2, min(1.0, 0.4 + 0.5 * load_norm))
+        # High latency or presence of unverified retrieved memories increases epistemic uncertainty.
+        lat_norm = max(0.0, min(1.0, lat / 200.0))
+        mem_uncertainty_boost = 0.15 if retrieved_memories else 0.0
+        uncertainty = max(0.0, min(1.0, 0.25 + 0.4 * lat_norm + mem_uncertainty_boost))
+
+        active_before = engine.active_slots()
+        causal_parents = (active_before[-1].slot_id,) if active_before else ()
+        content = json.dumps(
+            {
+                "anchor": str(anchor),
+                "step_index": int(step_index),
+                "cpu_usage": round(cpu, 3),
+                "memory_usage": round(mem, 3),
+                "network_latency": round(lat, 3),
+                "retrieved_count": len(retrieved_memories) if retrieved_memories else 0,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        admitted, acts = engine.admit(
+            slot_id,
+            content,
+            relevance=relevance,
+            uncertainty=uncertainty,
+            step_index=int(step_index),
+            causal_parents=causal_parents,
+            tainted=False,
+            reason="decide_working_memory_cycle",
+        )
+        return AsmEvaluationResult(
+            admitted_slot=admitted,
+            candidate_acts=acts,
+            active_slot_ids=tuple(s.slot_id for s in engine.active_slots()),
+            retired_slot_ids=tuple(s.slot_id for s in engine.retired_slots()),
+            compressed_slot_ids=tuple(
+                s.slot_id for s in engine._slots.values() if s.state == AsmLifecycleState.COMPRESSED
+            ),
+            non_destructive=True,
+            mutated=bool(mutate),
+        )
+
+    def get_slot(self, slot_id: str) -> AsmSlot | None:
+        return self._slots.get(slot_id)
+
+    def active_slots(self) -> tuple[AsmSlot, ...]:
+        return tuple(
+            self._slots[sid]
+            for sid in self._insertion_order
+            if self._is_active_state(self._slots[sid].state)
+        )
+
+    def retired_slots(self) -> tuple[AsmSlot, ...]:
+        return tuple(
+            self._slots[sid]
+            for sid in self._insertion_order
+            if self._slots[sid].state == AsmLifecycleState.RETIRED
+        )
+
+    def candidate_acts(self) -> tuple[AsmCandidateAct, ...]:
+        return tuple(self._candidate_acts)
