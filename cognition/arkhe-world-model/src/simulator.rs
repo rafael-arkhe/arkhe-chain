@@ -1396,6 +1396,141 @@ pub fn verify_interventions(
     Ok((verdict, forecast, record))
 }
 
+/// Domínio criptográfico BLAKE3 para o digest canônico do DAG causal de uma tarefa (`META-G1`).
+pub const CAUSAL_TASK_GRAPH_DOMAIN: &[u8] = b"AKG:WORLD:CAUSAL-TASK-GRAPH:v1\0";
+
+/// Domínio criptográfico BLAKE3 para o digest canônico de [`CausalTaskEmbedding`] (`META-G1`).
+pub const CAUSAL_TASK_EMBEDDING_DOMAIN: &[u8] = b"AKG:WORLD:CAUSAL-TASK-EMBEDDING:v1\0";
+
+/// Domínio criptográfico BLAKE3 para o digest canônico de [`TrainingTaskDistribution`] (`META-G3`).
+pub const TRAINING_TASK_DISTRIBUTION_DOMAIN: &[u8] = b"AKG:WORLD:TRAINING-TASK-DIST:v1\0";
+
+/// Assinatura estrutural de um mecanismo causal orientado para comparação entre tarefas (`META-G1`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalMechanismSignature {
+    pub from: String,
+    pub to: String,
+    /// Peso causal quantizado em basis points (`10_000` = `1.0x`).
+    pub weight_bps: i32,
+}
+
+/// Embedding causal de uma tarefa derivado de seu DAG causal (`META-G1`).
+///
+/// Representa a estrutura causal da tarefa além de similaridade de features,
+/// permitindo detectar divergência estrutural ou inversão de mecanismos em adaptação OOD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalTaskEmbedding {
+    pub task_id: String,
+    /// Conjunto ordenado de variáveis pertencentes ao DAG causal da tarefa.
+    pub causal_variables: BTreeSet<String>,
+    /// Mecanismos causais orientados ordenados deterministicamente.
+    pub mechanisms: Vec<CausalMechanismSignature>,
+    /// Assinatura opcional de features observáveis (em bps) para contraste com similaridade causal.
+    pub feature_signature_bps: Vec<i32>,
+    /// Digest BLAKE3 canônico da estrutura do DAG causal.
+    pub causal_graph_digest: Digest32,
+    /// Digest BLAKE3 canônico do embedding causal completo.
+    pub embedding_digest: Digest32,
+}
+
+impl CausalTaskEmbedding {
+    /// Constrói um [`CausalTaskEmbedding`] determinístico a partir de um [`CausalGraph`] validado (`META-G1`).
+    pub fn from_causal_graph(
+        _task_id: impl Into<String>,
+        _graph: &CausalGraph,
+        _feature_signature_bps: Vec<i32>,
+    ) -> Result<Self, SimulationError> {
+        Err(SimulationError::MissingAlgorithmCardMetadata(
+            "META-G1 CausalTaskEmbedding ainda não implementado".into(),
+        ))
+    }
+
+    /// Calcula a similaridade causal estrutural e mecanística entre duas tarefas em basis points (`0..=10_000`).
+    #[must_use]
+    pub fn causal_similarity_bps(&self, _other: &Self) -> u16 {
+        0
+    }
+
+    /// Calcula a distância estrutural causal (`10_000 - causal_similarity_bps`) em basis points.
+    #[must_use]
+    pub fn structural_distance_bps(&self, other: &Self) -> u16 {
+        10_000u16.saturating_sub(self.causal_similarity_bps(other))
+    }
+
+    /// Calcula a similaridade L1 normalizada das assinaturas de features em basis points (`0..=10_000`).
+    #[must_use]
+    pub fn feature_similarity_bps(&self, _other: &Self) -> Option<u16> {
+        None
+    }
+
+    /// Recalcula os digests canônicos e valida a integridade estrutural do embedding causal.
+    pub fn verify_integrity(&self) -> Result<(), SimulationError> {
+        Err(SimulationError::MissingAlgorithmCardMetadata(
+            "META-G1 CausalTaskEmbedding::verify_integrity ainda não implementado".into(),
+        ))
+    }
+}
+
+/// Declaração da distribuição de tarefas de treinamento usada pelo meta-learner (`META-G3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingTaskDistribution {
+    pub distribution_id: String,
+    /// Embeddings causais das tarefas que compõem a distribuição de treinamento.
+    pub causal_embeddings: Vec<CausalTaskEmbedding>,
+    /// Digest BLAKE3 canônico da distribuição de treinamento.
+    pub distribution_digest: Digest32,
+}
+
+impl TrainingTaskDistribution {
+    /// Constrói e valida uma distribuição de tarefas de treinamento com digest determinístico (`META-G3`).
+    pub fn new(
+        _distribution_id: impl Into<String>,
+        _causal_embeddings: Vec<CausalTaskEmbedding>,
+    ) -> Result<Self, SimulationError> {
+        Err(SimulationError::MissingAlgorithmCardMetadata(
+            "META-G3 TrainingTaskDistribution ainda não implementado".into(),
+        ))
+    }
+}
+
+/// Distância distribucional determinística entre a distribuição de treino e a tarefa alvo (`META-G3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistributionDistance {
+    pub training_distribution_id: String,
+    pub training_distribution_digest: Digest32,
+    pub target_task_id: String,
+    pub target_embedding_digest: Digest32,
+    /// Quantidade de tarefas na distribuição de treinamento avaliada.
+    pub training_task_count: usize,
+    /// Menor distância estrutural causal (em bps, `0..=10_000`) entre o alvo e o suporte de treino.
+    pub min_causal_distance_bps: u16,
+    /// Distância estrutural causal média (em bps, `0..=10_000`) entre o alvo e o suporte de treino.
+    pub mean_causal_distance_bps: u16,
+    /// Distância L1 média de features (em bps, `0..=10_000`), quando assinaturas compatíveis existem.
+    pub feature_distance_bps: Option<u16>,
+    /// Indica se a tarefa alvo está fora da distribuição (OOD) segundo `ood_threshold_bps`.
+    pub is_ood: bool,
+    /// Limiar de distância causal (em bps) utilizado para classificação OOD.
+    pub ood_threshold_bps: u16,
+}
+
+impl DistributionDistance {
+    /// Calcula a distância distribucional causal e de features entre a distribuição de treino e a tarefa alvo (`META-G3`).
+    pub fn compute(
+        _training: &TrainingTaskDistribution,
+        _target: &CausalTaskEmbedding,
+        _ood_threshold_bps: u16,
+    ) -> Result<Self, SimulationError> {
+        Err(SimulationError::MissingAlgorithmCardMetadata(
+            "META-G3 DistributionDistance ainda não implementado".into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
