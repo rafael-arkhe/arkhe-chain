@@ -36,7 +36,7 @@ A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e su
 
 Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` e `AuthorizationPolicy`) compõem-se de forma **aditiva** (união das regras). Para evitar semântica *fail-open* durante a quarentena:
 
-- **Exclusão obrigatória em políticas de permissão (`arkhe.io/quarantine != "true"`):** todos os templates de permissão L3/L4/L7 do chart `arkhe-service` (`<name>-allow-explicit`, `<name>-cilium-l7`, `<name>-l7-allow-explicit`, `<name>-mesh-mtls` e `<name>-server`) devem declarar `matchExpressions: [{ key: arkhe.io/quarantine, operator: NotIn, values: ["true"] }]`.
+- **Exclusão obrigatória em políticas de permissão (`arkhe.io/quarantine != "true"`):** todos os templates de permissão L3/L4/L7 do chart `arkhe-service` (`<name>-allow-explicit`, `<name>-cilium-l7` — política unificada Cilium L7 + mTLS `STRICT` quando `ciliumL7.enabled=true` —, `<name>-l7-allow-explicit`, `<name>-mesh-mtls` — emitida apenas quando `serviceMesh.provider=cilium` e `ciliumL7.enabled=false` — e `<name>-server`) devem declarar `matchExpressions: [{ key: arkhe.io/quarantine, operator: NotIn, values: ["true"] }]`.
 - **Retenção em políticas *default-deny*:** `<name>-default-deny` e `<name>-l7-default-deny` permanecem selecionando `app.kubernetes.io/name: <name>` sem exclusão, garantindo bloqueio integral enquanto o pod mantiver o label da aplicação.
 - **Desconexão de endpoints de `Service`:** `ops/multicloud/scripts/ir_quarantine_forensics.py` aplica a `NetworkPolicy` *deny-all* (`arkhe.io/quarantine=true`), rotula o pod com `arkhe.io/quarantine=true` e remove o seletor de roteamento (`kubectl label pod <pod> -n <ns> app.kubernetes.io/name- arkhe.io/quarantined-app=<service> --overwrite`), preservando a rastreabilidade forense em `arkhe.io/quarantined-app` e registrando o passo em `containment_actions`.
 
@@ -294,7 +294,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
   2. Gere e valide o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle`.
 - **4. Erradicação / Rotação:**
   1. Rotacione imediatamente quaisquer credenciais, tokens canário disparados e chaves de sessão potencialmente alvo de exfiltração.
-  2. Revise a allowlist `GOV1` (`gov1_allowed_markdown_hosts`) e políticas DLP antes de autorizar reentrada controlada (`R8` fresh + `R9` valid) com downgrade explícito `L5 -> L3 -> L2 -> L0`.
+  2. Revise a allowlist `GOV1` (`gov1_allowed_markdown_hosts`) e políticas DLP antes de autorizar reentrada controlada (`R8` fresh + `R9` valid) — L5 é estado absorvente (Ring 3/6 v5): downgrade controlado aplica-se exclusivamente a L2 -> L1 -> L0; a saída de L5 exige auditoria forense V1/H5 e reentrada/reprovisionamento completo via Ring 6 (R1–R9).
 - **5. Pós-Incidente:**
   1. Conduza revisão *blameless* em até 48h úteis, incorpore novos padrões de evasão/canários à suíte `test_serving_gateway.py` e valide a cadeia SOC com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
 

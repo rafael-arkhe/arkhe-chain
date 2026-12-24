@@ -198,8 +198,19 @@ variable "azure_network_watcher_name" {
   default = "NetworkWatcher_westeurope"
 }
 variable "azure_flow_logs_storage_account_id" {
-  type    = string
-  default = ""
+  type        = string
+  description = "Resource ID ARM da conta de armazenamento destino para retenção de NSG Flow Logs Azure (obrigatório quando azure_enable_flow_logs = true)."
+
+  validation {
+    condition = (
+      (!var.azure_enable_flow_logs && var.azure_flow_logs_storage_account_id == "") ||
+      (
+        can(regex("^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.Storage/storageAccounts/[a-z0-9]{3,24}$", var.azure_flow_logs_storage_account_id)) &&
+        !can(regex("(?i)(placeholder|changeme|example|replace-me|todo|<|>)", var.azure_flow_logs_storage_account_id))
+      )
+    )
+    error_message = "azure_flow_logs_storage_account_id deve ser um ARM Resource ID válido de Microsoft.Storage/storageAccounts sem placeholders sempre que azure_enable_flow_logs = true."
+  }
 }
 variable "azure_administrator_group_ids" { type = list(string) }
 variable "azure_resource_group_name" { type = string }

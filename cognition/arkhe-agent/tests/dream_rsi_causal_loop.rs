@@ -20,10 +20,11 @@ use arkhe_learning::{
     compute_grpo_group_advantages, evaluate_causal_dream_rsi_ablation,
     validate_causal_dream_rsi_gates, BftAdmissionGateInput, CausalDreamRsiAblationReport,
     CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop, CausalDreamRsiStepOutcome,
-    DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier, GrpoUpdateConfig, RlvrRolloutGroup,
-    RlvrVerificationResult, RlvrVerifier, RolloutSample, SmtCertificationGateInput,
-    VerifiableRewardEnvironment, CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO,
-    MIN_CAUSAL_DREAM_RSI_SEEDS,
+    DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier, GrpoUpdateConfig,
+    RlPolicyVerificationGateInput, RlPolicyVerificationMode, RlvrAlgorithmCardBinding,
+    RlvrEpistemicState, RlvrRolloutGroup, RlvrVerificationResult, RlvrVerifier, RolloutSample,
+    SmtCertificationGateInput, VerifiableRewardEnvironment, CANONICAL_CAUSAL_DREAM_RSI_SEEDS,
+    CAUSAL_DREAM_RSI_TAU_DERIVADO, MIN_CAUSAL_DREAM_RSI_SEEDS,
 };
 use arkhe_metacognition::{BroadcastToMetacognition, MetacognitiveGate};
 
@@ -50,6 +51,22 @@ fn valid_bft_gate() -> BftAdmissionGateInput {
             b"AKG:TEST:OPENCLAW-PROPOSAL:v1\0",
             b"bft-finalized-commit-proposal",
         ),
+    }
+}
+
+fn valid_rl_policy_gate(mode: RlPolicyVerificationMode) -> RlPolicyVerificationGateInput {
+    let artifact_tag: &[u8] = match mode {
+        RlPolicyVerificationMode::FormalProof => b"a23-lean4-formal-safety-shield-proof",
+        RlPolicyVerificationMode::ProbabilisticBound => b"a23-probabilistic-safety-bound-cert",
+    };
+    RlPolicyVerificationGateInput {
+        verification_mode: mode,
+        horizon_steps: 32,
+        unsafe_state_probability_ppm: 120,
+        max_allowed_ppm: 1_000,
+        artifact_digest: Digest32::blake3(b"AKG:TEST:A23-RL-POLICY-ARTIFACT:v1\0", artifact_tag),
+        algorithm_card: RlvrAlgorithmCardBinding::canonical_a23(),
+        claimed_epistemic_state: None,
     }
 }
 
@@ -342,6 +359,8 @@ impl RlvrVerifier for NoOpRlvrVerifier {
 fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     let ok_smt = valid_smt_gate();
     let ok_bft = valid_bft_gate();
+    let ok_rl_prob = valid_rl_policy_gate(RlPolicyVerificationMode::ProbabilisticBound);
+    let ok_rl_formal = valid_rl_policy_gate(RlPolicyVerificationMode::FormalProof);
     let mut env = VerifiableRewardEnvironment::new(
         ExactMatchRlvrVerifier::default(),
         GrpoUpdateConfig::default(),
@@ -364,11 +383,100 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     let mut partial_smt = ok_smt.clone();
     partial_smt.full_coord_coverage = false;
     let ev_partial = env
-        .evaluate_and_gate_update(&valid_batch, &partial_smt, &ok_bft)
+        .evaluate_and_gate_update(&valid_batch, &partial_smt, &ok_bft, &ok_rl_prob)
         .expect("rejeição SMT parcial deve retornar evidência estruturada");
     assert!(!ev_partial.admitted);
     assert_eq!(ev_partial.policy_delta_bps, 0);
     assert_eq!(ev_partial.evidence_digest, Digest32::ZERO);
+    assert_eq!(ev_partial.epistemic_state, RlvrEpistemicState::Unverified);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    // 2b. Gate AACA A23 (AACA-I7, AACA-I8, AACA-I9) bloqueia em modo fail-closed
+    //     quando artifact_digest == ZERO, probabilidade excede limite, horizonte == 0,
+    //     problem_class/inductive_bias vazios/placeholder ou claim FORMALLY_VERIFIED sem prova formal.
+    let mut zero_artifact_rl = ok_rl_formal.clone();
+    zero_artifact_rl.artifact_digest = Digest32::ZERO;
+    let ev_zero_art = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &zero_artifact_rl)
+        .expect("artifact_digest nulo deve rejeitar fail-closed");
+    assert!(!ev_zero_art.admitted);
+    assert_eq!(ev_zero_art.policy_delta_bps, 0);
+    assert_eq!(ev_zero_art.evidence_digest, Digest32::ZERO);
+    assert_eq!(ev_zero_art.epistemic_state, RlvrEpistemicState::Unverified);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut zero_horizon_rl = ok_rl_prob.clone();
+    zero_horizon_rl.horizon_steps = 0;
+    let ev_zero_horizon = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &zero_horizon_rl)
+        .expect("horizon_steps == 0 deve rejeitar fail-closed");
+    assert!(!ev_zero_horizon.admitted);
+    assert_eq!(ev_zero_horizon.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut unsafe_prob_rl = ok_rl_prob.clone();
+    unsafe_prob_rl.unsafe_state_probability_ppm = unsafe_prob_rl.max_allowed_ppm + 1;
+    let ev_unsafe_prob = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &unsafe_prob_rl)
+        .expect("unsafe_state_probability_ppm > max_allowed_ppm deve rejeitar fail-closed");
+    assert!(!ev_unsafe_prob.admitted);
+    assert_eq!(ev_unsafe_prob.policy_delta_bps, 0);
+    assert_eq!(ev_unsafe_prob.evidence_digest, Digest32::ZERO);
+    assert_eq!(
+        ev_unsafe_prob.epistemic_state,
+        RlvrEpistemicState::Unverified
+    );
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut empty_problem_class_rl = ok_rl_prob.clone();
+    empty_problem_class_rl.algorithm_card.problem_class = "   ".into();
+    let ev_empty_pc = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &empty_problem_class_rl)
+        .expect("problem_class vazio deve rejeitar fail-closed");
+    assert!(!ev_empty_pc.admitted);
+    assert_eq!(ev_empty_pc.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut placeholder_bias_rl = ok_rl_prob.clone();
+    placeholder_bias_rl.algorithm_card.inductive_bias = "TBD".into();
+    let ev_placeholder_ib = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &placeholder_bias_rl)
+        .expect("inductive_bias placeholder deve rejeitar fail-closed");
+    assert!(!ev_placeholder_ib.admitted);
+    assert_eq!(ev_placeholder_ib.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut wrong_algo_id_rl = ok_rl_prob.clone();
+    wrong_algo_id_rl.algorithm_card.algorithm_id = "A19".into();
+    let ev_wrong_algo = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &wrong_algo_id_rl)
+        .expect("algorithm_id diferente de A23 deve rejeitar fail-closed");
+    assert!(!ev_wrong_algo.admitted);
+    assert_eq!(ev_wrong_algo.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut forged_formal_claim_rl = ok_rl_prob.clone();
+    forged_formal_claim_rl.claimed_epistemic_state = Some(RlvrEpistemicState::FormallyVerified);
+    let ev_forged_claim = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &forged_formal_claim_rl)
+        .expect("alegação FORMALLY_VERIFIED sem FormalProof deve rejeitar fail-closed");
+    assert!(!ev_forged_claim.admitted);
+    assert!(ev_forged_claim
+        .rejection_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("REJECTED_UNLABELED_CLAIM")));
+    assert_eq!(ev_forged_claim.policy_delta_bps, 0);
+    assert_eq!(
+        ev_forged_claim.epistemic_state,
+        RlvrEpistemicState::Unverified
+    );
     assert_eq!(env.admitted_policy_updates(), 0);
     assert_eq!(env.policy_score_bps(), initial_policy_score);
 
@@ -409,7 +517,7 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
             .collect(),
     };
     let ev_kl = env
-        .evaluate_and_gate_update(&kl_overflow_batch, &ok_smt, &ok_bft)
+        .evaluate_and_gate_update(&kl_overflow_batch, &ok_smt, &ok_bft, &ok_rl_prob)
         .expect("KL acima do teto deve produzir evidência rejeitada");
     assert!(!ev_kl.admitted);
     assert!(ev_kl
@@ -417,20 +525,47 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
         .as_deref()
         .is_some_and(|r| r.contains("KL")));
     assert_eq!(ev_kl.policy_delta_bps, 0);
+    assert_eq!(ev_kl.epistemic_state, RlvrEpistemicState::Unverified);
     assert_eq!(env.admitted_policy_updates(), 0);
     assert_eq!(env.policy_score_bps(), initial_policy_score);
 
-    // 4. Lote e gates válidos admitem atualização GRPO e propagam ao MetacognitiveGate.
+    // 4. Lote e gates válidos admitem atualização GRPO, derivam epistemic_state
+    //    e vinculam AlgorithmCard A23 na pré-imagem de evidence_digest.
     let ev_ok = env
-        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft)
-        .expect("lote e gates válidos devem admitir atualização GRPO");
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("lote e gates válidos (ProbabilisticBound) devem admitir atualização GRPO");
     assert!(ev_ok.admitted);
     assert!(ev_ok.verified_count > 0 && ev_ok.verified_count < ev_ok.group_size);
     assert!(ev_ok.reward_std_dev > 0.0);
     assert_ne!(ev_ok.evidence_digest, Digest32::ZERO);
+    assert_eq!(
+        ev_ok.epistemic_state,
+        RlvrEpistemicState::EmpiricallyValidated
+    );
     assert_eq!(ev_ok.tau_label, CAUSAL_DREAM_RSI_TAU_DERIVADO);
     assert_eq!(env.admitted_policy_updates(), 1);
     assert_eq!(env.last_evidence_digest(), ev_ok.evidence_digest);
+
+    // Prova formal vinculada deriva FormallyVerified e altera evidence_digest.
+    let ev_formal = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_formal)
+        .expect("lote e gates válidos (FormalProof) devem admitir atualização GRPO");
+    assert!(ev_formal.admitted);
+    assert_eq!(
+        ev_formal.epistemic_state,
+        RlvrEpistemicState::FormallyVerified
+    );
+    assert_ne!(ev_formal.evidence_digest, ev_ok.evidence_digest);
+
+    // Alterar problem_class do AlgorithmCard A23 altera deterministicamente evidence_digest (AACA-I8).
+    let mut alt_card_rl = ok_rl_prob.clone();
+    alt_card_rl.algorithm_card.problem_class =
+        "MDP restrito com escudo probabilístico de segurança em horizonte finito".into();
+    let ev_alt_card = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &alt_card_rl)
+        .expect("AlgorithmCard A23 alternativo válido deve ser admitido");
+    assert!(ev_alt_card.admitted);
+    assert_ne!(ev_alt_card.evidence_digest, ev_ok.evidence_digest);
 
     let (cycle_out, cycle_marker) =
         run_causal_dream_rsi_cycle(103, &ok_smt, &ok_bft, &mut env, &mut gate, 0.10)

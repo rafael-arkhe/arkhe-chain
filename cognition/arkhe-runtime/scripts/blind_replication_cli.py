@@ -51,10 +51,14 @@ from arkhe_runtime.independent_assurance import (  # noqa: E402
     serialize_blind_replication_package,
 )
 from arkhe_runtime.patchwork_audit import (  # noqa: E402
+    ExecutionEvidenceReceipt,
     ExternalLevel4Attestation,
     PatchworkAuditError,
     PatchworkScorecardV2,
+    build_default_execution_receipts,
     build_default_patchwork_scorecard_v2,
+    load_execution_receipts_file,
+    verify_patchwork_scorecard_gate,
 )
 
 PATCHWORK_EXPORT_SCHEMA_VERSION = "arkhe.f6.patchwork-export.v1"
@@ -410,10 +414,19 @@ def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, fl
 
 def export_patchwork_package_from_args(
     args: argparse.Namespace,
-) -> tuple[BlindReplicationPackage, PatchworkScorecardV2]:
-    """Constrói `BlindReplicationPackage` determinístico ancorado no `PatchworkScorecardV2`."""
+) -> tuple[BlindReplicationPackage, PatchworkScorecardV2, tuple[ExecutionEvidenceReceipt, ...]]:
+    """Constrói `BlindReplicationPackage` determinístico ancorado no `PatchworkScorecardV2` e recibos SHA-256."""
     repo_root = Path(args.repo_root).resolve() if args.repo_root else None
-    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    receipts_arg = getattr(args, "execution_receipts", None)
+    receipts = (
+        load_execution_receipts_file(Path(receipts_arg))
+        if receipts_arg
+        else build_default_execution_receipts()
+    )
+    if repo_root is not None:
+        scorecard = verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts)
+    else:
+        scorecard = build_default_patchwork_scorecard_v2(execution_receipts=receipts)
     created_at = args.created_at if args.created_at is not None else DEFAULT_PATCHWORK_CREATED_AT
     package = build_patchwork_replication_package(
         scorecard,
@@ -424,7 +437,7 @@ def export_patchwork_package_from_args(
         internal_process_ids=args.internal_process_id or (),
         internal_pubkeys=args.internal_pubkey or (),
     )
-    return package, scorecard
+    return package, scorecard, receipts
 
 
 def verify_patchwork_level4_from_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -949,6 +962,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Caminho de saída do pacote JSON (omite para imprimir o pacote em stdout).",
     )
+    export_patchwork_parser.add_argument(
+        "--execution-receipts",
+        type=str,
+        default=None,
+        help="Arquivo JSON opcional contendo lista de ExecutionEvidenceReceipt verificáveis.",
+    )
     export_patchwork_parser.add_argument("--created-at", type=int, default=None)
     export_patchwork_parser.add_argument("--internal-org", action="append", default=[])
     export_patchwork_parser.add_argument("--internal-actor-id", action="append", default=[])
@@ -1112,7 +1131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "export-patchwork":
         try:
-            package, scorecard = export_patchwork_package_from_args(args)
+            package, scorecard, receipts = export_patchwork_package_from_args(args)
         except (AssurancePreconditionError, PatchworkAuditError) as exc:
             error_payload = {
                 "bundle_digest": "",
@@ -1133,6 +1152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary = {
                 "bundle_digest": package.bundle_digest,
                 "dimension_scores": dict(scorecard.dimension_scores()),
+                "execution_receipt_digests": [r.receipt_digest for r in receipts],
                 "exported": True,
                 "global_agi_validated": False,
                 "meets_patchwork_candidate_criteria": scorecard.meets_patchwork_candidate_criteria(),
