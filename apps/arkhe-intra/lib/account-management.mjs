@@ -1,9 +1,11 @@
-import {randomBytes,randomUUID,createPublicKey,scryptSync} from 'node:crypto';
+import {randomBytes,randomUUID,createPublicKey,scrypt} from 'node:crypto';
+import {promisify} from 'node:util';
 import {accounts,publicUser} from './auth.mjs';
 import {stateHash} from './account-state.mjs';
 import {db,transaction,appendEvent} from './store.mjs';
 import {verifySignature} from './crypto.mjs';
 import {keyFingerprint} from './credentials.mjs';
+const scryptAsync=promisify(scrypt);
 const check=(condition,status,message)=>{if(!condition)throw Object.assign(new Error(message),{status});};
 const owner=user=>check(user?.role==='owner',403,'Esta ação exige governança.');
 function target(id) {const user=accounts().find(user=>user.id===id);check(user,404,'Conta não encontrada.');check(user.role!=='owner',403,'Raízes de governança exigem recuperação operacional independente.');return user;}
@@ -37,13 +39,14 @@ export function inspectRecovery(input) {throttle();const row=grant(input.token);
  * @param {{ token: string, password: string, publicKey: string, signature: string }} input
  * @returns {Promise<{ id: string, status: 'pending', message: string }>}
  */
-export function submitRecovery(input) {
+export async function submitRecovery(input) {
  throttle();check(Object.keys(input).every(key=>['token','password','publicKey','signature'].includes(key)),400,'Campos de recuperação inválidos.');
  check(typeof input.password==='string'&&input.password.length>=12&&input.password.length<=128&&Buffer.byteLength(input.password)<=512,400,'Use uma senha de 12 a 128 caracteres.');
  const publicKey=normalizeKey(input.publicKey),row=grant(input.token);
  check(verifySignature(recoveryPossession(row,publicKey),input.signature,publicKey),422,'Prova de posse inválida.');
  check(!accounts().some(user=>user.id!==row.target_id&&(user.publicKey===publicKey||user.keyHistory.some(key=>key.publicKey===publicKey))),409,'Chave vinculada a outra identidade.');
- const salt=randomBytes(16).toString('hex'),passwordHash=scryptSync(input.password,salt,64).toString('hex');
+ const salt=randomBytes(16).toString('hex');
+ const passwordHash=(await scryptAsync(input.password,salt,64)).toString('hex');
  return transaction(()=>{
   grant(input.token);const id=randomUUID();
   db().prepare('INSERT INTO account_recovery_requests(id,grant_id,target_id,revision,public_key,salt,password_hash,proof) VALUES(?,?,?,?,?,?,?,?)').run(id,row.id,row.target_id,row.revision,publicKey,salt,passwordHash,input.signature);

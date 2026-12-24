@@ -1,10 +1,12 @@
-import { randomBytes, randomUUID, createHash, createPublicKey, scryptSync } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, createPublicKey, scrypt } from 'node:crypto';
+import { promisify } from 'node:util';
 import { trustAccounts, trustAccountsV2 } from './account-state.mjs';
 import { accounts, publicUser } from './auth.mjs';
 import { db, transaction, appendEvent } from './store.mjs';
 import { digest, verifySignature } from './crypto.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+const scryptAsync = promisify(scrypt);
 const check = (condition, status, message) => { if (!condition) throw Object.assign(new Error(message), { status }); };
 const owner = user => check(user?.role === 'owner', 403, 'Esta ação exige o papel de governança.');
 const emailOf = value => {
@@ -71,14 +73,15 @@ export function possessionStatement(invite, name, publicKey) {
  * @param {{ token: string, name: string, password: string, publicKey: string, signature: string }} input
  * @returns {Promise<{ id: string, status: 'pending', email: string, role: string, fingerprint: string }>}
  */
-export function requestCredential(input) {
+export async function requestCredential(input) {
   rateLimit();
   check(Object.keys(input).every(key => ['token', 'name', 'password', 'publicKey', 'signature'].includes(key)), 400, 'O papel e o e-mail são definidos pelo convite.');
   check(typeof input.name === 'string' && input.name.trim().length >= 2 && input.name.trim().length <= 120, 400, 'Informe seu nome completo (2 a 120 caracteres).');
   check(typeof input.password === 'string' && input.password.length >= 12 && input.password.length <= 128 && Buffer.byteLength(input.password) <= 512, 400, 'Use uma senha de 12 a 128 caracteres.');
   const row = invitation(input.token), name = input.name.trim(), publicKey = normalizedKey(input.publicKey);
   check(verifySignature(possessionStatement(row, name, publicKey), input.signature, publicKey), 422, 'Não foi possível comprovar a posse desta chave Ed25519.');
-  const salt = randomBytes(16).toString('hex'), passwordHash = scryptSync(input.password, salt, 64).toString('hex');
+  const salt = randomBytes(16).toString('hex');
+  const passwordHash = (await scryptAsync(input.password, salt, 64)).toString('hex');
   return transaction(() => {
     invitation(input.token); available(row.email, publicKey);
     const id = randomUUID(), createdAt = new Date().toISOString();

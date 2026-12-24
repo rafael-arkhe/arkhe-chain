@@ -202,9 +202,9 @@ async function dispatch(request, segments = []) {
     }
     if (path === 'health' && method === 'GET') return json({ status: 'ok', service: 'arkhe-intra', authority: false });
     if (path === 'registration/invitation' && method === 'POST') return json(inspectInvitation(await body(request)));
-    if (path === 'registration' && method === 'POST') return json(requestCredential(await body(request)), 202);
+    if (path === 'registration' && method === 'POST') return json(await requestCredential(await body(request)), 202);
     if (path === 'recovery/inspect' && method === 'POST') return json(inspectRecovery(await body(request)));
-    if (path === 'recovery/request' && method === 'POST') return json(submitRecovery(await body(request)),202);
+    if (path === 'recovery/request' && method === 'POST') return json(await submitRecovery(await body(request)), 202);
     if (path === 'login' && method === 'POST') {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');
