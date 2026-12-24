@@ -24,6 +24,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
+from xml.parsers import expat
+from xml.sax.saxutils import escape as xml_escape
 
 EVIDENCE_GRAPH_SCHEMA_VERSION = "arkhe.evidence_graph.f0_4.v1"
 EVIDENCE_GRAPH_DIGEST_DOMAIN = "ARKHE:EVIDENCE_GRAPH:F0_4:v1"
@@ -1080,39 +1082,868 @@ def decode_og(raw: str | bytes) -> EvidenceGraph:
     return graph
 
 
+GRAPHML_NAMESPACE = "http://graphml.graphdrawing.org/xmlns"
+_MAX_XML_ELEMENTS = MAX_GRAPH_NODES * 8 + MAX_GRAPH_EDGES * 5 + 1024
+
+
+def _xml_escape_text(value: str) -> str:
+    """Escapa texto XML preservando `\\r` como `&#13;` para round-trip exato."""
+    return xml_escape(value).replace("\r", "&#13;")
+
+
+def _xml_escape_attr(value: str) -> str:
+    """Escapa valor de atributo XML entre aspas duplas preservando `\\n`, `\\r` e `\\t`."""
+    escaped = xml_escape(value, {'"': "&quot;"})
+    return escaped.replace("\n", "&#10;").replace("\r", "&#13;").replace("\t", "&#9;")
+
+
 def encode_graphml(graph: EvidenceGraph) -> str:
     """Serializa `EvidenceGraph` para GraphML 1.0 determinístico."""
-    raise EvidenceGraphCodecError(
-        "Codec .graphml ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
-    )
+    g = _require_evidence_graph(graph)
+    digest = g.canonical_digest()
+    edgedefault = "directed" if g.directed else "undirected"
+
+    lines: list[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<graphml xmlns="{GRAPHML_NAMESPACE}">',
+        '  <key id="g_schema" for="graph" attr.name="arkhe_schema" attr.type="string"/>',
+        '  <key id="g_digest" for="graph" attr.name="arkhe_digest" attr.type="string"/>',
+        '  <key id="g_meta" for="graph" attr.name="arkhe_metadata_json" attr.type="string"/>',
+        '  <key id="n_kind" for="node" attr.name="kind" attr.type="string"/>',
+        '  <key id="n_label" for="node" attr.name="label" attr.type="string"/>',
+        '  <key id="n_epistemic" for="node" attr.name="epistemic_state" attr.type="string"/>',
+        '  <key id="n_digest" for="node" attr.name="content_digest" attr.type="string"/>',
+        '  <key id="n_attrs" for="node" attr.name="arkhe_attributes_json" attr.type="string"/>',
+        '  <key id="e_relation" for="edge" attr.name="relation" attr.type="string"/>',
+        '  <key id="e_weight" for="edge" attr.name="weight" attr.type="double"/>',
+        '  <key id="e_attrs" for="edge" attr.name="arkhe_attributes_json" attr.type="string"/>',
+        f'  <graph id="{_xml_escape_attr(g.graph_id)}" edgedefault="{edgedefault}">',
+        f'    <data key="g_schema">{_xml_escape_text(g.schema_version)}</data>',
+        f'    <data key="g_digest">{_xml_escape_text(digest)}</data>',
+    ]
+    if g.metadata:
+        meta_json = _canonical_json_bytes(dict(g.metadata)).decode("utf-8")
+        lines.append(f'    <data key="g_meta">{_xml_escape_text(meta_json)}</data>')
+
+    for node in g.nodes:
+        lines.append(f'    <node id="{_xml_escape_attr(node.node_id)}">')
+        lines.append(f'      <data key="n_kind">{_xml_escape_text(node.kind)}</data>')
+        lines.append(f'      <data key="n_label">{_xml_escape_text(node.label)}</data>')
+        lines.append(
+            f'      <data key="n_epistemic">{_xml_escape_text(node.epistemic_state)}</data>'
+        )
+        if node.content_digest is not None:
+            lines.append(
+                f'      <data key="n_digest">{_xml_escape_text(node.content_digest)}</data>'
+            )
+        if node.attributes:
+            attrs_json = _canonical_json_bytes(dict(node.attributes)).decode("utf-8")
+            lines.append(f'      <data key="n_attrs">{_xml_escape_text(attrs_json)}</data>')
+        lines.append("    </node>")
+
+    for edge in g.edges:
+        lines.append(
+            f'    <edge id="{_xml_escape_attr(edge.edge_id)}" '
+            f'source="{_xml_escape_attr(edge.source)}" '
+            f'target="{_xml_escape_attr(edge.target)}">'
+        )
+        lines.append(f'      <data key="e_relation">{_xml_escape_text(edge.relation)}</data>')
+        if edge.weight is not None:
+            lines.append(f'      <data key="e_weight">{_xml_escape_text(repr(edge.weight))}</data>')
+        if edge.attributes:
+            attrs_json = _canonical_json_bytes(dict(edge.attributes)).decode("utf-8")
+            lines.append(f'      <data key="e_attrs">{_xml_escape_text(attrs_json)}</data>')
+        lines.append("    </edge>")
+
+    lines.append("  </graph>")
+    lines.append("</graphml>")
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class _XmlElement:
+    """Nó XML leve construído exclusivamente pelo parser Expat endurecido (anti-XXE)."""
+
+    tag: str
+    attrs: dict[str, str]
+    children: list[_XmlElement]
+    text_parts: list[str]
+
+    @property
+    def text(self) -> str:
+        return "".join(self.text_parts)
+
+
+def _local_xml_tag(tag: str) -> tuple[str | None, str]:
+    """Separa namespace e nome local produzidos pelo Expat com `namespace_separator=' '`."""
+    if " " in tag:
+        ns, local = tag.rsplit(" ", 1)
+        return ns, local
+    return None, tag
+
+
+def _parse_xml_fail_closed(xml_text: str) -> _XmlElement:
+    """Analisa XML com Expat bloqueando DOCTYPE, entidades (XXE/Billion Laughs), PI e profundidade."""
+    parser = expat.ParserCreate(namespace_separator=" ")
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    stack: list[_XmlElement] = []
+    root: _XmlElement | None = None
+    element_count = 0
+
+    def _on_doctype(*_args: Any) -> None:
+        raise EvidenceGraphCodecError(
+            "Declaração <!DOCTYPE> proibida em GraphML (proteção anti-XXE / anti-DTD).",
+            reason=REASON_DTD_FORBIDDEN,
+        )
+
+    def _on_entity_decl(*_args: Any) -> None:
+        raise EvidenceGraphCodecError(
+            "Declaração <!ENTITY> proibida em GraphML (proteção anti-XXE).",
+            reason=REASON_XXE_ENTITY_FORBIDDEN,
+        )
+
+    def _on_notation_decl(*_args: Any) -> None:
+        raise EvidenceGraphCodecError(
+            "Declaração <!NOTATION> proibida em GraphML (proteção anti-XXE).",
+            reason=REASON_XXE_ENTITY_FORBIDDEN,
+        )
+
+    def _on_external_entity_ref(*_args: Any) -> int:
+        raise EvidenceGraphCodecError(
+            "Referência a entidade externa proibida em GraphML (proteção anti-XXE).",
+            reason=REASON_XXE_EXTERNAL_REF_FORBIDDEN,
+        )
+
+    def _on_processing_instruction(target: str, _data: str) -> None:
+        raise EvidenceGraphCodecError(
+            f"Processing instruction XML '<?{target} ...?>' proibida em GraphML.",
+            reason=REASON_XML_PI_FORBIDDEN,
+        )
+
+    def _on_start_element(name: str, attrs: dict[str, str]) -> None:
+        nonlocal root, element_count
+        element_count += 1
+        if element_count > _MAX_XML_ELEMENTS:
+            raise EvidenceGraphCodecError(
+                "Número máximo de elementos XML excedido em GraphML.",
+                reason=REASON_PAYLOAD_TOO_LARGE,
+            )
+        if len(stack) + 1 > MAX_XML_DEPTH:
+            raise EvidenceGraphCodecError(
+                f"Profundidade XML excede o limite máximo ({MAX_XML_DEPTH}) em GraphML.",
+                reason=REASON_XML_DEPTH_EXCEEDED,
+            )
+        elem = _XmlElement(tag=name, attrs=dict(attrs), children=[], text_parts=[])
+        if stack:
+            stack[-1].children.append(elem)
+        else:
+            root = elem
+        stack.append(elem)
+
+    def _on_end_element(_name: str) -> None:
+        if stack:
+            stack.pop()
+
+    def _on_char_data(data: str) -> None:
+        if stack:
+            stack[-1].text_parts.append(data)
+
+    parser.StartDoctypeDeclHandler = _on_doctype
+    parser.EntityDeclHandler = _on_entity_decl
+    parser.UnparsedEntityDeclHandler = _on_entity_decl
+    parser.NotationDeclHandler = _on_notation_decl
+    parser.ExternalEntityRefHandler = _on_external_entity_ref
+    parser.ProcessingInstructionHandler = _on_processing_instruction
+    parser.StartElementHandler = _on_start_element
+    parser.EndElementHandler = _on_end_element
+    parser.CharacterDataHandler = _on_char_data
+
+    try:
+        parser.Parse(xml_text.encode("utf-8"), True)
+    except EvidenceGraphCodecError:
+        raise
+    except expat.ExpatError as exc:
+        raise EvidenceGraphCodecError(
+            f"XML GraphML malformado: {exc}.",
+            reason=REASON_MALFORMED_GRAPHML,
+        ) from exc
+
+    if root is None:
+        raise EvidenceGraphCodecError(
+            "Documento GraphML vazio.",
+            reason=REASON_MALFORMED_GRAPHML,
+        )
+    return root
 
 
 def decode_graphml(raw: str | bytes) -> EvidenceGraph:
     """Desserializa GraphML 1.0 em modo fail-closed com proteção anti-XXE / anti-DTD."""
-    raise EvidenceGraphCodecError(
-        "Codec .graphml ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
+    text = _ensure_bounded_text(raw, format_label=".graphml")
+    root = _parse_xml_fail_closed(text)
+    root_ns, root_local = _local_xml_tag(root.tag)
+    if root_local != "graphml" or root_ns not in (None, GRAPHML_NAMESPACE):
+        raise EvidenceGraphCodecError(
+            f"Elemento raiz inválido em GraphML: {root.tag!r}.",
+            reason=REASON_MALFORMED_GRAPHML,
+        )
+
+    key_map: dict[str, tuple[str, str]] = {}
+    graph_elems: list[_XmlElement] = []
+    for child in root.children:
+        child_ns, child_local = _local_xml_tag(child.tag)
+        if child_ns not in (None, GRAPHML_NAMESPACE):
+            raise EvidenceGraphCodecError(
+                f"Namespace XML não autorizado em GraphML: {child_ns!r}.",
+                reason=REASON_MALFORMED_GRAPHML,
+            )
+        if child_local == "key":
+            kid = child.attrs.get("id")
+            kfor = child.attrs.get("for")
+            kname = child.attrs.get("attr.name")
+            if not kid or not kfor or not kname:
+                raise EvidenceGraphCodecError(
+                    "Elemento <key> inválido em GraphML.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            key_map[kid] = (kfor, kname)
+        elif child_local == "graph":
+            graph_elems.append(child)
+        else:
+            raise EvidenceGraphCodecError(
+                f"Elemento inesperado <{child_local}> em <graphml>.",
+                reason=REASON_MALFORMED_GRAPHML,
+            )
+
+    if len(graph_elems) != 1:
+        raise EvidenceGraphCodecError(
+            f"GraphML deve conter exatamente um elemento <graph>, encontrados {len(graph_elems)}.",
+            reason=REASON_MALFORMED_GRAPHML,
+        )
+
+    graph_el = graph_elems[0]
+    graph_id = graph_el.attrs.get("id")
+    edgedefault = graph_el.attrs.get("edgedefault")
+    if not graph_id or edgedefault not in ("directed", "undirected"):
+        raise EvidenceGraphCodecError(
+            "Elemento <graph> exige atributos válidos 'id' e 'edgedefault'.",
+            reason=REASON_MALFORMED_GRAPHML,
+        )
+    directed = edgedefault == "directed"
+
+    def _collect_data(parent: _XmlElement, *, expected_scope: str) -> dict[str, str]:
+        collected: dict[str, str] = {}
+        for item in parent.children:
+            ins, ilocal = _local_xml_tag(item.tag)
+            if ins not in (None, GRAPHML_NAMESPACE) or ilocal != "data":
+                raise EvidenceGraphCodecError(
+                    f"Elemento inesperado <{ilocal}> dentro de <{expected_scope}>.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            kid = item.attrs.get("key")
+            if not kid or kid not in key_map:
+                raise EvidenceGraphCodecError(
+                    f"Chave <data key={kid!r}> não declarada em GraphML.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            scope, attr_name = key_map[kid]
+            if scope != expected_scope:
+                raise EvidenceGraphCodecError(
+                    f"Chave <data key={kid!r}> com escopo '{scope}' usada em '{expected_scope}'.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            if attr_name in collected:
+                raise EvidenceGraphCodecError(
+                    f"Atributo <data> duplicado '{attr_name}' em '{expected_scope}'.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            collected[attr_name] = item.text
+        return collected
+
+    graph_data: dict[str, str] = {}
+    nodes: list[EvidenceNode] = []
+    edges: list[EvidenceEdge] = []
+
+    for child in graph_el.children:
+        cns, clocal = _local_xml_tag(child.tag)
+        if cns not in (None, GRAPHML_NAMESPACE):
+            raise EvidenceGraphCodecError(
+                f"Namespace XML não autorizado em <graph>: {cns!r}.",
+                reason=REASON_MALFORMED_GRAPHML,
+            )
+        if clocal == "data":
+            kid = child.attrs.get("key")
+            if not kid or kid not in key_map:
+                raise EvidenceGraphCodecError(
+                    f"Chave <data key={kid!r}> não declarada em <graph>.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            scope, attr_name = key_map[kid]
+            if scope != "graph":
+                raise EvidenceGraphCodecError(
+                    f"Chave '{kid}' de escopo '{scope}' usada em <graph>.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            if attr_name in graph_data:
+                raise EvidenceGraphCodecError(
+                    f"Dado de grafo duplicado '{attr_name}' em GraphML.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            graph_data[attr_name] = child.text
+        elif clocal == "node":
+            nid = child.attrs.get("id")
+            if not nid:
+                raise EvidenceGraphCodecError(
+                    "Elemento <node> sem atributo 'id' em GraphML.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            ndata = _collect_data(child, expected_scope="node")
+            if "kind" not in ndata:
+                raise EvidenceGraphCodecError(
+                    f"Nó '{nid}' sem campo obrigatório 'kind' em GraphML.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            attrs_obj: dict[str, ScalarAttribute] = {}
+            if "arkhe_attributes_json" in ndata:
+                parsed_attrs = _loads_strict_json(
+                    ndata["arkhe_attributes_json"], error_reason=REASON_MALFORMED_GRAPHML
+                )
+                if not isinstance(parsed_attrs, Mapping):
+                    raise EvidenceGraphCodecError(
+                        f"Atributos JSON inválidos no nó '{nid}'.",
+                        reason=REASON_MALFORMED_GRAPHML,
+                    )
+                attrs_obj = dict(parsed_attrs)
+            nodes.append(
+                EvidenceNode.create(
+                    node_id=nid,
+                    kind=ndata["kind"],
+                    label=ndata.get("label", ""),
+                    epistemic_state=ndata.get("epistemic_state", "PENDING"),
+                    content_digest=ndata.get("content_digest"),
+                    attributes=attrs_obj,
+                )
+            )
+        elif clocal == "edge":
+            eid = child.attrs.get("id")
+            source = child.attrs.get("source")
+            target = child.attrs.get("target")
+            if not eid or not source or not target:
+                raise EvidenceGraphCodecError(
+                    "Elemento <edge> exige atributos 'id', 'source' e 'target' em GraphML.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            edata = _collect_data(child, expected_scope="edge")
+            if "relation" not in edata:
+                raise EvidenceGraphCodecError(
+                    f"Aresta '{eid}' sem campo obrigatório 'relation' em GraphML.",
+                    reason=REASON_MALFORMED_GRAPHML,
+                )
+            weight: float | None = None
+            if "weight" in edata:
+                try:
+                    weight = float(edata["weight"])
+                except ValueError as exc:
+                    raise EvidenceGraphCodecError(
+                        f"Peso inválido na aresta '{eid}': {edata['weight']!r}.",
+                        reason=REASON_MALFORMED_GRAPHML,
+                    ) from exc
+            eattrs_obj: dict[str, ScalarAttribute] = {}
+            if "arkhe_attributes_json" in edata:
+                parsed_eattrs = _loads_strict_json(
+                    edata["arkhe_attributes_json"], error_reason=REASON_MALFORMED_GRAPHML
+                )
+                if not isinstance(parsed_eattrs, Mapping):
+                    raise EvidenceGraphCodecError(
+                        f"Atributos JSON inválidos na aresta '{eid}'.",
+                        reason=REASON_MALFORMED_GRAPHML,
+                    )
+                eattrs_obj = dict(parsed_eattrs)
+            edges.append(
+                EvidenceEdge.create(
+                    edge_id=eid,
+                    source=source,
+                    target=target,
+                    relation=edata["relation"],
+                    weight=weight,
+                    attributes=eattrs_obj,
+                )
+            )
+        else:
+            raise EvidenceGraphCodecError(
+                f"Elemento inesperado <{clocal}> em <graph>.",
+                reason=REASON_MALFORMED_GRAPHML,
+            )
+
+    schema_version = graph_data.get("arkhe_schema")
+    if schema_version != EVIDENCE_GRAPH_SCHEMA_VERSION:
+        raise EvidenceGraphCodecError(
+            f"Versão de schema GraphML inválida ou ausente: {schema_version!r}.",
+            reason=REASON_INVALID_SCHEMA_VERSION,
+        )
+    declared_digest = _validate_plain_sha256_hex(
+        graph_data.get("arkhe_digest"), field_name="graphml.arkhe_digest"
     )
+    metadata: dict[str, ScalarAttribute] = {}
+    if "arkhe_metadata_json" in graph_data:
+        parsed_meta = _loads_strict_json(
+            graph_data["arkhe_metadata_json"], error_reason=REASON_MALFORMED_GRAPHML
+        )
+        if not isinstance(parsed_meta, Mapping):
+            raise EvidenceGraphCodecError(
+                "Metadados JSON inválidos em GraphML.",
+                reason=REASON_MALFORMED_GRAPHML,
+            )
+        metadata = dict(parsed_meta)
+
+    graph = EvidenceGraph.create(
+        graph_id=graph_id,
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        directed=directed,
+        metadata=metadata,
+    )
+    computed_digest = graph.canonical_digest()
+    if not hmac.compare_digest(computed_digest, declared_digest):
+        raise EvidenceGraphCodecError(
+            "Digest canônico GraphML diverge do grafo decodificado.",
+            reason=REASON_DIGEST_MISMATCH,
+        )
+    return graph
 
 
 def escape_dot_string(value: str) -> str:
     """Escapa uma string para emissão segura dentro de aspas duplas em Graphviz DOT."""
-    raise EvidenceGraphCodecError(
-        "Escape .dot ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
+    normalized = _normalize_nfc_text(
+        value,
+        field_name="dot.string",
+        allow_empty=True,
+        allow_whitespace_controls=True,
     )
+    escaped = (
+        normalized.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _unescape_dot_string(quoted: str) -> str:
+    """Reverte `escape_dot_string` em modo fail-closed rejeitando escapes inválidos."""
+    if len(quoted) < 2 or not (quoted.startswith('"') and quoted.endswith('"')):
+        raise EvidenceGraphCodecError(
+            "String DOT deve estar delimitada por aspas duplas.",
+            reason=REASON_MALFORMED_DOT,
+        )
+    inner = quoted[1:-1]
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise EvidenceGraphCodecError(
+                    "Sequência de escape truncada em string DOT.",
+                    reason=REASON_MALFORMED_DOT,
+                )
+            nxt = inner[i + 1]
+            if nxt == "\\":
+                out.append("\\")
+            elif nxt == '"':
+                out.append('"')
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "t":
+                out.append("\t")
+            else:
+                raise EvidenceGraphCodecError(
+                    f"Sequência de escape DOT não permitida: '\\{nxt}'.",
+                    reason=REASON_DOT_INJECTION_FORBIDDEN,
+                )
+            i += 2
+        else:
+            code = ord(ch)
+            if code < 0x20 or code == 0x7F:
+                raise EvidenceGraphCodecError(
+                    f"Caractere de controle não escapado (0x{code:02x}) em string DOT.",
+                    reason=REASON_CONTROL_CHAR_FORBIDDEN,
+                )
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _format_dot_attrs(pairs: Sequence[tuple[str, str]]) -> str:
+    """Formata lista de atributos DOT com todas as chaves validadas e valores escapados."""
+    rendered = ", ".join(f"{k}={escape_dot_string(v)}" for k, v in pairs)
+    return f"[{rendered}]"
 
 
 def encode_dot(graph: EvidenceGraph) -> str:
-    """Serializa `EvidenceGraph` para Graphviz DOT com escape seguro."""
-    raise EvidenceGraphCodecError(
-        "Codec .dot ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
-    )
+    """Serializa `EvidenceGraph` para Graphviz DOT com escape seguro e ordenação determinística."""
+    g = _require_evidence_graph(graph)
+    digest = g.canonical_digest()
+    header_kw = "digraph" if g.directed else "graph"
+    edge_op = "->" if g.directed else "--"
+
+    lines: list[str] = [f"{header_kw} {escape_dot_string(g.graph_id)} {{"]
+
+    graph_attrs: list[tuple[str, str]] = [
+        ("arkhe_schema", g.schema_version),
+        ("arkhe_digest", digest),
+    ]
+    if g.metadata:
+        graph_attrs.append(
+            ("arkhe_metadata", _canonical_json_bytes(dict(g.metadata)).decode("utf-8"))
+        )
+    lines.append(f"  graph {_format_dot_attrs(graph_attrs)};")
+
+    for node in g.nodes:
+        node_attrs: list[tuple[str, str]] = [
+            ("label", node.label),
+            ("arkhe_kind", node.kind),
+            ("arkhe_epistemic_state", node.epistemic_state),
+        ]
+        if node.content_digest is not None:
+            node_attrs.append(("arkhe_content_digest", node.content_digest))
+        if node.attributes:
+            node_attrs.append(
+                ("arkhe_attrs", _canonical_json_bytes(dict(node.attributes)).decode("utf-8"))
+            )
+        lines.append(f"  {escape_dot_string(node.node_id)} {_format_dot_attrs(node_attrs)};")
+
+    for edge in g.edges:
+        edge_attrs: list[tuple[str, str]] = [
+            ("arkhe_edge_id", edge.edge_id),
+            ("label", edge.relation),
+        ]
+        if edge.weight is not None:
+            edge_attrs.append(("arkhe_weight", repr(edge.weight)))
+        if edge.attributes:
+            edge_attrs.append(
+                ("arkhe_attrs", _canonical_json_bytes(dict(edge.attributes)).decode("utf-8"))
+            )
+        lines.append(
+            f"  {escape_dot_string(edge.source)} {edge_op} {escape_dot_string(edge.target)} "
+            f"{_format_dot_attrs(edge_attrs)};"
+        )
+
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+_DOT_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _tokenize_dot(text: str) -> list[tuple[str, str]]:
+    """Tokenizador fail-closed para DOT canônico: bloqueia rótulos HTML `<...>` e sintaxe insegura."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "<":
+            raise EvidenceGraphCodecError(
+                "Rótulo HTML-like '<...>' não citado é proibido em DOT.",
+                reason=REASON_DOT_HTML_LABEL_FORBIDDEN,
+            )
+        if ch == '"':
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                cur = text[i]
+                if cur == "\\":
+                    i += 2
+                    continue
+                if cur == '"':
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise EvidenceGraphCodecError(
+                    "String DOT não terminada.",
+                    reason=REASON_MALFORMED_DOT,
+                )
+            tokens.append(("STRING", text[start:i]))
+            continue
+        if text[i : i + 2] in ("->", "--"):
+            tokens.append(("OP", text[i : i + 2]))
+            i += 2
+            continue
+        if ch in "{}[]=;,":
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        match = _DOT_IDENT_RE.match(text, i)
+        if match:
+            tokens.append(("IDENT", match.group(0)))
+            i = match.end()
+            continue
+        raise EvidenceGraphCodecError(
+            f"Caractere inesperado {ch!r} na posição {i} do documento DOT.",
+            reason=REASON_DOT_INJECTION_FORBIDDEN,
+        )
+    return tokens
 
 
 def decode_dot(raw: str | bytes) -> EvidenceGraph:
     """Desserializa e valida Graphviz DOT canônico do Evidence Graph em modo fail-closed."""
-    raise EvidenceGraphCodecError(
-        "Codec .dot ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
+    text = _ensure_bounded_text(raw, format_label=".dot")
+    tokens = _tokenize_dot(text)
+    pos = 0
+    total = len(tokens)
+
+    def _peek() -> tuple[str, str] | None:
+        return tokens[pos] if pos < total else None
+
+    def _consume(
+        expected_kind: str | None = None, expected_val: str | None = None
+    ) -> tuple[str, str]:
+        nonlocal pos
+        if pos >= total:
+            raise EvidenceGraphCodecError(
+                "Fim inesperado de documento DOT.",
+                reason=REASON_MALFORMED_DOT,
+            )
+        tok = tokens[pos]
+        if expected_kind is not None and tok[0] != expected_kind:
+            raise EvidenceGraphCodecError(
+                f"Token DOT inesperado: esperado {expected_kind}, recebido {tok!r}.",
+                reason=REASON_MALFORMED_DOT,
+            )
+        if expected_val is not None and tok[1] != expected_val:
+            raise EvidenceGraphCodecError(
+                f"Token DOT inesperado: esperado {expected_val!r}, recebido {tok[1]!r}.",
+                reason=REASON_MALFORMED_DOT,
+            )
+        pos += 1
+        return tok
+
+    def _parse_attr_list() -> dict[str, str]:
+        _consume("PUNCT", "[")
+        attrs: dict[str, str] = {}
+        while True:
+            nxt = _peek()
+            if nxt is None:
+                raise EvidenceGraphCodecError(
+                    "Lista de atributos DOT não fechada.",
+                    reason=REASON_MALFORMED_DOT,
+                )
+            if nxt == ("PUNCT", "]"):
+                _consume("PUNCT", "]")
+                return attrs
+            key_tok = _consume("IDENT")
+            _consume("PUNCT", "=")
+            val_tok = _consume("STRING")
+            key = key_tok[1]
+            if key in attrs:
+                raise EvidenceGraphCodecError(
+                    f"Atributo DOT duplicado: {key!r}.",
+                    reason=REASON_MALFORMED_DOT,
+                )
+            attrs[key] = _unescape_dot_string(val_tok[1])
+            sep = _peek()
+            if sep == ("PUNCT", ","):
+                _consume("PUNCT", ",")
+            elif sep == ("PUNCT", "]"):
+                continue
+            else:
+                raise EvidenceGraphCodecError(
+                    f"Separador inválido na lista de atributos DOT: {sep!r}.",
+                    reason=REASON_MALFORMED_DOT,
+                )
+
+    header_tok = _consume("IDENT")
+    if header_tok[1] == "digraph":
+        directed = True
+        expected_op = "->"
+    elif header_tok[1] == "graph":
+        directed = False
+        expected_op = "--"
+    else:
+        raise EvidenceGraphCodecError(
+            f"Cabeçalho DOT inválido: esperado 'digraph' ou 'graph', recebido {header_tok[1]!r}.",
+            reason=REASON_DOT_INJECTION_FORBIDDEN,
+        )
+
+    graph_id = _unescape_dot_string(_consume("STRING")[1])
+    _consume("PUNCT", "{")
+
+    graph_attrs: dict[str, str] | None = None
+    nodes: list[EvidenceNode] = []
+    edges: list[EvidenceEdge] = []
+
+    while True:
+        nxt = _peek()
+        if nxt is None:
+            raise EvidenceGraphCodecError(
+                "Documento DOT truncado antes de '}'.",
+                reason=REASON_MALFORMED_DOT,
+            )
+        if nxt == ("PUNCT", "}"):
+            _consume("PUNCT", "}")
+            break
+
+        if nxt[0] == "IDENT":
+            kw = nxt[1]
+            if kw == "graph":
+                if graph_attrs is not None:
+                    raise EvidenceGraphCodecError(
+                        "Bloco 'graph [...]' duplicado em DOT.",
+                        reason=REASON_DOT_INJECTION_FORBIDDEN,
+                    )
+                _consume("IDENT", "graph")
+                graph_attrs = _parse_attr_list()
+                _consume("PUNCT", ";")
+                continue
+            raise EvidenceGraphCodecError(
+                f"Declaração DOT não autorizada: {kw!r}.",
+                reason=REASON_DOT_INJECTION_FORBIDDEN,
+            )
+
+        if nxt[0] == "STRING":
+            first_id = _unescape_dot_string(_consume("STRING")[1])
+            after = _peek()
+            if after is not None and after[0] == "OP":
+                op_tok = _consume("OP")
+                if op_tok[1] != expected_op:
+                    raise EvidenceGraphCodecError(
+                        f"Operador de aresta '{op_tok[1]}' incompatível com "
+                        f"{'digraph' if directed else 'graph'}.",
+                        reason=REASON_MALFORMED_DOT,
+                    )
+                target_id = _unescape_dot_string(_consume("STRING")[1])
+                eattrs = _parse_attr_list()
+                _consume("PUNCT", ";")
+                edge_id = eattrs.get("arkhe_edge_id")
+                relation = eattrs.get("label")
+                if not edge_id or not relation:
+                    raise EvidenceGraphCodecError(
+                        "Aresta DOT exige 'arkhe_edge_id' e 'label'.",
+                        reason=REASON_MALFORMED_DOT,
+                    )
+                weight: float | None = None
+                if "arkhe_weight" in eattrs:
+                    try:
+                        weight = float(eattrs["arkhe_weight"])
+                    except ValueError as exc:
+                        raise EvidenceGraphCodecError(
+                            f"Peso DOT inválido na aresta '{edge_id}'.",
+                            reason=REASON_MALFORMED_DOT,
+                        ) from exc
+                custom_eattrs: dict[str, ScalarAttribute] = {}
+                if "arkhe_attrs" in eattrs:
+                    parsed = _loads_strict_json(
+                        eattrs["arkhe_attrs"], error_reason=REASON_MALFORMED_DOT
+                    )
+                    if not isinstance(parsed, Mapping):
+                        raise EvidenceGraphCodecError(
+                            f"Atributos JSON inválidos na aresta DOT '{edge_id}'.",
+                            reason=REASON_MALFORMED_DOT,
+                        )
+                    custom_eattrs = dict(parsed)
+                edges.append(
+                    EvidenceEdge.create(
+                        edge_id=edge_id,
+                        source=first_id,
+                        target=target_id,
+                        relation=relation,
+                        weight=weight,
+                        attributes=custom_eattrs,
+                    )
+                )
+            else:
+                nattrs = _parse_attr_list()
+                _consume("PUNCT", ";")
+                if "arkhe_kind" not in nattrs:
+                    raise EvidenceGraphCodecError(
+                        f"Nó DOT '{first_id}' sem campo obrigatório 'arkhe_kind'.",
+                        reason=REASON_MALFORMED_DOT,
+                    )
+                custom_nattrs: dict[str, ScalarAttribute] = {}
+                if "arkhe_attrs" in nattrs:
+                    parsed = _loads_strict_json(
+                        nattrs["arkhe_attrs"], error_reason=REASON_MALFORMED_DOT
+                    )
+                    if not isinstance(parsed, Mapping):
+                        raise EvidenceGraphCodecError(
+                            f"Atributos JSON inválidos no nó DOT '{first_id}'.",
+                            reason=REASON_MALFORMED_DOT,
+                        )
+                    custom_nattrs = dict(parsed)
+                nodes.append(
+                    EvidenceNode.create(
+                        node_id=first_id,
+                        kind=nattrs["arkhe_kind"],
+                        label=nattrs.get("label", ""),
+                        epistemic_state=nattrs.get("arkhe_epistemic_state", "PENDING"),
+                        content_digest=nattrs.get("arkhe_content_digest"),
+                        attributes=custom_nattrs,
+                    )
+                )
+            continue
+
+        raise EvidenceGraphCodecError(
+            f"Token DOT inesperado no corpo do grafo: {nxt!r}.",
+            reason=REASON_DOT_INJECTION_FORBIDDEN,
+        )
+
+    if pos != total:
+        raise EvidenceGraphCodecError(
+            f"Conteúdo extra inesperado após fechamento do grafo DOT: {tokens[pos]!r}.",
+            reason=REASON_DOT_INJECTION_FORBIDDEN,
+        )
+
+    if graph_attrs is None:
+        raise EvidenceGraphCodecError(
+            "Bloco 'graph [...]' obrigatório ausente em DOT.",
+            reason=REASON_MALFORMED_DOT,
+        )
+    schema_version = graph_attrs.get("arkhe_schema")
+    if schema_version != EVIDENCE_GRAPH_SCHEMA_VERSION:
+        raise EvidenceGraphCodecError(
+            f"Versão de schema DOT inválida ou ausente: {schema_version!r}.",
+            reason=REASON_INVALID_SCHEMA_VERSION,
+        )
+    declared_digest = _validate_plain_sha256_hex(
+        graph_attrs.get("arkhe_digest"), field_name="dot.arkhe_digest"
     )
+    metadata: dict[str, ScalarAttribute] = {}
+    if "arkhe_metadata" in graph_attrs:
+        parsed_meta = _loads_strict_json(
+            graph_attrs["arkhe_metadata"], error_reason=REASON_MALFORMED_DOT
+        )
+        if not isinstance(parsed_meta, Mapping):
+            raise EvidenceGraphCodecError(
+                "Metadados JSON inválidos em DOT.",
+                reason=REASON_MALFORMED_DOT,
+            )
+        metadata = dict(parsed_meta)
+
+    graph = EvidenceGraph.create(
+        graph_id=graph_id,
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        directed=directed,
+        metadata=metadata,
+    )
+    computed_digest = graph.canonical_digest()
+    if not hmac.compare_digest(computed_digest, declared_digest):
+        raise EvidenceGraphCodecError(
+            "Digest canônico DOT diverge do grafo decodificado.",
+            reason=REASON_DIGEST_MISMATCH,
+        )
+    return graph
 
 
 class GaiCodec:

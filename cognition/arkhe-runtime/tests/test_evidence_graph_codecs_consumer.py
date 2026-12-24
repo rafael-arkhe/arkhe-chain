@@ -11,27 +11,38 @@ from arkhe_runtime.evidence_graph_codecs import (
     REASON_CONTROL_CHAR_FORBIDDEN,
     REASON_DANGLING_EDGE_ENDPOINT,
     REASON_DIGEST_MISMATCH,
+    REASON_DOT_HTML_LABEL_FORBIDDEN,
+    REASON_DOT_INJECTION_FORBIDDEN,
+    REASON_DTD_FORBIDDEN,
     REASON_DUPLICATE_EDGE_ID,
     REASON_DUPLICATE_JSON_KEY,
     REASON_DUPLICATE_NODE_ID,
     REASON_INVALID_SCHEMA_VERSION,
+    REASON_MALFORMED_DOT,
     REASON_MALFORMED_GAI,
     REASON_MALFORMED_OG,
     REASON_NON_FINITE_VALUE,
     REASON_UNORDERED_OG,
     REASON_UNSUPPORTED_FORMAT,
+    REASON_XML_DEPTH_EXCEEDED,
+    REASON_XML_PI_FORBIDDEN,
     EvidenceEdge,
     EvidenceGraph,
     EvidenceGraphCodecError,
     EvidenceGraphFormat,
     EvidenceNode,
+    decode_dot,
     decode_evidence_graph,
     decode_gai,
+    decode_graphml,
     decode_og,
     detect_format_from_filename,
+    encode_dot,
     encode_evidence_graph,
     encode_gai,
+    encode_graphml,
     encode_og,
+    escape_dot_string,
 )
 
 DIGEST_A = "a" * 64
@@ -227,3 +238,169 @@ def test_og_codec_fail_closed_on_tampering_and_ordering_violations() -> None:
     with pytest.raises(EvidenceGraphCodecError) as exc_extra:
         decode_og(raw + 'N\t"extra"\n')
     assert exc_extra.value.reason == REASON_MALFORMED_OG
+
+
+def test_graphml_dot_fail_closed_consumer() -> None:
+    """Teste consumidor: round-trip `.graphml`/`.dot` e rejeição fail-closed anti-XXE e anti-injeção DOT."""
+    # Grafo com cargas hostis em rótulos/IDs para provar escape seguro sem perda de fidelidade
+    hostile_label = 'n1"]; evil -> pwned [label="<b>xss</b>\r\n\\"'
+    hostile_node = EvidenceNode.create(
+        node_id='digraph" [color=red];',
+        kind="claim",
+        label=hostile_label,
+        epistemic_state="CONJECTURE",
+        content_digest=DIGEST_A,
+        attributes={
+            "html_payload": "<script>alert(1)</script>",
+            "quotes": 'a\\"b',
+            "flag": False,
+        },
+    )
+    anchor_node = EvidenceNode.create(
+        node_id="subgraph",
+        kind="anchor",
+        label="Âncora & <verificação>",
+        epistemic_state="LEMMA",
+    )
+    edge = EvidenceEdge.create(
+        edge_id="e-hostile-1",
+        source='digraph" [color=red];',
+        target="subgraph",
+        relation="refutes",
+        weight=0.5,
+        attributes={"escaped": '"; } digraph evil {'},
+    )
+    graph = EvidenceGraph.create(
+        graph_id='audit" }; digraph pwn {',
+        nodes=(hostile_node, anchor_node),
+        edges=(edge,),
+        directed=True,
+        metadata={"origin": "F0.4<xml>&\"'"},
+    )
+
+    assert detect_format_from_filename("export.graphml") is EvidenceGraphFormat.GRAPHML
+    assert detect_format_from_filename("export.dot") is EvidenceGraphFormat.DOT
+
+    # 1. Round-trip determinístico .graphml e equivalência com .gai / .og
+    graphml_payload = encode_evidence_graph(graph, EvidenceGraphFormat.GRAPHML)
+    assert "<!DOCTYPE" not in graphml_payload
+    assert "<!ENTITY" not in graphml_payload
+    graphml_decoded = decode_evidence_graph(graphml_payload, ".graphml")
+    assert graphml_decoded == graph
+    assert graphml_decoded.canonical_digest() == graph.canonical_digest()
+    assert encode_graphml(graphml_decoded) == graphml_payload
+
+    # 2. Round-trip determinístico .dot com escape seguro
+    dot_payload = encode_evidence_graph(graph, EvidenceGraphFormat.DOT)
+    # Verifica que escape_dot_string protege contrabarra + aspas + quebra de linha
+    assert escape_dot_string('a\\"b\nc') == '"a\\\\\\"b\\nc"'
+    dot_decoded = decode_evidence_graph(dot_payload, "dot")
+    assert dot_decoded == graph
+    assert dot_decoded.canonical_digest() == graph.canonical_digest()
+    assert encode_dot(dot_decoded) == dot_payload
+    # Equivalência completa entre os 4 codecs (.gai, .og, .graphml, .dot)
+    assert (
+        decode_gai(encode_gai(graph))
+        == graphml_decoded
+        == dot_decoded
+        == decode_og(encode_og(graph))
+    )
+
+    # 3. Anti-XXE / Anti-DTD / Anti-Billion-Laughs fail-closed em .graphml
+    xxe_file_payload = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE graphml [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>\n'
+        '<graphml xmlns="http://graphml.graphdrawing.org/xmlns">'
+        '<graph id="&xxe;" edgedefault="directed"/></graphml>'
+    )
+    with pytest.raises(EvidenceGraphCodecError) as exc_xxe:
+        decode_graphml(xxe_file_payload)
+    assert exc_xxe.value.reason == REASON_DTD_FORBIDDEN
+
+    billion_laughs_payload = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<!DOCTYPE lolz ["
+        '<!ENTITY lol "lol">'
+        '<!ENTITY lol2 "&lol;&lol;&lol;&lol;">'
+        "]>\n"
+        '<graphml xmlns="http://graphml.graphdrawing.org/xmlns">'
+        '<graph id="&lol2;" edgedefault="directed"/></graphml>'
+    )
+    with pytest.raises(EvidenceGraphCodecError) as exc_bomb:
+        decode_graphml(billion_laughs_payload)
+    assert exc_bomb.value.reason == REASON_DTD_FORBIDDEN
+
+    xml_pi_payload = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<?xml-stylesheet type="text/xsl" href="http://evil.invalid/x.xsl"?>\n'
+        '<graphml xmlns="http://graphml.graphdrawing.org/xmlns"/>'
+    )
+    with pytest.raises(EvidenceGraphCodecError) as exc_pi:
+        decode_graphml(xml_pi_payload)
+    assert exc_pi.value.reason == REASON_XML_PI_FORBIDDEN
+
+    deep_xml = '<?xml version="1.0" encoding="UTF-8"?>' + ("<a>" * 40) + ("</a>" * 40)
+    with pytest.raises(EvidenceGraphCodecError) as exc_depth:
+        decode_graphml(deep_xml)
+    assert exc_depth.value.reason == REASON_XML_DEPTH_EXCEEDED
+
+    # Adulteração de digest em .graphml
+    tampered_graphml = graphml_payload.replace("refutes", "supports")
+    with pytest.raises(EvidenceGraphCodecError) as exc_gml_digest:
+        decode_graphml(tampered_graphml)
+    assert exc_gml_digest.value.reason == REASON_DIGEST_MISMATCH
+
+    # 4. Fail-closed em .dot contra rótulos HTML-like, injeção de subgraph/grafo extra e operador inválido
+    dot_html_label = 'digraph "g1" { "n1" [label=<<b>injected</b>>, arkhe_kind="claim"]; }\n'
+    with pytest.raises(EvidenceGraphCodecError) as exc_html:
+        decode_dot(dot_html_label)
+    assert exc_html.value.reason == REASON_DOT_HTML_LABEL_FORBIDDEN
+
+    dot_subgraph_injection = 'digraph "g1" { subgraph cluster_evil { "a" -> "b"; } }\n'
+    with pytest.raises(EvidenceGraphCodecError) as exc_sub:
+        decode_dot(dot_subgraph_injection)
+    assert exc_sub.value.reason == REASON_DOT_INJECTION_FORBIDDEN
+
+    dot_trailing_graph = dot_payload + 'digraph "evil" {}\n'
+    with pytest.raises(EvidenceGraphCodecError) as exc_trailing:
+        decode_dot(dot_trailing_graph)
+    assert exc_trailing.value.reason == REASON_DOT_INJECTION_FORBIDDEN
+
+    dot_wrong_op = dot_payload.replace(" -> ", " -- ")
+    with pytest.raises(EvidenceGraphCodecError) as exc_op:
+        decode_dot(dot_wrong_op)
+    assert exc_op.value.reason == REASON_MALFORMED_DOT
+
+    dot_tampered = dot_payload.replace('label="refutes"', 'label="supports"')
+    with pytest.raises(EvidenceGraphCodecError) as exc_dot_digest:
+        decode_dot(dot_tampered)
+    assert exc_dot_digest.value.reason == REASON_DIGEST_MISMATCH
+
+
+def test_undirected_graph_roundtrip_across_all_four_codecs() -> None:
+    """Valida round-trip determinístico de grafo não-direcionado nos 4 formatos."""
+    n1 = EvidenceNode.create(node_id="alpha", kind="artifact", label="A")
+    n2 = EvidenceNode.create(node_id="beta", kind="artifact", label="B")
+    e1 = EvidenceEdge.create(
+        edge_id="link-1", source="alpha", target="beta", relation="co_attested"
+    )
+    undirected = EvidenceGraph.create(
+        graph_id="undirected-f04",
+        nodes=(n1, n2),
+        edges=(e1,),
+        directed=False,
+    )
+
+    dot_text = encode_dot(undirected)
+    assert dot_text.startswith('graph "undirected-f04" {')
+    assert '"alpha" -- "beta"' in dot_text
+
+    gml_text = encode_graphml(undirected)
+    assert 'edgedefault="undirected"' in gml_text
+
+    for fmt in EvidenceGraphFormat:
+        encoded = encode_evidence_graph(undirected, fmt)
+        decoded = decode_evidence_graph(encoded, fmt)
+        assert decoded == undirected
+        assert decoded.directed is False
+        assert decoded.canonical_digest() == undirected.canonical_digest()
