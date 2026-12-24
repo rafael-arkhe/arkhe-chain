@@ -49,6 +49,10 @@ from arkhe_runtime.aaca_gates import (
 from arkhe_runtime.cost_model import (
     D02ExperimentManifest,
     D02VerificationResult,
+    ThermodynamicEfficiencyError,
+)
+from arkhe_runtime.cost_model import (
+    verify_d02_thermodynamic_efficiency_evidence as _verify_d02_evidence,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import DependencyGraph, sha256_jcs_canonical
@@ -2069,9 +2073,14 @@ def verify_d02_thermodynamic_efficiency_evidence(
     evidence: D02ExperimentManifest | Mapping[str, Any],
 ) -> D02VerificationResult:
     """Consumidor fail-closed de auditoria para evidência termodinâmica D02 (`AACA-D02-EXP-001`)."""
-    raise NotImplementedError(
-        "Consumidor D02 em patchwork_audit pendente de implementação no Commit 2"
-    )
+    try:
+        return _verify_d02_evidence(evidence)
+    except ThermodynamicEfficiencyError as exc:
+        raise PatchworkAuditError(
+            f"Falha fail-closed na verificação termodinâmica D02: {exc}",
+            reason=exc.reason,
+            item_id="H3",
+        ) from exc
 
 
 def verify_patchwork_scorecard_gate(
@@ -2083,6 +2092,8 @@ def verify_patchwork_scorecard_gate(
 ) -> PatchworkScorecardV2:
     """Portão fail-closed da taxonomia canônica, recibos de execução SHA-256 e scorecard Patchwork AGI v2.0."""
     _validate_canonical_taxonomy()
+    if d02_evidence is not None:
+        verify_d02_thermodynamic_efficiency_evidence(d02_evidence)
     _index_and_validate_execution_receipts(execution_receipts)
     resolved_root = Path(repo_root).resolve()
     active_scorecard = (
