@@ -57,9 +57,12 @@ from arkhe_runtime.eval_receipt import (  # noqa: E402
     EvaluationReceipt,
     EvaluationReceiptError,
     EvaluatorKeyRegistry,
-    canonical_json_bytes,
-    sha256_canonical,
     verify_evaluation_receipt,
+)
+from arkhe_runtime.experiment_contract import (  # noqa: E402
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
 )
 from arkhe_runtime.mlops_tracking import (  # noqa: E402
     DRIFT_ENVELOPE_SCHEMA_VERSION,
@@ -284,6 +287,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    raise ValueError(f"Constante JSON não finita proibida sob JCS (RFC 8785): {constant!r}")
+
+
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     if not path.is_file():
         raise MlopsTrackingError(
@@ -291,8 +298,11 @@ def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
             reason=f"missing_{label}_file",
         )
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise MlopsTrackingError(
             f"Falha ao ler JSON de {label} em '{path}': {exc}",
             reason=f"invalid_{label}_json",
@@ -434,6 +444,13 @@ def _load_receipt_payload(
 def _load_algorithm_card(card_path: Path) -> AlgorithmCardV1:
     """Carrega e valida um `AlgorithmCardV1` JSON via `validate_algorithm_card`."""
     raw = _read_json_object(card_path, label="algorithm_card")
+    unknown_card_keys = sorted(set(raw.keys()) - _ALLOWED_ALGORITHM_CARD_FIELDS)
+    if unknown_card_keys:
+        raise AlgorithmCardError(
+            f"Campos desconhecidos em AlgorithmCardV1: {', '.join(unknown_card_keys)}.",
+            reason="unknown_algorithm_card_fields",
+            invariant="AACA-I1",
+        )
     raw_adv = raw.get("adversarial_test")
     if not isinstance(raw_adv, Mapping):
         raise AlgorithmCardError(
@@ -441,11 +458,27 @@ def _load_algorithm_card(card_path: Path) -> AlgorithmCardV1:
             reason="invalid_adversarial_test",
             invariant="AACA-I2",
         )
+    unknown_adv_keys = sorted(set(raw_adv.keys()) - _ALLOWED_ADVERSARIAL_TEST_FIELDS)
+    if unknown_adv_keys:
+        raise AlgorithmCardError(
+            f"Campos desconhecidos em AlgorithmCardV1.adversarial_test: "
+            f"{', '.join(unknown_adv_keys)}.",
+            reason="unknown_adversarial_test_fields",
+            invariant="AACA-I2",
+        )
     raw_bound = raw.get("impossibility_bound")
     if not isinstance(raw_bound, Mapping):
         raise AlgorithmCardError(
             "Campo 'impossibility_bound' deve ser um objeto JSON válido em AlgorithmCardV1.",
             reason="invalid_impossibility_bound",
+            invariant="AACA-I3",
+        )
+    unknown_bound_keys = sorted(set(raw_bound.keys()) - _ALLOWED_IMPOSSIBILITY_BOUND_FIELDS)
+    if unknown_bound_keys:
+        raise AlgorithmCardError(
+            f"Campos desconhecidos em AlgorithmCardV1.impossibility_bound: "
+            f"{', '.join(unknown_bound_keys)}.",
+            reason="unknown_impossibility_bound_fields",
             invariant="AACA-I3",
         )
     raw_failure_modes = raw.get("failure_modes")
@@ -549,6 +582,13 @@ def _load_and_audit_calibration_evidence(
 ) -> tuple[str, float, float]:
     """Carrega `CalibrationShiftEvidence`, audita ECE e conformal sob shift e retorna digest + métricas."""
     raw = _read_json_object(evidence_path, label="calibration_evidence")
+    unknown_cal_keys = sorted(set(raw.keys()) - _ALLOWED_CALIBRATION_EVIDENCE_FIELDS)
+    if unknown_cal_keys:
+        raise CalibrationConformalError(
+            f"Campos desconhecidos em CalibrationShiftEvidence: {', '.join(unknown_cal_keys)}.",
+            reason="unknown_calibration_evidence_fields",
+            invariant="AACA-I4",
+        )
 
     raw_confidences = raw.get("confidences")
     raw_outcomes = raw.get("outcomes")
@@ -567,11 +607,21 @@ def _load_and_audit_calibration_evidence(
             invariant="AACA-I4",
         )
 
-    raw_ece_spec = raw.get("ece_spec") or {}
+    raw_ece_spec = raw.get("ece_spec")
+    if raw_ece_spec is None:
+        raw_ece_spec = {}
     if not isinstance(raw_ece_spec, Mapping):
         raise CalibrationConformalError(
             "Campo 'ece_spec' deve ser objeto JSON em CalibrationShiftEvidence.",
             reason="invalid_ece_spec",
+            invariant="AACA-I4",
+        )
+    unknown_ece_keys = sorted(set(raw_ece_spec.keys()) - _ALLOWED_ECE_SPEC_FIELDS)
+    if unknown_ece_keys:
+        raise CalibrationConformalError(
+            f"Campos desconhecidos em CalibrationShiftEvidence.ece_spec: "
+            f"{', '.join(unknown_ece_keys)}.",
+            reason="unknown_ece_spec_fields",
             invariant="AACA-I4",
         )
     try:
@@ -594,11 +644,21 @@ def _load_and_audit_calibration_evidence(
         min_samples=raw_ece_spec.get("min_samples", 5),
     )
 
-    raw_conformal_spec = raw.get("conformal_spec") or {}
+    raw_conformal_spec = raw.get("conformal_spec")
+    if raw_conformal_spec is None:
+        raw_conformal_spec = {}
     if not isinstance(raw_conformal_spec, Mapping):
         raise CalibrationConformalError(
             "Campo 'conformal_spec' deve ser objeto JSON em CalibrationShiftEvidence.",
             reason="invalid_conformal_spec",
+            invariant="AACA-I11",
+        )
+    unknown_conformal_keys = sorted(set(raw_conformal_spec.keys()) - _ALLOWED_CONFORMAL_SPEC_FIELDS)
+    if unknown_conformal_keys:
+        raise CalibrationConformalError(
+            f"Campos desconhecidos em CalibrationShiftEvidence.conformal_spec: "
+            f"{', '.join(unknown_conformal_keys)}.",
+            reason="unknown_conformal_spec_fields",
             invariant="AACA-I11",
         )
     try:
@@ -693,7 +753,7 @@ def _load_and_audit_calibration_evidence(
         observed_drift_psi=evidence.observed_drift_psi,
     )
 
-    evidence_digest = sha256_canonical(
+    evidence_digest = sha256_jcs_canonical(
         {
             "ece_audit_digest": ece_result.audit_digest,
             "conformal_report_digest": conformal_report.report_digest,
@@ -936,7 +996,7 @@ def ingest_eval_receipt(
         verdict_out_path.parent.mkdir(parents=True, exist_ok=True)
         verdict_payload = persisted_verdict.to_canonical_dict()
         verdict_out_path.write_text(
-            canonical_json_bytes(verdict_payload).decode("utf-8") + "\n",
+            jcs_canonical_bytes(verdict_payload).decode("utf-8") + "\n",
             encoding="utf-8",
         )
 
@@ -969,6 +1029,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         AlgorithmCardError,
         CalibrationConformalError,
         EvaluationReceiptError,
+        ExperimentContractError,
         MlopsConfigError,
         MlopsTrackingError,
     ) as exc:
@@ -982,7 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "verdict": verdict.to_canonical_dict(),
         "verdict_digest": verdict.compute_verdict_digest(),
     }
-    sys.stdout.write(canonical_json_bytes(summary).decode("utf-8") + "\n")
+    sys.stdout.write(jcs_canonical_bytes(summary).decode("utf-8") + "\n")
     sys.stdout.flush()
     return EXIT_OK if verdict.passed else EXIT_DRIFT_REJECTED
 

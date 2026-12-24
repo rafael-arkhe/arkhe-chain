@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_algorithm_card import EpistemicState
-from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 from arkhe_runtime.http_egress import HttpEgressError, fetch_bounded_bytes, read_bounded_bytes
 from arkhe_runtime.model_artifact_manifest import (
     HarnessArtifactBlock,
@@ -387,8 +387,8 @@ class DriftEnvelope:
         }
 
     def compute_envelope_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do envelope configurado."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do envelope configurado."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -593,8 +593,8 @@ class EvalRunRecord:
         return canonical
 
     def compute_record_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do `EvalRunRecord`."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do `EvalRunRecord`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -674,8 +674,8 @@ class DriftCheckVerdict:
         }
 
     def compute_verdict_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do veredito de drift."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do veredito de drift."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
     def verify_fail_closed(self) -> DriftCheckVerdict:
         """Valida estruturalmente o veredito em modo fail-closed e retorna a própria instância."""
@@ -765,9 +765,9 @@ def evaluate_drift_envelope(
         )
 
     canonical_record = record.to_canonical_dict()
-    record_digest = sha256_canonical(canonical_record)
+    record_digest = sha256_jcs_canonical(canonical_record)
     canonical_envelope = envelope.to_canonical_dict()
-    envelope_digest = sha256_canonical(canonical_envelope)
+    envelope_digest = sha256_jcs_canonical(canonical_envelope)
     effective_checked_at = int(time.time()) if checked_at is None else checked_at
     _require_strict_pos_int(effective_checked_at, "checked_at")
 
@@ -961,7 +961,7 @@ class MlflowOrLocalTracker:
 
     def _append_ledger_entry(self, entry: Mapping[str, Any]) -> None:
         self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        line = canonical_json_bytes(entry).decode("utf-8") + "\n"
+        line = jcs_canonical_bytes(entry).decode("utf-8") + "\n"
         with self._ledger_path.open("a", encoding="utf-8") as handle:
             handle.write(line)
 
@@ -1019,7 +1019,7 @@ class MlflowOrLocalTracker:
                 reason="invalid_eval_run_record",
             )
         canonical_record = record.to_canonical_dict()
-        record_digest = sha256_canonical(canonical_record)
+        record_digest = sha256_jcs_canonical(canonical_record)
 
         if self._mlflow is not None:
             self._log_to_mlflow(canonical_record, record_digest)
@@ -1044,7 +1044,7 @@ class MlflowOrLocalTracker:
         """Avalia regressão de drift/latência fail-closed e persiste o veredito no ledger local."""
         verdict = evaluate_drift_envelope(record, envelope, checked_at=checked_at)
         canonical_verdict = verdict.to_canonical_dict()
-        verdict_digest = sha256_canonical(canonical_verdict)
+        verdict_digest = sha256_jcs_canonical(canonical_verdict)
         self._append_ledger_entry(
             {
                 "backend": self.backend_name,
@@ -1088,7 +1088,7 @@ class MlflowOrLocalTracker:
                     f"Linha {line_number} do ledger local não contém record/record_digest válidos.",
                     reason="invalid_ledger_entry",
                 )
-            computed_digest = sha256_canonical(payload)
+            computed_digest = sha256_jcs_canonical(payload)
             if computed_digest != expected_digest:
                 raise MlopsTrackingError(
                     f"Adulteração detectada na linha {line_number} do ledger local: "
@@ -1165,12 +1165,6 @@ class MlopsConfigError(ValueError):
 
 class MlflowTrackingError(RuntimeError):
     """Erro fail-closed de comunicação com o servidor MLflow HTTP."""
-
-
-def _canonical_json_bytes(payload: Any) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
 
 
 def _validate_hex_digest(value: str, *, length: int, field_name: str) -> str:
@@ -1293,7 +1287,7 @@ def compute_dvc_manifest_sha256(
         "config_sha256": remote_cfg.config_sha256,
         "tracked_artifacts": normalized_artifacts,
     }
-    return hashlib.sha256(_canonical_json_bytes(manifest_payload)).hexdigest()
+    return sha256_jcs_canonical(manifest_payload)
 
 
 @dataclass(frozen=True)

@@ -2256,11 +2256,33 @@ def test_record_mlops_eval_rejects_unknown_keys_in_algorithm_card_and_calibratio
             "strategy": "uniform",
             "max_ece": 0.10,
         },
-        "calibration_nonconformity_scores": [0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30],
+        "calibration_nonconformity_scores": [
+            0.05,
+            0.08,
+            0.10,
+            0.12,
+            0.15,
+            0.18,
+            0.20,
+            0.22,
+            0.25,
+            0.30,
+        ],
         "eval_nonconformity_scores": [0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.23, 0.24, 0.26],
         "calibration_likelihood_weights": [1.0] * 10,
         "eval_likelihood_weights": [1.0] * 10,
-        "baseline_nonconformity_scores": [0.05, 0.09, 0.11, 0.13, 0.16, 0.19, 0.20, 0.22, 0.24, 0.25],
+        "baseline_nonconformity_scores": [
+            0.05,
+            0.09,
+            0.11,
+            0.13,
+            0.16,
+            0.19,
+            0.20,
+            0.22,
+            0.24,
+            0.25,
+        ],
         "conformal_spec": {
             "alpha": 0.10,
             "coverage_margin": 0.05,
@@ -2275,7 +2297,9 @@ def test_record_mlops_eval_rejects_unknown_keys_in_algorithm_card_and_calibratio
     cli_env = dict(os.environ)
     cli_env.pop("MLFLOW_TRACKING_URI", None)
 
-    def _run_cli(card_path: Path, cal_path: Path, case_name: str) -> subprocess.CompletedProcess[str]:
+    def _run_cli(
+        card_path: Path, cal_path: Path, case_name: str
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 sys.executable,
@@ -2324,7 +2348,9 @@ def test_record_mlops_eval_rejects_unknown_keys_in_algorithm_card_and_calibratio
         card_file = tmp_path / f"{case_name}.json"
         card_file.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         proc = _run_cli(card_file, valid_cal_path, case_name)
-        assert proc.returncode == 1, f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        assert proc.returncode == 1, (
+            f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        )
         assert "FAIL_CLOSED:" in proc.stderr
 
     # Casos inválidos em CalibrationShiftEvidence (raiz, ece_spec, conformal_spec).
@@ -2346,6 +2372,7 @@ def test_record_mlops_eval_rejects_unknown_keys_in_algorithm_card_and_calibratio
         cal_file = tmp_path / f"{case_name}.json"
         cal_file.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         proc = _run_cli(valid_card_path, cal_file, case_name)
-        assert proc.returncode == 1, f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        assert proc.returncode == 1, (
+            f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        )
         assert "FAIL_CLOSED:" in proc.stderr
-
