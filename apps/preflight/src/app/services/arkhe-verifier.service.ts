@@ -558,10 +558,6 @@ export class ArkheVerifierService {
   private handleWorkerCrash(error: Error): void {
     this.terminateWorker(error);
     this.workerRegisteredAudioIds.clear();
-    // Restart a fresh worker immediately if not disposed
-    if (!this.disposed) {
-      this.ensureWorker();
-    }
   }
 
   private terminateWorker(reason: Error): void {

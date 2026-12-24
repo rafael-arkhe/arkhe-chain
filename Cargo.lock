@@ -646,6 +646,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-observability",
  "arkhe-probes",
+ "arkhe-runtime",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
@@ -2544,6 +2545,7 @@ dependencies = [
  "rand 0.8.8",
  "risc0-zkvm",
  "rsa",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2552,6 +2554,7 @@ dependencies = [
  "spki 0.7.3",
  "subtle",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "x509-cert 0.2.5",
 ]
 

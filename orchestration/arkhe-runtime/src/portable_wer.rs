@@ -152,13 +152,13 @@ impl WerSigner for KmsHsmSigner {
     }
 }
 
-use arkhe_runtime_client::http_egress::{build_hardened_http_client, read_http_body_bounded};
 pub use arkhe_runtime_client::http_egress::{
-    validate_service_url, DEFAULT_HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
+    build_hardened_http_client, read_http_body_bounded, validate_service_url,
+    validate_service_url_with_loopback as validate_service_url_with_policy,
+    DEFAULT_HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
 };
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// HTTP KMS/HSM signing backend. Never stores raw key material locally; authenticates
 /// using an optional bearer token read from an environment variable.
 pub struct HttpKmsBackend {

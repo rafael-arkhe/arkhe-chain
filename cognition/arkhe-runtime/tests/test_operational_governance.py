@@ -3313,6 +3313,11 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
         agi_to_asi_transition_gate=gate,
     )
 
+    # Tipo inválido para go_no_go_snapshot falha fechado na construção.
+    with pytest.raises(AgiToAsiTransitionError) as exc_invalid_type:
+        replace(_make_full_agi_preconditions(), go_no_go_snapshot="invalido")  # type: ignore[arg-type]
+    assert exc_invalid_type.value.reason == "invalid_go_no_go_snapshot"
+
     # 5 flags operacionais + AacaTransitionEvidence válidos, mas go_no_go_snapshot=None
     operational_only = TransitionGatePreconditions(
         patchwork_agi_candidate_verified=True,
@@ -3328,6 +3333,27 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
         aaca_evidence=_make_full_aaca_transition_evidence(),
         go_no_go_snapshot=None,
     )
+    assert operational_only.all_satisfied() is False
+    assert operational_only.missing_preconditions() == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_none_trans:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=operational_only,
+        )
+    assert exc_none_trans.value.reason == "missing_go_no_go_snapshot"
+    assert exc_none_trans.value.missing_preconditions == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_none_emit:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=operational_only,
+        )
+    assert exc_none_emit.value.reason == "missing_go_no_go_snapshot"
 
     with pytest.raises(AgiToAsiTransitionError) as exc_none_promote:
         controller.authorize_stage_promotion(
@@ -3379,6 +3405,8 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
     for idx, go_no_go_key in enumerate(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS):
         incomplete_flag_snapshot = replace(full_snapshot, **{go_no_go_key: False})
         precond_flag = replace(operational_only, go_no_go_snapshot=incomplete_flag_snapshot)
+        assert precond_flag.all_satisfied() is False
+        assert precond_flag.missing_preconditions() == (go_no_go_key,)
 
         with pytest.raises(AgiToAsiTransitionError) as exc_stage:
             gate.evaluate_stage_transition(
@@ -3462,6 +3490,16 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
         assert exc_digest.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
         assert exc_digest.value.missing_preconditions == (go_no_go_key,)
 
+        with pytest.raises(AgiToAsiTransitionError) as exc_digest_emit:
+            gate.evaluate_authority_token_emission(
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_digest,
+            )
+        assert exc_digest_emit.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_digest_emit.value.missing_preconditions == (go_no_go_key,)
+
     # Caminho válido: 5/5 operacionais + AACA + 5/5 Go/No-Go aprovam e vinculam digest JCS
     complete_preconditions = replace(operational_only, go_no_go_snapshot=full_snapshot)
     assert complete_preconditions.all_satisfied() is True
@@ -3475,6 +3513,20 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
     assert full_snapshot.snapshot_digest() == sha256_jcs_canonical(
         full_snapshot.canonical_payload()
     )
+    mutated_digests = dict(full_snapshot.evidence_digests)
+    mutated_digests["eu_ai_act_art55_signed_off"] = _hex64("f")
+    mutated_snap = replace(full_snapshot, evidence_digests=mutated_digests)
+    precond_mutated = replace(operational_only, go_no_go_snapshot=mutated_snap)
+    assert precond_mutated.preconditions_digest() != complete_preconditions.preconditions_digest()
+
+    decision = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=complete_preconditions,
+    )
+    assert decision.approved is True
+    assert decision.preconditions_digest == complete_preconditions.preconditions_digest()
 
     controller.authorize_stage_promotion(
         target_stage=AutonomyStage.ASI_1,

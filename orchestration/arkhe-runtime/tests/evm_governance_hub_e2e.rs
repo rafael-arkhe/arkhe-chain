@@ -363,6 +363,8 @@ fn build_test_federation_config(
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
     }
 }
 

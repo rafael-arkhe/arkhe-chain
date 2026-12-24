@@ -30,6 +30,20 @@ from enum import Enum
 from statistics import NormalDist
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_algorithm_card import (
+    EPISTEMIC_STATE_RANK as _CANONICAL_EPISTEMIC_RANK,
+)
+from arkhe_runtime.aaca_algorithm_card import (
+    AdmissionGateId,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+)
+
+# Aliases explícitos apontando para a fonte única canônica em `aaca_algorithm_card`.
+GateId = AdmissionGateId
+AlgorithmCard = AlgorithmCardV1
+
 AACA_SCHEMA_VERSION = "arkhe.aaca-gates.v1"
 _AACA_PROOF_DOMAIN = "ARKHE:AACA:GATE_DECISION:v1:"
 
@@ -45,36 +59,6 @@ class AlgorithmId(str, Enum):
     A7 = "A7"  # Lasso Regression (estabilidade de suporte)
     A17 = "A17"  # Bayesian Networks (d-separação contra confundidor oculto)
     A18 = "A18"  # Gaussian Processes (cobertura conformal não estacionária)
-
-
-class AlgorithmFamily(str, Enum):
-    """Famílias algorítmicas canônicas da AACA."""
-
-    F1_LINEAR = "F1"
-    F2_INSTANCE_PROBABILISTIC = "F2"
-
-
-class GateId(str, Enum):
-    """Portões de admissão algorítmica AACA."""
-
-    A_G0 = "A-G0"
-    A_G1 = "A-G1"
-    A_G2 = "A-G2"
-    A_G3 = "A-G3"
-    A_G4 = "A-G4"
-    A_G5 = "A-G5"
-    A_G6 = "A-G6"
-    A_G7 = "A-G7"
-    A_G8 = "A-G8"
-
-
-class EpistemicState(str, Enum):
-    """Estado epistêmico derivado exclusivamente de artefatos de evidência (AACA-I9 / S4)."""
-
-    UNVERIFIED = "UNVERIFIED"
-    EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
-    CALIBRATED_AND_CONFORMAL = "CALIBRATED_AND_CONFORMAL"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
 
 
 class ImpossibilityBoundType(str, Enum):
@@ -190,29 +174,6 @@ class EvidenceArtifact:
     formal_proof: str | None = None
     verified_gates: tuple[GateId, ...] = ()
     metrics: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True, slots=True)
-class AlgorithmCard:
-    """Contrato `AlgorithmCard` v1 exigido pelo Plano A da AACA."""
-
-    algorithm_id: AlgorithmId
-    family: AlgorithmFamily
-    invariant: InvariantSpec
-    failure_modes: tuple[str, ...]
-    adversarial_test: AdversarialTestSpec
-    impossibility_bound: ImpossibilityBoundSpec
-    problem_class: str
-    inductive_bias: str
-    gate: GateId
-    evidence: EvidenceArtifact
-    claimed_epistemic_state: EpistemicState | None = None
-    schema_version: str = AACA_SCHEMA_VERSION
-
-    @property
-    def epistemic_state(self) -> EpistemicState:
-        """Deriva `epistemic_state` exclusivamente dos artefatos de evidência."""
-        return derive_epistemic_state(self.evidence)
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,12 +369,7 @@ class Ag4StructureUncertaintyGateProtocol(Protocol):
 # Validação fail-closed de AlgorithmCard v1 e proof_hash canônico
 # ---------------------------------------------------------------------------
 
-_EPISTEMIC_RANK: dict[EpistemicState, int] = {
-    EpistemicState.UNVERIFIED: 0,
-    EpistemicState.EMPIRICALLY_VALIDATED: 1,
-    EpistemicState.CALIBRATED_AND_CONFORMAL: 2,
-    EpistemicState.FORMALLY_VERIFIED: 3,
-}
+_EPISTEMIC_RANK: Mapping[EpistemicState, int] = _CANONICAL_EPISTEMIC_RANK
 
 _EXPECTED_FAMILY_BY_ALGORITHM: dict[AlgorithmId, AlgorithmFamily] = {
     AlgorithmId.A1: AlgorithmFamily.F1_LINEAR,
@@ -522,7 +478,7 @@ def validate_algorithm_card(
     derived_state = derive_epistemic_state(card.evidence)
 
     # AACA-I12: proibição de aprovação por inferência entre gates
-    if card.gate is not expected_gate:
+    if card.admission_gate is not expected_gate:
         return _make_decision(
             gate_id=expected_gate,
             algorithm_id=expected_algorithm_id,
@@ -531,10 +487,13 @@ def validate_algorithm_card(
             epistemic_state=EpistemicState.UNVERIFIED,
             reason=(
                 f"Proibida inferência entre gates (AACA-I12): cartão declarado para "
-                f"{card.gate.value}, mas gate exigido é {expected_gate.value}."
+                f"{card.admission_gate.value}, mas gate exigido é {expected_gate.value}."
             ),
             card_artifact_hash=artifact_hash,
-            diagnostics={"card_gate": card.gate.value, "expected_gate": expected_gate.value},
+            diagnostics={
+                "card_gate": card.admission_gate.value,
+                "expected_gate": expected_gate.value,
+            },
         )
 
     if card.algorithm_id is not expected_algorithm_id:
