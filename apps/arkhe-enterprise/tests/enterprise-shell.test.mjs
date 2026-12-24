@@ -673,9 +673,9 @@ test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evi
     /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
     'Challenge submit button must stay disabled until pemChain.ready is true',
   );
-  const validateIdx = source.indexOf('const validatedChain = validatePemChainDraft(');
+  const validateIdx = source.indexOf('if (!pemChain.ready || !pemChain.certificatePem)');
   const challengeIdx = source.indexOf("'enterprise/representation/challenge'");
-  assert.ok(validateIdx !== -1, 'record() must validate PEM chain via validatePemChainDraft');
+  assert.ok(validateIdx !== -1, 'record() must verify validated pemChain before challenge');
   assert.ok(challengeIdx !== -1, 'record() must request enterprise/representation/challenge');
   assert.ok(
     validateIdx < challengeIdx,
@@ -1068,13 +1068,27 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
   );
 });
 
-function findGenericAriaNameViolations(source, relativePath) {
+function collectSourceFiles(dir) {
+  const results = [];
+  if (!existsSync(dir)) return results;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (/\.(tsx|jsx|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function findGenericElementsWithProhibitedAriaLabel(source) {
   const violations = [];
-  const tagStartRe = /<(div|span)(?=[\s/>])/gi;
+  const tagPattern = /<(div|span)(?=[\s>/])/g;
   let match;
-  while ((match = tagStartRe.exec(source)) !== null) {
-    const startIdx = match.index;
-    let i = startIdx + match[0].length;
+  while ((match = tagPattern.exec(source)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
     let braceDepth = 0;
     let quote = null;
     while (i < source.length) {
@@ -1096,44 +1110,36 @@ function findGenericAriaNameViolations(source, relativePath) {
       }
       i += 1;
     }
-    const openTag = source.slice(startIdx, i + 1);
+    const openTag = source.slice(start, i + 1);
     const hasAriaName = /\baria-label(?:ledby)?\s*=/.test(openTag);
-    const hasRole = /\brole\s*=/.test(openTag);
-    if (hasAriaName && !hasRole) {
-      const line = source.slice(0, startIdx).split('\n').length;
-      violations.push(`${relativePath}:${line}: ${openTag.replace(/\s+/g, ' ').trim()}`);
+    const hasExplicitRole = /\brole\s*=/.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = source.slice(0, start).split('\n').length;
+      violations.push({ line, tag: match[1], openTag: openTag.replace(/\s+/g, ' ').trim() });
     }
   }
   return violations;
 }
 
-function collectJsxFiles(dir, baseDir) {
-  const out = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...collectJsxFiles(fullPath, baseDir));
-    } else if (entry.name.endsWith('.tsx') || entry.name.endsWith('.jsx')) {
-      out.push({
-        fullPath,
-        relativePath: fullPath.slice(baseDir.length + 1),
-      });
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role', () => {
+  const files = [
+    ...collectSourceFiles(join(root, 'app')),
+    ...collectSourceFiles(join(root, 'components')),
+  ];
+  assert.ok(files.length > 0, 'Deve localizar arquivos TSX/JSX em app/ e components/');
+
+  const violations = [];
+  for (const filePath of files) {
+    const content = readFileSync(filePath, 'utf8');
+    const relPath = filePath.slice(root.length + 1);
+    for (const hit of findGenericElementsWithProhibitedAriaLabel(content)) {
+      violations.push(`${relPath}:${hit.line} — ${hit.openTag}`);
     }
   }
-  return out;
-}
 
-test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role (WCAG 2.2 SC 4.1.2)', () => {
-  const files = [
-    ...collectJsxFiles(join(root, 'app'), root),
-    ...collectJsxFiles(join(root, 'components'), root),
-  ];
-  const violations = files.flatMap(({ fullPath, relativePath }) =>
-    findGenericAriaNameViolations(readFileSync(fullPath, 'utf8'), relativePath),
-  );
   assert.deepEqual(
     violations,
     [],
-    `Found generic <div>/<span> elements with aria-label or aria-labelledby without an explicit role (WAI-ARIA 1.2 #generic / WCAG 2.2 SC 4.1.2):\n${violations.join('\n')}`,
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
   );
 });

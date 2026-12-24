@@ -749,13 +749,13 @@ test('event inspection modal safely renders XSS payload as textContent and copie
   }
 });
 
-test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role (WCAG 2.2 SC 4.1.2)', () => {
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role', () => {
   const violations = [];
-  const tagStartRe = /<(div|span)(?=[\s/>])/gi;
+  const tagPattern = /<(div|span)(?=[\s>/])/gi;
   let match;
-  while ((match = tagStartRe.exec(html)) !== null) {
-    const startIdx = match.index;
-    let i = startIdx + match[0].length;
+  while ((match = tagPattern.exec(html)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
     let quote = null;
     while (i < html.length) {
       const ch = html[i];
@@ -768,18 +768,18 @@ test('no generic <div>/<span> with aria-label or aria-labelledby without explici
       }
       i += 1;
     }
-    const openTag = html.slice(startIdx, i + 1);
+    const openTag = html.slice(start, i + 1);
     const hasAriaName = /\baria-label(?:ledby)?\s*=/i.test(openTag);
-    const hasRole = /\brole\s*=/i.test(openTag);
-    if (hasAriaName && !hasRole) {
-      const line = html.slice(0, startIdx).split('\n').length;
-      violations.push(`public/index.html:${line}: ${openTag.replace(/\s+/g, ' ').trim()}`);
+    const hasExplicitRole = /\brole\s*=/i.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = html.slice(0, start).split('\n').length;
+      violations.push(`public/index.html:${line} — ${openTag.replace(/\s+/g, ' ').trim()}`);
     }
   }
 
   assert.deepEqual(
     violations,
     [],
-    `Found generic <div>/<span> elements with aria-label or aria-labelledby without an explicit role (WAI-ARIA 1.2 #generic / WCAG 2.2 SC 4.1.2):\n${violations.join('\n')}`,
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
   );
 });

@@ -1,6 +1,7 @@
 services:
   cert-init:
     image: alpine/openssl:3.3.2
+    security_opt: ["no-new-privileges:true"]
     entrypoint: ["/bin/sh", "/scripts/gen-certs.sh", "/certs"]
     volumes:
       - ./gen-certs.sh:/scripts/gen-certs.sh:ro
@@ -8,9 +9,10 @@ services:
 
   postgres:
     image: postgres:16-alpine
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_USER: arkhe
-      POSTGRES_PASSWORD: arkhe-federation-dev-password
+      POSTGRES_PASSWORD: ${ARKHE_FEDERATION_POSTGRES_PASSWORD:?Defina ARKHE_FEDERATION_POSTGRES_PASSWORD para iniciar a stack de federação}
       POSTGRES_DB: arkhe_wormgraph
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U arkhe -d arkhe_wormgraph"]
@@ -22,6 +24,7 @@ services:
     build:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
+    security_opt: ["no-new-privileges:true"]
     entrypoint: ["/usr/local/bin/arkhe-cognition-server"]
     depends_on:
       cert-init:
@@ -46,6 +49,7 @@ services:
     build:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
+    security_opt: ["no-new-privileges:true"]
     entrypoint: ["/usr/local/bin/arkhe-lean-verifier-server"]
     depends_on:
       cert-init:
@@ -72,6 +76,7 @@ services:
     build:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
+    security_opt: ["no-new-privileges:true"]
     entrypoint: ["/usr/local/bin/arkhe-evidence-anchor-server"]
     depends_on:
       cert-init:
@@ -96,6 +101,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/federation/Dockerfile.arkhe-runtime
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -108,14 +114,14 @@ services:
       arkhe-evidence-anchor:
         condition: service_started
     ports:
-      - "8788:8788"
-      - "50054:50054"
+      - "127.0.0.1:8788:8788"
+      - "127.0.0.1:50054:50054"
     environment:
       ARKHE_LISTEN: "0.0.0.0:8788"
       ARKHE_API_TOKEN: "${ARKHE_API_TOKEN:-0123456789abcdef0123456789abcdef}"
       ARKHE_ACTOR: "${ARKHE_ACTOR:-operator@arkhe}"
       ARKHE_TENANT_ID: "${ARKHE_TENANT_ID:-federation-dev}"
-      DATABASE_URL: "postgres://arkhe:arkhe-federation-dev-password@postgres:5432/arkhe_wormgraph"
+      DATABASE_URL: "postgres://arkhe:${ARKHE_FEDERATION_POSTGRES_PASSWORD:?Defina ARKHE_FEDERATION_POSTGRES_PASSWORD para iniciar a stack de federação}@postgres:5432/arkhe_wormgraph"
       ARKHE_COGNITION_GRPC_URL: "https://cognition.arkhe.local:50051"
       ARKHE_COGNITION_SERVER_DOMAIN: "cognition.arkhe.local"
       ARKHE_COGNITION_PUBKEY_HEX: "${ARKHE_COGNITION_PUBKEY_HEX:-7b7391d2b150e0a7e0a00a08f0a4f259296420f529f6174f139f7e58d22e25f3}"
@@ -150,6 +156,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/federation/Dockerfile.arkhe-runtime
+    security_opt: ["no-new-privileges:true"]
     entrypoint: ["/usr/local/bin/arkhe-safety-gateway"]
     depends_on:
       cert-init:
@@ -157,7 +164,7 @@ services:
       arkhe-runtime:
         condition: service_started
     ports:
-      - "50055:50055"
+      - "127.0.0.1:50055:50055"
     environment:
       ARKHE_SAFETY_DAEMON_SOCKET: "/run/arkhe/safety-daemon.sock"
       ARKHE_SAFETY_GATEWAY_SOCKET: "/run/arkhe/safety-gateway.sock"
