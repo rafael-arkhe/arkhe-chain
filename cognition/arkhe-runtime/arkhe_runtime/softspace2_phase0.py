@@ -18,19 +18,27 @@ Fronteiras canônicas de não-duplicação:
   `gJds5lxZPoI` (`arkhe-chain#1664` `RetrievalSecurityContext`).
 - **Política Documental (`ADR-021`):** exige redação e evidência em `pt-BR` antes de
   qualquer selagem em `MANIFEST.sha256` (`scripts/source_manifest.py`).
+- **Canonicalização (`F0-I03`):** todo digest de manifesto de congelamento e evidência
+  de decisão `OD-XX` impõe disciplina `UTF-8 -> NFC -> RFC 8785 JCS` fail-closed,
+  rejeitando UTF-8 inválido, valores não finitos (`NaN`/`Inf`) e colisões de chave NFC.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes canônicas da Phase 0 (`SOFTSPACE2-CORE-CONTRACT` v2.2.0-draft)
@@ -367,8 +375,16 @@ def _parse_positive_decimal(value: Decimal | int | float | str) -> Decimal:
 
 
 def _compute_freeze_manifest_sha256(payload: Mapping[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(PHASE0_FREEZE_MANIFEST_DOMAIN + canonical.encode("utf-8")).hexdigest()
+    """Computa SHA-256 com separação de domínio sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
+    try:
+        canonical = jcs_canonical_bytes(payload)
+    except ExperimentContractError as exc:
+        raise Phase0FreezeError(
+            f"Canonicalização UTF-8 -> NFC -> RFC 8785 JCS rejeitada no manifesto Phase 0: {exc}",
+            reason="invalid_jcs_canonical_payload",
+            invariant="F0-I03",
+        ) from exc
+    return hashlib.sha256(PHASE0_FREEZE_MANIFEST_DOMAIN + canonical).hexdigest()
 
 
 def default_contract_path() -> Path:
@@ -378,13 +394,32 @@ def default_contract_path() -> Path:
 
 
 def compute_decision_evidence_sha256(decision_id: str, canonical_section_body: str) -> str:
-    """Computa o SHA-256 determinístico com separação de domínio para uma seção `OD-XX`."""
-    normalized = canonical_section_body.replace("\r\n", "\n").strip()
+    """Computa SHA-256 determinístico (`UTF-8 -> NFC`, `F0-I03`) com separação de domínio para `OD-XX`."""
+    if not isinstance(decision_id, str) or not isinstance(canonical_section_body, str):
+        raise Phase0FreezeError(
+            "decision_id e canonical_section_body devem ser strings UTF-8 válidas",
+            reason="invalid_evidence_utf8",
+            invariant="F0-I03",
+        )
+    try:
+        decision_id.encode("utf-8", errors="strict")
+        canonical_section_body.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise Phase0FreezeError(
+            f"Evidência Phase 0 contém sequência inválida em UTF-8: {exc}",
+            reason="invalid_evidence_utf8",
+            invariant="F0-I03",
+        ) from exc
+    normalized_id = unicodedata.normalize("NFC", decision_id.strip())
+    normalized_body = unicodedata.normalize(
+        "NFC",
+        canonical_section_body.replace("\r\n", "\n").strip(),
+    )
     payload = (
         PHASE0_DECISION_EVIDENCE_DOMAIN
-        + decision_id.strip().encode("utf-8")
+        + normalized_id.encode("utf-8", errors="strict")
         + b"\x00"
-        + normalized.encode("utf-8")
+        + normalized_body.encode("utf-8", errors="strict")
     )
     return hashlib.sha256(payload).hexdigest()
 

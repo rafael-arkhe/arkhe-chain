@@ -518,6 +518,7 @@ class AgenticCognitiveCycle:
         self._previous_action: str | None = None
         self._last_value = 0.0
         self._recent_vetoes = 0
+        self._recent_failed_actions: list[str] = []
         self.step_index = 0
         self._checkpoint_seq = 0
         self._halted: bool = False
@@ -1097,6 +1098,7 @@ class AgenticCognitiveCycle:
             "previous_action": self._previous_action,
             "last_value": float(self._last_value),
             "recent_vetoes": int(self._recent_vetoes),
+            "recent_failed_actions": list(self._recent_failed_actions),
             "step_index": int(self.step_index),
             "planner_receipt_utility_weight": float(self.planner_receipt_utility_weight),
             "planner_curiosity_weight": float(self.planner_curiosity_weight),
@@ -1111,6 +1113,13 @@ class AgenticCognitiveCycle:
         self._previous_action = state["previous_action"]
         self._last_value = float(state["last_value"])
         self._recent_vetoes = int(state["recent_vetoes"])
+        raw_failed_actions = state.get("recent_failed_actions", [])
+        self._recent_failed_actions = (
+            [str(act) for act in raw_failed_actions]
+            if isinstance(raw_failed_actions, Sequence)
+            and not isinstance(raw_failed_actions, (str, bytes))
+            else []
+        )
         self.step_index = int(state["step_index"])
         self.planner_receipt_utility_weight = float(
             state.get("planner_receipt_utility_weight", 15.0)
@@ -1670,6 +1679,7 @@ class AgenticCognitiveCycle:
             sensory_energy=energy,
             recent_vetoes=self._recent_vetoes,
             external_goal=external_goal,
+            recent_failed_actions=tuple(self._recent_failed_actions),
         )
         recalled_receipts: list[AnchoredReceipt] = []
         if self.episodic_memory is not None:
@@ -2008,6 +2018,11 @@ class AgenticCognitiveCycle:
             ethics = decision["ethics"]
             if decision["vetoed_first"]:
                 self._recent_vetoes += 1
+                vetoed_action = str(decision.get("preferred_action") or action or "")
+                if vetoed_action:
+                    self._recent_failed_actions.append(vetoed_action)
+                    if len(self._recent_failed_actions) > 8:
+                        self._recent_failed_actions = self._recent_failed_actions[-8:]
             else:
                 self._recent_vetoes = max(0, self._recent_vetoes - 1)
 

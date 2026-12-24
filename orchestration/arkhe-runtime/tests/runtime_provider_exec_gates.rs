@@ -647,3 +647,145 @@ fn signing_key_file_rejects_missing_and_non_0600_modes() {
 
 #[allow(dead_code)]
 fn _assert_evidence_envelope_type(_: EvidenceEnvelope) {}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http_external_provider_client_enforces_ssrf_no_redirect_and_bounded_body() {
+    use arkhe_runtime::exec_dispatch::{ExternalProviderClient, ExternalProviderRequest};
+    use arkhe_runtime::portable_wer::MAX_HTTP_RESPONSE_BYTES;
+    use axum::http::header;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let mk_cfg = |url: &str| {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "Publish".into(),
+            HttpProviderEndpointConfig {
+                provider_id: "hardened-provider".into(),
+                endpoint_url: url.into(),
+                bearer_token: "host-provider-secret-token-123456".into(),
+                timeout_secs: 5,
+            },
+        );
+        HttpExternalProviderConfig { providers }
+    };
+
+    // 1. Fail-closed URL validation: reject metadata/link-local, userinfo, and non-https in production.
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@provider.example/execute",
+        "http://provider.example/execute",
+        "http://127.0.0.1:9999/execute",
+    ] {
+        assert!(
+            HttpExternalProviderClient::new(mk_cfg(forbidden_url)).is_err(),
+            "HttpExternalProviderClient::new must reject {forbidden_url}"
+        );
+    }
+
+    // 2. Hostile loopback server testing HTTP 302 redirect (no Bearer leak) and >2 MiB body.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_leaked_auth = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let leaked_clone = Arc::clone(&redirect_leaked_auth);
+
+    let hostile_app = Router::new()
+        .route(
+            "/redirect-302",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            axum::routing::any(move |headers: HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "receipt_id": "leaked-rcpt", "status": "ok" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized",
+            post(|| async {
+                let pad = "a".repeat(MAX_HTTP_RESPONSE_BYTES + 1024);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "receipt_id": "oversized-rcpt",
+                        "status": pad
+                    })),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, hostile_app).await;
+    });
+
+    let req = ExternalProviderRequest {
+        intent_digest: "aa".repeat(32),
+        operation_id: "bb".repeat(32),
+        idempotency_key: "bb".repeat(32),
+        requested_by: "agent-sec".into(),
+        intent_type: "Publish".into(),
+        target: "cc".repeat(32),
+        parameters_digest: "dd".repeat(32),
+        analysis_digest: "ee".repeat(32),
+        source_digest: "ff".repeat(32),
+        output_digest: "11".repeat(32),
+        invariant_id: "inv-1".into(),
+        module_id: "mod-1".into(),
+    };
+
+    let redirect_client = HttpExternalProviderClient::new_with_loopback(
+        mk_cfg(&format!("http://{addr}/redirect-302")),
+        true,
+    )
+    .expect("loopback redirect provider client must construct");
+    let redirect_err = redirect_client
+        .dispatch(&req)
+        .await
+        .expect_err("HTTP 302 redirect must be rejected fail-closed");
+    assert!(
+        redirect_err.contains("302"),
+        "expected HTTP 302 rejection error, got: {redirect_err}"
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+    assert!(
+        !redirect_leaked_auth.load(Ordering::SeqCst),
+        "Bearer token must never leak across HTTP 302 redirect"
+    );
+
+    let oversized_client = HttpExternalProviderClient::new_with_loopback(
+        mk_cfg(&format!("http://{addr}/oversized")),
+        true,
+    )
+    .expect("loopback oversized provider client must construct");
+    let oversized_err = oversized_client
+        .dispatch(&req)
+        .await
+        .expect_err("response body > 2 MiB must be rejected");
+    assert!(
+        oversized_err.contains("maximum size limit"),
+        "expected bounded-body size limit error, got: {oversized_err}"
+    );
+
+    server_task.abort();
+}
