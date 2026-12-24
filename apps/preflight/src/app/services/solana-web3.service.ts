@@ -26,6 +26,43 @@ export {
   type SolanaRpcJsonError
 } from './solana-rpc-response';
 
+const EPHEMERAL_WALLET_STORAGE_KEYS = [
+  'arkhe_ephemeral_v2',
+  'arkhe_ephemeral_v2_pubkey'
+] as const;
+
+function resolveDefaultSessionStorage(): Pick<Storage, 'removeItem'> | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearEphemeralWalletStorage(storage?: Pick<Storage, 'removeItem'> | null): void {
+  const target = storage === undefined ? resolveDefaultSessionStorage() : storage;
+  if (!target) return;
+  for (const key of EPHEMERAL_WALLET_STORAGE_KEYS) {
+    try {
+      target.removeItem(key);
+    } catch {
+      // Degrada silenciosamente quando o armazenamento de sessão está bloqueado (ex.: SecurityError).
+    }
+  }
+}
+
+export function formatWalletInitError(error: unknown): string {
+  const errorName =
+    error && typeof error === 'object' && 'name' in error && typeof (error as { name: unknown }).name === 'string'
+      ? (error as { name: string }).name
+      : null;
+  if (errorName === 'SecurityError') {
+    return 'Armazenamento de sessão indisponível no navegador. A carteira efêmera permanecerá apenas em memória.';
+  }
+  return 'Não foi possível restaurar a carteira efêmera armazenada.';
+}
+
 interface InjectedSolana {
   isPhantom?: boolean;
   isSolflare?: boolean;

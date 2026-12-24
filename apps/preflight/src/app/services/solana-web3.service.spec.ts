@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { webcrypto } from 'node:crypto';
-import { SolanaProxyError, SolanaWeb3Service } from './solana-web3.service';
+import {
+  clearEphemeralWalletStorage,
+  formatWalletInitError,
+  SolanaProxyError,
+  SolanaWeb3Service
+} from './solana-web3.service';
 import { base58Decode, base58Encode } from './crypto-utils';
 import { memoMessage, signedMemoTransaction } from './solana-transaction';
 
@@ -217,5 +222,76 @@ describe('Solana: real signatures and no synthetic success', () => {
     vi.spyOn(service, 'callRpc').mockRejectedValueOnce(new Error('faucet rate limit'));
     await expect(service.requestAirdrop()).rejects.toThrow('faucet rate limit');
     expect(service.walletState().airdropping).toBe(false);
+  });
+
+  it('clearEphemeralWalletStorage e formatWalletInitError seguem contrato seguro em pt-BR', () => {
+    const removedKeys: string[] = [];
+    clearEphemeralWalletStorage({
+      removeItem: (key: string) => {
+        removedKeys.push(key);
+      }
+    });
+    expect(removedKeys).toEqual(['arkhe_ephemeral_v2', 'arkhe_ephemeral_v2_pubkey']);
+
+    expect(() => clearEphemeralWalletStorage(null)).not.toThrow();
+    expect(() =>
+      clearEphemeralWalletStorage({
+        removeItem: () => {
+          throw new DOMException('Access denied', 'SecurityError');
+        }
+      })
+    ).not.toThrow();
+
+    const secMessage = formatWalletInitError(new DOMException('Access denied', 'SecurityError'));
+    expect(secMessage).toBe(
+      'Armazenamento de sessão indisponível no navegador. A carteira efêmera permanecerá apenas em memória.'
+    );
+    expect(secMessage).not.toContain('SecurityError');
+    expect(secMessage).not.toContain('Access denied');
+
+    const genericMessage = formatWalletInitError(new Error('raw internal failure'));
+    expect(genericMessage).toBe('Não foi possível restaurar a carteira efêmera armazenada.');
+    expect(genericMessage).not.toContain('raw internal failure');
+
+    const objectMessage = formatWalletInitError({ raw: true });
+    expect(objectMessage).toBe('Não foi possível restaurar a carteira efêmera armazenada.');
+    expect(objectMessage).not.toContain('[object Object]');
+  });
+
+  it('disconnectWallet e initStoredEphemeralWallet degradam sem erro quando sessionStorage lança SecurityError', async () => {
+    vi.stubGlobal('crypto', webcrypto);
+    const securityError = new DOMException('Access denied', 'SecurityError');
+    const blockedStorage = {
+      getItem: vi.fn(() => {
+        throw securityError;
+      }),
+      setItem: vi.fn(() => {
+        throw securityError;
+      }),
+      removeItem: vi.fn(() => {
+        throw securityError;
+      }),
+      clear: vi.fn(() => {
+        throw securityError;
+      }),
+      key: vi.fn(() => null),
+      length: 0
+    };
+    vi.stubGlobal('sessionStorage', blockedStorage);
+
+    const service = new SolanaWeb3Service();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(service.walletState().error).toBeNull();
+
+    vi.spyOn(service, 'callRpc').mockResolvedValue({ value: 0 } as never);
+    await service.generateNewEphemeralWallet();
+    expect(service.walletState().connected).toBe(true);
+    expect(service.walletState().publicKey).toBeTruthy();
+
+    expect(() => service.disconnectWallet()).not.toThrow();
+    expect(service.walletState().connected).toBe(false);
+    expect(service.walletState().publicKey).toBeNull();
+    expect(service.walletState().error).toBeNull();
   });
 });
