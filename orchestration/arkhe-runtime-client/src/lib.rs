@@ -416,6 +416,7 @@ pub enum RuntimeCredentialProvider {
         exchange_url: String,
         scope: String,
         http: reqwest::Client,
+        policy: RuntimeEgressPolicy,
     },
 }
 
@@ -439,11 +440,13 @@ impl std::fmt::Debug for RuntimeCredentialProvider {
             Self::TokenExchange {
                 exchange_url,
                 scope,
+                policy,
                 ..
             } => f
                 .debug_struct("TokenExchange")
                 .field("exchange_url", exchange_url)
                 .field("scope", scope)
+                .field("policy", policy)
                 .finish(),
         }
     }
@@ -488,7 +491,19 @@ impl RuntimeCredentialProvider {
 
     /// Cria um provedor baseado em OAuth2 Token Exchange (RFC 8693).
     pub fn token_exchange(exchange_url: impl Into<String>) -> Result<Self, RuntimeClientError> {
-        Self::token_exchange_with_scope(exchange_url, RUNTIME_DEFAULT_SCOPE)
+        Self::token_exchange_with_scope_and_policy(
+            exchange_url,
+            RUNTIME_DEFAULT_SCOPE,
+            RuntimeEgressPolicy::default(),
+        )
+    }
+
+    /// Cria um provedor `TokenExchange` com política de egress explícita.
+    pub fn token_exchange_with_policy(
+        exchange_url: impl Into<String>,
+        policy: RuntimeEgressPolicy,
+    ) -> Result<Self, RuntimeClientError> {
+        Self::token_exchange_with_scope_and_policy(exchange_url, RUNTIME_DEFAULT_SCOPE, policy)
     }
 
     /// Cria um provedor `TokenExchange` com escopo explícito.
@@ -496,24 +511,32 @@ impl RuntimeCredentialProvider {
         exchange_url: impl Into<String>,
         scope: impl Into<String>,
     ) -> Result<Self, RuntimeClientError> {
-        let exchange_url = exchange_url.into().trim().trim_end_matches('/').to_owned();
-        if exchange_url.is_empty() {
+        Self::token_exchange_with_scope_and_policy(
+            exchange_url,
+            scope,
+            RuntimeEgressPolicy::default(),
+        )
+    }
+
+    /// Cria um provedor `TokenExchange` com escopo e política de egress explícitos.
+    pub fn token_exchange_with_scope_and_policy(
+        exchange_url: impl Into<String>,
+        scope: impl Into<String>,
+        policy: RuntimeEgressPolicy,
+    ) -> Result<Self, RuntimeClientError> {
+        let raw_url = exchange_url.into();
+        if raw_url.trim().is_empty() {
             return Err(RuntimeClientError::CredentialError(
                 "ARKHE_RUNTIME_TOKEN_EXCHANGE_URL não pode ser vazia".into(),
             ));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(DEFAULT_CLIENT_TIMEOUT.min(Duration::from_secs(5)))
-            .timeout(DEFAULT_CLIENT_TIMEOUT)
-            .build()
-            .map_err(|source| RuntimeClientError::Transport {
-                url: exchange_url.clone(),
-                source,
-            })?;
+        let exchange_url = policy.validate_url(&raw_url)?;
+        let http = build_http_client(DEFAULT_CLIENT_TIMEOUT)?;
         Ok(Self::TokenExchange {
             exchange_url,
             scope: scope.into(),
             http,
+            policy,
         })
     }
 
@@ -563,6 +586,7 @@ impl RuntimeCredentialProvider {
                 exchange_url,
                 scope,
                 http,
+                policy,
             } => {
                 let tenant_id = actor.trim();
                 if tenant_id.is_empty() {
@@ -585,22 +609,19 @@ impl RuntimeCredentialProvider {
                         source,
                     })?;
                 let status = resp.status();
+                if status.is_redirection() {
+                    return Err(RuntimeClientError::EgressPolicyViolation(format!(
+                        "redirecionamento HTTP {} bloqueado pela política de egress",
+                        status.as_u16()
+                    )));
+                }
                 if status.as_u16() == 401 || status.as_u16() == 403 {
                     return Err(RuntimeClientError::Unauthorized(
                         "token exchange rejeitou credencial".into(),
                     ));
                 }
-                if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(RuntimeClientError::HttpStatus {
-                        status: status.as_u16(),
-                        body,
-                    });
-                }
-                let exchanged: TokenExchangeResponse = resp
-                    .json()
-                    .await
-                    .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))?;
+                let exchanged: TokenExchangeResponse =
+                    parse_json_response(resp, policy.max_response_bytes).await?;
                 if exchanged.access_token.trim().is_empty() {
                     return Err(RuntimeClientError::Unauthorized(
                         "token exchange retornou access_token vazio".into(),
@@ -1332,15 +1353,35 @@ pub struct ArkheRuntimeClient {
     credentials: RuntimeCredentialProvider,
     default_actor: String,
     http: reqwest::Client,
+    policy: RuntimeEgressPolicy,
 }
 
 impl ArkheRuntimeClient {
-    /// Cria um novo cliente com timeout padrão de 15 segundos.
+    /// Cria um novo cliente com timeout padrão de 15 segundos e política de egress padrão segura.
     pub fn new(
         base_url: impl Into<String>,
         bearer_token: Option<String>,
     ) -> Result<Self, RuntimeClientError> {
         Self::with_timeout(base_url, bearer_token, DEFAULT_CLIENT_TIMEOUT)
+    }
+
+    /// Cria um novo cliente com timeout padrão de 15 segundos e política de egress configurável.
+    pub fn with_policy(
+        base_url: impl Into<String>,
+        bearer_token: Option<String>,
+        policy: RuntimeEgressPolicy,
+    ) -> Result<Self, RuntimeClientError> {
+        let credentials = match bearer_token {
+            Some(tok) => RuntimeCredentialProvider::static_bearer(tok),
+            None => RuntimeCredentialProvider::None,
+        };
+        Self::with_credentials_timeout_and_policy(
+            base_url,
+            credentials,
+            "arkhe-runtime-client",
+            DEFAULT_CLIENT_TIMEOUT,
+            policy,
+        )
     }
 
     /// Cria um novo cliente com timeout configurável.
@@ -1387,8 +1428,25 @@ impl ArkheRuntimeClient {
         default_actor: impl Into<String>,
         timeout: Duration,
     ) -> Result<Self, RuntimeClientError> {
+        Self::with_credentials_timeout_and_policy(
+            base_url,
+            credentials,
+            default_actor,
+            timeout,
+            RuntimeEgressPolicy::default(),
+        )
+    }
+
+    /// Cria um cliente autenticado por `RuntimeCredentialProvider` com timeout e política de egress configuráveis.
+    pub fn with_credentials_timeout_and_policy(
+        base_url: impl Into<String>,
+        credentials: RuntimeCredentialProvider,
+        default_actor: impl Into<String>,
+        timeout: Duration,
+        policy: RuntimeEgressPolicy,
+    ) -> Result<Self, RuntimeClientError> {
         let http = build_http_client(timeout)?;
-        Self::with_credentials_and_client(base_url, credentials, default_actor, http)
+        Self::with_credentials_client_and_policy(base_url, credentials, default_actor, http, policy)
     }
 
     /// Cria um cliente autenticado por `RuntimeCredentialProvider` reutilizando `reqwest::Client`.
@@ -1398,15 +1456,31 @@ impl ArkheRuntimeClient {
         default_actor: impl Into<String>,
         http: reqwest::Client,
     ) -> Result<Self, RuntimeClientError> {
-        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
-        if trimmed.is_empty() {
-            return Err(RuntimeClientError::InvalidBaseUrl);
-        }
+        Self::with_credentials_client_and_policy(
+            base_url,
+            credentials,
+            default_actor,
+            http,
+            RuntimeEgressPolicy::default(),
+        )
+    }
+
+    /// Cria um cliente autenticado por `RuntimeCredentialProvider` reutilizando `reqwest::Client`
+    /// com política de egress explícita.
+    pub fn with_credentials_client_and_policy(
+        base_url: impl Into<String>,
+        credentials: RuntimeCredentialProvider,
+        default_actor: impl Into<String>,
+        http: reqwest::Client,
+        policy: RuntimeEgressPolicy,
+    ) -> Result<Self, RuntimeClientError> {
+        let normalized_url = policy.validate_url(&base_url.into())?;
         Ok(Self {
-            base_url: trimmed,
+            base_url: normalized_url,
             credentials,
             default_actor: default_actor.into(),
             http,
+            policy,
         })
     }
 
@@ -1420,6 +1494,12 @@ impl ArkheRuntimeClient {
     #[must_use]
     pub fn default_actor(&self) -> &str {
         &self.default_actor
+    }
+
+    /// Retorna a política de egress HTTP ativa neste cliente.
+    #[must_use]
+    pub const fn egress_policy(&self) -> RuntimeEgressPolicy {
+        self.policy
     }
 
     async fn apply_auth(
@@ -1467,7 +1547,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Submete um payload JSON `ProposedWork` ao endpoint `POST /v1/work` autenticando como `actor`.
@@ -1486,7 +1566,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple`.
@@ -1514,7 +1594,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Submete um `CognitionHandoffRequest` ao endpoint `POST /v1/cognition/handoff`.
@@ -1542,7 +1622,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Submete um `FederatedWorkRequest` ao endpoint `POST /v1/federated/work`.
@@ -1560,7 +1640,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Consulta um `EvidenceEnvelope` persistido no `PgWormGraph` via `GET /v1/evidence/{digest}`.
@@ -1589,7 +1669,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Obtém os bytes canônicos de um objeto persistido via `GET /v1/objects/{kind}/{digest}`.
@@ -1621,17 +1701,21 @@ impl ArkheRuntimeClient {
                 source,
             })?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(RuntimeClientError::EgressPolicyViolation(format!(
+                "redirecionamento HTTP {} bloqueado pela política de egress",
+                status.as_u16()
+            )));
+        }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body_bytes = read_bounded_bytes(resp, self.policy.max_response_bytes).await?;
+            let body = String::from_utf8_lossy(&body_bytes).into_owned();
             return Err(RuntimeClientError::HttpStatus {
                 status: status.as_u16(),
                 body,
             });
         }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+        read_bounded_bytes(resp, self.policy.max_response_bytes).await
     }
 
     /// Valida `kind` contra os 5 tipos CamelCase canônicos e retorna os bytes canônicos do objeto.
@@ -1663,7 +1747,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Verifica a sonda de liveness `GET /healthz` do `arkhe-runtime`.
@@ -1678,7 +1762,7 @@ impl ArkheRuntimeClient {
                     url: url.clone(),
                     source,
                 })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Consulta `GET /health` autenticado no `arkhe-runtime`.
@@ -1693,7 +1777,7 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        parse_json_response(resp).await
+        parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
     /// Consulta o snapshot observacional ACAL em `GET /v1/acal/snapshot` no `arkhe-runtime`.
@@ -1716,7 +1800,8 @@ impl ArkheRuntimeClient {
                 url: url.clone(),
                 source,
             })?;
-        let snapshot: AcalMonitorSnapshot = parse_json_response(resp).await?;
+        let snapshot: AcalMonitorSnapshot =
+            parse_json_response(resp, self.policy.max_response_bytes).await?;
         snapshot.validate()?;
         Ok(snapshot)
     }
@@ -1724,6 +1809,7 @@ impl ArkheRuntimeClient {
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClientError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout.min(Duration::from_secs(5)))
         .timeout(timeout)
         .build()
@@ -1733,19 +1819,58 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClient
         })
 }
 
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, RuntimeClientError> {
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_response_bytes as u64 {
+            return Err(RuntimeClientError::ResponseTooLarge {
+                limit_bytes: max_response_bytes,
+            });
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_response_bytes).min(64 * 1024));
+    let mut body = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_response_bytes {
+            return Err(RuntimeClientError::ResponseTooLarge {
+                limit_bytes: max_response_bytes,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn parse_json_response<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
+    max_response_bytes: usize,
 ) -> Result<T, RuntimeClientError> {
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(RuntimeClientError::EgressPolicyViolation(format!(
+            "redirecionamento HTTP {} bloqueado pela política de egress",
+            status.as_u16()
+        )));
+    }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body_bytes = read_bounded_bytes(resp, max_response_bytes).await?;
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
         return Err(RuntimeClientError::HttpStatus {
             status: status.as_u16(),
             body,
         });
     }
-    resp.json::<T>()
-        .await
+    let bytes = read_bounded_bytes(resp, max_response_bytes).await?;
+    serde_json::from_slice::<T>(&bytes)
         .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
 }
 
@@ -2576,5 +2701,271 @@ mod tests {
             zero_limit.validate_url("https://runtime.arkhe.internal"),
             Err(RuntimeClientError::EgressPolicyViolation(_))
         ));
+    }
+
+    #[test]
+    fn client_and_token_exchange_reject_non_loopback_http_and_enforce_with_policy() {
+        assert!(matches!(
+            ArkheRuntimeClient::new("http://example.com", None),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
+        assert!(matches!(
+            ArkheRuntimeClient::new("http://169.254.169.254/latest/meta-data", None),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
+        assert!(matches!(
+            ArkheRuntimeClient::with_policy(
+                "http://127.0.0.1:8080",
+                None,
+                RuntimeEgressPolicy::https_only(),
+            ),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
+        let https_client = ArkheRuntimeClient::with_policy(
+            "https://runtime.arkhe.internal/",
+            None,
+            RuntimeEgressPolicy::https_only().with_max_response_bytes(4096),
+        )
+        .expect("HTTPS com política estrita deve ser aceito");
+        assert_eq!(https_client.base_url(), "https://runtime.arkhe.internal");
+        assert_eq!(
+            https_client.egress_policy(),
+            RuntimeEgressPolicy {
+                allow_loopback_http: false,
+                max_response_bytes: 4096,
+            }
+        );
+
+        assert!(matches!(
+            RuntimeCredentialProvider::token_exchange("http://example.com/oauth/token"),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
+        assert!(matches!(
+            RuntimeCredentialProvider::token_exchange_with_policy(
+                "http://127.0.0.1:8080/oauth/token",
+                RuntimeEgressPolicy::https_only(),
+            ),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_and_token_exchange_block_302_redirects_without_forwarding_authorization() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let leaked_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_hits_get = Arc::clone(&leaked_hits);
+        let leaked_hits_post = Arc::clone(&leaked_hits);
+
+        let app = Router::new()
+            .route(
+                "/v1/work/simple",
+                post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/leaked")],
+                    )
+                }),
+            )
+            .route(
+                "/oauth/token",
+                post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/leaked")],
+                    )
+                }),
+            )
+            .route(
+                "/leaked",
+                get(move |headers: HeaderMap| {
+                    let hits = Arc::clone(&leaked_hits_get);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _auth = headers.get("authorization");
+                        (StatusCode::OK, Json(serde_json::json!({"leaked": true})))
+                    }
+                })
+                .post(move |headers: HeaderMap| {
+                    let hits = Arc::clone(&leaked_hits_post);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _auth = headers.get("authorization");
+                        (StatusCode::OK, Json(serde_json::json!({"leaked": true})))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let creds =
+            RuntimeCredentialProvider::signed_delegation(b"redirect-test-secret-key".to_vec())
+                .unwrap();
+        let client =
+            ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "tui-operator")
+                .unwrap();
+
+        let err = client
+            .submit_simple_work(&SimpleWorkRequest {
+                prompt: "não seguir 302".into(),
+                capability: "simulate".into(),
+                trust_anchor: None,
+                telemetry: None,
+                telemetry_attestation: None,
+                worker_record: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .expect_err("redirecionamento 302 com Authorization deve ser bloqueado");
+        assert!(
+            matches!(err, RuntimeClientError::EgressPolicyViolation(ref msg) if msg.contains("302")),
+            "esperado EgressPolicyViolation para 302, obtido {err:?}"
+        );
+
+        let exchange =
+            RuntimeCredentialProvider::token_exchange(format!("http://{addr}/oauth/token"))
+                .unwrap();
+        let exchange_err = exchange
+            .credential_for_actor("tenant-a")
+            .await
+            .expect_err("token exchange 302 deve ser bloqueado");
+        assert!(
+            matches!(exchange_err, RuntimeClientError::EgressPolicyViolation(ref msg) if msg.contains("302")),
+            "esperado EgressPolicyViolation para token exchange 302, obtido {exchange_err:?}"
+        );
+
+        assert_eq!(
+            leaked_hits.load(Ordering::SeqCst),
+            0,
+            "endpoint alvo do 302 nunca pode receber requisição ou cabeçalho Authorization"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_and_token_exchange_reject_responses_exceeding_max_response_bytes() {
+        let oversized_json = serde_json::json!({
+            "record_hash": "aa".repeat(32),
+            "output": "x".repeat(256),
+        });
+        let oversized_bytes = vec![0xAB; 256];
+        let oversized_error = "e".repeat(256);
+        let oversized_token = serde_json::json!({
+            "access_token": "t".repeat(256),
+            "tenant_id": "tenant-a",
+        });
+
+        let app = Router::new()
+            .route(
+                "/v1/work/simple",
+                post(move || {
+                    let body = oversized_json.clone();
+                    async move { (StatusCode::OK, Json(body)) }
+                }),
+            )
+            .route(
+                "/v1/objects/{kind}/{digest}",
+                get(move || {
+                    let body = oversized_bytes.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/healthz",
+                get(move || {
+                    let body = oversized_error.clone();
+                    async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+                }),
+            )
+            .route(
+                "/oauth/token",
+                post(move || {
+                    let body = oversized_token.clone();
+                    async move { (StatusCode::OK, Json(body)) }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tight_policy = RuntimeEgressPolicy::default().with_max_response_bytes(64);
+        let client =
+            ArkheRuntimeClient::with_policy(format!("http://{addr}"), None, tight_policy).unwrap();
+
+        let simple_err = client
+            .submit_simple_work(&SimpleWorkRequest {
+                prompt: "payload grande".into(),
+                capability: "simulate".into(),
+                trust_anchor: None,
+                telemetry: None,
+                telemetry_attestation: None,
+                worker_record: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .expect_err("resposta JSON acima do teto deve falhar fechado");
+        assert!(
+            matches!(
+                simple_err,
+                RuntimeClientError::ResponseTooLarge { limit_bytes: 64 }
+            ),
+            "esperado ResponseTooLarge(64), obtido {simple_err:?}"
+        );
+
+        let obj_err = client
+            .get_object("WorkIntent", &"aa".repeat(32))
+            .await
+            .expect_err("resposta binária acima do teto deve falhar fechado");
+        assert!(
+            matches!(
+                obj_err,
+                RuntimeClientError::ResponseTooLarge { limit_bytes: 64 }
+            ),
+            "esperado ResponseTooLarge(64), obtido {obj_err:?}"
+        );
+
+        let err_body_err = client
+            .healthz()
+            .await
+            .expect_err("corpo de erro HTTP acima do teto deve falhar fechado");
+        assert!(
+            matches!(
+                err_body_err,
+                RuntimeClientError::ResponseTooLarge { limit_bytes: 64 }
+            ),
+            "esperado ResponseTooLarge(64), obtido {err_body_err:?}"
+        );
+
+        let exchange = RuntimeCredentialProvider::token_exchange_with_policy(
+            format!("http://{addr}/oauth/token"),
+            tight_policy,
+        )
+        .unwrap();
+        let exchange_err = exchange
+            .credential_for_actor("tenant-a")
+            .await
+            .expect_err("resposta de token exchange acima do teto deve falhar fechado");
+        assert!(
+            matches!(
+                exchange_err,
+                RuntimeClientError::ResponseTooLarge { limit_bytes: 64 }
+            ),
+            "esperado ResponseTooLarge(64), obtido {exchange_err:?}"
+        );
+
+        server.abort();
     }
 }
