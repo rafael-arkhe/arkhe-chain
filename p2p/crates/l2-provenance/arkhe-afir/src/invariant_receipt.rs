@@ -51,6 +51,7 @@ pub enum InvariantReceiptError {
 /// Recibo AFiR v2 assinado via ML-DSA-65 e vinculado criptograficamente a uma
 /// [`FormalInvariantProofRef`] e ao digest canônico do [`WorkerExecutionRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InvariantBoundAfirReceipt {
     pub receipt: AfirReceipt,
     pub worker_record_digest: [u8; 32],
@@ -193,6 +194,7 @@ pub enum AcalReceiptError {
 /// Vínculo criptográfico entre uma execução ACAL, seu rótulo epistêmico `τ`,
 /// sua proveniência, a folha canônica do `WormGraph` MMR e eventual quote TEE.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalEvidenceBinding {
     pub acal_digest: [u8; 32],
     pub tau_label: AcalTauLabel,
@@ -204,6 +206,7 @@ pub struct AcalEvidenceBinding {
 /// Recibo AFiR v2 assinado via ML-DSA-65 e vinculado criptograficamente a um
 /// [`AcalEvidenceBinding`] e ao digest canônico do [`WorkerExecutionRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalBoundAfirReceipt {
     pub receipt: AfirReceipt,
     pub worker_record_digest: [u8; 32],
@@ -388,6 +391,7 @@ impl AacaEpistemicState {
 
 /// Referência canônica de prova formal verificada (Seam S2) vinculada a `artifact_hash`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AacaFormalProofRef {
     pub property_id: String,
     pub assumptions_digest: [u8; 32],
@@ -399,6 +403,7 @@ pub struct AacaFormalProofRef {
 /// Vínculo criptográfico AACA (Seam S2 + Seam S4 / `AACA-I9`) entre o artefato
 /// avaliado, o estado epistêmico derivado e a prova formal correspondente.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AacaEvidenceBinding {
     pub artifact_hash: [u8; 32],
     pub epistemic_state: AacaEpistemicState,
@@ -408,6 +413,7 @@ pub struct AacaEvidenceBinding {
 /// Recibo AFiR v2 assinado via ML-DSA-65 e vinculado criptograficamente a um
 /// [`AacaEvidenceBinding`] e ao digest canônico do [`WorkerExecutionRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AacaBoundAfirReceipt {
     pub receipt: AfirReceipt,
     pub worker_record_digest: [u8; 32],
@@ -425,6 +431,10 @@ pub enum AacaReceiptError {
     ZeroArtifactHash,
     #[error("FAIL_CLOSED: property_id vazio na prova formal AACA (Seam S2)")]
     EmptyPropertyId,
+    #[error(
+        "FAIL_CLOSED: property_id não-canônico na prova formal AACA (Seam S2): espaços nas bordas em '{property_id}'"
+    )]
+    NonCanonicalPropertyId { property_id: String },
     #[error("FAIL_CLOSED: assumptions_digest zerado na prova formal AACA (Seam S2)")]
     ZeroAssumptionsDigest,
     #[error("FAIL_CLOSED: proof_digest zerado na prova formal AACA (Seam S2)")]
