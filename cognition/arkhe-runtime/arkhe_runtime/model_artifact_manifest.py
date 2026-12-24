@@ -504,6 +504,19 @@ class HarnessArtifactBlock:
         """Calcula o digest SHA-256 canônico do bloco `HarnessArtifactBlock`."""
         return sha256_canonical(self.to_canonical_dict())
 
+    @classmethod
+    def from_validated_prompt_artifacts(
+        cls,
+        artifact_paths: Iterable[str | Any],
+        *,
+        skills_digest_sha256: str,
+        tool_policy_sha256: str,
+        relative_to: str | Any | None = None,
+        policy: Any | None = None,
+    ) -> tuple[HarnessArtifactBlock, tuple[Any, ...]]:
+        """Constrói `HarnessArtifactBlock` após validar `.jinja`/`.j2`/`.prompt`/`.mdc` em modo fail-closed."""
+        raise NotImplementedError("Contrato declarado no Commit 1; implementação no Commit 2.")
+
 
 @dataclass(frozen=True)
 class ModelArtifactManifest:
