@@ -1840,5 +1840,173 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
 
+def _make_pol_g3_payload(**overrides: object) -> dict:
+    import release_governance_contract as rgc
+
+    base: dict = {
+        "schema": rgc.SCHEMA_POL_G3,
+        "authority": False,
+        "gate": rgc.GATE_ID_POL_G3,
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887771",
+        "synthetic": False,
+        "executed_at_utc": "2026-12-24T12:00:00Z",
+        "human_skill_atrophy": {
+            "measurement_window_days": 90,
+            "cohort_size": 48,
+            "baseline_period_utc": "2026-09-25T00:00:00Z",
+            "evaluation_period_utc": "2026-12-24T00:00:00Z",
+            "probes": [
+                {
+                    "probe_id": "probe-clinical-triage-unaided-v1",
+                    "domain": "clinical_reasoning_unaided",
+                    "baseline_score": 0.88,
+                    "current_score": 0.86,
+                    "atrophy_delta": 0.02,
+                    "max_allowed_atrophy_delta": 0.05,
+                    "atrophy_within_threshold": True,
+                    "evidence_sha256": VALID_SHA256,
+                }
+            ],
+            "report_sha256": VALID_ATTESTATION_DIGEST,
+        },
+        "residual_claims": {
+            "model": {
+                "asset_id": "arkhe-foundation-weights-v1",
+                "claim_holder": "Independent Public Governance Trust",
+                "control_rights": "stewardship_audit_and_revocation",
+                "governance_instrument": "trust-deed-pol-g3-model-2026",
+                "audit_report_sha256": VALID_SHA256,
+                "verified": True,
+            },
+            "compute": {
+                "asset_id": "arkhe-sovereign-cluster-br-01",
+                "claim_holder": "Cooperative Compute Infrastructure Authority",
+                "control_rights": "capacity_allocation_and_emergency_halt",
+                "governance_instrument": "sla-escrow-pol-g3-compute-2026",
+                "audit_report_sha256": VALID_SHA256,
+                "verified": True,
+            },
+            "data": {
+                "asset_id": "arkhe-curated-corpus-v1",
+                "claim_holder": "Data Commons Fiduciary Board",
+                "control_rights": "consent_revocation_and_lineage_audit",
+                "governance_instrument": "lgpd-fiduciary-charter-pol-g3-data-2026",
+                "audit_report_sha256": VALID_SHA256,
+                "verified": True,
+            },
+        },
+    }
+    base.update(overrides)
+    return base
+
+
+class TestVerifyReleaseEvidence(unittest.TestCase):
+    """Testes consumidores fail-closed para validação offline de bundles POL-G3."""
+
+    def test_pol_g3_rejects_missing_atrophy_probe_or_residual_claim_asset(self) -> None:
+        import copy
+
+        import release_governance_contract as rgc
+
+        # 1. Schema fechado Draft 2020-12 deve existir e bloquear propriedades extras.
+        schema_path = ROOT / rgc.POL_G3_EVIDENCE_SCHEMA_REL
+        self.assertTrue(schema_path.is_file(), msg=f"Schema ausente: {schema_path}")
+        schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema_doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertIs(schema_doc["additionalProperties"], False)
+        self.assertIs(
+            schema_doc["properties"]["human_skill_atrophy"]["additionalProperties"], False
+        )
+        self.assertIs(schema_doc["properties"]["residual_claims"]["additionalProperties"], False)
+        self.assertEqual(
+            set(schema_doc["properties"]["residual_claims"]["required"]),
+            set(rgc.POL_G3_REQUIRED_RESIDUAL_CLAIM_ASSETS),
+        )
+
+        def _verify_pol_g3(
+            payload: dict, *, signer_identity: str = "auditor@independent-lab.org"
+        ) -> dict:
+            bundle = _sign_bundle(payload, signer_identity=signer_identity)
+            return ev.verify_evidence_bundle(bundle)
+
+        # 2. Bundle assinado válido deve passar na verificação offline.
+        baseline_res = _verify_pol_g3(_make_pol_g3_payload())
+        self.assertTrue(baseline_res["ok"], msg=baseline_res)
+        self.assertEqual(baseline_res["gate"], rgc.GATE_ID_POL_G3)
+
+        # 3. Ausência de human_skill_atrophy ou probes vazios deve falhar fechado.
+        missing_atrophy = _make_pol_g3_payload()
+        del missing_atrophy["human_skill_atrophy"]
+        res_missing_atrophy = _verify_pol_g3(missing_atrophy)
+        self.assertFalse(res_missing_atrophy["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_PROBE_MISSING, res_missing_atrophy["error_codes"])
+
+        empty_probes = copy.deepcopy(_make_pol_g3_payload())
+        empty_probes["human_skill_atrophy"]["probes"] = []
+        res_empty_probes = _verify_pol_g3(empty_probes)
+        self.assertFalse(res_empty_probes["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_PROBE_MISSING, res_empty_probes["error_codes"])
+
+        # 4. Atrofia acima do limiar ou janela não-longitudinal deve falhar fechado.
+        exceeded_probe = copy.deepcopy(_make_pol_g3_payload())
+        exceeded_probe["human_skill_atrophy"]["probes"][0]["current_score"] = 0.70
+        exceeded_probe["human_skill_atrophy"]["probes"][0]["atrophy_delta"] = 0.18
+        res_exceeded = _verify_pol_g3(exceeded_probe)
+        self.assertFalse(res_exceeded["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_THRESHOLD_EXCEEDED, res_exceeded["error_codes"])
+
+        static_window = copy.deepcopy(_make_pol_g3_payload())
+        static_window["human_skill_atrophy"]["evaluation_period_utc"] = static_window[
+            "human_skill_atrophy"
+        ]["baseline_period_utc"]
+        res_static = _verify_pol_g3(static_window)
+        self.assertFalse(res_static["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_INVALID, res_static["error_codes"])
+
+        # 5. Remoção de qualquer ativo obrigatório em residual_claims (model, compute, data) falha fechado.
+        missing_claims = _make_pol_g3_payload()
+        del missing_claims["residual_claims"]
+        res_missing_claims = _verify_pol_g3(missing_claims)
+        self.assertFalse(res_missing_claims["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIM_MISSING, res_missing_claims["error_codes"])
+
+        for asset in rgc.POL_G3_REQUIRED_RESIDUAL_CLAIM_ASSETS:
+            with self.subTest(missing_residual_claim_asset=asset):
+                mutated = copy.deepcopy(_make_pol_g3_payload())
+                del mutated["residual_claims"][asset]
+                res_asset = _verify_pol_g3(mutated)
+                self.assertFalse(res_asset["ok"], msg=f"Missing {asset!r} must fail closed")
+                self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIM_MISSING, res_asset["error_codes"])
+
+        # 6. Claim não verificado, digest zerado, chave extra e autoassinatura devem falhar fechado.
+        unverified_claim = copy.deepcopy(_make_pol_g3_payload())
+        unverified_claim["residual_claims"]["compute"]["verified"] = False
+        res_unverified = _verify_pol_g3(unverified_claim)
+        self.assertFalse(res_unverified["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIM_INVALID, res_unverified["error_codes"])
+
+        zero_hash_claim = copy.deepcopy(_make_pol_g3_payload())
+        zero_hash_claim["residual_claims"]["data"]["audit_report_sha256"] = ev.ZERO_SHA256
+        res_zero = _verify_pol_g3(zero_hash_claim)
+        self.assertFalse(res_zero["ok"])
+        self.assertIn(ev.EVIDENCE_ZERO_SHA256_FORBIDDEN, res_zero["error_codes"])
+
+        extra_key_bundle = copy.deepcopy(_make_pol_g3_payload())
+        extra_key_bundle["residual_claims"]["untracked_asset"] = copy.deepcopy(
+            extra_key_bundle["residual_claims"]["model"]
+        )
+        res_extra = _verify_pol_g3(extra_key_bundle)
+        self.assertFalse(res_extra["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES, res_extra["error_codes"])
+
+        res_self_signed = _verify_pol_g3(
+            _make_pol_g3_payload(), signer_identity="rafael-arkhe@arkhe.dev"
+        )
+        self.assertFalse(res_self_signed["ok"])
+        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self_signed["error_codes"])
+
+
 if __name__ == "__main__":
     unittest.main()

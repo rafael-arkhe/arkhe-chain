@@ -167,6 +167,64 @@ EVIDENCE_AACA_CARD_INVALID = "EVIDENCE_AACA_CARD_INVALID"
 EVIDENCE_AACA_UNEXPECTED_PROPERTIES = "EVIDENCE_AACA_UNEXPECTED_PROPERTIES"
 EVIDENCE_CANONICAL_PAYLOAD_INVALID = "EVIDENCE_CANONICAL_PAYLOAD_INVALID"
 
+GATE_ID_POL_G3 = "political_economy_pol_g3"
+SCHEMA_POL_G3 = "arkhe-evidence-political-economy-pol-g3/v1"
+POL_G3_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-pol-g3.v1.schema.json"
+POL_G3_REQUIRED_RESIDUAL_CLAIM_ASSETS: tuple[str, ...] = ("model", "compute", "data")
+POL_G3_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "authority",
+        "gate",
+        "release_tag",
+        "commit_sha",
+        "ci_run_id",
+        "synthetic",
+        "executed_at_utc",
+        "human_skill_atrophy",
+        "residual_claims",
+        "signature",
+    }
+)
+POL_G3_HUMAN_SKILL_ATROPHY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "measurement_window_days",
+        "cohort_size",
+        "baseline_period_utc",
+        "evaluation_period_utc",
+        "probes",
+        "report_sha256",
+    }
+)
+POL_G3_ATROPHY_PROBE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "probe_id",
+        "domain",
+        "baseline_score",
+        "current_score",
+        "atrophy_delta",
+        "max_allowed_atrophy_delta",
+        "atrophy_within_threshold",
+        "evidence_sha256",
+    }
+)
+POL_G3_RESIDUAL_CLAIM_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "asset_id",
+        "claim_holder",
+        "control_rights",
+        "governance_instrument",
+        "audit_report_sha256",
+        "verified",
+    }
+)
+EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES"
+EVIDENCE_POL_G3_ATROPHY_PROBE_MISSING = "EVIDENCE_POL_G3_ATROPHY_PROBE_MISSING"
+EVIDENCE_POL_G3_ATROPHY_INVALID = "EVIDENCE_POL_G3_ATROPHY_INVALID"
+EVIDENCE_POL_G3_ATROPHY_THRESHOLD_EXCEEDED = "EVIDENCE_POL_G3_ATROPHY_THRESHOLD_EXCEEDED"
+EVIDENCE_POL_G3_RESIDUAL_CLAIM_MISSING = "EVIDENCE_POL_G3_RESIDUAL_CLAIM_MISSING"
+EVIDENCE_POL_G3_RESIDUAL_CLAIM_INVALID = "EVIDENCE_POL_G3_RESIDUAL_CLAIM_INVALID"
+
 TAU_CLASSIFICATIONS: tuple[str, ...] = (
     "CONFIRMADO",
     "DERIVADO",

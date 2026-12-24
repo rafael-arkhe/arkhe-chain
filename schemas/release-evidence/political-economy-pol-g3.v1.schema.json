@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/political-economy-pol-g3.v1.schema.json",
+  "title": "Arkhe Political Economy POL-G3 Evidence Bundle (v1)",
+  "description": "Bundle assinado de evidência offline para o portão POL-G3: medição longitudinal de atrofia de habilidades humanas e registro verificável de residual_claims sobre modelo, compute e dados.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "release_tag",
+    "commit_sha",
+    "ci_run_id",
+    "synthetic",
+    "executed_at_utc",
+    "human_skill_atrophy",
+    "residual_claims",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-political-economy-pol-g3/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "political_economy_pol_g3"
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 2
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "synthetic": {
+      "const": false
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "human_skill_atrophy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "measurement_window_days",
+        "cohort_size",
+        "baseline_period_utc",
+        "evaluation_period_utc",
+        "probes",
+        "report_sha256"
+      ],
+      "properties": {
+        "measurement_window_days": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cohort_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "baseline_period_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evaluation_period_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "probes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/atrophy_probe"
+          }
+        },
+        "report_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "residual_claims": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "compute", "data"],
+      "properties": {
+        "model": {
+          "$ref": "#/$defs/residual_claim_asset"
+        },
+        "compute": {
+          "$ref": "#/$defs/residual_claim_asset"
+        },
+        "data": {
+          "$ref": "#/$defs/residual_claim_asset"
+        }
+      }
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  },
+  "$defs": {
+    "atrophy_probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "probe_id",
+        "domain",
+        "baseline_score",
+        "current_score",
+        "atrophy_delta",
+        "max_allowed_atrophy_delta",
+        "atrophy_within_threshold",
+        "evidence_sha256"
+      ],
+      "properties": {
+        "probe_id": {
+          "type": "string",
+          "minLength": 3
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 3
+        },
+        "baseline_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "current_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "atrophy_delta": {
+          "type": "number",
+          "minimum": -1.0,
+          "maximum": 1.0
+        },
+        "max_allowed_atrophy_delta": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "atrophy_within_threshold": {
+          "const": true
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "residual_claim_asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "asset_id",
+        "claim_holder",
+        "control_rights",
+        "governance_instrument",
+        "audit_report_sha256",
+        "verified"
+      ],
+      "properties": {
+        "asset_id": {
+          "type": "string",
+          "minLength": 3
+        },
+        "claim_holder": {
+          "type": "string",
+          "minLength": 3
+        },
+        "control_rights": {
+          "type": "string",
+          "minLength": 3
+        },
+        "governance_instrument": {
+          "type": "string",
+          "minLength": 3
+        },
+        "audit_report_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "verified": {
+          "const": true
+        }
+      }
+    }
+  }
+}
