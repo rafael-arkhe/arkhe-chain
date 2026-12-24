@@ -108,3 +108,5 @@ pub mod tee_attestation;
 pub mod types;
 #[cfg(feature = "full")]
 pub mod verification;
+#[cfg(feature = "full")]
+pub mod zkagent;
