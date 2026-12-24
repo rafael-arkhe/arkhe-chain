@@ -243,6 +243,14 @@ license = "Apache-2.0 OR MIT"
 layer = "probes"
 description = "Sondas pós-efeito determinísticas (EffectProbe) para verificação real do estado externo independente de auto-relato do agente"
 
+[reserved_crates.arkhe-federation-proto]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "integration/arkhe-federation-proto"
+min_rev = "5b2ea711b9651ae0ff9b65aa7c379234fcc6103f"
+license = "Apache-2.0 OR MIT"
+layer = "integration"
+description = "Contrato Protobuf e gRPC versionado canônico entre as cinco camadas Arkhe (inclui política de resiliência HTTP/2 mTLS e retry de quarentena)"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"

@@ -1178,8 +1178,8 @@ def build_default_patchwork_scorecard_v2(
         passed=True,
     )
     e2_topology_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
-        test_name="test_multiagent_topology_adaptation_beats_static_baseline",
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology",
         passed=True,
     )
     f1_self_model_history_ref = ExecutableEvidenceRef(
@@ -1394,9 +1394,9 @@ def build_default_patchwork_scorecard_v2(
     )
     items["E2"] = PatchworkItemAssessment(
         item_id="E2",
-        level=2,
+        level=3,
         evidence=(e2_social_gate_ref, e2_topology_ref),
-        notes="social_act acoplado ao planejador com adaptação de topologia multiagente sob ActionGate (PR #1344).",
+        notes="Seletor determinístico multi-seed de pressão de seleção entre topologias (ring_chord, small_world, clustered_mesh) sob falhas e nós bizantinos governado fail-closed por ShadowEvalVerdict e quarentena L10, acoplado a social_act sob ActionGate.",
     )
     items["E3"] = PatchworkItemAssessment(
         item_id="E3",

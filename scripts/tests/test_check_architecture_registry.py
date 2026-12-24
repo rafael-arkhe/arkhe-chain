@@ -1937,6 +1937,65 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
             self.assertEqual(ok_errors, [], msg=ok_errors)
 
+    def test_arkhe_federation_proto_pin_below_min_rev_fails_closed(self) -> None:
+        """Garante que pino Git obsoleto de arkhe-federation-proto (be578d9f7e) falha fechado."""
+        stale_rev = "be578d9f7e035f898bc5f69698a944fa74860cd6"
+        canonical_rev = "5b2ea711b9651ae0ff9b65aa7c379234fcc6103f"
+
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        self.assertIn("arkhe-federation-proto", registry["reserved_crates"])
+        spec = registry["reserved_crates"]["arkhe-federation-proto"]
+        self.assertEqual(spec["owner_repo"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(spec["canonical_path"], "integration/arkhe-federation-proto")
+        self.assertEqual(spec["min_rev"], canonical_rev)
+        self.assertEqual(spec["layer"], "integration")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sat_root = Path(tmp) / "arkhe"
+            crate_dir = sat_root / "safe-core-monorepo/crates/arkhe-federation-services"
+            crate_dir.mkdir(parents=True)
+            manifest_path = crate_dir / "Cargo.toml"
+
+            # 1. Pino abaixo de min_rev (be578d9f7e) deve falhar fechado.
+            manifest_path.write_text(
+                '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                'arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                f'rev = "{stale_rev}", default-features = false, features = ["ring"] }}\n',
+                encoding="utf-8",
+            )
+            stale_errors = check_architecture_registry.validate_reserved_crate_min_rev_pins(
+                sat_root,
+                "rafael-arkhe/arkhe",
+                registry,
+                known_repo_roots={"rafael-arkhe/arkhe-chain": ROOT},
+            )
+            self.assertTrue(
+                any(
+                    "pino Git obsoleto de crate reservado 'arkhe-federation-proto'" in err
+                    and stale_rev in err
+                    and canonical_rev in err
+                    for err in stale_errors
+                ),
+                msg=stale_errors,
+            )
+
+            # 2. Pino convergido para o SHA canônico (5b2ea711b965) deve passar.
+            manifest_path.write_text(
+                '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                'arkhe-federation-proto = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                f'rev = "{canonical_rev}", default-features = false, features = ["ring"] }}\n',
+                encoding="utf-8",
+            )
+            ok_errors = check_architecture_registry.validate_reserved_crate_min_rev_pins(
+                sat_root,
+                "rafael-arkhe/arkhe",
+                registry,
+                known_repo_roots={"rafael-arkhe/arkhe-chain": ROOT},
+            )
+            self.assertEqual(ok_errors, [], msg=ok_errors)
+
     def test_aaca_canonical_contracts_have_single_definition(self) -> None:
         """Falha fechado quando há definições duplicadas de contratos canônicos AACA."""
         registry = check_architecture_registry.load_registry(REGISTRY_PATH)
