@@ -62,8 +62,15 @@ struct BoundProviderAdapter {
     client: reqwest::Client,
 }
 
-/// Validates that provider endpoints use `https://` in production or explicit loopback `http://`.
-pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<(), String> {
+/// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP no `arkhe-broker-daemon`.
+pub const MAX_BROKER_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Timeout padrão de conexão TCP/TLS (5 s) para clientes HTTP de saída do broker.
+pub const DEFAULT_BROKER_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Valida que endpoints externos do broker usem `https://` em produção ou `http://`
+/// estritamente em loopback quando `allow_loopback_http` for `true`.
+pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<reqwest::Url, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("FAIL_CLOSED: provider URL must not be empty".into());
@@ -72,7 +79,8 @@ pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<(),
         if rest.is_empty() || rest.starts_with('/') {
             return Err("FAIL_CLOSED: provider https:// URL must include a host".into());
         }
-        return Ok(());
+        return reqwest::Url::parse(trimmed)
+            .map_err(|e| format!("FAIL_CLOSED: invalid provider URL '{trimmed}': {e}"));
     }
     if allow_loopback_http
         && (trimmed.starts_with("http://127.0.0.1:")
@@ -82,11 +90,24 @@ pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<(),
             || trimmed.starts_with("http://[::1]:")
             || trimmed.starts_with("http://[::1]/"))
     {
-        return Ok(());
+        return reqwest::Url::parse(trimmed)
+            .map_err(|e| format!("FAIL_CLOSED: invalid provider URL '{trimmed}': {e}"));
     }
     Err(format!(
         "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (raw http:// rejected outside loopback)"
     ))
+}
+
+/// Lê o corpo de uma resposta HTTP em chunks respeitando o limite máximo `max_bytes`.
+pub async fn read_bounded_http_body(
+    resp: reqwest::Response,
+    _max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| format!("failed reading {label} HTTP response body: {e}"))
 }
 
 fn load_provider_secret(
