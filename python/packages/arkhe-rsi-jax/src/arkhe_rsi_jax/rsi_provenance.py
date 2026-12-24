@@ -8,15 +8,16 @@ and standardized provenance/hyperparameter envelopes for ``arkhe_rsi_v3_1.py``,
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from arkhe_rsi_jax import rsi_evidence
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
 
 PROVENANCE_SCHEMA_VERSION = rsi_evidence.PROVENANCE_SCHEMA_VERSION
 FAMILY_SCOPE_PER_SUITE = "per_suite"
@@ -113,6 +114,19 @@ PLACEHOLDER_SENTINELS: frozenset[str] = frozenset(
 )
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_PLACEHOLDER_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:todo|tbd|placeholder|fixme|n/a)(?![a-z0-9])")
+
+
+def _reject_placeholder_str(value: str, *, field_name: str, source: str) -> str:
+    """Rejeita valores placeholder/sentinela em campos textuais do contrato fechado F0.1."""
+    normalized = unicodedata.normalize("NFC", value).strip()
+    lowered = normalized.lower()
+    if lowered in PLACEHOLDER_SENTINELS or _PLACEHOLDER_TOKEN_RE.search(lowered) is not None:
+        raise ValueError(
+            f"{source}: campo '{field_name}' contém valor placeholder não permitido "
+            f"(esquema fechado F0.1): {value!r}"
+        )
+    return normalized
 
 
 def _require_finite_number(value: Any, *, field_name: str, source: str) -> float:
@@ -285,6 +299,12 @@ class TransformerStabilityThresholds:
     ) -> TransformerStabilityThresholds:
         if not isinstance(raw, Mapping):
             raise ValueError(f"{source}: 'thresholds' deve ser um objeto JSON")
+        unknown_keys = sorted(set(raw.keys()) - NEURAL_STABILITY_THRESHOLD_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"{source}: chaves desconhecidas não permitidas em 'thresholds' "
+                f"(esquema fechado F0.1): {unknown_keys}"
+            )
         return cls(
             min_attention_entropy=_require_finite_number(
                 raw.get("min_attention_entropy"),
@@ -481,25 +501,18 @@ def compute_neural_stability_artifact_hash(
     metrics: Mapping[str, Any],
     thresholds: Mapping[str, Any],
 ) -> str:
-    """Computa SHA-256 canônico e separado por domínio para o Seam S2 / A-G8."""
+    """Computa SHA-256 canônico (UTF-8 -> NFC -> JCS / RFC 8785) e separado por domínio para o Seam S2 / A-G8."""
     payload = {
         "assumptions": list(assumptions),
         "domain": NEURAL_STABILITY_DIGEST_DOMAIN,
         "gate_id": NEURAL_STABILITY_GATE_ID,
-        "metrics": dict(sorted(metrics.items())),
+        "metrics": dict(metrics),
         "property_id": str(property_id),
         "schema_version": NEURAL_STABILITY_SCHEMA_VERSION,
-        "thresholds": dict(sorted(thresholds.items())),
+        "thresholds": dict(thresholds),
         "verifier_version": str(verifier_version),
     }
-    canonical = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return hashlib.sha256(canonical_jcs_bytes(payload)).hexdigest()
 
 
 def build_neural_stability_summary(
@@ -582,6 +595,13 @@ def validate_neural_stability_summary_contract(
     if not isinstance(summary, Mapping):
         raise ValueError(f"{source}: bloco 'neural_stability_summary' deve ser um objeto JSON")
 
+    unknown_summary_keys = sorted(set(summary.keys()) - NEURAL_STABILITY_SUMMARY_KEYS)
+    if unknown_summary_keys:
+        raise ValueError(
+            f"{source}: chaves desconhecidas não permitidas em 'neural_stability_summary' "
+            f"(esquema fechado F0.1): {unknown_summary_keys}"
+        )
+
     if summary.get("schema_version") != NEURAL_STABILITY_SCHEMA_VERSION:
         raise ValueError(
             f"{source}: schema_version inválido {summary.get('schema_version')!r} "
@@ -594,17 +614,22 @@ def validate_neural_stability_summary_contract(
         )
 
     invariants = summary.get("invariants")
-    if not isinstance(invariants, list) or not set(NEURAL_STABILITY_INVARIANTS).issubset(
-        set(invariants)
+    if (
+        not isinstance(invariants, list)
+        or any(not isinstance(item, str) or not item.strip() for item in invariants)
+        or not set(NEURAL_STABILITY_INVARIANTS).issubset(set(invariants))
     ):
         raise ValueError(
             f"{source}: 'invariants' deve conter {list(NEURAL_STABILITY_INVARIANTS)} "
             f"(recebido: {invariants!r})"
         )
+    for idx, inv_item in enumerate(invariants):
+        _reject_placeholder_str(inv_item, field_name=f"invariants[{idx}]", source=source)
 
     property_id = summary.get("property_id")
     if not isinstance(property_id, str) or not property_id.strip():
         raise ValueError(f"{source}: campo 'property_id' obrigatório ausente ou vazio (Seam S2)")
+    _reject_placeholder_str(property_id, field_name="property_id", source=source)
 
     assumptions = summary.get("assumptions")
     if (
@@ -615,10 +640,42 @@ def validate_neural_stability_summary_contract(
         raise ValueError(
             f"{source}: campo 'assumptions' deve ser uma lista não vazia de strings (Seam S2)"
         )
+    for idx, item in enumerate(assumptions):
+        _reject_placeholder_str(item, field_name=f"assumptions[{idx}]", source=source)
 
     verifier_version = summary.get("verifier_version")
     if not isinstance(verifier_version, str) or not verifier_version.strip():
         raise ValueError(f"{source}: campo 'verifier_version' obrigatório ausente ou vazio")
+    _reject_placeholder_str(verifier_version, field_name="verifier_version", source=source)
+
+    for optional_str_field in (
+        "attention_perturbation_radius",
+        "max_allowed_attention_drift",
+        "max_attention_drift",
+        "vjp_soundness_bound",
+    ):
+        if optional_str_field in summary:
+            opt_val = summary[optional_str_field]
+            if not isinstance(opt_val, str) or not opt_val.strip():
+                raise ValueError(
+                    f"{source}: campo '{optional_str_field}' deve ser string não vazia "
+                    f"(recebido: {opt_val!r})"
+                )
+            _reject_placeholder_str(opt_val, field_name=optional_str_field, source=source)
+
+    for optional_list_field in ("algorithms_covered", "verification_methods"):
+        if optional_list_field in summary:
+            opt_list = summary[optional_list_field]
+            if not isinstance(opt_list, list) or any(
+                not isinstance(item, str) or not item.strip() for item in opt_list
+            ):
+                raise ValueError(
+                    f"{source}: campo '{optional_list_field}' deve ser lista de strings não vazias"
+                )
+            for idx, item in enumerate(opt_list):
+                _reject_placeholder_str(
+                    item, field_name=f"{optional_list_field}[{idx}]", source=source
+                )
 
     artifact_hash = summary.get("artifact_hash")
     if not isinstance(artifact_hash, str) or not _SHA256_HEX_RE.fullmatch(artifact_hash):
@@ -636,6 +693,12 @@ def validate_neural_stability_summary_contract(
     raw_metrics = summary.get("metrics")
     if not isinstance(raw_metrics, Mapping):
         raise ValueError(f"{source}: campo 'metrics' deve ser um objeto JSON")
+    unknown_metric_keys = sorted(set(raw_metrics.keys()) - NEURAL_STABILITY_METRIC_KEYS)
+    if unknown_metric_keys:
+        raise ValueError(
+            f"{source}: chaves desconhecidas não permitidas em 'metrics' "
+            f"(esquema fechado F0.1): {unknown_metric_keys}"
+        )
 
     min_entropy = _require_finite_number(
         raw_metrics.get("min_attention_entropy"),
