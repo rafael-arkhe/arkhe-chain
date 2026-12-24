@@ -1533,3 +1533,185 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
         Err(TeeError::VerificationFailed { .. })
     ));
 }
+
+#[test]
+fn test_mtace_rejects_missing_flops_and_proof_of_training() {
+    use arkhe_tee::compute_attestation::{
+        verify_model_promotion_receipt, AdversarialVulnerabilityLevel, ComputeAttestationError,
+        ComputeAttestationPolicy, ComputeMeteringReceipt, FabConcentrationSnapshot,
+        ProofOfTrainingRecord, TrlMaturityEntry, EVENT_WINDOW_CLOSING,
+    };
+
+    let model_digest = Digest32::from([0x51u8; 32]);
+    let valid_pot = ProofOfTrainingRecord {
+        model_digest,
+        dataset_digest: Digest32::from([0x52u8; 32]),
+        hyperparameters_digest: Digest32::from([0x53u8; 32]),
+        declared_training_flops: 10_000_000_000_000_000_000u128,
+        hardware_cluster_id: "h100-cluster-br-01".to_string(),
+        tee_quote_digest: Some(Digest32::from([0x54u8; 32])),
+    };
+    let valid_trl = vec![TrlMaturityEntry {
+        mechanism_id: "on_chip_metering".to_string(),
+        trl_level: 5,
+        adversarial_vulnerability: AdversarialVulnerabilityLevel::Medium,
+        threat_vector_summary: "risco de desabilitação física de contadores sem selo de enclave"
+            .to_string(),
+        critical_rd_lag_months: 14,
+    }];
+    let mut valid_receipt = ComputeMeteringReceipt {
+        receipt_id: "mtace-rcpt-0001".to_string(),
+        mtace_targets: ("H4".to_string(), "FS".to_string()),
+        model_digest,
+        flops_consumed: Some(2_500_000_000_000_000u128),
+        chip_counter_attestation_digest: Digest32::from([0x55u8; 32]),
+        metering_window_start_epoch: 1_800_000_000,
+        metering_window_end_epoch: 1_800_003_600,
+        proof_of_training: Some(valid_pot.clone()),
+        governance_mechanisms: valid_trl,
+        report_data: None,
+    };
+    valid_receipt.report_data = Some(valid_receipt.derive_report_data());
+
+    let policy = ComputeAttestationPolicy::default();
+
+    // 1. Controle positivo: recibo MTACE completo com flops_consumed, proof-of-training e TRL passa.
+    let alert_none = verify_model_promotion_receipt(&valid_receipt, &policy, None)
+        .expect("recibo MTACE completo deve ser aceito");
+    assert!(alert_none.is_none());
+
+    // 2. COMP-G1: recibo MTACE sem flops_consumed (None) deve falhar fechado.
+    let mut missing_flops = valid_receipt.clone();
+    missing_flops.flops_consumed = None;
+    missing_flops.report_data = Some(missing_flops.derive_report_data());
+    assert!(
+        matches!(
+            verify_model_promotion_receipt(&missing_flops, &policy, None),
+            Err(ComputeAttestationError::MissingFlopsConsumed)
+        ),
+        "recibo MTACE sem flops_consumed deve ser rejeitado fail-closed"
+    );
+
+    // 3. COMP-G1: recibo MTACE com flops_consumed == 0 deve falhar fechado.
+    let mut zero_flops = valid_receipt.clone();
+    zero_flops.flops_consumed = Some(0);
+    zero_flops.report_data = Some(zero_flops.derive_report_data());
+    assert!(
+        matches!(
+            verify_model_promotion_receipt(&zero_flops, &policy, None),
+            Err(ComputeAttestationError::ZeroFlopsConsumed)
+        ),
+        "recibo MTACE com flops_consumed == 0 deve ser rejeitado fail-closed"
+    );
+
+    // 4. COMP-G2: promoção de modelo sem proof-of-training deve falhar fechado.
+    let mut missing_pot = valid_receipt.clone();
+    missing_pot.proof_of_training = None;
+    missing_pot.report_data = Some(missing_pot.derive_report_data());
+    assert!(
+        matches!(
+            verify_model_promotion_receipt(&missing_pot, &policy, None),
+            Err(ComputeAttestationError::MissingProofOfTraining)
+        ),
+        "modelo promovido sem proof-of-training deve ser rejeitado fail-closed"
+    );
+
+    // 5. COMP-G2: proof-of-training com dataset_digest nulo ou model_digest divergente falha fechado.
+    let mut zero_dataset_pot = valid_receipt.clone();
+    zero_dataset_pot
+        .proof_of_training
+        .as_mut()
+        .unwrap()
+        .dataset_digest = Digest32::ZERO;
+    zero_dataset_pot.report_data = Some(zero_dataset_pot.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&zero_dataset_pot, &policy, None),
+        Err(ComputeAttestationError::ZeroProofOfTrainingDigest {
+            field: "dataset_digest"
+        })
+    ));
+
+    let mut mismatched_pot = valid_receipt.clone();
+    mismatched_pot
+        .proof_of_training
+        .as_mut()
+        .unwrap()
+        .model_digest = Digest32::from([0x99u8; 32]);
+    mismatched_pot.report_data = Some(mismatched_pot.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&mismatched_pot, &policy, None),
+        Err(ComputeAttestationError::ProofOfTrainingModelMismatch { .. })
+    ));
+
+    // 6. COMP-G3: taxonomia TRL vazia ou nível fora de 1..=9 falha fechado.
+    let mut missing_trl = valid_receipt.clone();
+    missing_trl.governance_mechanisms.clear();
+    missing_trl.report_data = Some(missing_trl.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&missing_trl, &policy, None),
+        Err(ComputeAttestationError::MissingTrlTaxonomy)
+    ));
+
+    let mut invalid_trl = valid_receipt.clone();
+    invalid_trl.governance_mechanisms[0].trl_level = 10;
+    invalid_trl.report_data = Some(invalid_trl.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&invalid_trl, &policy, None),
+        Err(ComputeAttestationError::InvalidTrlLevel { trl_level: 10, .. })
+    ));
+
+    // 7. COMP-G4: P&D crítico atrasado frente à concentração de fabricação dispara WINDOW_CLOSING.
+    let lagged_snapshot = FabConcentrationSnapshot {
+        top_fab_share_bps: 8_500,
+        concentration_threshold_bps: 7_000,
+        critical_rd_lag_months: 18,
+        max_acceptable_rd_lag_months: 12,
+    };
+    let alert = verify_model_promotion_receipt(&valid_receipt, &policy, Some(&lagged_snapshot))
+        .expect("avaliação válida com snapshot")
+        .expect("deve emitir alerta WINDOW_CLOSING quando P&D crítico está atrasado");
+    assert_eq!(alert.event_type, EVENT_WINDOW_CLOSING);
+    assert_eq!(alert.receipt_id, "mtace-rcpt-0001");
+    assert_eq!(alert.top_fab_share_bps, 8_500);
+    assert_eq!(alert.max_rd_lag_months, 18);
+    assert!(alert
+        .lagged_mechanisms
+        .contains(&"on_chip_metering".to_string()));
+
+    // 8. COMP-G4: sem atraso acima do limiar não emite alerta.
+    let healthy_snapshot = FabConcentrationSnapshot {
+        top_fab_share_bps: 8_500,
+        concentration_threshold_bps: 7_000,
+        critical_rd_lag_months: 6,
+        max_acceptable_rd_lag_months: 18,
+    };
+    let no_alert = verify_model_promotion_receipt(&valid_receipt, &policy, Some(&healthy_snapshot))
+        .expect("avaliação saudável");
+    assert!(no_alert.is_none());
+
+    // 9. COMP-G4: política com block_on_window_closing == true bloqueia fail-closed.
+    let blocking_policy = ComputeAttestationPolicy {
+        block_on_window_closing: true,
+        ..policy
+    };
+    assert!(matches!(
+        verify_model_promotion_receipt(&valid_receipt, &blocking_policy, Some(&lagged_snapshot)),
+        Err(ComputeAttestationError::WindowClosingBlocked { .. })
+    ));
+
+    // 10. Sensibilidade do digest: alterar flops_consumed altera o digest canônico.
+    let mut different_flops = valid_receipt.clone();
+    different_flops.flops_consumed = Some(9_999_999_999_999_999u128);
+    assert_ne!(valid_receipt.digest(), different_flops.digest());
+
+    // 11. Rejeição de campos desconhecidos via #[serde(deny_unknown_fields)].
+    let mut unknown_json = serde_json::to_value(&valid_receipt).expect("serializa recibo");
+    unknown_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("bypass_metering".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<ComputeMeteringReceipt>(unknown_json).is_err(),
+        "ComputeMeteringReceipt deve rejeitar campos desconhecidos"
+    );
+}

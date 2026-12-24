@@ -1813,6 +1813,7 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
                 expected_upper_bound=0.55,
             ),
         ),
+        expressivity_class="TC0",
         external_replication_count=1,
         evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
         global_agi_validated=False,

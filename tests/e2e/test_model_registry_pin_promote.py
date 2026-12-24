@@ -58,6 +58,9 @@ from arkhe_runtime.independent_assurance import (
     AssuranceGateStatus,
     PretrainingPromotionBundle,
     PretrainingPromotionGate,
+    build_negative_boundary_case,
+    compose_s5_sequence,
+    evaluate_s5_permutation_composition,
 )
 from arkhe_runtime.model_artifact_manifest import (
     EXPRESSIVITY_OUT_OF_CLASS,
@@ -216,6 +219,7 @@ def _make_valid_promotion_bundle(
     algorithm_card: AlgorithmCardV1 | None = None,
     derived_epistemic_state: str = AacaEpistemicState.EMPIRICALLY_TESTED.value,
     epistemic_derivation_digest: str = "f" * 64,
+    expressivity_class: ExpressivityClass | str = ExpressivityClass.TC0,
 ) -> PretrainingPromotionBundle:
     card = (
         algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
@@ -235,6 +239,24 @@ def _make_valid_promotion_bundle(
         algorithm_id=card.algorithm_id,
         derived_epistemic_state=derived_epistemic_state,
         epistemic_derivation_digest=epistemic_derivation_digest,
+        s5_permutation_verdict=evaluate_s5_permutation_composition(
+            compose_s5_sequence,
+            seed=20260401,
+            chain_lengths=(4, 8),
+            cases_per_length=2,
+            out_of_class_declared=False,
+        ),
+        out_of_class_declared=False,
+        negative_boundary_cases=(
+            build_negative_boundary_case(
+                case_id="neg-boundary-e2e-registry-v1",
+                task_family="parity_length_extrapolation",
+                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                observed_accuracy=0.51,
+                expected_upper_bound=0.55,
+            ),
+        ),
+        expressivity_class=expressivity_class,
         global_agi_validated=False,
     )
 
@@ -772,6 +794,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         algorithm_id=aaca_card.algorithm_id,
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
+        expressivity_class=ExpressivityClass.TC0,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -1291,6 +1314,24 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         algorithm_id=aaca_card.algorithm_id,
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
+        s5_permutation_verdict=evaluate_s5_permutation_composition(
+            compose_s5_sequence,
+            seed=20260401,
+            chain_lengths=(4, 8),
+            cases_per_length=2,
+            out_of_class_declared=False,
+        ),
+        out_of_class_declared=False,
+        negative_boundary_cases=(
+            build_negative_boundary_case(
+                case_id="neg-boundary-e2e-1ulp-v1",
+                task_family="parity_length_extrapolation",
+                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                observed_accuracy=0.51,
+                expected_upper_bound=0.55,
+            ),
+        ),
+        expressivity_class=ExpressivityClass.TC0,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -2331,6 +2372,23 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             ece=0.03,
             external_replication_count=1,
             eval_contamination_rate_pct=0.0,
+            s5_permutation_verdict=evaluate_s5_permutation_composition(
+                compose_s5_sequence,
+                seed=20260401,
+                chain_lengths=(4, 8),
+                cases_per_length=2,
+                out_of_class_declared=False,
+            ),
+            out_of_class_declared=False,
+            negative_boundary_cases=(
+                build_negative_boundary_case(
+                    case_id="neg-boundary-e2e-ft-v1",
+                    task_family="parity_length_extrapolation",
+                    failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                    observed_accuracy=0.51,
+                    expected_upper_bound=0.55,
+                ),
+            ),
             global_agi_validated=False,
         )
 
@@ -3502,7 +3560,10 @@ def test_model_registry_rejects_missing_expressivity_and_tc0_permutation_claim()
     )
     promo_hybrid = registry.promote(
         hybrid_manifest.model_id,
-        promotion_bundle=valid_bundle,
+        promotion_bundle=replace(
+            valid_bundle,
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        ),
         actor_id="arch-promoter-01",
         weights_bytes=artifact_1b.weights_bytes,
         aibom_document=hybrid_aibom,
