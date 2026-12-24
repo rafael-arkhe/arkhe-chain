@@ -16,6 +16,7 @@ import {
   mergeIntermediateFiles,
   mergeIntermediatePems,
   persistProfilePreference,
+  resolveEvidenceDialogViewState,
   validateCertificatePemFile,
   validatePemChainDraft,
   validatePrivateKeyPemFile,
@@ -1065,5 +1066,39 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
     step5Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
     'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+test('resolveEvidenceDialogViewState cobre transições loading, error, refetching e ready', () => {
+  // Carregamento inicial (pendente, buscando ou aguardando).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: true, isError: false }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: false, isError: false }),
+    'loading',
+  );
+
+  // Falha estabilizada (isError && !isFetching).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: true }),
+    'error',
+  );
+
+  // Nova tentativa (refetch) a partir de erro ou de dados carregados exibe loading.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: true }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: false }),
+    'loading',
+  );
+
+  // Dados prontos e sem revalidação em curso.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: false }),
+    'ready',
   );
 });
