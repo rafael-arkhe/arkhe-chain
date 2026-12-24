@@ -27,8 +27,8 @@ use arkhe_core::{
         PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
         PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
         PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
-        PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_H5_DEFAULT_PROFILE,
-        PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        GNMI_TELEMETRY_CADENCE_MS, PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA,
+        PHOTONIC_H5_DEFAULT_PROFILE, PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
         PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
         RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
     },
@@ -95,6 +95,20 @@ pub const SAFETY_DAEMON_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_DAEMON_TIMEOUT_MS";
 
 /// Timeout padrão (500 ms) para verificação de capacidade via IPC antes de falhar fechado.
 pub const DEFAULT_SAFETY_IPC_TIMEOUT_MS: u64 = 500;
+
+/// Tipo de evento canônico `V1`/`H5` para escalonamento de bias drift TFLN em Ring 6.
+pub const PHOTONIC_RING6_BIAS_DRIFT_EVENT: &str = "photonic.ring6.bias_drift_escalation";
+
+/// Registro de escalonamento fotônico em Ring 6 vinculado à folha ancorada no log `V1`/`H5` MMR.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhotonicRing6Escalation {
+    /// Novo `Candidate Act` emitido para governança explícita em Ring 6.
+    pub act: OpticalCandidateAct,
+    /// Hash BLAKE3 (32 bytes) do `EvidenceEnvelope` `V1`/`H5` ancorado no `MmrLog`.
+    pub evidence_hash: [u8; 32],
+    /// Índice da folha correspondente no `MmrLog` (`Frontier`) `V1`/`H5`.
+    pub mmr_leaf_index: u64,
+}
 
 /// Trait assíncrono de verificação de capacidade externa (ex.: `arkhe-safety-daemon` via IPC).
 #[async_trait::async_trait]
@@ -383,7 +397,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     photonic_evidence_records: Arc<Mutex<Vec<PhotonicEvidenceRecord>>>,
     consumed_photonic_handles: Arc<Mutex<HashSet<String>>>,
     consumed_photonic_nonces: Arc<Mutex<HashSet<String>>>,
-    ring6_photonic_escalations: Arc<Mutex<Vec<OpticalCandidateAct>>>,
+    ring6_photonic_escalations: Arc<Mutex<Vec<PhotonicRing6Escalation>>>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -616,8 +630,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .map(Digest32::new)
     }
 
-    /// Retorna os novos `Candidate Act` registrados em Ring 6 (ex.: desvio TFLN ou `PHOT-I12` fora do envelope).
-    pub fn ring6_photonic_escalations(&self) -> Vec<OpticalCandidateAct> {
+    /// Retorna os escalonamentos registrados em Ring 6 (ex.: desvio TFLN ou `PHOT-I12` fora do envelope),
+    /// vinculados às respectivas folhas ancoradas no log `V1`/`H5` MMR.
+    pub fn ring6_photonic_escalations(&self) -> Vec<PhotonicRing6Escalation> {
         self.ring6_photonic_escalations
             .lock()
             .map(|guard| guard.clone())
@@ -795,16 +810,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 gnmi_sample.baseline_ber_e12,
                 envelope.now_ns,
             );
-            {
-                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-                    PhotonicFinalityError::new(
-                        PhotonicRejectionCode::RejectedInvalidReceipt,
-                        "lock do registrador Ring 6 envenenado (fail-closed)",
-                    )
-                })?;
-                ring6.push(escalation_act.clone());
-            }
-            self.append_photonic_v1_h5_evidence(
+            let evidence = self.append_photonic_v1_h5_evidence(
                 "photonic.tripwire.phot_i12_escalation",
                 act,
                 envelope,
@@ -813,6 +819,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 None,
                 Some(tier),
             )?;
+            {
+                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+                    PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedInvalidReceipt,
+                        "lock do registrador Ring 6 envenenado (fail-closed)",
+                    )
+                })?;
+                ring6.push(PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                });
+            }
             return Err(PhotonicFinalityError::with_link_degradation_escalation(
                 format!(
                     "PHOT-I12 disparado: pre-FEC BER trending >1 década/dia (baseline={} atual={} janela={}s); escalado para {} em {}",
@@ -830,7 +849,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         // Passo 3: reutilizar integralmente ActionGate + SafetyPlane + Ring 6 + PhotonicFinalitySink.
         let telemetry = gnmi_sample.to_optical_telemetry();
         let outcome = self
-            .authorize_photonic_act(act, envelope, Some(&telemetry))
+            .authorize_photonic_act_inner(act, envelope, Some(&telemetry), Some(&gnmi_sample))
             .await?;
 
         // Passo 4 (fail-closed): reconciliar fingerprint de I/O (network tap) contra egresso autorizado.
@@ -1028,6 +1047,17 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         envelope: &PhotonicPolicyEnvelope,
         telemetry: Option<&OpticalTelemetry>,
     ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
+        self.authorize_photonic_act_inner(act, envelope, telemetry, None)
+            .await
+    }
+
+    async fn authorize_photonic_act_inner(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        telemetry: Option<&OpticalTelemetry>,
+        gnmi_sample: Option<&GnmiTelemetrySample>,
+    ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
         if let Err(err) = &self.matrix_completeness {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedInvalidReceipt,
@@ -1148,13 +1178,40 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if telemetry.tfln_bias_drift_mv.unsigned_abs() > envelope.max_tfln_bias_drift_mv {
             let escalation_act =
                 act.ring6_bias_drift_escalation(telemetry.tfln_bias_drift_mv, envelope.now_ns);
-            let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock do registrador Ring 6 envenenado (fail-closed)",
-                )
-            })?;
-            ring6.push(escalation_act.clone());
+            let sample = gnmi_sample.cloned().unwrap_or_else(|| GnmiTelemetrySample {
+                stream_id: "optical-telemetry-direct".to_string(),
+                cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+                sampled_at_ns: telemetry.observed_at_ns,
+                pre_fec_ber_e12: telemetry.link_ber_e12,
+                baseline_ber_e12: telemetry.link_ber_e12,
+                observation_window_secs: 1,
+                tfln_bias_drift_mv: telemetry.tfln_bias_drift_mv,
+                measured_power_mw: telemetry.measured_power_mw,
+                measured_temp_c: telemetry.measured_temp_c,
+                hardware_fingerprint: telemetry.hardware_fingerprint,
+            });
+            let evidence = self.append_photonic_v1_h5_evidence(
+                PHOTONIC_RING6_BIAS_DRIFT_EVENT,
+                act,
+                envelope,
+                &sample,
+                None,
+                None,
+                None,
+            )?;
+            {
+                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+                    PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedInvalidReceipt,
+                        "lock do registrador Ring 6 envenenado (fail-closed)",
+                    )
+                })?;
+                ring6.push(PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                });
+            }
             return Err(PhotonicFinalityError::with_ring6_escalation(
                 PhotonicRejectionCode::RejectedBiasDrift,
                 format!(
