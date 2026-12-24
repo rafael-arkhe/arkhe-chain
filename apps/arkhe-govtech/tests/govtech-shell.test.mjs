@@ -312,7 +312,8 @@ test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () =>
   );
 });
 
-test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
+test('gov_copy_code_announces_clipboard_failure_and_resets_state', async () => {
+  const { createClipboardCopyController } = await import('../../arkhe-intra/lib/use-clipboard-copy.ts');
   const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
   const start = operationsSrc.indexOf('export function GovCopyCode');
   const end = operationsSrc.indexOf('export function GovDialog');
@@ -320,30 +321,36 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
 
   const govCopyCodeSrc = operationsSrc.slice(start, end);
 
+  // 1. Contrato no consumidor: GovCopyCode consome useClipboardCopy sem timers ou refs manuais
+  assert.match(
+    operationsSrc,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@intra\/lib\/use-clipboard-copy['"]/,
+    'govtech-operations.tsx deve importar useClipboardCopy de @intra/lib/use-clipboard-copy',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /\buseClipboardCopy\s*\(/,
+    'GovCopyCode deve consumir useClipboardCopy',
+  );
   assert.doesNotMatch(
     govCopyCodeSrc,
-    /useState\(\s*false\s*\)/,
-    'GovCopyCode must replace boolean useState(false) with explicit tri-state status',
+    /useState\s*[<(]/,
+    'GovCopyCode não deve gerenciar estado manual via useState',
   );
   assert.doesNotMatch(
     govCopyCodeSrc,
-    /catch\s*\{\s*setCopied\(\s*false\s*\)\s*;?\s*\}/,
-    'GovCopyCode must not silently swallow clipboard errors with catch { setCopied(false); }',
+    /timerRef|mountedRef/,
+    'GovCopyCode não deve manter timerRef ou mountedRef manuais',
   );
-  assert.match(
+  assert.doesNotMatch(
     govCopyCodeSrc,
-    /useState<'idle'\s*\|\s*'copied'\s*\|\s*'error'>\(\s*'idle'\s*\)/,
-    'GovCopyCode must manage status as idle | copied | error',
+    /\bsetTimeout\s*\(|\bclearTimeout\s*\(/,
+    'GovCopyCode não deve agendar ou limpar timers manuais',
   );
-  assert.match(
+  assert.doesNotMatch(
     govCopyCodeSrc,
-    /navigator\.clipboard\?\.writeText/,
-    'GovCopyCode must guard against missing navigator.clipboard.writeText',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /catch[\s\S]*setStatus\(\s*'error'\s*\)/,
-    'GovCopyCode must transition to error status when clipboard copy fails',
+    /navigator\.clipboard/,
+    'GovCopyCode não deve chamar navigator.clipboard diretamente',
   );
   assert.match(
     govCopyCodeSrc,
@@ -360,21 +367,33 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
     /<span aria-live="polite">[\s\S]*'Copiado'[\s\S]*'Falha ao copiar'[\s\S]*<\/span>/,
     'GovCopyCode live region must announce both Copiado and Falha ao copiar',
   );
-  assert.match(
-    govCopyCodeSrc,
-    /timerRef\s*=\s*useRef/,
-    'GovCopyCode must track the reset timer in timerRef',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /setTimeout\([\s\S]*setStatus\(\s*'idle'\s*\)[\s\S]*2000\s*\)/,
-    'GovCopyCode must schedule an automatic 2000ms reset to idle',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /useEffect\([\s\S]*return\s*\(\)\s*=>[\s\S]*clearTimeout\(\s*timerRef\.current\s*\)/,
-    'GovCopyCode must clear pending reset timers in useEffect unmount cleanup',
-  );
+
+  // 2. Comportamento via createClipboardCopyController: sucesso, falha e cleanup no dispose()
+  const okController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Hash do evento copiado',
+      errorAnnouncement: 'Falha ao copiar Hash do evento',
+      clipboard: { writeText: async () => {} },
+    }),
+  });
+  assert.equal(await okController.copy('sha256:abc'), true);
+  assert.equal(okController.getState().status, 'copied');
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(okController.getState().status, 'idle');
+  okController.dispose();
+
+  const errController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Hash do evento copiado',
+      errorAnnouncement: 'Falha ao copiar Hash do evento',
+      clipboard: undefined,
+    }),
+  });
+  assert.equal(await errController.copy('sha256:abc'), false);
+  assert.equal(errController.getState().status, 'error');
+  errController.dispose();
 });
 
 test('test_govtech_verify_file_input_resets_value_and_clears_stale_banners', () => {
