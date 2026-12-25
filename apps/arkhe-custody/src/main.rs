@@ -95,16 +95,9 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), arkhe_chain::ChainError> {
-        let validated_url = validate_custody_service_url(self.endpoint.as_str())
-            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
-        let client = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(REKOR_KMS_CONNECT_TIMEOUT)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
-        let mut req = client
-            .post(validated_url)
+        let mut req = self
+            .client
+            .post(self.endpoint.clone())
             .bearer_auth(&self.bearer_token)
             .json(&serde_json::json!({
                 "key_id": self.key_id,
@@ -692,5 +685,115 @@ mod tests {
             "HttpRekorKmsSigner deve rejeitar resposta acima de MAX_REKOR_KMS_RESPONSE_BYTES"
         );
         oversized_server.join().unwrap();
+    }
+
+    #[test]
+    fn http_rekor_kms_signer_reuses_keepalive_connection_and_rejects_invalid_endpoint_on_new() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn read_single_http_request(stream: &mut TcpStream) -> bool {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            let header_end = loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => return false,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            };
+            let headers = String::from_utf8_lossy(&raw[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            true
+        }
+
+        // 1. Fail-closed na construção para URLs inválidas/proibidas antes de qualquer chamada.
+        for bad_endpoint in [
+            "://url-invalida",
+            "ftp://127.0.0.1:8080/v1/sign",
+            "http://user:pass@127.0.0.1:8080/v1/sign",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            assert!(
+                HttpRekorKmsSigner::new(bad_endpoint, "tok".into(), "k1".into(), "UEVN".into())
+                    .is_err(),
+                "HttpRekorKmsSigner::new deve rejeitar endpoint inválido fail-closed: {bad_endpoint}"
+            );
+        }
+
+        // 2. Duas assinaturas sequenciais devem reutilizar a mesma conexão TCP keep-alive.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+
+        let server = std::thread::spawn(move || {
+            let mut handled = 0usize;
+            while handled < 2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                while handled < 2 {
+                    if !read_single_http_request(&mut stream) {
+                        break;
+                    }
+                    handled += 1;
+                    let body = format!(r#"{{"signature_b64":"U0lH{handled}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+        });
+
+        let signer = HttpRekorKmsSigner::new(
+            &format!("http://{addr}/v1/sign"),
+            "tok".into(),
+            "k1".into(),
+            "UEVN".into(),
+        )
+        .unwrap();
+
+        let (sig1, pem1) = signer.sign_hashedrekord_digest(&[0x33; 32]).unwrap();
+        let (sig2, pem2) = signer.sign_hashedrekord_digest(&[0x44; 32]).unwrap();
+        assert_eq!(sig1, "U0lH1");
+        assert_eq!(sig2, "U0lH2");
+        assert_eq!(pem1, "UEVN");
+        assert_eq!(pem2, "UEVN");
+
+        server.join().unwrap();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "HttpRekorKmsSigner deve reutilizar a mesma conexão keep-alive entre chamadas"
+        );
     }
 }
