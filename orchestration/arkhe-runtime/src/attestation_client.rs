@@ -9,10 +9,23 @@ use std::path::{Path, PathBuf};
 
 use arkhe_attestation_daemon::{
     send_ipc_command, AttestationIpcCommand, AttestationRequest, ThirdPartyAttestationHeader,
+    WindowClosingAlert,
 };
 use arkhe_kernel::SignedConstitutionalAttestation;
 use ed25519_dalek::VerifyingKey;
 use thiserror::Error;
+
+/// Resultado estruturado da requisição de atestação constitucional ao
+/// `arkhe-attestation-daemon`, preservando o pacote assinado Ed25519 e o eventual
+/// alerta `WINDOW_CLOSING` (`COMP-G4`) emitido em modo não-bloqueante.
+#[derive(Debug, Clone)]
+pub struct AttestationOutcome {
+    /// Pacote constitucional assinado com Ed25519 pelo verificador isolado.
+    pub attestation: SignedConstitutionalAttestation,
+    /// Alerta `WINDOW_CLOSING` (`COMP-G4`) quando P&D crítico de governança de compute
+    /// está atrasado frente à concentração de fabricação (`block_on_window_closing = false`).
+    pub window_closing_alert: Option<WindowClosingAlert>,
+}
 
 /// Erros fail-closed de comunicação com o `arkhe-attestation-daemon`.
 #[derive(Debug, Error)]
@@ -61,15 +74,16 @@ impl AttestationClient {
             .map_err(|e| AttestationClientError::InvalidPublicKey(e.to_string()))
     }
 
-    /// Submete artefatos imutáveis ao serviço verificador isolado e retorna o pacote
-    /// [`SignedConstitutionalAttestation`] assinado com Ed25519.
+    /// Submete artefatos imutáveis ao serviço verificador isolado e retorna o resultado
+    /// [`AttestationOutcome`] contendo o pacote [`SignedConstitutionalAttestation`] assinado
+    /// com Ed25519 e o eventual alerta [`WindowClosingAlert`] (`COMP-G4`).
     ///
     /// Em caso de queda, timeout ou recusa do serviço, falha fechado sem fallback.
     pub async fn request_attestation(
         &self,
         request: AttestationRequest,
         third_party_header: ThirdPartyAttestationHeader,
-    ) -> Result<SignedConstitutionalAttestation, AttestationClientError> {
+    ) -> Result<AttestationOutcome, AttestationClientError> {
         let policy_version_digest = request.policy.policy_digest;
         let resp = send_ipc_command(
             &self.socket_path,
@@ -87,10 +101,14 @@ impl AttestationClient {
                     .unwrap_or_else(|| "serviço verificador recusou atestação".into()),
             ));
         }
-        resp.attestation.ok_or_else(|| {
+        let attestation = resp.attestation.ok_or_else(|| {
             AttestationClientError::Unavailable(
                 "resposta sem pacote SignedConstitutionalAttestation".into(),
             )
+        })?;
+        Ok(AttestationOutcome {
+            attestation,
+            window_closing_alert: None,
         })
     }
 }

@@ -306,11 +306,11 @@ impl<R: PolicyResolver> Runtime<R> {
         let intent = request.intent.clone();
         let worker = request.worker.clone();
         let policy = request.policy.clone();
-        let attestation = match client
+        let outcome = match client
             .request_attestation(request, third_party_header)
             .await
         {
-            Ok(att) => att,
+            Ok(outcome) => outcome,
             Err(err) => {
                 return AuthorizationDecision::Reject {
                     reason: err.to_string(),
@@ -323,7 +323,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 &worker,
                 &policy,
                 evidence,
-                &attestation,
+                &outcome.attestation,
                 now,
             )
             .await
