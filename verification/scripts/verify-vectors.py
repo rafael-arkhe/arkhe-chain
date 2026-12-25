@@ -1,7 +1,59 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import json
 import re
+import unicodedata
 from pathlib import Path
+
+
+def loads_strict_json_object(raw: str) -> dict[str, object]:
+    """Desserializa um objeto JSON sob disciplina estrita AACA/F0.1 (NFC + sem duplicatas/não finitos)."""
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw).__name__}"
+        )
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "Entrada JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
+        ) from exc
+
+    def _reject_non_finite_constant(token: str) -> object:
+        raise ValueError(f"Constante JSON não finita proibida sob disciplina AACA/F0.1: {token!r}")
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        seen_raw_keys: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "Chave JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
+                ) from exc
+            normalized_key = unicodedata.normalize("NFC", key)
+            if key in seen_raw_keys:
+                raise ValueError(f"Chave JSON duplicada proibida sob disciplina AACA/F0.1: {key!r}")
+            if normalized_key in result:
+                raise ValueError(
+                    "Colisão de chaves JSON após normalização NFC proibida sob "
+                    f"disciplina AACA/F0.1: {normalized_key!r}"
+                )
+            seen_raw_keys.add(key)
+            result[normalized_key] = value
+        return result
+
+    parsed = json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs_hook,
+        parse_constant=_reject_non_finite_constant,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("Documento JSON deve ser um objeto JSON válido sob disciplina AACA/F0.1")
+    return parsed
+
 
 root = Path(__file__).resolve().parents[1]
 data = json.loads((root / "tests/golden_vectors.json").read_text())

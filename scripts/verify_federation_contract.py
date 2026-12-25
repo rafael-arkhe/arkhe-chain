@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,16 @@ FEDERATED_VECTOR_MIRRORS: tuple[tuple[str, str, str], ...] = (
         "tests/vectors/aaca_conformance_v1.json",
         "tests/vectors/aaca_conformance_v1.json",
     ),
+    (
+        "akg_federated_conformance",
+        "tests/vectors/akg_federated_conformance_v1.json",
+        "tests/vectors/akg_federated_conformance_v1.json",
+    ),
+    (
+        "akg_unified",
+        "tests/vectors/akg_unified_v1.json",
+        "tests/vectors/akg_unified_v1.json",
+    ),
 )
 HARNESS_CONTRACT_SCHEMA_VERSION = "arkhe.f3.unified-ood-harness.v1"
 HARNESS_CONTRACT_PROTOCOL_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
@@ -73,6 +84,54 @@ HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
+
+
+def loads_strict_json_object(raw: str) -> dict[str, object]:
+    """Desserializa um objeto JSON sob disciplina estrita AACA/F0.1 (NFC + sem duplicatas/não finitos)."""
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw).__name__}"
+        )
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "Entrada JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
+        ) from exc
+
+    def _reject_non_finite_constant(token: str) -> object:
+        raise ValueError(f"Constante JSON não finita proibida sob disciplina AACA/F0.1: {token!r}")
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        seen_raw_keys: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "Chave JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
+                ) from exc
+            normalized_key = unicodedata.normalize("NFC", key)
+            if key in seen_raw_keys:
+                raise ValueError(f"Chave JSON duplicada proibida sob disciplina AACA/F0.1: {key!r}")
+            if normalized_key in result:
+                raise ValueError(
+                    "Colisão de chaves JSON após normalização NFC proibida sob "
+                    f"disciplina AACA/F0.1: {normalized_key!r}"
+                )
+            seen_raw_keys.add(key)
+            result[normalized_key] = value
+        return result
+
+    parsed = json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs_hook,
+        parse_constant=_reject_non_finite_constant,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("Documento JSON deve ser um objeto JSON válido sob disciplina AACA/F0.1")
+    return parsed
 
 
 def _canonical_json_bytes(payload: object) -> bytes:
