@@ -33,7 +33,37 @@ export type LoginTurnstileProps = TurnstilePublicConfig & {
   readonly nonce?: string;
 };
 
+export type LoginTotpResetState = {
+  readonly totpRequired: boolean;
+  readonly totpCode: string;
+};
+
+export type LoginTurnstileRetryState = {
+  readonly turnstileRetryKey: number;
+  readonly turnstileToken: string;
+  readonly turnstileScriptError: boolean;
+  readonly error: string;
+};
+
 const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+
+export function buildTurnstileScriptUrl(retryKey: number): string {
+  return retryKey > 0 ? `${TURNSTILE_SCRIPT_URL}&retry=${retryKey}` : TURNSTILE_SCRIPT_URL;
+}
+
+export function nextTurnstileRetryState(state: LoginTurnstileRetryState): LoginTurnstileRetryState {
+  return {
+    turnstileRetryKey: state.turnstileRetryKey + 1,
+    turnstileToken: '',
+    turnstileScriptError: false,
+    error: '',
+  };
+}
+
+export function resolveTotpStateOnEmailChange(state: LoginTotpResetState): LoginTotpResetState {
+  if (!state.totpRequired && !state.totpCode) return state;
+  return { totpRequired: false, totpCode: '' };
+}
 
 function resolvePostLoginDestination(
   rawNext: string | null,
