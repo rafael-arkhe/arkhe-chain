@@ -1106,19 +1106,52 @@ pub struct FileDurableDispatchOutbox {
 }
 
 impl FileDurableDispatchOutbox {
-    /// Abre (ou inicializa) um outbox durável no caminho especificado, validando em modo
-    /// fail-closed todas as entradas persistidas anteriormente (formato WAL NDJSON ou
-    /// snapshot JSON legado) e iniciando o actor dedicado de persistência.
+    /// Abre (ou inicializa) um outbox durável no caminho especificado sob o perfil padrão
+    /// [`DurabilityProfile::SingleNodeDev`], validando em modo fail-closed todas as entradas
+    /// persistidas anteriormente (formato WAL NDJSON ou snapshot JSON legado) e iniciando o
+    /// actor dedicado de persistência.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DispatchOutboxError> {
-        Self::open_with_compaction(path, OutboxWalCompactionConfig::default())
+        Self::open_with_compaction_and_profile(
+            path,
+            OutboxWalCompactionConfig::default(),
+            DurabilityProfile::SingleNodeDev,
+        )
+    }
+
+    /// Abre (ou inicializa) um outbox durável validando explicitamente [`DurabilityProfile`].
+    ///
+    /// Falha fechado quando `profile` é [`DurabilityProfile::ReplicatedControlPlane`],
+    /// rejeitando `WAL_fsync_local` isolado para a classe de falha `F3`.
+    pub fn open_with_profile(
+        path: impl AsRef<Path>,
+        profile: DurabilityProfile,
+    ) -> Result<Self, DispatchOutboxError> {
+        Self::open_with_compaction_and_profile(path, OutboxWalCompactionConfig::default(), profile)
     }
 
     /// Abre (ou inicializa) um outbox durável com política explícita de compactação
-    /// periódica do WAL append-only.
+    /// periódica do WAL append-only sob [`DurabilityProfile::SingleNodeDev`].
     pub fn open_with_compaction(
         path: impl AsRef<Path>,
         compaction_config: OutboxWalCompactionConfig,
     ) -> Result<Self, DispatchOutboxError> {
+        Self::open_with_compaction_and_profile(
+            path,
+            compaction_config,
+            DurabilityProfile::SingleNodeDev,
+        )
+    }
+
+    /// Abre (ou inicializa) um outbox durável com política explícita de compactação
+    /// periódica e validação fail-closed de [`DurabilityProfile`].
+    pub fn open_with_compaction_and_profile(
+        path: impl AsRef<Path>,
+        compaction_config: OutboxWalCompactionConfig,
+        profile: DurabilityProfile,
+    ) -> Result<Self, DispatchOutboxError> {
+        profile
+            .validate_local_wal_for_f3("FileDurableDispatchOutbox")
+            .map_err(|e| DispatchOutboxError::Storage(e.to_string()))?;
         let path = path.as_ref().to_path_buf();
         let loaded = load_outbox_file(&path)?;
         let (sender, receiver) = tokio::sync::mpsc::channel(OUTBOX_ACTOR_CHANNEL_CAPACITY);
@@ -1571,8 +1604,9 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
     /// Constrói o executor padrão do host conectado aos provedores externos carregados de
     /// `ARKHE_EXEC_PROVIDERS_PATH` ou `ARKHE_EXEC_PROVIDERS_JSON` (falhando fechado no despacho
     /// se não configurado), exigindo `ARKHE_EXEC_OUTBOX_PATH` durável em modo fail-closed
-    /// sempre que houver provedor HTTP externo configurado.
+    /// sempre que houver provedor HTTP externo configurado e validando `ARKHE_DURABILITY_PROFILE`.
     pub fn from_env_with_store(store: Arc<C>) -> Result<Self, String> {
+        let durability_profile = DurabilityProfile::from_env().map_err(|e| e.to_string())?;
         let (provider, has_http_provider) = load_provider_client_from_env_with_flag()?;
         let mut executor = Self::default_with_store(store).with_provider(provider);
         let outbox_path = env::var("ARKHE_EXEC_OUTBOX_PATH")
@@ -1581,8 +1615,9 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
             .filter(|p| !p.is_empty());
         match outbox_path {
             Some(path) => {
-                let outbox = FileDurableDispatchOutbox::open(&path)
-                    .map_err(|e| format!("falha ao abrir ARKHE_EXEC_OUTBOX_PATH: {e}"))?;
+                let outbox =
+                    FileDurableDispatchOutbox::open_with_profile(&path, durability_profile)
+                        .map_err(|e| format!("falha ao abrir ARKHE_EXEC_OUTBOX_PATH: {e}"))?;
                 executor = executor.with_outbox(Arc::new(outbox));
             }
             None if has_http_provider => {

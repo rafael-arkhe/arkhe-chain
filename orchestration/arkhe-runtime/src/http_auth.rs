@@ -236,14 +236,16 @@ impl FencingEpochError {
     }
 }
 
-/// Guarda monotônica em memória para validação de `fencing_epoch` por ator/tenant.
+/// Guarda monotônica em memória para validação da tupla `(protocol_epoch, commit_seq)` por ator/tenant.
 ///
 /// Opera em modo fail-closed: nunca remove entradas existentes ao atingir o teto
-/// de capacidade (rejeita novos atores em vez de permitir rollback de época) e
-/// rejeita qualquer `fencing_epoch == 0` ou menor que a última época aceita.
+/// de capacidade (rejeita novos atores em vez de permitir rollback de época/sequência),
+/// rejeita qualquer `protocol_epoch == 0`, rejeita `protocol_epoch` regressivo com
+/// `StaleEpoch` e rejeita `commit_seq` regressivo dentro do mesmo `protocol_epoch`
+/// com `StaleCommitSeq` (`ERR_STALE_COMMIT_SEQ`).
 #[derive(Debug)]
 pub struct FencingEpochGuard {
-    inner: Mutex<HashMap<String, u64>>,
+    inner: Mutex<HashMap<String, FencingTuple>>,
     max_entries: usize,
 }
 
@@ -263,14 +265,36 @@ impl FencingEpochGuard {
         }
     }
 
-    /// Valida e avança monotonicamente o `fencing_epoch` aceito para `actor`.
+    /// Valida e avança monotonicamente o `fencing_epoch` aceito para `actor` com `commit_seq = 0`.
     ///
-    /// Rejeita `fencing_epoch == 0`, `actor` vazio e qualquer época estritamente
-    /// inferior à última aceita para o mesmo ator.
+    /// Rejeita `fencing_epoch == 0`, `actor` vazio, qualquer época estritamente inferior à
+    /// última aceita e qualquer tentativa de omitir `commit_seq` quando a mesma época já
+    /// avançou `commit_seq > 0` (`ERR_STALE_COMMIT_SEQ`).
     pub fn check_and_advance(
         &self,
         actor: &str,
         fencing_epoch: u64,
+    ) -> Result<(), FencingEpochError> {
+        self.check_and_advance_tuple(
+            actor,
+            FencingTuple {
+                protocol_epoch: fencing_epoch,
+                commit_seq: 0,
+            },
+        )
+    }
+
+    /// Valida e avança monotonicamente a tupla `(protocol_epoch, commit_seq)` aceita para `actor`.
+    ///
+    /// - Rejeita `actor` vazio e `protocol_epoch == 0` com `InvalidHeader`.
+    /// - Rejeita `protocol_epoch < last.protocol_epoch` com `StaleEpoch`.
+    /// - Rejeita `protocol_epoch == last.protocol_epoch && commit_seq < last.commit_seq`
+    ///   com `StaleCommitSeq` (`ERR_STALE_COMMIT_SEQ`).
+    /// - Quando `protocol_epoch > last.protocol_epoch`, avança a época e define o novo piso de `commit_seq`.
+    pub fn check_and_advance_tuple(
+        &self,
+        actor: &str,
+        tuple: FencingTuple,
     ) -> Result<(), FencingEpochError> {
         let normalized = actor.trim();
         if normalized.is_empty() {
@@ -278,25 +302,31 @@ impl FencingEpochGuard {
                 "ator vazio para validação de fencing_epoch",
             ));
         }
-        if fencing_epoch == 0 {
-            return Err(FencingEpochError::InvalidHeader(
-                "fencing_epoch deve ser maior ou igual a 1",
-            ));
-        }
+        let validated = FencingTuple::new(tuple.protocol_epoch, tuple.commit_seq)?;
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| FencingEpochError::Unavailable("guarda de fencing_epoch indisponível"))?;
         if let Some(&last_accepted) = guard.get(normalized) {
-            if fencing_epoch < last_accepted {
+            if validated.protocol_epoch < last_accepted.protocol_epoch {
                 return Err(FencingEpochError::StaleEpoch {
                     actor: normalized.to_owned(),
-                    presented: fencing_epoch,
-                    last_accepted,
+                    presented: validated.protocol_epoch,
+                    last_accepted: last_accepted.protocol_epoch,
                 });
             }
-            if fencing_epoch > last_accepted {
-                guard.insert(normalized.to_owned(), fencing_epoch);
+            if validated.protocol_epoch == last_accepted.protocol_epoch
+                && validated.commit_seq < last_accepted.commit_seq
+            {
+                return Err(FencingEpochError::StaleCommitSeq {
+                    actor: normalized.to_owned(),
+                    protocol_epoch: validated.protocol_epoch,
+                    presented_commit_seq: validated.commit_seq,
+                    last_accepted_commit_seq: last_accepted.commit_seq,
+                });
+            }
+            if validated > last_accepted {
+                guard.insert(normalized.to_owned(), validated);
             }
             return Ok(());
         }
@@ -305,13 +335,19 @@ impl FencingEpochGuard {
                 "capacidade da guarda de fencing_epoch esgotada",
             ));
         }
-        guard.insert(normalized.to_owned(), fencing_epoch);
+        guard.insert(normalized.to_owned(), validated);
         Ok(())
     }
 
     /// Retorna a última época aceita para `actor`, se houver.
     #[must_use]
     pub fn last_epoch(&self, actor: &str) -> Option<u64> {
+        self.last_tuple(actor).map(|t| t.protocol_epoch)
+    }
+
+    /// Retorna a última tupla `(protocol_epoch, commit_seq)` aceita para `actor`, se houver.
+    #[must_use]
+    pub fn last_tuple(&self, actor: &str) -> Option<FencingTuple> {
         let normalized = actor.trim();
         self.inner.lock().ok()?.get(normalized).copied()
     }
@@ -368,6 +404,55 @@ pub fn parse_fencing_epoch_header(headers: &HeaderMap) -> Result<Option<u64>, Fe
         ));
     }
     Ok(Some(parsed))
+}
+
+/// Extrai e valida o cabeçalho opcional `X-Arkhe-Commit-Seq` (`u64`).
+///
+/// Rejeita cabeçalhos duplicados, não UTF-8, vazios ou não numéricos em modo fail-closed.
+pub fn parse_commit_seq_header(headers: &HeaderMap) -> Result<Option<u64>, FencingEpochError> {
+    let mut values = headers.get_all(HEADER_COMMIT_SEQ).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(FencingEpochError::InvalidHeader(
+            "cabeçalho X-Arkhe-Commit-Seq duplicado",
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| FencingEpochError::InvalidHeader("X-Arkhe-Commit-Seq não UTF-8"))?
+        .trim();
+    if raw.is_empty() {
+        return Err(FencingEpochError::InvalidHeader("X-Arkhe-Commit-Seq vazio"));
+    }
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| FencingEpochError::InvalidHeader("X-Arkhe-Commit-Seq inválido"))?;
+    Ok(Some(parsed))
+}
+
+/// Extrai e valida em conjunto os cabeçalhos `X-Arkhe-Fencing-Epoch` e `X-Arkhe-Commit-Seq`.
+///
+/// Falha fechado se `X-Arkhe-Commit-Seq` for enviado sem `X-Arkhe-Fencing-Epoch`.
+pub fn parse_fencing_tuple_headers(
+    headers: &HeaderMap,
+) -> Result<Option<(FencingTuple, Option<u64>)>, FencingEpochError> {
+    let epoch = parse_fencing_epoch_header(headers)?;
+    let commit_seq = parse_commit_seq_header(headers)?;
+    match (epoch, commit_seq) {
+        (Some(protocol_epoch), explicit_seq) => Ok(Some((
+            FencingTuple {
+                protocol_epoch,
+                commit_seq: explicit_seq.unwrap_or(0),
+            },
+            explicit_seq,
+        ))),
+        (None, Some(_)) => Err(FencingEpochError::InvalidHeader(
+            "X-Arkhe-Commit-Seq exige X-Arkhe-Fencing-Epoch",
+        )),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Ator autenticado após validação HMAC delegada (`v1.*`) ou fallback estático de desenvolvimento,
@@ -655,9 +740,9 @@ pub fn authenticate_delegated_bearer(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
-        let parsed_epoch =
-            parse_fencing_epoch_header(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
-        if policy.require_fencing_epoch && parsed_epoch.is_none() {
+        let parsed_tuple =
+            parse_fencing_tuple_headers(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
+        if policy.require_fencing_epoch && parsed_tuple.is_none() {
             return Err(map_fencing_epoch_error(
                 FencingEpochError::MissingHeader,
                 locale,
@@ -669,10 +754,10 @@ pub fn authenticate_delegated_bearer(
             .jti_replay_cache
             .check_and_insert(&claims.jti, claims.exp, now)
             .map_err(|_| unauthorized())?;
-        if let Some(epoch) = parsed_epoch {
+        if let Some((tuple, _)) = parsed_tuple {
             policy
                 .fencing_epoch_guard
-                .check_and_advance(&claims.tenant_id, epoch)
+                .check_and_advance_tuple(&claims.tenant_id, tuple)
                 .map_err(|e| map_fencing_epoch_error(e, locale))?;
         }
         let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
@@ -681,18 +766,18 @@ pub fn authenticate_delegated_bearer(
             scopes,
             issuer: claims.iss,
             jti: claims.jti,
-            fencing_epoch: parsed_epoch,
-            commit_seq: None,
+            fencing_epoch: parsed_tuple.map(|(t, _)| t.protocol_epoch),
+            commit_seq: parsed_tuple.and_then(|(_, seq)| seq),
         });
     }
 
     if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
-        let parsed_epoch =
-            parse_fencing_epoch_header(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
-        if let Some(epoch) = parsed_epoch {
+        let parsed_tuple =
+            parse_fencing_tuple_headers(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
+        if let Some((tuple, _)) = parsed_tuple {
             policy
                 .fencing_epoch_guard
-                .check_and_advance(policy.static_actor, epoch)
+                .check_and_advance_tuple(policy.static_actor, tuple)
                 .map_err(|e| map_fencing_epoch_error(e, locale))?;
         }
         return Ok(AuthenticatedActor {
@@ -708,8 +793,8 @@ pub fn authenticate_delegated_bearer(
             ],
             issuer: "static-dev-token".into(),
             jti: "static-dev".into(),
-            fencing_epoch: parsed_epoch,
-            commit_seq: None,
+            fencing_epoch: parsed_tuple.map(|(t, _)| t.protocol_epoch),
+            commit_seq: parsed_tuple.and_then(|(_, seq)| seq),
         });
     }
 
@@ -1239,5 +1324,114 @@ mod tests {
         assert!(proof_writer
             .require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, Locale::PtBr)
             .is_ok());
+    }
+
+    #[test]
+    fn fencing_epoch_guard_enforces_protocol_epoch_commit_seq_tuple_and_err_stale_commit_seq() {
+        use super::{
+            authenticate_headers_for_method, parse_fencing_tuple_headers, FencingTuple,
+            ERR_STALE_COMMIT_SEQ, HEADER_COMMIT_SEQ,
+        };
+        use axum::http::Method;
+
+        let guard = FencingEpochGuard::new(4);
+        assert!(guard
+            .check_and_advance_tuple(
+                "tenant-tuple",
+                FencingTuple {
+                    protocol_epoch: 3,
+                    commit_seq: 10,
+                }
+            )
+            .is_ok());
+        assert_eq!(
+            guard.last_tuple("tenant-tuple"),
+            Some(FencingTuple {
+                protocol_epoch: 3,
+                commit_seq: 10,
+            })
+        );
+
+        // Regressão de commit_seq na mesma época falha com StaleCommitSeq / ERR_STALE_COMMIT_SEQ.
+        let err = guard
+            .check_and_advance_tuple(
+                "tenant-tuple",
+                FencingTuple {
+                    protocol_epoch: 3,
+                    commit_seq: 9,
+                },
+            )
+            .expect_err("commit_seq regressivo na mesma época deve falhar");
+        assert_eq!(err.code(), ERR_STALE_COMMIT_SEQ);
+        assert_eq!(
+            err,
+            FencingEpochError::StaleCommitSeq {
+                actor: "tenant-tuple".into(),
+                protocol_epoch: 3,
+                presented_commit_seq: 9,
+                last_accepted_commit_seq: 10,
+            }
+        );
+
+        // Omitir commit_seq (downgrade para 0) na mesma época também falha com ERR_STALE_COMMIT_SEQ.
+        let downgrade = guard
+            .check_and_advance("tenant-tuple", 3)
+            .expect_err("downgrade de commit_seq para 0 na mesma época deve falhar");
+        assert_eq!(downgrade.code(), ERR_STALE_COMMIT_SEQ);
+
+        // Avanço de commit_seq na mesma época sucede; nova época redefine piso de commit_seq.
+        assert!(guard
+            .check_and_advance_tuple(
+                "tenant-tuple",
+                FencingTuple {
+                    protocol_epoch: 3,
+                    commit_seq: 11,
+                }
+            )
+            .is_ok());
+        assert!(guard
+            .check_and_advance_tuple(
+                "tenant-tuple",
+                FencingTuple {
+                    protocol_epoch: 4,
+                    commit_seq: 1,
+                }
+            )
+            .is_ok());
+        assert_eq!(
+            guard.last_tuple("tenant-tuple"),
+            Some(FencingTuple {
+                protocol_epoch: 4,
+                commit_seq: 1,
+            })
+        );
+
+        // X-Arkhe-Commit-Seq sem X-Arkhe-Fencing-Epoch falha fechado.
+        let mut orphan_seq = HeaderMap::new();
+        orphan_seq.insert(HEADER_COMMIT_SEQ, HeaderValue::from_static("5"));
+        assert!(matches!(
+            parse_fencing_tuple_headers(&orphan_seq),
+            Err(FencingEpochError::InvalidHeader(_))
+        ));
+
+        // Fluxo HTTP mutável retorna 409 CONFLICT com código ERR_STALE_COMMIT_SEQ.
+        let config = HttpAuthConfig::static_dev("dev-tuple-secret", "dev-tuple-actor");
+        let mut first_headers = headers_with_auth("Bearer dev-tuple-secret");
+        first_headers.insert(HEADER_FENCING_EPOCH, HeaderValue::from_static("7"));
+        first_headers.insert(HEADER_COMMIT_SEQ, HeaderValue::from_static("20"));
+        let actor =
+            authenticate_headers_for_method(&first_headers, &Method::POST, &config, Locale::PtBr)
+                .expect("tupla inicial (7, 20) deve ser aceita");
+        assert_eq!(actor.fencing_epoch, Some(7));
+        assert_eq!(actor.commit_seq, Some(20));
+
+        let mut stale_headers = headers_with_auth("Bearer dev-tuple-secret");
+        stale_headers.insert(HEADER_FENCING_EPOCH, HeaderValue::from_static("7"));
+        stale_headers.insert(HEADER_COMMIT_SEQ, HeaderValue::from_static("19"));
+        let http_err =
+            authenticate_headers_for_method(&stale_headers, &Method::POST, &config, Locale::PtBr)
+                .expect_err("commit_seq 19 < 20 na época 7 deve retornar 409 ERR_STALE_COMMIT_SEQ");
+        assert_eq!(http_err.status, StatusCode::CONFLICT);
+        assert_eq!(http_err.code, ERR_STALE_COMMIT_SEQ);
     }
 }

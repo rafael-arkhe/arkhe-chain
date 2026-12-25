@@ -134,6 +134,71 @@ impl SafeReclaimWatermark {
             commit_seq: self.commit_seq,
         }
     }
+
+    /// Avança monotonicamente o [`SafeReclaimWatermark`] para `next` sem usar `wall-clock`.
+    ///
+    /// Falha fechado se `next.protocol_epoch == 0` ou se `next < self.position()`.
+    pub fn advance(&mut self, next: LogicalCommitPosition) -> Result<(), WatermarkError> {
+        let validated = LogicalCommitPosition::new(next.protocol_epoch, next.commit_seq)?;
+        let current = self.position();
+        if validated < current {
+            return Err(WatermarkError::Regression {
+                current,
+                proposed: validated,
+            });
+        }
+        self.protocol_epoch = validated.protocol_epoch;
+        self.commit_seq = validated.commit_seq;
+        Ok(())
+    }
+
+    /// Avança monotonicamente o [`SafeReclaimWatermark`] garantindo que jamais ultrapasse
+    /// a fronteira ancorada confirmada `anchored_ceiling`.
+    pub fn advance_bounded(
+        &mut self,
+        next: LogicalCommitPosition,
+        anchored_ceiling: LogicalCommitPosition,
+    ) -> Result<(), WatermarkError> {
+        let validated = LogicalCommitPosition::new(next.protocol_epoch, next.commit_seq)?;
+        let ceiling = LogicalCommitPosition::new(
+            anchored_ceiling.protocol_epoch,
+            anchored_ceiling.commit_seq,
+        )?;
+        if validated > ceiling {
+            return Err(WatermarkError::ExceedsAnchoredBoundary {
+                proposed: validated,
+                anchored: ceiling,
+            });
+        }
+        self.advance(validated)
+    }
+
+    /// Avalia a elegibilidade de vacuum/reclaim para `candidate` estritamente pela tupla
+    /// `(protocol_epoch, commit_seq)`, sem qualquer leitura de `wall-clock`.
+    pub fn evaluate_reclaim(
+        &self,
+        candidate: LogicalCommitPosition,
+    ) -> Result<ReclaimDecision, WatermarkError> {
+        let validated = LogicalCommitPosition::new(candidate.protocol_epoch, candidate.commit_seq)?;
+        if validated <= self.position() {
+            Ok(ReclaimDecision::EligibleForReclaim)
+        } else {
+            Ok(ReclaimDecision::Retain)
+        }
+    }
+
+    /// Predicado fail-closed indicando se `(protocol_epoch, commit_seq)` está coberto pela
+    /// marca d'água segura de reclaim.
+    #[must_use]
+    pub fn is_reclaimable(&self, protocol_epoch: u64, commit_seq: u64) -> bool {
+        matches!(
+            self.evaluate_reclaim(LogicalCommitPosition {
+                protocol_epoch,
+                commit_seq,
+            }),
+            Ok(ReclaimDecision::EligibleForReclaim)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -182,6 +247,17 @@ impl RetentionPolicy {
     pub fn minimum_hold_until(&self, admitted_at_unix: u64) -> Option<u64> {
         admitted_at_unix.checked_add(u64::from(self.retention_days) * 86_400)
     }
+
+    /// Avalia decisão de vacuum/reclaim complementando [`RetentionPolicy`] com
+    /// [`SafeReclaimWatermark`], utilizando exclusivamente `(protocol_epoch, commit_seq)`
+    /// e ignorando completamente `wall-clock`.
+    pub fn evaluate_vacuum_reclaim(
+        &self,
+        watermark: &SafeReclaimWatermark,
+        candidate: LogicalCommitPosition,
+    ) -> Result<ReclaimDecision, WatermarkError> {
+        watermark.evaluate_reclaim(candidate)
+    }
 }
 
 #[cfg(test)]
@@ -209,5 +285,96 @@ mod tests {
             assert!(RetentionPolicy::from_settings(settings.0, settings.1).is_err());
         }
         assert!(RetentionPolicy::from_settings(Some("730"), Some("180")).is_ok());
+    }
+
+    #[test]
+    fn safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling() {
+        assert_eq!(
+            SafeReclaimWatermark::new(0, 10),
+            Err(WatermarkError::InvalidProtocolEpoch)
+        );
+        assert_eq!(
+            LogicalCommitPosition::new(0, 0),
+            Err(WatermarkError::InvalidProtocolEpoch)
+        );
+
+        let mut wm = SafeReclaimWatermark::new(2, 100).unwrap();
+        assert_eq!(wm.protocol_epoch(), 2);
+        assert_eq!(wm.commit_seq(), 100);
+
+        // Regressão de commit_seq na mesma época ou regressão de época falha fechado.
+        assert!(matches!(
+            wm.advance(LogicalCommitPosition::new(2, 99).unwrap()),
+            Err(WatermarkError::Regression { .. })
+        ));
+        assert!(matches!(
+            wm.advance(LogicalCommitPosition::new(1, u64::MAX).unwrap()),
+            Err(WatermarkError::Regression { .. })
+        ));
+
+        // Avanço idempotente e monotônico dentro do teto ancorado sucede.
+        wm.advance(LogicalCommitPosition::new(2, 100).unwrap())
+            .unwrap();
+        let anchored = LogicalCommitPosition::new(2, 150).unwrap();
+        wm.advance_bounded(LogicalCommitPosition::new(2, 140).unwrap(), anchored)
+            .unwrap();
+        assert_eq!(wm.position(), LogicalCommitPosition::new(2, 140).unwrap());
+
+        // Avanço acima da fronteira ancorada falha fechado sem mutar o estado.
+        assert!(matches!(
+            wm.advance_bounded(LogicalCommitPosition::new(2, 151).unwrap(), anchored),
+            Err(WatermarkError::ExceedsAnchoredBoundary { .. })
+        ));
+        assert!(matches!(
+            wm.advance_bounded(LogicalCommitPosition::new(3, 0).unwrap(), anchored),
+            Err(WatermarkError::ExceedsAnchoredBoundary { .. })
+        ));
+        assert_eq!(wm.position(), LogicalCommitPosition::new(2, 140).unwrap());
+
+        // Nova época ancorada permite avançar mesmo com commit_seq menor.
+        let next_epoch_anchor = LogicalCommitPosition::new(3, 5).unwrap();
+        wm.advance_bounded(LogicalCommitPosition::new(3, 1).unwrap(), next_epoch_anchor)
+            .unwrap();
+        assert_eq!(wm.position(), LogicalCommitPosition::new(3, 1).unwrap());
+    }
+
+    #[test]
+    fn retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock() {
+        let policy = RetentionPolicy::default();
+        let wm = SafeReclaimWatermark::new(5, 42).unwrap();
+
+        // Mesmo que o prazo de retenção em wall-clock já tenha expirado há décadas (admitted_at=0),
+        // um registro acima da marca d'água lógica (5, 43) ou (6, 0) DEVE ser retido.
+        assert!(policy.minimum_hold_until(0).is_some());
+        assert_eq!(
+            policy
+                .evaluate_vacuum_reclaim(&wm, LogicalCommitPosition::new(5, 43).unwrap())
+                .unwrap(),
+            ReclaimDecision::Retain
+        );
+        assert_eq!(
+            policy
+                .evaluate_vacuum_reclaim(&wm, LogicalCommitPosition::new(6, 0).unwrap())
+                .unwrap(),
+            ReclaimDecision::Retain
+        );
+        assert!(!wm.is_reclaimable(5, 43));
+        assert!(!wm.is_reclaimable(0, 0));
+
+        // Registros estritamente cobertos (<= (5, 42)) são elegíveis independentemente de wall-clock.
+        assert_eq!(
+            policy
+                .evaluate_vacuum_reclaim(&wm, LogicalCommitPosition::new(5, 42).unwrap())
+                .unwrap(),
+            ReclaimDecision::EligibleForReclaim
+        );
+        assert_eq!(
+            policy
+                .evaluate_vacuum_reclaim(&wm, LogicalCommitPosition::new(4, u64::MAX).unwrap())
+                .unwrap(),
+            ReclaimDecision::EligibleForReclaim
+        );
+        assert!(wm.is_reclaimable(5, 42));
+        assert!(wm.is_reclaimable(4, u64::MAX));
     }
 }

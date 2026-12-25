@@ -1171,3 +1171,189 @@ async fn exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_
 
     let _ = fs::remove_file(&outbox_path);
 }
+
+#[tokio::test]
+async fn durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation(
+) {
+    use arkhe_runtime::{
+        exec_dispatch::{
+            DurabilityBackend, DurabilityPolicy, DurabilityProfile, FailureClass,
+            ENV_DURABILITY_PROFILE, WAL_FSYNC_LOCAL_BACKEND,
+        },
+        federation_wal::{WalQuarantineLedgerStore, WalSeamS7AuthorityStore},
+    };
+
+    let outbox_path = temp_outbox_path("durability-f3");
+
+    // 1. ReplicatedControlPlane rejeita FileDurableDispatchOutbox (WAL_fsync_local) para F3.
+    let err = FileDurableDispatchOutbox::open_with_profile(
+        &outbox_path,
+        DurabilityProfile::ReplicatedControlPlane,
+    )
+    .expect_err("ReplicatedControlPlane deve rejeitar WAL_fsync_local isolado para F3");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("FAIL_CLOSED")
+            && err_msg.contains(WAL_FSYNC_LOCAL_BACKEND)
+            && err_msg.contains("F3"),
+        "erro fail-closed inesperado: {err_msg}"
+    );
+
+    // 2. ReplicatedControlPlane rejeita WALs locais de federação (quarentena e Seam S7) para F3.
+    let q_err = WalQuarantineLedgerStore::open_ephemeral_with_profile(
+        DurabilityProfile::ReplicatedControlPlane,
+    )
+    .err()
+    .expect("WalQuarantineLedgerStore deve rejeitar WAL_fsync_local sob ReplicatedControlPlane");
+    assert!(q_err.to_string().contains(WAL_FSYNC_LOCAL_BACKEND));
+
+    let s7_err = WalSeamS7AuthorityStore::open_ephemeral_with_profile(
+        DurabilityProfile::ReplicatedControlPlane,
+    )
+    .err()
+    .expect("WalSeamS7AuthorityStore deve rejeitar WAL_fsync_local sob ReplicatedControlPlane");
+    assert!(s7_err.to_string().contains(WAL_FSYNC_LOCAL_BACKEND));
+
+    // 3. ReplicatedControlPlane aceita backend replicado em quórum; SingleNodeDev aceita WAL local.
+    assert!(DurabilityProfile::ReplicatedControlPlane
+        .validate_backend(
+            DurabilityBackend::ReplicatedQuorum,
+            FailureClass::F3,
+            "FileDurableDispatchOutbox"
+        )
+        .is_ok());
+    let single_node = FileDurableDispatchOutbox::open_with_profile(
+        &outbox_path,
+        DurabilityProfile::SingleNodeDev,
+    )
+    .expect("SingleNodeDev deve aceitar FileDurableDispatchOutbox");
+    drop(single_node);
+
+    // 4. Integração via variável de ambiente em ExecAdapterCapabilityExecutor::from_env_with_store.
+    let providers_json = json!({
+        "providers": {
+            "DraftDocument": {
+                "provider_id": "prod-http-provider",
+                "endpoint_url": "https://provider.arkhe.example/execute",
+                "bearer_token": "prod-secret-token-at-least-16-bytes",
+                "timeout_secs": 15
+            }
+        }
+    })
+    .to_string();
+    {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::capture(&[
+            "ARKHE_EXEC_PROVIDERS_PATH",
+            "ARKHE_EXEC_PROVIDERS_JSON",
+            "ARKHE_EXEC_OUTBOX_PATH",
+            ENV_DURABILITY_PROFILE,
+        ]);
+        std::env::remove_var("ARKHE_EXEC_PROVIDERS_PATH");
+        std::env::set_var("ARKHE_EXEC_PROVIDERS_JSON", &providers_json);
+        std::env::set_var("ARKHE_EXEC_OUTBOX_PATH", outbox_path.to_str().unwrap());
+        std::env::set_var(ENV_DURABILITY_PROFILE, "replicated_control_plane");
+
+        let store = Arc::new(InMemoryEvidenceStore::default());
+        let env_err = match ExecAdapterCapabilityExecutor::from_env_with_store(store) {
+            Ok(_) => panic!(
+                "from_env_with_store deve falhar fechado quando ARKHE_DURABILITY_PROFILE=replicated_control_plane usa WAL local"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            env_err.contains(WAL_FSYNC_LOCAL_BACKEND) && env_err.contains("F3"),
+            "erro fail-closed de ambiente inesperado: {env_err}"
+        );
+    }
+
+    let _ = fs::remove_file(&outbox_path);
+}
+
+#[tokio::test]
+async fn fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http() {
+    use arkhe_runtime::http_auth::{
+        auth_middleware, AuthenticatedActor, HttpAuthConfig, ERR_STALE_COMMIT_SEQ,
+        HEADER_COMMIT_SEQ, HEADER_FENCING_EPOCH,
+    };
+    use axum::{extract::Extension, http::header::AUTHORIZATION, middleware::from_fn_with_state};
+
+    let config = Arc::new(HttpAuthConfig::static_dev(
+        "tuple-consumer-secret-token",
+        "consumer-tenant",
+    ));
+    let app = Router::new()
+        .route(
+            "/mutate",
+            post(
+                |Extension(auth): Extension<AuthenticatedActor>| async move {
+                    Json(json!({
+                        "actor": auth.actor,
+                        "protocol_epoch": auth.fencing_epoch,
+                        "commit_seq": auth.commit_seq,
+                    }))
+                },
+            ),
+        )
+        .layer(from_fn_with_state(config, auth_middleware));
+
+    // 1. Primeira requisição com (protocol_epoch=10, commit_seq=5) é aceita.
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mutate")
+                .header(AUTHORIZATION, "Bearer tuple-consumer-secret-token")
+                .header(HEADER_FENCING_EPOCH, "10")
+                .header(HEADER_COMMIT_SEQ, "5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_body: Value =
+        serde_json::from_slice(&to_bytes(ok_resp.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(ok_body["protocol_epoch"], json!(10));
+    assert_eq!(ok_body["commit_seq"], json!(5));
+
+    // 2. Requisição com commit_seq regressivo (10, 4) é rejeitada com 409 ERR_STALE_COMMIT_SEQ.
+    let stale_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mutate")
+                .header(AUTHORIZATION, "Bearer tuple-consumer-secret-token")
+                .header(HEADER_FENCING_EPOCH, "10")
+                .header(HEADER_COMMIT_SEQ, "4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+    let stale_body: Value =
+        serde_json::from_slice(&to_bytes(stale_resp.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(stale_body["code"], json!(ERR_STALE_COMMIT_SEQ));
+    assert_eq!(stale_body["protocol_epoch"], json!(10));
+    assert_eq!(stale_body["presented_commit_seq"], json!(4));
+    assert_eq!(stale_body["last_accepted_commit_seq"], json!(5));
+
+    // 3. Avanço para nova época (11, 1) sucede.
+    let next_epoch_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mutate")
+                .header(AUTHORIZATION, "Bearer tuple-consumer-secret-token")
+                .header(HEADER_FENCING_EPOCH, "11")
+                .header(HEADER_COMMIT_SEQ, "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_epoch_resp.status(), StatusCode::OK);
+}
