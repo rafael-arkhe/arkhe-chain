@@ -119,6 +119,17 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertEqual(manifest["schema"], "arkhe-release-gates/v1")
         self.assertEqual(manifest["canonical_gate0_verifier"], rg.CANONICAL_GATE0_VERIFIER_REL)
 
+        expected_fp = rg.compute_release_surface_fingerprint(ROOT, manifest)
+        status_text = (ROOT / rg.STATUS_MD_REL).read_text(encoding="utf-8")
+        self.assertIn(
+            f"`release-status-fingerprint: {expected_fp}`",
+            status_text,
+            msg=(
+                f"{rg.STATUS_MD_REL} deve conter o fingerprint com crase fechada: "
+                f"`release-status-fingerprint: {expected_fp}`"
+            ),
+        )
+
         # Deterministic JSON output across repeated runs
         out1 = rg.format_manifest_json(rg.build_release_gate_manifest(ROOT))
         out2 = rg.format_manifest_json(rg.build_release_gate_manifest(ROOT))
@@ -461,6 +472,23 @@ class ReleaseGatesTests(unittest.TestCase):
             rg.sync_status_md(repo, manifest)
             _, errors_after = rg.run_all_checks(repo)
             self.assertEqual(errors_after, [], msg=errors_after)
+
+            expected_fp = rg.compute_release_surface_fingerprint(repo, manifest)
+            synced_text = status_path.read_text(encoding="utf-8")
+            self.assertIn(
+                f"`release-status-fingerprint: {expected_fp}`",
+                synced_text,
+                msg=(
+                    "sync_status_md deve preservar/fechar a crase Markdown em "
+                    f"`release-status-fingerprint: {expected_fp}`"
+                ),
+            )
+
+            # Repeated sync_status_md must remain idempotent and keep closing backtick intact
+            rg.sync_status_md(repo, manifest)
+            synced_again = status_path.read_text(encoding="utf-8")
+            self.assertEqual(synced_again, synced_text)
+            self.assertIn(f"`release-status-fingerprint: {expected_fp}`", synced_again)
 
     def test_arkhe_verify_release_sbom_and_compose_context(self) -> None:
         workflow_text = (ROOT / rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL).read_text(encoding="utf-8")
