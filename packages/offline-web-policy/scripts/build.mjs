@@ -153,6 +153,7 @@ export declare function parseCsp(header: string): Map<string, string[]>;
 import type { CanonicalCspViolation, CspReportHandlerOptions, CspReportRecord, CspViolationNoiseCategory } from "./csp.js";
 export declare const CSP_TELEMETRY_WINDOW_DAYS = 7;
 export declare const CSP_TELEMETRY_SCHEMA_SUFFIX = "trusted-types-telemetry-7d/v1";
+export declare const CSP_PURGE_RECEIPT_SCHEMA_SUFFIX = "csp-report-purge-receipt/v1";
 export interface CspTelemetry7dArtifact {
   readonly schema: \`\${string}/\${typeof CSP_TELEMETRY_SCHEMA_SUFFIX}\`;
   readonly app_scope: string;
@@ -160,6 +161,19 @@ export interface CspTelemetry7dArtifact {
   readonly violations_legitimate: number;
   readonly sources_independent: readonly string[];
   readonly eligible_for_enforce: boolean;
+}
+export interface CspPurgeReceipt {
+  readonly app_scope: string;
+  readonly cutoff_ms: number;
+  readonly deleted_dedup: number;
+  readonly deleted_events: number;
+  readonly purged_at_ms: number;
+  readonly retention_ms: number;
+  readonly schema: \`\${string}/\${typeof CSP_PURGE_RECEIPT_SCHEMA_SUFFIX}\`;
+}
+export interface SqliteCspReportStoreOptions {
+  readonly maxDedupEntries?: number;
+  readonly retentionMs?: number;
 }
 export interface ExportCspTelemetry7dOptions {
   readonly appScope?: string;
@@ -173,6 +187,7 @@ export interface CspReportStore {
   readonly appScope: string;
   recordIfNotDuplicate(record: CspReportRecord, nowMs: number, dedupWindowMs: number): boolean;
   exportTelemetry7d(options?: Omit<ExportCspTelemetry7dOptions, "store" | "storePath">): CspTelemetry7dArtifact;
+  purgeExpired(nowMs?: number): CspPurgeReceipt;
   close(): void;
 }
 export type CspReportRequestHandler = ((req: IncomingMessage & { body?: unknown }, res: ServerResponse) => Promise<void>) & {
@@ -185,7 +200,7 @@ export declare function canonicalizeCspField(value: unknown, maxLength?: number)
 export declare function extractCspViolations(payload: unknown): CanonicalCspViolation[];
 export declare function classifyCspViolation(violation: CanonicalCspViolation): CspViolationNoiseCategory;
 export declare function computeCspViolationFingerprint(appScope: string, violation: CanonicalCspViolation): string;
-export declare function createSqliteCspReportStore(appScope: string, storePath: string, options?: { readonly maxDedupEntries?: number }): CspReportStore;
+export declare function createSqliteCspReportStore(appScope: string, storePath: string, options?: SqliteCspReportStoreOptions): CspReportStore;
 export declare function exportCspTelemetry7d(options: ExportCspTelemetry7dOptions): CspTelemetry7dArtifact;
 export declare function createCspReportHandler(options: CspReportHandlerOptions): CspReportRequestHandler;
 `;
@@ -303,8 +318,8 @@ export declare function triggerBlobDownload(
   }
   return `export { CSP_REPORT_ACCEPTED_CONTENT_TYPES, CSP_REPORT_COLLECTOR_CONTRACT, CSP_VIOLATION_NOISE_CATEGORIES, DEDUP_WINDOW_MS, DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, MAX_CSP_REPORT_BYTES, OFFLINE_CSP, REPORTING_ENDPOINT_GROUP, REPORT_URI, buildCspMetaTag, buildOfflineCsp, buildReportingEndpointsHeader, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
 export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
-export { CSP_TELEMETRY_SCHEMA_SUFFIX, CSP_TELEMETRY_WINDOW_DAYS, canonicalizeCspField, canonicalizeJcs, classifyCspViolation, computeCspViolationFingerprint, createCspReportHandler, createSqliteCspReportStore, exportCspTelemetry7d, extractCspViolations, normalizeCspAppScope, validateCspTelemetry7dArtifact } from "./csp-report-handler.js";
-export type { CspReportRequestHandler, CspReportStore, CspTelemetry7dArtifact, ExportCspTelemetry7dOptions } from "./csp-report-handler.js";
+export { CSP_PURGE_RECEIPT_SCHEMA_SUFFIX, CSP_TELEMETRY_SCHEMA_SUFFIX, CSP_TELEMETRY_WINDOW_DAYS, canonicalizeCspField, canonicalizeJcs, classifyCspViolation, computeCspViolationFingerprint, createCspReportHandler, createSqliteCspReportStore, exportCspTelemetry7d, extractCspViolations, normalizeCspAppScope, validateCspTelemetry7dArtifact } from "./csp-report-handler.js";
+export type { CspPurgeReceipt, CspReportRequestHandler, CspReportStore, CspTelemetry7dArtifact, ExportCspTelemetry7dOptions, SqliteCspReportStoreOptions } from "./csp-report-handler.js";
 export { ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME, createTrustedWorkerScriptUrl } from "./trusted-types.js";
 export type { TrustedScriptURLLike, TrustedTypePolicyFactoryLike, TrustedTypePolicyLike, TrustedWorkerScriptUrlOptions } from "./trusted-types.js";
 export { FONT_STACKS } from "./fonts.js";

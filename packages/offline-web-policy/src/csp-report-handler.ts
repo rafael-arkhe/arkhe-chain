@@ -62,6 +62,8 @@ type NodeRequestWithOptionalBody = IncomingMessage & {
 export const CSP_TELEMETRY_WINDOW_DAYS = 7 as const;
 export const CSP_TELEMETRY_SCHEMA_SUFFIX =
   "trusted-types-telemetry-7d/v1" as const;
+export const CSP_PURGE_RECEIPT_SCHEMA_SUFFIX =
+  "csp-report-purge-receipt/v1" as const;
 
 const APP_SCOPE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
@@ -86,6 +88,30 @@ export interface CspTelemetry7dArtifact {
   readonly eligible_for_enforce: boolean;
 }
 
+/**
+ * Schema fechado do recibo determinístico (`UTF-8 -> NFC -> JCS`) retornado por `purgeExpired(nowMs)`.
+ * Sem campos opcionais ou livres não tipados.
+ */
+export interface CspPurgeReceipt {
+  readonly app_scope: string;
+  readonly cutoff_ms: number;
+  readonly deleted_dedup: number;
+  readonly deleted_events: number;
+  readonly purged_at_ms: number;
+  readonly retention_ms: number;
+  readonly schema: `${string}/${typeof CSP_PURGE_RECEIPT_SCHEMA_SUFFIX}`;
+}
+
+/**
+ * Opções de criação do store SQLite de relatórios CSP.
+ * Invariante fail-closed: parâmetros numéricos informados devem ser finitos positivos (`Number.isFinite(v) && v > 0`),
+ * rejeitando `NaN`, `Infinity`, `-Infinity` e valores `<= 0`.
+ */
+export interface SqliteCspReportStoreOptions {
+  readonly maxDedupEntries?: number;
+  readonly retentionMs?: number;
+}
+
 export interface ExportCspTelemetry7dOptions {
   readonly appScope?: string;
   readonly storePath?: string;
@@ -96,7 +122,15 @@ export interface ExportCspTelemetry7dOptions {
 }
 
 /**
- * Contrato de persistência e deduplicação para relatórios CSP em janela de 7 dias.
+ * Contrato de persistência, sanitização LGPD e deduplicação para relatórios CSP em janela de 7 dias.
+ *
+ * Invariantes de segurança e privacidade (fail-closed):
+ * - Sanitização LGPD determinística (`UTF-8 -> NFC`) de `document_uri`, `blocked_uri` e `source_file`
+ *   (remoção de `?query`, `#fragment`, credenciais `user:pass@` e redação de PII em esquemas não-HTTP)
+ *   e de `script_sample` (redação de e-mail, CPF, CNPJ, telefone BR e JWT/Bearer) antes de logar ou persistir.
+ * - Rejeição fail-closed de valores não finitos ou não positivos (`NaN`, `Infinity`, `-Infinity`, `<= 0`)
+ *   para `maxDedupEntries`, `dedupWindowMs`, `retentionMs` e `nowMs`.
+ * - `purgeExpired(nowMs?)` expurga registros vencidos escopados por `app_scope` e retorna `CspPurgeReceipt` canônico.
  */
 export interface CspReportStore {
   readonly appScope: string;
@@ -108,6 +142,7 @@ export interface CspReportStore {
   exportTelemetry7d(
     options?: Omit<ExportCspTelemetry7dOptions, "store" | "storePath">,
   ): CspTelemetry7dArtifact;
+  purgeExpired(nowMs?: number): CspPurgeReceipt;
   close(): void;
 }
 
@@ -682,7 +717,7 @@ function hasCrossAppScopeSpoofing(
 export function createSqliteCspReportStore(
   appScope: string,
   storePath: string,
-  options: { readonly maxDedupEntries?: number } = {},
+  options: SqliteCspReportStoreOptions = {},
 ): CspReportStore {
   const normalizedScope = normalizeCspAppScope(appScope);
   const resolvedPath = normalizeStorePath(storePath);
@@ -945,6 +980,10 @@ export function createSqliteCspReportStore(
       }
 
       return artifact;
+    },
+
+    purgeExpired(_nowMs?: number): CspPurgeReceipt {
+      throw new Error("FAIL_CLOSED: purgeExpired ainda não implementado.");
     },
 
     close(): void {

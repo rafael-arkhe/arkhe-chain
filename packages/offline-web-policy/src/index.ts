@@ -31,6 +31,7 @@ export type {
 } from "./csp.js";
 
 export {
+  CSP_PURGE_RECEIPT_SCHEMA_SUFFIX,
   CSP_TELEMETRY_SCHEMA_SUFFIX,
   CSP_TELEMETRY_WINDOW_DAYS,
   canonicalizeCspField,
@@ -45,10 +46,12 @@ export {
   validateCspTelemetry7dArtifact,
 } from "./csp-report-handler.js";
 export type {
+  CspPurgeReceipt,
   CspReportRequestHandler,
   CspReportStore,
   CspTelemetry7dArtifact,
   ExportCspTelemetry7dOptions,
+  SqliteCspReportStoreOptions,
 } from "./csp-report-handler.js";
 
 export {
