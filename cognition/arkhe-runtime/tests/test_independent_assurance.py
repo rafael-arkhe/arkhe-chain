@@ -307,13 +307,13 @@ def _make_f2_input(
         rollback=None,
         refutation_criteria=RefutationCriteria(require_independent_replication=False),
         s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
+            lambda _chain: (0, 1, 2, 3, 4),
             seed=20260401,
             chain_lengths=(4, 8),
             cases_per_length=2,
-            out_of_class_declared=False,
+            out_of_class_declared=True,
         ),
-        out_of_class_declared=False,
+        out_of_class_declared=True,
         negative_boundary_cases=(
             build_negative_boundary_case(
                 case_id="neg-boundary-parity-extrapolation-v1",
@@ -5801,7 +5801,7 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
         uses_external_tools=True,
         uses_external_memory=False,
         arch_g1_digest=expected_hybrid_digest,
-        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_status="IN_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=gen_hyp_digest,
@@ -5932,6 +5932,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         ARCH_G2_REQUIRED_LENGTHS,
         EXPRESSIVITY_CLASS_NC1,
         EXPRESSIVITY_CLASS_TC0,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
         PERMUTATION_STATUS_IN_CLASS,
         PERMUTATION_STATUS_OUT_OF_CLASS,
         REASON_ARCH_G2_DIGEST_MISMATCH,
@@ -6253,6 +6254,18 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
             ),
         )
     )
+    s5_passed_verdict = evaluate_s5_permutation_composition(
+        compose_s5_sequence,
+        seed=20260401,
+        chain_lengths=(4, 8),
+        cases_per_length=2,
+        out_of_class_declared=False,
+    )
+    f2_verdict_nc1 = replace(
+        fx["f2_verdict"],
+        s5_permutation_verdict=s5_passed_verdict,
+        out_of_class_declared=False,
+    )
     nc1_ok_bundle = replace(
         base_bundle,
         expressivity_class=EXPRESSIVITY_CLASS_NC1,
@@ -6264,7 +6277,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         nc1_ok_bundle,
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx_manifest_with_hyp,
-        f2_verdict=fx["f2_verdict"],
+        f2_verdict=f2_verdict_nc1,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         permutation_composition_report=s5_pass_report,
@@ -6273,6 +6286,48 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         now=NOW,
     )
     assert dec_nc1_ok.eligible is True
+
+    # 7b. Paridade TC0_SSM_LINEAR em ARCH-G2: aprovado como OUT_OF_CLASS e bloqueado se alegar IN_CLASS
+    ssm_ok_bundle = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+    )
+    dec_ssm_ok = gate.enforce(
+        ssm_ok_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_ssm_ok.eligible is True
+
+    ssm_in_class_bundle = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+    )
+    dec_ssm_bad = gate.evaluate(
+        ssm_in_class_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_ssm_bad.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_ssm_bad.reasons
 
     # 8. Consumidor real PretrainingModelRegistry.promote(): bloqueia falha S5 como NC1 e aprova com OUT_OF_CLASS
     priv_hex, pub_hex = generate_evaluator_keypair()
@@ -8134,7 +8189,34 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
     # 3. Adaptador explícito de depreciação para BatteryVerdict F2 emite DeprecationWarning e converte para contrato canônico
     fx = _make_full_f1_to_f5_fixture()
     with pytest.warns(DeprecationWarning, match="depreciada"):
-        adapted_passed = adapt_f2_battery_verdict_to_arch_g2(fx["f2_verdict"])
+        adapted_ooc = adapt_f2_battery_verdict_to_arch_g2(fx["f2_verdict"])
+    assert adapted_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
+    assert adapted_ooc.permutation_composition_report is not None
+    assert adapted_ooc.negative_boundary_report is not None
+    assert (
+        adapted_ooc.permutation_composition_digest
+        == adapted_ooc.permutation_composition_report.report_digest
+    )
+    assert (
+        adapted_ooc.negative_boundary_digest == adapted_ooc.negative_boundary_report.report_digest
+    )
+
+    s5_passed_for_adapter = evaluate_s5_permutation_composition(
+        compose_s5_sequence,
+        seed=20260401,
+        chain_lengths=(4, 8),
+        cases_per_length=2,
+        out_of_class_declared=False,
+    )
+    f2_passed_for_adapter = replace(
+        fx["f2_verdict"],
+        s5_permutation_verdict=s5_passed_for_adapter,
+        out_of_class_declared=False,
+    )
+    adapted_passed = adapt_f2_battery_verdict_to_arch_g2(
+        f2_passed_for_adapter,
+        emit_warning=False,
+    )
     assert adapted_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
     assert adapted_passed.permutation_composition_report is not None
     assert adapted_passed.negative_boundary_report is not None

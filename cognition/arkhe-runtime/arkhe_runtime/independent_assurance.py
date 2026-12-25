@@ -112,6 +112,9 @@ from arkhe_runtime.arch_expressivity_bench import (
     EXPRESSIVITY_CLASS_TC0 as EXPRESSIVITY_CLASS_TC0,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_TC0_SSM_LINEAR as EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+)
+from arkhe_runtime.arch_expressivity_bench import (
     PERMUTATION_STATUS_IN_CLASS as PERMUTATION_STATUS_IN_CLASS,
 )
 from arkhe_runtime.arch_expressivity_bench import (
@@ -131,6 +134,9 @@ from arkhe_runtime.arch_expressivity_bench import (
 )
 from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
     ArchExpressivityBenchError,
@@ -325,6 +331,7 @@ REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY = "arch_g2_missing_negative_boundary_ca
 REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY = "arch_g2_invalid_negative_boundary_case"
 REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH = "arch_g2_negative_boundary_digest_mismatch"
 REASON_ARCH_G2_F2_VERDICT_MISMATCH = "arch_g2_f2_verdict_mismatch"
+REASON_ARCH_G2_CONTRADICTORY_S5_FIELDS = "arch_g2_contradictory_s5_fields"
 REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
     "missing_generalization_hypothesis_for_promotion"
 )
@@ -6884,7 +6891,7 @@ def _validate_arch_g2_bundle_fields(
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
-        clean_expressivity == EXPRESSIVITY_CLASS_TC0
+        clean_expressivity in TC0_EXPRESSIVITY_CLASSES
         and clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
@@ -6918,7 +6925,7 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
             else:
                 if (
-                    clean_expressivity == EXPRESSIVITY_CLASS_TC0
+                    clean_expressivity in TC0_EXPRESSIVITY_CLASSES
                     or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)

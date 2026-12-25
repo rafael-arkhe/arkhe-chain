@@ -45,6 +45,7 @@
       "type": "string",
       "enum": [
         "TC0",
+        "TC0_SSM_LINEAR",
         "NC1",
         "HYBRID_EXPLICIT_STATE"
       ],
@@ -135,7 +136,7 @@
         },
         "claims_solves": {
           "type": "boolean",
-          "description": "Se verdadeiro, alega resolver composição de permutação no grupo declarado (proibido para TC0)."
+          "description": "Se verdadeiro, alega resolver composição de permutação no grupo declarado (proibido para TC0 e TC0_SSM_LINEAR)."
         },
         "verdict": {
           "type": "string",
