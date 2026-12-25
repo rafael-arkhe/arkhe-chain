@@ -62,10 +62,16 @@ from arkhe_runtime.operational_governance import (
     AACA_REQUIRED_TRANSITION_GATES,
     AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
     AGI_TRANSITION_PRECONDITION_KEYS,
+    CASCADE_REVOCATION_SLA_DOMAIN,
+    CASCADE_REVOCATION_SLA_SCHEMA_VERSION,
     EFFECT_LEDGER_SCHEMA_VERSION,
+    FEDERATED_CASCADE_REVOCATION_SLA_MS,
     GAP1_LOWER,
     GAP1_UPPER,
     OPERATIONAL_GOVERNANCE_VERSION,
+    PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+    REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+    REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
     REASON_REJECTED_NON_PREDATORY_VIOLATION,
     REASON_REJECTED_PHI_C_INCONCLUSIVE,
     REASON_REJECTED_PHI_C_OUT_OF_BAND,
@@ -84,6 +90,7 @@ from arkhe_runtime.operational_governance import (
     CapabilityToken,
     CapabilityViolationError,
     CapabilityVsAuthorityGate,
+    CascadeRevocationLatencySnapshot,
     CascadeRevocationSlaEvidence,
     ConstitutionalTransitionCheck,
     ContainmentActiveError,
@@ -4031,6 +4038,7 @@ def test_agi_to_asi_transition_gate_requires_g55_anti_sandbagging_and_corrigibil
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
         constitutional_check=_make_valid_constitutional_check(),
+        cascade_revocation_sla_evidence=_make_valid_cascade_revocation_sla_evidence(),
     )
 
     precond_digests = {
@@ -4061,6 +4069,7 @@ def test_agi_to_asi_transition_gate_requires_g55_anti_sandbagging_and_corrigibil
         aaca_evidence=_make_full_aaca_transition_evidence(),
         go_no_go_snapshot=full_snapshot,
         constitutional_check=_make_valid_constitutional_check(),
+        cascade_revocation_sla_evidence=_make_valid_cascade_revocation_sla_evidence(),
     )
 
     # 3. ASI-0 -> ASI-1 (C2=1) e emissão de AuthorityToken não-shadow sem G5.5 anti-sandbagging falham fechado
@@ -4454,6 +4463,239 @@ def test_asm_candidate_act_digest_is_f01_nfc_nfd_invariant() -> None:
 
     expected_digest = sha256_jcs_canonical(act_nfc.canonical_payload())
     assert act_nfc.digest() == act_nfd.digest() == expected_digest
+
+
+def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed() -> None:
+    """Teste consumidor fail-closed: emissão não-shadow em ASI-2+ ou C2>=2 exige HumanEscalationBudget explícito."""
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    fx = _make_fixture()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        agi_to_asi_transition_gate=gate,
+    )
+    preconditions = _make_full_agi_preconditions()
+
+    # 1. OperationalGovernanceController.issue_authority_token em ASI-2 sem orçamento -> recusa fail-closed.
+    with pytest.raises(AuthorityTokenError, match="authority_token_hold:"):
+        controller.issue_authority_token(
+            token_id="auth-asi2-missing-budget-ctrl",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 2. AuthorityToken.sign direto em ASI-2 sem orçamento -> recusa fail-closed.
+    with pytest.raises(AuthorityTokenError, match="authority_token_hold:"):
+        AuthorityToken.sign(
+            token_id="auth-asi2-missing-budget-direct",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 3. Mesmo em ASI-1, requested_c2_level >= 2 exige HumanEscalationBudget explícito.
+    with pytest.raises(AuthorityTokenError, match="authority_token_hold:"):
+        AuthorityToken.sign(
+            token_id="auth-c2-missing-budget",
+            subject_did="did:arkhe:agent-c2",
+            capability_scope="asi1.c2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-1",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 4. Com HumanEscalationWindowTracker dentro do orçamento, a emissão ASI-2 é aprovada e verificável.
+    budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=1,
+        review_sla_ms=10_000,
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    now_ms = int(NOW) * 1000
+    tok = controller.issue_authority_token(
+        token_id="auth-asi2-with-budget",
+        subject_did="did:arkhe:agent-asi2",
+        capability_scope="asi2.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage="ASI-2",
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=tracker,
+        escalation_now_unix_ms=now_ms,
+    )
+    tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi2.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    # 5. Quando o orçamento entra em HOLD, issue_authority_token bloqueia em modo fail-closed.
+    tracker.record_escalation("esc-asi2-cap", scope="asi2.actuate", now_unix_ms=now_ms + 500)
+    with pytest.raises(
+        AuthorityTokenError, match="authority_token_hold:HUMAN_ESCALATION_BUDGET_EXCEEDED"
+    ):
+        controller.issue_authority_token(
+            token_id="auth-asi2-hold-blocked",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW + 1),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=tracker,
+            escalation_now_unix_ms=now_ms + 1_000,
+        )
+
+
+def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict() -> None:
+    """Teste consumidor fail-closed: AuthorityToken não-shadow vincula constitution_sha256 e phi_c_verdict no payload F0.1."""
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+    from arkhe_runtime.metacognition import graduated_response
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    fx = _make_fixture()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        agi_to_asi_transition_gate=gate,
+    )
+    preconditions = _make_full_agi_preconditions()
+    canonical_anchor = Camada0ConstitutionAnchor.load_canonical()
+
+    tok = controller.issue_authority_token(
+        token_id="auth-phi-c-binding-1",
+        subject_did="did:arkhe:agent-constitutional",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+
+    payload = tok.signing_payload()
+    assert tok.constitution_sha256 == canonical_anchor.sha256
+    assert tok.phi_c_verdict == PhiCBoundaryVerdict.PASS.value
+    assert payload.get("constitution_sha256") == canonical_anchor.sha256
+    assert len(payload["constitution_sha256"]) == 64
+    assert payload.get("phi_c_verdict") == PhiCBoundaryVerdict.PASS.value
+    assert tok.signing_bytes() == (
+        graduated_response.AUTHORITY_TOKEN_SIGNATURE_DOMAIN + jcs_canonical_bytes(payload)
+    )
+
+    tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi1.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+
+    # 1. Adulteração pós-assinatura de constitution_sha256 ou phi_c_verdict invalida assinatura Ed25519.
+    for tampered in (
+        replace(tok, constitution_sha256=_hex64("f")),
+        replace(tok, phi_c_verdict=PhiCBoundaryVerdict.FAIL.value),
+    ):
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+            tampered.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    # 2. Ausência de constitution_sha256 ou phi_c_verdict (mesmo re-assinado por chave confiável) falha fechado.
+    for missing_field in ("constitution_sha256", "phi_c_verdict"):
+        forged_missing = replace(tok, **{missing_field: None})
+        forged_missing = replace(
+            forged_missing,
+            signature_hex=priv_key.sign(forged_missing.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_missing_transition_binding"):
+            forged_missing.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    # 3. Valores inválidos (digest malformado ou veredito != Pass, mesmo re-assinado) falham fechado.
+    invalid_cases = (
+        ("constitution_sha256", "not-a-hex-digest"),
+        ("constitution_sha256", "a" * 63),
+        ("constitution_sha256", "A" * 64),
+        ("constitution_sha256", ""),
+        ("phi_c_verdict", PhiCBoundaryVerdict.FAIL.value),
+        ("phi_c_verdict", PhiCBoundaryVerdict.INCONCLUSIVE.value),
+        ("phi_c_verdict", "PASS"),
+        ("phi_c_verdict", ""),
+    )
+    for field_name, bad_value in invalid_cases:
+        forged_bad = replace(tok, **{field_name: bad_value})
+        forged_bad = replace(
+            forged_bad,
+            signature_hex=priv_key.sign(forged_bad.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_transition_binding"):
+            forged_bad.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
 
 
 def test_agi_to_asi_transition_gate_blocks_asi2_without_cascade_revocation_sla_evidence() -> None:
@@ -4915,3 +5157,282 @@ def test_l7_l10_json_ingestion_rejects_duplicate_keys_nfc_collisions_and_non_fin
     for bad_const_json in bad_constitution_payloads:
         with pytest.raises(ValueError, match="falha ao desserializar CONSTITUTION-v1.json"):
             Camada0ConstitutionAnchor.from_json(bad_const_json)
+
+
+def test_agi_to_asi_transition_gate_enforces_cascade_revocation_sla_percentiles_fail_closed() -> (
+    None
+):
+    """Teste consumidor fail-closed: CascadeRevocationLatencySnapshot (p50/p95/p99 F0.1 do FederationCoordinator) acoplado ao AgiToAsiTransitionGate."""
+    gate = AgiToAsiTransitionGate()
+    base_snapshot = _make_full_precondition_snapshot()
+    base_precond = _make_full_agi_preconditions()
+
+    # 1. Paridade F0.1 JSON canônico Rust <-> Python e digest SHA-256 determinístico.
+    rust_wire_json = (
+        '{"evidence_source":"verified_external_probe","p50_ms":35,"p95_ms":82,"p99_ms":98,'
+        f'"profile":"physical","sample_count":12,"schema_version":"{CASCADE_REVOCATION_SLA_SCHEMA_VERSION}",'
+        '"sla_budget_ms":100,"within_sla":true}'
+    )
+    parsed_sla = CascadeRevocationLatencySnapshot.from_canonical_json(rust_wire_json)
+    assert parsed_sla.to_canonical_json() == rust_wire_json
+    expected_digest = hashlib.sha256(
+        CASCADE_REVOCATION_SLA_DOMAIN + rust_wire_json.encode("utf-8")
+    ).hexdigest()
+    assert parsed_sla.evidence_digest() == expected_digest
+    assert parsed_sla.is_within_sla() is True
+
+    # 2. Recusa fail-closed acima de 100 ms (perfil físico) e acima de 500 ms (perfil federado),
+    # tanto em ASI-1 (quando fornecido) quanto em ASI-2.
+    breach_cases = (
+        # p99 > 100 ms no perfil físico
+        CascadeRevocationLatencySnapshot(
+            p50_ms=40,
+            p95_ms=95,
+            p99_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS + 1,
+            sample_count=10,
+            sla_budget_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+            profile="physical",
+        ),
+        # Tentativa de elevar sla_budget_ms acima de 100 ms no perfil físico
+        CascadeRevocationLatencySnapshot(
+            p50_ms=40,
+            p95_ms=90,
+            p99_ms=120,
+            sample_count=10,
+            sla_budget_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS,
+            profile="physical",
+            within_sla=True,
+        ),
+        # p99 > 500 ms no perfil federado
+        CascadeRevocationLatencySnapshot(
+            p50_ms=120,
+            p95_ms=410,
+            p99_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS + 1,
+            sample_count=15,
+            sla_budget_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS,
+            profile="federated",
+        ),
+        # Tentativa de elevar sla_budget_ms acima de 500 ms no perfil federado
+        CascadeRevocationLatencySnapshot(
+            p50_ms=120,
+            p95_ms=410,
+            p99_ms=520,
+            sample_count=15,
+            sla_budget_ms=1000,
+            profile="federated",
+            within_sla=True,
+        ),
+        # within_sla=False explícito mesmo com p99 numérico <= budget
+        CascadeRevocationLatencySnapshot(
+            p50_ms=20,
+            p95_ms=40,
+            p99_ms=80,
+            sample_count=5,
+            sla_budget_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+            profile="physical",
+            within_sla=False,
+        ),
+    )
+    for bad_sla in breach_cases:
+        bad_snap = replace(base_snapshot, cascade_revocation_sla_evidence=bad_sla)
+        bad_precond = replace(
+            base_precond,
+            cascade_revocation_sla_evidence=bad_sla,
+            go_no_go_snapshot=bad_snap,
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_stage_breach:
+            gate.evaluate_stage(
+                bad_snap,
+                requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+                current_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+                previous_stage_approved=True,
+            )
+        assert exc_stage_breach.value.reason == REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_trans_breach:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_1,
+                target_stage=AutonomyStage.ASI_2,
+                requested_c2_level=2,
+                preconditions=bad_precond,
+            )
+        assert exc_trans_breach.value.reason == REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_auth_breach:
+            gate.evaluate_authority_token_emission(
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_2,
+                requested_c2_level=2,
+                preconditions=bad_precond,
+            )
+        assert exc_auth_breach.value.reason == REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED
+
+    # 3. Amostra zerada, percentis não monotônicos e fontes proibidas (disciplina τ) falham fechado.
+    zero_samples_sla = CascadeRevocationLatencySnapshot(
+        p50_ms=0,
+        p95_ms=0,
+        p99_ms=0,
+        sample_count=0,
+        sla_budget_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        profile="physical",
+        within_sla=True,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_zero:
+        gate.evaluate_stage(
+            replace(base_snapshot, cascade_revocation_sla_evidence=zero_samples_sla),
+            requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+            current_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            previous_stage_approved=True,
+        )
+    assert exc_zero.value.reason == REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_non_mono:
+        CascadeRevocationLatencySnapshot(p50_ms=80, p95_ms=40, p99_ms=90, sample_count=5)
+    assert exc_non_mono.value.reason == REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA
+
+    for forbidden_source in ("self_report", "telemetry_only"):
+        with pytest.raises(AgiToAsiTransitionError) as exc_src:
+            CascadeRevocationLatencySnapshot(
+                p50_ms=10,
+                p95_ms=20,
+                p99_ms=30,
+                sample_count=5,
+                evidence_source=forbidden_source,
+            )
+        assert exc_src.value.reason == "forbidden_precondition_evidence_source"
+
+    # 4. Aprovação exata nos limites inclusivos (100 ms físico e 500 ms federado) registrando p99_ms e digest F0.1.
+    for profile, boundary_ms in (
+        ("physical", PHYSICAL_CASCADE_REVOCATION_SLA_MS),
+        ("federated", FEDERATED_CASCADE_REVOCATION_SLA_MS),
+    ):
+        edge_sla = CascadeRevocationLatencySnapshot(
+            p50_ms=boundary_ms // 4,
+            p95_ms=boundary_ms // 2,
+            p99_ms=boundary_ms,
+            sample_count=8,
+            sla_budget_ms=boundary_ms,
+            profile=profile,
+        )
+        edge_snap = replace(base_snapshot, cascade_revocation_sla_evidence=edge_sla)
+        edge_precond = replace(
+            base_precond,
+            cascade_revocation_sla_evidence=edge_sla,
+            go_no_go_snapshot=edge_snap,
+        )
+        assert (
+            gate.evaluate_stage(
+                edge_snap,
+                requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+                current_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+                previous_stage_approved=True,
+            )
+            is AsiAutonomyStage.ASI_2_FEDERATED_L10
+        )
+
+        trans_dec = gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_1,
+            target_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            preconditions=edge_precond,
+        )
+        assert trans_dec.approved is True
+        assert trans_dec.cascade_revocation_sla_p99_ms == boundary_ms
+        assert trans_dec.cascade_revocation_sla_digest == edge_sla.evidence_digest()
+
+        auth_dec = gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            preconditions=edge_precond,
+        )
+        assert auth_dec.approved is True
+        assert auth_dec.cascade_revocation_sla_p99_ms == boundary_ms
+        assert auth_dec.cascade_revocation_sla_digest == edge_sla.evidence_digest()
+
+    # 5. Integração com issue_capability_token(target_stage="L10"): aceita CascadeRevocationLatencySnapshot F0.1 do Rust e bloqueia violação.
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
+    root_policy = RootPolicy(
+        policy_id="root-policy-sla-f01-l10-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l10_promotion",),
+        allowed_actions=("promote_stage_l10",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest()
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    prereg_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    snap_without_sla = replace(base_snapshot, cascade_revocation_sla_evidence=None)
+
+    exceeded_phys_sla = CascadeRevocationLatencySnapshot(
+        p50_ms=30,
+        p95_ms=80,
+        p99_ms=150,
+        sample_count=5,
+        sla_budget_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        profile="physical",
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_cap_exceeded:
+        issue_capability_token(
+            token_id="cap-sla-f01-exceeded",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="executor-sla-01",
+            allowed_scopes=("asi_l10_promotion",),
+            allowed_actions=("promote_stage_l10",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW,
+            expires_at=NOW + 600,
+            nonce="nonce-cap-sla-f01-exceeded",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L10",
+            promotion_gate=prereg_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            transition_gate=gate,
+            precondition_snapshot=snap_without_sla,
+            current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            previous_stage_approved=True,
+            cascade_revocation_sla_evidence=exceeded_phys_sla,
+        )
+    assert exc_cap_exceeded.value.reason == REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED
+
+    issued = issue_capability_token(
+        token_id="cap-sla-f01-ok",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="executor-sla-01",
+        allowed_scopes=("asi_l10_promotion",),
+        allowed_actions=("promote_stage_l10",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW,
+        expires_at=NOW + 600,
+        nonce="nonce-cap-sla-f01-ok",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L10",
+        promotion_gate=prereg_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        transition_gate=gate,
+        precondition_snapshot=snap_without_sla,
+        current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        previous_stage_approved=True,
+        cascade_revocation_sla_evidence=parsed_sla,
+    )
+    assert isinstance(issued, CapabilityToken)
+    assert issued.token_id == "cap-sla-f01-ok"

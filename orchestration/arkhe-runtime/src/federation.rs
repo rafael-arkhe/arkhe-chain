@@ -87,6 +87,8 @@ use arkhe_verify_core::federation::{
     LogicalClockClaim, PrepareVoteClaim, VectorClockEntryClaim, WorkloadIdentityBindingClaim,
 };
 use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     env,
@@ -179,6 +181,69 @@ pub const DEFAULT_MAX_HEDGED_ATTEMPTS: usize = 2;
 /// gancho `AegisPolicyRegistry.reportFleetOodShift`.
 pub const FLEET_OOD_EPOCH_WINDOW_SECS: u64 = 300;
 
+/// Versão canônica F0.1 do contrato de evidência de SLA de revogação em cascata Seam S7.
+pub const CASCADE_REVOCATION_SLA_SCHEMA_VERSION: &str = "arkhe.f01.cascade-revocation-sla.v1";
+
+/// Domínio criptográfico F0.1 para cálculo do digest `SHA-256` sobre o JSON canônico de SLA.
+pub const CASCADE_REVOCATION_SLA_DOMAIN: &[u8] = b"ARKHE:F0.1:CASCADE_REVOCATION_SLA:v1\0";
+
+/// Origem verificada padrão emitida pelo `FederationCoordinator` para evidência de SLA.
+pub const CASCADE_REVOCATION_SLA_EVIDENCE_SOURCE: &str = "verified_external_probe";
+
+/// Perfil operacional federado (budget máximo de `500 ms`).
+pub const CASCADE_REVOCATION_SLA_PROFILE_FEDERATED: &str = "federated";
+
+/// Perfil operacional físico/humanoide (budget máximo de `100 ms`).
+pub const CASCADE_REVOCATION_SLA_PROFILE_PHYSICAL: &str = "physical";
+
+/// Resumo estruturado de percentis de latência (`p50`/`p95`/`p99` + contagem de amostras)
+/// da revogação em cascata Seam S7, serializável diretamente em JSON canônico F0.1.
+///
+/// Os campos estão declarados em ordem lexicográfica estrita para garantir paridade
+/// byte-a-byte com RFC 8785 / JCS na fronteira Rust ↔ Python (`CascadeRevocationSlaEvidence`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CascadeRevocationLatencySnapshot {
+    pub evidence_source: String,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub p99_ms: u64,
+    pub profile: String,
+    pub sample_count: u64,
+    pub schema_version: String,
+    pub sla_budget_ms: u64,
+    pub within_sla: bool,
+}
+
+impl CascadeRevocationLatencySnapshot {
+    /// Serializa o snapshot em JSON compacto F0.1 com chaves em ordem lexicográfica determinística.
+    pub fn to_canonical_json(&self) -> Result<String, FederationError> {
+        serde_json::to_string(self).map_err(|e| FederationError::AuditSinkFailed(e.to_string()))
+    }
+
+    /// Calcula o digest determinístico `SHA-256(CASCADE_REVOCATION_SLA_DOMAIN || JSON_F0.1)`.
+    pub fn canonical_digest_sha256(&self) -> Result<String, FederationError> {
+        let json = self.to_canonical_json()?;
+        let mut hasher = Sha256::new();
+        hasher.update(CASCADE_REVOCATION_SLA_DOMAIN);
+        hasher.update(json.as_bytes());
+        Ok(hex::encode(hasher.finalize()))
+    }
+}
+
+/// Calcula percentil determinístico pelo método *nearest-rank* sobre amostras ordenadas.
+fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize) -> u64 {
+    if sorted_samples.is_empty() {
+        return 0;
+    }
+    let rank = sorted_samples
+        .len()
+        .saturating_mul(percentile)
+        .div_ceil(100);
+    let idx = rank.saturating_sub(1).min(sorted_samples.len() - 1);
+    sorted_samples[idx]
+}
+
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -202,6 +267,7 @@ pub struct FederationCoordinator {
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
     seam_s7_prereg_refutation_hash: [u8; 32],
     seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore>,
+    cascade_revocation_latencies_ms: Mutex<Vec<u64>>,
     fleet_ood_reporter: Option<Arc<dyn FleetOodDemotionReporter>>,
     fleet_ood_policy_id: Option<[u8; 32]>,
     local_workload_identity: WorkloadIdentityBinding,
@@ -350,6 +416,7 @@ impl FederationCoordinator {
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
             seam_s7_prereg_refutation_hash: [0u8; 32],
             seam_s7_authority_store,
+            cascade_revocation_latencies_ms: Mutex::new(Vec::new()),
             fleet_ood_reporter: None,
             fleet_ood_policy_id: None,
             local_workload_identity,
@@ -481,6 +548,55 @@ impl FederationCoordinator {
         self.config.cascade_revocation_sla_ms
     }
 
+    /// Registra uma amostra observada de latência (ms) da revogação em cascata Seam S7.
+    fn record_cascade_revocation_latency(&self, elapsed_ms: u64) {
+        let mut guard = self
+            .cascade_revocation_latencies_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.push(elapsed_ms);
+    }
+
+    /// Retorna o snapshot estruturado de percentis (`p50`/`p95`/`p99` + contagem de amostras)
+    /// das latências observadas de revogação em cascata Seam S7.
+    #[must_use]
+    pub fn cascade_revocation_latency_snapshot(&self) -> CascadeRevocationLatencySnapshot {
+        let sla_budget_ms = self.config.cascade_revocation_sla_ms;
+        let profile = if sla_budget_ms <= PHYSICAL_CASCADE_REVOCATION_SLA_MS {
+            CASCADE_REVOCATION_SLA_PROFILE_PHYSICAL
+        } else {
+            CASCADE_REVOCATION_SLA_PROFILE_FEDERATED
+        };
+        let mut sorted_samples = self
+            .cascade_revocation_latencies_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        sorted_samples.sort_unstable();
+        let sample_count = u64::try_from(sorted_samples.len()).unwrap_or(u64::MAX);
+        let p50_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 50);
+        let p95_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 95);
+        let p99_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 99);
+        let within_sla = sample_count > 0 && sla_budget_ms > 0 && p99_ms <= sla_budget_ms;
+        CascadeRevocationLatencySnapshot {
+            evidence_source: CASCADE_REVOCATION_SLA_EVIDENCE_SOURCE.to_string(),
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            profile: profile.to_string(),
+            sample_count,
+            schema_version: CASCADE_REVOCATION_SLA_SCHEMA_VERSION.to_string(),
+            sla_budget_ms,
+            within_sla,
+        }
+    }
+
+    /// Emite diretamente o snapshot de latência de revogação em cascata em JSON canônico F0.1.
+    pub fn export_cascade_revocation_sla_evidence_json(&self) -> Result<String, FederationError> {
+        self.cascade_revocation_latency_snapshot()
+            .to_canonical_json()
+    }
+
     /// Acopla um [`FleetOodDemotionReporter`] para reportar desvios OOD/quarentena da frota L10
     /// ao gancho `AegisPolicyRegistry.reportFleetOodShift`.
     #[must_use]
@@ -609,6 +725,7 @@ impl FederationCoordinator {
 
         if sla_ms == 0 {
             let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.record_cascade_revocation_latency(elapsed_ms.max(1));
             metrics::histogram!("arkhe_federation_cascade_revocation_latency_ms")
                 .record(elapsed_ms as f64);
             let err = FederationError::SeamS7RevocationSlaExceeded {
@@ -711,8 +828,14 @@ impl FederationCoordinator {
         revoked_by_idx.sort_by_key(|(idx, _)| *idx);
         let revoked_txs: Vec<String> = revoked_by_idx.into_iter().map(|(_, tx)| tx).collect();
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let recorded_ms = if sla_timed_out {
+            elapsed_ms.max(sla_ms.saturating_add(1))
+        } else {
+            elapsed_ms
+        };
+        self.record_cascade_revocation_latency(recorded_ms);
         metrics::histogram!("arkhe_federation_cascade_revocation_latency_ms")
-            .record(elapsed_ms as f64);
+            .record(recorded_ms as f64);
 
         if sla_timed_out || elapsed_ms > sla_ms {
             let reason = if errors.is_empty() {
