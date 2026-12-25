@@ -926,9 +926,9 @@ contract ActionGate {
         );
     }
 
-    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL`) vinculada a um recibo BitLLM
-    ///         com atestação TEE e política de microkernel, ancorando `AttestedEvidentiaryAnchoring` no
-    ///         `WormGraphReceiptAnchor` em modo estritamente fail-closed.
+    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`)
+    ///         vinculada a um recibo BitLLM com atestação TEE e política de microkernel, ancorando
+    ///         `AttestedEvidentiaryAnchoring` no `WormGraphReceiptAnchor` em modo estritamente fail-closed.
     function executeRequestV2WithBitLlmReceipt(
         ActionRequestV2 calldata req,
         IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
@@ -1333,9 +1333,9 @@ contract ActionGate {
     }
 
     /// @dev Enforcement fail-closed da fronteira `AgencyThreshold` para modelos open-weight.
-    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita `ActionType.TOOL_CALL`
-    ///      quando `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE +
-    ///      recibo probatório válido (independentemente de `capabilityFlags` opt-in).
+    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita ações executáveis
+    ///      (`ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`) quando `allowedInterface == EPISTEMIC_ONLY`
+    ///      ou quando não houver atestação TEE + recibo probatório válido (independentemente de `capabilityFlags` opt-in).
     function _enforceAgencyThreshold(
         ActionRequestV2 memory req,
         bytes32 messageHash,
@@ -1697,8 +1697,9 @@ contract ActionGate {
     }
 
     /// @dev Enforça o `AgencyThreshold` em modo fail-closed: modelos registrados como open-weight
-    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em `ActionType.TOOL_CALL`
-    ///      exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`.
+    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em ações executáveis
+    ///      (`ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`) exigem obrigatoriamente
+    ///      `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`.
     function _checkAgencyThreshold(
         bytes32 modelId,
         ActionType actionType,
