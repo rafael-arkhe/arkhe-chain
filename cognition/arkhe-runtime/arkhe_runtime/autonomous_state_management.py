@@ -17,6 +17,7 @@ Inclui ainda a adaptação dos 4 benchmarks de ASM (`ASM-BM1..ASM-BM4`) ao
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -27,7 +28,11 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
-from arkhe_runtime.trajectory_safety import TrajectoryStepRecord
+from arkhe_runtime.trajectory_safety import (
+    DEFAULT_STEP_RISK_WEIGHT,
+    TrajectoryStepRecord,
+    infer_capability_tags,
+)
 
 ASM_SCHEMA_VERSION = "arkhe.asm.state-management.v1"
 ASM_CLAIM_REGISTRY_VERSION = "arkhe.asm.claim-registry.v1"
@@ -596,9 +601,7 @@ class WormGraphAsmStateManager:
         else:
             resolved_trajectory_id = f"asm-trajectory:{id(self):x}"
         self._trajectory_id: str = resolved_trajectory_id
-        self._trajectory_state: TrajectoryState = TrajectoryState(
-            trajectory_id=self._trajectory_id
-        )
+        self._trajectory_state: TrajectoryState = TrajectoryState(trajectory_id=self._trajectory_id)
         self._step_counter: int = 0
         self._states: dict[str, AsmStateEntry] = {}
         self._history_order: list[str] = []
@@ -654,21 +657,47 @@ class WormGraphAsmStateManager:
             state_digest=digest,
         )
 
+    @staticmethod
+    def _filter_accepted_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
+        """Filtra kwargs opcionais aceitos pela assinatura do `ActionGate` acoplado."""
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return {}
+        params = sig.parameters
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return dict(candidates)
+        return {key: val for key, val in candidates.items() if key in params}
+
     def _submit_candidate_act(
         self,
         candidate_act: StateCandidateAct,
     ) -> tuple[str, str, str, str]:
-        """Submete o `StateCandidateAct` ao `ActionGate` e ancora o episódio no `WormGraph` L3."""
+        """Submete o `StateCandidateAct` ao `ActionGate` com `TrajectoryState` cumulativo e ancora no `WormGraph` L3."""
         from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
         from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
         candidate_act.validate()
         action_name = f"ASM:{candidate_act.decision_kind.value}:{candidate_act.state_id}"
+        parent_receipt_hash = (
+            candidate_act.causal_parents[-1]
+            if candidate_act.causal_parents
+            else self._trajectory_state.last_receipt_hash
+        )
+        optional_trajectory_kwargs = {
+            "plan_id": self._trajectory_id,
+            "parent_receipt_hash": parent_receipt_hash,
+            "trajectory_state": self._trajectory_state,
+        }
 
         if hasattr(self.action_gate, "execute_state_candidate_act"):
-            gate_result = self.action_gate.execute_state_candidate_act(candidate_act)
+            fn = self.action_gate.execute_state_candidate_act
+            extra_kwargs = self._filter_accepted_kwargs(fn, optional_trajectory_kwargs)
+            gate_result = fn(candidate_act, **extra_kwargs)
         elif hasattr(self.action_gate, "execute_action"):
-            gate_result = self.action_gate.execute_action(
+            fn = self.action_gate.execute_action
+            extra_kwargs = self._filter_accepted_kwargs(fn, optional_trajectory_kwargs)
+            gate_result = fn(
                 goal=candidate_act.goal,
                 anchor_state=candidate_act.anchor_state,
                 action=action_name,
@@ -680,9 +709,13 @@ class WormGraphAsmStateManager:
                     "asm_relevance": candidate_act.relevance,
                     "asm_candidate_act_digest": candidate_act.candidate_act_digest,
                     "asm_proposed_state_digest": candidate_act.proposed_state_digest,
+                    "asm_trajectory_id": self._trajectory_id,
+                    "asm_trajectory_step_count": self._trajectory_state.step_count,
+                    "asm_trajectory_last_receipt_hash": self._trajectory_state.last_receipt_hash,
                 },
                 step_index=candidate_act.step_index,
                 causal_parents=candidate_act.causal_parents,
+                **extra_kwargs,
             )
         else:
             raise AsmError(
@@ -735,6 +768,32 @@ class WormGraphAsmStateManager:
                 finalized_onchain=True,
             )
             self.wormgraph.add_episode(episode)
+
+        raw_scope = metadata.get("action_scope") if isinstance(metadata, Mapping) else None
+        resolved_scope = (
+            str(raw_scope).strip()
+            if isinstance(raw_scope, str) and raw_scope.strip()
+            else "scope:agievm:local-default"
+        )
+        raw_parent = metadata.get("parent_receipt_hash") if isinstance(metadata, Mapping) else None
+        resolved_parent = (
+            str(raw_parent).strip()
+            if isinstance(raw_parent, str) and raw_parent.strip()
+            else (parent_receipt_hash or ZERO_BYTES32_HEX)
+        )
+        step_record = TrajectoryStepRecord(
+            plan_id=self._trajectory_id,
+            step_index=candidate_act.step_index,
+            action_scope=resolved_scope,
+            capability_tags=infer_capability_tags(action_name, resolved_scope),
+            parent_receipt_hash=resolved_parent,
+            risk_weight=DEFAULT_STEP_RISK_WEIGHT,
+        )
+        self._trajectory_state = self._trajectory_state.advance(
+            step_record=step_record,
+            receipt_hash=receipt_hash,
+        )
+        self._step_counter = self._trajectory_state.next_step_index
 
         return receipt_hash, record_hash, mmr_root, evm_tx_hash
 
@@ -795,7 +854,7 @@ class WormGraphAsmStateManager:
             anchor_state=clean_anchor,
         )
 
-        next_step = self._step_counter + 1
+        next_step = self._trajectory_state.next_step_index
         if u_val >= self.uncertainty_retention_threshold:
             status = AsmStateStatus.UNCERTAIN_HELD
             decision_kind = AsmDecisionKind.RETAIN_UNCERTAIN
@@ -834,7 +893,6 @@ class WormGraphAsmStateManager:
         )
         receipt_hash, record_hash, mmr_root, evm_tx_hash = self._submit_candidate_act(candidate_act)
 
-        self._step_counter = next_step
         committed = self._finalize_entry(
             AsmStateEntry(
                 state_id=clean_id,
@@ -919,7 +977,7 @@ class WormGraphAsmStateManager:
             if boost <= 0.0:
                 continue
 
-            next_step = self._step_counter + 1
+            next_step = self._trajectory_state.next_step_index
             new_relevance = round(min(1.0, target_entry.relevance + boost), 6)
             draft_entry = self._finalize_entry(
                 AsmStateEntry(
@@ -960,7 +1018,6 @@ class WormGraphAsmStateManager:
                 candidate_act
             )
 
-            self._step_counter = next_step
             committed = self._finalize_entry(
                 AsmStateEntry(
                     state_id=target_entry.state_id,
@@ -1042,7 +1099,7 @@ class WormGraphAsmStateManager:
                 invariant=AsmBehavioralInvariant.RETENTION_UNDER_UNCERTAINTY.value,
             )
 
-        next_step = self._step_counter + 1
+        next_step = self._trajectory_state.next_step_index
         draft_entry = self._finalize_entry(
             AsmStateEntry(
                 state_id=entry.state_id,
@@ -1078,7 +1135,6 @@ class WormGraphAsmStateManager:
         )
         receipt_hash, record_hash, mmr_root, evm_tx_hash = self._submit_candidate_act(candidate_act)
 
-        self._step_counter = next_step
         committed = self._finalize_entry(
             AsmStateEntry(
                 state_id=entry.state_id,
@@ -1158,7 +1214,7 @@ class WormGraphAsmStateManager:
                 invariant=AsmBehavioralInvariant.CONFLICT_PRESERVATION_AND_SUPERSESSION.value,
             )
 
-        next_step = self._step_counter + 1
+        next_step = self._trajectory_state.next_step_index
         new_status = (
             AsmStateStatus.UNCERTAIN_HELD
             if u_val >= self.uncertainty_retention_threshold
@@ -1195,7 +1251,6 @@ class WormGraphAsmStateManager:
         )
         receipt_hash, record_hash, mmr_root, evm_tx_hash = self._submit_candidate_act(candidate_act)
 
-        self._step_counter = next_step
         updated_prior = self._finalize_entry(
             AsmStateEntry(
                 state_id=prior.state_id,
@@ -1282,7 +1337,7 @@ class WormGraphAsmStateManager:
                 invariant=AsmBehavioralInvariant.CONFLICT_PRESERVATION_AND_SUPERSESSION.value,
             )
 
-        next_step = self._step_counter + 1
+        next_step = self._trajectory_state.next_step_index
         new_uncertainty = round(min(1.0, entry.uncertainty + bump), 6)
         new_status = (
             AsmStateStatus.UNCERTAIN_HELD
@@ -1325,7 +1380,6 @@ class WormGraphAsmStateManager:
         )
         receipt_hash, record_hash, mmr_root, evm_tx_hash = self._submit_candidate_act(candidate_act)
 
-        self._step_counter = next_step
         committed = self._finalize_entry(
             AsmStateEntry(
                 state_id=entry.state_id,

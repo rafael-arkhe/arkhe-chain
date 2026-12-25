@@ -345,4 +345,3 @@ def test_asm_state_manager_propagates_trajectory_state_with_default_fail_closed_
         2,
     ]
     assert asm.replay_verify() is True
-
