@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { root } from '../lib/paths.mjs';
 import { E02InputError, normalizeRequest, verifyE02 } from '../lib/e02.mjs';
-import { isCompleteE02Report } from '../lib/e02-report.mjs';
+import { formatE02ReportJson, isCompleteE02Report } from '../lib/e02-report.mjs';
 import {
   MAX_E02_UPLOAD_BYTES,
   validateE02UploadFile,
@@ -270,4 +270,75 @@ test('E02Verifier validates uploads, clears slot state on validation/read errors
   assert.match(verifierSrc, /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/);
   assert.match(downloadBody, /triggerBlobDownload\(/);
   assert.doesNotMatch(downloadBody, /URL\.revokeObjectURL\(/);
+});
+
+test('formatE02ReportJson serializes engine, synthetic_demo, and all verdict fields deterministically', () => {
+  const detailed = browserVerify({ includeDetails: true });
+  const browserJson = formatE02ReportJson({ engine: 'browser-wasm', isDemo: true, result: detailed });
+  assert.equal(
+    browserJson,
+    JSON.stringify({ engine: 'browser-wasm', synthetic_demo: true, ...detailed }, null, 2),
+  );
+  const parsed = JSON.parse(browserJson);
+  assert.equal(parsed.engine, 'browser-wasm');
+  assert.equal(parsed.synthetic_demo, true);
+  for (const [key, value] of Object.entries(detailed)) {
+    assert.deepEqual(parsed[key], value);
+  }
+
+  const serverResult = verifyE02({ dataset, ref: JSON.stringify(ref), anchor });
+  const serverJson = formatE02ReportJson({ engine: 'server', isDemo: false, result: serverResult });
+  assert.equal(
+    serverJson,
+    JSON.stringify({ engine: 'server', synthetic_demo: false, ...serverResult }, null, 2),
+  );
+  const parsedServer = JSON.parse(serverJson);
+  assert.equal(parsedServer.engine, 'server');
+  assert.equal(parsedServer.synthetic_demo, false);
+  for (const [key, value] of Object.entries(serverResult)) {
+    assert.deepEqual(parsedServer[key], value);
+  }
+
+  assert.equal(formatE02ReportJson({ engine: null, isDemo: false, result: null }), '');
+});
+
+test('E02Verifier unifies report JSON via formatE02ReportJson, exposes clearAll and CopyButton with pt-BR keys', () => {
+  const verifierPath = fileURLToPath(new URL('../components/e02-verifier.tsx', import.meta.url));
+  const verifierSrc = readFileSync(verifierPath, 'utf8');
+  const catalogPath = resolve(root, 'packages/i18n-pt-br/catalogs/e02.pt-br.json');
+  const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'));
+
+  const requiredKeys = [
+    'actions.clear',
+    'actions.copyReport',
+    'actions.copyReportCopied',
+    'actions.copyReportAriaLabel',
+    'actions.copyReportCopiedAnnouncement',
+    'actions.copyReportFailedAnnouncement',
+  ];
+  for (const key of requiredKeys) {
+    assert.ok(catalog[key], `e02.pt-br.json deve definir ${key}`);
+    assert.match(verifierSrc, new RegExp(`t\\(['"]${key.replace('.', '\\.')}['"]\\)`));
+  }
+
+  assert.match(verifierSrc, /import\s+\{\s*formatE02ReportJson\s*\}\s+from\s+['"]@\/lib\/e02-report\.mjs['"]/);
+  assert.match(verifierSrc, /import\s+\{\s*CopyButton\s*\}\s+from\s+['"]\.\/copy-button['"]/);
+  assert.match(verifierSrc, /formatE02ReportJson\(\{\s*engine,\s*isDemo,\s*result\s*\}\)/);
+  assert.doesNotMatch(verifierSrc, /JSON\.stringify\(\{\s*engine,\s*synthetic_demo:\s*isDemo,\s*\.\.\.result\s*\}/);
+  assert.doesNotMatch(verifierSrc, /JSON\.stringify\(result,\s*null,\s*2\)/);
+
+  const clearAllMatch = verifierSrc.match(/  function\s+clearAll\(\)\s*\{[\s\S]*?\r?\n  \}/);
+  assert.ok(clearAllMatch, 'E02Verifier deve definir clearAll() para resetar o formulário e o resultado');
+  const clearAllBody = clearAllMatch[0];
+  assert.match(clearAllBody, /setTexts\(EMPTY\)/);
+  assert.match(clearAllBody, /setNames\(EMPTY\)/);
+  assert.match(clearAllBody, /setExpectedCount\(''\)/);
+  assert.match(clearAllBody, /setIsDemo\(false\)/);
+  assert.match(clearAllBody, /setResult\(null\)/);
+  assert.match(clearAllBody, /setEngine\(null\)/);
+  assert.match(clearAllBody, /setDialogOpen\(false\)/);
+  assert.match(clearAllBody, /setError\(''\)/);
+
+  assert.match(verifierSrc, /onClick=\{clearAll\}/);
+  assert.match(verifierSrc, /<CopyButton[\s\S]*?value=\{formattedReport\}/);
 });
