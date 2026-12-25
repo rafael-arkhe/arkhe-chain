@@ -4403,3 +4403,237 @@ def test_agi_to_asi_transition_gate_enforces_phi_c_gap1_boundary_and_camada0_non
     assert approved_auth.phi_c_verdict is PhiCBoundaryVerdict.PASS
     assert approved_auth.constitution_sha256 == canonical_anchor.sha256
     assert approved_auth.global_agi_validated is False
+
+
+def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed() -> None:
+    """Teste consumidor fail-closed: emissão não-shadow em ASI-2+ ou C2>=2 exige HumanEscalationBudget explícito."""
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    fx = _make_fixture()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        agi_to_asi_transition_gate=gate,
+    )
+    preconditions = _make_full_agi_preconditions()
+
+    # 1. OperationalGovernanceController.issue_authority_token em ASI-2 sem orçamento -> recusa fail-closed.
+    with pytest.raises(AuthorityTokenError, match="authority_token_hold:"):
+        controller.issue_authority_token(
+            token_id="auth-asi2-missing-budget-ctrl",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 2. AuthorityToken.sign direto em ASI-2 sem orçamento -> recusa fail-closed.
+    with pytest.raises(AuthorityTokenError, match="authority_token_hold:"):
+        AuthorityToken.sign(
+            token_id="auth-asi2-missing-budget-direct",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 3. Mesmo em ASI-1, requested_c2_level >= 2 exige HumanEscalationBudget explícito.
+    with pytest.raises(AuthorityTokenError, match="authority_token_hold:"):
+        AuthorityToken.sign(
+            token_id="auth-c2-missing-budget",
+            subject_did="did:arkhe:agent-c2",
+            capability_scope="asi1.c2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-1",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 4. Com HumanEscalationWindowTracker dentro do orçamento, a emissão ASI-2 é aprovada e verificável.
+    budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=1,
+        review_sla_ms=10_000,
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    now_ms = int(NOW) * 1000
+    tok = controller.issue_authority_token(
+        token_id="auth-asi2-with-budget",
+        subject_did="did:arkhe:agent-asi2",
+        capability_scope="asi2.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage="ASI-2",
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=tracker,
+        escalation_now_unix_ms=now_ms,
+    )
+    tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi2.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    # 5. Quando o orçamento entra em HOLD, issue_authority_token bloqueia em modo fail-closed.
+    tracker.record_escalation("esc-asi2-cap", scope="asi2.actuate", now_unix_ms=now_ms + 500)
+    with pytest.raises(
+        AuthorityTokenError, match="authority_token_hold:HUMAN_ESCALATION_BUDGET_EXCEEDED"
+    ):
+        controller.issue_authority_token(
+            token_id="auth-asi2-hold-blocked",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW + 1),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=tracker,
+            escalation_now_unix_ms=now_ms + 1_000,
+        )
+
+
+def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict() -> None:
+    """Teste consumidor fail-closed: AuthorityToken não-shadow vincula constitution_sha256 e phi_c_verdict no payload F0.1."""
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+    from arkhe_runtime.metacognition import graduated_response
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    fx = _make_fixture()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        agi_to_asi_transition_gate=gate,
+    )
+    preconditions = _make_full_agi_preconditions()
+    canonical_anchor = Camada0ConstitutionAnchor.load_canonical()
+
+    tok = controller.issue_authority_token(
+        token_id="auth-phi-c-binding-1",
+        subject_did="did:arkhe:agent-constitutional",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+
+    payload = tok.signing_payload()
+    assert tok.constitution_sha256 == canonical_anchor.sha256
+    assert tok.phi_c_verdict == PhiCBoundaryVerdict.PASS.value
+    assert payload.get("constitution_sha256") == canonical_anchor.sha256
+    assert len(payload["constitution_sha256"]) == 64
+    assert payload.get("phi_c_verdict") == PhiCBoundaryVerdict.PASS.value
+    assert tok.signing_bytes() == (
+        graduated_response.AUTHORITY_TOKEN_SIGNATURE_DOMAIN + jcs_canonical_bytes(payload)
+    )
+
+    tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi1.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+
+    # 1. Adulteração pós-assinatura de constitution_sha256 ou phi_c_verdict invalida assinatura Ed25519.
+    for tampered in (
+        replace(tok, constitution_sha256=_hex64("f")),
+        replace(tok, phi_c_verdict=PhiCBoundaryVerdict.FAIL.value),
+    ):
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+            tampered.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    # 2. Ausência de constitution_sha256 ou phi_c_verdict (mesmo re-assinado por chave confiável) falha fechado.
+    for missing_field in ("constitution_sha256", "phi_c_verdict"):
+        forged_missing = replace(tok, **{missing_field: None})
+        forged_missing = replace(
+            forged_missing,
+            signature_hex=priv_key.sign(forged_missing.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_missing_transition_binding"):
+            forged_missing.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    # 3. Valores inválidos (digest malformado ou veredito != Pass, mesmo re-assinado) falham fechado.
+    invalid_cases = (
+        ("constitution_sha256", "not-a-hex-digest"),
+        ("constitution_sha256", "a" * 63),
+        ("constitution_sha256", "A" * 64),
+        ("constitution_sha256", ""),
+        ("phi_c_verdict", PhiCBoundaryVerdict.FAIL.value),
+        ("phi_c_verdict", PhiCBoundaryVerdict.INCONCLUSIVE.value),
+        ("phi_c_verdict", "PASS"),
+        ("phi_c_verdict", ""),
+    )
+    for field_name, bad_value in invalid_cases:
+        forged_bad = replace(tok, **{field_name: bad_value})
+        forged_bad = replace(
+            forged_bad,
+            signature_hex=priv_key.sign(forged_bad.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_transition_binding"):
+            forged_bad.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+

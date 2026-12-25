@@ -492,9 +492,10 @@ class AuthorityToken:
       garantindo invariância `NFC == NFD` em chaves e strings do payload;
     - Tokens não-shadow (`shadow_only=False`) devem vincular criptograficamente no
       payload assinado os digests SHA-256 canônicos da decisão aprovada do
-      `AgiToAsiTransitionGate` e da evidência `AACA` (Seam S4/S5):
-      `transition_preconditions_digest`, `go_no_go_snapshot_digest` e
-      `aaca_receipt_ref_digest`, verificados em modo fail-closed por
+      `AgiToAsiTransitionGate`, da evidência `AACA` (Seam S4/S5) e da âncora
+      constitucional Camada 0 / Gap-1: `transition_preconditions_digest`,
+      `go_no_go_snapshot_digest`, `aaca_receipt_ref_digest`, `constitution_sha256`
+      e `phi_c_verdict`, verificados em modo fail-closed por
       `verify(require_non_shadow=True)`.
     """
 
@@ -511,6 +512,8 @@ class AuthorityToken:
     transition_preconditions_digest: str | None = None
     go_no_go_snapshot_digest: str | None = None
     aaca_receipt_ref_digest: str | None = None
+    constitution_sha256: str | None = None
+    phi_c_verdict: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
