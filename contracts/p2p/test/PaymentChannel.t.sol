@@ -133,4 +133,27 @@ contract PaymentChannelTest is ZkTestHelper {
         require(sender.balance == senderBalBefore + 0.6 ether, "sender received refund");
         require(channelContract.pendingWithdrawals(sender) == 0, "sender balance cleared");
     }
+
+    function testCrossLanguageChannelIdParityWithRustSdk() public {
+        // Vetor dourado compartilhado com `arkhe_hyperspace_sdk::payment::compute_evm_channel_id`
+        bytes32 rustSdkChannelIdVector = 0x9b222a1d17166a0a1a20df2f51e8fdce95e8bf8979be2ed06e6b01bdc6088f0f;
+        bytes32 vectorPubkeyHash = 0x1111111111111111111111111111111111111111111111111111111111111111;
+
+        bytes32 solVector = keccak256(
+            abi.encode(uint256(31337), address(0x5000), address(0xA11CE), address(0xB0B), vectorPubkeyHash, uint256(1))
+        );
+        require(solVector == rustSdkChannelIdVector, "cross-language channelId parity mismatch");
+
+        // Layout legado de 160 bytes não deve coincidir com o vetor canônico de 192 bytes
+        bytes32 legacyVector =
+            keccak256(abi.encode(address(0x5000), uint256(31337), address(0xA11CE), address(0xB0B), uint256(1)));
+        require(legacyVector != rustSdkChannelIdVector, "legacy 160-byte layout must not match");
+
+        // Confirma que `openChannel` aplica o mesmo layout canônico de 192 bytes em cadeia
+        vm.prank(sender);
+        bytes32 openedChannelId = channelContract.openChannel{value: 1 ether}(worker, vectorPubkeyHash);
+        bytes32 expectedOpenedId =
+            keccak256(abi.encode(block.chainid, address(channelContract), sender, worker, vectorPubkeyHash, uint256(1)));
+        require(openedChannelId == expectedOpenedId, "openChannel must match 192-byte ABI layout");
+    }
 }

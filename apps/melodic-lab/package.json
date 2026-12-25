@@ -14,7 +14,8 @@
     "test": "ng test",
     "lint": "ng lint",
     "serve:ssr:app": "node dist/app/server/server.mjs",
-    "test:api": "node --experimental-strip-types --test tests/*.test.ts"
+    "test:api": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:e2e:tt": "node --test e2e/trusted-types.spec.mjs"
   },
   "private": true,
   "publishConfig": {
