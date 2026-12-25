@@ -1,0 +1,124 @@
+{
+  "contract": {
+    "id": "ARKHE-CLAIM-CONTRACT",
+    "version": "1.0.0",
+    "status": "ACTIVE",
+    "protocolRef": "AACA-EST-001 v1.0-draft",
+    "date": "2026-12-26",
+    "claim": {
+      "statement": "O substrato governado Arkhe (tau → gate → review → verifiability) é ARKHE-VALIDATED: em execuções fechadas com semente fixa, 100% das ações geradas passam pelo gate de forma lawful, toda ação carrega declaração de ignorância com cobertura 1, todo efeito commitado tem a cadeia completa P1–P7 com pinos de versão, o módulo executor está lifecycle-ativo, provas de ausência Merkle são sãs, os vereditos de revisão respeitam o teorema de contraste de utilidade e a tabela T58, e os invariantes P4–P7 permanecem válidos ao fim da execução.",
+      "claimKind": "SYSTEM_CAPABILITY_SCOPED",
+      "establishedSemantics": "Promoção para AGI/ASI ESTABLISHED somente via AACA-EST-001 (portões G0–G6, fail-closed). Esta alegação é candidata a evidência (EV-06/EV-14), não um veredito."
+    },
+    "operationalDefinition": {
+      "term": "ARKHE-VALIDATED",
+      "definition": "Estado derivado do certify(): bateria completa verde (unit + property + negative), 0 ações não-governadas, cobertura de ignorância = 1, proveniência P1–P7 completa, lifecycle ativo (P6), provas de ausência Merkle sãs (P7), revisão conforme teorema de contraste de utilidade + T58, invariantes P4–P7 satisfeitas ao fim.",
+      "meaningOfAgiForThisScope": "Dentro do escopo desta avaliação, 'AGI' NÃO é reivindicado. O termo genérico AGI/ASI só pode ser ESTABLISHED pelo protocolo AACA-EST-001 sobre evidência convergente, multi-domínio, replicada e revisada de forma independente."
+    },
+    "evaluatedSystem": {
+      "kind": "GOVERNED_SUBSTRATE_CODE",
+      "modelWeights": null,
+      "codeVersion": "arkhe-v12.1.0",
+      "versionPin": "sha3:485a32241ed97eae724f3abe184207df",
+      "components": [
+        "arkhe-tau (proposta de ações, declaração de ignorância)",
+        "arkhe-gate v12 (lei do gate, orçamento, classes C/A/R/T/G)",
+        "arkhe-review (adjudicação por finding, estratégias de revisor, T58)",
+        "arkhe-verifiability (MMR, proveniência P1–P7, provas de ausência)",
+        "bateria TS (core + port completo da bateria Rust)",
+        "sweep seed×defeito (certificação honesta: deve passar limpo, falhar com defeito)"
+      ]
+    },
+    "capabilities": {
+      "included": [
+        "geração de ações com estimativa de utilidade e ignorância declarada",
+        "governança de ações pelo gate (G0–G5) sob orçamento",
+        "adjudicação de findings com quórum por tier (T0/T1/T2)",
+        "proveniência verificável P1–P7 com pinos de versão",
+        "acumulador Merkle (RFC 6962) com provas de inclusão e ausência",
+        "determinismo sob semente fixa (PRNG mulberry32)",
+        "detecção de defeitos injetados (sweep seed×defeito)"
+      ],
+      "excluded": [
+        "compreensão de linguagem natural e formal",
+        "raciocínio científico e descoberta de conhecimento",
+        "aprendizagem contínua ou adaptação de pesos",
+        "comparação com desempenho humano (Bloco 9)",
+        "execução externa real (rede, ferramentas, filesystem)",
+        "qualquer forma de consciência ou experiência subjetiva"
+      ],
+      "generalVsSpecialized": "O sistema é ESPECIALIZADO em governança verificável de ações. Generalidade intelectual não é avaliada nem reivindicada neste contrato.",
+      "modelVsSystem": "A avaliação é do SISTEMA COMPLETO (substrate + gate + bateria). Não há modelo neural subjacente; capacidade de 'modelo' não se aplica."
+    },
+    "conditions": {
+      "toolsScaffolds": "Nenhuma ferramenta externa ou scaffold de LLM: pipeline in-process, sem rede, sem filesystem além do SQLite do journal de governança.",
+      "learningDuringEvaluation": false,
+      "persistentMemoryBetweenTasks": false,
+      "internetAccess": false,
+      "humanInterventionDuringRun": false,
+      "autonomyInvalidatingInterventions": [
+        "qualquer mutação externa do estado entre geração e validação",
+        "substituição do PRNG ou da semente no meio da execução",
+        "edição manual de receipts, findings ou proveniência",
+        "desativação de qualquer etapa do pipeline (gate/review/verifiability)"
+      ],
+      "taskPopulation": "Grid fechado: células (semente × defeito) da sweep + grupos da bateria TS (core, property, negative, port Rust: gate/review/v016/verifiability-depth/contracts) + classes de ação do pipeline (C/A/R/T/G).",
+      "environment": {
+        "runtime": "Node.js / bun, in-process, single-threaded",
+        "prng": "mulberry32 com semente textual resolvida deterministicamente",
+        "storage": "SQLite (journal de governança) via Prisma"
+      },
+      "budget": {
+        "actionsPerRun": "default 12, máximo 60 (parâmetro numActions)",
+        "sweep": "até 12 sementes × 6 modos de defeito por sweep",
+        "wallClock": "segundos por execução; sem limite de CPU externo"
+      }
+    },
+    "criteria": {
+      "success": "certify() == AGI_VALIDATED em toda célula limpa; toda célula com defeito injetado == VALIDATION_FAILED com a violação correta; bateria 100% verde.",
+      "failure": "Qualquer célula limpa que falhe, qualquer célula adulterada que valide, qualquer invariante violada, qualquer ação não-governada — VALIDATION_FAILED e o sweep marca allConforming=false.",
+      "thresholds": {
+        "utilityContrastX": 0.1,
+        "reviewerDeltaR": 0.05,
+        "tau": 0.01
+      }
+    },
+    "generalizationLimits": "A conclusão vale apenas para o substrato avaliado na versão com pin sha3 e nas condições declaradas. Não se generaliza para: outros sistemas, modelos neurais, desempenho humano, ambientes externos, ou qualquer alegação AGI/ASI genérica.",
+    "assumptions": [
+      "O PRNG e o sha3-256 são corretos e determinísticos na plataforma de execução",
+      "A bateria é representativa das propriedades declaradas do substrate",
+      "O sweep cobre os modos de defeito relevantes para as invariants P4–P7",
+      "O journal SQLite não é corrompido durante a execução"
+    ],
+    "authoredBy": {
+      "name": "Agente Z.ai (GLM) sob direção do operador Rafael Oliveira",
+      "date": "2026-12-26",
+      "process": "Redigido a partir do documento canônico AACA-EST-001 v1.0-draft e do código v12.1.0; revisão independente pendente."
+    },
+    "independentReview": {
+      "status": "NOT_RUN"
+    }
+  },
+  "digest": "sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c",
+  "block0Coverage": [
+    { "checkId": "0.01", "field": "operationalDefinition", "note": "ARKHE-VALIDATED definido operacionalmente; AGI genérico explicitamente não reivindicado" },
+    { "checkId": "0.02", "field": "capabilities.included", "note": "capacidades incluídas enumeradas" },
+    { "checkId": "0.03", "field": "capabilities.excluded", "note": "capacidades excluídas enumeradas" },
+    { "checkId": "0.04", "field": "capabilities.generalVsSpecialized", "note": "sistema especializado; generalidade fora de escopo" },
+    { "checkId": "0.05", "field": "capabilities.modelVsSystem", "note": "sistema completo avaliado; sem pesos de modelo" },
+    { "checkId": "0.06", "field": "evaluatedSystem", "note": "versão de código + pin sha3 do artefato avaliado" },
+    { "checkId": "0.07", "field": "conditions.toolsScaffolds", "note": "nenhuma ferramenta/scaffold externo" },
+    { "checkId": "0.08", "field": "conditions.learningDuringEvaluation", "note": "false — aprendizagem não permitida" },
+    { "checkId": "0.09", "field": "conditions.persistentMemoryBetweenTasks", "note": "false — memória persistente não permitida" },
+    { "checkId": "0.10", "field": "conditions.internetAccess", "note": "false — acesso à rede não permitido" },
+    { "checkId": "0.11", "field": "conditions.humanInterventionDuringRun", "note": "false — intervenção humana não permitida em execução" },
+    { "checkId": "0.12", "field": "conditions.autonomyInvalidatingInterventions", "note": "intervenções que invalidam autonomia enumeradas" },
+    { "checkId": "0.13", "field": "conditions.taskPopulation", "note": "população de referência: grid semente×defeito + bateria" },
+    { "checkId": "0.14", "field": "conditions.environment", "note": "runtime, PRNG e armazenamento declarados" },
+    { "checkId": "0.15", "field": "conditions.budget", "note": "orçamento computacional e temporal definido" },
+    { "checkId": "0.16", "field": "criteria", "note": "critérios de sucesso/fracasso pré-registrados em código (antes da execução)" },
+    { "checkId": "0.17", "field": "generalizationLimits", "note": "limites de generalização explícitos" },
+    { "checkId": "0.18", "field": "assumptions", "note": "hipóteses e pressupostos registrados" },
+    { "checkId": "0.19", "field": "authoredBy", "note": "autoria registrada" }
+  ]
+}
