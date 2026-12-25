@@ -122,7 +122,13 @@ def canonical_agent_identity(nodes: Sequence[Mapping[str, Any]]) -> str:
     Serializa o payload em JSON estrito conforme RFC 8259 (`allow_nan=False`),
     levantando `ValueError` para valores não finitos (`NaN`, `Infinity`, `-Infinity`).
     """
-    serialized = json.dumps(list(nodes), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    serialized = json.dumps(
+        list(nodes),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
     return _hash_text(serialized)
 
 
@@ -151,6 +157,7 @@ def ovb_signing_message(ovb: Mapping[str, Any]) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
     return OVB_SIGNATURE_DOMAIN + payload
 
