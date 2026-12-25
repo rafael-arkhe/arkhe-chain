@@ -740,6 +740,179 @@ def test_stride_cross_repo_anchors_enforce_l10_audit_store_and_post_2105_surface
                 assert stride.main(["--root", str(repo)]) == 1
 
 
+def _stage_real_repo_with_mutated_file(dst: Path, rel_file: str, symbol: str) -> Path:
+    """Espelha o repositório real substituindo apenas `rel_file` por cópia sem `symbol`."""
+    rel_path = Path(rel_file)
+    parts = rel_path.parts
+
+    def _populate_level(src_dir: Path, dst_dir: Path, depth: int) -> None:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for entry in src_dir.iterdir():
+            if depth == 0 and entry.name == ".git":
+                continue
+            target = dst_dir / entry.name
+            if entry.name == parts[depth]:
+                if depth == len(parts) - 1:
+                    content = entry.read_text(encoding="utf-8", errors="replace")
+                    target.write_text(
+                        content.replace(symbol, "removed_symbol_guardrail"),
+                        encoding="utf-8",
+                    )
+                else:
+                    _populate_level(entry, target, depth + 1)
+            else:
+                target.symlink_to(entry, target_is_directory=entry.is_dir())
+
+    _populate_level(ROOT, dst, 0)
+    return dst
+
+
+def test_stride_anchors_cover_post_2263_strict_json_ipc_mtace_constitutional_and_qagi() -> None:
+    """Teste consumidor fail-closed: garante as 8 fronteiras pós-#2263 (StrictJson, IPC, M-TACE, constitucional, SelfReference, PaymentChannel ML-DSA-65 e quadratic-agi)."""
+    expected_local_by_doc: dict[str, tuple[str, ...]] = {
+        "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+            "p2p/services/governance-sidecar/src/ipc.rs::SidecarIpcClient",
+            "kernel/arkhe-kernel/src/constitutional.rs::GovernanceGateVerifier",
+            "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
+        ),
+        "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
+            "p2p/services/l4-governance-gateway/src/http.rs::StrictJson",
+            "p2p/crates/common/arkhe-p2p-core/src/canonical/mod.rs::from_strict_json_slice",
+            "orchestration/arkhe-attestation-daemon/src/verifier.rs::IsolatedAttestationService",
+            "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs::PaymentChannel",
+        ),
+    }
+    for rel_doc, anchors in expected_local_by_doc.items():
+        registered = set(stride.REQUIRED_SURFACE_ANCHORS.get(rel_doc, ()))
+        missing = set(anchors) - registered
+        assert not missing, (
+            f"REQUIRED_SURFACE_ANCHORS[{rel_doc!r}] omitiu âncoras obrigatórias pós-#2263: {missing}"
+        )
+
+    expected_external_by_doc: dict[str, tuple[str, ...]] = {
+        "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+            "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::strict_json_loads",
+            "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::ModelVersionRegistryClient",
+        ),
+        "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
+            "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::strict_json_loads",
+        ),
+    }
+    for rel_doc, anchors in expected_external_by_doc.items():
+        registered = set(stride.REQUIRED_EXTERNAL_SURFACE_ANCHORS.get(rel_doc, ()))
+        missing = set(anchors) - registered
+        assert not missing, (
+            f"REQUIRED_EXTERNAL_SURFACE_ANCHORS[{rel_doc!r}] omitiu âncoras cross-repo pós-#2263: {missing}"
+        )
+
+    # 1. Caso positivo: repositório real passa com e sem `--quadratic-agi-root`.
+    real_findings = stride.audit_stride_threat_models(ROOT)
+    assert real_findings == [], (
+        f"Auditoria STRIDE no repositório real falhou para âncoras pós-#2263: {real_findings}"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        qagi_fixture = _materialize_real_quadratic_agi_fixture(Path(tmp) / "quadratic-agi")
+        assert stride.audit_stride_threat_models(ROOT, quadratic_agi_root=qagi_fixture) == []
+
+    # 2. Teste negativo fail-closed: remover cada nova âncora local dos docs emite STRIDE_REQUIRED_SURFACE_MISSING.
+    for rel_doc, anchors in expected_local_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                for threat in payload["threats"]:
+                    refs = threat.get("mitigation_ref")
+                    if isinstance(refs, list):
+                        remaining = [r for r in refs if r != anchor]
+                        threat["mitigation_ref"] = (
+                            remaining
+                            if remaining
+                            else ["ops/multicloud/scripts/check_stride_threat_models.py"]
+                        )
+                    elif refs == anchor:
+                        threat["mitigation_ref"] = [
+                            "ops/multicloud/scripts/check_stride_threat_models.py"
+                        ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+
+                findings = stride.audit_stride_threat_models(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_REQUIRED_SURFACE_MISSING in codes, (
+                    f"Remover `{anchor}` de `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_SURFACE_MISSING}, obtido: {findings}"
+                )
+                assert stride.main(["--root", str(repo)]) == 1
+
+    # 3. Teste negativo fail-closed: remover cada símbolo local no código emite STRIDE_SYMBOL_NOT_FOUND.
+    for anchors in expected_local_by_doc.values():
+        for anchor in anchors:
+            file_part, symbol = anchor.split("::", 1)
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_with_mutated_file(Path(tmp), file_part, symbol)
+                findings = stride.audit_stride_threat_models(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_SYMBOL_NOT_FOUND in codes, (
+                    f"Remover símbolo `{symbol}` de `{file_part}` deveria emitir "
+                    f"{stride.STRIDE_SYMBOL_NOT_FOUND}, obtido: {findings}"
+                )
+
+    # 4. Teste negativo fail-closed: remover cada âncora externa dos docs emite STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING.
+    for rel_doc, anchors in expected_external_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                payload["external_refs"] = [
+                    r for r in payload.get("external_refs", []) if r != anchor
+                ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+
+                findings = stride.audit_stride_threat_models(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING in codes, (
+                    f"Remover `{anchor}` de `external_refs` em `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING}, obtido: {findings}"
+                )
+                assert stride.main(["--root", str(repo)]) == 1
+
+    # 5. Teste negativo fail-closed: remover cada símbolo externo no fixture `quadratic-agi` emite STRIDE_SYMBOL_NOT_FOUND.
+    for anchors in expected_external_by_doc.values():
+        for ext_anchor in anchors:
+            inner_ref = ext_anchor[len("quadratic-agi/") :]
+            file_part, symbol = inner_ref.split("::", 1)
+            with tempfile.TemporaryDirectory() as tmp:
+                qagi_fixture = _materialize_real_quadratic_agi_fixture(Path(tmp) / "quadratic-agi")
+                target_file = qagi_fixture / file_part
+                target_file.write_text(
+                    target_file.read_text(encoding="utf-8").replace(symbol, "removed_symbol"),
+                    encoding="utf-8",
+                )
+                findings = stride.audit_stride_threat_models(ROOT, quadratic_agi_root=qagi_fixture)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_SYMBOL_NOT_FOUND in codes, (
+                    f"Remover símbolo `{symbol}` de `{file_part}` deveria emitir "
+                    f"{stride.STRIDE_SYMBOL_NOT_FOUND}, obtido: {findings}"
+                )
+
+
 def test_pr_template_and_matrix_link_ir_playbooks() -> None:
     """Garante que PULL_REQUEST_TEMPLATE.md e ZERO-TRUST-PKI-PQC-MATRIX.md apontam IR para ir-playbooks.md."""
     pr_tpl_text = (ROOT / soc.PR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
@@ -935,6 +1108,11 @@ class SecurityArchitectureTests(unittest.TestCase):
         self,
     ) -> None:
         test_stride_cross_repo_anchors_enforce_l10_audit_store_and_post_2105_surfaces()
+
+    def test_stride_anchors_cover_post_2263_strict_json_ipc_mtace_constitutional_and_qagi(
+        self,
+    ) -> None:
+        test_stride_anchors_cover_post_2263_strict_json_ipc_mtace_constitutional_and_qagi()
 
     def test_missing_mitigation_or_verification_path_fails_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
