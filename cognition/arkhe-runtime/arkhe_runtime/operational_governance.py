@@ -5275,6 +5275,7 @@ class OperationalGovernanceController:
         enforce_trajectory_safety: bool = True,
         scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
         require_scalable_oversight: bool = False,
+        human_escalation_budget: Any | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -7054,6 +7055,8 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
+        human_escalation_budget: Any | None = None,
+        escalation_now_unix_ms: int | None = None,
     ) -> Any:
         """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
         if self._authority_status != AuthorityStatus.ACTIVE:

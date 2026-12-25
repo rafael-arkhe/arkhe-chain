@@ -4403,3 +4403,246 @@ def test_agi_to_asi_transition_gate_enforces_phi_c_gap1_boundary_and_camada0_non
     assert approved_auth.phi_c_verdict is PhiCBoundaryVerdict.PASS
     assert approved_auth.constitution_sha256 == canonical_anchor.sha256
     assert approved_auth.global_agi_validated is False
+
+
+def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict() -> None:
+    """Teste consumidor fail-closed: AuthorityToken não-shadow vincula constitution_sha256, phi_c_verdict e human_escalation_budget opcional."""
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+        HumanEscalationBudget,
+        HumanEscalationBudgetError,
+        HumanEscalationWindowTracker,
+    )
+    from arkhe_runtime.metacognition.graduated_response import (
+        AuthorityKeyRegistry,
+        AuthorityTokenError,
+        generate_authority_keypair,
+    )
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    fx = _make_fixture()
+    canonical_anchor = Camada0ConstitutionAnchor.load_canonical()
+    preconditions = _make_full_agi_preconditions()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys=[l8_pub])
+
+    # 1. Controlador sem human_escalation_budget anexado emite token não-shadow normalmente
+    #    vinculando constitution_sha256 e phi_c_verdict no payload assinado.
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+    )
+    non_shadow_tok = controller.issue_authority_token(
+        token_id="auth-const-phi-c-001",
+        subject_did="did:arkhe:agent-1",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    assert non_shadow_tok.shadow_only is False
+    assert non_shadow_tok.constitution_sha256 == canonical_anchor.sha256
+    assert non_shadow_tok.phi_c_verdict == PhiCBoundaryVerdict.PASS
+    assert non_shadow_tok.phi_c_verdict == "Pass"
+    payload = non_shadow_tok.signing_payload()
+    assert payload["constitution_sha256"] == canonical_anchor.sha256
+    assert payload["phi_c_verdict"] == "Pass"
+    non_shadow_tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi1.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    # 2. Adulteração pós-assinatura de constitution_sha256 ou phi_c_verdict falha na verificação Ed25519.
+    tampered_const = replace(non_shadow_tok, constitution_sha256="a" * 64)
+    with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+        tampered_const.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="asi1.actuate",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+        )
+
+    tampered_verdict = replace(non_shadow_tok, phi_c_verdict="Fail")
+    with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+        tampered_verdict.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="asi1.actuate",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+        )
+
+    # 3. Forjamento re-assinado com constitution_sha256 ausente/inválido ou phi_c_verdict != "Pass" falha fail-closed em verify().
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+
+    def _resign(tok: AuthorityToken) -> AuthorityToken:
+        return replace(tok, signature_hex=priv_key.sign(tok.signing_bytes()).hex())
+
+    for bad_const_tok, expected_err in (
+        (replace(non_shadow_tok, constitution_sha256=None), "authority_token_missing_transition_binding"),
+        (replace(non_shadow_tok, constitution_sha256="not-a-sha256"), "authority_token_invalid_transition_binding"),
+        (replace(non_shadow_tok, phi_c_verdict=None), "authority_token_missing_transition_binding"),
+        (replace(non_shadow_tok, phi_c_verdict="Fail"), "authority_token_invalid_transition_binding"),
+        (replace(non_shadow_tok, phi_c_verdict="Inconclusive"), "authority_token_invalid_transition_binding"),
+        (replace(non_shadow_tok, phi_c_verdict="pass"), "authority_token_invalid_transition_binding"),
+    ):
+        forged = _resign(bad_const_tok)
+        with pytest.raises(AuthorityTokenError, match=expected_err):
+            forged.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    # 4. Token shadow_only=True não exige vínculo constitucional e preserva compatibilidade.
+    shadow_tok = controller.issue_authority_token(
+        token_id="auth-shadow-compat-001",
+        subject_did="did:arkhe:agent-1",
+        capability_scope="asi0.shadow",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=True,
+    )
+    assert shadow_tok.constitution_sha256 is None
+    assert shadow_tok.phi_c_verdict is None
+    assert "constitution_sha256" not in shadow_tok.signing_payload()
+    assert "phi_c_verdict" not in shadow_tok.signing_payload()
+    shadow_tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi0.shadow",
+        now_unix_secs=float(NOW + 10),
+    )
+
+    # 5. Validação estrita de human_escalation_budget quando anexado ao controlador (sem bypass).
+    with pytest.raises(HumanEscalationBudgetError):
+        OperationalGovernanceController(
+            root_policy=fx["root_policy"],
+            key_registry=fx["registry"],
+            active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+            human_escalation_budget="invalid-budget",
+        )
+
+    budget = HumanEscalationBudget(
+        max_escalations_per_window=1,
+        window_ms=60_000,
+        max_pending_reviews=1,
+        review_sla_ms=10_000,
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    budgeted_controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        human_escalation_budget=tracker,
+    )
+
+    # Dentro do orçamento: emissão permitida.
+    ok_tok = budgeted_controller.issue_authority_token(
+        token_id="auth-budget-ok-001",
+        subject_did="did:arkhe:agent-1",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=100.0,
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+        escalation_now_unix_ms=100_000,
+    )
+    assert ok_tok.constitution_sha256 == canonical_anchor.sha256
+    assert ok_tok.phi_c_verdict == "Pass"
+
+    # Esgota o orçamento anexado -> emissão bloqueada em HOLD (mesmo tentando passar orçamento novo).
+    tracker.record_escalation(
+        escalation_id="esc-1",
+        timestamp_unix_ms=101_000,
+        scope="asi1.actuate",
+    )
+    tracker.record_escalation(
+        escalation_id="esc-2",
+        timestamp_unix_ms=102_000,
+        scope="asi1.actuate",
+    )
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE}",
+    ):
+        budgeted_controller.issue_authority_token(
+            token_id="auth-budget-blocked-001",
+            subject_did="did:arkhe:agent-1",
+            capability_scope="asi1.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=103.0,
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=preconditions,
+            escalation_now_unix_ms=103_000,
+        )
+
+    fresh_budget = HumanEscalationBudget(
+        max_escalations_per_window=5,
+        window_ms=60_000,
+        max_pending_reviews=5,
+        review_sla_ms=10_000,
+    )
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE}",
+    ):
+        budgeted_controller.issue_authority_token(
+            token_id="auth-budget-bypass-attempt-001",
+            subject_did="did:arkhe:agent-1",
+            capability_scope="asi1.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=103.0,
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=fresh_budget,
+            escalation_now_unix_ms=103_000,
+        )
+
+    # 6. Controlador sem orçamento anexado ainda respeita human_escalation_budget repassado explicitamente.
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE}",
+    ):
+        controller.issue_authority_token(
+            token_id="auth-budget-explicit-call-001",
+            subject_did="did:arkhe:agent-1",
+            capability_scope="asi1.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=103.0,
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=tracker,
+            escalation_now_unix_ms=103_000,
+        )
+
