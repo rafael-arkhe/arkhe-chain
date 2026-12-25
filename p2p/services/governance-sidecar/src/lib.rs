@@ -21,7 +21,7 @@ pub use gate::{
 };
 pub use ipc::{
     dispatch_request, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
-    MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
+    DEFAULT_IPC_CLIENT_TIMEOUT, MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
 };
 pub use lease::{
     verify_ed25519_hex, verifying_key_from_hex, GateDecisionLease, HumanQuorumCertificate,
@@ -29,8 +29,9 @@ pub use lease::{
     HUMAN_QUORUM_SIG_DOMAIN,
 };
 pub use ledger::{
-    AuditEventType, AuditLedger, AuditLedgerEntry, AuditLedgerStore, CheckpointDigest, LedgerError,
-    LedgerHeadSnapshot, LedgerHealthSnapshot, DEFAULT_CHECKPOINT_INTERVAL,
+    canonical_payload_hash_nfc, AuditEventType, AuditLedger, AuditLedgerEntry, AuditLedgerStore,
+    CheckpointDigest, LedgerError, LedgerHeadSnapshot, LedgerHealthSnapshot,
+    DEFAULT_CHECKPOINT_INTERVAL,
 };
 pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;

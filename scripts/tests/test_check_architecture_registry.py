@@ -2226,6 +2226,28 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 )
                 self.assertEqual(ok_errors, [], msg=ok_errors)
 
+    def test_photonic_h5_verifier_registered_canonically(self) -> None:
+        """Confirma registro canônico de photonic-h5-verifier em [canonical_verifiers] e [tcb_graph.verifiers]."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        canonical_verifiers = registry.get("canonical_verifiers", {})
+        self.assertIn("photonic-h5-verifier", canonical_verifiers)
+        canonical_spec = canonical_verifiers["photonic-h5-verifier"]
+        self.assertEqual(canonical_spec["owner_repo"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(
+            canonical_spec["canonical_path"], "verification/crates/photonic-h5-verifier"
+        )
+        self.assertTrue(canonical_spec.get("description", "").strip())
+
+        tcb_verifiers = registry.get("tcb_graph", {}).get("verifiers", {})
+        self.assertIn("photonic-h5-verifier", tcb_verifiers)
+        tcb_spec = tcb_verifiers["photonic-h5-verifier"]
+        self.assertEqual(tcb_spec["repo"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(tcb_spec["workspace"], "arkhe-chain-root")
+        self.assertEqual(tcb_spec["crate"], "photonic-h5-verifier")
+        self.assertEqual(tcb_spec["canonical_path"], "verification/crates/photonic-h5-verifier")
+        self.assertEqual(tcb_spec["trust_tier"], "core-tcb")
+
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
