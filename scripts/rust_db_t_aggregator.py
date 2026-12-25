@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+"""Agregador leve e fail-closed de testes Rust mapeados para protocolos DB-T01..DB-T32.
+
+Valida o manifesto declarativo (`config/rust-db-t-mapping.json`) contra os arquivos de
+teste Rust reais no repositório e agrega os resultados de execução via `cargo test`,
+calculando `mapped_coverage` e `failure_injection_coverage` sem inflar cenários
+`NOT_RUN` ou `IGNORED`.
+
+Usa apenas a biblioteca padrão do Python 3.10+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA_VERSION = "1.0"
+DEFAULT_MANIFEST_REL = "config/rust-db-t-mapping.json"
+EXPECTED_TOTAL_PROTOCOLS = 32
+EXPECTED_PROTOCOL_IDS: tuple[str, ...] = tuple(
+    f"DB-T{idx:02d}" for idx in range(1, EXPECTED_TOTAL_PROTOCOLS + 1)
+)
+ALLOWED_MANIFEST_STATUSES: frozenset[str] = frozenset({"MAPPED", "NOT_RUN"})
+
+ERR_MANIFEST_MISSING = "DB_T_MANIFEST_MISSING"
+ERR_INVALID_JSON = "DB_T_MANIFEST_INVALID_JSON"
+ERR_SCHEMA_VIOLATION = "DB_T_MANIFEST_SCHEMA_VIOLATION"
+ERR_DUPLICATE_PROTOCOL = "DB_T_DUPLICATE_PROTOCOL_ID"
+ERR_PROTOCOL_SET_MISMATCH = "DB_T_PROTOCOL_SET_MISMATCH"
+ERR_PATH_TRAVERSAL = "DB_T_PATH_TRAVERSAL"
+ERR_MAPPED_FILE_MISSING = "DB_T_MAPPED_TEST_FILE_MISSING"
+ERR_MAPPED_TEST_MISSING = "DB_T_MAPPED_TEST_FUNCTION_MISSING"
+ERR_IGNORED_MISMATCH = "DB_T_MAPPED_TEST_IGNORE_MISMATCH"
+
+_TEST_ATTR_RE = re.compile(
+    r"^#\[\s*(?:(?:tokio|async_std|core::prelude::v1)::)?test(?:\s*\([^]]*\))?\s*\]$",
+    re.DOTALL,
+)
+_IGNORE_ATTR_RE = re.compile(
+    r"^#\[\s*ignore(?:\s*=\s*.*)?\s*\]$",
+    re.DOTALL,
+)
+_FN_DECL_RE = re.compile(
+    r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+
+
+@dataclass(frozen=True)
+class MappingViolation:
+    """Violação determinística e fail-closed do manifesto de mapeamento DB-T."""
+
+    protocol_id: str
+    code: str
+    message: str
+    file: str = DEFAULT_MANIFEST_REL
+
+    def format_annotation(self) -> str:
+        return (
+            f"::error file={self.file}::"
+            f"[rust-db-t-aggregator] [{self.protocol_id}] [{self.code}] {self.message}"
+        )
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Resultado mínimo da execução de um comando `cargo test`."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+CommandRunner = Callable[[Sequence[str], Path], CommandResult]
+
+
+def _default_command_runner(cmd: Sequence[str], cwd: Path) -> CommandResult:
+    proc = subprocess.run(
+        list(cmd),
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return CommandResult(
+        returncode=proc.returncode,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+    )
+
+
+def _is_non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _normalize_rel_path(rel_path: str) -> str | None:
+    if "\x00" in rel_path or "\\" in rel_path:
+        return None
+    stripped = rel_path.strip()
+    if not stripped or stripped.startswith("/"):
+        return None
+    parts = Path(stripped).parts
+    if not parts or any(part in {"..", "."} for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _resolve_safe_repo_path(repo_root: Path, rel_path: str) -> Path | None:
+    normalized = _normalize_rel_path(rel_path)
+    if normalized is None:
+        return None
+    resolved_root = repo_root.resolve()
+    candidate = (resolved_root / normalized).resolve()
+    try:
+        candidate.relative_to(resolved_root)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _strip_rust_comments(source: str) -> str:
+    """Remove comentários de linha (`//`) e bloco (`/* ... */`) preservando strings e quebras."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_string = False
+    block_depth = 0
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def extract_rust_tests(source_text: str) -> dict[str, bool]:
+    """Extrai funções de teste Rust anotadas com `#[test]` / `#[tokio::test]`.
+
+    Retorna um dicionário `{nome_da_funcao: possui_ignore}` ignorando comentários.
+    """
+    cleaned = _strip_rust_comments(source_text)
+    tests: dict[str, bool] = {}
+
+    in_test_attr = False
+    has_ignore_attr = False
+    attr_buf: list[str] = []
+    bracket_depth = 0
+
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if bracket_depth > 0:
+            attr_buf.append(line)
+            bracket_depth += line.count("[") - line.count("]")
+            if bracket_depth <= 0:
+                bracket_depth = 0
+                full_attr = " ".join(attr_buf)
+                attr_buf.clear()
+                if _TEST_ATTR_RE.match(full_attr):
+                    in_test_attr = True
+                elif _IGNORE_ATTR_RE.match(full_attr):
+                    has_ignore_attr = True
+            continue
+
+        if line.startswith("#["):
+            bracket_depth = line.count("[") - line.count("]")
+            if bracket_depth <= 0:
+                bracket_depth = 0
+                if _TEST_ATTR_RE.match(line):
+                    in_test_attr = True
+                elif _IGNORE_ATTR_RE.match(line):
+                    has_ignore_attr = True
+            else:
+                attr_buf = [line]
+            continue
+
+        fn_match = _FN_DECL_RE.match(line)
+        if fn_match:
+            if in_test_attr:
+                tests[fn_match.group(1)] = has_ignore_attr
+            in_test_attr = False
+            has_ignore_attr = False
+            continue
+
+        in_test_attr = False
+        has_ignore_attr = False
+
+    return tests
+
+
+def _load_manifest_bytes_and_doc(
+    manifest_path: Path,
+) -> tuple[str | None, dict[str, Any] | None, list[MappingViolation]]:
+    if not manifest_path.is_file():
+        return (
+            None,
+            None,
+            [
+                MappingViolation(
+                    protocol_id="MANIFEST",
+                    code=ERR_MANIFEST_MISSING,
+                    message=f"FAIL_CLOSED: manifesto não encontrado em '{manifest_path}'.",
+                    file=str(manifest_path),
+                )
+            ],
+        )
+
+    raw_bytes = manifest_path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return (
+            digest,
+            None,
+            [
+                MappingViolation(
+                    protocol_id="MANIFEST",
+                    code=ERR_INVALID_JSON,
+                    message=f"FAIL_CLOSED: JSON inválido no manifesto: {exc}",
+                    file=str(manifest_path),
+                )
+            ],
+        )
+
+    if not isinstance(doc, dict):
+        return (
+            digest,
+            None,
+            [
+                MappingViolation(
+                    protocol_id="MANIFEST",
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: raiz do manifesto deve ser um objeto JSON.",
+                    file=str(manifest_path),
+                )
+            ],
+        )
+    return digest, doc, []
+
+
+def validate_manifest(
+    repo_root: Path,
+    manifest_path: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None, list[MappingViolation]]:
+    """Valida estaticamente o manifesto DB-T -> cargo test em modo fail-closed."""
+    resolved_root = repo_root.resolve()
+    resolved_manifest = (
+        manifest_path.resolve()
+        if manifest_path is not None
+        else (resolved_root / DEFAULT_MANIFEST_REL).resolve()
+    )
+    try:
+        manifest_rel = resolved_manifest.relative_to(resolved_root).as_posix()
+    except ValueError:
+        manifest_rel = str(resolved_manifest)
+
+    digest, doc, load_violations = _load_manifest_bytes_and_doc(resolved_manifest)
+    if load_violations or doc is None:
+        return None, digest, load_violations
+
+    violations: list[MappingViolation] = []
+
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        violations.append(
+            MappingViolation(
+                protocol_id="MANIFEST",
+                code=ERR_SCHEMA_VIOLATION,
+                message=(
+                    f"FAIL_CLOSED: schema_version esperado '{SCHEMA_VERSION}', "
+                    f"obtido {doc.get('schema_version')!r}."
+                ),
+                file=manifest_rel,
+            )
+        )
+
+    total_protocols = doc.get("total_protocols")
+    if isinstance(total_protocols, bool) or total_protocols != EXPECTED_TOTAL_PROTOCOLS:
+        violations.append(
+            MappingViolation(
+                protocol_id="MANIFEST",
+                code=ERR_SCHEMA_VIOLATION,
+                message=(
+                    f"FAIL_CLOSED: total_protocols deve ser {EXPECTED_TOTAL_PROTOCOLS}, "
+                    f"obtido {total_protocols!r}."
+                ),
+                file=manifest_rel,
+            )
+        )
+
+    protocols = doc.get("protocols")
+    if not isinstance(protocols, list):
+        violations.append(
+            MappingViolation(
+                protocol_id="MANIFEST",
+                code=ERR_SCHEMA_VIOLATION,
+                message="FAIL_CLOSED: campo 'protocols' deve ser uma lista.",
+                file=manifest_rel,
+            )
+        )
+        return doc, digest, violations
+
+    seen_ids: set[str] = set()
+    extracted_cache: dict[Path, dict[str, bool]] = {}
+
+    for idx, entry in enumerate(protocols):
+        if not isinstance(entry, dict):
+            violations.append(
+                MappingViolation(
+                    protocol_id=f"INDEX-{idx}",
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: entrada em 'protocols' deve ser um objeto JSON.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        protocol_id = entry.get("protocol_id")
+        if not _is_non_empty_str(protocol_id):
+            violations.append(
+                MappingViolation(
+                    protocol_id=f"INDEX-{idx}",
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: 'protocol_id' ausente ou inválido.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if protocol_id in seen_ids:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_DUPLICATE_PROTOCOL,
+                    message=f"FAIL_CLOSED: protocol_id duplicado '{protocol_id}'.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+        seen_ids.add(protocol_id)
+
+        status = entry.get("status")
+        if status not in ALLOWED_MANIFEST_STATUSES:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message=(
+                        f"FAIL_CLOSED: status inválido {status!r}; "
+                        f"esperado um de {sorted(ALLOWED_MANIFEST_STATUSES)}."
+                    ),
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        cargo_test = entry.get("cargo_test")
+        if status == "NOT_RUN":
+            if cargo_test is not None:
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_SCHEMA_VIOLATION,
+                        message="FAIL_CLOSED: protocolo NOT_RUN deve ter cargo_test = null.",
+                        file=manifest_rel,
+                    )
+                )
+            continue
+
+        if not isinstance(cargo_test, dict):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: protocolo MAPPED exige objeto 'cargo_test'.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        package = cargo_test.get("package")
+        test_target = cargo_test.get("test_target")
+        source_file = cargo_test.get("source_file")
+        test_functions = cargo_test.get("test_functions")
+        requires_ignored = cargo_test.get("requires_ignored")
+        external_deps = cargo_test.get("external_dependencies")
+
+        if not _is_non_empty_str(package) or not _is_non_empty_str(test_target):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: 'package' e 'test_target' devem ser strings não vazias.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if not isinstance(requires_ignored, bool):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: 'requires_ignored' deve ser booleano.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if not isinstance(external_deps, list) or not all(
+            _is_non_empty_str(dep) for dep in external_deps
+        ):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: 'external_dependencies' deve ser lista de strings.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if (
+            not isinstance(test_functions, list)
+            or not test_functions
+            or not all(_is_non_empty_str(fn) for fn in test_functions)
+        ):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: 'test_functions' deve ser lista não vazia de nomes.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if not _is_non_empty_str(source_file):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: 'source_file' deve ser caminho relativo não vazio.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        resolved_source = _resolve_safe_repo_path(resolved_root, source_file)
+        if resolved_source is None:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_PATH_TRAVERSAL,
+                    message=(
+                        f"FAIL_CLOSED: caminho inseguro ou fora do repositório: '{source_file}'."
+                    ),
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if not resolved_source.is_file():
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_MAPPED_FILE_MISSING,
+                    message=(
+                        f"FAIL_CLOSED: arquivo de teste Rust mapeado ausente: '{source_file}'."
+                    ),
+                    file=source_file,
+                )
+            )
+            continue
+
+        if resolved_source not in extracted_cache:
+            extracted_cache[resolved_source] = extract_rust_tests(
+                resolved_source.read_text(encoding="utf-8")
+            )
+        discovered_tests = extracted_cache[resolved_source]
+
+        any_ignored = False
+        for fn_name in test_functions:
+            if fn_name not in discovered_tests:
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_MAPPED_TEST_MISSING,
+                        message=(
+                            f"FAIL_CLOSED: função de teste Rust mapeada '{fn_name}' "
+                            f"não encontrada com #[test]/#[tokio::test] em '{source_file}'."
+                        ),
+                        file=source_file,
+                    )
+                )
+            elif discovered_tests[fn_name]:
+                any_ignored = True
+
+        if not any(
+            v.protocol_id == protocol_id and v.code == ERR_MAPPED_TEST_MISSING for v in violations
+        ):
+            if any_ignored != requires_ignored:
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_IGNORED_MISMATCH,
+                        message=(
+                            f"FAIL_CLOSED: divergência de #[ignore] em '{source_file}': "
+                            f"manifesto declara requires_ignored={requires_ignored}, "
+                            f"mas código Rust possui ignore={any_ignored}."
+                        ),
+                        file=source_file,
+                    )
+                )
+
+    expected_set = set(EXPECTED_PROTOCOL_IDS)
+    if seen_ids != expected_set:
+        missing = sorted(expected_set - seen_ids)
+        unexpected = sorted(seen_ids - expected_set)
+        violations.append(
+            MappingViolation(
+                protocol_id="MANIFEST",
+                code=ERR_PROTOCOL_SET_MISMATCH,
+                message=(
+                    f"FAIL_CLOSED: conjunto de protocolos divergente de DB-T01..DB-T32 "
+                    f"(ausentes={missing}, inesperados={unexpected})."
+                ),
+                file=manifest_rel,
+            )
+        )
+
+    return doc, digest, violations
+
+
+def build_cargo_test_command(
+    package: str,
+    test_target: str,
+    test_function: str,
+    *,
+    include_ignored: bool = False,
+) -> list[str]:
+    """Monta a linha de comando canônica `cargo test` para uma função mapeada."""
+    cmd = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        package,
+        "--test",
+        test_target,
+        "--",
+        "--exact",
+        test_function,
+    ]
+    if include_ignored:
+        cmd.append("--ignored")
+    return cmd
+
+
+def parse_cargo_test_function_outcome(
+    stdout: str,
+    stderr: str,
+    test_function: str,
+) -> str:
+    """Interpreta o veredito de uma função específica na saída do `cargo test`."""
+    pattern = re.compile(
+        rf"^test\s+(?:[A-Za-z0-9_]+::)*{re.escape(test_function)}\s+\.\.\.\s+(ok|FAILED|ignored)\b",
+        re.MULTILINE,
+    )
+    combined = f"{stdout}\n{stderr}"
+    match = pattern.search(combined)
+    if not match:
+        return "MISSING"
+    token = match.group(1)
+    if token == "ok":
+        return "PASSED"
+    if token == "ignored":
+        return "IGNORED"
+    return "FAILED"
+
+
+def collect_results(
+    repo_root: Path,
+    *,
+    manifest_path: Path | None = None,
+    run_cargo: bool = False,
+    include_ignored: bool = False,
+    selected_protocols: Sequence[str] | None = None,
+    runner: CommandRunner = _default_command_runner,
+) -> dict[str, Any]:
+    """Valida o manifesto e agrega resultados dos protocolos DB-T01..DB-T32."""
+    resolved_root = repo_root.resolve()
+    resolved_manifest = (
+        manifest_path.resolve()
+        if manifest_path is not None
+        else (resolved_root / DEFAULT_MANIFEST_REL).resolve()
+    )
+    try:
+        manifest_rel = resolved_manifest.relative_to(resolved_root).as_posix()
+    except ValueError:
+        manifest_rel = str(resolved_manifest)
+
+    doc, digest, violations = validate_manifest(resolved_root, resolved_manifest)
+    selected_set = set(selected_protocols) if selected_protocols else None
+
+    if violations or doc is None:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "manifest_path": manifest_rel,
+            "manifest_sha256": digest,
+            "mode": "execute" if run_cargo else "validate-only",
+            "include_ignored": include_ignored,
+            "status": "FAIL",
+            "summary": {
+                "total_protocols": EXPECTED_TOTAL_PROTOCOLS,
+                "mapped_protocols": 0,
+                "unmapped_protocols": EXPECTED_TOTAL_PROTOCOLS,
+                "passed_protocols": 0,
+                "failed_protocols": 0,
+                "ignored_protocols": 0,
+                "not_run_protocols": EXPECTED_TOTAL_PROTOCOLS,
+                "mapped_coverage": 0.0,
+                "failure_injection_coverage": 0.0,
+            },
+            "violations": [asdict(v) for v in violations],
+            "protocols": [],
+        }
+
+    protocol_results: list[dict[str, Any]] = []
+    mapped_count = 0
+    unmapped_count = 0
+    passed_count = 0
+    failed_count = 0
+    ignored_count = 0
+    not_run_count = 0
+
+    for entry in doc["protocols"]:
+        protocol_id = entry["protocol_id"]
+        manifest_status = entry["status"]
+
+        if manifest_status == "NOT_RUN":
+            unmapped_count += 1
+            not_run_count += 1
+            protocol_results.append(
+                {
+                    "protocol_id": protocol_id,
+                    "manifest_status": "NOT_RUN",
+                    "execution_status": "NOT_RUN",
+                    "phase": entry.get("phase", "subsequent"),
+                    "reason": entry.get("reason", "Protocolo reservado para fases subsequentes."),
+                    "tests": [],
+                }
+            )
+            continue
+
+        mapped_count += 1
+        cargo_cfg = entry["cargo_test"]
+        package = cargo_cfg["package"]
+        test_target = cargo_cfg["test_target"]
+        source_file = cargo_cfg["source_file"]
+        test_functions: list[str] = list(cargo_cfg["test_functions"])
+        requires_ignored: bool = bool(cargo_cfg["requires_ignored"])
+        external_deps: list[str] = list(cargo_cfg["external_dependencies"])
+
+        if not run_cargo or (selected_set is not None and protocol_id not in selected_set):
+            not_run_count += 1
+            protocol_results.append(
+                {
+                    "protocol_id": protocol_id,
+                    "manifest_status": "MAPPED",
+                    "execution_status": "NOT_RUN",
+                    "package": package,
+                    "test_target": test_target,
+                    "source_file": source_file,
+                    "requires_ignored": requires_ignored,
+                    "external_dependencies": external_deps,
+                    "tests": [
+                        {
+                            "name": fn_name,
+                            "status": "NOT_RUN",
+                            "command": build_cargo_test_command(
+                                package,
+                                test_target,
+                                fn_name,
+                                include_ignored=requires_ignored,
+                            ),
+                        }
+                        for fn_name in test_functions
+                    ],
+                }
+            )
+            continue
+
+        if requires_ignored and not include_ignored:
+            ignored_count += 1
+            protocol_results.append(
+                {
+                    "protocol_id": protocol_id,
+                    "manifest_status": "MAPPED",
+                    "execution_status": "IGNORED",
+                    "package": package,
+                    "test_target": test_target,
+                    "source_file": source_file,
+                    "requires_ignored": True,
+                    "external_dependencies": external_deps,
+                    "reason": (
+                        "Teste marcado com #[ignore] (depende de "
+                        f"{', '.join(external_deps) or 'serviços externos'}); "
+                        "use --include-ignored quando a infraestrutura estiver disponível."
+                    ),
+                    "tests": [
+                        {
+                            "name": fn_name,
+                            "status": "IGNORED",
+                            "command": build_cargo_test_command(
+                                package,
+                                test_target,
+                                fn_name,
+                                include_ignored=True,
+                            ),
+                        }
+                        for fn_name in test_functions
+                    ],
+                }
+            )
+            continue
+
+        fn_results: list[dict[str, Any]] = []
+        protocol_failed = False
+        for fn_name in test_functions:
+            cmd = build_cargo_test_command(
+                package,
+                test_target,
+                fn_name,
+                include_ignored=requires_ignored and include_ignored,
+            )
+            cmd_res = runner(cmd, resolved_root)
+            parsed = parse_cargo_test_function_outcome(cmd_res.stdout, cmd_res.stderr, fn_name)
+            if cmd_res.returncode != 0 or parsed != "PASSED":
+                protocol_failed = True
+                if parsed == "MISSING":
+                    failure_reason = (
+                        "FAIL_CLOSED: teste mapeado não apareceu na saída do cargo test "
+                        "(0 executados ou teste removido/renomeado)."
+                    )
+                elif parsed == "IGNORED":
+                    failure_reason = (
+                        "FAIL_CLOSED: teste permaneceu ignored mesmo com execução solicitada."
+                    )
+                else:
+                    failure_reason = f"FAIL_CLOSED: cargo test falhou (rc={cmd_res.returncode})."
+                fn_results.append(
+                    {
+                        "name": fn_name,
+                        "status": "FAILED",
+                        "returncode": cmd_res.returncode,
+                        "command": cmd,
+                        "reason": failure_reason,
+                    }
+                )
+            else:
+                fn_results.append(
+                    {
+                        "name": fn_name,
+                        "status": "PASSED",
+                        "returncode": cmd_res.returncode,
+                        "command": cmd,
+                    }
+                )
+
+        if protocol_failed:
+            failed_count += 1
+            exec_status = "FAILED"
+        else:
+            passed_count += 1
+            exec_status = "PASSED"
+
+        protocol_results.append(
+            {
+                "protocol_id": protocol_id,
+                "manifest_status": "MAPPED",
+                "execution_status": exec_status,
+                "package": package,
+                "test_target": test_target,
+                "source_file": source_file,
+                "requires_ignored": requires_ignored,
+                "external_dependencies": external_deps,
+                "tests": fn_results,
+            }
+        )
+
+    total = EXPECTED_TOTAL_PROTOCOLS
+    mapped_coverage = round(mapped_count / total, 6)
+    failure_injection_coverage = round(passed_count / total, 6)
+    overall_status = "PASS" if failed_count == 0 else "FAIL"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "manifest_path": manifest_rel,
+        "manifest_sha256": digest,
+        "mode": "execute" if run_cargo else "validate-only",
+        "include_ignored": include_ignored,
+        "status": overall_status,
+        "summary": {
+            "total_protocols": total,
+            "mapped_protocols": mapped_count,
+            "unmapped_protocols": unmapped_count,
+            "passed_protocols": passed_count,
+            "failed_protocols": failed_count,
+            "ignored_protocols": ignored_count,
+            "not_run_protocols": not_run_count,
+            "mapped_coverage": mapped_coverage,
+            "failure_injection_coverage": failure_injection_coverage,
+        },
+        "violations": [],
+        "protocols": protocol_results,
+    }
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Valida o manifesto DB-T -> cargo test e agrega resultados dos testes "
+            "Rust mapeados para DB-T03, DB-T13, DB-T23 e DB-T29."
+        )
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=ROOT,
+        help="Diretório raiz do repositório (padrão: raiz de arkhe-chain).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help=f"Caminho para o manifesto JSON (padrão: <repo-root>/{DEFAULT_MANIFEST_REL}).",
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Valida apenas o manifesto e a existência dos testes Rust sem executar cargo test.",
+    )
+    parser.add_argument(
+        "--include-ignored",
+        action="store_true",
+        help="Executa também testes mapeados com #[ignore] (ex.: DB-T29 com Postgres/Kafka).",
+    )
+    parser.add_argument(
+        "--protocol",
+        action="append",
+        dest="protocols",
+        default=None,
+        help="Filtra a execução para um ou mais IDs DB-T específicos (pode ser repetido).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Grava o relatório JSON agregado no caminho informado.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="emit_json",
+        help="Imprime o relatório JSON completo em stdout.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    report = collect_results(
+        args.repo_root,
+        manifest_path=args.manifest,
+        run_cargo=not args.validate_only,
+        include_ignored=args.include_ignored,
+        selected_protocols=args.protocols,
+    )
+
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    if args.emit_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        summary = report["summary"]
+        for violation in report["violations"]:
+            v = MappingViolation(
+                protocol_id=violation["protocol_id"],
+                code=violation["code"],
+                message=violation["message"],
+                file=violation["file"],
+            )
+            print(v.format_annotation(), file=sys.stderr)
+        print(
+            f"[rust-db-t-aggregator] status={report['status']} mode={report['mode']} "
+            f"mapped={summary['mapped_protocols']}/{summary['total_protocols']} "
+            f"passed={summary['passed_protocols']} failed={summary['failed_protocols']} "
+            f"ignored={summary['ignored_protocols']} not_run={summary['not_run_protocols']} "
+            f"mapped_coverage={summary['mapped_coverage'] * 100:.1f}% "
+            f"failure_injection_coverage={summary['failure_injection_coverage'] * 100:.2f}%"
+        )
+
+    return 0 if report["status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

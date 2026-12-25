@@ -33,7 +33,7 @@ use arkhe_runtime::{
         ExecAdapterCapabilityExecutor, ExternalProviderReceipt, ExternalProviderRequest,
         FileDurableDispatchOutbox, HttpExternalProviderClient, HttpExternalProviderConfig,
         HttpProviderEndpointConfig, OutboxReconciliationSource, OutboxStorageFormat,
-        OutboxWalCompactionConfig,
+        OutboxWalCompactionConfig, OutboxWalFaultHook, OutboxWalFaultPoint,
     },
     http_auth::{FencingEpochGuard, JtiReplayCache},
     policy::RuntimePolicyResolver,
@@ -1356,4 +1356,479 @@ async fn fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commi
         .await
         .unwrap();
     assert_eq!(next_epoch_resp.status(), StatusCode::OK);
+}
+
+struct FailingReconciliationSource {
+    error_message: String,
+}
+
+#[async_trait]
+impl PostCrashReconciliationSource for FailingReconciliationSource {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        Err(self.error_message.clone())
+    }
+}
+
+async fn probe_readyz_with_source(
+    source: Arc<dyn PostCrashReconciliationSource>,
+) -> (StatusCode, Value) {
+    let health = Arc::new(
+        HealthRegistry::new("arkhe-runtime")
+            .with_check(SyncHealthCheck::new("evidence_store", || true)),
+    );
+    let barrier = Arc::new(PostCrashReconciliationBarrier::new(source));
+    let gate = Arc::new(RuntimeReadinessGate::new(health, barrier));
+    let router = health_and_readyz_router(gate);
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    (status, body)
+}
+
+fn single_shot_fault_hook(
+    target: OutboxWalFaultPoint,
+    reason: &'static str,
+) -> (OutboxWalFaultHook, Arc<Mutex<Vec<OutboxWalFaultPoint>>>) {
+    let triggered = Arc::new(Mutex::new(Vec::new()));
+    let triggered_clone = Arc::clone(&triggered);
+    let hook: OutboxWalFaultHook = Arc::new(move |point| {
+        if point == target {
+            let mut guard = triggered_clone.lock().unwrap();
+            if guard.is_empty() {
+                guard.push(point);
+                return Err(reason.to_owned());
+            }
+        }
+        Ok(())
+    });
+    (hook, triggered)
+}
+
+#[tokio::test]
+async fn test_outbox_crash_mid_recovery_keeps_readyz_blocked_and_converges() {
+    let outbox_path = temp_outbox_path("crash-mid-recovery");
+    let token = "host-provider-secret-token-crash-06";
+    let low_compaction = OutboxWalCompactionConfig {
+        min_obsolete_records: 2,
+    };
+
+    // 1. Fase A: crash determinístico no meio da escrita da compactação (CompactionMidWrite).
+    let (mid_write_hook, mid_write_hits) = single_shot_fault_hook(
+        OutboxWalFaultPoint::CompactionMidWrite { records_written: 1 },
+        "crash simulado no meio da compactação do WAL",
+    );
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
+            &outbox_path,
+            low_compaction,
+            Some(mid_write_hook),
+        )
+        .expect("abertura inicial do outbox WAL deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, calls, server_handle) =
+        spawn_mock_provider(token, behavior.clone(), outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+        .with_provider(client.clone())
+        .with_outbox(outbox.clone());
+
+    let intent_1 = local_intent("crash-alice", b"req-crash-commit-1");
+    let key_1 = deterministic_idempotency_key(&intent_1);
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve confirmar Commit");
+
+    // intent_2 falha com HTTP 500 e aciona compactação (obsolete_records == 2),
+    // disparando CompactionMidWrite após o append já ter sido persistido em disco.
+    *behavior.lock().unwrap() = ProviderBehavior::FailHttp500;
+    let intent_2 = local_intent("crash-bob", b"req-crash-pending-2");
+    let key_2 = deterministic_idempotency_key(&intent_2);
+    let mid_write_err = executor
+        .execute(&intent_2)
+        .await
+        .expect_err("CompactionMidWrite deve falhar fechado durante compactação");
+    assert!(
+        mid_write_err.contains("CompactionMidWrite"),
+        "erro deve registrar o ponto CompactionMidWrite, obtido: {mid_write_err}"
+    );
+    assert_eq!(
+        *mid_write_hits.lock().unwrap(),
+        vec![OutboxWalFaultPoint::CompactionMidWrite { records_written: 1 }]
+    );
+
+    // Simula queda abrupta do processo e reabertura limpa do WAL.
+    drop(executor);
+    drop(outbox);
+
+    let wal_bytes_after_mid_write = fs::read(&outbox_path).unwrap();
+    let reopened_after_mid_write = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path)
+            .expect("WAL principal deve permanecer íntegro após crash em CompactionMidWrite"),
+    );
+    assert_eq!(
+        reopened_after_mid_write
+            .get_entry(&key_1)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        EffectLedgerState::Commit
+    );
+    assert_eq!(
+        reopened_after_mid_write
+            .get_entry(&key_2)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        EffectLedgerState::ReconciliationRequired
+    );
+
+    // Passividade de /readyz (Nível 3): deve permanecer 503 sem mutar o WAL em disco.
+    let (status_mid_write, body_mid_write) = probe_readyz(reopened_after_mid_write.clone()).await;
+    assert_eq!(status_mid_write, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_mid_write["ready"], json!(false));
+    assert_eq!(
+        body_mid_write["reconciliation_barrier"]["pending_reconciliation_count"],
+        json!(1)
+    );
+    assert_eq!(
+        body_mid_write["reconciliation_barrier"]["state_code"],
+        json!(DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED)
+    );
+    assert_eq!(
+        fs::read(&outbox_path).unwrap(),
+        wal_bytes_after_mid_write,
+        "sonda /readyz deve ser estritamente passiva e não mutar o WAL"
+    );
+    drop(reopened_after_mid_write);
+
+    // 2. Fase B: crash determinístico imediatamente antes do rename atômico (CompactionBeforeRename).
+    let (before_rename_hook, before_rename_hits) = single_shot_fault_hook(
+        OutboxWalFaultPoint::CompactionBeforeRename,
+        "crash simulado imediatamente antes do rename atômico do WAL",
+    );
+    let outbox_before_rename = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
+            &outbox_path,
+            low_compaction,
+            Some(before_rename_hook),
+        )
+        .expect("reabertura com hook CompactionBeforeRename deve suceder"),
+    );
+    *behavior.lock().unwrap() = ProviderBehavior::Accept;
+    let exec_before_rename = ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+        .with_provider(client.clone())
+        .with_outbox(outbox_before_rename.clone());
+
+    let calls_before_intent_3 = calls.lock().unwrap().len();
+    let intent_3 = local_intent("crash-carol", b"req-crash-before-rename-3");
+    let key_3 = deterministic_idempotency_key(&intent_3);
+    let before_rename_err = exec_before_rename
+        .execute(&intent_3)
+        .await
+        .expect_err("CompactionBeforeRename deve falhar fechado antes do rename");
+    assert!(
+        before_rename_err.contains("CompactionBeforeRename"),
+        "erro deve registrar CompactionBeforeRename, obtido: {before_rename_err}"
+    );
+    assert_eq!(
+        *before_rename_hits.lock().unwrap(),
+        vec![OutboxWalFaultPoint::CompactionBeforeRename]
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        calls_before_intent_3,
+        "falha durante begin_execute não pode disparar chamada HTTP externa"
+    );
+
+    drop(exec_before_rename);
+    drop(outbox_before_rename);
+
+    let reopened_after_before_rename = Arc::new(
+        FileDurableDispatchOutbox::open(&outbox_path)
+            .expect("WAL deve reabrir após crash em CompactionBeforeRename"),
+    );
+    assert_eq!(
+        reopened_after_before_rename
+            .get_entry(&key_3)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        EffectLedgerState::Execute
+    );
+    let (status_before_rename, body_before_rename) =
+        probe_readyz(reopened_after_before_rename.clone()).await;
+    assert_eq!(status_before_rename, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_before_rename["reconciliation_barrier"]["pending_reconciliation_count"],
+        json!(2)
+    );
+    drop(reopened_after_before_rename);
+
+    // 3. Fase C: crash determinístico imediatamente após o rename atômico (CompactionAfterRename).
+    let (after_rename_hook, after_rename_hits) = single_shot_fault_hook(
+        OutboxWalFaultPoint::CompactionAfterRename,
+        "crash simulado imediatamente após rename atômico do WAL",
+    );
+    let outbox_after_rename = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
+            &outbox_path,
+            low_compaction,
+            Some(after_rename_hook),
+        )
+        .expect("reabertura com hook CompactionAfterRename deve suceder"),
+    );
+    let after_rename_err = outbox_after_rename
+        .mark_compensated(&key_3, "compensado após crash pré-rename sem envio externo")
+        .await
+        .expect_err("CompactionAfterRename deve falhar fechado após o rename");
+    assert!(
+        matches!(after_rename_err, DispatchOutboxError::Storage(ref msg) if msg.contains("CompactionAfterRename")),
+        "esperado DispatchOutboxError::Storage com CompactionAfterRename, obtido: {after_rename_err:?}"
+    );
+    assert_eq!(
+        *after_rename_hits.lock().unwrap(),
+        vec![OutboxWalFaultPoint::CompactionAfterRename]
+    );
+    drop(outbox_after_rename);
+
+    // Como o rename atômico já foi concluído, o WAL reaberto deve estar compactado e convergente.
+    let loaded_after_rename =
+        load_outbox_file(&outbox_path).expect("WAL compactado pós-rename deve carregar");
+    assert_eq!(
+        loaded_after_rename.format,
+        OutboxStorageFormat::AppendOnlyWal
+    );
+    assert_eq!(loaded_after_rename.entries.len(), 3);
+    assert_eq!(loaded_after_rename.wal_record_count, 3);
+    assert_eq!(loaded_after_rename.obsolete_records, 0);
+    assert_eq!(
+        loaded_after_rename.entries[&key_1].state,
+        EffectLedgerState::Commit
+    );
+    assert_eq!(
+        loaded_after_rename.entries[&key_2].state,
+        EffectLedgerState::ReconciliationRequired
+    );
+    assert_eq!(
+        loaded_after_rename.entries[&key_3].state,
+        EffectLedgerState::Compensate
+    );
+
+    // 4. Fase D: crash determinístico durante recovery (RecoveryAfterRecord e RecoveryBeforeReady).
+    let wal_bytes_before_recovery_faults = fs::read(&outbox_path).unwrap();
+    let (recovery_record_hook, recovery_record_hits) = single_shot_fault_hook(
+        OutboxWalFaultPoint::RecoveryAfterRecord { record_index: 2 },
+        "crash simulado no meio do replay de recovery do WAL",
+    );
+    let recovery_record_err = FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
+        &outbox_path,
+        low_compaction,
+        Some(recovery_record_hook),
+    )
+    .expect_err("crash em RecoveryAfterRecord deve falhar fechado na abertura");
+    assert!(
+        matches!(recovery_record_err, DispatchOutboxError::Storage(ref msg) if msg.contains("RecoveryAfterRecord")),
+        "esperado DispatchOutboxError::Storage com RecoveryAfterRecord, obtido: {recovery_record_err:?}"
+    );
+    assert_eq!(
+        *recovery_record_hits.lock().unwrap(),
+        vec![OutboxWalFaultPoint::RecoveryAfterRecord { record_index: 2 }]
+    );
+
+    // Falha de recovery exposta à barreira /readyz deve manter 503 Unavailable fail-closed.
+    let (status_recovery_fail, body_recovery_fail) =
+        probe_readyz_with_source(Arc::new(FailingReconciliationSource {
+            error_message: recovery_record_err.to_string(),
+        }))
+        .await;
+    assert_eq!(status_recovery_fail, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_recovery_fail["ready"], json!(false));
+    assert_eq!(
+        body_recovery_fail["components"][POST_CRASH_RECONCILIATION_COMPONENT],
+        json!("unavailable")
+    );
+    assert_eq!(
+        body_recovery_fail["reconciliation_barrier"]["state_code"],
+        json!(DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED)
+    );
+
+    let (recovery_ready_hook, recovery_ready_hits) = single_shot_fault_hook(
+        OutboxWalFaultPoint::RecoveryBeforeReady,
+        "crash simulado ao finalizar recovery do WAL",
+    );
+    let recovery_ready_err = FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
+        &outbox_path,
+        low_compaction,
+        Some(recovery_ready_hook),
+    )
+    .expect_err("crash em RecoveryBeforeReady deve falhar fechado na abertura");
+    assert!(
+        matches!(recovery_ready_err, DispatchOutboxError::Storage(ref msg) if msg.contains("RecoveryBeforeReady")),
+        "esperado DispatchOutboxError::Storage com RecoveryBeforeReady, obtido: {recovery_ready_err:?}"
+    );
+    assert_eq!(
+        *recovery_ready_hits.lock().unwrap(),
+        vec![OutboxWalFaultPoint::RecoveryBeforeReady]
+    );
+    assert_eq!(
+        fs::read(&outbox_path).unwrap(),
+        wal_bytes_before_recovery_faults,
+        "falhas de recovery não podem mutar o WAL em disco"
+    );
+
+    // 5. Fase E: truncamento parcial mid-record (fail-closed consistente em reaberturas repetidas).
+    let truncated_mid_record =
+        &wal_bytes_before_recovery_faults[..wal_bytes_before_recovery_faults.len() - 25];
+    fs::write(&outbox_path, truncated_mid_record).unwrap();
+    for _ in 0..3 {
+        let err = FileDurableDispatchOutbox::open(&outbox_path)
+            .expect_err("WAL truncado no meio de um registro deve falhar fechado");
+        assert!(
+            matches!(err, DispatchOutboxError::Storage(_)),
+            "esperado DispatchOutboxError::Storage para WAL truncado, obtido: {err:?}"
+        );
+    }
+    assert_eq!(fs::read(&outbox_path).unwrap(), truncated_mid_record);
+
+    // 6. Fase F: truncamento parcial em fronteira de registro (perda da linha Commit final,
+    //    preservando entrada em Execute) + reabertura repetida verificando convergência lógica
+    //    (Nível 1) e passividade da barreira /readyz (Nível 3).
+    fs::write(&outbox_path, &wal_bytes_before_recovery_faults).unwrap();
+    let outbox_no_compact = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(
+            &outbox_path,
+            OutboxWalCompactionConfig {
+                min_obsolete_records: 64,
+            },
+        )
+        .expect("reabertura do WAL íntegro deve suceder"),
+    );
+    let exec_no_compact = ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+        .with_provider(client.clone())
+        .with_outbox(outbox_no_compact.clone());
+    let intent_4 = local_intent("crash-dave", b"req-crash-trunc-boundary-4");
+    let key_4 = deterministic_idempotency_key(&intent_4);
+    exec_no_compact
+        .execute(&intent_4)
+        .await
+        .expect("intent_4 deve confirmar Commit antes do truncamento em fronteira");
+    drop(exec_no_compact);
+    drop(outbox_no_compact);
+
+    let full_wal_text = fs::read_to_string(&outbox_path).unwrap();
+    let wal_lines: Vec<&str> = full_wal_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        wal_lines.len(),
+        5,
+        "esperadas 3 linhas compactadas + Execute e Commit de intent_4"
+    );
+    let mut prefix_wal = wal_lines[..4].join("\n");
+    prefix_wal.push('\n');
+    fs::write(&outbox_path, &prefix_wal).unwrap();
+
+    let expected_snapshot =
+        load_outbox_file(&outbox_path).expect("prefixo válido do WAL deve recarregar");
+    assert_eq!(expected_snapshot.entries.len(), 4);
+    assert_eq!(
+        expected_snapshot.entries[&key_4].state,
+        EffectLedgerState::Execute
+    );
+
+    // Reabertura repetida (5 ciclos) deve convergir logicamente ao mesmo mapa de entradas
+    // e manter /readyz passivamente bloqueado em 503 Service Unavailable.
+    for _ in 0..5 {
+        let loaded = load_outbox_file(&outbox_path).expect("reabertura repetida deve suceder");
+        assert_eq!(
+            loaded.entries, expected_snapshot.entries,
+            "convergência lógica (Nível 1) violada entre reaberturas repetidas"
+        );
+        let reopened = Arc::new(FileDurableDispatchOutbox::open(&outbox_path).unwrap());
+        let (status, body) = probe_readyz(reopened.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], json!(false));
+        assert_eq!(
+            body["reconciliation_barrier"]["pending_reconciliation_count"],
+            json!(2)
+        );
+        assert_eq!(
+            body["reconciliation_barrier"]["state_code"],
+            json!(DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED)
+        );
+        assert_eq!(
+            fs::read_to_string(&outbox_path).unwrap(),
+            prefix_wal,
+            "reabertura repetida e /readyz não podem mutar o WAL em disco"
+        );
+        drop(reopened);
+    }
+
+    // Reenvio de intent_4 (preso em Execute após truncamento parcial) deve ser bloqueado
+    // fail-closed com 0 chamadas HTTP extras.
+    let reopened_final = Arc::new(FileDurableDispatchOutbox::open(&outbox_path).unwrap());
+    let restarted_executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(reopened_final.clone());
+    let calls_before_retry = calls.lock().unwrap().len();
+    let retry_err = restarted_executor
+        .execute(&intent_4)
+        .await
+        .expect_err("reenvio de entrada presa em Execute após truncamento deve falhar fechado");
+    assert!(
+        retry_err.contains(DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED),
+        "erro deve citar DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED, obtido: {retry_err}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        calls_before_retry,
+        "reenvio bloqueado não pode disparar nova chamada HTTP"
+    );
+
+    // 7. Após reconciliação explícita de todas as pendências (key_2 e key_4), /readyz libera 200 OK.
+    for (pending_key, rcpt_id) in [(&key_2, "rcpt-reconciled-2"), (&key_4, "rcpt-reconciled-4")] {
+        let receipt = ExternalProviderReceipt {
+            provider_id: "mock-draft-provider".into(),
+            receipt_id: rcpt_id.into(),
+            status: Some("reconciled".into()),
+            raw: json!({"reconciled_after_crash": true}),
+        };
+        reopened_final
+            .mark_committed(pending_key, &receipt)
+            .await
+            .expect("reconciliação pós-crash para Commit deve suceder");
+    }
+    drop(restarted_executor);
+    drop(reopened_final);
+
+    let reconciled_reopened = Arc::new(FileDurableDispatchOutbox::open(&outbox_path).unwrap());
+    let (status_ready, body_ready) = probe_readyz(reconciled_reopened).await;
+    assert_eq!(status_ready, StatusCode::OK);
+    assert_eq!(body_ready["ready"], json!(true));
+    assert_eq!(
+        body_ready["reconciliation_barrier"]["pending_reconciliation_count"],
+        json!(0)
+    );
+    assert!(body_ready["reconciliation_barrier"]["state_code"].is_null());
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
 }
