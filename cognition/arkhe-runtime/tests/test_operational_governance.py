@@ -4747,10 +4747,9 @@ def test_issue_capability_token_l9_l10_enforces_cascade_revocation_sla_and_const
 
 def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict() -> None:
     """Teste consumidor fail-closed: AuthorityToken não-shadow vincula constitution_sha256 e phi_c_verdict no payload F0.1."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
     from arkhe_runtime.experiment_contract import jcs_canonical_bytes
     from arkhe_runtime.metacognition import graduated_response
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     _, authority_pub = generate_evaluator_keypair()
     l8_priv, l8_pub = generate_authority_keypair()
@@ -4882,4 +4881,3 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
                 now_unix_secs=float(NOW + 10),
                 require_non_shadow=True,
             )
-

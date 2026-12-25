@@ -534,4 +534,3 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
             human_escalation_budget=tracker,
             escalation_now_unix_ms=502_000,
         )
-

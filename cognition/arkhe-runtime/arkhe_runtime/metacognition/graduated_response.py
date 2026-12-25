@@ -32,6 +32,7 @@ from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
+NON_SHADOW_REQUIRED_PHI_C_VERDICT = "Pass"
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
@@ -49,16 +50,32 @@ def _is_strict_non_neg_int(value: Any) -> bool:
 
 
 def _require_transition_binding_digest(value: Any, field_name: str, *, token_id: str) -> str:
-    """Valida fail-closed um digest SHA-256 (64 hex minúsculos) de vínculo de decisão."""
+    """Valida fail-closed um digest SHA-256 (64 hex minúsculos não-nulo) de vínculo de decisão."""
     if value is None:
         raise AuthorityTokenError(
             f"authority_token_missing_transition_binding: {field_name} ausente em "
             f"token não-shadow '{token_id}'."
         )
-    if not isinstance(value, str) or not _is_hex_len(value, 64):
+    if not isinstance(value, str) or not _is_hex_len(value, 64) or value == "0" * 64:
         raise AuthorityTokenError(
             f"authority_token_invalid_transition_binding: {field_name} deve ser digest "
-            f"SHA-256 hex (64 chars minúsculos) em token '{token_id}'."
+            f"SHA-256 hex não-nulo (64 chars minúsculos) em token '{token_id}'."
+        )
+    return value
+
+
+def _require_phi_c_pass_verdict(value: Any, *, token_id: str) -> str:
+    """Valida fail-closed o veredito constitucional discreto `PhiCBoundaryVerdict.PASS` (`'Pass'`)."""
+    if value is None:
+        raise AuthorityTokenError(
+            f"authority_token_missing_transition_binding: phi_c_verdict ausente em "
+            f"token não-shadow '{token_id}'."
+        )
+    if not isinstance(value, str) or value != NON_SHADOW_REQUIRED_PHI_C_VERDICT:
+        raise AuthorityTokenError(
+            f"authority_token_invalid_transition_binding: phi_c_verdict deve ser "
+            f"'{NON_SHADOW_REQUIRED_PHI_C_VERDICT}' em token não-shadow '{token_id}', "
+            f"recebido {value!r}."
         )
     return value
 
@@ -492,9 +509,10 @@ class AuthorityToken:
       garantindo invariância `NFC == NFD` em chaves e strings do payload;
     - Tokens não-shadow (`shadow_only=False`) devem vincular criptograficamente no
       payload assinado os digests SHA-256 canônicos da decisão aprovada do
-      `AgiToAsiTransitionGate` e da evidência `AACA` (Seam S4/S5):
-      `transition_preconditions_digest`, `go_no_go_snapshot_digest` e
-      `aaca_receipt_ref_digest`, verificados em modo fail-closed por
+      `AgiToAsiTransitionGate`, da evidência `AACA` (Seam S4/S5) e da âncora
+      constitucional Camada 0 / Gap-1: `transition_preconditions_digest`,
+      `go_no_go_snapshot_digest`, `aaca_receipt_ref_digest`, `constitution_sha256`
+      e `phi_c_verdict` (`'Pass'`), verificados em modo fail-closed por
       `verify(require_non_shadow=True)`.
     """
 
@@ -533,6 +551,10 @@ class AuthorityToken:
             payload["go_no_go_snapshot_digest"] = self.go_no_go_snapshot_digest
         if self.aaca_receipt_ref_digest is not None:
             payload["aaca_receipt_ref_digest"] = self.aaca_receipt_ref_digest
+        if self.constitution_sha256 is not None:
+            payload["constitution_sha256"] = self.constitution_sha256
+        if self.phi_c_verdict is not None:
+            payload["phi_c_verdict"] = self.phi_c_verdict
         return payload
 
     def signing_bytes(self) -> bytes:
@@ -561,6 +583,45 @@ class AuthorityToken:
             raise AuthorityTokenError(
                 "authority_token_invalid: shadow_only deve ser booleano estrito."
             )
+        needs_transition_gate = (
+            not shadow_only or autonomy_stage is not None or requested_c2_level != 0
+        )
+        resolved_stage: Any | None = None
+        if needs_transition_gate:
+            from arkhe_runtime.operational_governance import (
+                AgiToAsiTransitionError,
+                AgiToAsiTransitionGate,
+                AutonomyStage,
+                PhiCBoundaryVerdict,
+            )
+
+            try:
+                resolved_stage = (
+                    AutonomyStage.ASI_0
+                    if autonomy_stage is None
+                    else AutonomyStage.parse(autonomy_stage)
+                )
+            except AgiToAsiTransitionError as exc:
+                raise AuthorityTokenError(
+                    f"authority_token_transition_gate_blocked:{exc.reason}: {exc}"
+                ) from exc
+            c2_requires_budget = (
+                isinstance(requested_c2_level, int)
+                and not isinstance(requested_c2_level, bool)
+                and requested_c2_level >= 2
+            )
+            if (
+                not shadow_only
+                and (resolved_stage.level >= AutonomyStage.ASI_2.level or c2_requires_budget)
+                and human_escalation_budget is None
+            ):
+                from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+                raise AuthorityTokenError(
+                    f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                    f"HumanEscalationBudget obrigatório para emissão não-shadow em estágio "
+                    f"{resolved_stage.value} (C2={requested_c2_level})."
+                )
         if human_escalation_budget is not None:
             from arkhe_runtime.fleet_quarantine import (
                 HUMAN_ESCALATION_INVALID_BUDGET_CODE,
@@ -606,19 +667,13 @@ class AuthorityToken:
         transition_preconditions_digest: str | None = None
         go_no_go_snapshot_digest: str | None = None
         aaca_receipt_ref_digest: str | None = None
-        if not shadow_only or autonomy_stage is not None or requested_c2_level != 0:
-            from arkhe_runtime.operational_governance import (
-                AgiToAsiTransitionError,
-                AgiToAsiTransitionGate,
-                AutonomyStage,
-            )
-
+        constitution_sha256: str | None = None
+        phi_c_verdict: str | None = None
+        if needs_transition_gate:
             try:
                 transition_decision = AgiToAsiTransitionGate().evaluate_authority_token_emission(
                     shadow_only=shadow_only,
-                    autonomy_stage=(
-                        AutonomyStage.ASI_0 if autonomy_stage is None else autonomy_stage
-                    ),
+                    autonomy_stage=resolved_stage,
                     requested_c2_level=requested_c2_level,
                     preconditions=transition_gate_preconditions,
                 )
@@ -650,6 +705,18 @@ class AuthorityToken:
                     "aaca_receipt_ref_digest",
                     token_id=token_id,
                 )
+                constitution_sha256 = _require_transition_binding_digest(
+                    transition_decision.constitution_sha256,
+                    "constitution_sha256",
+                    token_id=token_id,
+                )
+                raw_phi_c_verdict = transition_decision.phi_c_verdict
+                phi_c_verdict = _require_phi_c_pass_verdict(
+                    raw_phi_c_verdict.value
+                    if isinstance(raw_phi_c_verdict, PhiCBoundaryVerdict)
+                    else raw_phi_c_verdict,
+                    token_id=token_id,
+                )
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
         priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
         unsigned = cls(
@@ -666,6 +733,8 @@ class AuthorityToken:
             transition_preconditions_digest=transition_preconditions_digest,
             go_no_go_snapshot_digest=go_no_go_snapshot_digest,
             aaca_receipt_ref_digest=aaca_receipt_ref_digest,
+            constitution_sha256=constitution_sha256,
+            phi_c_verdict=phi_c_verdict,
         )
         sig_hex = priv.sign(unsigned.signing_bytes()).hex()
         return cls(
@@ -682,6 +751,8 @@ class AuthorityToken:
             transition_preconditions_digest=transition_preconditions_digest,
             go_no_go_snapshot_digest=go_no_go_snapshot_digest,
             aaca_receipt_ref_digest=aaca_receipt_ref_digest,
+            constitution_sha256=constitution_sha256,
+            phi_c_verdict=phi_c_verdict,
         )
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
@@ -808,6 +879,15 @@ class AuthorityToken:
             _require_transition_binding_digest(
                 self.aaca_receipt_ref_digest,
                 "aaca_receipt_ref_digest",
+                token_id=self.token_id,
+            )
+            _require_transition_binding_digest(
+                self.constitution_sha256,
+                "constitution_sha256",
+                token_id=self.token_id,
+            )
+            _require_phi_c_pass_verdict(
+                self.phi_c_verdict,
                 token_id=self.token_id,
             )
 
