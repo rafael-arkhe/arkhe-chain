@@ -1184,7 +1184,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         "B": 2,
         "C": 3,
         "D": 2,
-        "E": 2,
+        "E": 3,
         "F": 2,
         "G": 2,
         "H": 2,
@@ -2806,3 +2806,113 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     assert bundles_payload["aaca_epistemic_states"]["D4"] == [
         AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value
     ]
+
+
+def test_load_execution_receipts_file_rejects_non_finite_json_constants(tmp_path: Path) -> None:
+    """Consumidor F0.1: `load_execution_receipts_file` rejeita `NaN`, `Infinity` e `-Infinity` em modo fail-closed."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        load_execution_receipts_file,
+    )
+
+    for bad_constant in ("NaN", "Infinity", "-Infinity"):
+        bad_file = tmp_path / f"receipts_{bad_constant}.json"
+        bad_file.write_text(
+            f'[{{"suite_command": "pytest -q", "git_commit": "47293bdd1", '
+            f'"passed_tests": ["t1"], "failed_tests": [], '
+            f'"receipt_digest": "{("a" * 64)}", "extra_metric": {bad_constant}}}]',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_info:
+            load_execution_receipts_file(bad_file)
+        assert exc_info.value.reason == "invalid_patchwork_manifest_payload"
+
+
+def test_patchwork_audit_dim_e_level3_requires_valid_e1_e3_e4_receipts() -> None:
+    """Consumidor Dim E: promove Dim E para 3 somente com recibos SHA-256 válidos de E1/E3/E4 e rebaixa para 2 se omitido/adulterado."""
+    from dataclasses import replace
+
+    from arkhe_runtime.patchwork_audit import (
+        EXECUTION_RECEIPT_REQUIRED_TEST_IDS,
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        build_default_execution_receipts,
+        build_default_patchwork_scorecard_v2,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    default_receipts = build_default_execution_receipts()
+    assert len(default_receipts) >= 8
+    assert all(r.verify_digest() for r in default_receipts)
+
+    # (a) Com recibos canônicos válidos: Dim E == 3, E1/E2/E3/E4 em nível 3 com digest SHA-256,
+    # H1 vinculado ao teste de retomada cross-invocation, C2 == 0 e global_agi_validated is False.
+    scorecard = verify_patchwork_scorecard_gate(repo_root, execution_receipts=default_receipts)
+    assert scorecard.dimension_scores()["E"] == 3
+    for item_id in ("E1", "E2", "E3", "E4"):
+        assert scorecard.items[item_id].level == 3
+        assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items[item_id].evidence)
+
+    e3_test_names = {ref.test_name for ref in scorecard.items["E3"].evidence}
+    assert (
+        "test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed" in e3_test_names
+    )
+    h1_test_names = {ref.test_name for ref in scorecard.items["H1"].evidence}
+    assert (
+        "test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume" in h1_test_names
+    )
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.to_dict()["c2_score"] == 0
+    assert scorecard.global_agi_validated is False
+
+    # (b) Omitir o recibo de E1, E3 ou E4 rebaixa automaticamente o item e Dim E para nível 2 (fail-closed).
+    for item_id in ("E1", "E3", "E4"):
+        required_ids = set(EXECUTION_RECEIPT_REQUIRED_TEST_IDS[item_id])
+        receipts_without_item = tuple(
+            r for r in default_receipts if not required_ids.issubset(set(r.passed_tests))
+        )
+        assert len(receipts_without_item) == len(default_receipts) - 1
+        downgraded = build_default_patchwork_scorecard_v2(
+            repo_root=repo_root,
+            execution_receipts=receipts_without_item,
+        )
+        assert downgraded.items[item_id].level == 2
+        assert downgraded.dimension_scores()["E"] == 2
+        assert downgraded.items["C2"].level == 0
+        assert downgraded.global_agi_validated is False
+
+    # (c) Adulterar o recibo de E3 (omitindo o teste do PR #2238) rebaixa E3 e Dim E para nível 2.
+    e3_required = set(EXECUTION_RECEIPT_REQUIRED_TEST_IDS["E3"])
+    receipts_without_e3 = tuple(
+        r for r in default_receipts if not e3_required.issubset(set(r.passed_tests))
+    )
+    incomplete_e3_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        git_commit="47293bdd1",
+        passed_tests=tuple(
+            t
+            for t in EXECUTION_RECEIPT_REQUIRED_TEST_IDS["E3"]
+            if "test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed" not in t
+        ),
+        failed_tests=(),
+        multi_seed=True,
+        cross_domain=True,
+    )
+    downgraded_e3 = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=(*receipts_without_e3, incomplete_e3_receipt),
+    )
+    assert downgraded_e3.items["E3"].level == 2
+    assert downgraded_e3.dimension_scores()["E"] == 2
+
+    # (d) Adulterar o digest SHA-256 de qualquer recibo de E1/E3/E4 falha fechado.
+    for item_id in ("E1", "E3", "E4"):
+        required_ids = set(EXECUTION_RECEIPT_REQUIRED_TEST_IDS[item_id])
+        tampered_receipts = tuple(
+            replace(r, receipt_digest="0" * 64) if required_ids.issubset(set(r.passed_tests)) else r
+            for r in default_receipts
+        )
+        with pytest.raises(PatchworkAuditError) as exc_tampered:
+            verify_patchwork_scorecard_gate(repo_root, execution_receipts=tampered_receipts)
+        assert exc_tampered.value.reason == "missing_or_unverified_execution_receipt"

@@ -121,6 +121,34 @@ fn t5_real_http_distribution_and_provider_unavailable_without_fallback() {
     fs::remove_file(&log).unwrap();
     assert!(fetch_artifact(&url).is_err());
     assert!(!log.exists());
+
+    for blocked in [
+        "https://user:pass@example.com/a.json",
+        "https://user@example.com/a.json",
+        "https://:pass@example.com/a.json",
+        "https://169.254.169.254/a.json",
+        "https://metadata.google.internal/a.json",
+        "https://metadata.goog/a.json",
+        "https://0.0.0.0/a.json",
+        "https://[::]/a.json",
+        "https://[fe80::1]/a.json",
+        "https://[::ffff:169.254.169.254]/a.json",
+        "https://224.0.0.1/a.json",
+        "http://example.com/a.json",
+    ] {
+        let err = validate_artifact_url(blocked)
+            .expect_err(&format!("expected URL to be rejected: {blocked}"));
+        assert!(
+            !err.is_empty(),
+            "expected non-empty rejection reason for {blocked}"
+        );
+        let fetch_err = fetch_artifact(blocked)
+            .expect_err(&format!("expected fetch_artifact to reject: {blocked}"));
+        assert!(
+            !fetch_err.starts_with("provider unavailable"),
+            "expected fail-closed URL validation error before network egress for {blocked}, got: {fetch_err}"
+        );
+    }
 }
 #[test]
 fn t6_substitution_and_actual_unlisted_wasm_import_blocked() {

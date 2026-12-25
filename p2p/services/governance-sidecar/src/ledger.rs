@@ -1,9 +1,12 @@
 use crate::ledger_store::SqliteWalAuditLedgerStore;
 use arkhe_core::{hash_blake3, hash_domain, Digest32};
+use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::sync::watch;
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 const AUDIT_LEDGER_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER:v1";
 const AUDIT_CHECKPOINT_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER_CHECKPOINT:v1";
@@ -85,6 +88,146 @@ pub struct LedgerHeadSnapshot {
     pub latest_checkpoint: Option<CheckpointDigest>,
 }
 
+fn normalize_nfc(s: &str) -> Cow<'_, str> {
+    if is_nfc(s) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.nfc().collect())
+    }
+}
+
+fn write_canonical_json_string_nfc(s: &str, out: &mut Vec<u8>) {
+    let normalized = normalize_nfc(s);
+    out.push(b'"');
+    for ch in normalized.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{9}' => out.extend_from_slice(b"\\t"),
+            '\u{a}' => out.extend_from_slice(b"\\n"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
+            '\u{d}' => out.extend_from_slice(b"\\r"),
+            c if (c as u32) < 0x20 => {
+                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn write_canonical_json_number(
+    n: &serde_json::Number,
+    out: &mut Vec<u8>,
+) -> Result<(), LedgerError> {
+    if let Some(i) = n.as_i64() {
+        out.extend_from_slice(i.to_string().as_bytes());
+        return Ok(());
+    }
+    if let Some(u) = n.as_u64() {
+        out.extend_from_slice(u.to_string().as_bytes());
+        return Ok(());
+    }
+    let f = n.as_f64().ok_or_else(|| {
+        LedgerError::Serialization(serde_json::Error::custom(format!(
+            "FAIL_CLOSED: número JSON inválido no digest canônico do ledger: {n}"
+        )))
+    })?;
+    if !f.is_finite() {
+        return Err(LedgerError::Serialization(serde_json::Error::custom(
+            format!("FAIL_CLOSED: número não-finito ({f}) proibido no digest canônico do ledger"),
+        )));
+    }
+    if f == 0.0 {
+        out.push(b'0');
+        return Ok(());
+    }
+    if f.fract() == 0.0 && f.abs() < 1e21 {
+        out.extend_from_slice(format!("{f:.0}").as_bytes());
+        return Ok(());
+    }
+    let formatted = serde_json::to_string(&f)?;
+    out.extend_from_slice(formatted.as_bytes());
+    Ok(())
+}
+
+fn write_canonical_json_value_nfc(
+    value: &serde_json::Value,
+    out: &mut Vec<u8>,
+) -> Result<(), LedgerError> {
+    match value {
+        serde_json::Value::Null => {
+            out.extend_from_slice(b"null");
+            Ok(())
+        }
+        serde_json::Value::Bool(true) => {
+            out.extend_from_slice(b"true");
+            Ok(())
+        }
+        serde_json::Value::Bool(false) => {
+            out.extend_from_slice(b"false");
+            Ok(())
+        }
+        serde_json::Value::Number(n) => write_canonical_json_number(n, out),
+        serde_json::Value::String(s) => {
+            write_canonical_json_string_nfc(s, out);
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_value_nfc(item, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(Cow<'_, str>, &serde_json::Value)> =
+                Vec::with_capacity(map.len());
+            for (key, val) in map {
+                entries.push((normalize_nfc(key), val));
+            }
+            entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(LedgerError::Serialization(serde_json::Error::custom(
+                    "FAIL_CLOSED: chaves JSON duplicadas após normalização Unicode NFC",
+                )));
+            }
+            out.push(b'{');
+            for (idx, (key, val)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_string_nfc(key, out);
+                out.push(b':');
+                write_canonical_json_value_nfc(val, out)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+    }
+}
+
+/// Serializa um `serde_json::Value` em bytes canônicos `UTF-8 -> NFC -> RFC 8785 JCS`.
+pub(crate) fn canonical_json_bytes_nfc(value: &serde_json::Value) -> Result<Vec<u8>, LedgerError> {
+    let mut out = Vec::new();
+    write_canonical_json_value_nfc(value, &mut out)?;
+    Ok(out)
+}
+
+/// Calcula o hash BLAKE3 hexadecimal canônico (UTF-8 -> NFC -> RFC 8785 JCS) de um payload JSON.
+pub fn canonical_payload_hash_nfc(payload: &serde_json::Value) -> Result<String, LedgerError> {
+    let bytes = canonical_json_bytes_nfc(payload)?;
+    Ok(hash_blake3(&bytes).to_hex())
+}
+
 /// Verifica sequência, encadeamento `previous_hash`, `payload_hash` e `entry_hash` de uma entrada.
 pub fn verify_entry_link(
     entry: &AuditLedgerEntry,
@@ -106,7 +249,7 @@ pub fn verify_entry_link(
             reason: "divergência em previous_hash".to_string(),
         });
     }
-    let computed_payload_hash = hash_blake3(&serde_json::to_vec(&entry.payload)?).to_hex();
+    let computed_payload_hash = canonical_payload_hash_nfc(&entry.payload)?;
     if entry.payload_hash != computed_payload_hash {
         return Err(LedgerError::ChainIntegrityViolation {
             sequence: entry.sequence,
@@ -216,7 +359,8 @@ impl AuditLedgerEntry {
             sequence: self.sequence,
             timestamp_unix: self.timestamp_unix,
         };
-        let bytes = serde_json::to_vec(&canonical)?;
+        let value = serde_json::to_value(&canonical)?;
+        let bytes = canonical_json_bytes_nfc(&value)?;
         Ok(hash_domain(AUDIT_LEDGER_DOMAIN, &bytes))
     }
 }
@@ -410,8 +554,7 @@ impl AuditLedger {
     ) -> Result<AuditLedgerEntry, LedgerError> {
         let sequence = self.len + 1;
         let runtime_id = runtime_id.into();
-        let payload_bytes = serde_json::to_vec(&payload)?;
-        let payload_hash = hash_blake3(&payload_bytes).to_hex();
+        let payload_hash = canonical_payload_hash_nfc(&payload)?;
         let previous_hash = self.head_hash.to_hex();
 
         let mut entry = AuditLedgerEntry {
@@ -654,5 +797,64 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit_ledger_payload_hash_invariant_under_nfc_nfd_and_key_order() {
+        // Chaves com equivalência NFC/NFD ("café") e ordem de chaves distinta,
+        // incluindo BMP (\u{E000}) e plano suplementar (\u{1F600}) para exercitar ordenação UTF-16 JCS.
+        let payload_nfd: serde_json::Value = serde_json::from_str(
+            "{\"z_emoji\":\"\u{1F600}\",\"\u{E000}\":1,\"\u{1F600}\":2,\"cafe\u{0301}\":{\"nota\":\"ac\u{0327}a\u{0303}o\",\"b\":2,\"a\":1}}",
+        )
+        .unwrap();
+        let payload_nfc: serde_json::Value = serde_json::from_str(
+            "{\"caf\u{00e9}\":{\"a\":1,\"b\":2,\"nota\":\"a\u{00e7}\u{00e3}o\"},\"\u{1F600}\":2,\"\u{E000}\":1,\"z_emoji\":\"\u{1F600}\"}",
+        )
+        .unwrap();
+
+        let hash_nfd = canonical_payload_hash_nfc(&payload_nfd).unwrap();
+        let hash_nfc = canonical_payload_hash_nfc(&payload_nfc).unwrap();
+        assert_eq!(
+            hash_nfd, hash_nfc,
+            "payload_hash deve ser invariante sob normalização NFC/NFD e ordenação de chaves"
+        );
+
+        // Verifica também a invariância em AuditLedger::append, verify_entry_link e verify_tail_since_checkpoint.
+        let mut ledger_nfd = AuditLedger::in_memory_with_checkpoint_interval(1).unwrap();
+        let mut ledger_nfc = AuditLedger::in_memory_with_checkpoint_interval(1).unwrap();
+
+        let e_nfd = ledger_nfd
+            .append(
+                AuditEventType::GateDecision,
+                "runtime-cafe\u{0301}",
+                payload_nfd,
+                1_770_000_500,
+            )
+            .unwrap();
+        let e_nfc = ledger_nfc
+            .append(
+                AuditEventType::GateDecision,
+                "runtime-caf\u{00e9}",
+                payload_nfc.clone(),
+                1_770_000_500,
+            )
+            .unwrap();
+
+        assert_eq!(e_nfd.payload_hash, e_nfc.payload_hash);
+        assert_eq!(e_nfd.entry_hash, e_nfc.entry_hash);
+
+        let mut swapped = e_nfd.clone();
+        swapped.payload = payload_nfc;
+        assert!(verify_entry_link(&swapped, 1, &Digest32::ZERO.to_hex()).is_ok());
+        assert!(ledger_nfd.verify_tail_since_checkpoint().is_ok());
+        assert!(ledger_nfc.verify_tail_since_checkpoint().is_ok());
+
+        // Colisão de chaves após normalização NFC deve ser rejeitada fail-closed.
+        let colliding: serde_json::Value =
+            serde_json::from_str("{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}").unwrap();
+        assert!(
+            canonical_payload_hash_nfc(&colliding).is_err(),
+            "chaves JSON colidentes após normalização NFC devem ser rejeitadas"
+        );
     }
 }

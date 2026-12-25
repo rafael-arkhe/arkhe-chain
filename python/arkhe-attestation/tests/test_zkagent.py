@@ -46,6 +46,7 @@ from arkhe_attestation import (
     read_zkagent_package,
     write_zkagent_package,
 )
+from arkhe_attestation.zkagent import _strict_json_loads
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEME_VECTORS_PATH = REPO_ROOT / "circuits" / "schemes" / "test_vectors.json"
@@ -542,6 +543,8 @@ def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
     canonical_text = wire_bytes[len(ZKAGENT_MAGIC) :].decode("utf-8")
     dup_top_text = '{"schema":"evil/v0",' + canonical_text[1:]
     with pytest.raises(ValueError, match="FAIL_CLOSED: chave JSON duplicada"):
+        _strict_json_loads(dup_top_text)
+    with pytest.raises(ValueError, match="FAIL_CLOSED: chave JSON duplicada"):
         decode_zkagent_bytes(ZKAGENT_MAGIC + dup_top_text.encode("utf-8"))
 
     dup_top_pkg = tmp_path / "dup-top-key.zkagent"
@@ -571,6 +574,8 @@ def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
         )
         assert nan_text != canonical_text
         with pytest.raises(ValueError, match="FAIL_CLOSED:"):
+            _strict_json_loads(nan_text)
+        with pytest.raises(ValueError, match="FAIL_CLOSED:"):
             decode_zkagent_bytes(ZKAGENT_MAGIC + nan_text.encode("utf-8"))
 
         nan_pkg = tmp_path / f"non-finite-{non_finite}.zkagent"
@@ -598,3 +603,27 @@ def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
                 afir_receipt_id=envelope.afir_receipt_id,
                 mmr_root=envelope.mmr_root,
             )
+        with pytest.raises(ValueError):
+            package_zkagent_envelope(
+                execution_metadata=bad_meta,
+                input_digest=envelope.input_digest,
+                output_digest=envelope.output_digest,
+                proof_scheme=envelope.proof_scheme,
+                verifying_key_id=envelope.verifying_key_id,
+                proof_bytes=envelope.proof_bytes,
+                afir_receipt_id=afir_receipt_id,
+                mmr_leaves=mmr_leaves,
+            )
+
+        bad_float_env = replace(envelope, execution_metadata=bad_meta)
+        with pytest.raises(ValueError):
+            encode_zkagent_bytes(bad_float_env)
+
+        bad_float_res = verifier.verify(
+            bad_float_env,
+            mmr_leaves=mmr_leaves,
+            expected_mmr_root=mmr_root,
+            expected_afir_receipt_id=afir_receipt_id,
+        )
+        assert bad_float_res.allowed is False
+        assert bad_float_res.reason == REJECTED_INVALID_ENVELOPE
