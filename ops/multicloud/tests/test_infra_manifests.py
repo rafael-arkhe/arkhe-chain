@@ -652,6 +652,8 @@ class InfraManifestTests(unittest.TestCase):
 
     def _assert_testnet_systemd_sandboxing(self) -> None:
         common_directives = {
+            "User": "arkhe",
+            "Group": "arkhe",
             "NoNewPrivileges": "true",
             "ProtectSystem": "strict",
             "ProtectHome": "true",
