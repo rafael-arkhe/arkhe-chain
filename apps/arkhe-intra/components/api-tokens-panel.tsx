@@ -2,8 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Copy, Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
-import { api, copyTextToClipboard, formatUiError } from '@/lib/client';
+import { Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
+import { api, formatUiError } from '@/lib/client';
 import {
   applyOptimisticTokenMint,
   applyOptimisticTokenRevoke,
@@ -97,10 +97,7 @@ export function ApiTokensPanel() {
   const [error, setError] = useState('');
   const [issued, setIssued] = useState<MintedToken | null>(null);
   const [showToken, setShowToken] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [copyAnnouncement, setCopyAnnouncement] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revokeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
@@ -113,15 +110,6 @@ export function ApiTokensPanel() {
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
   }, []);
 
   function toggleScope(scope: string) {
@@ -138,12 +126,6 @@ export function ApiTokensPanel() {
     }
     setBusy(true);
     setError('');
-    if (copyTimerRef.current) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    setCopied(false);
-    setCopyAnnouncement('');
     try {
       const result = await api<MintedToken>('credentials/tokens', {
         seat,
@@ -171,31 +153,6 @@ export function ApiTokensPanel() {
       setError(formatUiError(cause, 'Não foi possível emitir o token de API.'));
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function handleCopyBearer() {
-    if (!issued) return;
-    if (copyTimerRef.current) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    const result = await copyTextToClipboard(`Bearer ${issued.token}`);
-    if (result.ok) {
-      setError('');
-      setCopied(true);
-      setCopyAnnouncement('Bearer token copiado para a área de transferência.');
-      copyTimerRef.current = setTimeout(() => {
-        setCopied(false);
-        copyTimerRef.current = null;
-      }, 1800);
-    } else {
-      setCopied(false);
-      setCopyAnnouncement('Não foi possível copiar o Bearer token.');
-      setError(
-        result.error ||
-          'Não foi possível copiar o Bearer token. Verifique a permissão do navegador.',
-      );
     }
   }
 
@@ -258,6 +215,26 @@ export function ApiTokensPanel() {
           <p className="api-tokens-subtitle">
             Assinado com a chave Ed25519 ativa do operador. O segredo é exibido uma única vez após a emissão.
           </p>
+          {configQuery.error ? (
+            <div className="api-tokens-error-state" role="alert">
+              <Notice error>
+                {formatUiError(
+                  configQuery.error,
+                  'Não foi possível carregar a configuração remota de tokens.',
+                )}{' '}
+                Os seats padrão locais estão sendo exibidos apenas como referência até a configuração remota carregar.
+              </Notice>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={configQuery.isFetching}
+                onClick={() => void configQuery.refetch()}
+              >
+                <RefreshCw size={15} aria-hidden="true" />
+                Tentar novamente
+              </button>
+            </div>
+          ) : null}
           <form className="api-tokens-form" onSubmit={handleMint}>
             <fieldset disabled={busy}>
               <label htmlFor="api-token-seat">
@@ -371,23 +348,18 @@ export function ApiTokensPanel() {
                   {showToken ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
                 </button>
               </div>
-              <button
-                type="button"
-                className="button secondary token-copy-btn"
+              <CopyButton
+                value={issued ? `Bearer ${issued.token}` : ''}
                 disabled={!issued}
-                onClick={handleCopyBearer}
-              >
-                <Copy size={15} aria-hidden="true" />
-                {copied ? 'Copiado' : 'Copiar Bearer'}
-              </button>
-              <span
-                className="sr-only"
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-              >
-                {copyAnnouncement}
-              </span>
+                label="Copiar Bearer"
+                copiedLabel="Copiado"
+                copiedAnnouncement="Bearer token copiado para a área de transferência."
+                failedAnnouncement="Não foi possível copiar o Bearer token."
+                onCopySuccess={() => setError('')}
+                onCopyError={msg => setError(msg)}
+                className="button secondary token-copy-btn"
+                iconSize={15}
+              />
             </div>
 
             <div className="token-curl-block">
