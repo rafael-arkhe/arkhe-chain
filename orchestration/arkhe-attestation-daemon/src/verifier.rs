@@ -531,10 +531,40 @@ impl IsolatedAttestationService {
             .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))
     }
 
+    /// Valida `ComputeMeteringReceipt` (`COMP-G1..G4`) e impõe vínculo cruzado fail-closed de
+    /// `receipt.model_digest` sempre que `req.compute_metering_receipt` estiver presente:
+    ///
+    /// 1. Quando `self.model_attestation_policy.expected_model_digest` for `Some(expected)`,
+    ///    exige `receipt.model_digest == expected` (caso contrário retorna
+    ///    `VerifierError::ComputeAttestationRejected("FAIL_CLOSED: ...")`).
+    /// 2. Quando `req.model_attestation` for `Some(att)`, exige
+    ///    `receipt.model_digest == att.base_model_sha256` (caso contrário retorna
+    ///    `VerifierError::ComputeAttestationRejected("FAIL_CLOSED: ...")`).
     fn validate_compute_attestation(
         &self,
         req: &AttestationRequest,
     ) -> Result<Option<WindowClosingAlert>, VerifierError> {
+        if let Some(receipt) = req.compute_metering_receipt.as_ref() {
+            if let Some(expected) = self.model_attestation_policy.expected_model_digest {
+                if receipt.model_digest != expected {
+                    return Err(VerifierError::ComputeAttestationRejected(format!(
+                        "FAIL_CLOSED: divergência de model_digest entre compute_metering_receipt ({}) e expected_model_digest ({})",
+                        receipt.model_digest.to_hex(),
+                        expected.to_hex()
+                    )));
+                }
+            }
+            if let Some(att) = req.model_attestation.as_ref() {
+                if receipt.model_digest != att.base_model_sha256 {
+                    return Err(VerifierError::ComputeAttestationRejected(format!(
+                        "FAIL_CLOSED: divergência de model_digest entre compute_metering_receipt ({}) e model_attestation.base_model_sha256 ({})",
+                        receipt.model_digest.to_hex(),
+                        att.base_model_sha256.to_hex()
+                    )));
+                }
+            }
+        }
+
         match (
             self.compute_attestation_policy.as_ref(),
             req.compute_metering_receipt.as_ref(),

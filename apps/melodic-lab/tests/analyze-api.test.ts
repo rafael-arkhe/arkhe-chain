@@ -134,12 +134,12 @@ test('POST /api/analyze/upload runs Python MIDI pipeline, returns verified hashe
 
     const uploadRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': mp.contentType },
+      headers: { 'Content-Type': mp.contentType, Origin: `http://127.0.0.1:${port}` },
       body: mp.body,
     });
     assert.equal(uploadRes.status, 202);
     const initial = await uploadRes.json();
-    assert.match(initial.jobId, /^[a-f0-9]{8}$/);
+    assert.match(initial.jobId, /^[a-f0-9]{32}$/);
     assert.equal(initial.inputMode, 'midi');
 
     const finalJob = await pollUntilDone(baseUrl, initial.jobId);
@@ -185,18 +185,65 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
   const baseUrl = `http://127.0.0.1:${port}/api/analyze`;
 
   try {
-    // 1. Foreign origin -> 403
+    const sameOrigin = `http://127.0.0.1:${port}`;
+    const validJobId = 'a'.repeat(32);
+
+    // 1. Missing Origin -> 403 fail-closed on POST /upload and DELETE /jobs/:id
     const validMidi = buildTestMidi([60, 62, 64]);
     const validMp = buildMultipart({}, {
       fileA: { filename: 'a.mid', contentType: 'audio/midi', data: validMidi },
       fileB: { filename: 'b.mid', contentType: 'audio/midi', data: validMidi },
     });
+    const missingOriginRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': validMp.contentType },
+      body: validMp.body,
+    });
+    assert.equal(missingOriginRes.status, 403);
+    assert.equal((await missingOriginRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    // Sec-Fetch-Site: same-origin without Origin is rejected by default
+    const secFetchDefaultRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': validMp.contentType, 'Sec-Fetch-Site': 'same-origin' },
+      body: validMp.body,
+    });
+    assert.equal(secFetchDefaultRes.status, 403);
+    assert.equal((await secFetchDefaultRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    const missingOriginDeleteRes = await fetch(`${baseUrl}/jobs/${validJobId}`, {
+      method: 'DELETE',
+    });
+    assert.equal(missingOriginDeleteRes.status, 403);
+    assert.equal((await missingOriginDeleteRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    // 1b. Foreign origin -> 403 on POST /upload and DELETE /jobs/:id
     const foreignRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
       headers: { 'Content-Type': validMp.contentType, Origin: 'https://evil.example' },
       body: validMp.body,
     });
     assert.equal(foreignRes.status, 403);
+    assert.equal((await foreignRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    const foreignDeleteRes = await fetch(`${baseUrl}/jobs/${validJobId}`, {
+      method: 'DELETE',
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(foreignDeleteRes.status, 403);
+    assert.equal((await foreignDeleteRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    // 1c. Legacy 8-char jobId is rejected (requires 32 hex chars / 128 bits)
+    const legacyGetRes = await fetch(`${baseUrl}/jobs/deadbeef`);
+    assert.equal(legacyGetRes.status, 400);
+    assert.equal((await legacyGetRes.json()).code, 'INVALID_JOB_ID');
+
+    const legacyDeleteRes = await fetch(`${baseUrl}/jobs/deadbeef`, {
+      method: 'DELETE',
+      headers: { Origin: sameOrigin },
+    });
+    assert.equal(legacyDeleteRes.status, 400);
+    assert.equal((await legacyDeleteRes.json()).code, 'INVALID_JOB_ID');
 
     // 2. Unsupported extension -> 415
     const badExtMp = buildMultipart({}, {
@@ -205,7 +252,7 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     });
     const badExtRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': badExtMp.contentType },
+      headers: { 'Content-Type': badExtMp.contentType, Origin: sameOrigin },
       body: badExtMp.body,
     });
     assert.equal(badExtRes.status, 415);
@@ -218,7 +265,7 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     });
     const badMagicRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': badMagicMp.contentType },
+      headers: { 'Content-Type': badMagicMp.contentType, Origin: sameOrigin },
       body: badMagicMp.body,
     });
     assert.equal(badMagicRes.status, 415);
@@ -231,7 +278,7 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     });
     const oversizedRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': oversizedMp.contentType },
+      headers: { 'Content-Type': oversizedMp.contentType, Origin: sameOrigin },
       body: oversizedMp.body,
     });
     assert.equal(oversizedRes.status, 413);
@@ -247,14 +294,44 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     );
     const wavRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': wavMp.contentType },
+      headers: { 'Content-Type': wavMp.contentType, Origin: sameOrigin },
       body: wavMp.body,
     });
     assert.equal(wavRes.status, 202);
-    const wavJob = await pollUntilDone(baseUrl, (await wavRes.json()).jobId);
+    const wavInitial = await wavRes.json();
+    assert.match(wavInitial.jobId, /^[a-f0-9]{32}$/);
+    const wavJob = await pollUntilDone(baseUrl, wavInitial.jobId);
     assert.equal(wavJob.status, 'failed');
     assert.equal(wavJob.error.code, 'MISSING_PYTHON_DEPS');
     assert.match(wavJob.error.message, /basic-pitch/i);
+
+    // 6. Explicit Sec-Fetch-Site: same-origin fallback only works when configured
+    const fallbackApp = express();
+    fallbackApp.use(
+      '/api/analyze',
+      analyzeApi({ scriptPath, maxFileBytes: 4096, allowSecFetchSiteFallback: true }),
+    );
+    const fallbackServer = fallbackApp.listen(0, '127.0.0.1');
+    await new Promise<void>((resolveListen) => fallbackServer.once('listening', resolveListen));
+    const fallbackPort = (fallbackServer.address() as { port: number }).port;
+    const fallbackBaseUrl = `http://127.0.0.1:${fallbackPort}/api/analyze`;
+    try {
+      const allowedFallbackRes = await fetch(`${fallbackBaseUrl}/jobs/${validJobId}`, {
+        method: 'DELETE',
+        headers: { 'Sec-Fetch-Site': 'same-origin' },
+      });
+      assert.equal(allowedFallbackRes.status, 404);
+
+      const blockedCrossSiteRes = await fetch(`${fallbackBaseUrl}/jobs/${validJobId}`, {
+        method: 'DELETE',
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+      });
+      assert.equal(blockedCrossSiteRes.status, 403);
+      assert.equal((await blockedCrossSiteRes.json()).code, 'FORBIDDEN_ORIGIN');
+    } finally {
+      fallbackServer.closeAllConnections();
+      await new Promise<void>((res, rej) => fallbackServer.close((e) => (e ? rej(e) : res())));
+    }
   } finally {
     server.closeAllConnections();
     await new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res())));
@@ -320,7 +397,7 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
     );
     const uploadRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': mp.contentType },
+      headers: { 'Content-Type': mp.contentType, Origin: `http://127.0.0.1:${port}` },
       body: mp.body,
     });
     assert.equal(uploadRes.status, 202);
@@ -397,7 +474,10 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
       );
       const redirectUploadRes = await fetch(`${redirectBaseUrl}/upload`, {
         method: 'POST',
-        headers: { 'Content-Type': mpRedirect.contentType },
+        headers: {
+          'Content-Type': mpRedirect.contentType,
+          Origin: `http://127.0.0.1:${redirectApiPort}`,
+        },
         body: mpRedirect.body,
       });
       assert.equal(redirectUploadRes.status, 202);

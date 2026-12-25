@@ -151,6 +151,10 @@ contract PaymentChannelTest is ZkTestHelper {
             keccak256(abi.encode(expectedChainId, verifyingContract, sender, worker, expectedPubkeyHash, uint256(1)));
         require(directAbiHash == expectedChannelId, "ABI channelId diverged from Rust SDK vector");
 
+        // Layout legado de 160 bytes não deve coincidir com o vetor canônico de 192 bytes
+        bytes32 legacyVector = keccak256(abi.encode(verifyingContract, expectedChainId, sender, worker, uint256(1)));
+        require(legacyVector != expectedChannelId, "legacy 160-byte layout must not match");
+
         VmChannelExt vmExt = VmChannelExt(address(vm));
         vmExt.chainId(expectedChainId);
         vmExt.etch(verifyingContract, address(channelContract).code);

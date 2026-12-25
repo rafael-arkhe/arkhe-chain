@@ -1,10 +1,11 @@
 //! Armazenamento SQLite em modo WAL com checkpoints periódicos BLAKE3 para o `AuditLedger`.
 
 use crate::ledger::{
-    verify_entry_link, AuditEventType, AuditLedgerEntry, AuditLedgerStore, CheckpointDigest,
-    LedgerError, LedgerHeadSnapshot, DEFAULT_CHECKPOINT_INTERVAL,
+    canonical_payload_hash_nfc, verify_entry_link, AuditEventType, AuditLedgerEntry,
+    AuditLedgerStore, CheckpointDigest, LedgerError, LedgerHeadSnapshot,
+    DEFAULT_CHECKPOINT_INTERVAL,
 };
-use arkhe_core::{hash_blake3, Digest32};
+use arkhe_core::Digest32;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -311,8 +312,7 @@ impl AuditLedgerStore for SqliteWalAuditLedgerStore {
                     reason: "entrada ancorada pelo checkpoint ausente no banco".to_string(),
                 })?;
 
-            let computed_payload_hash =
-                hash_blake3(&serde_json::to_vec(&cp_entry.payload)?).to_hex();
+            let computed_payload_hash = canonical_payload_hash_nfc(&cp_entry.payload)?;
             if cp_entry.payload_hash != computed_payload_hash {
                 return Err(LedgerError::ChainIntegrityViolation {
                     sequence: cp.checkpoint_sequence,

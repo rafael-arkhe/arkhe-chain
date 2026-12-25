@@ -444,6 +444,16 @@ mod tests {
             "compute_evm_channel_id divergiu do vetor canônico de PaymentChannel.sol"
         );
 
+        // Layout legado de 160 bytes não deve coincidir com o layout canônico de 192 bytes
+        let mut legacy_buf = [0u8; 160];
+        legacy_buf[12..32].copy_from_slice(&verifying_contract);
+        legacy_buf[56..64].copy_from_slice(&chain_id.to_be_bytes());
+        legacy_buf[76..96].copy_from_slice(&sender_address);
+        legacy_buf[108..128].copy_from_slice(&recipient_address);
+        legacy_buf[152..160].copy_from_slice(&creation_nonce.to_be_bytes());
+        let legacy_id: [u8; 32] = Keccak256::digest(legacy_buf).into();
+        assert_ne!(channel_id, legacy_id);
+
         // Valida sensibilidade à ordem/conteúdo dos parâmetros (reversão para 160 bytes ou
         // troca de sender_pubkey_hash / creation_nonce deve divergir).
         let channel_id_next_nonce = compute_evm_channel_id(
