@@ -325,6 +325,7 @@ REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY = "arch_g2_missing_negative_boundary_ca
 REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY = "arch_g2_invalid_negative_boundary_case"
 REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH = "arch_g2_negative_boundary_digest_mismatch"
 REASON_ARCH_G2_F2_VERDICT_MISMATCH = "arch_g2_f2_verdict_mismatch"
+REASON_ARCH_G2_CONTRADICTORY_S5_FIELDS = "arch_g2_contradictory_s5_fields"
 REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
     "missing_generalization_hypothesis_for_promotion"
 )
