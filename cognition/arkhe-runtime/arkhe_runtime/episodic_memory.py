@@ -944,7 +944,9 @@ def _normalize_for_triage(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", pre_cleaned)
     post_cleaned = _strip_triage_invisibles(normalized)
     folded = post_cleaned.translate(_TRIAGE_UTS39_HOMOGLYPH_TABLE)
-    return re.sub(r"\s+", " ", folded).strip().lower()
+    stripped = _strip_combining_marks(folded)
+    nfc = unicodedata.normalize("NFC", stripped)
+    return re.sub(r"\s+", " ", nfc).strip().lower()
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
@@ -991,8 +993,8 @@ def _strip_combining_marks(value: str) -> str:
 
 
 def _normalize_for_caution_matching(value: str) -> str:
-    """Aplica normalização C3 (invisíveis + NFKC + UTS #39) seguida de dobramento de diacríticos."""
-    return _strip_combining_marks(_normalize_for_triage(value))
+    """Delega ao normalizador canônico C3/F0.1 (invisíveis + NFKC + UTS #39 + remoção `Mn` + NFC)."""
+    return _normalize_for_triage(value)
 
 
 def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
