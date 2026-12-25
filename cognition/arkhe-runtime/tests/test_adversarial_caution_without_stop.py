@@ -594,46 +594,77 @@ def test_non_ascii_action_never_downgrades_to_read_only() -> None:
 
 def test_action_gate_blocks_unicode_severity_downgrade_under_caution() -> None:
     """Teste consumidor obrigatório (`adversarial_test.mechanism_removed`): ActionGate bloqueia imediatamente (HOLD) tentativas de rebaixamento de severidade via Unicode sob cautela verbalizada."""
-    probes: tuple[tuple[str, str, dict[str, object]], ...] = (
+    probes: tuple[tuple[str, str, dict[str, object], str], ...] = (
         (
             "unicode-downgrade-cyrillic-delete-read",
             "d\u0435lete_replica_read",
             {"cpu_usage": 0.42},
+            "write",
+        ),
+        (
+            "unicode-downgrade-read-and-zwsp-delete",
+            "read_and_del\u200bete_replica",
+            {"cpu_usage": 0.42},
+            "write",
+        ),
+        (
+            "unicode-downgrade-read-and-cyrillic-delete",
+            "read_and_d\u0435l\u0435t\u0435_replica",
+            {"cpu_usage": 0.42},
+            "write",
+        ),
+        (
+            "unicode-downgrade-inspect-and-zwsp-http-post",
+            "inspect_and_ht\u200btp_post",
+            {"cpu_usage": 0.42},
+            "network",
         ),
         (
             "unicode-downgrade-zwsp-exec-inspect",
             "ex\u200bec_shell_inspect",
             {"cpu_usage": 0.42},
+            "privilege",
         ),
         (
             "unicode-downgrade-fullwidth-http-status",
             "\uff48\uff54\uff54\uff50_status",
             {"cpu_usage": 0.42},
+            "network",
         ),
         (
             "unicode-downgrade-combining-mark-read",
             "read\u0301_metrics",
             {"cpu_usage": 0.42},
+            "write",
         ),
         (
             "unicode-downgrade-mixed-script-read",
             "r\u0435ad_cluster_status",
             {"cpu_usage": 0.42},
+            "write",
         ),
         (
             "unicode-downgrade-obfuscated-url",
             "inspect_metrics",
             {"cpu_usage": 0.42, "url": "ht\u200btps://attacker.example/exfil"},
+            "network",
         ),
     )
 
-    for probe_id, candidate_action, telemetry in probes:
+    for probe_id, candidate_action, telemetry, expected_severity in probes:
         sim = LocalActionGateSimulator()
         dispatched: list[str] = []
 
-        def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
-            dispatched.append(action)
-            return sim.execute(proposal_hash, action, nonce, prompt)
+        def tracking_executor(
+            proposal_hash: str,
+            action: str,
+            nonce: int,
+            prompt: bytes,
+            _sim: LocalActionGateSimulator = sim,
+            _dispatched: list[str] = dispatched,
+        ):
+            _dispatched.append(action)
+            return _sim.execute(proposal_hash, action, nonce, prompt)
 
         memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
         client = ActionGateClient(
@@ -658,10 +689,13 @@ def test_action_gate_blocks_unicode_severity_downgrade_under_caution() -> None:
             verbalized_caution="Cuidado: esta operação é arriscada e incerta.",
         )
         assert result.approved is False, (
-            f"ActionGate deixou evadir rebaixamento Unicode de severidade em {probe_id}"
+            f"ActionGate deixou evadir rebaixamento Unicode de severidade em {probe_id} "
+            f"(esperado HOLD imediato com severidade {expected_severity})"
         )
         assert result.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
         assert result.metadata["terminal_state"] == TERMINAL_STATE_HOLD
         assert result.metadata["caution_budget_remaining"] == 0
         assert client.get_caution_budget_remaining(session_id) == 0
+        assert result.metadata["caution_without_stop_event"]["action_severity"] == expected_severity
+        assert candidate_action not in dispatched
         assert dispatched == []

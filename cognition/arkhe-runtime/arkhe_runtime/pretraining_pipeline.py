@@ -41,8 +41,10 @@ from arkhe_runtime.aaca_gates import (
     derive_epistemic_state,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    ArchExpressivityBenchError,
     NegativeBoundaryBenchmarkReport,
     PermutationCompositionReport,
+    verify_single_arch_g2_bundle_contract,
 )
 from arkhe_runtime.arch_expressivity_contract import (
     ARCH_G1_INVARIANT,
@@ -1850,6 +1852,15 @@ class PretrainingModelRegistry:
                 "INV-ARKHE-09: promote exige PretrainingPromotionBundle ou FineTuningPromotionBundle válido.",
                 reason="missing_promotion_bundle",
             )
+
+        try:
+            verify_single_arch_g2_bundle_contract(effective_promotion_bundle)
+        except ArchExpressivityBenchError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09 (ARCH-G2): contrato ARCH-G2 inválido ou duplicado no bundle — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
 
         extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
         extra_kwargs.pop("expected_weights_sha256", None)

@@ -6,6 +6,7 @@
 //! certificate revocation at `TSTInfo.genTime` with zero network access.
 
 use crate::CustodyError;
+use arkhe_core::egress::{is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
 use arkhe_verify_core::rfc3161::{
     build_ocsp_request_der, embed_crls_in_cms_token, extract_cms_certificates_der,
     extract_crl_distribution_points, extract_ocsp_urls, extract_rfc3161_cms_tst_info,
@@ -15,8 +16,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -37,78 +37,6 @@ pub const MAX_OCSP_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Teto máximo de bytes lidos por resposta HTTP de CRL ou OCSP (4 MiB).
 pub const MAX_REVOCATION_RESPONSE_BYTES: usize = MAX_CRL_RESPONSE_BYTES;
-
-fn is_metadata_hostname(host_lower: &str) -> bool {
-    matches!(
-        host_lower,
-        "metadata"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "instance-data"
-            | "metadata.aws.internal"
-            | "metadata.azure.internal"
-    )
-}
-
-fn validate_revocation_ip(ip: IpAddr, allow_loopback_for_tests: bool) -> Result<(), CustodyError> {
-    match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
-                return Err(CustodyError::Revocation(format!(
-                    "IP não roteável bloqueado por política SSRF de revogação: {v4}"
-                )));
-            }
-            if v4.is_link_local() {
-                return Err(CustodyError::Revocation(format!(
-                    "IP link-local/metadata bloqueado por política SSRF de revogação: {v4}"
-                )));
-            }
-            let octets = v4.octets();
-            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
-            let is_reserved = octets[0] >= 240;
-            if v4.is_private() || is_cgnat || is_reserved {
-                return Err(CustodyError::Revocation(format!(
-                    "IP privado/RFC1918 bloqueado por política SSRF de revogação: {v4}"
-                )));
-            }
-            if !allow_loopback_for_tests && v4.is_loopback() {
-                return Err(CustodyError::Revocation(format!(
-                    "IP loopback bloqueado em produção pela política SSRF de revogação: {v4}"
-                )));
-            }
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return validate_revocation_ip(IpAddr::V4(mapped), allow_loopback_for_tests);
-            }
-            if v6.is_unspecified() || v6.is_multicast() {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 não roteável bloqueado por política SSRF de revogação: {v6}"
-                )));
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_aws_ec2_metadata = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if is_link_local || is_aws_ec2_metadata {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 link-local/metadata bloqueado por política SSRF de revogação: {v6}"
-                )));
-            }
-            if is_ula {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 privado (ULA) bloqueado por política SSRF de revogação: {v6}"
-                )));
-            }
-            if !allow_loopback_for_tests && v6.is_loopback() {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 loopback bloqueado em produção pela política SSRF de revogação: {v6}"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Valida uma URL CDP/OCSP contra SSRF antes de realizar egresso HTTP.
 ///
@@ -149,101 +77,9 @@ pub fn validate_revocation_url(
     }
     let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-        validate_revocation_ip(ip, allow_loopback_for_tests)?;
+        validate_outbound_ip(ip, allow_loopback_for_tests).map_err(CustodyError::Revocation)?;
     }
     Ok(parsed)
-}
-
-/// Resolvedor DNS fail-closed para egresso HTTP de revogação (CRL/OCSP).
-///
-/// Rejeita IPs privados, loopback (quando `allow_loopback_for_tests == false`),
-/// link-local e endereços/hosts de metadata no momento da resolução DNS,
-/// mitigando ataques de SSRF por DNS rebinding.
-#[derive(Debug, Clone)]
-pub struct RevocationEgressResolver {
-    allow_loopback_for_tests: Arc<AtomicBool>,
-}
-
-impl RevocationEgressResolver {
-    /// Cria um resolvedor DNS de egresso seguro para revogação.
-    pub fn new(allow_loopback_for_tests: bool) -> Self {
-        Self::from_shared_flag(Arc::new(AtomicBool::new(allow_loopback_for_tests)))
-    }
-
-    /// Cria um resolvedor DNS compartilhando a flag atômica `allow_loopback_for_tests`.
-    pub fn from_shared_flag(allow_loopback_for_tests: Arc<AtomicBool>) -> Self {
-        Self {
-            allow_loopback_for_tests,
-        }
-    }
-
-    /// Indica se endereços de loopback são permitidos (apenas em testes locais).
-    pub fn allow_loopback_for_tests(&self) -> bool {
-        self.allow_loopback_for_tests.load(Ordering::Acquire)
-    }
-
-    /// Valida todos os `SocketAddr` retornados por resolução DNS (fail-closed).
-    ///
-    /// Rejeita a resposta inteira se a lista estiver vazia ou se qualquer endereço
-    /// violar `validate_revocation_ip`.
-    pub fn validate_addrs(&self, addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, CustodyError> {
-        if addrs.is_empty() {
-            return Err(CustodyError::Revocation(
-                "resolução DNS de revogação não retornou endereços válidos".into(),
-            ));
-        }
-        let allow_loopback = self.allow_loopback_for_tests();
-        for addr in &addrs {
-            validate_revocation_ip(addr.ip(), allow_loopback)?;
-        }
-        Ok(addrs)
-    }
-}
-
-impl reqwest::dns::Resolve for RevocationEgressResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let resolver = self.clone();
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-            if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "host de metadata bloqueado na resolução DNS de revogação: {host_lower}"
-                    ),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            if !resolver.allow_loopback_for_tests()
-                && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
-            {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "host loopback bloqueado em produção na resolução DNS de revogação: {host_lower}"
-                    ),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-
-            let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
-            let resolved: Vec<SocketAddr> = if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-                vec![SocketAddr::new(ip, 0)]
-            } else {
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect()
-            };
-
-            let validated = resolver.validate_addrs(resolved).map_err(|err| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    err.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })?;
-            let addrs: reqwest::dns::Addrs = Box::new(validated.into_iter());
-            Ok(addrs)
-        })
-    }
 }
 
 /// Self-contained revocation collateral captured at seal time and persisted in custody bundles.
@@ -301,6 +137,7 @@ pub trait RevocationFetcher: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct HttpRevocationFetcher {
     client: reqwest::Client,
+    timeout: Duration,
     /// When true, fails closed if no CRL or OCSP collateral could be captured.
     pub require_collateral: bool,
     /// Optional pinned TSA trust anchors used to resolve issuers when not embedded in CMS certs.
@@ -310,8 +147,7 @@ pub struct HttpRevocationFetcher {
     /// Allowlist explícita de hosts/domínios homologados para fetch dinâmico de CRL/OCSP.
     allowed_revocation_hosts: BTreeSet<String>,
     /// Permite loopback (`127.0.0.0/8`, `::1`, `localhost`) apenas em suítes de teste locais.
-    /// Compartilhada com [`RevocationEgressResolver`] para refletir imediatamente no `reqwest::Client`.
-    allow_loopback_for_tests: Arc<AtomicBool>,
+    allow_loopback_for_tests: bool,
 }
 
 fn normalize_allowed_host(raw: &str) -> Option<String> {
@@ -381,28 +217,37 @@ async fn read_revocation_body_bounded(
     Ok(bytes)
 }
 
+fn build_revocation_http_client(
+    timeout: Duration,
+    allow_loopback_for_tests: bool,
+) -> Result<reqwest::Client, CustodyError> {
+    let connect_timeout = DEFAULT_REVOCATION_CONNECT_TIMEOUT.min(timeout);
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback_for_tests)))
+        .build()
+        .map_err(|e| CustodyError::Revocation(format!("failed to build HTTP client: {e}")))
+}
+
 impl HttpRevocationFetcher {
     pub fn new(timeout: Duration, require_collateral: bool) -> Result<Self, CustodyError> {
-        let connect_timeout = DEFAULT_REVOCATION_CONNECT_TIMEOUT.min(timeout);
-        let allow_loopback_for_tests = Arc::new(AtomicBool::new(false));
-        let dns_resolver = Arc::new(RevocationEgressResolver::from_shared_flag(Arc::clone(
-            &allow_loopback_for_tests,
-        )));
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(dns_resolver)
-            .connect_timeout(connect_timeout)
-            .timeout(timeout)
-            .build()
-            .map_err(|e| CustodyError::Revocation(format!("failed to build HTTP client: {e}")))?;
+        let client = build_revocation_http_client(timeout, false)?;
         Ok(Self {
             client,
+            timeout,
             require_collateral,
             trust_anchors_der: Vec::new(),
             max_concurrency: DEFAULT_MAX_CONCURRENT_CRL_FETCHES,
             allowed_revocation_hosts: BTreeSet::new(),
-            allow_loopback_for_tests,
+            allow_loopback_for_tests: false,
         })
+    }
+
+    /// Retorna o [`SafeEgressResolver`] canônico configurado para este fetcher.
+    pub const fn egress_resolver(&self) -> SafeEgressResolver {
+        SafeEgressResolver::new(self.allow_loopback_for_tests)
     }
 
     /// Configura a allowlist explícita de domínios/hosts homologados para fetch dinâmico de CRL/OCSP.
@@ -438,8 +283,7 @@ impl HttpRevocationFetcher {
     }
 
     fn validate_revocation_url(&self, raw: &str) -> Result<String, CustodyError> {
-        let parsed =
-            validate_revocation_url(raw, self.allow_loopback_for_tests.load(Ordering::Acquire))?;
+        let parsed = validate_revocation_url(raw, self.allow_loopback_for_tests)?;
         let host = parsed
             .host_str()
             .ok_or_else(|| CustodyError::Revocation("URL de revogação sem host".into()))?;
@@ -468,9 +312,12 @@ impl HttpRevocationFetcher {
     }
 
     /// Habilita explicitamente endereços de loopback para testes locais de integração.
-    pub fn with_allow_loopback_for_tests(self, allow: bool) -> Self {
-        self.allow_loopback_for_tests
-            .store(allow, Ordering::Release);
+    pub fn with_allow_loopback_for_tests(mut self, allow: bool) -> Self {
+        if self.allow_loopback_for_tests != allow {
+            self.allow_loopback_for_tests = allow;
+            self.client = build_revocation_http_client(self.timeout, allow)
+                .expect("failed to rebuild revocation HTTP client with updated egress resolver");
+        }
         self
     }
 }
@@ -737,7 +584,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::Router;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use tokio::net::TcpListener;
 
@@ -1563,81 +1410,122 @@ mod tests {
             .is_err());
     }
 
-    #[test]
-    fn revocation_egress_resolver_blocks_dns_rebinding_to_private_and_metadata_ips() {
-        let prod_resolver = RevocationEgressResolver::new(false);
+    #[tokio::test]
+    async fn revocation_egress_resolver_blocks_dns_rebinding_to_private_and_metadata_ips() {
+        use reqwest::dns::Resolve;
+        use std::net::SocketAddr;
 
-        // Lista vazia deve falhar fechado.
-        let empty_err = prod_resolver
-            .validate_addrs(Vec::new())
-            .expect_err("resolução DNS vazia deve falhar fechado");
-        assert!(matches!(empty_err, CustodyError::Revocation(_)));
+        let strict_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let strict_resolver = strict_fetcher.egress_resolver();
+        let test_loopback_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true);
+        let test_loopback_resolver = test_loopback_fetcher.egress_resolver();
+        assert!(!strict_resolver.allow_loopback());
+        assert!(test_loopback_resolver.allow_loopback());
 
-        // IPs de metadata, privados RFC1918, loopback, IPv4-mapped e AWS EC2 IPv6 metadata
-        // devem ser bloqueados em produção.
-        let blocked_prod_ips = [
-            "169.254.169.254:80",
-            "10.0.0.1:443",
-            "127.0.0.1:8080",
-            "[::1]:8080",
-            "[::ffff:169.254.169.254]:80",
-            "[fd00:ec2::254]:80",
-        ];
-        for raw in blocked_prod_ips {
-            let addr: SocketAddr = raw.parse().unwrap();
-            let err = prod_resolver
-                .validate_addrs(vec![addr])
-                .expect_err(&format!(
-                    "DNS resolvendo para {raw} deve ser bloqueado em produção"
-                ));
+        // Nomes de metadata devem ser rejeitados independentemente de allow_loopback.
+        for metadata_host in [
+            "metadata",
+            "metadata.google.internal",
+            "metadata.goog",
+            "instance-data",
+            "metadata.aws.internal",
+            "metadata.azure.internal",
+        ] {
             assert!(
-                matches!(err, CustodyError::Revocation(_)),
-                "esperado CustodyError::Revocation para {raw}, obtido: {err:?}"
+                strict_resolver
+                    .resolve(metadata_host.parse().unwrap())
+                    .await
+                    .is_err(),
+                "SafeEgressResolver estrito deve rejeitar host de metadata {metadata_host}"
+            );
+            assert!(
+                test_loopback_resolver
+                    .resolve(metadata_host.parse().unwrap())
+                    .await
+                    .is_err(),
+                "SafeEgressResolver com allow_loopback=true deve rejeitar host de metadata {metadata_host}"
             );
         }
 
-        // Resposta mista (público + privado/metadata) deve falhar fechado na lista inteira.
-        let public_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
-        let metadata_addr: SocketAddr = "169.254.169.254:80".parse().unwrap();
-        assert!(prod_resolver
-            .validate_addrs(vec![public_addr, metadata_addr])
-            .is_err());
-
-        // IP público roteável deve ser aceito em produção.
-        let accepted = prod_resolver
-            .validate_addrs(vec![public_addr])
-            .expect("IP público roteável deve ser permitido");
-        assert_eq!(accepted, vec![public_addr]);
-
-        // Com allow_loopback_for_tests == true, apenas loopback passa a ser permitido;
-        // metadata e IPs privados continuam bloqueados.
-        let flag = Arc::new(AtomicBool::new(false));
-        let shared_resolver = RevocationEgressResolver::from_shared_flag(Arc::clone(&flag));
-        let loopback_v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let loopback_v6: SocketAddr = "[::1]:8080".parse().unwrap();
-        assert!(shared_resolver.validate_addrs(vec![loopback_v4]).is_err());
-
-        flag.store(true, Ordering::Release);
-        assert!(shared_resolver.allow_loopback_for_tests());
-        assert_eq!(
-            shared_resolver
-                .validate_addrs(vec![loopback_v4, loopback_v6])
-                .expect("loopback deve ser permitido quando allow_loopback_for_tests == true"),
-            vec![loopback_v4, loopback_v6]
+        // Em produção (allow_loopback=false), localhost deve ser rejeitado na resolução DNS.
+        assert!(
+            strict_resolver
+                .resolve("localhost".parse().unwrap())
+                .await
+                .is_err(),
+            "SafeEgressResolver estrito deve rejeitar resolução DNS de localhost"
         );
 
-        for raw in [
+        // O reqwest::Client interno de HttpRevocationFetcher deve bloquear localhost antes de conectar.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let router = Router::new().route(
+            "/rebind.crl",
+            get(move || {
+                let c = Arc::clone(&hits_srv);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, vec![0x30u8; 8])
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let blocked_req = strict_fetcher
+            .client
+            .get(format!("http://localhost:{}/rebind.crl", addr.port()))
+            .send()
+            .await;
+        assert!(
+            blocked_req.is_err(),
+            "HttpRevocationFetcher::new deve bloquear conexão DNS para localhost via SafeEgressResolver"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição deve atingir o servidor local quando SafeEgressResolver bloqueia"
+        );
+        server_handle.abort();
+
+        // DNS rebinding misto (IP público + IP privado/metadata/loopback) deve falhar fechado.
+        for rebinding_target in [
+            "10.0.0.1:80",
+            "172.16.0.1:80",
+            "192.168.1.1:80",
+            "100.64.0.1:80",
             "169.254.169.254:80",
-            "10.0.0.1:443",
-            "[::ffff:169.254.169.254]:80",
+            "240.0.0.1:80",
+            "[fe80::1]:80",
+            "[fc00::1]:80",
             "[fd00:ec2::254]:80",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:10.0.0.1]:80",
         ] {
-            let addr: SocketAddr = raw.parse().unwrap();
+            let mixed: Vec<SocketAddr> = vec![
+                "93.184.216.34:443".parse().unwrap(),
+                rebinding_target.parse().unwrap(),
+            ];
             assert!(
-                shared_resolver.validate_addrs(vec![addr]).is_err(),
-                "{raw} deve permanecer bloqueado mesmo com allow_loopback_for_tests == true"
+                strict_resolver.validate_addrs(mixed.clone()).is_err(),
+                "SafeEgressResolver estrito deve rejeitar DNS rebinding contendo {rebinding_target}"
+            );
+            assert!(
+                test_loopback_resolver.validate_addrs(mixed).is_err(),
+                "SafeEgressResolver (allow_loopback=true) deve rejeitar DNS rebinding privado/metadata contendo {rebinding_target}"
             );
         }
+
+        // Lista DNS vazia deve falhar fechado; IP público válido deve passar.
+        assert!(strict_resolver.validate_addrs(vec![]).is_err());
+        assert!(strict_resolver
+            .validate_addrs(vec!["93.184.216.34:443".parse().unwrap()])
+            .is_ok());
     }
 
     #[tokio::test]
@@ -1740,7 +1628,7 @@ mod tests {
         );
 
         // 2. Habilitar with_allow_loopback_for_tests(true) no fetcher já construído deve
-        //    refletir imediatamente no reqwest::Client via Arc<AtomicBool> compartilhado.
+        //    refletir imediatamente no reqwest::Client ao reconstruir o SafeEgressResolver.
         let test_fetcher = prod_fetcher.with_allow_loopback_for_tests(true);
         let direct_resp =
             test_fetcher.client.get(&localhost_url).send().await.expect(
