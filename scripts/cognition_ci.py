@@ -8,10 +8,153 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = Path("docs/COGNITION-SDK.md")
+AGI_PREFLIGHT_SCHEMA_VERSION = "arkhe.agi_preflight.v1"
+AGI_PREFLIGHT_REQUIRED_GATE_IDS: tuple[str, ...] = (
+    "constitutional-parity",
+    "rust-metacognition",
+    "rust-constitutional-enforcement",
+    "rust-dream-rsi-phic",
+    "python-cognition-critical",
+    "python-patchwork-audit",
+    "ruff-check",
+    "ruff-format",
+    "guardrail-pt-br-locale",
+    "guardrail-spec-lock",
+    "guardrail-python-undefined-names",
+)
+AGI_PREFLIGHT_CRITICAL_PYTHON_PATHS: tuple[str, ...] = (
+    "scripts/cognition_ci.py",
+    "scripts/sync_constitutional_invariants.py",
+    "scripts/check_pt_br_locale.py",
+    "scripts/verify_spec_lock.py",
+    "scripts/check_python_undefined_names.py",
+    "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py",
+    "cognition/arkhe-runtime/arkhe_runtime/metacognition/rollback.py",
+    "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
+    "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+)
+AGI_PREFLIGHT_PYTHON_TEST_PATHS: tuple[str, ...] = (
+    "cognition/arkhe-runtime/tests/test_l4_gate.py",
+    "cognition/arkhe-runtime/tests/test_operational_governance.py",
+    "cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py",
+    "cognition/arkhe-runtime/tests/test_gate_invariants.py",
+)
+
+
+@dataclass(frozen=True)
+class AgiPreflightGate:
+    """Especificação determinística de um portão obrigatório do preflight unificado da AGI."""
+
+    gate_id: str
+    category: str
+    description: str
+    command: tuple[str, ...]
+    env_overrides: tuple[tuple[str, str], ...] = ()
+    required: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "gate_id": self.gate_id,
+            "category": self.category,
+            "description": self.description,
+            "command": list(self.command),
+            "env_overrides": dict(self.env_overrides),
+            "required": self.required,
+        }
+
+
+@dataclass(frozen=True)
+class AgiPreflightGateResult:
+    """Resultado individual da execução de um portão do preflight unificado da AGI."""
+
+    gate_id: str
+    category: str
+    status: str
+    exit_code: int
+    duration_ms: int
+    command: tuple[str, ...]
+    error: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        data["command"] = list(self.command)
+        return data
+
+
+@dataclass(frozen=True)
+class AgiPreflightReport:
+    """Relatório estruturado fail-closed emitido pelo preflight unificado da AGI."""
+
+    schema: str
+    repo_root: str
+    sibling_quadratic_agi_root: str | None
+    scope: str
+    dry_run: bool
+    ok: bool
+    failed_gates: tuple[str, ...]
+    results: tuple[AgiPreflightGateResult, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema": self.schema,
+            "repo_root": self.repo_root,
+            "sibling_quadratic_agi_root": self.sibling_quadratic_agi_root,
+            "scope": self.scope,
+            "dry_run": self.dry_run,
+            "ok": self.ok,
+            "failed_gates": list(self.failed_gates),
+            "results": [item.to_dict() for item in self.results],
+        }
+
+
+AgiPreflightRunner = Callable[[AgiPreflightGate, Path], tuple[int, str]]
+
+
+def resolve_sibling_quadratic_agi_root(
+    repo_root: Path,
+    sibling_repos: Path | None = None,
+) -> Path | None:
+    """Resolve de forma segura o checkout irmão `quadratic-agi` (fail-closed se explícito e ausente)."""
+    raise NotImplementedError(
+        "FAIL_CLOSED: resolve_sibling_quadratic_agi_root ainda não implementado"
+    )
+
+
+def build_agi_preflight_gates(
+    repo_root: Path = ROOT,
+    *,
+    python_executable: str = sys.executable,
+    sibling_quadratic_agi_root: Path | None = None,
+) -> list[AgiPreflightGate]:
+    """Constrói a sequência determinística de portões obrigatórios do preflight unificado da AGI."""
+    raise NotImplementedError("FAIL_CLOSED: build_agi_preflight_gates ainda não implementado")
+
+
+def run_agi_preflight(
+    repo_root: Path = ROOT,
+    *,
+    sibling_repos: Path | None = None,
+    gates: list[AgiPreflightGate] | None = None,
+    selected_gates: tuple[str, ...] | None = None,
+    fail_fast: bool = False,
+    dry_run: bool = False,
+    runner: AgiPreflightRunner | None = None,
+) -> AgiPreflightReport:
+    """Executa o preflight unificado da AGI em modo estritamente fail-closed."""
+    raise NotImplementedError("FAIL_CLOSED: run_agi_preflight ainda não implementado")
+
+
+def format_agi_preflight_report(report: AgiPreflightReport) -> str:
+    """Formata o relatório do preflight unificado da AGI em pt-BR para o terminal."""
+    raise NotImplementedError("FAIL_CLOSED: format_agi_preflight_report ainda não implementado")
+
+
 GATES = {
     "conformance": [("cognition", ["scripts/cognition_conformance.py"])],
     "dependencies": [
