@@ -4095,3 +4095,49 @@ def test_asm_claim_registry_export() -> None:
             policy_version=1,
             candidate_act_receipts=(),
         )
+
+
+def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_and_depth():
+    """Guardrail 1: handoff cross-instância do `WorkingMemoryAsmEngine` acoplado ao `AgenticCognitiveCycle`."""
+    from arkhe_runtime.episodic_memory import (
+        CrossInstanceContinuityProtocol,
+        SelfReferenceContinuityError,
+        WorkingMemoryAsmEngine,
+    )
+    from arkhe_runtime.metacognition import MAX_STATE_DEPTH
+
+    asm_a = WorkingMemoryAsmEngine(max_active_slots=3)
+    assert isinstance(asm_a, CrossInstanceContinuityProtocol)
+    cycle_a = AgenticCognitiveCycle(allow_simulation_fallback=True, asm_controller=asm_a)
+    cycle_a.step_index = 0
+    dec_a = cycle_a.decide(NOMINAL, mutate=True)
+    assert dec_a["asm_working_memory"].admitted_slot is not None
+    slot_a_id = dec_a["asm_working_memory"].admitted_slot.slot_id
+
+    snap_a = asm_a.export_snapshot(instance_id="cycle-instance-a")
+    assert snap_a.self_reference.recursion_depth == 0
+
+    # Continuidade válida para segunda instância de ciclo cognitivo.
+    asm_b = WorkingMemoryAsmEngine(max_active_slots=3)
+    asm_b.restore_snapshot(snap_a, target_instance_id="cycle-instance-b")
+    assert asm_b.get_slot(slot_a_id) is not None
+
+    cycle_b = AgenticCognitiveCycle(allow_simulation_fallback=True, asm_controller=asm_b)
+    cycle_b.step_index = 1
+    dec_b = cycle_b.decide(NOMINAL, mutate=True)
+    assert dec_b["asm_working_memory"].admitted_slot is not None
+    slot_b_id = dec_b["asm_working_memory"].admitted_slot.slot_id
+    snap_b = asm_b.export_snapshot(instance_id="cycle-instance-b")
+    assert snap_b.self_reference.recursion_depth == 1
+
+    # Ciclo cross-instância (B -> A) e excesso de profundidade (> MAX_STATE_DEPTH) falham fechado com rollback.
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_CROSS_INSTANCE_CYCLE"):
+        asm_a.restore_snapshot(snap_b, target_instance_id="cycle-instance-a")
+    assert asm_a.get_slot(slot_a_id) is not None
+    assert asm_a.get_slot(slot_b_id) is None
+
+    deep_meta: dict = {"leaf": 1}
+    for _ in range(MAX_STATE_DEPTH + 1):
+        deep_meta = {"next": deep_meta}
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
+        asm_b.export_snapshot(instance_id="cycle-instance-b", metadata=deep_meta)
