@@ -68,15 +68,14 @@ pub fn compute_evm_channel_id(
     sender_pubkey_hash: [u8; 32],
     creation_nonce: u64,
 ) -> [u8; 32] {
-    let _ = (
-        chain_id,
-        verifying_contract,
-        sender,
-        recipient,
-        sender_pubkey_hash,
-        creation_nonce,
-    );
-    todo!("Implementar layout canônico ABI de 192 bytes no Commit 2")
+    let mut buf = [0u8; 192];
+    buf[24..32].copy_from_slice(&chain_id.to_be_bytes());
+    buf[44..64].copy_from_slice(&verifying_contract);
+    buf[76..96].copy_from_slice(&sender);
+    buf[108..128].copy_from_slice(&recipient);
+    buf[128..160].copy_from_slice(&sender_pubkey_hash);
+    buf[184..192].copy_from_slice(&creation_nonce.to_be_bytes());
+    Keccak256::digest(buf).into()
 }
 
 /// Calcula `keccak256(abi.encode(verifying_contract, chain_id, channel_id, amount, nonce))`
@@ -640,6 +639,142 @@ mod tests {
         let nonce_err = chan.stream_payment(1, &sender_kp).unwrap_err();
         assert_eq!(nonce_err, ChannelError::ArithmeticOverflow);
         assert_eq!(chan.nonce, u64::MAX);
+    }
+
+    #[test]
+    fn test_channel_id_matches_payment_channel_sol_and_rejects_unknown_fields() {
+        let chain_id: u64 = 31337;
+
+        let mut verifying_contract = [0u8; 20];
+        verifying_contract[18] = 0x50;
+        verifying_contract[19] = 0x00;
+
+        let mut sender = [0u8; 20];
+        sender[17] = 0x0a;
+        sender[18] = 0x11;
+        sender[19] = 0xce;
+
+        let mut recipient = [0u8; 20];
+        recipient[18] = 0x0b;
+        recipient[19] = 0x0b;
+
+        let sender_pubkey_hash = [0x11u8; 32];
+        let creation_nonce: u64 = 1;
+
+        let channel_id = compute_evm_channel_id(
+            chain_id,
+            verifying_contract,
+            sender,
+            recipient,
+            sender_pubkey_hash,
+            creation_nonce,
+        );
+
+        // Referência direta do layout ABI de 192 bytes de PaymentChannel.sol::openChannel:
+        // keccak256(abi.encode(uint256(31337), address(0x5000), address(0xA11CE), address(0xB0B), bytes32(0x11..11), uint256(1)))
+        let mut expected_abi = Vec::with_capacity(192);
+        expected_abi.extend_from_slice(&[0u8; 24]);
+        expected_abi.extend_from_slice(&chain_id.to_be_bytes());
+        expected_abi.extend_from_slice(&[0u8; 12]);
+        expected_abi.extend_from_slice(&verifying_contract);
+        expected_abi.extend_from_slice(&[0u8; 12]);
+        expected_abi.extend_from_slice(&sender);
+        expected_abi.extend_from_slice(&[0u8; 12]);
+        expected_abi.extend_from_slice(&recipient);
+        expected_abi.extend_from_slice(&sender_pubkey_hash);
+        expected_abi.extend_from_slice(&[0u8; 24]);
+        expected_abi.extend_from_slice(&creation_nonce.to_be_bytes());
+        assert_eq!(expected_abi.len(), 192);
+        let expected_digest: [u8; 32] = Keccak256::digest(&expected_abi).into();
+        assert_eq!(channel_id, expected_digest);
+        assert_eq!(
+            hex::encode(channel_id),
+            "9b222a1d17166a0a1a20df2f51e8fdce95e8bf8979be2ed06e6b01bdc6088f0f"
+        );
+
+        // Alterar sender_pubkey_hash ou creation_nonce deve mudar o channel_id
+        let different_pk_id = compute_evm_channel_id(
+            chain_id,
+            verifying_contract,
+            sender,
+            recipient,
+            [0x22u8; 32],
+            creation_nonce,
+        );
+        assert_ne!(channel_id, different_pk_id);
+
+        let different_nonce_id = compute_evm_channel_id(
+            chain_id,
+            verifying_contract,
+            sender,
+            recipient,
+            sender_pubkey_hash,
+            2,
+        );
+        assert_ne!(channel_id, different_nonce_id);
+
+        // Layout legado de 160 bytes não deve coincidir com o layout canônico de 192 bytes
+        let mut legacy_buf = [0u8; 160];
+        legacy_buf[12..32].copy_from_slice(&verifying_contract);
+        legacy_buf[56..64].copy_from_slice(&chain_id.to_be_bytes());
+        legacy_buf[76..96].copy_from_slice(&sender);
+        legacy_buf[108..128].copy_from_slice(&recipient);
+        legacy_buf[152..160].copy_from_slice(&creation_nonce.to_be_bytes());
+        let legacy_id: [u8; 32] = Keccak256::digest(legacy_buf).into();
+        assert_ne!(channel_id, legacy_id);
+
+        // #[serde(deny_unknown_fields)] deve rejeitar campos desconhecidos em EvmBinding
+        let binding = EvmBinding {
+            chain_id,
+            verifying_contract,
+            channel_id,
+            sender_address: sender,
+            sender_pubkey_hash,
+            creation_nonce,
+        };
+        let mut binding_json = serde_json::to_value(&binding).unwrap();
+        binding_json
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".into(), serde_json::json!(true));
+        let binding_err = serde_json::from_value::<EvmBinding>(binding_json).unwrap_err();
+        assert!(
+            binding_err.to_string().contains("unknown field"),
+            "esperava rejeição de campo desconhecido em EvmBinding, obteve: {binding_err}"
+        );
+
+        // #[serde(deny_unknown_fields)] deve rejeitar campos desconhecidos em PaymentChannel e StreamingSettlement
+        let sender_kp = MlDsa65KeyPair::generate();
+        let mut chan = PaymentChannel::new_with_evm_binding(
+            format!("0x{}", hex::encode(sender)),
+            sender_kp.public.clone(),
+            format!("0x{}", hex::encode(recipient)),
+            1_000,
+            binding,
+        );
+        let mut chan_json = serde_json::to_value(&chan).unwrap();
+        chan_json
+            .as_object_mut()
+            .unwrap()
+            .insert("injected_flag".into(), serde_json::json!(123));
+        let chan_err = serde_json::from_value::<PaymentChannel>(chan_json).unwrap_err();
+        assert!(
+            chan_err.to_string().contains("unknown field"),
+            "esperava rejeição de campo desconhecido em PaymentChannel, obteve: {chan_err}"
+        );
+
+        let settlement = chan.stream_payment(250, &sender_kp).unwrap();
+        let mut settlement_json = serde_json::to_value(&settlement).unwrap();
+        settlement_json
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_meta".into(), serde_json::json!("forged"));
+        let settlement_err =
+            serde_json::from_value::<StreamingSettlement>(settlement_json).unwrap_err();
+        assert!(
+            settlement_err.to_string().contains("unknown field"),
+            "esperava rejeição de campo desconhecido em StreamingSettlement, obteve: {settlement_err}"
+        );
     }
 
     #[cfg(feature = "legacy-evm-secp256k1")]
