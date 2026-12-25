@@ -4476,4 +4476,41 @@ test('arkhe-intra recovery boundaries use shared @arkhe/ui views with home and w
   assert.equal(loadingSrc.includes('className="panel status-page"'), false, 'app/loading.tsx deve substituir o fallback artesanal .status-page');
 });
 
+test('test_shell_guards_logout_busy_and_dashboard_error_retry', () => {
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+
+  // 1. Guarda logoutBusy + disabled={logoutBusy} + limpeza de erro no botão de saída
+  assert.match(
+    shellSrc,
+    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState\(\s*false\s*\)/,
+    'components/shell.tsx deve declarar estado logoutBusy inicializado com false',
+  );
+  assert.match(
+    shellSrc,
+    /<button\b[^>]*aria-label="Sair da conta"[^>]*disabled=\{logoutBusy\}[^>]*onClick=\{async\s*\(\)\s*=>\s*\{[\s\S]*?if\s*\(\s*logoutBusy\s*\)\s*return;[\s\S]*?setLogoutBusy\(true\);[\s\S]*?setLogoutError\(''\);[\s\S]*?await\s+api\('logout',\s*\{\}\);[\s\S]*?finally\s*\{[\s\S]*?setLogoutBusy\(false\);[\s\S]*?\}/,
+    'botão "Sair da conta" em components/shell.tsx deve usar disabled={logoutBusy}, limpar logoutError antes da requisição e resetar logoutBusy em finally',
+  );
+
+  // 2. Ramo dashboard.isError no status-banner com botão "Tentar novamente" (disabled={dashboard.isFetching})
+  const bannerMatch = shellSrc.match(/<div className="status-banner">([\s\S]*?)<\/div>\s*<div className="workspace">/);
+  assert.ok(bannerMatch, 'components/shell.tsx deve conter o bloco .status-banner antes de .workspace');
+  const bannerSrc = bannerMatch[1];
+
+  assert.ok(
+    bannerSrc.includes('<LiveStatus'),
+    '.status-banner em components/shell.tsx deve preservar <LiveStatus>',
+  );
+  assert.match(
+    bannerSrc,
+    /dashboard\.isError/,
+    '.status-banner em components/shell.tsx deve tratar explicitamente o ramo dashboard.isError em vez de ficar preso em "Consultando…"',
+  );
+  assert.match(
+    bannerSrc,
+    /dashboard\.isError\s*\?[\s\S]*?<button\b[^>]*type="button"[^>]*disabled=\{dashboard\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*(?:void\s+)?dashboard\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    '.status-banner em components/shell.tsx deve renderizar botão "Tentar novamente" com disabled={dashboard.isFetching} e onClick chamando dashboard.refetch() quando dashboard.isError for verdadeiro',
+  );
+});
+
+
 

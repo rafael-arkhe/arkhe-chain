@@ -994,4 +994,24 @@ test('test_api_tokens_panel_blocks_mint_form_fail_closed_on_config_error', () =>
   );
 });
 
+test('test_api_tokens_panel_disables_retry_while_fetching', () => {
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+
+  const errorBranchMatch = panelSource.match(
+    /listState\.kind === 'error'\s*\?\s*\(\s*<div className="api-tokens-error-state"[^>]*>([\s\S]*?)<\/div>\s*\)/,
+  );
+  assert.ok(
+    errorBranchMatch,
+    'api-tokens-panel.tsx deve manter o ramo listState.kind === "error" com .api-tokens-error-state',
+  );
+  const errorBranch = errorBranchMatch[1];
+
+  assert.match(
+    errorBranch,
+    /<button\b[^>]*type="button"[^>]*disabled=\{tokensQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*(?:void\s+)?tokensQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'botão "Tentar novamente" do estado de erro em api-tokens-panel.tsx deve declarar disabled={tokensQuery.isFetching} e acionar tokensQuery.refetch()',
+  );
+});
+
+
 
