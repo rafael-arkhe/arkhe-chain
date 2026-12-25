@@ -139,6 +139,9 @@ from arkhe_runtime.arch_expressivity_bench import (
     SUB_NC1_TC0_CLASSES as SUB_NC1_TC0_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
+)
+from arkhe_runtime.arch_expressivity_bench import (
     ArchExpressivityBenchError,
     verify_negative_boundary_report,
     verify_permutation_composition_report,
@@ -7111,7 +7114,7 @@ def _validate_arch_g2_bundle_fields(
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
-        clean_expressivity in SUB_NC1_TC0_CLASSES
+        clean_expressivity in TC0_EXPRESSIVITY_CLASSES
         and clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
@@ -7145,7 +7148,7 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
             else:
                 if (
-                    clean_expressivity in SUB_NC1_TC0_CLASSES
+                    clean_expressivity in TC0_EXPRESSIVITY_CLASSES
                     or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)

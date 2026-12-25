@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -19,6 +20,86 @@ WORKFLOW_PATH = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
 PRECOMMIT_PATH = ROOT / ".pre-commit-config.yaml"
 AGENTS_MD_PATH = ROOT / "AGENTS.md"
 MODEL_REGISTRY_SOL_PATH = ROOT / "contracts" / "agievm" / "src" / "ModelRegistry.sol"
+ARCH_EXPRESSIVITY_CONTRACT_PATH = (
+    ROOT / "cognition" / "arkhe-runtime" / "arkhe_runtime" / "arch_expressivity_contract.py"
+)
+ARCH_EXPRESSIVITY_BENCH_PATH = (
+    ROOT / "cognition" / "arkhe-runtime" / "arkhe_runtime" / "arch_expressivity_bench.py"
+)
+
+
+def _extract_enum_str_values_ast(source_path: Path, class_name: str) -> set[str]:
+    """Lê membros string de um `Enum` via AST sem importar dependências externas (ex.: cryptography)."""
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            values: set[str] = set()
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    values.add(stmt.value.value)
+            if not values:
+                raise AssertionError(f"Enum {class_name} sem membros string em {source_path}")
+            return values
+    raise AssertionError(f"Classe {class_name} não encontrada em {source_path}")
+
+
+def _extract_allowed_expressivity_classes_ast(source_path: Path) -> set[str]:
+    """Extrai `ALLOWED_EXPRESSIVITY_CLASSES` via AST resolvendo constantes string do módulo."""
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    str_constants: dict[str, str] = {}
+    target_expr: ast.AST | None = None
+
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    str_constants[target.id] = node.value.value
+                elif target.id == "ALLOWED_EXPRESSIVITY_CLASSES":
+                    target_expr = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if (
+                node.value is not None
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                str_constants[node.target.id] = node.value.value
+            elif node.target.id == "ALLOWED_EXPRESSIVITY_CLASSES" and node.value is not None:
+                target_expr = node.value
+
+    if target_expr is None:
+        raise AssertionError(f"ALLOWED_EXPRESSIVITY_CLASSES não encontrada em {source_path}")
+
+    if (
+        isinstance(target_expr, ast.Call)
+        and isinstance(target_expr.func, ast.Name)
+        and target_expr.func.id in {"frozenset", "set"}
+        and len(target_expr.args) == 1
+        and isinstance(target_expr.args[0], (ast.Set, ast.List, ast.Tuple))
+    ):
+        resolved: set[str] = set()
+        for elt in target_expr.args[0].elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                resolved.add(elt.value)
+            elif isinstance(elt, ast.Name) and elt.id in str_constants:
+                resolved.add(str_constants[elt.id])
+            else:
+                raise AssertionError(
+                    f"Elemento não suportado em ALLOWED_EXPRESSIVITY_CLASSES ({source_path}): "
+                    f"{ast.dump(elt)}"
+                )
+        return resolved
+
+    raise AssertionError(
+        f"Forma não suportada para ALLOWED_EXPRESSIVITY_CLASSES em {source_path}: "
+        f"{ast.dump(target_expr)}"
+    )
 
 
 def _sample_s5_cases(*, correct: bool = True) -> list[dict[str, Any]]:
@@ -171,6 +252,46 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
         assert rep.permutation_result is not None
         self.assertEqual(rep.permutation_result.verdict, l2a.PermutationVerdict.OUT_OF_CLASS)
 
+    def test_rejects_tc0_ssm_linear_claiming_s5_and_accepts_honest_out_of_class(self) -> None:
+        ssm_claim = _make_manifest(
+            expressivity_class="TC0_SSM_LINEAR",
+            claims_solves=True,
+            verdict=l2a.PermutationVerdict.IN_CLASS.value,
+            correct_cases=True,
+        )
+        rep_claim = l2a.audit_l2_manifest_dict(ssm_claim, source="tc0-ssm-claim.json")
+        self.assertFalse(rep_claim.passed)
+        self.assertTrue(
+            any(
+                v.code == l2a.ERR_TC0_PERMUTATION_CLAIM
+                and v.verdict == l2a.PermutationVerdict.OUT_OF_CLASS.value
+                for v in rep_claim.violations
+            ),
+            msg=rep_claim.violations,
+        )
+
+        honest_ssm = _make_manifest(
+            expressivity_class="TC0_SSM_LINEAR",
+            claims_solves=False,
+            verdict=l2a.PermutationVerdict.OUT_OF_CLASS.value,
+            claimed_accuracy=0.0,
+            correct_cases=False,
+            negative_benchmarks=[
+                {
+                    "benchmark_id": "s5-permutation-composition-len2-ssm-linear",
+                    "task_family": "permutation_composition_s5",
+                    "expected_failure_mode": "TC0_SSM_LINEAR não resolve composição em S5 (NC1-completo)",
+                    "measured_accuracy": 0.0,
+                    "max_claimed_accuracy": 0.1,
+                    "verdict": l2a.NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                }
+            ],
+        )
+        rep_ok = l2a.audit_l2_manifest_dict(honest_ssm, source="tc0-ssm-honest.json")
+        self.assertTrue(rep_ok.passed, msg=rep_ok.violations)
+        assert rep_ok.permutation_result is not None
+        self.assertEqual(rep_ok.permutation_result.verdict, l2a.PermutationVerdict.OUT_OF_CLASS)
+
     def test_l2_manifest_audit_accepts_tc0_ssm_linear_out_of_class_and_blocks_s5_claim(
         self,
     ) -> None:
@@ -246,6 +367,50 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
 
 class L2ManifestAuditCiConsumerContractTests(unittest.TestCase):
     """Teste consumidor que falha se o script de auditoria L2 ou a etapa de CI forem removidos."""
+
+    def test_expressivity_class_parity_across_contract_schema_bench_and_audit(self) -> None:
+        """Falha se `ALLOWED_EXPRESSIVITY_CLASSES` ou o schema L2 divergirem do enum canônico."""
+        self.assertTrue(
+            ARCH_EXPRESSIVITY_CONTRACT_PATH.is_file(),
+            f"Contrato canônico ausente: {ARCH_EXPRESSIVITY_CONTRACT_PATH}",
+        )
+        self.assertTrue(
+            ARCH_EXPRESSIVITY_BENCH_PATH.is_file(),
+            f"Benchmark ARCH-G2 ausente: {ARCH_EXPRESSIVITY_BENCH_PATH}",
+        )
+
+        contract_enum_values = _extract_enum_str_values_ast(
+            ARCH_EXPRESSIVITY_CONTRACT_PATH, "ExpressivityClass"
+        )
+        self.assertIn("OUT_OF_CLASS", contract_enum_values)
+        canonical_declared_classes = contract_enum_values - {"OUT_OF_CLASS"}
+        self.assertIn("TC0_SSM_LINEAR", canonical_declared_classes)
+
+        schema = l2a.load_l2_manifest_schema(ROOT)
+        schema_enum = set(schema["properties"]["expressivity_class"]["enum"])
+        self.assertEqual(
+            schema_enum,
+            canonical_declared_classes,
+            "schemas/l2-model-manifest.v1.schema.json divergiu de ExpressivityClass canônico.",
+        )
+
+        bench_allowed = _extract_allowed_expressivity_classes_ast(ARCH_EXPRESSIVITY_BENCH_PATH)
+        self.assertEqual(
+            bench_allowed,
+            canonical_declared_classes,
+            "ALLOWED_EXPRESSIVITY_CLASSES em arch_expressivity_bench.py divergiu de ExpressivityClass.",
+        )
+
+        self.assertEqual(
+            set(l2a.ALLOWED_EXPRESSIVITY_CLASSES),
+            canonical_declared_classes,
+            "ALLOWED_EXPRESSIVITY_CLASSES em scripts/check_l2_manifest_audit.py divergiu de ExpressivityClass.",
+        )
+        self.assertEqual(
+            {item.value for item in l2a.ExpressivityClass},
+            canonical_declared_classes,
+            "ExpressivityClass em scripts/check_l2_manifest_audit.py divergiu do enum canônico.",
+        )
 
     def test_ci_workflow_actively_runs_l2_manifest_audit_fail_closed(self) -> None:
         self.assertTrue(WORKFLOW_PATH.is_file(), f"Workflow ausente: {WORKFLOW_PATH}")

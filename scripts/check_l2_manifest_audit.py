@@ -71,12 +71,13 @@ class NegativeBenchmarkVerdict(str, Enum):
 
 
 ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(item.value for item in ExpressivityClass)
-SUB_NC1_TC0_CLASSES: frozenset[str] = frozenset(
+TC0_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
     {
         ExpressivityClass.TC0.value,
         ExpressivityClass.TC0_SSM_LINEAR.value,
     }
 )
+SUB_NC1_TC0_CLASSES: frozenset[str] = TC0_EXPRESSIVITY_CLASSES
 ALLOWED_PERMUTATION_VERDICTS: frozenset[str] = frozenset(item.value for item in PermutationVerdict)
 ALLOWED_NEGATIVE_VERDICTS: frozenset[str] = frozenset(
     item.value for item in NegativeBenchmarkVerdict
@@ -1037,6 +1038,7 @@ __all__ = [
     "ROOT",
     "SHA256_HEX_RE",
     "SUB_NC1_TC0_CLASSES",
+    "TC0_EXPRESSIVITY_CLASSES",
     "audit_l2_manifest_dict",
     "audit_l2_manifest_file",
     "compose_permutations",

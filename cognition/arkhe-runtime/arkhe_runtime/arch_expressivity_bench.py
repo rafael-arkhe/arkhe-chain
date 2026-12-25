@@ -47,12 +47,13 @@ ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
         EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
     }
 )
-SUB_NC1_TC0_CLASSES: frozenset[str] = frozenset(
+TC0_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
     {
         EXPRESSIVITY_CLASS_TC0,
         EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
     }
 )
+SUB_NC1_TC0_CLASSES: frozenset[str] = TC0_EXPRESSIVITY_CLASSES
 
 PERMUTATION_STATUS_IN_CLASS = "IN_CLASS"
 PERMUTATION_STATUS_OUT_OF_CLASS = "OUT_OF_CLASS"
@@ -598,6 +599,7 @@ __all__ = [
     "S5_DEGREE",
     "S5_IDENTITY",
     "SUB_NC1_TC0_CLASSES",
+    "TC0_EXPRESSIVITY_CLASSES",
     "ArchExpressivityBenchError",
     "NegativeBoundaryBenchmarkReport",
     "NegativeBoundaryCase",
