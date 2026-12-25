@@ -1,0 +1,278 @@
+{
+  "schema_version": "1.0",
+  "manifest_id": "arkhe-rust-db-t-mapping",
+  "source_spec": "aaca-asi-db-arch-v1.2-draft",
+  "description": "Manifesto canônico de mapeamento leve dos protocolos DB-T01..DB-T32 para testes de integração Rust já existentes via cargo test. Os protocolos DB-T03, DB-T13, DB-T23 e DB-T29 estão mapeados; os demais 28 cenários permanecem em NOT_RUN para fases subsequentes.",
+  "total_protocols": 32,
+  "protocols": [
+    {
+      "protocol_id": "DB-T01",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T02",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T03",
+      "status": "MAPPED",
+      "phase": "phase-1-rust-reuse",
+      "description": "Durabilidade SQLite WAL (journal_mode=WAL, synchronous=FULL, foreign_keys=ON), recuperação pós-queda abrupta sem checkpoint truncado, preservação do diário de replay (INV-ARKHE-07) e reconciliação do FileAnchorStore.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_enforces_wal_synchronous_full_and_recovers_after_abrupt_drop",
+          "durability_policy_fails_closed_when_pragmas_are_relaxed",
+          "file_anchor_store_reuses_fd_preserves_jsonl_schema_and_recovers_after_rotation"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
+    },
+    {
+      "protocol_id": "DB-T04",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T05",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T06",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T07",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T08",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T09",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T10",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T11",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T12",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T13",
+      "status": "MAPPED",
+      "phase": "phase-1-rust-reuse",
+      "description": "Outbox durável Prepare -> Execute -> RECONCILIATION_REQUIRED sob timeout HTTP ou HTTP 500 ambíguo, bloqueio fail-closed de reenvio duplicado pós-restart e barreira /readyz 503 até reconciliação explícita.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "exec_dispatch_records_prepare_to_execute_before_http_and_marks_reconciliation_required_on_timeout",
+          "exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry",
+          "from_env_rejects_in_memory_outbox_with_http_provider_and_readyz_blocks_on_pending_outbox"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
+    },
+    {
+      "protocol_id": "DB-T14",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T15",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T16",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T17",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T18",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T19",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T20",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T21",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T22",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T23",
+      "status": "MAPPED",
+      "phase": "phase-1-rust-reuse",
+      "description": "Replay idempotente pós-restart sem chamadas HTTP duplicadas, compactação concorrente não bloqueante do WAL NDJSON do outbox, migração atômica de snapshot JSON legado e rejeição fail-closed de WAL corrompido.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http",
+          "exec_dispatch_wal_actor_concurrent_non_blocking_compaction_and_post_restart_replay",
+          "exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
+    },
+    {
+      "protocol_id": "DB-T24",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T25",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T26",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T27",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T28",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T29",
+      "status": "MAPPED",
+      "phase": "phase-1-rust-reuse",
+      "description": "Recuperação de queda abrupta de processo (exit 73) entre enfileiramento no outbox Postgres e publicação no Kafka preservando contexto W3C traceparent e ancoragem durável.",
+      "cargo_test": {
+        "package": "arkhe-ask",
+        "test_target": "crash_recovery",
+        "source_file": "apps/arkhe-ask/tests/crash_recovery.rs",
+        "test_functions": [
+          "crash_between_enqueue_and_publish_keeps_trace_context"
+        ],
+        "requires_ignored": true,
+        "external_dependencies": [
+          "postgres",
+          "kafka"
+        ]
+      }
+    },
+    {
+      "protocol_id": "DB-T30",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T31",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T32",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    }
+  ]
+}
