@@ -202,6 +202,85 @@ export interface CspTelemetry7dArtifact {
 }
 
 /**
+ * Enum fechado das 3 fontes independentes obrigatórias para promoção de
+ * Trusted Types de Report-Only para Enforce (XSS-Gate G15–G18).
+ */
+export type TrustedTypesPromotionSource =
+  | "static_scan"
+  | "e2e_playwright"
+  | "csp_report_7d";
+
+/**
+ * Evidência fechada de isolamento cross-realm (iframe `about:blank` e `Worker` sem `TrustedScriptURL`).
+ */
+export interface TrustedTypesIsolatedWorldsEvidenceV1 {
+  readonly iframe_about_blank_probed: boolean;
+  readonly inner_html_blocked: boolean;
+  readonly script_text_blocked: boolean;
+  readonly worker_plain_string_blocked: boolean;
+  readonly without_tt: number;
+}
+
+/**
+ * Schema fechado da evidência E2E Playwright Chromium para Trusted Types (`<app>/trusted-types-e2e/v1`).
+ */
+export interface TrustedTypesE2eEvidenceV1 {
+  readonly schema: `${string}/trusted-types-e2e/v1`;
+  readonly app_scope: string;
+  readonly browser: "chromium";
+  readonly routes_checked: readonly string[];
+  readonly hydration_violations: number;
+  readonly isolated_worlds: TrustedTypesIsolatedWorldsEvidenceV1;
+  readonly csp_header_enforced: boolean;
+  readonly policies_named: readonly string[];
+  readonly allow_duplicates: false;
+  readonly trusted_types_eval: false;
+  readonly importmap_count: number;
+}
+
+/**
+ * Schema fechado da evidência de varredura estática (`<app>/trusted-types-static-scan/v1`).
+ */
+export interface TrustedTypesStaticScanEvidenceV1 {
+  readonly schema: `${string}/trusted-types-static-scan/v1`;
+  readonly app_scope: string;
+  readonly passed: boolean;
+  readonly direct_worker_violations: number;
+  readonly unsafe_sink_violations: number;
+  readonly forbidden_policy_tokens: number;
+}
+
+/**
+ * Schema fechado da decisão determinística de promoção 3-fontes para Trusted Types Enforce.
+ */
+export interface TrustedTypesPromotionDecisionV1 {
+  readonly schema: `${string}/trusted-types-promotion-decision/v1`;
+  readonly app_scope: string;
+  readonly eligible_for_enforce: boolean;
+  readonly sources_independent: readonly TrustedTypesPromotionSource[];
+  readonly blocking_reasons: readonly string[];
+}
+
+/**
+ * Entrada para avaliação fail-closed de promoção em 3 fontes independentes.
+ */
+export interface EvaluateTrustedTypesPromotion3SourcesInput {
+  readonly appScope: string;
+  readonly staticScan?: TrustedTypesStaticScanEvidenceV1 | null;
+  readonly e2ePlaywright?: TrustedTypesE2eEvidenceV1 | null;
+  readonly cspReport7d?: CspTelemetry7dArtifact | null;
+  readonly requiredPolicies?: readonly string[];
+}
+
+/**
+ * Resultado da avaliação 3-fontes contendo o objeto fechado e sua serialização canônica JCS (`UTF-8 -> NFC -> RFC 8785`).
+ */
+export interface TrustedTypesPromotionEvaluationResult {
+  readonly decision: TrustedTypesPromotionDecisionV1;
+  readonly canonicalJson: string;
+}
+
+/**
  * Schema fechado do recibo determinístico (`UTF-8 -> NFC -> JCS`) retornado por `purgeExpired(nowMs)`.
  * Sem campos opcionais ou livres não tipados.
  */

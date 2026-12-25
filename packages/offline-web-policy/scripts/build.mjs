@@ -70,7 +70,11 @@ console.log("@arkhe/offline-web-policy build concluído.");
 function buildFallbackDts(file) {
   if (file === "csp.ts") {
     return `export type CspTarget = "http" | "meta";
-export interface CspOptions {
+export interface TrustedTypesEnforcementOptions {
+  readonly enforceTrustedTypes?: boolean;
+  readonly trustedTypesPolicies?: readonly string[];
+}
+export interface CspOptions extends TrustedTypesEnforcementOptions {
   readonly allowWasm?: boolean;
   readonly scriptNonce?: string;
   readonly allowInlineStyle?: boolean;
@@ -161,6 +165,53 @@ export interface CspTelemetry7dArtifact {
   readonly violations_legitimate: number;
   readonly sources_independent: readonly string[];
   readonly eligible_for_enforce: boolean;
+}
+export type TrustedTypesPromotionSource = "static_scan" | "e2e_playwright" | "csp_report_7d";
+export interface TrustedTypesIsolatedWorldsEvidenceV1 {
+  readonly iframe_about_blank_probed: boolean;
+  readonly inner_html_blocked: boolean;
+  readonly script_text_blocked: boolean;
+  readonly worker_plain_string_blocked: boolean;
+  readonly without_tt: number;
+}
+export interface TrustedTypesE2eEvidenceV1 {
+  readonly schema: \`\${string}/trusted-types-e2e/v1\`;
+  readonly app_scope: string;
+  readonly browser: "chromium";
+  readonly routes_checked: readonly string[];
+  readonly hydration_violations: number;
+  readonly isolated_worlds: TrustedTypesIsolatedWorldsEvidenceV1;
+  readonly csp_header_enforced: boolean;
+  readonly policies_named: readonly string[];
+  readonly allow_duplicates: false;
+  readonly trusted_types_eval: false;
+  readonly importmap_count: number;
+}
+export interface TrustedTypesStaticScanEvidenceV1 {
+  readonly schema: \`\${string}/trusted-types-static-scan/v1\`;
+  readonly app_scope: string;
+  readonly passed: boolean;
+  readonly direct_worker_violations: number;
+  readonly unsafe_sink_violations: number;
+  readonly forbidden_policy_tokens: number;
+}
+export interface TrustedTypesPromotionDecisionV1 {
+  readonly schema: \`\${string}/trusted-types-promotion-decision/v1\`;
+  readonly app_scope: string;
+  readonly eligible_for_enforce: boolean;
+  readonly sources_independent: readonly TrustedTypesPromotionSource[];
+  readonly blocking_reasons: readonly string[];
+}
+export interface EvaluateTrustedTypesPromotion3SourcesInput {
+  readonly appScope: string;
+  readonly staticScan?: TrustedTypesStaticScanEvidenceV1 | null;
+  readonly e2ePlaywright?: TrustedTypesE2eEvidenceV1 | null;
+  readonly cspReport7d?: CspTelemetry7dArtifact | null;
+  readonly requiredPolicies?: readonly string[];
+}
+export interface TrustedTypesPromotionEvaluationResult {
+  readonly decision: TrustedTypesPromotionDecisionV1;
+  readonly canonicalJson: string;
 }
 export interface CspPurgeReceipt {
   readonly app_scope: string;
@@ -319,9 +370,9 @@ export declare function triggerBlobDownload(
     return `export {};\n`;
   }
   return `export { CSP_REPORT_ACCEPTED_CONTENT_TYPES, CSP_REPORT_COLLECTOR_CONTRACT, CSP_VIOLATION_NOISE_CATEGORIES, DEDUP_WINDOW_MS, DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, MAX_CSP_REPORT_BYTES, OFFLINE_CSP, REPORTING_ENDPOINT_GROUP, REPORT_URI, buildCspMetaTag, buildOfflineCsp, buildReportingEndpointsHeader, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
-export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
+export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesEnforcementOptions, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
 export { CSP_PURGE_RECEIPT_SCHEMA_SUFFIX, CSP_TELEMETRY_SCHEMA_SUFFIX, CSP_TELEMETRY_WINDOW_DAYS, canonicalizeCspField, canonicalizeJcs, classifyCspViolation, computeCspViolationFingerprint, createCspReportHandler, createSqliteCspReportStore, exportCspTelemetry7d, extractCspViolations, normalizeCspAppScope, redactCspSample, sanitizeCspUri, validateCspTelemetry7dArtifact } from "./csp-report-handler.js";
-export type { CspPurgeReceipt, CspReportRequestHandler, CspReportStore, CspTelemetry7dArtifact, ExportCspTelemetry7dOptions, SqliteCspReportStoreOptions } from "./csp-report-handler.js";
+export type { CspPurgeReceipt, CspReportRequestHandler, CspReportStore, CspTelemetry7dArtifact, EvaluateTrustedTypesPromotion3SourcesInput, ExportCspTelemetry7dOptions, SqliteCspReportStoreOptions, TrustedTypesE2eEvidenceV1, TrustedTypesIsolatedWorldsEvidenceV1, TrustedTypesPromotionDecisionV1, TrustedTypesPromotionEvaluationResult, TrustedTypesPromotionSource, TrustedTypesStaticScanEvidenceV1 } from "./csp-report-handler.js";
 export { ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME, createTrustedWorkerScriptUrl } from "./trusted-types.js";
 export type { TrustedScriptURLLike, TrustedTypePolicyFactoryLike, TrustedTypePolicyLike, TrustedWorkerScriptUrlOptions } from "./trusted-types.js";
 export { FONT_STACKS } from "./fonts.js";

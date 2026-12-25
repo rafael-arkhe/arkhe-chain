@@ -1,6 +1,20 @@
 export type CspTarget = "http" | "meta";
 
-export interface CspOptions {
+export interface TrustedTypesEnforcementOptions {
+  /**
+   * Emite `require-trusted-types-for 'script'` e `trusted-types <políticas>` diretamente
+   * no cabeçalho `Content-Security-Policy` (Enforce). Proíbe `'allow-duplicates'`,
+   * `'trusted-types-eval'`, `*` e `'none'`. Padrão: false.
+   */
+  readonly enforceTrustedTypes?: boolean;
+  /**
+   * Lista explícita de políticas Trusted Types nomeadas permitidas quando
+   * `enforceTrustedTypes` é `true`. Padrão: `DEFAULT_TRUSTED_TYPES_POLICIES`.
+   */
+  readonly trustedTypesPolicies?: readonly string[];
+}
+
+export interface CspOptions extends TrustedTypesEnforcementOptions {
   /** Permite 'wasm-unsafe-eval' em script-src para execução WASM local (ex.: blake3-wasm-rs). Padrão: false. */
   readonly allowWasm?: boolean;
   /** Nonce criptográfico hexadecimal de 32 caracteres por requisição adicionado como 'nonce-<hex>' em script-src. */

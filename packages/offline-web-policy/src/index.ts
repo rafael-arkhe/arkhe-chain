@@ -25,6 +25,7 @@ export type {
   CspReportRecord,
   CspTarget,
   CspViolationNoiseCategory,
+  TrustedTypesEnforcementOptions,
   TrustedTypesReportOnlyOptions,
   VercelHeaderItem,
   VercelHeaderRule,
@@ -52,8 +53,15 @@ export type {
   CspReportRequestHandler,
   CspReportStore,
   CspTelemetry7dArtifact,
+  EvaluateTrustedTypesPromotion3SourcesInput,
   ExportCspTelemetry7dOptions,
   SqliteCspReportStoreOptions,
+  TrustedTypesE2eEvidenceV1,
+  TrustedTypesIsolatedWorldsEvidenceV1,
+  TrustedTypesPromotionDecisionV1,
+  TrustedTypesPromotionEvaluationResult,
+  TrustedTypesPromotionSource,
+  TrustedTypesStaticScanEvidenceV1,
 } from "./csp-report-handler.js";
 
 export {
