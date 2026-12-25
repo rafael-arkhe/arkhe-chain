@@ -385,8 +385,8 @@ impl Client {
         Ok(value)
     }
 }
-/// Real HTTP transport with timeout and response bound; no alternate source on failure.
-pub fn fetch_artifact(url: &str) -> Result<Artifact> {
+/// Validates the artifact distribution URL before opening any outbound HTTP connection.
+pub fn validate_artifact_url(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
     if parsed.scheme() != "https"
         && !(parsed.scheme() == "http"
@@ -394,6 +394,12 @@ pub fn fetch_artifact(url: &str) -> Result<Artifact> {
     {
         return Err("HTTPS required outside loopback".into());
     }
+    Ok(())
+}
+
+/// Real HTTP transport with timeout and response bound; no alternate source on failure.
+pub fn fetch_artifact(url: &str) -> Result<Artifact> {
+    validate_artifact_url(url)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())

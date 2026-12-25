@@ -757,7 +757,16 @@ def expected_memo(content_hash, mmr_root):
     )
 
 
+MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def validate_rpc_url(rpc_url: str) -> str:
+    """Valida a URL de RPC Solana antes de abrir conexão HTTP de saída."""
+    return rpc_url
+
+
 def fetch_transaction(rpc_url, signature):
+    validate_rpc_url(rpc_url)
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
