@@ -4636,4 +4636,3 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
                 now_unix_secs=float(NOW + 10),
                 require_non_shadow=True,
             )
-

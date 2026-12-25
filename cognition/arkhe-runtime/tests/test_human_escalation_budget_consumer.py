@@ -375,4 +375,3 @@ def test_authority_token_sign_asi2_requires_human_escalation_budget_fail_closed(
             requested_c2_level=2,
             human_escalation_budget=None,
         )
-
