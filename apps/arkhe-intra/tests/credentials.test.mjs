@@ -673,4 +673,218 @@ test('createRetentionPolicy rejects unknown keys and placeholders fail-closed', 
   });
   assert.equal(policy.id, 'pol-caf\u00e9');
   assert.equal(policy.scope, 'escopo-a\u00e7\u00e3o');
+
+  // Rejeição fail-closed de column e piiFields inválidos
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-invalid-col',
+        scope: 'intra-identity',
+        table: 'auth_login_history',
+        column: 'logged_in_at; DROP TABLE users',
+        retentionDays: 90,
+      }),
+    /FAIL_CLOSED/,
+  );
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-invalid-pii',
+        scope: 'intra-identity',
+        table: 'auth_login_history',
+        column: 'logged_in_at',
+        piiFields: [],
+        retentionDays: 90,
+      }),
+    /FAIL_CLOSED/,
+  );
+});
+
+test('contrato de cobertura PII: toda tabela em store.mjs com email, ip ou user_agent consta em INTRA_IDENTITY_RETENTION_POLICIES ou allowlist de cadastro ativo', async () => {
+  const {
+    INTRA_IDENTITY_RETENTION_POLICIES,
+    DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS,
+    DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS,
+  } = await import('../lib/lgpd-retention.mjs');
+
+  const connection = db();
+  const piiColumns = new Set(['email', 'ip', 'user_agent']);
+  // Allowlist documentada de tabelas de cadastro ativo (sem expiração automática por TTL)
+  const activeAccountAllowlist = new Set(['enrolled_accounts', 'users']);
+  const policyByTable = new Map(INTRA_IDENTITY_RETENTION_POLICIES.map(policy => [policy.table, policy]));
+
+  const tables = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    .all()
+    .map(row => row.name);
+
+  for (const tableName of tables) {
+    const columns = connection
+      .prepare(`PRAGMA table_info(${tableName})`)
+      .all()
+      .map(col => col.name);
+    const matchedPii = columns.filter(col => piiColumns.has(col));
+    if (matchedPii.length > 0) {
+      assert.ok(
+        policyByTable.has(tableName) || activeAccountAllowlist.has(tableName),
+        `Tabela "${tableName}" contém colunas PII (${matchedPii.join(', ')}) sem política em INTRA_IDENTITY_RETENTION_POLICIES nem allowlist de cadastro ativo.`,
+      );
+    }
+  }
+
+  const loginHistoryPolicy = policyByTable.get('auth_login_history');
+  assert.ok(loginHistoryPolicy, 'auth_login_history deve constar em INTRA_IDENTITY_RETENTION_POLICIES');
+  assert.equal(loginHistoryPolicy.column, 'logged_in_at');
+  assert.equal(loginHistoryPolicy.retentionDays, DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS);
+  assert.equal(loginHistoryPolicy.retentionDays, 90);
+  assert.equal(loginHistoryPolicy.policyStatus, 'enforced');
+  assert.deepEqual(loginHistoryPolicy.piiFields, ['ip', 'user_agent', 'origin']);
+  assert.match(loginHistoryPolicy.legalBasis, /LGPD/);
+
+  const securityAlertsPolicy = policyByTable.get('security_alerts');
+  assert.ok(securityAlertsPolicy, 'security_alerts deve constar em INTRA_IDENTITY_RETENTION_POLICIES');
+  assert.equal(securityAlertsPolicy.column, 'detected_at');
+  assert.equal(securityAlertsPolicy.retentionDays, DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS);
+  assert.equal(securityAlertsPolicy.retentionDays, 90);
+  assert.equal(securityAlertsPolicy.policyStatus, 'enforced');
+  assert.deepEqual(securityAlertsPolicy.piiFields, ['email', 'ip', 'user_agent', 'origin', 'metadata_json']);
+  assert.match(securityAlertsPolicy.legalBasis, /LGPD/);
+});
+
+test('purgeExpiredIntraIdentityRecords expurga auth_login_history e security_alerts expirados preservando registros recentes', async () => {
+  const {
+    DAY_MS,
+    buildPurgeReceipt,
+    purgeExpiredIntraIdentityRecords,
+  } = await import('../lib/lgpd-retention.mjs');
+
+  const connection = db();
+  connection.exec('DELETE FROM auth_login_history; DELETE FROM security_alerts;');
+
+  const now = Date.UTC(2026, 11, 24, 12, 0, 0);
+  const expiredIso = new Date(now - 91 * DAY_MS).toISOString();
+  const boundaryIso = new Date(now - 90 * DAY_MS).toISOString();
+  const recentIso = new Date(now - 10 * DAY_MS).toISOString();
+
+  // Semeia registros expirados (> 90d), no limite exato (= 90d) e recentes (< 90d)
+  const insertLogin = connection.prepare(
+    'INSERT INTO auth_login_history(user_id, ip, user_agent, origin, logged_in_at) VALUES(?, ?, ?, ?, ?)',
+  );
+  insertLogin.run('author', '198.51.100.1', 'OldBrowser/1.0', 'https://intra.arkhe.local', expiredIso);
+  insertLogin.run('author', '198.51.100.2', 'BoundaryBrowser/1.0', 'https://intra.arkhe.local', boundaryIso);
+  insertLogin.run('author', '198.51.100.3', 'RecentBrowser/2.0', 'https://intra.arkhe.local', recentIso);
+
+  const insertAlert = connection.prepare(
+    'INSERT INTO security_alerts(id, kind, severity, user_id, email, message, detected_at, ip, user_agent, origin, metadata_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  insertAlert.run(
+    'alert-expired-91d',
+    'consecutive_auth_failures',
+    'medium',
+    'author',
+    'author@arkhe.local',
+    'Falhas antigas',
+    expiredIso,
+    '203.0.113.10',
+    'OldBot/1.0',
+    'https://intra.arkhe.local',
+    '{"attemptCount":3}',
+  );
+  insertAlert.run(
+    'alert-boundary-90d',
+    'anomalous_origin',
+    'high',
+    'author',
+    'author@arkhe.local',
+    'Alerta no limite exato',
+    boundaryIso,
+    '203.0.113.11',
+    'BoundaryBot/1.0',
+    'https://origem-desconhecida.example',
+    '{"attemptCount":1}',
+  );
+  insertAlert.run(
+    'alert-recent-10d',
+    'new_ip_or_user_agent',
+    'medium',
+    'author',
+    'author@arkhe.local',
+    'Alerta recente',
+    recentIso,
+    '203.0.113.12',
+    'RecentBrowser/2.0',
+    'https://intra.arkhe.local',
+    '{"newIp":true}',
+  );
+
+  const receipt = purgeExpiredIntraIdentityRecords(connection, now);
+  assert.equal(receipt.deletedByTable.auth_login_history, 1);
+  assert.equal(receipt.deletedByTable.security_alerts, 1);
+  assert.equal(receipt.tables.find(t => t.table === 'auth_login_history')?.deleted, 1);
+  assert.equal(receipt.tables.find(t => t.table === 'security_alerts')?.deleted, 1);
+
+  // Recibo determinístico UTF-8 -> NFC -> JCS corresponde exatamente a buildPurgeReceipt()
+  const recomputed = buildPurgeReceipt({
+    scope: receipt.scope,
+    policyStatus: receipt.policyStatus,
+    policyVersion: receipt.policyVersion,
+    nowMs: receipt.executedAtMs,
+    cutoffMs: receipt.cutoffMs,
+    cutoffDay: receipt.cutoffDay,
+    tables: receipt.tables,
+  });
+  assert.equal(receipt.digest, recomputed.digest);
+
+  // Registros expirados removidos; limite exato e recentes preservados
+  const remainingLogins = connection.prepare('SELECT ip FROM auth_login_history ORDER BY id ASC').all().map(r => r.ip);
+  assert.deepEqual(remainingLogins, ['198.51.100.2', '198.51.100.3']);
+  const remainingAlerts = connection.prepare('SELECT id FROM security_alerts ORDER BY id ASC').all().map(r => r.id);
+  assert.deepEqual(remainingAlerts, ['alert-boundary-90d', 'alert-recent-10d']);
+
+  // Override válido de retentionDays por tabela expurga o registro de 90d preservando o de 10d
+  const overrideReceipt = purgeExpiredIntraIdentityRecords(connection, now, {
+    retentionDays: { auth_login_history: 30, security_alerts: 30 },
+  });
+  assert.equal(overrideReceipt.deletedByTable.auth_login_history, 1);
+  assert.equal(overrideReceipt.deletedByTable.security_alerts, 1);
+  assert.deepEqual(
+    connection.prepare('SELECT ip FROM auth_login_history').all().map(r => r.ip),
+    ['198.51.100.3'],
+  );
+  assert.deepEqual(
+    connection.prepare('SELECT id FROM security_alerts').all().map(r => r.id),
+    ['alert-recent-10d'],
+  );
+
+  // Override escalar válido expurga registros de 10d quando retentionDays=5
+  const scalarReceipt = purgeExpiredIntraIdentityRecords(connection, now, { retentionDays: 5 });
+  assert.equal(scalarReceipt.deletedByTable.auth_login_history, 1);
+  assert.equal(scalarReceipt.deletedByTable.security_alerts, 1);
+
+  // Fail-closed: rejeita NaN, Infinity, <= 0 em nowMs e retentionDays e chaves desconhecidas
+  for (const badNow of [NaN, Infinity, -Infinity, -1]) {
+    assert.throws(() => purgeExpiredIntraIdentityRecords(connection, badNow), RangeError);
+  }
+  for (const badDays of [NaN, Infinity, -Infinity, 0, -30, '90']) {
+    assert.throws(
+      () => purgeExpiredIntraIdentityRecords(connection, now, { retentionDays: badDays }),
+      /FAIL_CLOSED/,
+    );
+    assert.throws(
+      () => purgeExpiredIntraIdentityRecords(connection, now, { retentionDays: { auth_login_history: badDays } }),
+      /FAIL_CLOSED/,
+    );
+  }
+  assert.throws(
+    () => purgeExpiredIntraIdentityRecords(connection, now, { unknownOption: true }),
+    /FAIL_CLOSED/,
+  );
+  assert.throws(
+    () => purgeExpiredIntraIdentityRecords(connection, now, { retentionDays: { unknown_table: 30 } }),
+    /FAIL_CLOSED/,
+  );
+  assert.throws(
+    () => purgeExpiredIntraIdentityRecords(connection, now, null),
+    /FAIL_CLOSED/,
+  );
 });
