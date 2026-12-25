@@ -46,6 +46,7 @@ from arkhe_attestation import (
     read_zkagent_package,
     write_zkagent_package,
 )
+from arkhe_attestation.zkagent import ZKAGENT_PYTHON_ENVELOPE_SCHEMA, _strict_json_loads
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEME_VECTORS_PATH = REPO_ROOT / "circuits" / "schemes" / "test_vectors.json"
@@ -391,7 +392,8 @@ def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
     assert not wire_bytes.startswith(b"PK\x03\x04")
 
     decoded_json = json.loads(wire_bytes[len(ZKAGENT_MAGIC) :].decode("utf-8"))
-    assert decoded_json["schema"] == ZKAGENT_ENVELOPE_SCHEMA
+    assert decoded_json["schema"] == ZKAGENT_PYTHON_ENVELOPE_SCHEMA
+    assert ZKAGENT_PYTHON_ENVELOPE_SCHEMA == "arkhe-zkagent-python/v1"
     assert decoded_json["version"] == ZKAGENT_FORMAT_VERSION
     assert decoded_json["proof_scheme"] == ProofSchemeId.BN254_GROTH16.value
 
@@ -460,11 +462,12 @@ def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
     assert statement_digest == "c19d0f128f465d7ddd93a712da49aff9edea90dfdfbc999132693a02e52af64d"
 
     # 4. Injeção de campo desconhecido no envelope wire `.zkagent` deve falhar fechado (F0.1).
-    decoded_json["campo_desconhecido_f01"] = True
+    unknown_field_json = dict(decoded_json)
+    unknown_field_json["campo_desconhecido_f01"] = True
     unknown_field_pkg = tmp_path / "unknown-field.zkagent"
     unknown_field_pkg.write_bytes(
         ZKAGENT_MAGIC
-        + json.dumps(decoded_json, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        + json.dumps(unknown_field_json, sort_keys=True, separators=(",", ":")).encode("utf-8")
     )
     unknown_res = verifier.verify_package(
         unknown_field_pkg,
@@ -474,3 +477,94 @@ def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
     )
     assert unknown_res.allowed is False
     assert unknown_res.reason == REJECTED_INVALID_ENVELOPE
+
+    # 5. Perfil plano Python exige `arkhe-zkagent-python/v1` e rejeita schema Rust `"arkhe-zkagent/v1"` (F0.1).
+    rust_schema_flat_json = dict(decoded_json)
+    rust_schema_flat_json["schema"] = ZKAGENT_ENVELOPE_SCHEMA
+    rust_schema_flat_wire = ZKAGENT_MAGIC + json.dumps(
+        rust_schema_flat_json, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        decode_zkagent_bytes(rust_schema_flat_wire)
+
+    # 6. Chave JSON duplicada (key smuggling) no topo e aninhada deve falhar fechado (F0.1).
+    canonical_body = wire_bytes[len(ZKAGENT_MAGIC) :].decode("utf-8")
+    smuggled_top_body = '{"schema":"evil/v0",' + canonical_body[1:]
+    smuggled_top_wire = ZKAGENT_MAGIC + smuggled_top_body.encode("utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        _strict_json_loads(smuggled_top_body)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        decode_zkagent_bytes(smuggled_top_wire)
+
+    smuggled_top_pkg = tmp_path / "duplicate-key-top.zkagent"
+    smuggled_top_pkg.write_bytes(smuggled_top_wire)
+    smuggled_top_res = verifier.verify_package(
+        smuggled_top_pkg,
+        mmr_leaves=mmr_leaves,
+        expected_mmr_root=mmr_root,
+        expected_afir_receipt_id=afir_receipt_id,
+    )
+    assert smuggled_top_res.allowed is False
+    assert smuggled_top_res.reason == REJECTED_INVALID_ENVELOPE
+
+    nested_dup_body = canonical_body.replace(
+        '"execution_metadata":{',
+        '"execution_metadata":{"agent_id":"evil-agent",',
+        1,
+    )
+    nested_dup_wire = ZKAGENT_MAGIC + nested_dup_body.encode("utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        decode_zkagent_bytes(nested_dup_wire)
+
+    # 7. Constantes JSON não-padrão (`NaN`, `Infinity`, `-Infinity`) no wire devem falhar fechado (F0.1).
+    for non_std_const in ("NaN", "Infinity", "-Infinity"):
+        non_std_body = canonical_body.replace(
+            '"execution_metadata":{',
+            f'"execution_metadata":{{"score":{non_std_const},',
+            1,
+        )
+        non_std_wire = ZKAGENT_MAGIC + non_std_body.encode("utf-8")
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _strict_json_loads(non_std_body)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            decode_zkagent_bytes(non_std_wire)
+
+        non_std_pkg = tmp_path / f"non-std-{non_std_const.lower()}.zkagent"
+        non_std_pkg.write_bytes(non_std_wire)
+        non_std_res = verifier.verify_package(
+            non_std_pkg,
+            mmr_leaves=mmr_leaves,
+            expected_mmr_root=mmr_root,
+            expected_afir_receipt_id=afir_receipt_id,
+        )
+        assert non_std_res.allowed is False
+        assert non_std_res.reason == REJECTED_INVALID_ENVELOPE
+
+    # 8. Serialização canônica (`allow_nan=False`) rejeita `NaN`/`Infinity` em empacotamento e verificação (F0.1).
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        bad_metadata = dict(envelope.execution_metadata)
+        bad_metadata["score"] = bad_float
+        with pytest.raises(ValueError):
+            package_zkagent_envelope(
+                execution_metadata=bad_metadata,
+                input_digest=envelope.input_digest,
+                output_digest=envelope.output_digest,
+                proof_scheme=envelope.proof_scheme,
+                verifying_key_id=envelope.verifying_key_id,
+                proof_bytes=envelope.proof_bytes,
+                afir_receipt_id=afir_receipt_id,
+                mmr_leaves=mmr_leaves,
+            )
+
+        bad_float_env = replace(envelope, execution_metadata=bad_metadata)
+        with pytest.raises(ValueError):
+            encode_zkagent_bytes(bad_float_env)
+
+        bad_float_res = verifier.verify(
+            bad_float_env,
+            mmr_leaves=mmr_leaves,
+            expected_mmr_root=mmr_root,
+            expected_afir_receipt_id=afir_receipt_id,
+        )
+        assert bad_float_res.allowed is False
+        assert bad_float_res.reason == REJECTED_INVALID_ENVELOPE

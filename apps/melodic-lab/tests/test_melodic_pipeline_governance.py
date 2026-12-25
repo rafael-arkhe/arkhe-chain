@@ -472,6 +472,115 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     oversize_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
     assert oversize_fb.status == "error"
 
+    # 5. Endurecimento de lookup_deezer_isrc (ISRC ISO 3901, anti-SSRF deezer_base, 3xx, teto 1 MiB)
+    assert pipeline.ISRC_PATTERN.pattern == r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$"
+    assert pipeline.MAX_DEEZER_RESPONSE_BYTES == 1 * 1024 * 1024
+
+    for bad_deezer_base in (
+        "",
+        "http://api.deezer.com",
+        "http://169.254.169.254",
+        "https://169.254.169.254",
+        "https://[fe80::1]",
+        "https://10.0.0.1",
+        "https://user:pass@api.deezer.com",
+        "https://api.deezer.com/extra",
+        "https://api.deezer.com?foo=bar",
+        "https://api.deezer.com#frag",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            pipeline._validate_deezer_base(bad_deezer_base)
+
+    assert pipeline._validate_deezer_base("https://api.deezer.com") == "https://api.deezer.com"
+    assert pipeline._validate_deezer_base("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
+
+    assert pipeline._normalize_and_validate_isrc("us-rc1-76-07839") == "USRC17607839"
+    for bad_isrc in (
+        "../etc/passwd",
+        "../../admin",
+        "USRC17607839/../../x",
+        "USRC17607839?a=1",
+        "USRC17607839\n",
+        "INVALID",
+    ):
+        with pytest.raises(ValueError):
+            pipeline._normalize_and_validate_isrc(bad_isrc)
+
+    deezer_calls: list[dict] = []
+    deezer_resp_holder: dict[str, _FakeResponse] = {
+        "resp": _FakeResponse(
+            200,
+            [
+                json.dumps(
+                    {
+                        "id": 12345,
+                        "title": "Taj Mahal",
+                        "artist": {"name": "Jorge Ben"},
+                        "album": {"title": "Ben"},
+                        "isrc": "BRABC7200001",
+                    }
+                ).encode("utf-8")
+            ],
+        )
+    }
+
+    class _FakeDeezerRequests:
+        @staticmethod
+        def get(url, **kwargs):
+            deezer_calls.append({"url": url, "kwargs": kwargs})
+            return deezer_resp_holder["resp"]
+
+    monkeypatch.setattr(pipeline, "requests", _FakeDeezerRequests)
+    monkeypatch.setattr(pipeline.LIMITER, "min_interval", 0.0)
+
+    # 5a. ISRC com path traversal '../' é rejeitado sem disparar requisição HTTP
+    monkeypatch.setitem(pipeline.CONFIG, "deezer_base", "https://api.deezer.com")
+    assert pipeline.lookup_deezer_isrc("../admin", cache=None) is None
+    assert deezer_calls == []
+
+    # 5b. deezer_base link-local/metadados é rejeitado sem disparar requisição HTTP
+    monkeypatch.setitem(pipeline.CONFIG, "deezer_base", "http://169.254.169.254")
+    assert pipeline.lookup_deezer_isrc("BRABC7200001", cache=None) is None
+    assert deezer_calls == []
+
+    # 5c. Redirect 302 exige allow_redirects=False, stream=True e falha fechado
+    monkeypatch.setitem(pipeline.CONFIG, "deezer_base", "https://api.deezer.com")
+    deezer_resp_holder["resp"] = _FakeResponse(302, [b'{"id":1}'])
+    assert pipeline.lookup_deezer_isrc("BRABC7200001", cache=None) is None
+    assert len(deezer_calls) == 1
+    assert deezer_calls[0]["kwargs"].get("allow_redirects") is False
+    assert deezer_calls[0]["kwargs"].get("stream") is True
+    assert deezer_resp_holder["resp"].closed is True
+
+    # 5d. Corpo acima do teto de 1 MiB falha fechado
+    deezer_resp_holder["resp"] = _FakeResponse(
+        200,
+        [b"x" * (512 * 1024), b"x" * (512 * 1024), b"x" * 1024],
+    )
+    assert pipeline.lookup_deezer_isrc("BRABC7200001", cache=None) is None
+    assert deezer_resp_holder["resp"].closed is True
+
+    # 5e. ISRC válido (com hífens/minúsculas) normalizado e resposta válida retornam metadados
+    deezer_resp_holder["resp"] = _FakeResponse(
+        200,
+        [
+            json.dumps(
+                {
+                    "id": 12345,
+                    "title": "Taj Mahal",
+                    "artist": {"name": "Jorge Ben"},
+                    "album": {"title": "Ben"},
+                    "isrc": "BRABC7200001",
+                }
+            ).encode("utf-8")
+        ],
+    )
+    ok_deezer = pipeline.lookup_deezer_isrc("br-abc-72-00001", cache=None)
+    assert ok_deezer is not None
+    assert ok_deezer["deezer_id"] == 12345
+    assert deezer_calls[-1]["url"] == "https://api.deezer.com/track/isrc:BRABC7200001"
+
 
 def test_canonical_enforces_utf8_nfc_jcs_rejects_nan_and_nfc_key_collisions() -> None:
     """Falha se canonical() emitir NaN/Infinity, divergir NFC vs NFD ou aceitar colisão pós-NFC."""

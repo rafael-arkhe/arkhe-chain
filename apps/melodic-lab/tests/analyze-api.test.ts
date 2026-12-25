@@ -209,7 +209,9 @@ test('POST /api/analyze/upload enforces origin, CSRF token, 128-bit jobId, magic
   const baseUrl = `${origin}/api/analyze`;
 
   try {
-    // 1. Missing Origin -> 403 FORBIDDEN_ORIGIN
+    const validJobId = 'a'.repeat(32);
+
+    // 1. Missing Origin -> 403 fail-closed on POST /upload and DELETE /jobs/:id
     const validMidi = buildTestMidi([60, 62, 64]);
     const validMp = buildMultipart({}, {
       fileA: { filename: 'a.mid', contentType: 'audio/midi', data: validMidi },
@@ -227,7 +229,31 @@ test('POST /api/analyze/upload enforces origin, CSRF token, 128-bit jobId, magic
     assert.equal(missingOriginRes.status, 403);
     assert.equal((await missingOriginRes.json()).code, 'FORBIDDEN_ORIGIN');
 
-    // 1b. Foreign origin -> 403 FORBIDDEN_ORIGIN
+    // Sec-Fetch-Site: same-origin without Origin is rejected by default
+    const secFetchDefaultRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': validMp.contentType,
+        'Sec-Fetch-Site': 'same-origin',
+        [CSRF_HEADER_NAME]: csrfToken,
+        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
+      },
+      body: validMp.body,
+    });
+    assert.equal(secFetchDefaultRes.status, 403);
+    assert.equal((await secFetchDefaultRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    const missingOriginDeleteRes = await fetch(`${baseUrl}/jobs/${validJobId}`, {
+      method: 'DELETE',
+      headers: {
+        [CSRF_HEADER_NAME]: csrfToken,
+        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
+      },
+    });
+    assert.equal(missingOriginDeleteRes.status, 403);
+    assert.equal((await missingOriginDeleteRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    // 1b. Foreign origin -> 403 FORBIDDEN_ORIGIN on POST /upload and DELETE /jobs/:id
     const foreignRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
       headers: {
@@ -240,6 +266,17 @@ test('POST /api/analyze/upload enforces origin, CSRF token, 128-bit jobId, magic
     });
     assert.equal(foreignRes.status, 403);
     assert.equal((await foreignRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    const foreignDeleteRes = await fetch(`${baseUrl}/jobs/${validJobId}`, {
+      method: 'DELETE',
+      headers: {
+        Origin: 'https://evil.example',
+        [CSRF_HEADER_NAME]: csrfToken,
+        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
+      },
+    });
+    assert.equal(foreignDeleteRes.status, 403);
+    assert.equal((await foreignDeleteRes.json()).code, 'FORBIDDEN_ORIGIN');
 
     // 1c. Missing X-Arkhe-CSRF header -> 403 CSRF_TOKEN_INVALID
     const missingCsrfRes = await fetch(`${baseUrl}/upload`, {
@@ -290,26 +327,15 @@ test('POST /api/analyze/upload enforces origin, CSRF token, 128-bit jobId, magic
     assert.equal(legacyDeleteRes.status, 400);
     assert.equal((await legacyDeleteRes.json()).code, 'INVALID_JOB_ID');
 
-    // 1g. DELETE /jobs/:id rejects missing Origin and missing/forged CSRF token
-    const missingId = 'a'.repeat(32);
-    const delNoOrigin = await fetch(`${baseUrl}/jobs/${missingId}`, {
-      method: 'DELETE',
-      headers: {
-        [CSRF_HEADER_NAME]: csrfToken,
-        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
-      },
-    });
-    assert.equal(delNoOrigin.status, 403);
-    assert.equal((await delNoOrigin.json()).code, 'FORBIDDEN_ORIGIN');
-
-    const delNoCsrf = await fetch(`${baseUrl}/jobs/${missingId}`, {
+    // 1g. DELETE /jobs/:id rejects missing CSRF token and accepts valid Origin + CSRF token
+    const delNoCsrf = await fetch(`${baseUrl}/jobs/${validJobId}`, {
       method: 'DELETE',
       headers: { Origin: origin },
     });
     assert.equal(delNoCsrf.status, 403);
     assert.equal((await delNoCsrf.json()).code, 'CSRF_TOKEN_INVALID');
 
-    const delValidMissing = await fetch(`${baseUrl}/jobs/${missingId}`, {
+    const delValidMissing = await fetch(`${baseUrl}/jobs/${validJobId}`, {
       method: 'DELETE',
       headers: csrfHeaders(origin, csrfToken),
     });
@@ -369,10 +395,55 @@ test('POST /api/analyze/upload enforces origin, CSRF token, 128-bit jobId, magic
       body: wavMp.body,
     });
     assert.equal(wavRes.status, 202);
-    const wavJob = await pollUntilDone(baseUrl, (await wavRes.json()).jobId);
+    const wavInitial = await wavRes.json();
+    assert.match(wavInitial.jobId, JOB_ID_PATTERN);
+    const wavJob = await pollUntilDone(baseUrl, wavInitial.jobId);
     assert.equal(wavJob.status, 'failed');
     assert.equal(wavJob.error.code, 'MISSING_PYTHON_DEPS');
     assert.match(wavJob.error.message, /basic-pitch/i);
+
+    // 6. Explicit Sec-Fetch-Site: same-origin fallback only works when configured (still requires CSRF token)
+    const fallbackCsrfGuard = createCsrfGuard();
+    const fallbackCsrfToken = fallbackCsrfGuard.issueToken();
+    const fallbackApp = express();
+    fallbackApp.use(
+      '/api/analyze',
+      analyzeApi({
+        scriptPath,
+        maxFileBytes: 4096,
+        csrfGuard: fallbackCsrfGuard,
+        allowSecFetchSiteFallback: true,
+      }),
+    );
+    const fallbackServer = fallbackApp.listen(0, '127.0.0.1');
+    await new Promise<void>((resolveListen) => fallbackServer.once('listening', resolveListen));
+    const fallbackPort = (fallbackServer.address() as { port: number }).port;
+    const fallbackBaseUrl = `http://127.0.0.1:${fallbackPort}/api/analyze`;
+    try {
+      const allowedFallbackRes = await fetch(`${fallbackBaseUrl}/jobs/${validJobId}`, {
+        method: 'DELETE',
+        headers: {
+          'Sec-Fetch-Site': 'same-origin',
+          [CSRF_HEADER_NAME]: fallbackCsrfToken,
+          Cookie: `${CSRF_COOKIE_NAME}=${fallbackCsrfToken}`,
+        },
+      });
+      assert.equal(allowedFallbackRes.status, 404);
+
+      const blockedCrossSiteRes = await fetch(`${fallbackBaseUrl}/jobs/${validJobId}`, {
+        method: 'DELETE',
+        headers: {
+          'Sec-Fetch-Site': 'cross-site',
+          [CSRF_HEADER_NAME]: fallbackCsrfToken,
+          Cookie: `${CSRF_COOKIE_NAME}=${fallbackCsrfToken}`,
+        },
+      });
+      assert.equal(blockedCrossSiteRes.status, 403);
+      assert.equal((await blockedCrossSiteRes.json()).code, 'FORBIDDEN_ORIGIN');
+    } finally {
+      fallbackServer.closeAllConnections();
+      await new Promise<void>((res, rej) => fallbackServer.close((e) => (e ? rej(e) : res())));
+    }
   } finally {
     server.closeAllConnections();
     await new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res())));

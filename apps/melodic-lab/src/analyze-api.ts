@@ -49,6 +49,7 @@ export const CSRF_HEADER_NAME = 'X-Arkhe-CSRF';
 export const CSRF_COOKIE_NAME = 'arkhe_csrf';
 export const CSRF_META_NAME = 'arkhe-csrf-token';
 export const CSRF_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
+export const JOB_ID_BYTES = 16;
 export const JOB_ID_PATTERN = /^[a-f0-9]{32}$/;
 
 export interface CsrfGuard {
@@ -145,12 +146,9 @@ export function enforceSameOriginAndCsrf(
   req: express.Request,
   res: express.Response,
   csrfGuard: CsrfGuard,
+  options?: SameOriginCheckOptions,
 ): boolean {
-  const origin = req.headers.origin;
-  const host = req.get('host');
-  const expectedOrigin = host ? `${req.protocol}://${host}` : '';
-  if (!origin || !expectedOrigin || origin !== expectedOrigin) {
-    res.status(403).json({ error: 'Origem não permitida.', code: 'FORBIDDEN_ORIGIN' });
+  if (!checkSameOrigin(req, res, options)) {
     return false;
   }
   if (!csrfGuard.verifyRequest(req)) {
@@ -171,6 +169,11 @@ export interface AnalyzeApiOptions {
   midiTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   csrfGuard?: CsrfGuard;
+  allowSecFetchSiteFallback?: boolean;
+}
+
+export interface SameOriginCheckOptions {
+  allowSecFetchSiteFallback?: boolean;
 }
 
 interface ParsedMultipartFile {
@@ -429,6 +432,35 @@ function resolveDefaultScriptPath(): string {
   return candidates.find((p) => existsSync(p)) ?? candidates[0];
 }
 
+export function checkSameOrigin(
+  req: express.Request,
+  res: express.Response,
+  options?: SameOriginCheckOptions,
+): boolean {
+  const host = req.get('host');
+  if (!host) {
+    res.status(403).json({ error: 'Origem ausente ou não permitida.', code: 'FORBIDDEN_ORIGIN' });
+    return false;
+  }
+
+  const expectedOrigin = `${req.protocol}://${host}`;
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.length > 0) {
+    if (origin !== expectedOrigin) {
+      res.status(403).json({ error: 'Origem não permitida.', code: 'FORBIDDEN_ORIGIN' });
+      return false;
+    }
+    return true;
+  }
+
+  if (options?.allowSecFetchSiteFallback === true && req.headers['sec-fetch-site'] === 'same-origin') {
+    return true;
+  }
+
+  res.status(403).json({ error: 'Origem ausente ou não permitida.', code: 'FORBIDDEN_ORIGIN' });
+  return false;
+}
+
 export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
   const router = express.Router();
   const scriptPath = options.scriptPath || resolveDefaultScriptPath();
@@ -449,8 +481,10 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
     next();
   });
 
-  function checkSameOrigin(req: express.Request, res: express.Response): boolean {
-    return enforceSameOriginAndCsrf(req, res, csrfGuard);
+  const allowSecFetchSiteFallback = options.allowSecFetchSiteFallback === true;
+
+  function enforceSameOrigin(req: express.Request, res: express.Response): boolean {
+    return enforceSameOriginAndCsrf(req, res, csrfGuard, { allowSecFetchSiteFallback });
   }
 
   function pruneOldJobs(): void {
@@ -475,7 +509,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
   }
 
   router.post('/upload', async (req, res) => {
-    if (!checkSameOrigin(req, res)) return;
+    if (!enforceSameOrigin(req, res)) return;
 
     if (activeJobId !== null) {
       res.status(429).json({
@@ -558,7 +592,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
       };
       const credentials = getCredentialStatus(runtimeEnv);
 
-      const jobId = randomBytes(16).toString('hex');
+      const jobId = randomBytes(JOB_ID_BYTES).toString('hex');
       const now = new Date().toISOString();
       const job: InternalJobState = {
         publicState: {
@@ -828,7 +862,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
   });
 
   router.delete('/jobs/:id', (req, res) => {
-    if (!checkSameOrigin(req, res)) return;
+    if (!enforceSameOrigin(req, res)) return;
     const id = req.params.id;
     if (!JOB_ID_PATTERN.test(id)) {
       res.status(400).json({ error: 'Identificador de job inválido.', code: 'INVALID_JOB_ID' });
