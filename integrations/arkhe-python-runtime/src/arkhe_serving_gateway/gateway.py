@@ -115,6 +115,22 @@ _ALLOWED_ASK_PROOF_KEYS: frozenset[str] = frozenset(
         "algorithm_card_digest",
     }
 )
+_ALLOWED_VISION_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "regions",
+        "extracted_text",
+        "text",
+    }
+)
+_ALLOWED_VISION_REGION_KEYS: frozenset[str] = frozenset(
+    {
+        "region_id",
+        "label",
+        "text",
+        "bbox",
+        "confidence",
+    }
+)
 
 
 _JCS_MAX_SAFE_INT = 9_007_199_254_740_991
