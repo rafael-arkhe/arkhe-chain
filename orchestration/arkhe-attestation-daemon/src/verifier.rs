@@ -544,6 +544,27 @@ impl IsolatedAttestationService {
         &self,
         req: &AttestationRequest,
     ) -> Result<Option<WindowClosingAlert>, VerifierError> {
+        if let Some(receipt) = req.compute_metering_receipt.as_ref() {
+            if let Some(expected) = self.model_attestation_policy.expected_model_digest {
+                if receipt.model_digest != expected {
+                    return Err(VerifierError::ComputeAttestationRejected(format!(
+                        "FAIL_CLOSED: divergência de model_digest entre compute_metering_receipt ({}) e expected_model_digest ({})",
+                        receipt.model_digest.to_hex(),
+                        expected.to_hex()
+                    )));
+                }
+            }
+            if let Some(att) = req.model_attestation.as_ref() {
+                if receipt.model_digest != att.base_model_sha256 {
+                    return Err(VerifierError::ComputeAttestationRejected(format!(
+                        "FAIL_CLOSED: divergência de model_digest entre compute_metering_receipt ({}) e model_attestation.base_model_sha256 ({})",
+                        receipt.model_digest.to_hex(),
+                        att.base_model_sha256.to_hex()
+                    )));
+                }
+            }
+        }
+
         match (
             self.compute_attestation_policy.as_ref(),
             req.compute_metering_receipt.as_ref(),
