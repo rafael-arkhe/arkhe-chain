@@ -55,7 +55,11 @@ contract ActionGate {
         STATE_TRANSITION
     }
 
-    /// @notice Fronteira de agência entre chamadas puramente epistêmicas e ações infraestruturais executáveis.
+    /// @notice Fronteira de agência entre chamadas puramente epistêmicas (`EPISTEMIC_ADVISORY`) e ações
+    ///         infraestruturais executáveis (`INFRASTRUCTURAL_EXECUTABLE`, cobrindo `TOOL_CALL` e
+    ///         `STATE_TRANSITION`). Toda `ActionType` classificada em `INFRASTRUCTURAL_EXECUTABLE` exige
+    ///         obrigatoriamente OW-G2 (atestação TEE/prova) e OW-G3 (ancoragem probatória atestada) para
+    ///         modelos open-weight em modo estritamente fail-closed.
     enum AgencyThreshold {
         EPISTEMIC_ADVISORY,
         INFRASTRUCTURAL_EXECUTABLE
@@ -1325,6 +1329,13 @@ contract ActionGate {
     }
 
     /// @notice Classifica `ActionType` na fronteira de agência (`AgencyThreshold`) em modo fail-closed.
+    /// @dev Invariante canônica de interface (OW-G2 / OW-G3):
+    ///      - Apenas `ActionType.CHAT` é classificado como `AgencyThreshold.EPISTEMIC_ADVISORY`.
+    ///      - Toda outra `ActionType` (incluindo `ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`)
+    ///        é classificada como `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` e DEVE exigir
+    ///        obrigatoriamente OW-G2 (`CAP_PROOF_ENVELOPE`, `CAP_DUAL_FACTOR_BN254_TEE` ou recibo
+    ///        BitLLM/TEE válido) e OW-G3 (`AttestedEvidentiaryAnchoring` via `WormGraphReceiptAnchor`)
+    ///        para modelos open-weight, sem filtros ad-hoc por variante.
     function classifyAgencyThreshold(ActionType actionType) public pure returns (AgencyThreshold) {
         if (actionType == ActionType.CHAT) {
             return AgencyThreshold.EPISTEMIC_ADVISORY;
@@ -1333,9 +1344,10 @@ contract ActionGate {
     }
 
     /// @dev Enforcement fail-closed da fronteira `AgencyThreshold` para modelos open-weight.
-    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita `ActionType.TOOL_CALL`
-    ///      quando `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE +
-    ///      recibo probatório válido (independentemente de `capabilityFlags` opt-in).
+    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita toda ação classificada em
+    ///      `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` (`TOOL_CALL` e `STATE_TRANSITION`) quando
+    ///      `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE + recibo
+    ///      probatório válido (independentemente de `capabilityFlags` opt-in).
     function _enforceAgencyThreshold(
         ActionRequestV2 memory req,
         bytes32 messageHash,
@@ -1696,9 +1708,10 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED);
     }
 
-    /// @dev Enforça o `AgencyThreshold` em modo fail-closed: modelos registrados como open-weight
-    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em `ActionType.TOOL_CALL`
-    ///      exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`.
+    /// @dev Enforça o `AgencyThreshold` (OW-G2) em modo fail-closed: modelos registrados como open-weight
+    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em qualquer `ActionType` classificada
+    ///      como `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` (`TOOL_CALL` e `STATE_TRANSITION`) exigem
+    ///      obrigatoriamente `CAP_PROOF_ENVELOPE`, `CAP_DUAL_FACTOR_BN254_TEE` ou recibo BitLLM/TEE.
     function _checkAgencyThreshold(
         bytes32 modelId,
         ActionType actionType,
