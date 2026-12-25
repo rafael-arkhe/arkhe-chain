@@ -210,6 +210,26 @@ export function resolveCredentialsTab(param: string | null | undefined): Credent
   return 'human';
 }
 
+export type TotpSectionState = 'loading' | 'error' | 'enabled' | 'disabled';
+
+export interface TotpSectionStateInput {
+  isPending: boolean;
+  error?: unknown;
+  enabled?: boolean | null;
+}
+
+export function resolveTotpSectionState({
+  isPending,
+  error,
+  enabled,
+}: TotpSectionStateInput): TotpSectionState {
+  if (isPending) return 'loading';
+  if (error) return 'error';
+  if (enabled === true) return 'enabled';
+  if (enabled === false) return 'disabled';
+  return 'error';
+}
+
 export function buildInviteRegistrationLink(origin: string, token: string): string {
   const normalizedToken = token.trim();
   if (!normalizedToken) return '';

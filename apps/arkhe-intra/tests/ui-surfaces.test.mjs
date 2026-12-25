@@ -23,6 +23,7 @@ import {
   resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
+  resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
@@ -3822,5 +3823,108 @@ test('WCAG 2.2 SC 1.4.10: fluxo 2FA (TOTP) em /credenciais quebra URI otpauth://
   assert.ok(
     credenciaisSrc.includes('className="totp-stack"'),
     'app/credenciais/page.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
+  );
+});
+
+test('test_credenciais_2fa_section_distinguishes_loading_error_and_disabled_with_inline_retry', () => {
+  // 1. Contrato da máquina de estados fechada resolveTotpSectionState (sem fallback silencioso para disabled)
+  assert.equal(
+    resolveTotpSectionState({ isPending: true, error: null, enabled: undefined }),
+    'loading',
+    'isPending=true deve resolver para loading',
+  );
+  assert.equal(
+    resolveTotpSectionState({ isPending: true, error: null, enabled: false }),
+    'loading',
+    'isPending=true deve prevalecer sobre enabled=false',
+  );
+  assert.equal(
+    resolveTotpSectionState({ isPending: false, error: new Error('Falha de rede'), enabled: undefined }),
+    'error',
+    'error presente deve resolver para error e nunca para disabled',
+  );
+  assert.equal(
+    resolveTotpSectionState({ isPending: false, error: new Error('Falha de rede'), enabled: true }),
+    'error',
+    'error presente deve prevalecer sobre dado desatualizado enabled=true',
+  );
+  assert.equal(
+    resolveTotpSectionState({ isPending: false, error: null, enabled: true }),
+    'enabled',
+    'enabled=true sem erro e sem pendência deve resolver para enabled',
+  );
+  assert.equal(
+    resolveTotpSectionState({ isPending: false, error: null, enabled: false }),
+    'disabled',
+    'enabled=false sem erro e sem pendência deve resolver para disabled',
+  );
+  assert.equal(
+    resolveTotpSectionState({ isPending: false, error: null, enabled: undefined }),
+    'error',
+    'enabled indefinido sem isPending deve falhar fechado em error, sem fallback silencioso para disabled',
+  );
+  assert.equal(
+    resolveTotpSectionState({ isPending: false, error: null, enabled: null }),
+    'error',
+    'enabled nulo sem isPending deve falhar fechado em error, sem fallback silencioso para disabled',
+  );
+
+  // 2. Integração no consumidor app/credenciais/page.tsx
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+
+  assert.match(
+    credenciaisSrc,
+    /import\s*\{[\s\S]*?\bresolveTotpSectionState\b[\s\S]*?\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/credenciais/page.tsx deve importar resolveTotpSectionState de @/lib/client',
+  );
+  assert.match(
+    credenciaisSrc,
+    /const\s+totpState\s*=\s*resolveTotpSectionState\(\{\s*isPending:\s*totpStatus\.isPending,\s*error:\s*totpStatus\.error,\s*enabled:\s*totpStatus\.data\?\.enabled,?\s*\}\)/,
+    'app/credenciais/page.tsx deve derivar totpState via resolveTotpSectionState({ isPending, error, enabled })',
+  );
+
+  // Remoção do ternário ambíguo que exibia "2FA inativo" durante loading/error
+  assert.equal(
+    credenciaisSrc.includes("totpStatus.data?.enabled ? '2FA ativo' : '2FA inativo'"),
+    false,
+    'app/credenciais/page.tsx não deve usar ternário ambíguo totpStatus.data?.enabled ? 2FA ativo : 2FA inativo',
+  );
+  assert.equal(
+    credenciaisSrc.includes('{totpStatus.data?.enabled ? ('),
+    false,
+    'app/credenciais/page.tsx não deve alternar o formulário 2FA apenas por totpStatus.data?.enabled',
+  );
+  assert.ok(
+    credenciaisSrc.includes('Verificando 2FA…'),
+    'app/credenciais/page.tsx deve exibir o selo neutro "Verificando 2FA…" durante loading',
+  );
+  assert.match(
+    credenciaisSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{totpState === 'loading'\}[\s\S]*?isError=\{totpState === 'error'\}[\s\S]*?error=\{totpStatus\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+totpStatus\.refetch\(\)\}[\s\S]*?retryDisabled=\{totpStatus\.isFetching\}/,
+    'app/credenciais/page.tsx deve renderizar QueryPanelState com retry inline para totpStatus',
+  );
+
+  // Migração de securityAlerts para QueryPanelState com onRetry e retryDisabled
+  assert.equal(
+    credenciaisSrc.includes('<Notice error>{securityAlerts.error.message}</Notice>'),
+    false,
+    'app/credenciais/page.tsx não deve renderizar <Notice error>{securityAlerts.error.message}</Notice> manual sem retry',
+  );
+  assert.match(
+    credenciaisSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{securityAlerts\.isPending\}[\s\S]*?isError=\{Boolean\(securityAlerts\.error\)\}[\s\S]*?error=\{securityAlerts\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+securityAlerts\.refetch\(\)\}[\s\S]*?retryDisabled=\{securityAlerts\.isFetching\}/,
+    'app/credenciais/page.tsx deve envolver securityAlerts em QueryPanelState com onRetry e retryDisabled',
+  );
+
+  // Conexão de onCopyError nos dois CopyButton do setup 2FA para securityError
+  assert.match(
+    credenciaisSrc,
+    /<CopyButton[\s\S]*?value=\{totpSetup\.secret\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
+    'CopyButton do segredo Base32 deve conectar onCopyError ao estado setSecurityError',
+  );
+  assert.match(
+    credenciaisSrc,
+    /<CopyButton[\s\S]*?value=\{totpSetup\.otpauthUri\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
+    'CopyButton da URI otpauth:// deve conectar onCopyError ao estado setSecurityError',
   );
 });
