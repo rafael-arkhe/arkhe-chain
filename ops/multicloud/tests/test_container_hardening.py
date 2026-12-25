@@ -20,6 +20,7 @@ MLOPS_COMPOSE_FILE = ROOT / "ops" / "mlops" / "docker-compose.yml"
 FEDERATION_COMPOSE_FILE = ROOT / "deploy" / "federation" / "docker-compose.yml"
 SOLANA_FIREWALL_COMPOSE_FILE = ROOT / "ops" / "solana-swap-firewall" / "docker-compose.yml"
 ONPREM_CORE_COMPOSE_FILE = ROOT / "packaging" / "core" / "deploy" / "compose.yaml"
+TESTNET_COMPOSE_FILE = ROOT / "testnet" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
 
@@ -589,6 +590,42 @@ class ContainerHardeningTests(unittest.TestCase):
                 },
                 ("private",),
                 True,
+            ),
+            (
+                "testnet/docker-compose.yml",
+                TESTNET_COMPOSE_FILE,
+                {
+                    "val1": {"127.0.0.1:30333:30333"},
+                    "val2": {"127.0.0.1:30334:30334"},
+                    "val3": {"127.0.0.1:30335:30335"},
+                    "val4": {"127.0.0.1:30336:30336"},
+                },
+                (),
+                (),
+                {
+                    "val1": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    },
+                    "val2": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    },
+                    "val3": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    },
+                    "val4": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    },
+                },
+                (),
+                False,
             ),
         )
 
