@@ -3,6 +3,7 @@ services:
     image: docker.io/pgvector/pgvector:pg16
     container_name: arkhe-live-postgres
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_DB: arkhe
       POSTGRES_PASSWORD: ${ARKHE_POSTGRES_PASSWORD:?Run scripts/full_stack.py}
@@ -22,6 +23,7 @@ services:
     build: {context: ., dockerfile: ops/runtime/Dockerfile}
     container_name: arkhe-live-runtime
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     environment:
       DATABASE_URL: ${ARKHE_RUNTIME_DATABASE_URL:?Run scripts/full_stack.py}
       ARKHE_API_TOKEN: ${ARKHE_API_TOKEN:?Run scripts/full_stack.py}
@@ -73,6 +75,7 @@ services:
     image: docker.io/library/redis:7-alpine
     container_name: arkhe-live-redis
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     ports: ["127.0.0.1:6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -84,6 +87,7 @@ services:
     build: {context: ., dockerfile: ops/mcp/Dockerfile}
     container_name: arkhe-live-mcp
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     environment:
       RUST_LOG: info
       OTEL_SERVICE_NAME: arkhe-provenance-mcp
@@ -102,6 +106,7 @@ services:
     image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
     container_name: arkhe-live-otel-collector
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     environment:
@@ -122,6 +127,7 @@ services:
     image: docker.io/envoyproxy/envoy:v1.32.3
     container_name: arkhe-live-edge-proxy
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     command: ["-c", "/etc/envoy/envoy.yaml"]
     volumes:
       - ./ops/otel/envoy.yaml:/etc/envoy/envoy.yaml:ro
@@ -137,6 +143,7 @@ services:
     image: docker.io/prom/prometheus:v2.55.1
     container_name: arkhe-live-prometheus
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--enable-feature=exemplar-storage"
@@ -157,6 +164,7 @@ services:
     image: docker.io/grafana/grafana:11.3.0
     container_name: arkhe-live-grafana
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     environment:
       GF_SECURITY_ADMIN_USER: arkhe-admin
       GF_SECURITY_ADMIN_PASSWORD: ${ARKHE_GRAFANA_PASSWORD:?Run scripts/full_stack.py}
@@ -173,6 +181,7 @@ services:
     image: docker.io/grafana/tempo:2.7.2
     container_name: arkhe-live-tempo
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     profiles: ["local-observability"]
     command: ["-config.file=/etc/tempo/tempo.yml"]
     ports: ["127.0.0.1:3200:3200"]
@@ -183,6 +192,7 @@ services:
     image: docker.io/grafana/loki:3.3.2
     container_name: arkhe-live-loki
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     profiles: ["local-observability"]
     command: ["-config.file=/etc/loki/loki.yml"]
     ports: ["127.0.0.1:3100:3100"]
@@ -193,6 +203,7 @@ services:
     image: docker.io/prom/alertmanager:v0.28.1
     container_name: arkhe-live-alertmanager
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     profiles: ["local-observability"]
     command:
       - "--config.file=/etc/alertmanager/alertmanager.yml"
@@ -205,6 +216,7 @@ services:
     build: {context: ., dockerfile: ops/runtime/Dockerfile}
     container_name: arkhe-live-runtime-gpu
     labels: {io.arkhe.environment: live-v1}
+    security_opt: ["no-new-privileges:true"]
     profiles: ["gpu"]
     environment:
       DATABASE_URL: ${ARKHE_RUNTIME_DATABASE_URL:?Run scripts/full_stack.py}

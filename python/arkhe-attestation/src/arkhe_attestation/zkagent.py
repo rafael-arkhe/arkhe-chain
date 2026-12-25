@@ -26,6 +26,7 @@ from .contract import _require_native
 
 ZKAGENT_FORMAT_VERSION = 1
 ZKAGENT_ENVELOPE_SCHEMA = "arkhe-zkagent/v1"
+ZKAGENT_PYTHON_ENVELOPE_SCHEMA = "arkhe-zkagent-python/v1"
 ZKAGENT_MAGIC = b"ARKHE:ZKAGENT:v1"
 ZKAGENT_ENVELOPE_MAX_BYTES = 8 * 1024 * 1024
 ZKAGENT_MAX_PROOF_BYTES = 4 * 1024 * 1024
@@ -98,9 +99,40 @@ def _require_digest_bytes(raw: bytes | str, field_name: str) -> bytes:
 
 
 def _canonical_json_bytes(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada no envelope .zkagent: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-padrão proibida no envelope .zkagent: {constant!r}"
     )
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    """Desserializa JSON estrito RFC 8259 rejeitando chaves duplicadas e NaN/Infinity."""
+    try:
+        return json.loads(
+            raw_text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"FAIL_CLOSED: payload JSON .zkagent inválido: {exc}") from exc
 
 
 def _is_valid_hex_digest(raw: object) -> bool:
@@ -206,7 +238,7 @@ def compute_zkagent_binding_digest(
     verifying_key_id: str,
     afir_receipt_id: str,
     mmr_root: str,
-    schema: str = ZKAGENT_ENVELOPE_SCHEMA,
+    schema: str = ZKAGENT_PYTHON_ENVELOPE_SCHEMA,
     version: int = ZKAGENT_FORMAT_VERSION,
 ) -> str:
     """Deriva o digest BLAKE3 canônico vinculando execução, esquema, VK, AFiR e MMR."""
@@ -239,7 +271,7 @@ class ZkAgentEnvelope:
     afir_receipt_id: str
     mmr_root: str
     binding_digest: str
-    schema: str = ZKAGENT_ENVELOPE_SCHEMA
+    schema: str = ZKAGENT_PYTHON_ENVELOPE_SCHEMA
     version: int = ZKAGENT_FORMAT_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -277,7 +309,7 @@ class ZkAgentEnvelope:
             )
 
         schema = data["schema"]
-        if not isinstance(schema, str) or schema != ZKAGENT_ENVELOPE_SCHEMA:
+        if not isinstance(schema, str) or schema != ZKAGENT_PYTHON_ENVELOPE_SCHEMA:
             raise ValueError(f"FAIL_CLOSED: schema .zkagent não suportado: {schema!r}")
 
         version = data["version"]
@@ -511,10 +543,7 @@ def decode_zkagent_bytes(data: bytes) -> ZkAgentEnvelope:
             "FAIL_CLOSED: segredo privado detectado no payload do pacote .zkagent"
         )
 
-    try:
-        parsed = json.loads(envelope_text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"FAIL_CLOSED: payload JSON .zkagent inválido: {exc}") from exc
+    parsed = _strict_json_loads(envelope_text)
 
     if _contains_secret_material(parsed):
         raise ZkAgentSecretLeakageError(
@@ -593,7 +622,7 @@ class DefaultZkAgentVerifier(ZkAgentVerifier):
         checks["no_secret_leakage"] = True
 
         structure_ok = (
-            envelope.schema == ZKAGENT_ENVELOPE_SCHEMA
+            envelope.schema == ZKAGENT_PYTHON_ENVELOPE_SCHEMA
             and not isinstance(envelope.version, bool)
             and envelope.version == ZKAGENT_FORMAT_VERSION
             and _validate_execution_metadata(envelope.execution_metadata)
@@ -824,6 +853,7 @@ __all__ = [
     "ZKAGENT_BINDING_DOMAIN",
     "ZKAGENT_ENVELOPE_MAX_BYTES",
     "ZKAGENT_ENVELOPE_SCHEMA",
+    "ZKAGENT_PYTHON_ENVELOPE_SCHEMA",
     "ZKAGENT_FORMAT_VERSION",
     "ZKAGENT_MAGIC",
     "ZKAGENT_MAX_PROOF_BYTES",

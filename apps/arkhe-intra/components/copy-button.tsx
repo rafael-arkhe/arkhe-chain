@@ -4,7 +4,6 @@ import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 
 export interface CopyButtonProps {
   readonly value: string;
-  readonly disabled?: boolean;
   readonly label?: string;
   readonly copiedLabel?: string;
   readonly failedLabel?: string;
@@ -14,10 +13,11 @@ export interface CopyButtonProps {
   readonly className?: string;
   readonly title?: string;
   readonly iconSize?: number;
+  readonly disabled?: boolean;
   readonly stopPropagation?: boolean;
   readonly resetDelayMs?: number;
   readonly onCopySuccess?: () => void;
-  readonly onCopyError?: (message: string) => void;
+  readonly onCopyError?: (error: unknown) => void;
 }
 
 /**
@@ -27,7 +27,6 @@ export interface CopyButtonProps {
  */
 export function CopyButton({
   value,
-  disabled = false,
   label,
   copiedLabel = 'Copiado',
   failedLabel = 'Falha ao copiar',
@@ -37,6 +36,7 @@ export function CopyButton({
   className = 'button secondary',
   title,
   iconSize = 14,
+  disabled = false,
   stopPropagation = false,
   resetDelayMs = 1800,
   onCopySuccess,
@@ -47,22 +47,15 @@ export function CopyButton({
     copiedAnnouncement,
     errorAnnouncement: failedAnnouncement,
     onSuccess: onCopySuccess,
-    onError: onCopyError
-      ? cause =>
-          onCopyError(
-            cause instanceof Error && cause.message.trim()
-              ? cause.message
-              : failedAnnouncement,
-          )
-      : undefined,
+    onError: onCopyError,
   });
 
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
-    if (disabled) {
-      return;
-    }
     if (stopPropagation) {
       event.stopPropagation();
+    }
+    if (disabled) {
+      return;
     }
     await copy(value);
   }
