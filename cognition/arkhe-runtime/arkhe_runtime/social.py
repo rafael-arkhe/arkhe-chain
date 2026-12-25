@@ -31,6 +31,7 @@ DECENTRALIZED_SOCIAL_ACTIONS = (
     "TRANSLATE_HETEROGENEOUS_SIGNAL",
 )
 HETEROGENEOUS_SCHEMA_VERSION = "arkhe.social.heterogeneous.v1"
+SOCIAL_CANONICALIZATION_SCHEME = "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
 DEFAULT_MAX_PAYLOAD_BYTES = 512
 DEFAULT_LOCAL_QUORUM_BPS = 5_000
 BPS_SCALE = 10_000
@@ -325,7 +326,11 @@ class EmergentSignalCodebook:
         self.last_receipt_hash: str | None = last_receipt_hash
 
     def canonical_hash(self) -> str:
-        """Retorna o hash SHA-256 canônico e determinístico do estado atual do codebook."""
+        """Retorna o hash SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`) do codebook.
+
+        Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
+        rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+        """
         canonical = json.dumps(
             {
                 "budget": self.budget.to_dict(),
@@ -491,7 +496,11 @@ def compute_signal_proposal_digest(
     delta_bps: int,
     own_anchor: str,
 ) -> str:
-    """Calcula digest SHA-256 canônico e determinístico da proposta de sinalização emergente."""
+    """Calcula digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`) da proposta de sinalização.
+
+    Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
+    rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+    """
     canonical = json.dumps(
         {
             "action": action,
@@ -516,7 +525,11 @@ def compute_topology_proposal_digest(
     proposed_edges: tuple[PeerTopologyEdge, ...],
     own_anchor: str,
 ) -> str:
-    """Calcula digest SHA-256 canônico e determinístico da proposta de topologia."""
+    """Calcula digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`) da proposta de topologia.
+
+    Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
+    rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+    """
     canonical = json.dumps(
         {
             "action": action,
@@ -1585,6 +1598,11 @@ class HeterogeneousAgentProfile:
         return action in self.supported_actions
 
     def canonical_digest(self) -> str:
+        """Retorna digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`) do perfil.
+
+        Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
+        rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+        """
         payload = {
             "agent_id": self.agent_id,
             "max_payload_bytes": self.max_payload_bytes,
@@ -1626,6 +1644,11 @@ class AsymmetricSignalEnvelope:
     round_index: int = 0
 
     def canonical_payload_bytes(self) -> int:
+        """Retorna o tamanho em bytes canônicos F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`) do payload.
+
+        Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
+        rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+        """
         raw = json.dumps(self.payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return len(raw)
 
@@ -1643,6 +1666,11 @@ class AsymmetricSignalEnvelope:
         payload: Mapping[str, Any],
         round_index: int,
     ) -> str:
+        """Calcula digest de autenticação SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`).
+
+        Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
+        rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+        """
         body = {
             "declared_intent": declared_intent,
             "envelope_id": envelope_id,

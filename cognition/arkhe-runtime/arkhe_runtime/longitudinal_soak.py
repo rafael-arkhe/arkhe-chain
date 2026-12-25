@@ -66,6 +66,7 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle, CheckpointIntegrityError
 
 LONGITUDINAL_SOAK_SCHEMA_VERSION = "arkhe.longitudinal.soak.v1"
+LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME = "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
 SOAK_MANIFEST_STATE_SCHEMA_VERSION = "arkhe.longitudinal.soak.manifest.v1"
 SOAK_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:LONGITUDINAL:SOAK:MANIFEST:v1\x00"
 DEFAULT_MIN_SOAK_EPOCHS = 3
@@ -346,7 +347,12 @@ class LongitudinalSoakContract:
                 )
 
     def contract_digest(self) -> str:
-        """Retorna o digest SHA-256 canônico (64 hex) do contrato."""
+        """Retorna o digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`, 64 hex) do contrato.
+
+        Contrato fail-closed (`LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME`):
+        rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC
+        tanto no contrato quanto em cada `heldout_suite_digest`.
+        """
         self.validate()
         return sha256_canonical(
             {
@@ -516,7 +522,11 @@ class LongitudinalSoakReport:
         }
 
     def report_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico (64 hex) do relatório longitudinal."""
+        """Calcula o digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`, 64 hex) do relatório.
+
+        Contrato fail-closed (`LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME`):
+        rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+        """
         return sha256_canonical(self.to_canonical_dict())
 
 
@@ -592,7 +602,11 @@ class SoakManifestState:
         }
 
     def compute_state_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico (64 hex) do payload do manifesto."""
+        """Calcula o digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS / RFC 8785`, 64 hex) do manifesto.
+
+        Contrato fail-closed (`LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME`):
+        rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
+        """
         return sha256_canonical(self.to_payload_dict())
 
     def sign(self, private_key_hex: str) -> SoakManifestState:
@@ -1842,6 +1856,7 @@ __all__ = [
     "DEFAULT_MAX_EPOCH_REGRESSION_BPS",
     "DEFAULT_MIN_LEARNING_GAIN_BPS",
     "DEFAULT_MIN_SOAK_EPOCHS",
+    "LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME",
     "LONGITUDINAL_SOAK_SCHEMA_VERSION",
     "SOAK_MANIFEST_SIGNATURE_DOMAIN",
     "SOAK_MANIFEST_STATE_SCHEMA_VERSION",
