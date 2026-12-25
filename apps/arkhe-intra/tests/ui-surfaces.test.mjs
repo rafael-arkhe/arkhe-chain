@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  aggregateQueryPanelStates,
   ApiError,
   api,
   buildCertificateExportHref,
@@ -3647,7 +3648,7 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
     'app/desenvolvimento/page.tsx deve conectar QueryPanelState a preview.refetch() e preview.isFetching',
   );
 
-  // 2. Avaliações independentes (app/avaliacoes/page.tsx): overview
+  // 2. Avaliações independentes (app/avaliacoes/page.tsx): overview, runs e roleplay agregados
   const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
   assert.match(
     avalSrc,
@@ -3661,8 +3662,13 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     avalSrc,
-    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
-    'app/avaliacoes/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve agregar overview, runs e roleplay via aggregateQueryPanelStates',
+  );
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'app/avaliacoes/page.tsx deve conectar QueryPanelState raiz ao estado agregado de overview, runs e roleplay',
   );
 });
 
@@ -3822,5 +3828,139 @@ test('WCAG 2.2 SC 1.4.10: fluxo 2FA (TOTP) em /credenciais quebra URI otpauth://
   assert.ok(
     credenciaisSrc.includes('className="totp-stack"'),
     'app/credenciais/page.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
+  );
+});
+
+test('test_avaliacoes_root_query_panel_state_aggregates_overview_runs_and_roleplay_errors', () => {
+  const makeQuery = (overrides = {}) => {
+    const query = {
+      isPending: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      refetchCount: 0,
+      refetch() {
+        query.refetchCount += 1;
+        return Promise.resolve();
+      },
+      ...overrides,
+    };
+    return query;
+  };
+
+  // 1. Contrato executável: estado pendente quando qualquer query está carregando sem erro
+  {
+    const overview = makeQuery({ isPending: false });
+    const runs = makeQuery({ isPending: true, isFetching: true });
+    const roleplay = makeQuery({ isPending: false });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isPending, true, 'isPending deve ser true enquanto runs estiver pendente');
+    assert.equal(state.isError, false, 'isError deve ser false sem erros');
+    assert.equal(state.error, null, 'error deve ser null sem erros');
+    assert.equal(state.retryDisabled, true, 'retryDisabled deve refletir isFetching quando não há erro');
+  }
+
+  // 2. Falha isolada em runs não deve ficar mascarada por overview saudável nem por roleplay pendente
+  {
+    const runsErr = new ApiError(503, 'Falha ao carregar candidatos de desenvolvimento.');
+    const overview = makeQuery();
+    const runs = makeQuery({ isError: true, error: runsErr });
+    const roleplay = makeQuery({ isPending: true, isFetching: true });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true, 'erro em runs deve acionar isError no QueryPanelState raiz');
+    assert.equal(state.isPending, false, 'erro ativo não deve ser mascarado por isPending de outra query');
+    assert.strictEqual(state.error, runsErr, 'erro único deve preservar a instância original');
+    assert.equal(state.retryDisabled, false, 'retryDisabled não deve travar por polling/fetch de query sem erro');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 0, 'onRetry não deve refazer overview saudável');
+    assert.equal(runs.refetchCount, 1, 'onRetry deve refazer runs com erro');
+    assert.equal(roleplay.refetchCount, 0, 'onRetry não deve refazer roleplay sem erro');
+  }
+
+  // 3. Falha isolada em roleplay aciona erro e refaz apenas roleplay
+  {
+    const roleplayErr = new ApiError(502, 'Serviço de roleplay N1 indisponível.');
+    const overview = makeQuery({ isFetching: true });
+    const runs = makeQuery();
+    const roleplay = makeQuery({ isError: true, error: roleplayErr });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true, 'erro em roleplay deve acionar isError no QueryPanelState raiz');
+    assert.strictEqual(state.error, roleplayErr, 'error deve propagar erro de roleplay');
+    assert.equal(state.retryDisabled, false, 'polling de overview saudável não deve desabilitar retry de roleplay');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 0);
+    assert.equal(runs.refetchCount, 0);
+    assert.equal(roleplay.refetchCount, 1, 'onRetry deve refazer roleplay com erro');
+  }
+
+  // 4. Múltiplas falhas simultâneas (runs + roleplay): agrega mensagens distintas e refaz todas as queries com erro
+  {
+    const overview = makeQuery();
+    const runs = makeQuery({ isError: true, error: new Error('Falha em runs'), isFetching: true });
+    const roleplay = makeQuery({ isError: true, error: new Error('Falha em roleplay'), isFetching: false });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true);
+    assert.ok(state.error instanceof Error, 'erros múltiplos distintos devem resultar em Error consolidado');
+    assert.equal(state.error.message, 'Falha em runs · Falha em roleplay');
+    assert.equal(state.retryDisabled, true, 'retryDisabled deve ser true enquanto qualquer query com erro estiver em refetch');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 0, 'overview saudável não deve ser refeita');
+    assert.equal(runs.refetchCount, 1, 'runs com erro deve ser refeita');
+    assert.equal(roleplay.refetchCount, 1, 'roleplay com erro deve ser refeita');
+  }
+
+  // 5. Todas as três queries com erro idêntico: deduplica mensagem e refaz todas as três
+  {
+    const sharedErr = new Error('Serviço indisponível');
+    const overview = makeQuery({ isError: true, error: sharedErr });
+    const runs = makeQuery({ isError: true, error: new Error('Serviço indisponível') });
+    const roleplay = makeQuery({ isError: true, error: null });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true);
+    assert.strictEqual(state.error, sharedErr, 'mensagens idênticas não devem ser duplicadas');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 1);
+    assert.equal(runs.refetchCount, 1);
+    assert.equal(roleplay.refetchCount, 1, 'query com isError=true e error=null também deve ser refeita');
+  }
+
+  // 6. Todas as queries saudáveis
+  {
+    const overview = makeQuery();
+    const runs = makeQuery();
+    const roleplay = makeQuery();
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isPending, false);
+    assert.equal(state.isError, false);
+    assert.equal(state.error, null);
+    assert.equal(state.retryDisabled, false);
+  }
+
+  // 7. Consumidor app/avaliacoes/page.tsx: integra overview, runs e roleplay no QueryPanelState raiz
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+  assert.match(
+    avalSrc,
+    /import\s*\{[^}]*\baggregateQueryPanelStates\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/avaliacoes/page.tsx deve importar aggregateQueryPanelStates de @/lib/client',
+  );
+  assert.match(
+    avalSrc,
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve consolidar overview, runs e roleplay em rootQueryState',
+  );
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'QueryPanelState raiz de /avaliacoes deve consumir isPending, isError, error, onRetry e retryDisabled de rootQueryState',
+  );
+  assert.equal(
+    avalSrc.includes('isPending={overview.isPending}'),
+    false,
+    'QueryPanelState raiz de /avaliacoes não deve inspecionar apenas overview.isPending',
+  );
+  assert.equal(
+    avalSrc.includes('onRetry={() => void overview.refetch()}'),
+    false,
+    'QueryPanelState raiz de /avaliacoes não deve refazer apenas overview.refetch()',
   );
 });
