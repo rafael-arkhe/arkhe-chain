@@ -23,9 +23,11 @@ import {
   validatePemChainDraft,
 } from '../lib/onboarding-draft.ts';
 import { formatUiError } from '../../arkhe-intra/lib/client.ts';
+import { sectors as catalogSectors } from '../../arkhe-intra/lib/enterprise-catalog.mjs';
 import {
   evaluateOnboardingReadiness,
   evaluateStep5CommitReadiness,
+  filterOnboardingSectors,
 } from '../lib/onboarding-readiness.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -351,14 +353,21 @@ test('onboarding preflight gate, Step 5 readiness/representation guards, and pla
   assert.match(onboardingSource, /Continuar em modo de pré-visualização/);
   assert.match(onboardingSource, /readiness\.blockers\.map/);
 
-  // Step 5 submit guard and disabled Confirmar perfil button require readiness.canCommit + representationId.
+  // Step 5 submit guard preserves fresh expiry check; Confirmar perfil button delegates disabled to step5Readiness.canCommit.
   assert.match(
     onboardingSource,
     /if \(!readiness\.canCommit \|\| !representationId \|\| !preview \|\| !confirmed \|\| isPreviewExpired\(preview\) \|\| busy\) return;/,
   );
+  assert.equal(
+    onboardingSource.includes(
+      '(step === 5 && (!readiness.canCommit || !representationId || !confirmed || previewExpired))',
+    ),
+    false,
+    'Expressão booleana inline duplicada no passo 5 deve ser removida em favor de step5Readiness.canCommit',
+  );
   assert.match(
     onboardingSource,
-    /\(step === 5 && \(!readiness\.canCommit \|\| !representationId \|\| !confirmed \|\| previewExpired\)\)/,
+    /\(step === 5 && !step5Readiness\.canCommit\)/,
   );
 
   // Plain pt-BR copy in onboarding and footer.
@@ -743,5 +752,133 @@ test('formatUiError e formatEnterpriseError: fail-closed em pt-BR e zero casts i
     onboardingSource,
     /\bformatEnterpriseError\s*\(\s*failure\s*,/,
     'enterprise-onboarding.tsx deve formatar erros via formatEnterpriseError(failure, ...)',
+  );
+});
+
+test('filterOnboardingSectors filtra os 13 setores por nome e retenção preservando imutabilidade', () => {
+  assert.equal(catalogSectors.length, 13, 'Catálogo canônico deve conter os 13 setores');
+
+  // Busca vazia ou apenas espaços devolve todos os 13 setores sem mutar a lista original.
+  const allFromEmpty = filterOnboardingSectors(catalogSectors, '');
+  const allFromSpaces = filterOnboardingSectors(catalogSectors, '   ');
+  assert.equal(allFromEmpty.length, 13);
+  assert.equal(allFromSpaces.length, 13);
+  assert.notEqual(allFromEmpty, catalogSectors);
+
+  // Busca case-insensitive e sem acentos por nome.
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'saude').map(item => item.id),
+    ['health'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'EDUCACAO').map(item => item.id),
+    ['education'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'generico').map(item => item.id),
+    ['generic'],
+  );
+
+  // Busca por política de retenção proposta.
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, '20 anos').map(item => item.id),
+    ['health'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, 'permanente').map(item => item.id),
+    ['education'],
+  );
+  assert.deepEqual(
+    filterOnboardingSectors(catalogSectors, '5 anos').map(item => item.id),
+    ['legal', 'manufacturing', 'technology', 'retail'],
+  );
+
+  // Consulta sem correspondência retorna lista vazia.
+  assert.deepEqual(filterOnboardingSectors(catalogSectors, 'setor-inexistente'), []);
+});
+
+test('evaluateStep5CommitReadiness aceita readiness do servidor e enterprise-onboarding.tsx conecta blockers e filtro de setor', () => {
+  const blockedServer = evaluateStep5CommitReadiness({
+    readiness: {
+      canCommit: false,
+      mode: 'preview_only',
+      blockers: [
+        {
+          code: 'serpro_unconfigured',
+          title: 'Consulta cadastral Serpro',
+          detail: 'Consulta cadastral na Receita Federal (Serpro) não configurada no servidor.',
+        },
+      ],
+    },
+    representationId: '',
+    confirmed: false,
+    previewExpired: true,
+  });
+  assert.equal(blockedServer.canCommit, false);
+  assert.equal(blockedServer.blockers.length, 4);
+  assert.deepEqual(blockedServer.blockers, blockedServer.pending);
+  assert.ok(blockedServer.blockers.some(item => /Serpro/i.test(item)));
+  assert.ok(blockedServer.blockers.some(item => /ICP-Brasil/i.test(item)));
+  assert.ok(blockedServer.blockers.some(item => /expirou/i.test(item)));
+  assert.ok(blockedServer.blockers.some(item => /caixa de revisão/i.test(item)));
+
+  const readyServer = evaluateStep5CommitReadiness({
+    readiness: {
+      canCommit: true,
+      mode: 'ready',
+      blockers: [],
+    },
+    representationId: 'rep-server-1',
+    confirmed: true,
+    previewExpired: false,
+  });
+  assert.equal(readyServer.canCommit, true);
+  assert.deepEqual(readyServer.blockers, []);
+  assert.deepEqual(readyServer.pending, []);
+
+  // Verificação em consumidor: falha imediatamente se o controle for removido de enterprise-onboarding.tsx.
+  const onboardingSource = readFileSync(
+    join(root, 'components/enterprise-onboarding.tsx'),
+    'utf8',
+  );
+  assert.match(
+    onboardingSource,
+    /import\s*\{[\s\S]*\bevaluateStep5CommitReadiness\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-readiness['"]/,
+    'enterprise-onboarding.tsx deve importar evaluateStep5CommitReadiness de @/lib/onboarding-readiness',
+  );
+  assert.match(
+    onboardingSource,
+    /import\s*\{[\s\S]*\bfilterOnboardingSectors\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-readiness['"]/,
+    'enterprise-onboarding.tsx deve importar filterOnboardingSectors de @/lib/onboarding-readiness',
+  );
+  assert.match(
+    onboardingSource,
+    /const\s+step5Readiness\s*=\s*evaluateStep5CommitReadiness\(/,
+    'enterprise-onboarding.tsx deve derivar step5Readiness via evaluateStep5CommitReadiness(...)',
+  );
+  assert.match(
+    onboardingSource,
+    /disabled=\{[^}]*step === 5 && !step5Readiness\.canCommit[^}]*\}/,
+    'botão "Confirmar perfil" deve derivar disabled de !step5Readiness.canCommit',
+  );
+  assert.match(
+    onboardingSource,
+    /role="status"[^>]*aria-label="Requisitos pendentes para confirmar o perfil"/,
+    'passo 5 deve expor os requisitos pendentes em região acessível com role="status" e aria-label',
+  );
+  assert.match(
+    onboardingSource,
+    /step5Readiness\.blockers\.map\(/,
+    'passo 5 deve listar explicitamente cada item de step5Readiness.blockers',
+  );
+  assert.match(
+    onboardingSource,
+    /filterOnboardingSectors\(data\.sectors,\s*sectorQuery\)/,
+    'passo 1 deve filtrar os setores via filterOnboardingSectors(data.sectors, sectorQuery)',
+  );
+  assert.match(
+    onboardingSource,
+    /type="search"/,
+    'passo 1 deve renderizar campo de busca <input type="search"> para os setores',
   );
 });
