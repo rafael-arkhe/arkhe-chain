@@ -149,6 +149,7 @@ export function useVocabulary() {
 export function EnterpriseProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
   const path = usePathname();
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState('');
   const urls = resolveSurfaceUrls();
   const coreUrl = urls.core || 'http://127.0.0.1:3003';
@@ -190,6 +191,22 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
+  async function handleLogout() {
+    if (logoutBusy) return;
+    try {
+      setLogoutBusy(true);
+      setLogoutError('');
+      await api('logout', {});
+      clearOnboardingDraft();
+      queryClient.clear();
+      window.location.href = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
+    } catch {
+      setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
+    } finally {
+      setLogoutBusy(false);
+    }
+  }
+
   if (userQuery.isPending) {
     return (
       <main className="loading" role="status">
@@ -228,8 +245,13 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
       <div className="enterprise-error" role="alert">
         <h1>Não foi possível abrir o portal</h1>
         <p>{enterpriseQuery.error.message}</p>
-        <button className="ent-button secondary" onClick={() => enterpriseQuery.refetch()}>
-          Tentar novamente
+        <button
+          type="button"
+          className="ent-button secondary"
+          disabled={enterpriseQuery.isFetching}
+          onClick={() => void enterpriseQuery.refetch()}
+        >
+          {enterpriseQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
         </button>
       </div>
     );
@@ -290,16 +312,9 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
         type="button"
         className="icon-button"
         aria-label="Sair da conta"
-        onClick={async () => {
-          try {
-            await api('logout', {});
-            clearOnboardingDraft();
-            queryClient.clear();
-            window.location.href = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
-          } catch {
-            setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-          }
-        }}
+        disabled={logoutBusy}
+        aria-busy={logoutBusy}
+        onClick={() => void handleLogout()}
       >
         <LogOut size={18} />
       </button>
