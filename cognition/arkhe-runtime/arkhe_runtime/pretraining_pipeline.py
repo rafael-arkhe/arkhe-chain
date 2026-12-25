@@ -2520,9 +2520,19 @@ class PretrainingModelRegistry:
         try:
             f1_dataset_digest = f1_finetune_dataset_manifest.canonical_digest()
         except ExperimentContractError as exc:
+            mapped_reason = exc.reason
+            if exc.reason == "missing_training_data_provenance":
+                mapped_reason = REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+            elif exc.reason == "missing_versioned_data_card":
+                mapped_reason = REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+            reasons = tuple(
+                dict.fromkeys((mapped_reason, exc.reason) if exc.reason else (mapped_reason,))
+            )
             raise ModelRegistryLifecycleError(
                 f"INV-ARKHE-09: f1_finetune_dataset_manifest rejeitado — {exc}",
-                reason=exc.reason,
+                reason=mapped_reason,
+                reasons=reasons,
+                invariant=MODEL_ARTIFACT_INVARIANT,
             ) from exc
 
         if not isinstance(promotion_bundle, FineTuningPromotionBundle):

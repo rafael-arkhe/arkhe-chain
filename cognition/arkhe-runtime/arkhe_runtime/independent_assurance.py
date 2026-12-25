@@ -8902,9 +8902,14 @@ def verify_finetuning_promotion_eligibility(
             reasons.append("invalid_f1_finetune_dataset_manifest")
         else:
             try:
+                manifest_canonical = f1_finetune_dataset_manifest.to_canonical_dict()
                 manifest_digest = f1_finetune_dataset_manifest.canonical_digest()
             except ExperimentContractError as exc:
                 reasons.append(exc.reason or "invalid_f1_finetune_dataset_manifest")
+                if exc.reason == "missing_training_data_provenance":
+                    reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                elif exc.reason == "missing_versioned_data_card":
+                    reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
             else:
                 if f1_dataset_digest is None or not hmac.compare_digest(
                     manifest_digest, f1_dataset_digest
@@ -8932,37 +8937,24 @@ def verify_finetuning_promotion_eligibility(
                             f1_hyp_digest, gen_hyp_digest
                         ):
                             reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
-                try:
-                    gpai_summary = validate_gpai_training_data_provenance(
-                        f1_finetune_dataset_manifest.training_data_provenance,
-                        f1_finetune_dataset_manifest.versioned_data_card,
-                    )
-                except ExperimentContractError as exc:
-                    if exc.reason == "missing_training_data_provenance":
-                        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
-                    elif exc.reason == "missing_versioned_data_card":
-                        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
-                    else:
-                        reasons.append(
-                            exc.reason or REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
-                        )
-                else:
-                    f1_prov_digest = _normalize_sha256_hex(
-                        gpai_summary["training_data_provenance_digest"]
-                    )
-                    f1_card_digest = _normalize_sha256_hex(gpai_summary["data_card_digest"])
-                    if (
-                        prov_digest is not None
-                        and f1_prov_digest is not None
-                        and not hmac.compare_digest(prov_digest, f1_prov_digest)
-                    ):
-                        reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
-                    if (
-                        card_digest is not None
-                        and f1_card_digest is not None
-                        and not hmac.compare_digest(card_digest, f1_card_digest)
-                    ):
-                        reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
+                manifest_prov_digest = _normalize_sha256_hex(
+                    manifest_canonical.get("training_data_provenance_digest")
+                )
+                manifest_card_digest = _normalize_sha256_hex(
+                    manifest_canonical.get("versioned_data_card_digest")
+                )
+                if (
+                    prov_digest is not None
+                    and manifest_prov_digest is not None
+                    and not hmac.compare_digest(prov_digest, manifest_prov_digest)
+                ):
+                    reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+                if (
+                    card_digest is not None
+                    and manifest_card_digest is not None
+                    and not hmac.compare_digest(card_digest, manifest_card_digest)
+                ):
+                    reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
 
     if adapter_artifact is not None:
         if not isinstance(adapter_artifact, FineTuningAdapterArtifact):

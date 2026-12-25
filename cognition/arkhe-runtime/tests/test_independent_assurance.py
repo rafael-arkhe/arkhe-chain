@@ -8666,7 +8666,38 @@ def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed(
     assert dec_bad_card.eligible is False
     assert REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH in dec_bad_card.reasons
 
-    # 7. Controle positivo: todos os digests e gate GEN/DATA íntegros -> elegível
+    # 7. Digests DATA-G1..G3 divergentes contra o manifesto F1 -> rejeitado fail-closed
+    dec_f1_mismatch = gate.evaluate_finetuning(
+        replace(
+            valid_bundle,
+            training_data_provenance_digest=_hex64("f"),
+            versioned_data_card_digest=_hex64("f"),
+        ),
+        f1_finetune_dataset_manifest=f1_manifest,
+        now=NOW,
+    )
+    assert dec_f1_mismatch.eligible is False
+    assert REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH in dec_f1_mismatch.reasons
+    assert REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH in dec_f1_mismatch.reasons
+
+    # 8. Manifesto F1 sem proveniência ou sem VersionedDataCard -> rejeitado fail-closed
+    with pytest.raises(PretrainingPromotionError) as exc_f1_no_prov:
+        gate.assert_finetuning_eligible(
+            valid_bundle,
+            f1_finetune_dataset_manifest=replace(f1_manifest, training_data_provenance=()),
+            now=NOW,
+        )
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in exc_f1_no_prov.value.reasons
+
+    with pytest.raises(PretrainingPromotionError) as exc_f1_no_card:
+        gate.assert_finetuning_eligible(
+            valid_bundle,
+            f1_finetune_dataset_manifest=replace(f1_manifest, versioned_data_card=None),
+            now=NOW,
+        )
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in exc_f1_no_card.value.reasons
+
+    # 9. Controle positivo: todos os digests e gate GEN/DATA íntegros -> elegível
     dec_ok = gate.assert_finetuning_eligible(
         valid_bundle,
         f1_finetune_dataset_manifest=f1_manifest,

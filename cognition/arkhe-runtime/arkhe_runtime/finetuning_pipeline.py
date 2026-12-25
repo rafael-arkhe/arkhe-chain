@@ -72,6 +72,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
     validate_finetuning_dataset_contamination,
+    validate_gpai_training_data_provenance,
 )
 from arkhe_runtime.independent_assurance import (
     ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS,
@@ -1851,7 +1852,7 @@ def build_f1_finetuning_dataset_manifest(
     versioned_data_card: VersionedDataCard | None = None,
     generalization_hypothesis: GeneralizationHypothesis | None = None,
 ) -> FineTuningDatasetManifestF1:
-    """Constrói e verifica o `FineTuningDatasetManifestF1` bloqueando contaminação > 0% contra F2/F6."""
+    """Constrói e verifica o `FineTuningDatasetManifestF1` bloqueando contaminação > 0% contra F2/F6 e exigindo DATA-G1..G3."""
     if not isinstance(samples, Sequence) or len(samples) == 0:
         raise ExperimentContractError(
             "Dataset de fine-tuning não pode estar vazio.",
@@ -1883,6 +1884,12 @@ def build_f1_finetuning_dataset_manifest(
         max_overlap_ratio=0.0,
     )
 
+    prov_value: Any = (
+        tuple(training_data_provenance)
+        if not isinstance(training_data_provenance, (str, bytes))
+        and isinstance(training_data_provenance, Sequence)
+        else training_data_provenance
+    )
     manifest = FineTuningDatasetManifestF1(
         dataset_id=dataset_id,
         method=method,
@@ -1893,7 +1900,7 @@ def build_f1_finetuning_dataset_manifest(
         eval_contamination_rate_pct=0.0,
         contaminated_eval_items=0,
         eval_suites_checked=excluded_suites,
-        training_data_provenance=tuple(training_data_provenance),
+        training_data_provenance=prov_value,
         versioned_data_card=versioned_data_card,
         generalization_hypothesis=generalization_hypothesis,
     )
@@ -2145,6 +2152,15 @@ def build_finetuning_promotion_bundle(
         if versioned_data_card_digest is not None
         else run_result.versioned_data_card_digest
     )
+    if resolved_prov_digest is None or resolved_card_digest_data is None:
+        gpai_summary = validate_gpai_training_data_provenance(
+            run_result.dataset_manifest.training_data_provenance,
+            run_result.dataset_manifest.versioned_data_card,
+        )
+        if resolved_prov_digest is None:
+            resolved_prov_digest = str(gpai_summary["training_data_provenance_digest"])
+        if resolved_card_digest_data is None:
+            resolved_card_digest_data = str(gpai_summary["data_card_digest"])
     return FineTuningPromotionBundle(
         method=run_result.artifact.method,
         base_model_id=run_result.artifact.base_model_id,

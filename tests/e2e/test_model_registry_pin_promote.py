@@ -1608,6 +1608,8 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
             samples=contaminated_samples,
             tokenizer_digest=TOKENIZER_DIGEST,
             eval_texts_by_suite=eval_suites,
+            training_data_provenance=DEFAULT_TRAINING_DATA_PROVENANCE,
+            versioned_data_card=DEFAULT_VERSIONED_DATA_CARD,
         )
     assert exc_contam.value.reason == "finetuning_eval_contamination_detected"
     assert (exc_contam.value.eval_contamination_rate_pct or 0.0) > 0.0
@@ -2255,6 +2257,8 @@ def test_promote_finetuned_adapter_rejects_missing_aibom_and_no_bypass_flag() ->
         samples=samples,
         tokenizer_digest=TOKENIZER_DIGEST,
         eval_texts_by_suite=eval_suites,
+        training_data_provenance=DEFAULT_TRAINING_DATA_PROVENANCE,
+        versioned_data_card=DEFAULT_VERSIONED_DATA_CARD,
     )
     run_result = run_finetuning_pipeline(
         adapter_id="arkhe-adapter-sft-nobypass-v1",
@@ -5351,6 +5355,8 @@ def test_foundry_p2_registry_promote_blocks_growth_violations_fail_closed() -> N
 
 def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_gates() -> None:
     """Teste consumidor obrigatório (GEN-G1..G3 + DATA-G1..G3): promote_finetuned_adapter() rejeita fail-closed ausência ou divergência de proveniência GPAI, VersionedDataCard e hipótese/gate de generalização."""
+    import inspect
+
     from arkhe_runtime.experiment_contract import (
         ClaimRegistry,
         FineTuningMethod,
@@ -5369,6 +5375,10 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
         run_finetuning_pipeline,
         sign_finetuning_promotion_bundle,
     )
+
+    sig = inspect.signature(PretrainingModelRegistry.promote_finetuned_adapter)
+    assert "require_data_provenance" not in sig.parameters
+    assert "skip_data_provenance" not in sig.parameters
 
     priv_hex, pub_hex = generate_evaluator_keypair()
     key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
@@ -5449,83 +5459,74 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
         required_gates=(AacaGateId.A_G8,),
     )
 
-    def _build_run_and_bundle(
-        *,
-        adapter_id: str,
-        provenance=valid_provenance,
-        data_card=valid_data_card,
-        hypothesis=valid_hypothesis,
-        bundle_gen_hyp_digest: str | None = expected_hyp_digest,
-        bundle_gen_gate_passed: bool = True,
-        bundle_prov_digest: str | None = expected_prov_digest,
-        bundle_card_digest: str | None = expected_card_digest,
-    ):
-        f1_manifest = build_f1_finetuning_dataset_manifest(
-            dataset_id="arkhe-ft-gen-data-e2e-v1",
+    f1_ok = build_f1_finetuning_dataset_manifest(
+        dataset_id="arkhe-ft-gen-data-e2e-v1",
+        method=FineTuningMethod.QLORA,
+        samples=samples,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        eval_texts_by_suite=eval_suites,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+        generalization_hypothesis=valid_hypothesis,
+    )
+    run_ok = run_finetuning_pipeline(
+        adapter_id="arkhe-adapter-ft-gen-data-v1",
+        base_model_id=base_model_id,
+        base_model_digest=base_1b.weights_sha256,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        f1_dataset_manifest=f1_ok,
+        samples=samples,
+        config=FineTuningConfig(
             method=FineTuningMethod.QLORA,
-            samples=samples,
-            tokenizer_digest=TOKENIZER_DIGEST,
-            eval_texts_by_suite=eval_suites,
-            training_data_provenance=provenance,
-            versioned_data_card=data_card,
-            generalization_hypothesis=hypothesis,
-        )
-        run_res = run_finetuning_pipeline(
-            adapter_id=adapter_id,
-            base_model_id=base_model_id,
-            base_model_digest=base_1b.weights_sha256,
-            tokenizer_digest=TOKENIZER_DIGEST,
-            f1_dataset_manifest=f1_manifest,
-            samples=samples,
-            config=FineTuningConfig(
-                method=FineTuningMethod.QLORA,
-                lora_rank=4,
-                lora_alpha=8.0,
-                quantization_bits=4,
-                steps=4,
-                seed=20260503,
-            ),
-            eval_texts_by_suite=eval_suites,
-        )
-        unsigned = replace(
-            build_finetuning_promotion_bundle(
-                run_res,
-                f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
-                f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
-                external_replication_count=1,
-                ood_metrics={"ood_score": 0.89, "retention_score": 0.98, "ece": 0.02},
-                algorithm_card=valid_card,
-                epistemic_derivation=valid_derivation,
-                generalization_gate_passed=bundle_gen_gate_passed,
-            ),
-            generalization_hypothesis_digest=bundle_gen_hyp_digest,
-            generalization_gate_passed=bundle_gen_gate_passed,
-            training_data_provenance_digest=bundle_prov_digest,
-            versioned_data_card_digest=bundle_card_digest,
-        )
-        signed = sign_finetuning_promotion_bundle(
-            unsigned,
+            lora_rank=4,
+            lora_alpha=8.0,
+            quantization_bits=4,
+            steps=4,
+            seed=20260503,
+        ),
+        eval_texts_by_suite=eval_suites,
+    )
+    aibom_ok = _make_valid_aibom_document(run_ok.artifact.adapter_id, run_ok.adapter_sha256)
+    unsigned_valid_bundle = build_finetuning_promotion_bundle(
+        run_ok,
+        f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        external_replication_count=1,
+        ood_metrics={"ood_score": 0.89, "retention_score": 0.98, "ece": 0.02},
+        algorithm_card=valid_card,
+        epistemic_derivation=valid_derivation,
+        generalization_gate_passed=True,
+    )
+    assert unsigned_valid_bundle.generalization_hypothesis_digest == expected_hyp_digest
+    assert unsigned_valid_bundle.generalization_gate_passed is True
+    assert unsigned_valid_bundle.training_data_provenance_digest == expected_prov_digest
+    assert unsigned_valid_bundle.versioned_data_card_digest == expected_card_digest
+
+    valid_signed_bundle = sign_finetuning_promotion_bundle(
+        unsigned_valid_bundle,
+        private_key_hex=priv_hex,
+        signer_id="governance-promoter-gen-data-ft",
+        signed_at=FIXED_NOW + 5,
+    )
+
+    def _sign_mutated_bundle(**overrides):
+        return sign_finetuning_promotion_bundle(
+            replace(unsigned_valid_bundle, **overrides),
             private_key_hex=priv_hex,
             signer_id="governance-promoter-gen-data-ft",
-            signed_at=FIXED_NOW + 5,
+            signed_at=FIXED_NOW + 6,
         )
-        aibom = _make_valid_aibom_document(run_res.artifact.adapter_id, run_res.adapter_sha256)
-        return f1_manifest, run_res, signed, aibom
 
     # 1. Sem training_data_provenance no manifesto F1 -> bloqueado fail-closed (DATA-G1/G2)
-    f1_no_prov, run_no_prov, bundle_no_prov, aibom_no_prov = _build_run_and_bundle(
-        adapter_id="arkhe-adapter-ft-no-prov-v1",
-        provenance=(),
-    )
     with pytest.raises(ModelRegistryLifecycleError) as exc_no_prov:
         registry.promote_finetuned_adapter(
             base_model_id,
-            adapter_artifact=run_no_prov.artifact,
-            f1_finetune_dataset_manifest=f1_no_prov,
-            promotion_bundle=bundle_no_prov,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=replace(f1_ok, training_data_provenance=()),
+            promotion_bundle=valid_signed_bundle,
             actor_id="governance-promoter-gen-data-ft",
-            adapter_bytes=run_no_prov.adapter_bytes,
-            aibom_document=aibom_no_prov,
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
             algorithm_card=valid_card,
             gate_evidence_bundle=valid_gate_bundle,
             now=FIXED_NOW + 10,
@@ -5533,36 +5534,96 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
     assert exc_no_prov.value.reason == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
 
     # 2. Sem versioned_data_card no manifesto F1 -> bloqueado fail-closed (DATA-G3)
-    f1_no_card, run_no_card, bundle_no_card, aibom_no_card = _build_run_and_bundle(
-        adapter_id="arkhe-adapter-ft-no-card-v1",
-        data_card=None,
-    )
     with pytest.raises(ModelRegistryLifecycleError) as exc_no_card:
         registry.promote_finetuned_adapter(
             base_model_id,
-            adapter_artifact=run_no_card.artifact,
-            f1_finetune_dataset_manifest=f1_no_card,
-            promotion_bundle=bundle_no_card,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=replace(f1_ok, versioned_data_card=None),
+            promotion_bundle=valid_signed_bundle,
             actor_id="governance-promoter-gen-data-ft",
-            adapter_bytes=run_no_card.adapter_bytes,
-            aibom_document=aibom_no_card,
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
             algorithm_card=valid_card,
             gate_evidence_bundle=valid_gate_bundle,
             now=FIXED_NOW + 11,
         )
     assert exc_no_card.value.reason == REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
 
-    # 3. Sem generalization_hypothesis_digest no bundle -> bloqueado fail-closed (GEN-G1)
-    f1_ok, run_ok, bundle_no_hyp_digest, aibom_ok = _build_run_and_bundle(
-        adapter_id="arkhe-adapter-ft-gen-data-v1",
-        bundle_gen_hyp_digest=None,
-    )
+    # 3. Bundle sem training_data_provenance_digest -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_no_prov:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(training_data_provenance_digest=None),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_no_prov.value.reason == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+
+    # 4. Bundle com training_data_provenance_digest divergente -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_mismatch_prov:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(
+                training_data_provenance_digest=_flip_hex_char(expected_prov_digest)
+            ),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_mismatch_prov.value.reason == REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH
+
+    # 5. Bundle sem versioned_data_card_digest -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_no_card:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(versioned_data_card_digest=None),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_no_card.value.reason == REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+
+    # 6. Bundle com versioned_data_card_digest divergente -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_mismatch_card:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(
+                versioned_data_card_digest=_flip_hex_char(expected_card_digest)
+            ),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_mismatch_card.value.reason == REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH
+
+    # 7. Sem generalization_hypothesis_digest no bundle -> bloqueado fail-closed (GEN-G1)
     with pytest.raises(ModelRegistryLifecycleError) as exc_no_hyp_digest:
         registry.promote_finetuned_adapter(
             base_model_id,
             adapter_artifact=run_ok.artifact,
             f1_finetune_dataset_manifest=f1_ok,
-            promotion_bundle=bundle_no_hyp_digest,
+            promotion_bundle=_sign_mutated_bundle(generalization_hypothesis_digest=None),
             actor_id="governance-promoter-gen-data-ft",
             adapter_bytes=run_ok.adapter_bytes,
             aibom_document=aibom_ok,
@@ -5572,17 +5633,15 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
         )
     assert exc_no_hyp_digest.value.reason == REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION
 
-    # 4. Divergência de generalization_hypothesis_digest no bundle -> bloqueado fail-closed
-    _, _, bundle_bad_hyp_digest, _ = _build_run_and_bundle(
-        adapter_id="arkhe-adapter-ft-gen-data-v1",
-        bundle_gen_hyp_digest=_flip_hex_char(expected_hyp_digest),
-    )
+    # 8. Divergência de generalization_hypothesis_digest no bundle -> bloqueado fail-closed
     with pytest.raises(ModelRegistryLifecycleError) as exc_bad_hyp:
         registry.promote_finetuned_adapter(
             base_model_id,
             adapter_artifact=run_ok.artifact,
             f1_finetune_dataset_manifest=f1_ok,
-            promotion_bundle=bundle_bad_hyp_digest,
+            promotion_bundle=_sign_mutated_bundle(
+                generalization_hypothesis_digest=_flip_hex_char(expected_hyp_digest)
+            ),
             actor_id="governance-promoter-gen-data-ft",
             adapter_bytes=run_ok.adapter_bytes,
             aibom_document=aibom_ok,
@@ -5592,17 +5651,13 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
         )
     assert exc_bad_hyp.value.reason == REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH
 
-    # 5. generalization_gate_passed=False no bundle -> bloqueado fail-closed
-    _, _, bundle_gate_false, _ = _build_run_and_bundle(
-        adapter_id="arkhe-adapter-ft-gen-data-v1",
-        bundle_gen_gate_passed=False,
-    )
+    # 9. generalization_gate_passed=False no bundle -> bloqueado fail-closed
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_false:
         registry.promote_finetuned_adapter(
             base_model_id,
             adapter_artifact=run_ok.artifact,
             f1_finetune_dataset_manifest=f1_ok,
-            promotion_bundle=bundle_gate_false,
+            promotion_bundle=_sign_mutated_bundle(generalization_gate_passed=False),
             actor_id="governance-promoter-gen-data-ft",
             adapter_bytes=run_ok.adapter_bytes,
             aibom_document=aibom_ok,
@@ -5612,10 +5667,7 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
         )
     assert exc_gate_false.value.reason == REASON_GENERALIZATION_GATE_REJECTED
 
-    # 6. GeneralizationGateReport reprovado -> bloqueado fail-closed
-    _, _, valid_signed_bundle, _ = _build_run_and_bundle(
-        adapter_id="arkhe-adapter-ft-gen-data-v1",
-    )
+    # 10. GeneralizationGateReport reprovado -> bloqueado fail-closed
     failed_gen_report = GeneralizationGateReport(
         gen_g1_hypothesis_preregistered=True,
         gen_g2_grokking_verified=False,
@@ -5640,7 +5692,7 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
         )
     assert exc_failed_report.value.reason == REASON_GENERALIZATION_GATE_REJECTED
 
-    # 7. ClaimRegistry com OodFailureEvidenceItem ativo -> bloqueado fail-closed (GEN-G3)
+    # 11. ClaimRegistry com OodFailureEvidenceItem ativo -> bloqueado fail-closed (GEN-G3)
     failed_claim_registry = ClaimRegistry()
     failed_claim_registry.register_ood_failure(
         OodFailureEvidenceItem(
@@ -5673,7 +5725,7 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
         )
     assert exc_ood_claim.value.reason == REASON_GENERALIZATION_GATE_REJECTED
 
-    # 8. Controle positivo: GEN-G1..G3 + DATA-G1..G3 completos e coerentes -> promovido com auditoria
+    # 12. Controle positivo: GEN-G1..G3 + DATA-G1..G3 completos e coerentes -> promovido com auditoria
     passing_gen_report = GeneralizationGateReport(
         gen_g1_hypothesis_preregistered=True,
         gen_g2_grokking_verified=True,

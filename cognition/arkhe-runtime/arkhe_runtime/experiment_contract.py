@@ -5737,7 +5737,7 @@ def _coerce_finetuning_method(value: Any) -> FineTuningMethod:
 
 @dataclass(frozen=True)
 class FineTuningDatasetManifestF1:
-    """Manifesto F1 imutável de dataset de fine-tuning com filtro anti-contaminação F2/F6."""
+    """Manifesto F1 imutável de dataset de fine-tuning com filtro anti-contaminação F2/F6 e DATA-G1..G3."""
 
     dataset_id: str
     method: FineTuningMethod
@@ -5760,8 +5760,8 @@ class FineTuningDatasetManifestF1:
             self.versioned_data_card,
         )
 
-    def to_canonical_dict(self, *, require_gpai_data_provenance: bool = False) -> dict[str, Any]:
-        """Valida em modo fail-closed o manifesto F1 de fine-tuning e bloqueia contaminação > 0%."""
+    def to_canonical_dict(self, *, require_gpai_data_provenance: bool = True) -> dict[str, Any]:
+        """Valida em modo fail-closed o manifesto F1 de fine-tuning (contaminação <= 0% e DATA-G1..G3)."""
         if self.schema_version != FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION:
             raise ExperimentContractError(
                 "schema_version incompatível em FineTuningDatasetManifestF1: "
