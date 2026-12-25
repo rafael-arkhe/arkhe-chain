@@ -143,7 +143,7 @@ export function LoginForm({
           onError={() => {
             setTurnstileToken('');
             setTurnstileScriptError(true);
-            setError('Não foi possível carregar a verificação de segurança Turnstile.');
+            setError('');
           }}
         />
       ) : null}
@@ -222,7 +222,19 @@ export function LoginForm({
         }}>
           <label>
             E-mail
-            <input name="email" disabled={busy} type="email" autoComplete="username" required placeholder="author@arkhe.local" maxLength={254} />
+            <input
+              name="email"
+              disabled={busy}
+              type="email"
+              autoComplete="username"
+              required
+              placeholder="author@arkhe.local"
+              maxLength={254}
+              onChange={() => {
+                if (totpRequired) setTotpRequired(false);
+                if (totpCode) setTotpCode('');
+              }}
+            />
           </label>
           <PasswordField
             id="login-password"
@@ -260,6 +272,17 @@ export function LoginForm({
               {turnstileMisconfigured ? (
                 <Notice error>
                   Verificação de segurança Turnstile obrigatória, mas a chave pública não está configurada.
+                </Notice>
+              ) : turnstileScriptError ? (
+                <Notice error>
+                  <span>Não foi possível carregar a verificação de segurança Turnstile.</span>{' '}
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => window.location.reload()}
+                  >
+                    Recarregar página
+                  </button>
                 </Notice>
               ) : (
                 <div
