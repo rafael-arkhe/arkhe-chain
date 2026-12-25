@@ -157,14 +157,16 @@ impl ZeroXSwapClient {
             .map_err(|e| format!("failed serializing 0x quote request: {e}"))?;
         let req_digest = format_content_digest(&req_body);
 
-        let resp = self
-            .client
-            .post(&url)
-            .header("0x-api-key", &self.api_key)
-            .header("0x-version", "v2")
-            .header("content-type", "application/json")
-            .header("content-digest", &req_digest)
-            .body(req_body.clone())
+        let req = apply_upstream_trace_headers(
+            self.client
+                .post(&url)
+                .header("0x-api-key", &self.api_key)
+                .header("0x-version", "v2")
+                .header("content-type", "application/json")
+                .header("content-digest", &req_digest)
+                .body(req_body.clone()),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("0x upstream request failed: {e}"))?;
@@ -321,11 +323,13 @@ impl SolanaRpcReadOnlyClient {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .client
-            .post(url)
-            .header("content-type", "application/json")
-            .json(&body)
+        let req = apply_upstream_trace_headers(
+            self.client
+                .post(url)
+                .header("content-type", "application/json")
+                .json(&body),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Solana RPC {method} request failed: {e}"))?;
