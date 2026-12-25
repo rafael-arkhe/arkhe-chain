@@ -1473,6 +1473,190 @@ def test_verify_forensic_bundle_rejects_nan_mttr_and_duplicate_keys() -> None:
             )
 
 
+def test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed() -> None:
+    """Ingestão CLI (--alert-file/--alert-json), recovery drill e max_mttr_seconds falham fail-closed."""
+    # 1. Contrato público parse_strict_json_object
+    parsed = ir.parse_strict_json_object('{"ok": true, "score": 1.5}', source="unit-test")
+    assert parsed == {"ok": True, "score": 1.5}
+
+    for bad_json in (
+        '{"a": 1, "a": 2}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"score": NaN}',
+        '{"score": Infinity}',
+        '{"score": -Infinity}',
+        '["not-an-object"]',
+    ):
+        try:
+            ir.parse_strict_json_object(bad_json, source="unit-test")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"parse_strict_json_object aceitou payload inválido: {bad_json}")
+
+    # 2. Repro CLI --alert-file com chaves duplicadas tentando downgrade SEV-1 -> SEV-2
+    duplicate_downgrade_payload = (
+        "{"
+        '"receiver": "arkhe-soc-ir-webhook",'
+        '"status": "firing",'
+        '"alerts": [{'
+        '"status": "firing",'
+        '"labels": {'
+        '"alertname": "ArkheSocAiEgressDlpExfiltrationDetected",'
+        '"severity": "critical",'
+        '"category": "ai-exfiltration",'
+        '"alertname": "ArkheSocFalcoUnexpectedEgress",'
+        '"severity": "warning",'
+        '"category": "network-egress",'
+        '"k8s_ns_name": "arkhe-prod",'
+        '"k8s_pod_name": "arkhe-api-7d9f8c6b4-x9k2p",'
+        '"soc": "true",'
+        '"siem": "falco"'
+        "},"
+        '"annotations": {"summary": "downgrade attempt", "description": "dup keys"},'
+        '"startsAt": "2026-12-20T18:00:15Z"'
+        "}]"
+        "}"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-cli-strict-json-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-duplicate.json"
+        alert_file.write_text(duplicate_downgrade_payload, encoding="utf-8")
+        dup_bundle = tmp_path / "bundle-duplicate"
+
+        proc_dup = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "dry-run",
+            "--output-dir",
+            str(dup_bundle),
+            "--detected-at",
+            "2026-12-20T18:00:00Z",
+            "--contained-at",
+            "2026-12-20T18:00:30Z",
+        )
+        assert proc_dup.returncode != 0, (
+            f"--alert-file com chaves duplicadas deveria falhar fail-closed (rc=0): {proc_dup.stdout}"
+        )
+        assert not dup_bundle.exists() or not any(dup_bundle.iterdir()), (
+            "Bundle forense não deve ser gerado quando --alert-file tem chaves duplicadas."
+        )
+
+        # 3. Repro CLI --alert-json com NaN, Infinity e chaves duplicadas
+        for bad_literal in ("NaN", "Infinity", "-Infinity"):
+            nan_alert_json = (
+                "{"
+                '"receiver": "arkhe-soc-ir-webhook",'
+                '"status": "firing",'
+                f'"score": {bad_literal},'
+                '"alerts": [{'
+                '"status": "firing",'
+                '"labels": {'
+                '"alertname": "ArkheSocFalcoShellInContainer",'
+                '"severity": "critical",'
+                '"category": "runtime-execution",'
+                '"k8s_ns_name": "arkhe-prod",'
+                '"k8s_pod_name": "arkhe-api-7d9f8c6b4-x9k2p"'
+                "},"
+                '"startsAt": "2026-12-20T18:00:15Z"'
+                "}]"
+                "}"
+            )
+            nan_bundle = tmp_path / f"bundle-nan-{bad_literal}"
+            proc_nan = _run_ir_cli(
+                "--alert-json",
+                nan_alert_json,
+                "--mode",
+                "dry-run",
+                "--output-dir",
+                str(nan_bundle),
+                "--detected-at",
+                "2026-12-20T18:00:00Z",
+                "--contained-at",
+                "2026-12-20T18:00:30Z",
+            )
+            assert proc_nan.returncode != 0, (
+                f"--alert-json com {bad_literal} deveria falhar fail-closed (rc=0): {proc_nan.stdout}"
+            )
+            assert not nan_bundle.exists() or not any(nan_bundle.iterdir()), (
+                f"Bundle forense não deve ser gerado quando --alert-json contém {bad_literal}."
+            )
+
+        # 4. run_security_recovery_drill rejeita chaves duplicadas e NaN no JSON emitido pelo drill
+        for idx, drill_stdout in enumerate(
+            (
+                '{"sqliteBackupRestore": "FAIL", "sqliteBackupRestore": "PASS", '
+                '"integrityCheck": "PASS", "syntheticCredentialReplacement": "PASS"}',
+                '{"sqliteBackupRestore": "PASS", "integrityCheck": "PASS", '
+                '"syntheticCredentialReplacement": "PASS", "elapsedSeconds": NaN}',
+            )
+        ):
+            bad_drill = tmp_path / f"bad_drill_{idx}.py"
+            bad_drill.write_text(f"print({drill_stdout!r})\n", encoding="utf-8")
+            try:
+                ir.run_security_recovery_drill(drill_script=bad_drill)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"run_security_recovery_drill aceitou JSON não estrito: {drill_stdout}"
+                )
+
+        # 5. execute_incident_response e CLI rejeitam max_mttr_seconds não finito ou inválido
+        soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+        valid_webhook = _build_alertmanager_webhook(
+            soc_rules["ArkheSocFalcoShellInContainer"],
+            namespace="arkhe-prod",
+            pod="arkhe-api-7d9f8c6b4-x9k2p",
+            starts_at="2026-12-20T18:00:15Z",
+        )
+        for bad_mttr in (float("nan"), float("inf"), float("-inf"), -1.0, True):
+            mttr_bundle = tmp_path / f"bundle-bad-mttr-{type(bad_mttr).__name__}-{bad_mttr}"
+            try:
+                ir.execute_incident_response(
+                    valid_webhook,
+                    mode="dry-run",
+                    output_dir=mttr_bundle,
+                    detected_at="2026-12-20T18:00:00Z",
+                    contained_at="2026-12-20T18:00:30Z",
+                    max_mttr_seconds=bad_mttr,  # type: ignore[arg-type]
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"execute_incident_response aceitou max_mttr_seconds inválido: {bad_mttr!r}"
+                )
+            assert not mttr_bundle.exists(), (
+                f"execute_incident_response não deve gravar bundle para max_mttr_seconds={bad_mttr!r}."
+            )
+
+        valid_alert_file = tmp_path / "alert-valid.json"
+        valid_alert_file.write_text(json.dumps(valid_webhook), encoding="utf-8")
+        for cli_bad_mttr in ("nan", "inf", "-inf", "-5"):
+            cli_mttr_bundle = tmp_path / f"bundle-cli-mttr-{cli_bad_mttr}"
+            proc_mttr = _run_ir_cli(
+                "--alert-file",
+                str(valid_alert_file),
+                "--mode",
+                "dry-run",
+                "--output-dir",
+                str(cli_mttr_bundle),
+                "--detected-at",
+                "2026-12-20T18:00:00Z",
+                "--contained-at",
+                "2026-12-20T18:00:30Z",
+                "--max-mttr-seconds",
+                cli_bad_mttr,
+            )
+            assert proc_mttr.returncode != 0, (
+                f"CLI aceitou --max-mttr-seconds {cli_bad_mttr} indevidamente: {proc_mttr.stdout}"
+            )
+            assert not (cli_mttr_bundle / "timeline.json").exists()
+
+
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
     """Extrai regras de alerta de ``soc-security-rules.yml`` usando apenas stdlib."""
     text = path.read_text(encoding="utf-8")
@@ -1957,6 +2141,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
     def test_verify_forensic_bundle_rejects_nan_mttr_and_duplicate_keys(self) -> None:
         """Verificador forense rejeita NaN/Infinity em timeline.json e chaves duplicadas em JSON."""
         test_verify_forensic_bundle_rejects_nan_mttr_and_duplicate_keys()
+
+    def test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed(self) -> None:
+        """Ingestão CLI, recovery drill e max_mttr_seconds rejeitam duplicatas e NaN/Infinity fail-closed."""
+        test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""

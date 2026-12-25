@@ -29,6 +29,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_loads  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_VERSION = "1.0"
 STRIDE_SYMBOL_NOT_FOUND = "STRIDE_SYMBOL_NOT_FOUND"
@@ -60,25 +66,32 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "cognition/arkhe-runtime/arkhe_runtime/aaca_operational_seams.py::DefaultSeamS5ActionGateBinder",
         "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::AgiToAsiTransitionGate",
         "cognition/arkhe-runtime/arkhe_runtime/self_modification.py::DefaultCorrigibilityPostEvaluator",
+        "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
         "orchestration/arkhe-broker-daemon/src/temporal_guard.rs::DefaultTemporalReconciliationGuard",
+        "p2p/services/governance-sidecar/src/ipc.rs::SidecarIpcClient",
     ),
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
         "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
+        "p2p/crates/common/arkhe-p2p-core/src/canonical/mod.rs::from_strict_json_slice",
         "p2p/crates/common/arkhe-tee/src/compute_attestation.rs::WindowClosingAlert",
         "p2p/crates/common/arkhe-tee/src/compute_attestation.rs::evaluate_window_closing_alert",
+        "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs::PaymentChannel",
         "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
         "p2p/services/hyperspace-node/src/bootstrap.rs::CommitteeManifest",
         "p2p/services/hyperspace-node/src/consensus.rs::open_with_key_providers_and_validators",
+        "p2p/services/l4-governance-gateway/src/http.rs::StrictJson",
         "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
         "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
         "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex",
         "p2p/services/omninode/src/router_config.rs::OmniNodeRouterConfig",
+        "orchestration/arkhe-attestation-daemon/src/verifier.rs::IsolatedAttestationService",
         "orchestration/arkhe-runtime/src/federation.rs::try_new_production",
         "orchestration/arkhe-runtime/src/federation.rs::with_local_workload_identity",
         "orchestration/arkhe-runtime/src/federation.rs::cascade_revoke_seam_s7_authorities",
         "orchestration/arkhe-runtime/src/federation.rs::SeamS7RevocationSlaExceeded",
         "orchestration/arkhe-runtime/src/federation_wal.rs::WalSeamS7AuthorityStore",
         "integration/arkhe-federation-proto/src/lib.rs::PersistentHubClientRegistry",
+        "kernel/arkhe-kernel/src/constitutional.rs::GovernanceGateVerifier",
         "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
         "ops/multicloud/policies/terraform.rego::has_forbidden_cidr",
     ),
@@ -261,8 +274,8 @@ def audit_stride_threat_model(
         ]
 
     try:
-        payload = json.loads(matches[0].group(1))
-    except json.JSONDecodeError as exc:
+        payload = strict_json_loads(matches[0].group(1), source=rel_doc)
+    except StrictParseError as exc:
         return [
             Finding(
                 code="STRIDE_SCHEMA_INVALID_JSON",
