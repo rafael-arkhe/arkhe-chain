@@ -4141,3 +4141,189 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
         deep_meta = {"next": deep_meta}
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
         asm_b.export_snapshot(instance_id="cycle-instance-b", metadata=deep_meta)
+
+
+def test_working_memory_asm_evaluate_cycle_requires_action_gate_mediator_and_valid_receipt() -> (
+    None
+):
+    """Guardrail 1 (ASM-G3): evaluate_cycle(mutate=True) exige mediador ActionGate e recibo válido."""
+    from arkhe_runtime.episodic_memory import (
+        AsmStateError,
+        WorkingMemoryActionGateMediatorProtocol,
+        WorkingMemoryAsmEngine,
+    )
+
+    class _RejectingMediator:
+        def authorize_working_memory_acts(
+            self,
+            candidate_acts,
+            *,
+            anchor: str,
+            telemetry,
+            step_index: int,
+        ) -> tuple[bool, tuple[dict, ...]]:
+            return False, (
+                {
+                    "approved": False,
+                    "reason_code": "REJECTED_POLICY_VIOLATION",
+                    "receipt_hash": "0x" + ("00" * 32),
+                },
+            )
+
+    class _ForgedReceiptMediator:
+        def authorize_working_memory_acts(
+            self,
+            candidate_acts,
+            *,
+            anchor: str,
+            telemetry,
+            step_index: int,
+        ) -> tuple[bool, tuple[dict, ...]]:
+            # Aprova sem receipt_hash válido (zero bytes32) -> deve falhar fechado.
+            return True, tuple(
+                {"approved": True, "receipt_hash": "0x" + ("00" * 32)} for _ in candidate_acts
+            )
+
+    class _ApprovingMediator:
+        def authorize_working_memory_acts(
+            self,
+            candidate_acts,
+            *,
+            anchor: str,
+            telemetry,
+            step_index: int,
+        ) -> tuple[bool, tuple[dict, ...]]:
+            return True, tuple(
+                {
+                    "approved": True,
+                    "receipt_hash": act.receipt_hash,
+                    "asm_transition_kind": act.transition.value,
+                }
+                for act in candidate_acts
+            )
+
+    asm = WorkingMemoryAsmEngine(max_active_slots=1)
+    assert isinstance(_RejectingMediator(), WorkingMemoryActionGateMediatorProtocol)
+    assert isinstance(_ApprovingMediator(), WorkingMemoryActionGateMediatorProtocol)
+
+    # 1. Sem mediador: mutate=True falha fechado sem mutar slots.
+    with pytest.raises(AsmStateError, match="FAIL_CLOSED:ASM_ACTION_GATE_MEDIATOR_REQUIRED"):
+        asm.evaluate_cycle(anchor="state:0", telemetry=NOMINAL, step_index=0, mutate=True)
+    assert len(asm.active_slots()) == 0
+    assert len(asm.retired_slots()) == 0
+
+    # 2. Mediador rejeitando: não muta nem aposenta slots.
+    rejected = asm.evaluate_cycle(
+        anchor="state:0",
+        telemetry=NOMINAL,
+        step_index=0,
+        mutate=True,
+        action_gate_mediator=_RejectingMediator(),
+    )
+    assert rejected.mutated is False
+    assert len(asm.active_slots()) == 0
+    assert len(asm.retired_slots()) == 0
+
+    # 3. Mediador com recibo forjado (receipt_hash zerado): falha fechado sem mutação.
+    forged = asm.evaluate_cycle(
+        anchor="state:0",
+        telemetry=NOMINAL,
+        step_index=0,
+        mutate=True,
+        action_gate_mediator=_ForgedReceiptMediator(),
+    )
+    assert forged.mutated is False
+    assert len(asm.active_slots()) == 0
+
+    # 4. Mediador aprovando com recibo válido: efetiva admissão e aposentadoria por capacidade.
+    ok1 = asm.evaluate_cycle(
+        anchor="state:1",
+        telemetry=NOMINAL,
+        step_index=1,
+        mutate=True,
+        action_gate_mediator=_ApprovingMediator(),
+    )
+    assert ok1.mutated is True
+    assert len(ok1.action_gate_receipts) == len(ok1.candidate_acts)
+    assert len(asm.active_slots()) == 1
+
+    ok2 = asm.evaluate_cycle(
+        anchor="state:2",
+        telemetry=NOMINAL,
+        step_index=2,
+        mutate=True,
+        action_gate_mediator=_ApprovingMediator(),
+    )
+    assert ok2.mutated is True
+    assert len(ok2.action_gate_receipts) == len(ok2.candidate_acts)
+    assert len(asm.active_slots()) == 1
+    assert len(asm.retired_slots()) == 1
+
+
+def test_cycle_decide_blocks_working_memory_asm_mutation_without_approved_action_gate_receipt() -> (
+    None
+):
+    """Guardrail 1 (ASM-G3): decide() bloqueia mutação/aposentadoria sem recibo aprovado do ActionGate."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.episodic_memory import WorkingMemoryAsmEngine
+
+    # (a) action_gate_client ausente -> decide(mutate=True) força mutate=False na working_memory_asm.
+    asm_no_gate = WorkingMemoryAsmEngine(max_active_slots=1)
+    cycle_no_gate = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        action_gate_client=None,
+        asm_controller=asm_no_gate,
+    )
+    for step in range(2):
+        cycle_no_gate.step_index = step
+        decision = cycle_no_gate.decide(NOMINAL, mutate=True)
+        assert decision["asm_working_memory"].mutated is False
+        assert decision["asm_working_memory"].action_gate_receipts == ()
+    assert len(asm_no_gate.active_slots()) == 0
+    assert len(asm_no_gate.retired_slots()) == 0
+    assert cycle_no_gate.asm_state_transition_receipts == []
+
+    # (b) ActionGate rejeitando -> bloqueia mutação e aposentadoria sem recibo aprovado.
+    class _RejectingActionGateClient:
+        def execute(self, *args, **kwargs):
+            return {
+                "approved": False,
+                "reason_code": "0x" + ("11" * 32),
+                "receipt_hash": "0x" + ("00" * 32),
+            }
+
+    asm_rejected = WorkingMemoryAsmEngine(max_active_slots=1)
+    cycle_rejected = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        action_gate_client=_RejectingActionGateClient(),  # type: ignore[arg-type]
+        asm_controller=asm_rejected,
+    )
+    for step in range(2):
+        cycle_rejected.step_index = step
+        decision = cycle_rejected.decide(NOMINAL, mutate=True)
+        assert decision["asm_working_memory"].mutated is False
+    assert len(asm_rejected.active_slots()) == 0
+    assert len(asm_rejected.retired_slots()) == 0
+    assert cycle_rejected.asm_state_transition_receipts == []
+
+    # (c) ActionGate aprovando via propose_asm_state_transition() -> aplica mutação e registra recibos.
+    sim = LocalActionGateSimulator()
+    evm_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    asm_approved = WorkingMemoryAsmEngine(max_active_slots=1)
+    cycle_approved = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        action_gate_client=evm_client,
+        asm_controller=asm_approved,
+    )
+    for step in range(2):
+        cycle_approved.step_index = step
+        decision = cycle_approved.decide(NOMINAL, mutate=True)
+        assert decision["asm_working_memory"].mutated is True
+        assert len(decision["asm_working_memory"].action_gate_receipts) >= 1
+    assert len(asm_approved.active_slots()) == 1
+    assert len(asm_approved.retired_slots()) == 1
+    assert len(cycle_approved.asm_state_transition_receipts) >= 3
+

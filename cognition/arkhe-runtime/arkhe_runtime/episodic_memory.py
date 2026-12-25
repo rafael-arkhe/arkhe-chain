@@ -3719,6 +3719,23 @@ class AsmEvaluationResult:
     compressed_slot_ids: tuple[str, ...]
     non_destructive: bool = True
     mutated: bool = False
+    action_gate_receipts: tuple[dict[str, Any], ...] = ()
+
+
+@runtime_checkable
+class WorkingMemoryActionGateMediatorProtocol(Protocol):
+    """Contrato obrigatório de mediação via `ActionGate` para transições de `WorkingMemoryAsmEngine` (`ASM-G3`)."""
+
+    def authorize_working_memory_acts(
+        self,
+        candidate_acts: Sequence[AsmCandidateAct],
+        *,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+    ) -> tuple[bool, tuple[dict[str, Any], ...]]:
+        """Medeia os `AsmCandidateAct`s pelo `ActionGate` e retorna `(approved, receipts)`."""
+        ...
 
 
 @runtime_checkable
@@ -3779,8 +3796,9 @@ class AsmPolicyProtocol(Protocol):
         step_index: int,
         retrieved_memories: Sequence[Any] | None = None,
         mutate: bool = False,
+        action_gate_mediator: WorkingMemoryActionGateMediatorProtocol | None = None,
     ) -> AsmEvaluationResult:
-        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()`."""
+        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()` sob mediação do `ActionGate`."""
         ...
 
     def get_slot(self, slot_id: str) -> AsmSlot | None:
@@ -4887,7 +4905,9 @@ class WorkingMemoryAsmEngine:
         step_index: int,
         retrieved_memories: Sequence[Any] | None = None,
         mutate: bool = False,
+        action_gate_mediator: WorkingMemoryActionGateMediatorProtocol | None = None,
     ) -> AsmEvaluationResult:
+        _ = action_gate_mediator
         engine = self if mutate else self._clone()
         if isinstance(telemetry, Mapping):
             validate_state_recursion_guard(
