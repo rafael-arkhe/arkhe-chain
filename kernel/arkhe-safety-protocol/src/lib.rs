@@ -51,6 +51,8 @@ pub enum ProtocolError {
     EmptyFrame,
     #[error("falha de serialização/desserialização JSON: {0}")]
     Json(String),
+    #[error("chave JSON duplicada detectada: {0}")]
+    DuplicateJsonKey(String),
     #[error("digest BLAKE3 do recibo não corresponde aos campos canônicos")]
     DigestMismatch,
     #[error("chave pública verificadora divergente")]

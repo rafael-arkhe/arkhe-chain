@@ -715,3 +715,75 @@ async fn containment_gate_and_client_fail_closed_without_verifying_key_or_config
     handle.abort();
     let _ = fs::remove_file(&sock);
 }
+
+#[tokio::test]
+async fn safety_plane_client_fails_closed_on_unknown_field_or_duplicate_json_key() {
+    let valid_base = serde_json::json!({
+        "ok": true,
+        "allowed": true,
+        "code": "OK",
+        "safety_state": "NOMINAL",
+        "watchdog_level": "HEALTHY",
+        "watchdog_stage": "NOMINAL",
+        "hardware_estop_active": false,
+        "sto_latched": false,
+        "quick_stop_latched": false,
+        "audit_healthy": true,
+        "clamps_active": true,
+        "onchain_heartbeat_fresh": true,
+        "external_heartbeat_fresh": true,
+        "audit_events": 1
+    });
+
+    let mut with_unknown = valid_base.as_object().unwrap().clone();
+    with_unknown.insert("injected_bypass".into(), serde_json::json!(true));
+    let unknown_field_line = format!("{}\n", serde_json::Value::Object(with_unknown));
+
+    let duplicate_key_line = concat!(
+        r#"{"ok":false,"ok":true,"allowed":true,"code":"OK","safety_state":"NOMINAL","#,
+        r#""watchdog_level":"HEALTHY","watchdog_stage":"NOMINAL","hardware_estop_active":false,"#,
+        r#""sto_latched":false,"quick_stop_latched":false,"audit_healthy":true,"#,
+        r#""clamps_active":true,"onchain_heartbeat_fresh":true,"external_heartbeat_fresh":true,"#,
+        r#""audit_events":1}"#,
+        "\n"
+    )
+    .to_string();
+
+    for (label, raw_response, expected_substr) in [
+        ("unknown_field", unknown_field_line, "unknown field"),
+        ("duplicate_key", duplicate_key_line, "chave JSON duplicada"),
+    ] {
+        let sock = unique_socket_path(label);
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind adversarial mock daemon socket");
+        let payload = raw_response.clone();
+        let handle = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line).await;
+                let _ = write_half.write_all(payload.as_bytes()).await;
+                let _ = write_half.flush().await;
+            }
+        });
+
+        let client = UnixSocketSafetyPlaneClient::new(sock.clone(), Duration::from_millis(300))
+            .with_verifying_key(mock_daemon_receipt_vk());
+        let err = arkhe_kernel::SafetyPlaneClient::fetch_status(&client)
+            .await
+            .expect_err("UnixSocketSafetyPlaneClient deve falhar fechado sob payload IPC hostil");
+        match err {
+            arkhe_kernel::SafetyClientError::InvalidResponse(ref msg) => {
+                assert!(
+                    msg.contains(expected_substr),
+                    "caso {label}: esperado erro contendo '{expected_substr}', obtido '{msg}'"
+                );
+            }
+            other => panic!("caso {label}: esperado InvalidResponse, obtido {other:?}"),
+        }
+
+        handle.abort();
+        let _ = fs::remove_file(&sock);
+    }
+}
