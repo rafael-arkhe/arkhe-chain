@@ -19,6 +19,101 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Identificador canônico do mecanismo de persistência baseado apenas em WAL com `fsync` local.
+pub const WAL_FSYNC_LOCAL_BACKEND: &str = "WAL_fsync_local";
+
+/// Variável de ambiente que seleciona o [`DurabilityProfile`] do runtime.
+pub const ENV_DURABILITY_PROFILE: &str = "ARKHE_DURABILITY_PROFILE";
+
+/// Classe de falha alvo avaliada contra [`DurabilityProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FailureClass {
+    /// Falha transitória de processo em nó único com disco local preservado.
+    F1ProcessCrash,
+    /// Falha de nó/host com perda do disco local (exige plano de controle replicado).
+    F3,
+}
+
+/// Perfil de durabilidade exigido para persistência do outbox e WALs de federação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DurabilityProfile {
+    /// Ambiente de desenvolvimento em nó único (aceita `WAL_fsync_local`).
+    #[default]
+    SingleNodeDev,
+    /// Plano de controle replicado (rejeita `WAL_fsync_local` isolado para classe de falha `F3`).
+    ReplicatedControlPlane,
+}
+
+/// Mecanismo de persistência apresentado para validação contra [`DurabilityProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DurabilityBackend {
+    /// WAL local em disco único com `fsync`/`sync_data` (`WAL_fsync_local`).
+    WalFsyncLocal,
+    /// Armazenamento replicado com confirmação em quórum (ex.: PostgreSQL síncrono / consenso).
+    ReplicatedQuorum,
+}
+
+/// Erros fail-closed emitidos na validação do contrato [`DurabilityProfile`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DurabilityPolicyError {
+    #[error(
+        "FAIL_CLOSED: perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
+    )]
+    LocalWalRejectedForF3 {
+        component: String,
+        profile: DurabilityProfile,
+        failure_class: FailureClass,
+    },
+    #[error(
+        "FAIL_CLOSED: valor inválido para {ENV_DURABILITY_PROFILE}: '{0}' (esperado: single_node_dev ou replicated_control_plane)"
+    )]
+    InvalidProfileEnv(String),
+}
+
+/// Contrato de validação fail-closed entre [`DurabilityProfile`], mecanismo de persistência
+/// e classe de falha alvo.
+pub trait DurabilityPolicy {
+    /// Valida se `backend` satisfaz este perfil para `failure_class` no `component` informado.
+    fn validate_backend(
+        &self,
+        backend: DurabilityBackend,
+        failure_class: FailureClass,
+        component: &str,
+    ) -> Result<(), DurabilityPolicyError>;
+
+    /// Atalho fail-closed para validar `WAL_fsync_local` isolado contra a classe de falha `F3`.
+    fn validate_local_wal_for_f3(&self, component: &str) -> Result<(), DurabilityPolicyError> {
+        self.validate_backend(
+            DurabilityBackend::WalFsyncLocal,
+            FailureClass::F3,
+            component,
+        )
+    }
+}
+
+impl DurabilityProfile {
+    /// Interpreta o nome textual canônico do perfil de durabilidade em modo fail-closed.
+    pub fn parse_str(raw: &str) -> Result<Self, DurabilityPolicyError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "single_node_dev" | "singlenodedev" => Ok(Self::SingleNodeDev),
+            "replicated_control_plane" | "replicatedcontrolplane" => {
+                Ok(Self::ReplicatedControlPlane)
+            }
+            other => Err(DurabilityPolicyError::InvalidProfileEnv(other.to_owned())),
+        }
+    }
+
+    /// Carrega [`DurabilityProfile`] de `ARKHE_DURABILITY_PROFILE`, assumindo
+    /// [`DurabilityProfile::SingleNodeDev`] quando ausente ou vazio e falhando fechado
+    /// para valores desconhecidos.
+    pub fn from_env() -> Result<Self, DurabilityPolicyError> {
+        match env::var(ENV_DURABILITY_PROFILE) {
+            Ok(raw) if !raw.trim().is_empty() => Self::parse_str(&raw),
+            _ => Ok(Self::SingleNodeDev),
+        }
+    }
+}
+
 /// Converte uma [`NetworkQuarantineOrder`] assinada para [`QuarantineOrderSnapshot`] serializável em WAL.
 #[must_use]
 pub fn quarantine_order_to_snapshot(order: &NetworkQuarantineOrder) -> QuarantineOrderSnapshot {

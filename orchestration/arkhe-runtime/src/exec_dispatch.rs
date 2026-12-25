@@ -10,6 +10,10 @@
 //!   external provider with an idempotency key derived from `WorkIntent::operation_id()`.
 //! - Unconfigured providers fail closed.
 
+pub use crate::federation_wal::{
+    DurabilityBackend, DurabilityPolicy, DurabilityPolicyError, DurabilityProfile, FailureClass,
+    ENV_DURABILITY_PROFILE, WAL_FSYNC_LOCAL_BACKEND,
+};
 use crate::{
     control_plane::{BrokerDispatchEnqueue, FencedDispatchJob},
     effect_ledger::{

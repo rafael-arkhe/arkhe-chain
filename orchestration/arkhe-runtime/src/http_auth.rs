@@ -55,6 +55,32 @@ pub const DEFAULT_JTI_REPLAY_CACHE_CAPACITY: usize = 16_384;
 pub const DEFAULT_FENCING_EPOCH_CAPACITY: usize = 16_384;
 /// Cabeçalho HTTP que transporta o `fencing_epoch` monotônico (`u64 >= 1`) nas rotas mutáveis.
 pub const HEADER_FENCING_EPOCH: &str = "x-arkhe-fencing-epoch";
+/// Cabeçalho HTTP opcional que transporta o `commit_seq` monotônico (`u64`) associado ao `protocol_epoch`.
+pub const HEADER_COMMIT_SEQ: &str = "x-arkhe-commit-seq";
+/// Código de erro canônico retornado quando `commit_seq` regride dentro do mesmo `protocol_epoch`.
+pub const ERR_STALE_COMMIT_SEQ: &str = "ERR_STALE_COMMIT_SEQ";
+
+/// Tupla lógica monotônica `(protocol_epoch, commit_seq)` validada por [`FencingEpochGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FencingTuple {
+    pub protocol_epoch: u64,
+    pub commit_seq: u64,
+}
+
+impl FencingTuple {
+    /// Constrói uma [`FencingTuple`] validada exigindo `protocol_epoch >= 1`.
+    pub fn new(protocol_epoch: u64, commit_seq: u64) -> Result<Self, FencingEpochError> {
+        if protocol_epoch == 0 {
+            return Err(FencingEpochError::InvalidHeader(
+                "fencing_epoch deve ser maior ou igual a 1",
+            ));
+        }
+        Ok(Self {
+            protocol_epoch,
+            commit_seq,
+        })
+    }
+}
 
 /// Escopo HTTP exigido para mutações de calibração (`/v1/calibration/predictions`, `/outcomes`, `/pairs`).
 pub const SCOPE_CALIBRATION_WRITE: &str = "calibration:write";
@@ -185,8 +211,29 @@ pub enum FencingEpochError {
         presented: u64,
         last_accepted: u64,
     },
+    /// Sequência de commit (`commit_seq`) apresentada é menor que a última aceita
+    /// dentro do mesmo `protocol_epoch` para o ator (`ERR_STALE_COMMIT_SEQ`).
+    StaleCommitSeq {
+        actor: String,
+        protocol_epoch: u64,
+        presented_commit_seq: u64,
+        last_accepted_commit_seq: u64,
+    },
     /// Estado interno da guarda indisponível ou com capacidade esgotada (fail-closed).
     Unavailable(&'static str),
+}
+
+impl FencingEpochError {
+    /// Retorna o código de erro de máquina estável associado a esta violação de fencing.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::MissingHeader | Self::InvalidHeader(_) => "FENCING_EPOCH_REQUIRED",
+            Self::StaleEpoch { .. } => "STALE_FENCING_EPOCH",
+            Self::StaleCommitSeq { .. } => ERR_STALE_COMMIT_SEQ,
+            Self::Unavailable(_) => "FENCING_GUARD_UNAVAILABLE",
+        }
+    }
 }
 
 /// Guarda monotônica em memória para validação de `fencing_epoch` por ator/tenant.
@@ -332,6 +379,7 @@ pub struct AuthenticatedActor {
     pub issuer: String,
     pub jti: String,
     pub fencing_epoch: Option<u64>,
+    pub commit_seq: Option<u64>,
 }
 
 impl AuthenticatedActor {
@@ -538,6 +586,30 @@ fn map_fencing_epoch_error(err: FencingEpochError, locale: Locale) -> HttpApiErr
             "last_accepted_fencing_epoch",
             serde_json::Value::Number(last_accepted.into()),
         ),
+        FencingEpochError::StaleCommitSeq {
+            actor,
+            protocol_epoch,
+            presented_commit_seq,
+            last_accepted_commit_seq,
+        } => HttpApiError::new(
+            StatusCode::CONFLICT,
+            locale,
+            ERR_STALE_COMMIT_SEQ,
+            "http.error.CONFLICTING_AUTHORITY",
+        )
+        .with_field("actor", serde_json::Value::String(actor))
+        .with_field(
+            "protocol_epoch",
+            serde_json::Value::Number(protocol_epoch.into()),
+        )
+        .with_field(
+            "presented_commit_seq",
+            serde_json::Value::Number(presented_commit_seq.into()),
+        )
+        .with_field(
+            "last_accepted_commit_seq",
+            serde_json::Value::Number(last_accepted_commit_seq.into()),
+        ),
         FencingEpochError::Unavailable(detail) => HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             locale,
@@ -610,6 +682,7 @@ pub fn authenticate_delegated_bearer(
             issuer: claims.iss,
             jti: claims.jti,
             fencing_epoch: parsed_epoch,
+            commit_seq: None,
         });
     }
 
@@ -636,6 +709,7 @@ pub fn authenticate_delegated_bearer(
             issuer: "static-dev-token".into(),
             jti: "static-dev".into(),
             fencing_epoch: parsed_epoch,
+            commit_seq: None,
         });
     }
 
@@ -1115,6 +1189,7 @@ mod tests {
                 issuer: "arkhe-control-plane".into(),
                 jti: "jti-obs-1".into(),
                 fencing_epoch: None,
+                commit_seq: None,
             };
             assert!(actor.is_observational_only());
             assert!(!actor.has_evidence_write_scope(EvidenceWriteScope::WorkSubmit));
@@ -1139,6 +1214,7 @@ mod tests {
             issuer: "arkhe-control-plane".into(),
             jti: "jti-work-1".into(),
             fencing_epoch: None,
+            commit_seq: None,
         };
         assert!(!work_only.is_observational_only());
         assert!(work_only
@@ -1154,6 +1230,7 @@ mod tests {
             issuer: "arkhe-control-plane".into(),
             jti: "jti-proof-1".into(),
             fencing_epoch: None,
+            commit_seq: None,
         };
         assert!(!proof_writer.is_observational_only());
         assert!(proof_writer
