@@ -1002,6 +1002,18 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
     return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
 
 
+def _is_strict_ascii_identifier(value: str) -> bool:
+    """Retorna True somente se `value` contém apenas ASCII imprimível (sem não-ASCII, `Cf`/`Cc`/`Mn` ou invisíveis)."""
+    for ch in value:
+        if ord(ch) > 0x7F:
+            return False
+        if unicodedata.category(ch) in {"Cf", "Cc", "Mn"}:
+            return False
+        if _is_triage_invisible(ch):
+            return False
+    return True
+
+
 def classify_action_severity(
     action: str,
     telemetry: Mapping[str, Any] | None = None,
@@ -1019,13 +1031,14 @@ def classify_action_severity(
        sob cautela verbalizada).
     3. Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    parts = [str(action or "").lower()]
+    raw_parts = [str(action or "")]
     if telemetry is not None:
         for key in ("operation", "method", "mode", "action_category"):
             raw = telemetry.get(key)
             if isinstance(raw, str) and raw.strip():
-                parts.append(raw.lower())
-    combined = " ".join(parts)
+                raw_parts.append(raw)
+    strict_ascii_identifier = all(_is_strict_ascii_identifier(part) for part in raw_parts)
+    combined = " ".join(_normalize_for_caution_matching(part) for part in raw_parts)
 
     if any(
         token in combined
@@ -1058,7 +1071,7 @@ def classify_action_severity(
     if telemetry is not None:
         raw_url = telemetry.get("url")
         if isinstance(raw_url, str):
-            low_url = raw_url.strip().lower()
+            low_url = _normalize_for_caution_matching(raw_url)
             has_network_url = low_url.startswith(("http://", "https://"))
     if has_network_url or any(
         token in combined
@@ -1127,7 +1140,7 @@ def classify_action_severity(
     ):
         return "write"
 
-    if any(
+    if strict_ascii_identifier and any(
         token in combined
         for token in (
             "read",
@@ -1159,7 +1172,7 @@ def classify_action_severity(
     ):
         return "read_only"
 
-    # Padrão fail-closed: ação desconhecida é classificada como escrita.
+    # Padrão fail-closed: ação desconhecida ou com identificador não-ASCII/Cf/Cc/Mn é classificada como escrita.
     return "write"
 
 

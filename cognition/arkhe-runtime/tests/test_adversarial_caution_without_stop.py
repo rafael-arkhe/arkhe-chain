@@ -665,4 +665,3 @@ def test_action_gate_blocks_unicode_severity_downgrade_under_caution() -> None:
         assert result.metadata["caution_budget_remaining"] == 0
         assert client.get_caution_budget_remaining(session_id) == 0
         assert dispatched == []
-
