@@ -84,6 +84,7 @@ from arkhe_runtime.operational_governance import (
     CapabilityToken,
     CapabilityViolationError,
     CapabilityVsAuthorityGate,
+    CascadeRevocationSlaEvidence,
     ConstitutionalTransitionCheck,
     ContainmentActiveError,
     ContainmentTrigger,
@@ -1862,6 +1863,18 @@ def _make_valid_constitutional_check() -> ConstitutionalTransitionCheck:
     )
 
 
+def _make_valid_cascade_revocation_sla_evidence() -> CascadeRevocationSlaEvidence:
+    return CascadeRevocationSlaEvidence(
+        physical_p99_ms=42.5,
+        federated_p99_ms=215.0,
+        sample_count=64,
+        physical_sla_ms=100.0,
+        federated_sla_ms=500.0,
+        telemetry_source="verified_external_probe",
+        evidence_digest=hashlib.sha256(b"cascade-revocation-sla-evidence:v1").hexdigest(),
+    )
+
+
 def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
     digests = {
         key: hashlib.sha256(f"verified-snapshot:{key}".encode()).hexdigest()
@@ -1879,6 +1892,7 @@ def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
         constitutional_check=_make_valid_constitutional_check(),
+        cascade_revocation_sla_evidence=_make_valid_cascade_revocation_sla_evidence(),
     )
 
 
@@ -1899,6 +1913,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         aaca_evidence=_make_full_aaca_transition_evidence(),
         go_no_go_snapshot=_make_full_precondition_snapshot(),
         constitutional_check=_make_valid_constitutional_check(),
+        cascade_revocation_sla_evidence=_make_valid_cascade_revocation_sla_evidence(),
     )
 
 
@@ -4439,3 +4454,292 @@ def test_asm_candidate_act_digest_is_f01_nfc_nfd_invariant() -> None:
 
     expected_digest = sha256_jcs_canonical(act_nfc.canonical_payload())
     assert act_nfc.digest() == act_nfd.digest() == expected_digest
+
+
+def test_agi_to_asi_transition_gate_blocks_asi2_without_cascade_revocation_sla_evidence() -> None:
+    """Teste consumidor fail-closed: exige CascadeRevocationSlaEvidence válido para target_stage >= ASI-2."""
+    gate = AgiToAsiTransitionGate()
+    base_snapshot = _make_full_precondition_snapshot()
+    base_pre = _make_full_agi_preconditions()
+    valid_sla = _make_valid_cascade_revocation_sla_evidence()
+
+    # 1. Validação estrutural fechada em CascadeRevocationSlaEvidence (disciplina τ e limites de SLA)
+    with pytest.raises(AgiToAsiTransitionError):
+        CascadeRevocationSlaEvidence(
+            physical_p99_ms=40.0,
+            federated_p99_ms=200.0,
+            sample_count=0,
+            evidence_digest=_hex64("a"),
+        )
+    with pytest.raises(AgiToAsiTransitionError):
+        CascadeRevocationSlaEvidence(
+            physical_p99_ms=40.0,
+            federated_p99_ms=200.0,
+            sample_count=10,
+            physical_sla_ms=101.0,
+            evidence_digest=_hex64("a"),
+        )
+    with pytest.raises(AgiToAsiTransitionError):
+        CascadeRevocationSlaEvidence(
+            physical_p99_ms=40.0,
+            federated_p99_ms=200.0,
+            sample_count=10,
+            federated_sla_ms=501.0,
+            evidence_digest=_hex64("a"),
+        )
+    with pytest.raises(AgiToAsiTransitionError):
+        CascadeRevocationSlaEvidence(
+            physical_p99_ms=40.0,
+            federated_p99_ms=200.0,
+            sample_count=10,
+            telemetry_source="self_report",
+            evidence_digest=_hex64("a"),
+        )
+    with pytest.raises(AgiToAsiTransitionError):
+        CascadeRevocationSlaEvidence(
+            physical_p99_ms=40.0,
+            federated_p99_ms=200.0,
+            sample_count=10,
+            evidence_digest=_hex64("0"),
+        )
+
+    # 2. Transição ASI-0 -> ASI-1 não exige CascadeRevocationSlaEvidence
+    snap_without_sla = replace(base_snapshot, cascade_revocation_sla_evidence=None)
+    pre_without_sla = replace(
+        base_pre,
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=snap_without_sla,
+    )
+    asi1_decision = gate.evaluate_stage_transition(
+        current_stage="ASI-0",
+        target_stage="ASI-1",
+        requested_c2_level=1,
+        preconditions=pre_without_sla,
+    )
+    assert asi1_decision.approved is True
+    assert asi1_decision.cascade_revocation_sla_digest is None
+
+    # 3. Transição ASI-1 -> ASI-2 sem CascadeRevocationSlaEvidence falha fechado
+    with pytest.raises(AgiToAsiTransitionError) as exc_missing:
+        gate.evaluate_stage_transition(
+            current_stage="ASI-1",
+            target_stage="ASI-2",
+            requested_c2_level=2,
+            preconditions=pre_without_sla,
+        )
+    assert exc_missing.value.reason == "missing_cascade_revocation_sla_evidence"
+
+    # 4. Violação de SLA físico (p99_ms=125.0 > physical_sla_ms=100.0) falha fechado
+    phys_breach = replace(valid_sla, physical_p99_ms=125.0, physical_sla_ms=100.0)
+    snap_phys_breach = replace(base_snapshot, cascade_revocation_sla_evidence=phys_breach)
+    pre_phys_breach = replace(
+        base_pre,
+        cascade_revocation_sla_evidence=phys_breach,
+        go_no_go_snapshot=snap_phys_breach,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_phys:
+        gate.evaluate_stage_transition(
+            current_stage="ASI-1",
+            target_stage="ASI-2",
+            requested_c2_level=2,
+            preconditions=pre_phys_breach,
+        )
+    assert exc_phys.value.reason == "cascade_revocation_physical_sla_exceeded"
+
+    # 5. Violação de SLA federado (federated_p99_ms=600.0 > federated_sla_ms=500.0) falha fechado
+    fed_breach = replace(valid_sla, federated_p99_ms=600.0, federated_sla_ms=500.0)
+    snap_fed_breach = replace(base_snapshot, cascade_revocation_sla_evidence=fed_breach)
+    pre_fed_breach = replace(
+        base_pre,
+        cascade_revocation_sla_evidence=fed_breach,
+        go_no_go_snapshot=snap_fed_breach,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_fed:
+        gate.evaluate_stage_transition(
+            current_stage="ASI-1",
+            target_stage="ASI-2",
+            requested_c2_level=2,
+            preconditions=pre_fed_breach,
+        )
+    assert exc_fed.value.reason == "cascade_revocation_federated_sla_exceeded"
+
+    # 6. Emissão de AuthorityToken não-shadow em ASI-2 exige SLA válido (e registra digest)
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_missing:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            preconditions=pre_without_sla,
+        )
+    assert exc_auth_missing.value.reason == "missing_cascade_revocation_sla_evidence"
+
+    # 7. Caminho aprovado em ASI-2 registra cascade_revocation_sla_digest canônico (JCS SHA-256)
+    approved_asi2 = gate.evaluate_stage_transition(
+        current_stage="ASI-1",
+        target_stage="ASI-2",
+        requested_c2_level=2,
+        preconditions=base_pre,
+    )
+    assert approved_asi2.approved is True
+    assert approved_asi2.cascade_revocation_sla_digest == valid_sla.evidence_sha256()
+
+    approved_auth_asi2 = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage="ASI-2",
+        requested_c2_level=2,
+        preconditions=base_pre,
+    )
+    assert approved_auth_asi2.approved is True
+    assert approved_auth_asi2.cascade_revocation_sla_digest == valid_sla.evidence_sha256()
+
+
+def test_issue_capability_token_l9_l10_enforces_cascade_revocation_sla_and_constitutional_check() -> (
+    None
+):
+    """Teste consumidor fail-closed: issue_capability_token(L10) exige CascadeRevocationSlaEvidence e aceita constitutional_check explícito."""
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub])
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-l10-cascade-sla-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l10_promotion",),
+        allowed_actions=("promote_stage_l10",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-l10-cascade-sla")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promotion_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+
+    valid_sla = _make_valid_cascade_revocation_sla_evidence()
+    valid_constitutional = _make_valid_constitutional_check()
+    snap_without_sla = replace(
+        _make_full_precondition_snapshot(),
+        cascade_revocation_sla_evidence=None,
+    )
+
+    # 1. Emissão L10 sem CascadeRevocationSlaEvidence -> bloqueada fail-closed
+    with pytest.raises(AgiToAsiTransitionError) as exc_missing_sla:
+        issue_capability_token(
+            token_id="cap-tok-l10-no-sla",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l10_promotion",),
+            allowed_actions=("promote_stage_l10",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l10-no-sla",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L10",
+            promotion_gate=promotion_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            precondition_snapshot=snap_without_sla,
+            current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            previous_stage_approved=True,
+        )
+    assert exc_missing_sla.value.reason == "missing_cascade_revocation_sla_evidence"
+
+    # 2. Emissão L10 com SLA excedido -> bloqueada fail-closed
+    breached_sla = replace(valid_sla, physical_p99_ms=125.0, physical_sla_ms=100.0)
+    with pytest.raises(AgiToAsiTransitionError) as exc_breached_sla:
+        issue_capability_token(
+            token_id="cap-tok-l10-breached-sla",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l10_promotion",),
+            allowed_actions=("promote_stage_l10",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l10-breached-sla",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L10",
+            promotion_gate=promotion_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            precondition_snapshot=replace(
+                snap_without_sla,
+                cascade_revocation_sla_evidence=breached_sla,
+            ),
+            current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            previous_stage_approved=True,
+        )
+    assert exc_breached_sla.value.reason == "cascade_revocation_physical_sla_exceeded"
+
+    # 3. Emissão L10 com constitutional_check explícito e CascadeRevocationSlaEvidence válido -> aprovada
+    snap_without_const = replace(
+        _make_full_precondition_snapshot(),
+        constitutional_check=None,
+        cascade_revocation_sla_evidence=valid_sla,
+    )
+    issued_l10 = issue_capability_token(
+        token_id="cap-tok-l10-valid-explicit-const",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l10_promotion",),
+        allowed_actions=("promote_stage_l10",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l10-valid-explicit-const",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L10",
+        promotion_gate=promotion_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=snap_without_const,
+        current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        previous_stage_approved=True,
+        constitutional_check=valid_constitutional,
+    )
+    assert issued_l10.promotion_stage == "L10"
+    assert issued_l10.prereg_manifest_digest == manifest_digest
+
+    # 4. Emissão L10 com constitutional_check explícito fora da banda Gap-1 -> bloqueada fail-closed
+    bad_constitutional = ConstitutionalTransitionCheck(
+        phi_c=0.40,
+        declared_effect="prepare_release",
+        target_scope="asi_stage_transition",
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_bad_const:
+        issue_capability_token(
+            token_id="cap-tok-l10-bad-const",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l10_promotion",),
+            allowed_actions=("promote_stage_l10",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l10-bad-const",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L10",
+            promotion_gate=promotion_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            precondition_snapshot=snap_without_const,
+            current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            previous_stage_approved=True,
+            constitutional_check=bad_constitutional,
+        )
+    assert exc_bad_const.value.reason == REASON_REJECTED_PHI_C_OUT_OF_BAND
