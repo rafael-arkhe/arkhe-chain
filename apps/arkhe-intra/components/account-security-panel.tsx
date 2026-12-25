@@ -3,7 +3,7 @@
 import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck } from 'lucide-react';
-import { api, formatUiError } from '@/lib/client';
+import { api, formatUiError, resolveTotpSectionState } from '@/lib/client';
 import type {
   SuspiciousActivityAlert,
   TotpSetupPayload,
@@ -70,7 +70,7 @@ export function resolveTotpBadgeState(query: TotpQueryStateSnapshot): TotpBadgeS
       className: 'credential-status neutral',
     };
   }
-  if (query.isError || !query.data) {
+  if (query.isError || !query.data || typeof query.data.enabled !== 'boolean') {
     return {
       status: 'error',
       label: 'Status 2FA indisponível',
@@ -118,6 +118,11 @@ export function AccountSecurityPanel({
   const [securityError, setSecurityError] = useState('');
   const [securitySuccess, setSecuritySuccess] = useState('');
 
+  const totpState = resolveTotpSectionState({
+    isPending: totpStatus.isPending,
+    error: totpStatus.error,
+    enabled: totpStatus.data?.enabled,
+  });
   const totpBadge = resolveTotpBadgeState({
     isPending: totpStatus.isPending,
     isError: Boolean(totpStatus.error),
@@ -215,9 +220,8 @@ export function AccountSecurityPanel({
         onRetry={() => void totpStatus.refetch()}
         retryDisabled={totpStatus.isFetching}
       >
-        {totpStatus.data ? (
-          totpStatus.data.enabled ? (
-            <form onSubmit={handleDisableTotp} className="totp-stack">
+        {totpState === 'enabled' && totpStatus.data ? (
+          <form onSubmit={handleDisableTotp} className="totp-stack">
               <p>
                 2FA (TOTP) ativo · algoritmo <strong>{totpStatus.data.algorithm}</strong> ·{' '}
                 {totpStatus.data.digits} dígitos · intervalo de {totpStatus.data.period}s.
@@ -243,9 +247,9 @@ export function AccountSecurityPanel({
                   {securityBusy ? 'Desativando…' : 'Desativar 2FA'}
                 </button>
               </div>
-            </form>
-          ) : (
-            <div className="totp-stack">
+          </form>
+        ) : totpState === 'disabled' ? (
+          <div className="totp-stack">
               {!totpSetup ? (
                 <div>
                   <button
@@ -335,7 +339,6 @@ export function AccountSecurityPanel({
                 </form>
               )}
             </div>
-          )
         ) : null}
       </QueryPanelState>
 
