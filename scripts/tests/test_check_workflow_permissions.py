@@ -535,6 +535,117 @@ jobs:
             + "\n".join(missing_self_paths),
         )
 
+    @staticmethod
+    def _audit_hub_caller_ref_parity(workflow_text: str, rel_path: str) -> tuple[int, list[str]]:
+        """Validate that every Guardrail Hub reusable workflow caller matches uses:@<sha> to its ref input."""
+        hub_workflow_prefix = "rafael-arkhe/arkhe/.github/workflows/"
+        hub_workflow_sha_re = re.compile(
+            r"^(rafael-arkhe/arkhe/\.github/workflows/[^@\s]+)@([0-9a-f]{40})$"
+        )
+        sha40_re = re.compile(r"^[0-9a-f]{40}$")
+        ref_input_keys = ("guard_ref", "tools_ref", "hub_ref", "glossary_ref", "harness_ref")
+
+        doc = cwp.load_yaml_document(workflow_text) or {}
+        jobs = doc.get("jobs") or {}
+        if not isinstance(jobs, dict):
+            return 0, [f"{rel_path}: seção 'jobs' inválida"]
+
+        checked_pairs = 0
+        violations: list[str] = []
+
+        for job_name, job_cfg in jobs.items():
+            if not isinstance(job_cfg, dict):
+                continue
+            uses_raw = job_cfg.get("uses")
+            if not isinstance(uses_raw, str):
+                continue
+            uses_ref = uses_raw.strip()
+            if not uses_ref.startswith(hub_workflow_prefix):
+                continue
+
+            match = hub_workflow_sha_re.match(uses_ref)
+            if match is None:
+                violations.append(
+                    f"{rel_path} [job: {job_name}]: referência do Hub não fixada em SHA-40 ('{uses_ref}')"
+                )
+                continue
+
+            _target, uses_sha = match.groups()
+            with_cfg = job_cfg.get("with")
+            if not isinstance(with_cfg, dict):
+                continue
+
+            for key in ref_input_keys:
+                if key not in with_cfg:
+                    continue
+                checked_pairs += 1
+                raw_val = with_cfg.get(key)
+                if not isinstance(raw_val, str) or not sha40_re.match(raw_val.strip()):
+                    violations.append(
+                        f"{rel_path} [job: {job_name}]: input '{key}' deve ser SHA-40 (obtido: {raw_val!r})"
+                    )
+                    continue
+                ref_val = raw_val.strip()
+                if ref_val != uses_sha:
+                    violations.append(
+                        f"{rel_path} [job: {job_name}]: divergência entre uses@{uses_sha} e {key}={ref_val}"
+                    )
+
+        return checked_pairs, violations
+
+    def test_hub_reusable_caller_uses_matches_ref_inputs(self) -> None:
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        workflow_files = sorted(
+            list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml"))
+        )
+        total_pairs = 0
+        violations: list[str] = []
+        for wf_path in workflow_files:
+            rel_wf = wf_path.relative_to(REPO_ROOT).as_posix()
+            pairs, wf_violations = self._audit_hub_caller_ref_parity(
+                wf_path.read_text(encoding="utf-8"),
+                rel_wf,
+            )
+            total_pairs += pairs
+            violations.extend(wf_violations)
+
+        self.assertGreater(
+            total_pairs,
+            0,
+            "Esperado ao menos um caller do Guardrail Hub com input guard_ref/tools_ref/hub_ref.",
+        )
+        self.assertEqual(violations, [], msg="\n".join(violations))
+
+    def test_hub_reusable_caller_divergent_guard_ref_fails(self) -> None:
+        adversarial_yaml = """
+name: CI Supply Chain Guard
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  supply-chain-guard:
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@9772ff843095f57b760c62e21a8f2f50b50f62d0
+    with:
+      guard_ref: a32075c1280c2286e04db67289cc027dd6e7800b
+  workflow-lint:
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml@1111a4c3730df6df42d535daab04ddbcd3f0e5cb
+    with:
+      tools_ref: 9772ff843095f57b760c62e21a8f2f50b50f62d0
+  guardrail-audit:
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-guardrail-audit.yml@82d2ff76c551d7d1caf29adddf77fe1c1bdc9634
+    with:
+      hub_ref: main
+"""
+        pairs, violations = self._audit_hub_caller_ref_parity(
+            adversarial_yaml,
+            ".github/workflows/ci-supply-chain-guard.yml",
+        )
+        self.assertEqual(pairs, 3)
+        self.assertEqual(len(violations), 3)
+        self.assertIn("guard_ref=a32075c1280c2286e04db67289cc027dd6e7800b", violations[0])
+        self.assertIn("tools_ref=9772ff843095f57b760c62e21a8f2f50b50f62d0", violations[1])
+        self.assertIn("input 'hub_ref' deve ser SHA-40", violations[2])
+
 
 if __name__ == "__main__":
     unittest.main()
