@@ -147,6 +147,9 @@ REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
 REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
+REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX = keccak256_hex(
+    b"REJECTED_OPEN_WEIGHT_ADVISORY_ONLY"
+)
 REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTERFACE")
 REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_TEE_ANCHORING")
 REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTEGRITY")
@@ -1333,6 +1336,9 @@ class ActionGateClient:
         default_containment_level: ContainmentLevel | None = None,
         trajectory_guard: CompositionalTrajectoryGuard | None = None,
         trajectory_policy: CompositionalTrajectoryPolicy | None = None,
+        is_open_weight: bool = False,
+        allowed_interface: AgencyThreshold | str | None = None,
+        advisory_only_models: tuple[str, ...] | set[str] | frozenset[str] = (),
         open_weight_bundle: OpenWeightBundleSpec | None = None,
         trajectory_risk_evaluator: TrajectoryRiskEvaluatorProtocol | None = None,
         enable_trajectory_risk_gate: bool = True,
@@ -1371,6 +1377,15 @@ class ActionGateClient:
             )
             if default_containment_level is not None
             else None
+        )
+        self.is_open_weight = bool(is_open_weight)
+        self.allowed_interface: str | None = (
+            allowed_interface.value
+            if isinstance(allowed_interface, AgencyThreshold)
+            else (allowed_interface.strip().upper() if isinstance(allowed_interface, str) else None)
+        )
+        self.advisory_only_models: frozenset[str] = frozenset(
+            str(item).strip() for item in advisory_only_models if str(item).strip()
         )
         self.open_weight_bundle: OpenWeightBundleSpec | None = open_weight_bundle
         self._nonce = int(starting_nonce)
@@ -1853,6 +1868,21 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
+    def _is_model_open_weight_advisory_only(self) -> bool:
+        """Retorna True se o modelo alvo for open-weight ou restrito a `ADVISORY_ONLY`."""
+        if self.is_open_weight:
+            return True
+        if self.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value:
+            return True
+        if self.model_id in self.advisory_only_models:
+            return True
+        registry = self.model_registry
+        if registry is not None:
+            checker = getattr(registry, "is_open_weight_advisory_only", None)
+            if callable(checker) and bool(checker(self.model_id)):
+                return True
+        return False
+
     def _reject_open_weight_containment(
         self,
         *,
@@ -2195,6 +2225,32 @@ class ActionGateClient:
         proposal_hash = keccak256_hex(
             f"{goal}:{anchor}:{action}:{resolved_step_index}:{nonce}".encode()
         )
+
+        if self._is_model_open_weight_advisory_only():
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+            )
 
         (
             rejected_aaca,
@@ -3469,6 +3525,8 @@ class LocalActionGateSimulator:
         require_tee_attestation: bool = True,
         gate_version: bytes = b"agievm-stage0",
         policy_id: bytes = b"policy:default",
+        is_open_weight: bool = False,
+        allowed_interface: AgencyThreshold | str | None = None,
     ) -> None:
         self.model_id = model_id or MOCK_CHATEVM_MODEL_ID_HEX
         self.reply = reply
@@ -3477,12 +3535,27 @@ class LocalActionGateSimulator:
         self.seam_s7_enabled = bool(seam_s7_enabled)
         self.model_registry = model_registry
         self.require_tee_attestation = bool(require_tee_attestation)
+        self.is_open_weight = bool(is_open_weight)
+        self.allowed_interface: str | None = (
+            allowed_interface.value
+            if isinstance(allowed_interface, AgencyThreshold)
+            else (allowed_interface.strip().upper() if isinstance(allowed_interface, str) else None)
+        )
         self.gate_version_hash = keccak256_hex(gate_version)
         self.policy_id_hash = keccak256_hex(policy_id)
         self.last_nonce: int = 0
         self.logs: list[dict[str, Any]] = []
         self._leaves: list[str] = []
         self._latest_receipt_hash = ZERO_BYTES32_HEX
+
+    def _is_open_weight_advisory_only(self) -> bool:
+        if self.is_open_weight or self.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value:
+            return True
+        if self.model_registry is not None:
+            checker = getattr(self.model_registry, "is_open_weight_advisory_only", None)
+            if callable(checker) and bool(checker(self.model_id)):
+                return True
+        return False
 
     def execute_with_bitllm_receipt(
         self,
@@ -3496,6 +3569,27 @@ class LocalActionGateSimulator:
         action_type: int | None = None,
     ) -> ActionGateReceipt:
         """Executa o fluxo G4 `executeActionWithBitLlmReceipt` em modo estritamente fail-closed."""
+        if self._is_open_weight_advisory_only():
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                inference_envelope=envelope,
+            )
         if action in self.veto_actions:
             return ActionGateReceipt(
                 approved=False,
@@ -3661,6 +3755,26 @@ class LocalActionGateSimulator:
     def execute(
         self, proposal_hash: str, action: str, nonce: int, prompt: bytes
     ) -> ActionGateReceipt:
+        if self._is_open_weight_advisory_only():
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+            )
         if action in self.veto_actions:
             return ActionGateReceipt(
                 approved=False,

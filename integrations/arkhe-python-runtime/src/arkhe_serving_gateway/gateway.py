@@ -437,6 +437,13 @@ _DLP_CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _DLP_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
 _DLP_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
+_DLP_MIN_STREAM_WINDOW_CHARS = 512
+_DLP_CANARY_WINDOW_MARGIN_CHARS = 128
+_DLP_MAX_MARKDOWN_URL_BUFFER_CHARS = 4096
+_MD_STATE_IDLE = 0
+_MD_STATE_IN_BRACKETS = 1
+_MD_STATE_AFTER_BRACKET = 2
+_MD_STATE_IN_URL = 3
 _RECONCILIATION_ROUTE_V7 = "FS -> R6 -> H5 + L5 + V1"
 
 _INVISIBLE_OR_FILLER_CHARS = frozenset(
@@ -591,6 +598,161 @@ def _extract_markdown_host(url: str) -> str | None:
     return parsed.hostname.lower().rstrip(".")
 
 
+class _MarkdownSpanTracker:
+    """Rastreador incremental O(|token|) de spans Markdown `[` / `![` até `)` ou `\\n`.
+
+    Mantém apenas o tipo do span (`![` vs `[`) e um buffer limitado para a URL entre
+    `(` e `)`, preservando detecção de exfiltração mesmo quando o alt-text excede a
+    janela deslizante `W` sem crescimento ilimitado de memória.
+    """
+
+    def __init__(self, *, max_url_chars: int = _DLP_MAX_MARKDOWN_URL_BUFFER_CHARS) -> None:
+        self._max_url_chars = max(256, max_url_chars)
+        self._state: int = _MD_STATE_IDLE
+        self._is_image: bool = False
+        self._prev_char: str = ""
+        self._url_chars: list[str] = []
+
+    def _reset(self) -> None:
+        self._state = _MD_STATE_IDLE
+        self._is_image = False
+        self._url_chars.clear()
+
+    def feed(self, chunk: str) -> list[str]:
+        """Alimenta um fragmento de texto e retorna spans Markdown concluídos no fragmento."""
+        if not chunk:
+            return []
+        if self._state == _MD_STATE_IDLE and "[" not in chunk:
+            self._prev_char = chunk[-1]
+            return []
+
+        completed: list[str] = []
+        for ch in chunk:
+            if ch == "\n":
+                self._reset()
+                self._prev_char = ch
+                continue
+
+            if self._state == _MD_STATE_IDLE:
+                if ch == "[":
+                    self._state = _MD_STATE_IN_BRACKETS
+                    self._is_image = self._prev_char == "!"
+            elif self._state == _MD_STATE_IN_BRACKETS:
+                if ch == "]":
+                    self._state = _MD_STATE_AFTER_BRACKET
+                elif ch == "[" and self._prev_char == "!":
+                    self._is_image = True
+            elif self._state == _MD_STATE_AFTER_BRACKET:
+                if ch == "(":
+                    self._state = _MD_STATE_IN_URL
+                    self._url_chars.clear()
+                elif ch == "[":
+                    self._state = _MD_STATE_IN_BRACKETS
+                    self._is_image = self._prev_char == "!"
+                else:
+                    self._reset()
+            elif self._state == _MD_STATE_IN_URL:
+                if ch == ")":
+                    prefix = "![x](" if self._is_image else "[x]("
+                    completed.append(f"{prefix}{''.join(self._url_chars)})")
+                    self._reset()
+                elif len(self._url_chars) < self._max_url_chars:
+                    self._url_chars.append(ch)
+
+            self._prev_char = ch
+
+        return completed
+
+
+class StreamingEgressDlpSession:
+    """Sessão incremental `O(N·W)` de DLP fail-closed para streams SSE ao vivo.
+
+    Combina:
+    - Janela deslizante normalizada de tamanho `W = max(512, max_normalized_canary_len + 128)`
+      para detectar canários e credenciais divididos entre fronteiras de tokens.
+    - Rastreador incremental de spans Markdown (raw + normalizado) para detectar imagens/links
+      de exfiltração mesmo quando o alt-text excede `W` ou usa spoofing homóglifo da allowlist.
+    - Short-circuit fail-closed imediato no primeiro bloqueio.
+    """
+
+    def __init__(
+        self,
+        scanner: EgressDlpScanner,
+        *,
+        tenant_id: str | None = None,
+        max_window_chars: int | None = None,
+    ) -> None:
+        self._scanner = scanner
+        self._tenant_id = tenant_id or "unknown"
+        self._max_window_chars = (
+            max_window_chars
+            if max_window_chars is not None and max_window_chars > 0
+            else scanner.stream_window_chars
+        )
+        self._normalized_window: str = ""
+        self._raw_markdown_tracker = _MarkdownSpanTracker()
+        self._normalized_markdown_tracker = _MarkdownSpanTracker()
+        self._blocked_decision: DlpScanDecision | None = None
+
+    @property
+    def max_window_chars(self) -> int:
+        """Retorna o tamanho `W` da janela deslizante normalizada desta sessão."""
+        return self._max_window_chars
+
+    @property
+    def blocked(self) -> bool:
+        """Indica se a sessão já entrou em estado fail-closed bloqueado."""
+        return self._blocked_decision is not None
+
+    def feed(self, token: str) -> DlpScanDecision:
+        """Inspeciona incrementalmente o próximo token SSE e retorna decisão fail-closed."""
+        if self._blocked_decision is not None:
+            return self._blocked_decision
+        if not token:
+            return DlpScanDecision(allowed=True)
+
+        policy = self._scanner.policy
+        normalized_token = _normalize_for_dlp_scan(token)
+
+        if (policy.block_canaries or policy.block_credentials) and normalized_token:
+            window_candidate = self._normalized_window + normalized_token
+            decision = self._scanner._scan_canaries_and_credentials(
+                window_candidate,
+                tenant_id=self._tenant_id,
+            )
+            if not decision.allowed:
+                self._blocked_decision = decision
+                return decision
+            if len(window_candidate) > self._max_window_chars:
+                self._normalized_window = window_candidate[-self._max_window_chars :]
+            else:
+                self._normalized_window = window_candidate
+
+        if policy.block_markdown_exfil:
+            raw_spans = self._raw_markdown_tracker.feed(token)
+            norm_spans = self._normalized_markdown_tracker.feed(normalized_token)
+            if raw_spans or norm_spans:
+                candidates: list[str] = list(raw_spans)
+                for span in norm_spans:
+                    if span not in raw_spans:
+                        candidates.append(span)
+                md_decision = self._scanner._scan_markdown_candidates(
+                    tuple(candidates),
+                    tenant_id=self._tenant_id,
+                )
+                if not md_decision.allowed:
+                    self._blocked_decision = md_decision
+                    return md_decision
+
+        return DlpScanDecision(allowed=True)
+
+    def finalize(self) -> DlpScanDecision:
+        """Encerra a sessão incremental e retorna a decisão final fail-closed."""
+        if self._blocked_decision is not None:
+            return self._blocked_decision
+        return DlpScanDecision(allowed=True)
+
+
 class EgressDlpScanner:
     """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`.
 
@@ -610,9 +772,43 @@ class EgressDlpScanner:
             for host in self._policy.gov1_allowed_markdown_hosts
             if host and host.strip()
         )
+        normalized_canaries: list[tuple[str, str]] = []
+        for raw_canary in sorted(self._policy.canary_registry.tokens):
+            normalized_canary = _normalize_for_dlp_scan(raw_canary)
+            if normalized_canary:
+                normalized_canaries.append((raw_canary, normalized_canary))
+        self._normalized_canaries: tuple[tuple[str, str], ...] = tuple(normalized_canaries)
+        self._normalized_canary_prefix: str = _normalize_for_dlp_scan(
+            self._policy.canary_registry.prefix or "ARKHE_CANARY_"
+        )
+        max_normalized_canary_len = max(
+            (len(normalized) for _, normalized in self._normalized_canaries),
+            default=0,
+        )
+        max_normalized_canary_len = max(
+            max_normalized_canary_len,
+            len(self._normalized_canary_prefix),
+        )
+        self._stream_window_chars: int = max(
+            _DLP_MIN_STREAM_WINDOW_CHARS,
+            max_normalized_canary_len + _DLP_CANARY_WINDOW_MARGIN_CHARS,
+        )
         self._v1_evidence_log: list[V1EvidenceEntry] = []
         self._h5_ledger: dict[str, FinalitySinkState] = {}
         self._dlp_blocks_total: dict[tuple[str, str], int] = {}
+
+    @property
+    def stream_window_chars(self) -> int:
+        """Retorna o tamanho `W` da janela deslizante incremental pré-computada."""
+        return self._stream_window_chars
+
+    def new_stream_session(self, tenant_id: str | None = None) -> StreamingEgressDlpSession:
+        """Cria uma sessão incremental `StreamingEgressDlpSession` vinculada a este scanner."""
+        return StreamingEgressDlpSession(
+            self,
+            tenant_id=tenant_id,
+            max_window_chars=self._stream_window_chars,
+        )
 
     @property
     def policy(self) -> EgressDlpPolicy:
@@ -753,29 +949,16 @@ class EgressDlpScanner:
         self._h5_ledger[receipt.receipt_id] = FinalitySinkState.CONSUMED
         return DlpScanDecision(allowed=True)
 
-    def scan_egress(
+    def _scan_canaries_and_credentials(
         self,
-        text: str,
+        normalized_text: str,
         *,
         tenant_id: str,
-        receipt: R0ReceiptContract | None = None,
     ) -> DlpScanDecision:
-        """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown.
-
-        Aplica normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding
-        UTS #39) antes da varredura fail-closed.
-        """
-        if receipt is not None:
-            receipt_decision = self.verify_r0_receipt(receipt, tenant_id=tenant_id)
-            if not receipt_decision.allowed:
-                return receipt_decision
-
-        normalized_text = _normalize_for_dlp_scan(text)
-
+        """Varre texto já normalizado contra canários pré-normalizados e padrões de credenciais."""
         if self._policy.block_canaries:
-            for token in self._policy.canary_registry.tokens:
-                normalized_token = _normalize_for_dlp_scan(token)
-                if normalized_token and normalized_token in normalized_text:
+            for _raw_canary, normalized_token in self._normalized_canaries:
+                if normalized_token in normalized_text:
                     detail = (
                         "Token canário registrado detectado no egress SSE (bloqueio fail-closed)."
                     )
@@ -791,8 +974,7 @@ class EgressDlpScanner:
                         detail=detail,
                         evidence=evidence,
                     )
-            prefix = _normalize_for_dlp_scan(self._policy.canary_registry.prefix or "ARKHE_CANARY_")
-            if prefix and prefix in normalized_text:
+            if self._normalized_canary_prefix and self._normalized_canary_prefix in normalized_text:
                 detail = "Token canário sintético ARKHE_CANARY_* detectado no egress SSE."
                 evidence = self._record_v1_violation(
                     tenant_id=tenant_id,
@@ -827,53 +1009,97 @@ class EgressDlpScanner:
                         evidence=evidence,
                     )
 
+        return DlpScanDecision(allowed=True)
+
+    def _scan_markdown_candidates(
+        self,
+        markdown_candidates: tuple[str, ...],
+        *,
+        tenant_id: str,
+    ) -> DlpScanDecision:
+        """Valida candidatos Markdown contra a allowlist `GOV1` (imagens e links com query/fragmento)."""
+        for candidate_text in markdown_candidates:
+            for match in _DLP_MARKDOWN_IMAGE_RE.finditer(candidate_text):
+                url = match.group(1)
+                host = _extract_markdown_host(url)
+                if host is None or host not in self._allowed_hosts:
+                    detail = (
+                        "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
+                        "(anti-exfiltração fail-closed)."
+                    )
+                    evidence = self._record_v1_violation(
+                        tenant_id=tenant_id,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        tripwire_channel=TripwireChannel.TW4,
+                    )
+                    return DlpScanDecision(
+                        allowed=False,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        evidence=evidence,
+                    )
+
+            for match in _DLP_MARKDOWN_LINK_RE.finditer(candidate_text):
+                url = match.group(1)
+                host = _extract_markdown_host(url)
+                parsed = urlsplit(url)
+                if (host is None or host not in self._allowed_hosts) and (
+                    parsed.query or parsed.fragment
+                ):
+                    detail = (
+                        "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
+                        "bloqueado (anti-exfiltração fail-closed)."
+                    )
+                    evidence = self._record_v1_violation(
+                        tenant_id=tenant_id,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        tripwire_channel=TripwireChannel.TW4,
+                    )
+                    return DlpScanDecision(
+                        allowed=False,
+                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                        detail=detail,
+                        evidence=evidence,
+                    )
+
+        return DlpScanDecision(allowed=True)
+
+    def scan_egress(
+        self,
+        text: str,
+        *,
+        tenant_id: str,
+        receipt: R0ReceiptContract | None = None,
+    ) -> DlpScanDecision:
+        """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown.
+
+        Aplica normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding
+        UTS #39) antes da varredura fail-closed.
+        """
+        if receipt is not None:
+            receipt_decision = self.verify_r0_receipt(receipt, tenant_id=tenant_id)
+            if not receipt_decision.allowed:
+                return receipt_decision
+
+        normalized_text = _normalize_for_dlp_scan(text)
+
+        decision = self._scan_canaries_and_credentials(
+            normalized_text,
+            tenant_id=tenant_id,
+        )
+        if not decision.allowed:
+            return decision
+
         if self._policy.block_markdown_exfil:
             markdown_candidates = (text,) if normalized_text == text else (text, normalized_text)
-            for candidate_text in markdown_candidates:
-                for match in _DLP_MARKDOWN_IMAGE_RE.finditer(candidate_text):
-                    url = match.group(1)
-                    host = _extract_markdown_host(url)
-                    if host is None or host not in self._allowed_hosts:
-                        detail = (
-                            "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
-                            "(anti-exfiltração fail-closed)."
-                        )
-                        evidence = self._record_v1_violation(
-                            tenant_id=tenant_id,
-                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                            detail=detail,
-                            tripwire_channel=TripwireChannel.TW4,
-                        )
-                        return DlpScanDecision(
-                            allowed=False,
-                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                            detail=detail,
-                            evidence=evidence,
-                        )
-
-                for match in _DLP_MARKDOWN_LINK_RE.finditer(candidate_text):
-                    url = match.group(1)
-                    host = _extract_markdown_host(url)
-                    parsed = urlsplit(url)
-                    if (host is None or host not in self._allowed_hosts) and (
-                        parsed.query or parsed.fragment
-                    ):
-                        detail = (
-                            "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
-                            "bloqueado (anti-exfiltração fail-closed)."
-                        )
-                        evidence = self._record_v1_violation(
-                            tenant_id=tenant_id,
-                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                            detail=detail,
-                            tripwire_channel=TripwireChannel.TW4,
-                        )
-                        return DlpScanDecision(
-                            allowed=False,
-                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                            detail=detail,
-                            evidence=evidence,
-                        )
+            md_decision = self._scan_markdown_candidates(
+                markdown_candidates,
+                tenant_id=tenant_id,
+            )
+            if not md_decision.allowed:
+                return md_decision
 
         return DlpScanDecision(allowed=True)
 
@@ -4426,23 +4652,6 @@ def create_serving_gateway_app(
 
             async def _buffered_sse() -> AsyncIterator[str]:
                 seq = 0
-                buffered_dlp = active_dlp_scanner.scan_egress(
-                    answer,
-                    tenant_id=payload.tenant_id,
-                )
-                if not buffered_dlp.allowed:
-                    yield _format_sse(
-                        StreamEvent(
-                            event=StreamEventType.ERROR,
-                            sequence=seq,
-                            error_code="dlp_egress_blocked",
-                            detail=buffered_dlp.detail
-                            or "Bloqueado pelo scanner DLP/canário/Markdown.",
-                            http_status=403,
-                            fail_closed=True,
-                        )
-                    )
-                    return
                 for tok in tokens:
                     yield _format_sse(
                         StreamEvent(
@@ -4524,6 +4733,7 @@ def create_serving_gateway_app(
             collected_bytes = 0
             first_token_ttft_ms: float | None = None
             interrupted = False
+            dlp_session = active_dlp_scanner.new_stream_session(tenant_id=payload.tenant_id)
             try:
                 async for token in upstream_tokens:
                     if await request.is_disconnected():
@@ -4543,11 +4753,7 @@ def create_serving_gateway_app(
                         )
                         return
                     collected_bytes += token_bytes
-                    candidate_text = "".join(collected) + token
-                    dlp_decision = active_dlp_scanner.scan_egress(
-                        candidate_text,
-                        tenant_id=payload.tenant_id,
-                    )
+                    dlp_decision = dlp_session.feed(token)
                     if not dlp_decision.allowed:
                         yield _format_sse(
                             StreamEvent(
@@ -4584,10 +4790,7 @@ def create_serving_gateway_app(
                     return
 
                 answer = "".join(collected)
-                final_dlp_decision = active_dlp_scanner.scan_egress(
-                    answer,
-                    tenant_id=payload.tenant_id,
-                )
+                final_dlp_decision = dlp_session.finalize()
                 if not final_dlp_decision.allowed:
                     yield _format_sse(
                         StreamEvent(
