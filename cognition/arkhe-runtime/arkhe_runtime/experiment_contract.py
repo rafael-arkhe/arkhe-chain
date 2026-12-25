@@ -5737,7 +5737,7 @@ def _coerce_finetuning_method(value: Any) -> FineTuningMethod:
 
 @dataclass(frozen=True)
 class FineTuningDatasetManifestF1:
-    """Manifesto F1 imutável de dataset de fine-tuning com filtro anti-contaminação F2/F6."""
+    """Manifesto F1 imutável de dataset de fine-tuning com filtro anti-contaminação F2/F6 e DATA-G1..G3."""
 
     dataset_id: str
     method: FineTuningMethod
@@ -5748,10 +5748,12 @@ class FineTuningDatasetManifestF1:
     eval_contamination_rate_pct: float = 0.0
     contaminated_eval_items: int = 0
     eval_suites_checked: tuple[str, ...] = ()
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
+    versioned_data_card: VersionedDataCard | None = None
     schema_version: str = FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        """Valida em modo fail-closed o manifesto F1 de fine-tuning e bloqueia contaminação > 0%."""
+        """Valida em modo fail-closed o manifesto F1 de fine-tuning (contaminação <= 0% e DATA-G1..G3)."""
         if self.schema_version != FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION:
             raise ExperimentContractError(
                 "schema_version incompatível em FineTuningDatasetManifestF1: "
@@ -5822,6 +5824,11 @@ class FineTuningDatasetManifestF1:
                 invariant="F0-I03",
             )
 
+        gpai_summary = validate_gpai_training_data_provenance(
+            self.training_data_provenance,
+            self.versioned_data_card,
+        )
+
         return {
             "contaminated_eval_items": contaminated_items,
             "contamination_filter": contamination_cfg,
@@ -5833,6 +5840,10 @@ class FineTuningDatasetManifestF1:
             "sample_count": sample_count,
             "schema_version": self.schema_version,
             "tokenizer_digest": tokenizer_digest,
+            "training_data_provenance": gpai_summary["training_data_provenance"],
+            "training_data_provenance_digest": gpai_summary["training_data_provenance_digest"],
+            "versioned_data_card": gpai_summary["data_card"],
+            "versioned_data_card_digest": gpai_summary["data_card_digest"],
         }
 
     def canonical_digest(self) -> str:

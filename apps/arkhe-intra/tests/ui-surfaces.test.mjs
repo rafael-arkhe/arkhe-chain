@@ -4569,4 +4569,3 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
   );
 });
 
-
