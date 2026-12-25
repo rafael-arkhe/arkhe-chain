@@ -78,6 +78,7 @@ members = [
   "verification/crates/arkhe-verify-wasm",
   "verification/crates/arkhe-policy-verify-wasm",
   "verification/crates/arkhe-license-issuer",
+  "verification/crates/photonic-h5-verifier",
   "verification/arkhe-native-control-lab",
   "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
@@ -149,9 +150,6 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
-
-  # Standalone Verification Tools
-  "tools/photonic-h5-verifier",
 
   # OSEE Continuous Fuzzing Targets
   "fuzz",
