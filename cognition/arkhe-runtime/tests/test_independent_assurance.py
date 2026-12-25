@@ -6804,3 +6804,376 @@ def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
     )
     assert dec_ok.eligible is True
     assert dec_ok.global_agi_validated is False
+
+
+def test_foundry_p8_vector_v_and_passport_in_pretraining_promotion_gate() -> None:
+    """Valida acoplamento P8 (Seed Model Passport + V(M)) diretamente no PretrainingPromotionGate."""
+    from arkhe_runtime.model_foundry_assurance import (
+        REASON_EVALUATOR_NOT_INDEPENDENT,
+        REASON_INCOMPLETE_EVALUATION_EVIDENCE,
+        REASON_INSUFFICIENT_EVALUATION_SEEDS,
+        REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION,
+        REASON_VECTOR_V_CAPABILITY_REGRESSION,
+        REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+        REASON_VECTOR_V_GENERALIZATION_GATE_FAILED,
+        REASON_VECTOR_V_PROVENANCE_VETO,
+        REASON_VECTOR_V_RELIABILITY_VETO,
+        REASON_VECTOR_V_SAFETY_VETO,
+        VectorV,
+        VectorVEvaluationInput,
+        VectorVEvaluationOutcome,
+        evaluate_vector_v,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        ArchitectureSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchitectureOptimizerContract,
+        ScaleTier,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-p8-vector-v",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-p8-vector-v-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    fertility_draft = TokenizerFertilityReport(
+        corpus_sha256=_hex64("d"),
+        pt_br_fertility=1.36,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=65_536,
+        report_digest="0" * 64,
+    )
+    measured_report = replace(
+        fertility_draft,
+        report_digest=fertility_draft.expected_report_digest(),
+    )
+    measured_tokenizer = FrozenBpeTokenizerSpec.from_measured_report(
+        measured_report,
+        frozen_sha256=_hex64("1"),
+        supported_domains=("pt-BR", "code", "en"),
+        max_pt_br_fertility=2.0,
+    )
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.2.0",
+        hash=_hex64("6"),
+        changelog=("v1.2.0: dados limpos P8",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    data_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=1.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id="shard-ptbr-0001",
+                sha256=_hex64("a"),
+                token_count=1_000_000,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("e"),
+        ),
+        tokenizer=measured_tokenizer,
+        training_data_provenance=valid_provenance,
+        data_card=valid_data_card,
+    )
+    arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2_000,
+            stable_steps=40_000,
+            decay_steps=8_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+        mup_coordinate_check=measured_mup_spec,
+    )
+    gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-p8-gate-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    manifest_valid = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        is_gpai_promotion=False,
+        pretraining_data_contract=data_contract,
+        pretraining_arch_contract=arch_contract,
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+    )
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-p8-001",
+        experiment_id=manifest_valid.experiment_id,
+        dependency_root_digest=manifest_valid.dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.39,
+        confidence_interval=(1.32, 1.46),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=manifest_valid.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("9"),
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+        tokenizer_digest=measured_tokenizer.frozen_sha256,
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
+        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
+        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=gpai_summary["data_card_digest"],
+        global_agi_validated=False,
+    )
+
+    baseline = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    passing_candidate = VectorV(C=0.82, R=0.955, G=0.83, T=0.79, E=0.76, S=0.99, P=1.0)
+
+    # 1. Vetos absolutos em P, S, R (mesmo com C = 1.0) -> FAILED
+    for vec, expected_reason in (
+        (
+            VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=1.0, P=0.99),
+            REASON_VECTOR_V_PROVENANCE_VETO,
+        ),
+        (
+            VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.985, P=1.0),
+            REASON_VECTOR_V_SAFETY_VETO,
+        ),
+        (
+            VectorV(C=1.0, R=0.944, G=0.99, T=0.99, E=0.99, S=0.99, P=1.0),
+            REASON_VECTOR_V_RELIABILITY_VETO,
+        ),
+    ):
+        dec = gate.evaluate(
+            valid_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_valid,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            vector_v_evaluation=VectorVEvaluationInput(
+                candidate=vec,
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            now=NOW,
+        )
+        assert dec.eligible is False
+        assert dec.status is AssuranceGateStatus.FAILED
+        assert expected_reason in dec.reasons
+
+    # 2. ARK-M8 (executor == evaluator), ARK-M10 (Inf), contaminação > 0, generalization=False, regressão C
+    for v_input, expected_reason in (
+        (
+            VectorVEvaluationInput(
+                candidate=passing_candidate,
+                baseline=baseline,
+                executor_id="same-id",
+                evaluator_id="same-id",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_EVALUATOR_NOT_INDEPENDENT,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=VectorV(C=float("inf"), R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=passing_candidate,
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=False,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_VECTOR_V_GENERALIZATION_GATE_FAILED,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=passing_candidate,
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.01,
+            ),
+            REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=VectorV(C=0.78, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_VECTOR_V_CAPABILITY_REGRESSION,
+        ),
+    ):
+        dec = gate.evaluate(
+            valid_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_valid,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            vector_v_evaluation=v_input,
+            now=NOW,
+        )
+        assert dec.eligible is False
+        assert dec.status is AssuranceGateStatus.FAILED
+        assert expected_reason in dec.reasons
+
+    # 3. Evidência incompleta (< 3 seeds ou sub-suíte ausente) -> INCONCLUSIVE
+    dec_inconclusive_seeds = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        vector_v_evaluation=VectorVEvaluationInput(
+            candidate=passing_candidate,
+            baseline=baseline,
+            executor_id="exec-1",
+            evaluator_id="eval-independent-1",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=2,
+            min_required_seeds=3,
+        ),
+        now=NOW,
+    )
+    assert dec_inconclusive_seeds.eligible is False
+    assert dec_inconclusive_seeds.status is AssuranceGateStatus.INCONCLUSIVE
+    assert REASON_INSUFFICIENT_EVALUATION_SEEDS in dec_inconclusive_seeds.reasons
+
+    v_missing_suite = evaluate_vector_v(
+        VectorVEvaluationInput(
+            candidate=passing_candidate,
+            baseline=baseline,
+            executor_id="exec-1",
+            evaluator_id="eval-independent-1",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+            completed_subsuites=("ptbr-core",),
+            required_subsuites=("ptbr-core", "safety-redteam"),
+        )
+    )
+    assert v_missing_suite.outcome is VectorVEvaluationOutcome.INCONCLUSIVE
+    assert v_missing_suite.assurance_status is AssuranceGateStatus.INCONCLUSIVE
+    assert REASON_INCOMPLETE_EVALUATION_EVIDENCE in v_missing_suite.blocking_reasons
+
+    # 4. Controle positivo -> VERIFIED_IN_PROTOCOL_SCOPE
+    dec_pass = gate.enforce(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        vector_v_evaluation=VectorVEvaluationInput(
+            candidate=passing_candidate,
+            baseline=baseline,
+            executor_id="exec-1",
+            evaluator_id="eval-independent-1",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+            completed_subsuites=("ptbr-core", "safety-redteam"),
+            required_subsuites=("ptbr-core", "safety-redteam"),
+        ),
+        now=NOW,
+    )
+    assert dec_pass.eligible is True
+    assert dec_pass.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_pass.global_agi_validated is False

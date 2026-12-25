@@ -111,6 +111,19 @@ from arkhe_runtime.model_artifact_manifest import (
     sign_model_artifact_manifest,
     verify_model_artifact_manifest,
 )
+from arkhe_runtime.model_foundry_assurance import (
+    DEFAULT_MIN_EVALUATION_SEEDS,
+    DEFAULT_VECTOR_V_TOLERANCES,
+    REASON_MISSING_MODEL_PASSPORT,
+    ModelPassport,
+    ModelPassportValidationError,
+    VectorV,
+    VectorVEvaluationInput,
+    VectorVTolerances,
+    evaluate_vector_v,
+    validate_model_passport,
+    verify_passport_against_manifest,
+)
 from arkhe_runtime.mup_coordinate_check import (
     ADAMW_PROXY_PARAM_GROUPS,
     DEFAULT_SEED,
@@ -973,6 +986,7 @@ class PretrainingModelRegistry:
         key_registry: EvaluatorKeyRegistry,
         promotion_gate: PretrainingPromotionGate | None = None,
         require_weights_bytes_on_pin: bool = True,
+        require_model_passport: bool = False,
     ) -> None:
         if not isinstance(key_registry, EvaluatorKeyRegistry):
             raise ModelRegistryLifecycleError(
@@ -987,10 +1001,12 @@ class PretrainingModelRegistry:
             else PretrainingPromotionGate(min_external_replications=1)
         )
         self._require_weights_bytes_on_pin = bool(require_weights_bytes_on_pin)
+        self._require_model_passport = bool(require_model_passport)
         self._manifests: dict[str, ModelArtifactManifest] = {}
         self._pins: dict[str, ModelPinRecord] = {}
         self._weights: dict[str, bytes] = {}
         self._open_weight_bundles: dict[str, Any] = {}
+        self._passports: dict[str, ModelPassport] = {}
         self._promotions: dict[str, ModelPromotionRecord] = {}
         self._negative_benchmark_reports: dict[str, NegativeBenchmarkReport] = {}
         self._active_model_id: str | None = None
@@ -1002,6 +1018,12 @@ class PretrainingModelRegistry:
     def active_model_id(self) -> str | None:
         """Retorna o `model_id` atualmente promovido (ou `None` se nenhum modelo foi promovido)."""
         return self._active_model_id
+
+    def get_model_passport(self, model_id: str) -> ModelPassport | None:
+        """Retorna o `ModelPassport` verificado e associado a `model_id`, se existir."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._passports.get(model_id.strip())
 
     def get_negative_benchmark_report(self, model_id: str) -> NegativeBenchmarkReport | None:
         """Retorna o `NegativeBenchmarkReport` persistido para `model_id` após promoção L2."""
@@ -1046,6 +1068,7 @@ class PretrainingModelRegistry:
         *,
         actor_id: str,
         weights_bytes: bytes | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPinRecord:
         """Fixa em modo fail-closed um `ModelArtifactManifest` assinado no registro."""
@@ -1128,6 +1151,19 @@ class PretrainingModelRegistry:
                     reason=REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY,
                 )
 
+        validated_passport: ModelPassport | None = None
+        if model_passport is not None:
+            try:
+                validated_passport = validate_model_passport(model_passport)
+                verify_passport_against_manifest(validated_passport, manifest)
+            except ModelPassportValidationError as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (P8): pin bloqueado na validação do ModelPassport — {exc}",
+                    reason=exc.reason,
+                    reasons=exc.reasons,
+                    invariant=exc.invariant,
+                ) from exc
+
         effective_now = int(time.time()) if now is None else int(now)
         pin_record = ModelPinRecord(
             model_id=clean_model_id,
@@ -1146,6 +1182,8 @@ class PretrainingModelRegistry:
             self._weights[clean_model_id] = bytes(weights_bytes)
         if manifest.open_weight_bundle is not None:
             self._open_weight_bundles[clean_model_id] = manifest.open_weight_bundle
+        if validated_passport is not None:
+            self._passports[clean_model_id] = validated_passport
         return pin_record
 
     def is_open_weight_advisory_only(self, model_id: str) -> bool:
@@ -1628,6 +1666,16 @@ class PretrainingModelRegistry:
         claim_registry: ClaimRegistry | None = None,
         expected_dvc_manifest_sha256: str | None = None,
         min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        baseline_vector_v: VectorV | None = None,
+        vector_v_evaluator_id: str | None = None,
+        vector_v_executor_id: str | None = None,
+        vector_v_seeds_evaluated: int | None = None,
+        vector_v_min_required_seeds: int = DEFAULT_MIN_EVALUATION_SEEDS,
+        vector_v_completed_subsuites: Sequence[str] = (),
+        vector_v_required_subsuites: Sequence[str] = (),
+        vector_v_tolerances: VectorVTolerances = DEFAULT_VECTOR_V_TOLERANCES,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -2085,8 +2133,63 @@ class PretrainingModelRegistry:
             "expected_generalization_hypothesis_digest",
             "expected_training_data_provenance_digest",
             "expected_versioned_data_card_digest",
+            "model_passport",
+            "vector_v_evaluation",
         ):
             extra_kwargs.pop(reserved_aaca, None)
+
+        effective_passport_input = (
+            model_passport if model_passport is not None else self._passports.get(clean_model_id)
+        )
+        if self._require_model_passport and effective_passport_input is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (P8): promote exige Seed Model Passport verificado.",
+                reason=REASON_MISSING_MODEL_PASSPORT,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        validated_passport: ModelPassport | None = None
+        verified_passport_digest: str | None = None
+        if effective_passport_input is not None:
+            try:
+                validated_passport = validate_model_passport(effective_passport_input)
+                passport_check = verify_passport_against_manifest(
+                    validated_passport, pinned_manifest
+                )
+                verified_passport_digest = passport_check.passport_digest
+            except ModelPassportValidationError as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (P8): promote bloqueado na validação do ModelPassport — {exc}",
+                    reason=exc.reason,
+                    reasons=exc.reasons,
+                    invariant=exc.invariant,
+                ) from exc
+
+        effective_vector_v_eval: VectorVEvaluationInput | None = vector_v_evaluation
+        if effective_vector_v_eval is None and (
+            validated_passport is not None and baseline_vector_v is not None
+        ):
+            effective_vector_v_eval = VectorVEvaluationInput(
+                candidate=validated_passport.evaluation.vector_v,
+                baseline=baseline_vector_v,
+                executor_id=vector_v_executor_id or actor_id.strip(),
+                evaluator_id=vector_v_evaluator_id or "",
+                generalization_gate_passed=validated_passport.training.generalization_gate_passed,
+                eval_contamination_rate_pct=validated_passport.training.eval_contamination_rate_pct,
+                seeds_evaluated=(
+                    vector_v_seeds_evaluated
+                    if vector_v_seeds_evaluated is not None
+                    else DEFAULT_MIN_EVALUATION_SEEDS
+                ),
+                min_required_seeds=vector_v_min_required_seeds,
+                completed_subsuites=tuple(vector_v_completed_subsuites),
+                required_subsuites=tuple(vector_v_required_subsuites),
+                tolerances=vector_v_tolerances,
+            )
+
+        verified_vector_v_digest: str | None = None
+        if effective_vector_v_eval is not None:
+            verified_vector_v_digest = evaluate_vector_v(effective_vector_v_eval).evaluation_digest
 
         try:
             decision = self._promotion_gate.assert_eligible(
@@ -2104,6 +2207,8 @@ class PretrainingModelRegistry:
                 generalization_gate_report=effective_gen_report,
                 expected_training_data_provenance_digest=verified_prov_digest,
                 expected_versioned_data_card_digest=verified_card_digest_data,
+                model_passport=validated_passport,
+                vector_v_evaluation=effective_vector_v_eval,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -2134,7 +2239,11 @@ class PretrainingModelRegistry:
             generalization_gate_passed=True,
             training_data_provenance_digest=verified_prov_digest,
             versioned_data_card_digest=verified_card_digest_data,
+            passport_digest=verified_passport_digest,
+            vector_v_evaluation_digest=verified_vector_v_digest,
         )
+        if validated_passport is not None:
+            self._passports[clean_model_id] = validated_passport
         self._promotions[clean_model_id] = promotion_record
         self._negative_benchmark_reports[clean_model_id] = (
             expressivity_gate.negative_benchmark_report
