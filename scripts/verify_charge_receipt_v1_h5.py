@@ -130,6 +130,7 @@ def canonical_json_bytes(payload: Any) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
 
 
@@ -513,10 +514,18 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
 def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
-    """Analisa JSON bruto (rejeitando chaves duplicadas) e verifica o recibo V1/H5 em modo fail-closed."""
+    """Analisa JSON bruto (rejeitando chaves duplicadas e constantes não-finitas) e verifica o recibo V1/H5 em modo fail-closed."""
     try:
-        parsed = json.loads(raw_json, object_pairs_hook=_reject_duplicate_keys)
+        parsed = json.loads(
+            raw_json,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite_constant,
+        )
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict(
