@@ -105,7 +105,23 @@ test('detector de determinismo Playwright falha fechado para todos os padrões p
   );
 });
 
-test('contrato test:e2e:lint está acoplado em package.json e Makefile check-contracts', () => {
+function extractActiveYamlJobBlock(workflowYaml, jobName) {
+  const escaped = jobName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const startMatch = workflowYaml.match(new RegExp(`^  ${escaped}:\\s*$`, 'm'));
+  if (!startMatch || startMatch.index === undefined) return null;
+  const afterStart = workflowYaml.slice(startMatch.index + startMatch[0].length);
+  const nextJobMatch = afterStart.match(/\r?\n  [A-Za-z0-9_-]+:\s*(?:\r?\n|$)/);
+  const rawBlock =
+    nextJobMatch && nextJobMatch.index !== undefined
+      ? afterStart.slice(0, nextJobMatch.index)
+      : afterStart;
+  return rawBlock
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+test('contrato test:e2e:lint está acoplado em package.json, Makefile check-contracts e .github/workflows/ci.yml', () => {
   const pkgPath = path.join(ROOT_DIR, 'package.json');
   assert.ok(existsSync(pkgPath), 'package.json ausente na raiz');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
@@ -124,6 +140,28 @@ test('contrato test:e2e:lint está acoplado em package.json e Makefile check-con
     checkContractsBlock[1],
     /\btest:e2e:lint\b/,
     'Makefile alvo check-contracts deve invocar test:e2e:lint',
+  );
+
+  const ciWorkflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml');
+  assert.ok(existsSync(ciWorkflowPath), '.github/workflows/ci.yml ausente');
+  const ciWorkflow = readFileSync(ciWorkflowPath, 'utf8');
+  const surfacesBody = extractActiveYamlJobBlock(ciWorkflow, 'surfaces-and-wasm');
+  assert.ok(surfacesBody, 'Job `surfaces-and-wasm` não encontrado em .github/workflows/ci.yml');
+  assert.match(
+    surfacesBody,
+    /^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\brecord_gate\.py\s+e2e-determinism\s+--\s+pnpm\s+test:e2e:lint\b/m,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `record_gate.py e2e-determinism -- pnpm test:e2e:lint`',
+  );
+
+  const aggregatorBody = extractActiveYamlJobBlock(ciWorkflow, 'ci-evidence-gate');
+  assert.ok(
+    aggregatorBody,
+    'Job agregador `ci-evidence-gate` não encontrado em .github/workflows/ci.yml',
+  );
+  assert.match(
+    aggregatorBody,
+    /^[ \t]*-[ \t]+surfaces-and-wasm\b/m,
+    'Job agregador `ci-evidence-gate` em .github/workflows/ci.yml deve listar `surfaces-and-wasm` em `needs`',
   );
 });
 
