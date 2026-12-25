@@ -634,14 +634,18 @@ test('test_api_tokens_panel_escapes_curl_payload_and_announces_copy_status', () 
     subject: 'agent-verifier-ci',
   });
 
-  // (c) Panel consumer contract: uses buildCallerTokenCurlSnippet, CopyButton, aria-live="polite", and clearTimeout.
+  // (c) Panel consumer contract: uses buildCallerTokenCurlSnippet and delegates copy status/timer to CopyButton.
   const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+  const copyButtonSource = readFileSync(join(cwd, 'components/copy-button.tsx'), 'utf8');
+  const clipboardHookSource = readFileSync(join(cwd, 'lib/use-clipboard-copy.ts'), 'utf8');
   assert.match(panelSource, /buildCallerTokenCurlSnippet\(/);
   assert.equal(panelSource.includes(`-d '{"seat": "`), false);
   assert.match(panelSource, /<CopyButton[\s\S]*value=\{curlSnippet\}/);
-  assert.match(panelSource, /aria-live="polite"/);
-  assert.match(panelSource, /clearTimeout\(/);
-  assert.match(panelSource, /copyTimerRef/);
+  assert.match(panelSource, /<CopyButton[\s\S]*value=\{issued \? `Bearer \$\{issued\.token\}` : ''\}/);
+  assert.equal(panelSource.includes('copyTimerRef'), false);
+  assert.match(copyButtonSource, /liveRegionProps/);
+  assert.match(clipboardHookSource, /'aria-live': 'polite'/);
+  assert.match(clipboardHookSource, /clearTimeout\(/);
 });
 
 test('test_api_tokens_panel_guards_revoke_with_confirm_dialog', () => {
@@ -878,35 +882,78 @@ test('test_api_tokens_panel_clears_error_and_guards_clipboard_on_copy', async ()
   });
   assert.deepEqual(rejectedResult, { ok: false, error: CLIPBOARD_WRITE_ERROR });
 
-  // 4. Contrato consumidor em ApiTokensPanel.handleCopyBearer:
-  //    usa copyTextToClipboard (sem acesso direto a navigator.clipboard.writeText), verifica result.ok e reseta estado em falha.
+  // 4. Contrato consumidor em ApiTokensPanel:
+  //    delega cópia do Bearer token ao <CopyButton> canônico (que usa useClipboardCopy/copyTextToClipboard),
+  //    limpa erro em onCopySuccess e propaga mensagem amigável em onCopyError.
   const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
-  assert.match(
-    panelSource,
-    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-    'api-tokens-panel.tsx deve importar copyTextToClipboard de @/lib/client',
-  );
   assert.equal(
     panelSource.includes('navigator.clipboard.writeText'),
     false,
     'api-tokens-panel.tsx não deve chamar navigator.clipboard.writeText diretamente sem guarda',
   );
-
-  const handleCopyMatch = panelSource.match(
-    /async function handleCopyBearer\(\)\s*\{([\s\S]*?)\n  \}/,
-  );
-  assert.ok(handleCopyMatch, 'api-tokens-panel.tsx deve definir handleCopyBearer');
-  const handleCopyBody = handleCopyMatch[1];
-
-  assert.match(
-    handleCopyBody,
-    /const\s+result\s*=\s*await\s+copyTextToClipboard\(`Bearer \$\{issued\.token\}`\);[\s\S]*?if\s*\(\s*result\.ok\s*\)[\s\S]*?setError\(''\);[\s\S]*?setCopied\(true\);/,
-    'handleCopyBearer deve inspecionar result.ok de copyTextToClipboard e limpar setError(\'\') ao copiar com sucesso',
+  assert.equal(
+    panelSource.includes('handleCopyBearer'),
+    false,
+    'api-tokens-panel.tsx não deve manter handler manual handleCopyBearer',
   );
   assert.match(
-    handleCopyBody,
-    /else\s*\{[\s\S]*?setCopied\(false\);[\s\S]*?setError\(/,
-    'handleCopyBearer deve resetar setCopied(false) e definir erro amigável em pt-BR quando result.ok for false',
+    panelSource,
+    /<CopyButton[\s\S]*?value=\{issued \? `Bearer \$\{issued\.token\}` : ''\}[\s\S]*?onCopySuccess=\{\(\)\s*=>\s*setError\(''\)\}[\s\S]*?onCopyError=\{msg\s*=>\s*setError\(msg\)\}/,
+    'api-tokens-panel.tsx deve delegar cópia do Bearer token ao <CopyButton> com onCopySuccess e onCopyError',
+  );
+});
+
+test('test_api_tokens_panel_uses_copy_button_for_bearer_and_surfaces_config_query_error', () => {
+  const copyButtonSource = readFileSync(join(cwd, 'components/copy-button.tsx'), 'utf8');
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+
+  // 1. CopyButton suporta disabled e repassa mensagem de erro para onCopyError.
+  assert.match(
+    copyButtonSource,
+    /readonly\s+disabled\?:\s*boolean;/,
+    'CopyButtonProps deve declarar disabled?: boolean',
+  );
+  assert.match(
+    copyButtonSource,
+    /disabled=\{disabled\}/,
+    'CopyButton deve encaminhar disabled={disabled} ao elemento <button>',
+  );
+  assert.match(
+    copyButtonSource,
+    /readonly\s+onCopyError\?:\s*\(message:\s*string\)\s*=>\s*void;/,
+    'CopyButtonProps deve tipar onCopyError?: (message: string) => void',
+  );
+
+  // 2. ApiTokensPanel remove controle manual de clipboard e usa <CopyButton> para Bearer token.
+  for (const forbidden of [
+    'handleCopyBearer',
+    'copyTimerRef',
+    'copyAnnouncement',
+    'setCopyAnnouncement',
+    'copyTextToClipboard',
+  ]) {
+    assert.equal(
+      panelSource.includes(forbidden),
+      false,
+      `api-tokens-panel.tsx não deve duplicar controle manual de clipboard (${forbidden})`,
+    );
+  }
+  assert.equal(
+    /useState\(\s*false\s*\)\s*;?\s*\/\/.*copied|const\s+\[copied,\s*setCopied\]/.test(panelSource),
+    false,
+    'api-tokens-panel.tsx não deve manter estado manual [copied, setCopied]',
+  );
+  assert.match(
+    panelSource,
+    /<CopyButton[\s\S]*?value=\{issued \? `Bearer \$\{issued\.token\}` : ''\}[\s\S]*?disabled=\{!issued\}[\s\S]*?label="Copiar Bearer"[\s\S]*?copiedLabel="Copiado"[\s\S]*?copiedAnnouncement="Bearer token copiado para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar o Bearer token\."[\s\S]*?onCopySuccess=\{\(\)\s*=>\s*setError\(''\)\}[\s\S]*?onCopyError=\{msg\s*=>\s*setError\(msg\)\}[\s\S]*?className="button secondary token-copy-btn"[\s\S]*?iconSize=\{15\}/,
+    'api-tokens-panel.tsx deve renderizar <CopyButton> canônico para o Bearer token com disabled={!issued} e callbacks de erro/sucesso',
+  );
+
+  // 3. ApiTokensPanel exibe aviso explícito e botão de retentativa quando configQuery.error ocorrer.
+  assert.match(
+    panelSource,
+    /configQuery\.error\s*\?[\s\S]*?<Notice\s+error>[\s\S]*?formatUiError\(\s*configQuery\.error,[\s\S]*?seats padrão locais[\s\S]*?<\/Notice>[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+configQuery\.refetch\(\)\}[\s\S]*?Tentar novamente/,
+    'api-tokens-panel.tsx deve exibir <Notice error> explicando uso de seats padrão locais como referência e botão Tentar novamente chamando configQuery.refetch() quando configQuery.error ocorrer',
   );
 });
 

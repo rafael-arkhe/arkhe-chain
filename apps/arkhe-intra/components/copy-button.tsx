@@ -4,6 +4,7 @@ import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 
 export interface CopyButtonProps {
   readonly value: string;
+  readonly disabled?: boolean;
   readonly label?: string;
   readonly copiedLabel?: string;
   readonly failedLabel?: string;
@@ -16,7 +17,7 @@ export interface CopyButtonProps {
   readonly stopPropagation?: boolean;
   readonly resetDelayMs?: number;
   readonly onCopySuccess?: () => void;
-  readonly onCopyError?: () => void;
+  readonly onCopyError?: (message: string) => void;
 }
 
 /**
@@ -26,6 +27,7 @@ export interface CopyButtonProps {
  */
 export function CopyButton({
   value,
+  disabled = false,
   label,
   copiedLabel = 'Copiado',
   failedLabel = 'Falha ao copiar',
@@ -45,10 +47,20 @@ export function CopyButton({
     copiedAnnouncement,
     errorAnnouncement: failedAnnouncement,
     onSuccess: onCopySuccess,
-    onError: onCopyError,
+    onError: onCopyError
+      ? cause =>
+          onCopyError(
+            cause instanceof Error && cause.message.trim()
+              ? cause.message
+              : failedAnnouncement,
+          )
+      : undefined,
   });
 
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
+    if (disabled) {
+      return;
+    }
     if (stopPropagation) {
       event.stopPropagation();
     }
@@ -79,6 +91,7 @@ export function CopyButton({
         type="button"
         className={className}
         title={title}
+        disabled={disabled}
         aria-label={computedAriaLabel}
         onBlur={() => {
           if (status !== 'idle') {
