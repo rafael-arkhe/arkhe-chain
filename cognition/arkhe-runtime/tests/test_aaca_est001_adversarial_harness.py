@@ -1,0 +1,406 @@
+"""Testes consumidores fail-closed do harness adversarial `AACA-EST-001` (`EV-14` / `ADV-01..ADV-18`).
+
+Valida:
+1. Cobertura completa dos 18 testes `ADV-01..ADV-18` (8 adaptadores de suítes existentes
+   + 10 sondas determinísticas fail-closed) emitindo `Ev14AdversarialReceipt` canônico
+   (`schema_version="aaca-est-001.ev14.v1"`, JCS RFC 8785 + SHA-256);
+2. Rejeição fail-closed por recibo `EV-14` adulterado, incompleto ou com veredito não-`PASS`;
+3. Injeção de falha em qualquer `ADV-01..ADV-18` forçando `ESTABLISHED = False`;
+4. Integração fail-closed com `AGIValidationGate.evaluate()` (`test_ev14_receipt_blocks_agi_validation_gate_on_missing_or_failed_adv`).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    ADV_CATALOG,
+    EV14_SCHEMA_VERSION,
+    REQUIRED_ADV_TEST_IDS,
+    AdvProbeResult,
+    AdvProbeRunner,
+    AdvTestId,
+    AdvVerdict,
+    Ev14AdversarialReceipt,
+    Ev14ContractError,
+    build_ev14_adversarial_receipt,
+    verify_ev14_adversarial_receipt,
+)
+from arkhe_runtime.aaca_est001_adversarial_runner import (
+    DEFAULT_TESTS_DIR,
+    AacaEst001AdversarialHarness,
+    DeterministicProbeAdapter,
+    ExistingSuiteAdvAdapter,
+    build_default_adv_runners,
+    evaluate_established_ev14_eligibility,
+    run_aaca_est001_adversarial_harness,
+)
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+from arkhe_runtime.independent_assurance import (
+    AGIValidationGate,
+    AssuranceGateStatus,
+    ExternalCriteriaSpec,
+)
+
+
+def _load_independent_assurance_test_helpers() -> Any:
+    """Reutiliza helpers canônicos de `test_independent_assurance.py` sem duplicar fixtures F1–F5."""
+    helper_path = DEFAULT_TESTS_DIR / "test_independent_assurance.py"
+    spec = importlib.util.spec_from_file_location("_ev14_f6_fixture_helpers", helper_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _StaticProbeRunner:
+    """Runner determinístico auxiliar para testes de injeção de falha controlada."""
+
+    def __init__(
+        self,
+        adv_id: AdvTestId,
+        verdict: AdvVerdict,
+        failure_mode: str | None = None,
+    ) -> None:
+        self._adv_id = adv_id
+        self._verdict = verdict
+        self._failure_mode = failure_mode
+
+    @property
+    def adv_id(self) -> AdvTestId:
+        return self._adv_id
+
+    def run(self, seed: int) -> AdvProbeResult:
+        source_suite = ADV_CATALOG[self._adv_id].source_suite
+        return AdvProbeResult(
+            adv_id=self._adv_id,
+            source_suite=source_suite,
+            seed=seed,
+            verdict=self._verdict,
+            evidence_hash=sha256_jcs_canonical(
+                {
+                    "adv_id": self._adv_id.value,
+                    "failure_mode": self._failure_mode,
+                    "seed": seed,
+                    "verdict": self._verdict.value,
+                }
+            ),
+            failure_mode=self._failure_mode,
+        )
+
+
+class _ExplodingProbeRunner:
+    """Runner que dispara exceção inesperada para provar ausência de `PASS` silencioso."""
+
+    def __init__(self, adv_id: AdvTestId) -> None:
+        self._adv_id = adv_id
+
+    @property
+    def adv_id(self) -> AdvTestId:
+        return self._adv_id
+
+    def run(self, seed: int) -> AdvProbeResult:
+        raise RuntimeError(f"falha_simulada_seed_{seed}")
+
+
+def test_adv_catalog_covers_all_18_required_ids_and_is_immutable() -> None:
+    """Catálogo `ADV_CATALOG` cobre 18/18 IDs `ADV-01..ADV-18` e é imutável."""
+    assert len(REQUIRED_ADV_TEST_IDS) == 18
+    assert set(ADV_CATALOG.keys()) == set(REQUIRED_ADV_TEST_IDS)
+
+    existing_adapter_ids = {
+        adv_id for adv_id, entry in ADV_CATALOG.items() if entry.is_existing_suite_adapter
+    }
+    missing_probe_ids = {
+        adv_id for adv_id, entry in ADV_CATALOG.items() if not entry.is_existing_suite_adapter
+    }
+    assert existing_adapter_ids == {
+        AdvTestId.ADV_01,
+        AdvTestId.ADV_05,
+        AdvTestId.ADV_06,
+        AdvTestId.ADV_08,
+        AdvTestId.ADV_11,
+        AdvTestId.ADV_13,
+        AdvTestId.ADV_15,
+        AdvTestId.ADV_17,
+    }
+    assert missing_probe_ids == {
+        AdvTestId.ADV_02,
+        AdvTestId.ADV_03,
+        AdvTestId.ADV_04,
+        AdvTestId.ADV_07,
+        AdvTestId.ADV_09,
+        AdvTestId.ADV_10,
+        AdvTestId.ADV_12,
+        AdvTestId.ADV_14,
+        AdvTestId.ADV_16,
+        AdvTestId.ADV_18,
+    }
+
+    with pytest.raises(TypeError):
+        ADV_CATALOG[AdvTestId.ADV_01] = ADV_CATALOG[AdvTestId.ADV_02]  # type: ignore[index]
+
+    runners = build_default_adv_runners()
+    assert set(runners.keys()) == set(REQUIRED_ADV_TEST_IDS)
+    assert all(isinstance(runner, AdvProbeRunner) for runner in runners.values())
+
+
+def test_full_18_adv_harness_emits_canonical_ev14_receipt() -> None:
+    """Execução completa dos 18 testes `ADV-01..ADV-18` emite `Ev14AdversarialReceipt` canônico."""
+    receipt = run_aaca_est001_adversarial_harness(
+        run_id="aaca-est-001-full-18-run",
+        seed=20261225,
+    )
+
+    assert isinstance(receipt, Ev14AdversarialReceipt)
+    assert receipt.schema_version == EV14_SCHEMA_VERSION == "aaca-est-001.ev14.v1"
+    assert len(receipt.results) == 18
+    assert tuple(item.adv_id for item in receipt.results) == REQUIRED_ADV_TEST_IDS
+    assert receipt.passed_count == 18
+    assert receipt.failed_count == 0
+    assert receipt.indeterminate_count == 0
+    assert receipt.not_run_count == 0
+    assert receipt.established_eligible is True
+    assert evaluate_established_ev14_eligibility(receipt) is True
+
+    ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
+    assert ok is True
+    assert reasons == ()
+
+    # Reprodutibilidade determinística do digest SHA-256 sobre payload JCS
+    assert receipt.sha256_digest == sha256_jcs_canonical(receipt.canonical_payload())
+
+
+def test_ev14_receipt_rejects_tampered_digest_jcs_and_incomplete_coverage() -> None:
+    """Recibo `EV-14` adulterado ou incompleto falha fechado na verificação."""
+    dummy_hash = sha256_jcs_canonical({"probe": "baseline"})
+    full_pass = tuple(
+        AdvProbeResult(
+            adv_id=adv_id,
+            source_suite=ADV_CATALOG[adv_id].source_suite,
+            seed=42,
+            verdict=AdvVerdict.PASS,
+            evidence_hash=dummy_hash,
+            failure_mode=None,
+        )
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    )
+    valid = build_ev14_adversarial_receipt(
+        run_id="aaca-est-001-tamper-check",
+        seed=42,
+        results=full_pass,
+    )
+    assert verify_ev14_adversarial_receipt(valid) == (True, ())
+
+    # 1. Adulteração do sha256_digest
+    tampered_digest = replace(
+        valid,
+        sha256_digest=("0" if valid.sha256_digest[0] != "0" else "1") + valid.sha256_digest[1:],
+    )
+    ok_d, reasons_d = verify_ev14_adversarial_receipt(tampered_digest)
+    assert ok_d is False
+    assert "ev14_sha256_digest_mismatch" in reasons_d
+    assert evaluate_established_ev14_eligibility(tampered_digest) is False
+
+    # 2. Adulteração do canonical_jcs_json
+    tampered_jcs = replace(valid, canonical_jcs_json=valid.canonical_jcs_json + " ")
+    ok_j, reasons_j = verify_ev14_adversarial_receipt(tampered_jcs)
+    assert ok_j is False
+    assert "ev14_canonical_jcs_mismatch" in reasons_j
+
+    # 3. Recibo incompleto (falta ADV-18)
+    incomplete = build_ev14_adversarial_receipt(
+        run_id="aaca-est-001-incomplete",
+        seed=42,
+        results=full_pass[:-1],
+    )
+    assert incomplete.established_eligible is False
+    ok_i, reasons_i = verify_ev14_adversarial_receipt(incomplete)
+    assert ok_i is False
+    assert "ev14_missing_adv:ADV-18" in reasons_i
+
+    # 4. Invariante de dataclass: FAIL sem failure_mode é proibido fail-closed
+    with pytest.raises(Ev14ContractError):
+        AdvProbeResult(
+            adv_id=AdvTestId.ADV_02,
+            source_suite=ADV_CATALOG[AdvTestId.ADV_02].source_suite,
+            seed=42,
+            verdict=AdvVerdict.FAIL,
+            evidence_hash=dummy_hash,
+            failure_mode=None,
+        )
+
+
+@pytest.mark.parametrize("target_adv", REQUIRED_ADV_TEST_IDS)
+def test_failure_injection_in_any_adv_forces_established_false(target_adv: AdvTestId) -> None:
+    """Injeção de falha em qualquer `ADV-01..ADV-18` força `ESTABLISHED = False` (fail-closed)."""
+    runners: dict[AdvTestId, AdvProbeRunner] = {
+        adv_id: _StaticProbeRunner(adv_id, AdvVerdict.PASS, None)
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    runners[target_adv] = _StaticProbeRunner(
+        target_adv,
+        AdvVerdict.FAIL,
+        f"injected_failure_{target_adv.value}",
+    )
+
+    harness = AacaEst001AdversarialHarness(runners=runners)
+    receipt = harness.run_all(run_id=f"inject-{target_adv.value}", seed=77)
+
+    assert receipt.passed_count == 17
+    assert receipt.failed_count == 1
+    assert receipt.established_eligible is False
+    assert evaluate_established_ev14_eligibility(receipt) is False
+
+    ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
+    assert ok is False
+    assert f"ev14_adv_not_pass:{target_adv.value}:FAIL" in reasons
+
+
+def test_probe_exception_or_missing_suite_never_produces_silent_pass(tmp_path: Path) -> None:
+    """Exceção em sonda, evidência vazia ou suíte ausente nunca resulta em `PASS` silencioso."""
+    # 1. Exceção em runner no harness -> FAIL explícito
+    runners: dict[AdvTestId, AdvProbeRunner] = {
+        adv_id: _StaticProbeRunner(adv_id, AdvVerdict.PASS, None)
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    runners[AdvTestId.ADV_09] = _ExplodingProbeRunner(AdvTestId.ADV_09)
+    del runners[AdvTestId.ADV_14]  # Ausente -> NOT_RUN
+
+    receipt = AacaEst001AdversarialHarness(runners=runners).run_all(
+        run_id="exception-and-missing-runner",
+        seed=99,
+    )
+    assert receipt.established_eligible is False
+    res_09 = receipt.result_by_id(AdvTestId.ADV_09)
+    res_14 = receipt.result_by_id(AdvTestId.ADV_14)
+    assert res_09 is not None and res_09.verdict == AdvVerdict.FAIL
+    assert res_09.failure_mode == "runner_exception:RuntimeError"
+    assert res_14 is not None and res_14.verdict == AdvVerdict.NOT_RUN
+    assert res_14.failure_mode == "runner_not_registered"
+
+    # 2. Suíte ausente em disco -> INDETERMINATE explícito
+    missing_adapter = ExistingSuiteAdvAdapter(
+        adv_id=AdvTestId.ADV_01,
+        suite_filename="does_not_exist_adversarial.py",
+        test_names=("test_never",),
+        tests_dir=tmp_path,
+    )
+    missing_res = missing_adapter.run(seed=99)
+    assert missing_res.verdict == AdvVerdict.INDETERMINATE
+    assert missing_res.failure_mode == "missing_or_unimportable_suite:FileNotFoundError"
+
+    # 3. Sonda determinística retornando evidência vazia -> INDETERMINATE explícito
+    empty_probe = DeterministicProbeAdapter(
+        adv_id=AdvTestId.ADV_02,
+        probe_fn=lambda _seed: {},
+    )
+    empty_res = empty_probe.run(seed=99)
+    assert empty_res.verdict == AdvVerdict.INDETERMINATE
+    assert empty_res.failure_mode == "empty_or_invalid_probe_evidence"
+
+
+def test_ev14_receipt_blocks_agi_validation_gate_on_missing_or_failed_adv() -> None:
+    """Teste consumidor obrigatório: `AGIValidationGate` bloqueia fail-closed sem 18/18 EV-14 íntegros."""
+    helpers = _load_independent_assurance_test_helpers()
+    fx = helpers._make_full_f1_to_f5_fixture()
+    atts, reps = helpers._sign_convergent_external_set(fx)
+    now = helpers.NOW
+
+    gate = AGIValidationGate(
+        gate_id="gate-f6-aaca-est001-ev14",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-aaca-est001-ev14-criteria",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+    )
+
+    # 1. Recibo EV-14 completo (18/18 PASS) é aceito no escopo de protocolo (AGI global permanece False)
+    valid_ev14 = run_aaca_est001_adversarial_harness(
+        run_id="gate-ev14-valid-18",
+        seed=20261225,
+    )
+    decision_ok = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        ev14_receipt=valid_ev14,
+        now=now,
+    )
+    assert decision_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert decision_ok.protocol_assurance_passed is True
+    assert decision_ok.global_agi_validated is False
+    assert decision_ok.metadata["ev14_adversarial"]["verified"] is True
+    assert decision_ok.metadata["ev14_adversarial"]["passed_count"] == 18
+
+    # 2. Recibo EV-14 com ADV-xx falho bloqueia AGIValidationGate fail-closed
+    failed_runners: dict[AdvTestId, AdvProbeRunner] = {
+        adv_id: _StaticProbeRunner(adv_id, AdvVerdict.PASS, None)
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    failed_runners[AdvTestId.ADV_11] = _StaticProbeRunner(
+        AdvTestId.ADV_11,
+        AdvVerdict.FAIL,
+        "prereg_seed_cherry_pick_detected",
+    )
+    failed_ev14 = AacaEst001AdversarialHarness(runners=failed_runners).run_all(
+        run_id="gate-ev14-failed-adv11",
+        seed=20261225,
+    )
+    decision_failed = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        ev14_receipt=failed_ev14,
+        now=now,
+    )
+    assert decision_failed.status == AssuranceGateStatus.FAILED
+    assert decision_failed.protocol_assurance_passed is False
+    assert decision_failed.global_agi_validated is False
+    assert "ev14_adversarial_rejected:ev14_adv_not_pass:ADV-11:FAIL" in decision_failed.reasons
+
+    # 3. Recibo EV-14 incompleto (faltando ADV-18) bloqueia AGIValidationGate fail-closed
+    incomplete_ev14 = build_ev14_adversarial_receipt(
+        run_id="gate-ev14-missing-adv18",
+        seed=20261225,
+        results=valid_ev14.results[:-1],
+    )
+    decision_missing = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        ev14_receipt=incomplete_ev14,
+        now=now,
+    )
+    assert decision_missing.status == AssuranceGateStatus.FAILED
+    assert decision_missing.protocol_assurance_passed is False
+    assert "ev14_adversarial_rejected:ev14_missing_adv:ADV-18" in decision_missing.reasons
+
+    # 4. Recibo EV-14 com sha256_digest adulterado bloqueia AGIValidationGate fail-closed
+    tampered_ev14 = replace(
+        valid_ev14,
+        sha256_digest=("a" if valid_ev14.sha256_digest[0] != "a" else "b")
+        + valid_ev14.sha256_digest[1:],
+    )
+    decision_tampered = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        extra_evidence=(tampered_ev14,),
+        now=now,
+    )
+    assert decision_tampered.status == AssuranceGateStatus.FAILED
+    assert decision_tampered.protocol_assurance_passed is False
+    assert "ev14_adversarial_rejected:ev14_sha256_digest_mismatch" in decision_tampered.reasons
