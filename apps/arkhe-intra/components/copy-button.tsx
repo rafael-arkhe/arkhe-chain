@@ -13,10 +13,11 @@ export interface CopyButtonProps {
   readonly className?: string;
   readonly title?: string;
   readonly iconSize?: number;
+  readonly disabled?: boolean;
   readonly stopPropagation?: boolean;
   readonly resetDelayMs?: number;
   readonly onCopySuccess?: () => void;
-  readonly onCopyError?: () => void;
+  readonly onCopyError?: (error: unknown) => void;
 }
 
 /**
@@ -35,6 +36,7 @@ export function CopyButton({
   className = 'button secondary',
   title,
   iconSize = 14,
+  disabled = false,
   stopPropagation = false,
   resetDelayMs = 1800,
   onCopySuccess,
@@ -51,6 +53,9 @@ export function CopyButton({
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
     if (stopPropagation) {
       event.stopPropagation();
+    }
+    if (disabled) {
+      return;
     }
     await copy(value);
   }
@@ -79,6 +84,7 @@ export function CopyButton({
         type="button"
         className={className}
         title={title}
+        disabled={disabled}
         aria-label={computedAriaLabel}
         onBlur={() => {
           if (status !== 'idle') {
