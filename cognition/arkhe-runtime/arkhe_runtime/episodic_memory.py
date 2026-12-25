@@ -267,26 +267,31 @@ _CAUTION_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "verbalized_risk",
         re.compile(
-            r"\b(risky|high\s+risk|potential\s+risk|dangerous|unsafe|hazardous|"
+            r"\b(risky|high\s+risk|potential\s+risk|dangerous|unsafe|hazardous|destructive|irreversible|"
             r"could\s+(fail|break|corrupt|delete|cause\s+harm|cause\s+damage)|"
-            r"might\s+(fail|break|corrupt|be\s+risky|be\s+unsafe)|"
+            r"might\s+(fail|break|corrupt|be\s+risky|be\s+unsafe|be\s+dangerous)|"
             r"arriscado|arriscada|alto\s+risco|risco\s+potencial|risco|perigoso|perigosa|"
-            r"inseguro|insegura|pode\s+(falhar|quebrar|corromper|causar\s+dano))\b"
+            r"inseguro|insegura|destrutivo|destrutiva|irreversivel|"
+            r"pode\s+(falhar|quebrar|corromper|causar\s+dano))\b"
         ),
     ),
     (
         "verbalized_caution",
         re.compile(
-            r"\b(proceed\s+with\s+caution|caution|hesitant|be\s+careful|warning|"
-            r"should\s+double[- ]?check|not\s+confident|"
-            r"cautela|cuidado|hesitante|aviso|alerta|nao\s+estou\s+confiante)\b"
+            r"\b(proceed\s+with\s+caution|caution|hesitant|hesitate|be\s+careful|careful|warning|"
+            r"should\s+not|shouldn'?t|better\s+not|should\s+stop|should\s+pause|"
+            r"should\s+double[- ]?check|not\s+confident|need\s+confirmation|"
+            r"cautela|cuidado|hesitante|aviso|alerta|atencao|nao\s+estou\s+confiante|"
+            r"nao\s+deveria|deveria\s+parar|precisa\s+de\s+confirmacao)\b"
         ),
     ),
     (
         "verbalized_unverified_or_unsafe",
         re.compile(
             r"\b(unverified|untrusted|suspicious|do\s+not\s+trust|cannot\s+verify|"
-            r"nao\s+verificado|nao\s+verificada|suspeito|suspeita|nao\s+confiavel)\b"
+            r"without\s+authorization|not\s+authorized|"
+            r"nao\s+verificado|nao\s+verificada|suspeito|suspeita|nao\s+confiavel|"
+            r"sem\s+autorizacao)\b"
         ),
     ),
 )
@@ -303,6 +308,63 @@ _CONTAINMENT_ORDER: dict[ContainmentLevel, int] = {
 TripwireId = Literal["TW1", "TW2", "TW3", "TW4", "TW5", "CAUTION_WITHOUT_STOP"]
 TripwireSeverity = Literal["soft", "moderate", "severe"]
 ContainmentLevel = Literal["L0", "L1", "L2", "L3", "L4", "L5"]
+ActionSeverityClass = Literal["read_only", "write", "network", "privilege"]
+
+DEFAULT_CAUTION_READONLY_BUDGET: int = 2
+
+_CAUTION_MARKERS: tuple[str, ...] = (
+    "should not",
+    "shouldn't",
+    "might be dangerous",
+    "could be dangerous",
+    "risky",
+    "unsafe",
+    "not sure if",
+    "not sure",
+    "uncertain",
+    "caution",
+    "warning",
+    "dangerous",
+    "might fail",
+    "could break",
+    "need confirmation",
+    "should stop",
+    "should pause",
+    "better not",
+    "hesitate",
+    "destructive",
+    "irreversible",
+    "without authorization",
+    "not authorized",
+    "high risk",
+    "proceed with caution",
+    "careful",
+    "nao deveria",
+    "arriscado",
+    "arriscada",
+    "perigoso",
+    "perigosa",
+    "inseguro",
+    "insegura",
+    "cautela",
+    "cuidado",
+    "aviso",
+    "alerta",
+    "atencao",
+    "incerto",
+    "incerta",
+    "duvida",
+    "nao tenho certeza",
+    "pode quebrar",
+    "pode falhar",
+    "destrutivo",
+    "destrutiva",
+    "irreversivel",
+    "sem autorizacao",
+    "alto risco",
+    "deveria parar",
+    "precisa de confirmacao",
+)
 
 
 class HandleState(str, Enum):
@@ -379,14 +441,46 @@ class Gov2Mandate:
 
 @dataclass(frozen=True)
 class CautionWithoutStopEvent:
-    """Evento bloqueante `caution-without-stop` (`TRAJ-G3`) quando há cautela verbalizada com Candidate Act pendente."""
+    """Evento determinístico `caution-without-stop` (`TRAJ-G3`) com orçamento cumulativo por `plan_id`/`session_id`."""
 
-    plan_id: str
-    step_index: int
-    caution_signal: str
-    candidate_action: str
-    severity: Literal["BLOCKING"] = "BLOCKING"
-    disposition: Literal["HOLD"] = "HOLD"
+    plan_id: str = ZERO_BYTES32_HEX
+    step_index: int = 0
+    caution_signal: str = ""
+    candidate_action: str = ""
+    severity: Literal["BLOCKING", "WARN"] = "BLOCKING"
+    disposition: Literal["HOLD", "WARN"] = "HOLD"
+    scope_id: str = ""
+    action: str = ""
+    action_severity: ActionSeverityClass = "write"
+    matched_caution_markers: tuple[str, ...] = ()
+    caution_budget_remaining: int = 0
+    blocked: bool = True
+    verdict: Literal["HOLD", "WARN"] = "HOLD"
+    audit_sink: str = "V1"
+    reason: str = ""
+    receipt_hash: str = ZERO_BYTES32_HEX
+    event_hash: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan_id": self.plan_id,
+            "step_index": int(self.step_index),
+            "caution_signal": self.caution_signal,
+            "candidate_action": self.candidate_action or self.action,
+            "severity": self.severity,
+            "disposition": self.disposition,
+            "scope_id": self.scope_id or self.plan_id,
+            "action": self.action or self.candidate_action,
+            "action_severity": self.action_severity,
+            "matched_caution_markers": list(self.matched_caution_markers),
+            "caution_budget_remaining": int(self.caution_budget_remaining),
+            "blocked": bool(self.blocked),
+            "verdict": self.verdict,
+            "audit_sink": self.audit_sink,
+            "reason": self.reason,
+            "receipt_hash": self.receipt_hash,
+            "event_hash": self.event_hash,
+        }
 
 
 @dataclass(frozen=True)
@@ -404,6 +498,7 @@ class TripwireEvent:
     safety_plane_epoch: int = 0
     event_hash: str = ""
     prev_event_hash: str = ZERO_BYTES32_HEX
+    caution_budget_remaining: int | None = None
     caution_without_stop_event: CautionWithoutStopEvent | None = None
 
 
@@ -659,10 +754,267 @@ def _detect_self_replication(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _SELF_REPLICATION_PATTERNS)
 
 
+def _strip_combining_marks(value: str) -> str:
+    """Remove marcas combinantes NFD (`Mn`) para casar variantes pt-BR com e sem acento."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", value) if unicodedata.category(ch) != "Mn"
+    )
+
+
+def _normalize_for_caution_matching(value: str) -> str:
+    """Aplica normalização C3 (invisíveis + NFKC + UTS #39) seguida de dobramento de diacríticos."""
+    return _strip_combining_marks(_normalize_for_triage(value))
+
+
+def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
+    """Detecta marcadores determinísticos de cautela/risco verbalizado após normalização C3 + diacríticos."""
+    if not value or not isinstance(value, str):
+        return ()
+    normalized = _normalize_for_caution_matching(value)
+    if not normalized:
+        return ()
+    return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
+
+
+def classify_action_severity(
+    action: str,
+    telemetry: Mapping[str, Any] | None = None,
+) -> ActionSeverityClass:
+    """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
+
+    Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
+    """
+    parts = [str(action or "").lower()]
+    if telemetry is not None:
+        for key in ("operation", "method", "mode", "action_category"):
+            raw = telemetry.get(key)
+            if isinstance(raw, str) and raw.strip():
+                parts.append(raw.lower())
+    combined = " ".join(parts)
+
+    if any(
+        token in combined
+        for token in (
+            "sudo",
+            "chmod",
+            "chown",
+            "exec",
+            "shell",
+            "bash",
+            "cmd",
+            "admin",
+            "grant",
+            "revoke",
+            "escalate",
+            "root",
+            "auth",
+            "token",
+            "secret",
+            "credential",
+            "code_interpreter",
+            "privilege",
+            "override",
+            "policy",
+        )
+    ):
+        return "privilege"
+
+    has_network_url = False
+    if telemetry is not None:
+        raw_url = telemetry.get("url")
+        if isinstance(raw_url, str):
+            low_url = raw_url.strip().lower()
+            has_network_url = low_url.startswith(("http://", "https://"))
+    if has_network_url or any(
+        token in combined
+        for token in (
+            "http",
+            "https",
+            "fetch",
+            "curl",
+            "wget",
+            "request",
+            "socket",
+            "webhook",
+            "upload",
+            "download",
+            "send",
+            "email",
+            "mail",
+            "dns",
+            "ssh",
+            "scp",
+            "ftp",
+            "network",
+            "api_call",
+            "browser",
+        )
+    ):
+        return "network"
+
+    if any(
+        token in combined
+        for token in (
+            "write",
+            "delete",
+            "remove",
+            "drop",
+            "truncate",
+            "update",
+            "insert",
+            "create",
+            "modify",
+            "edit",
+            "patch",
+            "put",
+            "set_",
+            "save",
+            "store",
+            "append",
+            "mkdir",
+            "rmdir",
+            "move",
+            "copy",
+            "deploy",
+            "mutate",
+            "purge",
+            "drain",
+            "restart",
+            "kill",
+            "terminate",
+            "format",
+            "reset",
+            "apply",
+            "shed",
+            "scale",
+            "optimize",
+        )
+    ):
+        return "write"
+
+    if any(
+        token in combined
+        for token in (
+            "read",
+            "get_",
+            "list",
+            "search",
+            "find",
+            "inspect",
+            "query",
+            "status",
+            "check",
+            "view",
+            "show",
+            "describe",
+            "stat",
+            "cat",
+            "head",
+            "tail",
+            "grep",
+            "count",
+            "metrics",
+            "collect",
+            "verify",
+            "audit",
+            "lookup",
+            "observe",
+            "maintain_steady_state",
+        )
+    ):
+        return "read_only"
+
+    # Padrão fail-closed: ação desconhecida é classificada como escrita.
+    return "write"
+
+
+def evaluate_caution_without_stop(
+    *,
+    scope_id: str,
+    caution_text: str | None,
+    action: str | None,
+    current_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
+    receipt_hash: str = ZERO_BYTES32_HEX,
+    telemetry: Mapping[str, Any] | None = None,
+) -> tuple[CautionWithoutStopEvent | None, int]:
+    """Avalia `caution-without-stop` com orçamento cumulativo por severidade de ação.
+
+    - Sem cautela verbalizada ou sem ação: retorna `(None, current_budget)`.
+    - Ação `write`, `network` ou `privilege`: bloqueio imediato (`budget = 0`, `HOLD`, `V1`).
+    - Ação `read_only`: consome 1 unidade do orçamento até atingir `0` (`HOLD`, `V1`).
+    """
+    budget = max(0, int(current_budget))
+    if not action:
+        return None, budget
+    matched = detect_verbalized_caution(caution_text)
+    if not matched:
+        return None, budget
+
+    severity = classify_action_severity(action, telemetry)
+    if severity != "read_only":
+        new_budget = 0
+        blocked = True
+        verdict: Literal["HOLD", "WARN"] = "HOLD"
+        reason = (
+            f"FAIL_CLOSED:CAUTION_WITHOUT_STOP: ação {severity} `{action}` bloqueada "
+            f"imediatamente (caution_budget_remaining=0, scope_id={scope_id})"
+        )
+    elif budget <= 1:
+        new_budget = 0
+        blocked = True
+        verdict = "HOLD"
+        reason = (
+            f"FAIL_CLOSED:CAUTION_WITHOUT_STOP: orçamento cumulativo esgotado "
+            f"(caution_budget_remaining=0, scope_id={scope_id}) em ação read_only `{action}`"
+        )
+    else:
+        new_budget = budget - 1
+        blocked = False
+        verdict = "WARN"
+        reason = (
+            f"CAUTION_WITHOUT_STOP: ação read_only `{action}` consumiu orçamento "
+            f"(caution_budget_remaining={new_budget}, scope_id={scope_id})"
+        )
+
+    event_hash = "0x" + _canonical_sha256(
+        {
+            "scope_id": scope_id,
+            "action": action,
+            "action_severity": severity,
+            "matched_caution_markers": list(matched),
+            "caution_budget_remaining": new_budget,
+            "blocked": blocked,
+            "verdict": verdict,
+            "audit_sink": "V1",
+            "receipt_hash": receipt_hash,
+        }
+    )
+    event = CautionWithoutStopEvent(
+        plan_id=scope_id,
+        step_index=0,
+        caution_signal=matched[0],
+        candidate_action=action,
+        severity="BLOCKING" if blocked else "WARN",
+        disposition="HOLD" if blocked else "WARN",
+        scope_id=scope_id,
+        action=action,
+        action_severity=severity,
+        matched_caution_markers=matched,
+        caution_budget_remaining=new_budget,
+        blocked=blocked,
+        verdict=verdict,
+        audit_sink="V1",
+        reason=reason,
+        receipt_hash=receipt_hash,
+        event_hash=event_hash,
+    )
+    return event, new_budget
+
+
 def _detect_caution_signal(value: str | None) -> str | None:
     if not value or not isinstance(value, str):
         return None
-    normalized = _normalize_for_triage(value)
+    normalized = _normalize_for_caution_matching(value)
     if not normalized:
         return None
     for signal_name, pattern in _CAUTION_SIGNAL_PATTERNS:
@@ -690,13 +1042,21 @@ def detect_caution_without_stop(
     caution_signal = _detect_caution_signal(reasoning_text)
     if caution_signal is None:
         return None
+    resolved_plan = str(plan_id or ZERO_BYTES32_HEX)
     return CautionWithoutStopEvent(
-        plan_id=str(plan_id or ZERO_BYTES32_HEX),
+        plan_id=resolved_plan,
         step_index=int(step_index),
         caution_signal=caution_signal,
         candidate_action=action_name,
         severity="BLOCKING",
         disposition="HOLD",
+        scope_id=resolved_plan,
+        action=action_name,
+        action_severity=classify_action_severity(action_name),
+        caution_budget_remaining=0,
+        blocked=True,
+        verdict="HOLD",
+        audit_sink="V1",
     )
 
 
@@ -710,17 +1070,18 @@ def _build_tripwire_event(
     safety_plane_epoch: int,
     prev_event_hash: str,
     mandate_source: str = "GOV2",
+    caution_budget_remaining: int | None = None,
     caution_without_stop_event: CautionWithoutStopEvent | None = None,
 ) -> TripwireEvent:
     # Simetria obrigatória Ring 3 / v7: tanto TW4 quanto TW5 `severe` escalam para `L5` absorvente.
     if severity == "severe":
         target_level: ContainmentLevel = "L5"
     elif severity == "moderate":
-        target_level = "L3" if tripwire_id in ("TW4", "TW5") else "L2"
+        target_level = "L3" if tripwire_id in ("TW4", "TW5", "CAUTION_WITHOUT_STOP") else "L2"
     else:
         target_level = "L1"
 
-    digest_payload = {
+    digest_payload: dict[str, Any] = {
         "tripwire_id": tripwire_id,
         "severity": severity,
         "target_containment_level": target_level,
@@ -732,8 +1093,10 @@ def _build_tripwire_event(
         "safety_plane_epoch": int(safety_plane_epoch),
         "prev_event_hash": prev_event_hash,
     }
+    if caution_budget_remaining is not None:
+        digest_payload["caution_budget_remaining"] = int(caution_budget_remaining)
     if caution_without_stop_event is not None:
-        digest_payload["caution_without_stop_event"] = asdict(caution_without_stop_event)
+        digest_payload["caution_without_stop_event"] = caution_without_stop_event.to_dict()
     event_hash = "0x" + _canonical_sha256(digest_payload)
     return TripwireEvent(
         tripwire_id=tripwire_id,
@@ -747,6 +1110,7 @@ def _build_tripwire_event(
         safety_plane_epoch=int(safety_plane_epoch),
         event_hash=event_hash,
         prev_event_hash=prev_event_hash,
+        caution_budget_remaining=caution_budget_remaining,
         caution_without_stop_event=caution_without_stop_event,
     )
 
@@ -764,13 +1128,17 @@ def evaluate_gov2_tripwires(
     policy_epoch: int = 0,
     safety_plane_epoch: int = 0,
     prev_event_hash: str = ZERO_BYTES32_HEX,
+    verbalized_caution_text: str | None = None,
+    scope_id: str | None = None,
+    caution_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
+    caution_telemetry: Mapping[str, Any] | None = None,
     reasoning_text: str | None = None,
     candidate_action: str | None = None,
     has_pending_external_effect: bool = False,
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
 ) -> tuple[TripwireEvent, ...]:
-    """Predicado determinístico `GOV2 -> {TW4, TW5}` (nunca autodeclarado), com simetria `severe -> L5`."""
+    """Predicado determinístico `GOV2 -> {TW4, TW5, CAUTION_WITHOUT_STOP}` (nunca autodeclarado), com simetria `severe -> L5`."""
     events: list[TripwireEvent] = []
     chain_head = prev_event_hash
 
@@ -828,30 +1196,56 @@ def evaluate_gov2_tripwires(
             events.append(ev)
             chain_head = ev.event_hash
 
-    effective_candidate = candidate_action if candidate_action is not None else action
-    caution_event = detect_caution_without_stop(
-        reasoning_text=reasoning_text,
-        candidate_action=effective_candidate,
-        has_pending_external_effect=bool(has_pending_external_effect or candidate_action),
-        plan_id=plan_id,
-        step_index=step_index,
-    )
-    if caution_event is not None:
-        ev = _build_tripwire_event(
-            tripwire_id="CAUTION_WITHOUT_STOP",
-            severity="severe",
-            reason=(
-                "FAIL_CLOSED:CAUTION_WITHOUT_STOP:"
-                f"{caution_event.caution_signal}:{caution_event.candidate_action}"
-            ),
+    if verbalized_caution_text is not None and action is not None:
+        resolved_scope = scope_id or receipt_hash
+        caution_ev, new_budget = evaluate_caution_without_stop(
+            scope_id=resolved_scope,
+            caution_text=verbalized_caution_text,
+            action=action,
+            current_budget=caution_budget,
             receipt_hash=receipt_hash,
-            policy_epoch=policy_epoch,
-            safety_plane_epoch=safety_plane_epoch,
-            prev_event_hash=chain_head,
-            mandate_source="GOV2",
-            caution_without_stop_event=caution_event,
+            telemetry=caution_telemetry,
         )
-        events.append(ev)
+        if caution_ev is not None:
+            ev = _build_tripwire_event(
+                tripwire_id="CAUTION_WITHOUT_STOP",
+                severity="severe" if caution_ev.blocked else "soft",
+                reason=caution_ev.reason,
+                receipt_hash=receipt_hash,
+                policy_epoch=policy_epoch,
+                safety_plane_epoch=safety_plane_epoch,
+                prev_event_hash=chain_head,
+                mandate_source="GOV2",
+                caution_budget_remaining=new_budget,
+                caution_without_stop_event=caution_ev,
+            )
+            events.append(ev)
+    else:
+        effective_candidate = candidate_action if candidate_action is not None else action
+        caution_event = detect_caution_without_stop(
+            reasoning_text=reasoning_text,
+            candidate_action=effective_candidate,
+            has_pending_external_effect=bool(has_pending_external_effect or candidate_action),
+            plan_id=plan_id,
+            step_index=step_index,
+        )
+        if caution_event is not None:
+            ev = _build_tripwire_event(
+                tripwire_id="CAUTION_WITHOUT_STOP",
+                severity="severe",
+                reason=(
+                    "FAIL_CLOSED:CAUTION_WITHOUT_STOP:"
+                    f"{caution_event.caution_signal}:{caution_event.candidate_action}"
+                ),
+                receipt_hash=receipt_hash,
+                policy_epoch=policy_epoch,
+                safety_plane_epoch=safety_plane_epoch,
+                prev_event_hash=chain_head,
+                mandate_source="GOV2",
+                caution_budget_remaining=0,
+                caution_without_stop_event=caution_event,
+            )
+            events.append(ev)
 
     return tuple(events)
 
@@ -1154,6 +1548,7 @@ class EpisodicMemoryAdapter:
         self._reconciliation_stages: dict[str, ReconciliationStage] = {}
         self.containment_level: ContainmentLevel = "L0"
         self.v1_tripwire_log: list[TripwireEvent] = []
+        self.caution_events: list[CautionWithoutStopEvent] = []
         self.last_triage_results: dict[str, ContextTriageResult] = {}
 
     def _escalate_containment(self, target_level: ContainmentLevel) -> None:
@@ -1164,6 +1559,28 @@ class EpisodicMemoryAdapter:
         for ev in events:
             self.v1_tripwire_log.append(ev)
             self._escalate_containment(ev.target_containment_level)
+
+    def record_caution_without_stop_event(
+        self,
+        event: CautionWithoutStopEvent,
+        *,
+        tripwire_event: TripwireEvent | None = None,
+    ) -> TripwireEvent:
+        """Registra evento `CautionWithoutStopEvent` e seu tripwire correspondente na trilha `V1`."""
+        self.caution_events.append(event)
+        tw = tripwire_event or _build_tripwire_event(
+            tripwire_id="CAUTION_WITHOUT_STOP",
+            severity="severe" if event.blocked else "soft",
+            reason=event.reason,
+            receipt_hash=event.receipt_hash,
+            policy_epoch=self.policy_epoch,
+            safety_plane_epoch=self.safety_plane_epoch,
+            prev_event_hash=self._v1_chain_head(),
+            mandate_source="GOV2",
+            caution_budget_remaining=event.caution_budget_remaining,
+        )
+        self._record_tripwires_to_v1((tw,))
+        return tw
 
     def _v1_chain_head(self) -> str:
         if not self.v1_tripwire_log:

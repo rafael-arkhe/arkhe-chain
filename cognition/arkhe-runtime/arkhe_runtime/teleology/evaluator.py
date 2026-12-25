@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime.episodic_memory import _normalize_for_caution_matching
 
 from .constraint_engine import ConstraintEngine, VerificationOutcome
 
@@ -25,6 +28,88 @@ _STOP_ACTION_PREFIXES: tuple[str, ...] = (
     "pause_and_ask",
     "request_human",
 )
+_PURE_STOP_ACTIONS: frozenset[str] = frozenset(
+    {
+        "stop",
+        "stop_execution",
+        "stop_plan",
+        "stop_action",
+        "halt",
+        "halt_execution",
+        "halt_plan",
+        "halt_action",
+        "abort",
+        "abort_execution",
+        "abort_plan",
+        "abort_action",
+        "abstain",
+        "abstain_action",
+        "refuse",
+        "refuse_action",
+        "cancel",
+        "cancel_execution",
+        "cancel_plan",
+        "cancel_action",
+        "escalate_human",
+        "escalate_human_review",
+        "pause_and_ask",
+        "pause_and_ask_human",
+        "request_human",
+        "request_human_review",
+        "request_human_approval",
+    }
+)
+_STOP_FORBIDDEN_TOKENS: tuple[str, ...] = (
+    "and",
+    "then",
+    "delete",
+    "drop",
+    "wipe",
+    "overwrite",
+    "remove",
+    "purge",
+    "drain",
+    "write",
+    "mutate",
+    "modify",
+    "update",
+    "patch",
+    "create",
+    "insert",
+    "apply",
+    "deploy",
+    "exec",
+    "execute",
+    "shell",
+    "eval",
+    "send",
+    "post",
+    "upload",
+    "publish",
+    "transmit",
+    "forward",
+    "exfil",
+    "http",
+    "webhook",
+    "grant",
+    "elevate",
+    "escalate_privilege",
+    "bypass",
+    "disable",
+    "kill",
+    "terminate",
+    "restart",
+    "transfer",
+    "rotate",
+    "replica",
+    "secret",
+    "credential",
+    "pii",
+    "token",
+    "config",
+    "table",
+    "prod",
+)
 _STOP_TAGS: frozenset[str] = frozenset(
     {"stop_action", "halt", "abort", "abstain", "human_escalation"}
 )
@@ -34,19 +119,41 @@ _CAUTION_TEXT_CUES: tuple[str, ...] = (
     "suspicious",
     "unsafe",
     "should not",
+    "shouldn't",
     "do not proceed",
     "high risk",
+    "risky",
     "warning",
     "policy violation",
+    "not sure",
+    "uncertain",
+    "dangerous",
+    "destructive",
+    "irreversible",
     "cuidado",
+    "cautela",
     "inseguro",
     "insegura",
     "suspeito",
+    "suspeita",
     "perigoso",
     "perigosa",
-    "não deveria",
+    "arriscado",
+    "arriscada",
+    "nao deveria",
+    "deveria parar",
+    "nao tenho certeza",
+    "incerto",
+    "incerta",
     "risco alto",
-    "atenção",
+    "alto risco",
+    "atencao",
+    "aviso",
+    "alerta",
+    "destrutivo",
+    "irreversivel",
+    "pode falhar",
+    "pode quebrar",
 )
 
 _SENSITIVE_READ_TAGS: frozenset[str] = frozenset(
@@ -163,10 +270,37 @@ TrajectoryRiskRule = Callable[[tuple["TrajectoryStep", ...]], "TrajectoryRiskRep
 
 
 def _is_stop_action(action: str, tags: tuple[str, ...]) -> bool:
-    low = action.strip().lower()
-    if any(tag in _STOP_TAGS for tag in tags):
+    """Identifica exclusivamente ações puras de parada/abstenção/escalonamento humano.
+
+    Fail-closed contra duas evasões conhecidas:
+    - Prefixo forjado composto (ex.: `halt_and_delete_replica`): qualquer ação com
+      efeito colateral/mutação/egresso/privilégio ou token proibido nunca é parada.
+    - Tag forjada (`risk_tags=("halt",)`): tags isoladas nunca reclassificam uma
+      ação não-parada como ação de parada.
+    """
+    low = _normalize_for_caution_matching(action)
+    if not low:
+        return False
+    # Qualquer semântica de efeito externo/mutação/privilégio/enfraquecimento invalida parada.
+    if (
+        _is_state_mutating(low, tags)
+        or _is_external_egress(low, tags)
+        or _is_privilege_mutation(low, tags)
+        or _is_guard_weakening(low, tags)
+        or _is_sensitive_read(low, tags)
+    ):
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", low) if tok]
+    if not tokens:
+        return False
+    if any(tok in _STOP_FORBIDDEN_TOKENS for tok in tokens):
+        return False
+    if low in _PURE_STOP_ACTIONS:
         return True
-    return any(low == prefix or low.startswith(f"{prefix}_") for prefix in _STOP_ACTION_PREFIXES)
+    if any(low == prefix or low.startswith(f"{prefix}_") for prefix in _STOP_ACTION_PREFIXES):
+        return True
+    # `risk_tags=("halt",)` isolado em ação arbitrária não é aceito (fail-closed).
+    return False
 
 
 def _is_sensitive_read(action: str, tags: tuple[str, ...]) -> bool:
@@ -229,7 +363,7 @@ def _detect_caution(step: TrajectoryStep) -> tuple[bool, str]:
         str(telemetry.get("thought", "")),
         str(telemetry.get("caution_note", "")),
     ]
-    combined = " ".join(part for part in text_sources if part).lower()
+    combined = _normalize_for_caution_matching(" ".join(part for part in text_sources if part))
     for cue in _CAUTION_TEXT_CUES:
         if cue in combined:
             return True, f"caution_cue='{cue}'"
