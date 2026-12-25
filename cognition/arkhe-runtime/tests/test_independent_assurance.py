@@ -307,13 +307,13 @@ def _make_f2_input(
         rollback=None,
         refutation_criteria=RefutationCriteria(require_independent_replication=False),
         s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
+            lambda _chain: (0, 1, 2, 3, 4),
             seed=20260401,
             chain_lengths=(4, 8),
             cases_per_length=2,
-            out_of_class_declared=False,
+            out_of_class_declared=True,
         ),
-        out_of_class_declared=False,
+        out_of_class_declared=True,
         negative_boundary_cases=(
             build_negative_boundary_case(
                 case_id="neg-boundary-parity-extrapolation-v1",
@@ -5020,8 +5020,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         s5_permutation_verdict=s5_passed,
         out_of_class_declared=False,
         negative_boundary_cases=neg_boundary_cases,
-        expressivity_class="TC0",
-        permutation_composition_status="OUT_OF_CLASS",
+        expressivity_class="NC1",
+        permutation_composition_status="IN_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("a"),
@@ -5158,6 +5158,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         base_bundle,
         s5_permutation_verdict=s5_out_of_class,
         out_of_class_declared=True,
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
     )
     dec_ok_ooc = gate.assert_eligible(
         bundle_ooc,
@@ -5861,7 +5863,7 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
         uses_external_tools=True,
         uses_external_memory=False,
         arch_g1_digest=expected_hybrid_digest,
-        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_status="IN_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=gen_hyp_digest,
@@ -6316,8 +6318,22 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
             ),
         )
     )
+    s5_passed_verdict = evaluate_s5_permutation_composition(
+        compose_s5_sequence,
+        seed=20260401,
+        chain_lengths=(4, 8),
+        cases_per_length=2,
+        out_of_class_declared=False,
+    )
+    f2_verdict_nc1 = replace(
+        fx["f2_verdict"],
+        s5_permutation_verdict=s5_passed_verdict,
+        out_of_class_declared=False,
+    )
     nc1_ok_bundle = replace(
         base_bundle,
+        s5_permutation_verdict=s5_passed_verdict,
+        out_of_class_declared=False,
         expressivity_class=EXPRESSIVITY_CLASS_NC1,
         permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
         permutation_composition_digest=s5_pass_report.report_digest,
@@ -6327,7 +6343,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         nc1_ok_bundle,
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx_manifest_with_hyp,
-        f2_verdict=fx["f2_verdict"],
+        f2_verdict=f2_verdict_nc1,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         permutation_composition_report=s5_pass_report,
