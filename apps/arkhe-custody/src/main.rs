@@ -32,10 +32,36 @@ const MAX_REKOR_KMS_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Remote HTTP KMS signer adapter for Rekor `hashedrekord` entries (zero raw keys in env).
 struct HttpRekorKmsSigner {
-    endpoint: String,
+    endpoint: reqwest::Url,
     bearer_token: String,
     key_id: String,
     public_key_pem_b64: String,
+    client: reqwest::blocking::Client,
+}
+
+impl HttpRekorKmsSigner {
+    fn new(
+        endpoint: &str,
+        bearer_token: String,
+        key_id: String,
+        public_key_pem_b64: String,
+    ) -> Result<Self, arkhe_chain::ChainError> {
+        let validated_url = validate_custody_service_url(endpoint)
+            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(REKOR_KMS_CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
+        Ok(Self {
+            endpoint: validated_url,
+            bearer_token,
+            key_id,
+            public_key_pem_b64,
+            client,
+        })
+    }
 }
 
 fn read_blocking_body_bounded(
@@ -69,7 +95,7 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), arkhe_chain::ChainError> {
-        let validated_url = validate_custody_service_url(&self.endpoint)
+        let validated_url = validate_custody_service_url(self.endpoint.as_str())
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -338,12 +364,15 @@ async fn main() {
                     submitter = submitter.with_trusted_root_json(root_json);
                 }
             }
-            let signer = Arc::new(HttpRekorKmsSigner {
-                endpoint: kms_endpoint.clone(),
-                bearer_token: kms_token.clone(),
-                key_id: kms_key_id.clone(),
-                public_key_pem_b64: pub_pem_b64,
-            });
+            let signer = Arc::new(
+                HttpRekorKmsSigner::new(
+                    &kms_endpoint,
+                    kms_token.clone(),
+                    kms_key_id.clone(),
+                    pub_pem_b64,
+                )
+                .expect("Rekor KMS signer init"),
+            );
             Some(Arc::new(LiveRekorRail::new(submitter, signer)))
         }
         _ => None,
@@ -516,12 +545,13 @@ mod tests {
 
         let expected_trace_id = "fedcba9876543210fedcba9876543210";
         let expected_tracestate = "arkhe=rekor-kms";
-        let signer = HttpRekorKmsSigner {
-            endpoint: format!("http://{addr}/v1/sign"),
-            bearer_token: "rekor-kms-token".into(),
-            key_id: "rekor-key-1".into(),
-            public_key_pem_b64: "UEVN".into(),
-        };
+        let signer = HttpRekorKmsSigner::new(
+            &format!("http://{addr}/v1/sign"),
+            "rekor-kms-token".into(),
+            "rekor-key-1".into(),
+            "UEVN".into(),
+        )
+        .unwrap();
 
         tracing::subscriber::with_default(subscriber, || {
             let mut incoming = HashMap::new();
@@ -610,12 +640,13 @@ mod tests {
             }
         });
 
-        let redirect_signer = HttpRekorKmsSigner {
-            endpoint: format!("http://{redirect_addr}/v1/sign"),
-            bearer_token: "tok".into(),
-            key_id: "k1".into(),
-            public_key_pem_b64: "UEVN".into(),
-        };
+        let redirect_signer = HttpRekorKmsSigner::new(
+            &format!("http://{redirect_addr}/v1/sign"),
+            "tok".into(),
+            "k1".into(),
+            "UEVN".into(),
+        )
+        .unwrap();
         assert!(
             redirect_signer
                 .sign_hashedrekord_digest(&[0x11; 32])
@@ -647,12 +678,13 @@ mod tests {
             let _ = stream.write_all(resp.as_bytes());
         });
 
-        let oversized_signer = HttpRekorKmsSigner {
-            endpoint: format!("http://{oversized_addr}/v1/sign"),
-            bearer_token: "tok".into(),
-            key_id: "k1".into(),
-            public_key_pem_b64: "UEVN".into(),
-        };
+        let oversized_signer = HttpRekorKmsSigner::new(
+            &format!("http://{oversized_addr}/v1/sign"),
+            "tok".into(),
+            "k1".into(),
+            "UEVN".into(),
+        )
+        .unwrap();
         assert!(
             oversized_signer
                 .sign_hashedrekord_digest(&[0x22; 32])
