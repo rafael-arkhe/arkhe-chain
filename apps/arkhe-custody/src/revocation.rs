@@ -1527,4 +1527,123 @@ mod tests {
             .validate_addrs(vec!["93.184.216.34:443".parse().unwrap()])
             .is_ok());
     }
+
+    #[tokio::test]
+    async fn http_revocation_fetcher_rejects_loopback_dns_when_tests_flag_disabled() {
+        let root_seed = [0x91u8; 32];
+        let leaf_seed = [0x92u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let (root_cert_der, _) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed, &leaf_seed, not_before, not_after, None,
+        )
+        .unwrap();
+        let valid_crl = build_p256_crl_der(
+            &root_cert_der,
+            &root_seed,
+            gen_time - 60,
+            gen_time + 86_400,
+            &[],
+        )
+        .unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let crl_srv = valid_crl.clone();
+        let router = Router::new().route(
+            "/test.crl",
+            get(move || {
+                let counter = Arc::clone(&hits_srv);
+                let bytes = crl_srv.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let localhost_url = format!("http://localhost:{}/test.crl", addr.port());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            Some(&localhost_url),
+        )
+        .unwrap();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0x97u8; 32],
+            107,
+            gen_time,
+            &leaf_seed,
+            &[leaf_cert_der, root_cert_der],
+        )
+        .unwrap();
+
+        // 1. Em produção (allow_loopback_for_tests == false), o próprio reqwest::Client
+        //    deve bloquear a resolução DNS de `localhost` e de hosts de metadata.
+        let prod_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allowed_revocation_hosts(["localhost"]);
+
+        let direct_loopback_err = prod_fetcher
+            .client
+            .get(&localhost_url)
+            .send()
+            .await
+            .expect_err("dns_resolver deve rejeitar resolução DNS de localhost em produção");
+        assert!(
+            direct_loopback_err.is_connect() || direct_loopback_err.is_request(),
+            "erro inesperado ao bloquear DNS loopback: {direct_loopback_err:?}"
+        );
+
+        let metadata_err = prod_fetcher
+            .client
+            .get("http://metadata.google.internal/latest/meta-data/")
+            .send()
+            .await
+            .expect_err("dns_resolver deve rejeitar host de metadata em produção");
+        assert!(
+            metadata_err.is_connect() || metadata_err.is_request(),
+            "erro inesperado ao bloquear host de metadata: {metadata_err:?}"
+        );
+
+        let fetch_err = prod_fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("fetch_for_cms_token deve rejeitar CDP localhost em produção");
+        assert!(matches!(fetch_err, CustodyError::Revocation(_)));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição HTTP pode atingir loopback quando allow_loopback_for_tests == false"
+        );
+
+        // 2. Habilitar with_allow_loopback_for_tests(true) no fetcher já construído deve
+        //    refletir imediatamente no reqwest::Client ao reconstruir o SafeEgressResolver.
+        let test_fetcher = prod_fetcher.with_allow_loopback_for_tests(true);
+        let direct_resp =
+            test_fetcher.client.get(&localhost_url).send().await.expect(
+                "dns_resolver deve refletir with_allow_loopback_for_tests(true) imediatamente",
+            );
+        assert!(direct_resp.status().is_success());
+
+        let collateral = test_fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect("fetch_for_cms_token deve funcionar em localhost com flag de teste habilitada");
+        assert_eq!(collateral.crls_der_b64, vec![STANDARD.encode(&valid_crl)]);
+        assert_eq!(collateral.source_urls, vec![localhost_url]);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server_handle.abort();
+    }
 }

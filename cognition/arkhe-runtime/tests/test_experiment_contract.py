@@ -2410,6 +2410,78 @@ def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> No
         replace(valid_artifact, backend="simulated").to_canonical_dict()
     assert exc_sim.value.reason == "invalid_finetuning_backend"
 
+    # Extensão GEN-G1 e DATA-G1..G3 (EU AI Act Art. 53) em FineTuningDatasetManifestF1
+    from arkhe_runtime.experiment_contract import (
+        GeneralizationHypothesis,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-ft-curated-v1",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.0.0",
+        hash="8" * 64,
+        changelog=("v1.0.0: dataset curado de fine-tuning com filtro anti-contaminação F2/F6",),
+    )
+    valid_hypothesis = GeneralizationHypothesis(
+        hypothesis_id="gen-hyp-ft-f1-unit-v1",
+        experiment_id="arkhe-ft-f1-unit-v1",
+        architecture_family="transformer_decoder_only",
+        margin_bound=0.18,
+        norm_bound=12.5,
+        manifold_geometry="low_rank_lora_tangent_subspace",
+        manifold_intrinsic_dim=8,
+        min_grokking_eval_accuracy=0.85,
+        max_ood_degradation=0.10,
+        preregistered_at=1_745_000_000,
+    )
+    gpai_expected = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+
+    enriched_manifest = replace(
+        valid_manifest,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+        generalization_hypothesis=valid_hypothesis,
+    )
+    enriched_canonical = enriched_manifest.to_canonical_dict(require_gpai_data_provenance=True)
+    assert (
+        enriched_canonical["training_data_provenance_digest"]
+        == gpai_expected["training_data_provenance_digest"]
+    )
+    assert enriched_canonical["versioned_data_card_digest"] == gpai_expected["data_card_digest"]
+    assert (
+        enriched_canonical["generalization_hypothesis_digest"]
+        == valid_hypothesis.canonical_digest()
+    )
+    assert enriched_manifest.canonical_digest() != digest
+
+    # require_gpai_data_provenance=True bloqueia ausência de proveniência ou data card fail-closed
+    with pytest.raises(ExperimentContractError) as exc_missing_prov:
+        replace(
+            valid_manifest,
+            training_data_provenance=(),
+            versioned_data_card=valid_data_card,
+        ).to_canonical_dict(require_gpai_data_provenance=True)
+    assert exc_missing_prov.value.reason == "missing_training_data_provenance"
+
+    with pytest.raises(ExperimentContractError) as exc_missing_card:
+        replace(
+            valid_manifest,
+            training_data_provenance=valid_provenance,
+            versioned_data_card=None,
+        ).to_canonical_dict(require_gpai_data_provenance=True)
+    assert exc_missing_card.value.reason == "missing_versioned_data_card"
+
 
 def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_class_arch_g1() -> (
     None

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
+import { Eye, EyeOff, KeyRound } from 'lucide-react';
 import { api, formatUiError } from '@/lib/client';
 import {
   applyOptimisticTokenMint,
@@ -411,28 +411,16 @@ export function ApiTokensPanel() {
               </span>
             </div>
 
-            {listState.kind === 'loading' ? (
-              <p className="api-tokens-empty" role="status">
-                Carregando metadados de CallerTokens…
-              </p>
-            ) : listState.kind === 'error' ? (
-              <div className="api-tokens-error-state" role="alert">
-                <Notice error>{listState.errorMessage}</Notice>
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={tokensQuery.isFetching}
-                  onClick={() => void tokensQuery.refetch()}
-                >
-                  <RefreshCw size={15} aria-hidden="true" />
-                  Tentar novamente
-                </button>
-              </div>
-            ) : listState.kind === 'empty' ? (
-              <p className="api-tokens-empty">
-                Nenhum CallerToken emitido até o momento. Os metadados dos tokens emitidos aparecem aqui para revogação imediata via <code>POST /v1/auth/revoke</code>.
-              </p>
-            ) : (
+            <QueryPanelState
+              isPending={listState.kind === 'loading'}
+              isError={listState.kind === 'error'}
+              error={tokensQuery.error}
+              errorMessage={listState.errorMessage ?? undefined}
+              onRetry={() => void tokensQuery.refetch()}
+              retryDisabled={tokensQuery.isFetching}
+              isEmpty={listState.kind === 'empty'}
+              emptyMessage="Nenhum CallerToken emitido até o momento. Os metadados dos tokens emitidos aparecem aqui para revogação imediata via POST /v1/auth/revoke."
+            >
               <div className="nonce-table-wrap">
                 <table className="nonce-table">
                   <thead>
@@ -499,7 +487,7 @@ export function ApiTokensPanel() {
                   </tbody>
                 </table>
               </div>
-            )}
+            </QueryPanelState>
           </section>
         </div>
       </div>
