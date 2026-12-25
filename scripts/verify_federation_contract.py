@@ -100,6 +100,12 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     seen_nfc: set[str] = set()
     for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
         nfc_key = unicodedata.normalize("NFC", key)
         if key in result or nfc_key in seen_nfc:
             raise ValueError(
@@ -117,9 +123,19 @@ def loads_strict_json(
 ) -> Any:
     """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
 
-    Rejeita constantes não-finitas (`NaN`, `Infinity`, `-Infinity`) e chaves
-    duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
+    e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
     """
+    if not isinstance(raw_text, str):
+        raise ValueError(
+            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}"
+        )
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+        ) from exc
     return json.loads(
         raw_text,
         parse_constant=_reject_non_finite_json_constant,
@@ -136,8 +152,8 @@ def loads_strict_json_object(
 ) -> dict[str, Any]:
     """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
 
-    Rejeita `NaN`/`Infinity`, chaves duplicadas (inclusive colisões pós-NFC) e
-    payloads cuja raiz não seja um objeto JSON (`dict`).
+    Rejeita UTF-8 inválido, `NaN`/`Infinity`, chaves duplicadas (inclusive colisões
+    pós-NFC) e payloads cuja raiz não seja um objeto JSON (`dict`).
     """
     parsed = loads_strict_json(raw_text, parse_float=parse_float)
     if not isinstance(parsed, dict):
@@ -164,6 +180,12 @@ def canonicalize_nfc_jcs(value: Any) -> str:
             return str(int(value))
         return repr(value)
     if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: string com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
+            ) from exc
         return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(canonicalize_nfc_jcs(item) for item in value) + "]"
@@ -172,6 +194,12 @@ def canonicalize_nfc_jcs(value: Any) -> str:
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"Chave de objeto JCS deve ser str, obtido {type(k).__name__}")
+            try:
+                k.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: chave com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
+                ) from exc
             nk = unicodedata.normalize("NFC", k)
             if nk in normalized:
                 raise ValueError(f"FAIL_CLOSED: chave JSON duplicada após normalização NFC: {nk!r}")

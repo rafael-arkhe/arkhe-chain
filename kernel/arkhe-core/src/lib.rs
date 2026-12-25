@@ -2,6 +2,7 @@ pub mod agi_params_digest;
 pub mod custody;
 pub mod decision;
 pub mod digest;
+pub mod egress;
 pub mod error;
 pub mod evidence;
 pub mod expectation;
@@ -19,6 +20,7 @@ pub mod worker;
 pub mod workload_identity;
 
 pub use digest::Digest32;
+pub use egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
 pub use error::CoreCompatError;
 pub use photonic::{
     ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,

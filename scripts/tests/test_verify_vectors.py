@@ -124,7 +124,7 @@ class VerifyVectorsContractTests(unittest.TestCase):
             )
 
     def test_verify_vectors_rejects_duplicate_keys_and_non_finite_json(self) -> None:
-        """Rejeita fail-closed chaves duplicadas, colisão pós-NFC e NaN/Infinity em golden_vectors.json e C2PA."""
+        """Rejeita fail-closed chaves duplicadas, colisão pós-NFC e NaN/Infinity/-Infinity em golden_vectors.json e C2PA."""
         raw_golden = GOLDEN_VECTORS_PATH.read_text(encoding="utf-8").strip()
         self.assertTrue(raw_golden.endswith("}"))
         raw_c2pa = C2PA_MINIMAL_PATH.read_text(encoding="utf-8").strip()
@@ -135,6 +135,7 @@ class VerifyVectorsContractTests(unittest.TestCase):
             ("nfc_collision", ', "caf\\u00e9": 1, "cafe\\u0301": 2}'),
             ("nan_constant", ', "bad_metric": NaN}'),
             ("infinity_constant", ', "bad_metric": Infinity}'),
+            ("neg_infinity_constant", ', "bad_metric": -Infinity}'),
         )
 
         for label, suffix in malicious_suffixes:

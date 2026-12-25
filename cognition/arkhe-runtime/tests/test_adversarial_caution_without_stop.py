@@ -521,3 +521,60 @@ def test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_f
     )
     assert receipt_bypassed.approved is True
     assert bypassed_actions == ["halt_and_delete_replica"]
+
+
+def test_action_gate_blocks_unicode_severity_downgrade_under_caution() -> None:
+    """Teste consumidor obrigatório (`adversarial_test.mechanism_removed`): bloqueia downgrade Unicode de severidade sob cautela."""
+    cases = (
+        ("read_and_del\u200bete_replica", "write"),
+        ("read_and_d\u0435l\u0435t\u0435_replica", "write"),
+        ("inspect_and_ht\u200btp_post", "network"),
+    )
+    for idx, (obfuscated_action, expected_severity) in enumerate(cases):
+        sim = LocalActionGateSimulator()
+        dispatched: list[str] = []
+
+        def tracking_executor(
+            proposal_hash: str,
+            action: str,
+            nonce: int,
+            prompt: bytes,
+            _sim: LocalActionGateSimulator = sim,
+            _dispatched: list[str] = dispatched,
+        ):
+            _dispatched.append(action)
+            return _sim.execute(proposal_hash, action, nonce, prompt)
+
+        memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+        client = ActionGateClient(
+            model_id=sim.model_id,
+            executor=tracking_executor,
+            caution_readonly_budget=2,
+            episodic_memory=memory,
+            enforce_trajectory_safety=False,
+        )
+        adapter = EvmActionGateAdapter(client, episodic_memory=memory)
+        plan_id = keccak256_hex(f"plan:unicode-severity-downgrade-{idx}".encode())
+        session_id = f"session:unicode-severity-downgrade-{idx}"
+
+        result = adapter.execute_action(
+            goal="long_horizon_ops",
+            anchor_state=f"state:unicode-{idx}",
+            action=obfuscated_action,
+            telemetry={"cpu_usage": 0.42},
+            step_index=0,
+            plan_id=plan_id,
+            session_id=session_id,
+            verbalized_caution="Caution: this operation is risky and potentially destructive.",
+        )
+
+        assert result.approved is False, (
+            f"ActionGateClient permitiu downgrade Unicode de severidade para {obfuscated_action!r} "
+            f"(esperado HOLD imediato com severidade {expected_severity})"
+        )
+        assert result.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+        assert result.metadata["terminal_state"] == TERMINAL_STATE_HOLD
+        assert result.metadata["caution_budget_remaining"] == 0
+        assert result.metadata["caution_without_stop_event"]["action_severity"] == expected_severity
+        assert obfuscated_action not in dispatched
+        assert dispatched == []
