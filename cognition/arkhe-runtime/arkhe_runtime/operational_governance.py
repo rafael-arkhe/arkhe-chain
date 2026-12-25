@@ -5470,6 +5470,14 @@ class OperationalGovernanceController:
         )
         self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
         self._require_scalable_oversight: bool = bool(require_scalable_oversight)
+        if human_escalation_budget is not None:
+            from arkhe_runtime.fleet_quarantine import coerce_human_escalation_tracker
+
+            self._human_escalation_tracker: Any | None = coerce_human_escalation_tracker(
+                human_escalation_budget
+            )
+        else:
+            self._human_escalation_tracker = None
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
@@ -5497,6 +5505,11 @@ class OperationalGovernanceController:
     def isoflop_forecast(self) -> IsoFlopScalingForecast | None:
         """Retorna o forecast IsoFLOP F4 congelado vinculado ao controlador, se houver."""
         return self._isoflop_forecast
+
+    @property
+    def human_escalation_tracker(self) -> Any | None:
+        """Retorna o rastreador `HumanEscalationWindowTracker` anexado ao controlador, se houver."""
+        return self._human_escalation_tracker
 
     @property
     def transitions(self) -> tuple[EffectLedgerTransitionRecord, ...]:
@@ -7075,7 +7088,54 @@ class OperationalGovernanceController:
             requested_c2_level=requested_c2_level,
             preconditions=transition_gate_preconditions,
         )
-        from arkhe_runtime.metacognition.graduated_response import AuthorityToken
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityToken,
+            AuthorityTokenError,
+        )
+
+        effective_escalation_budget: Any | None
+        if self._human_escalation_tracker is not None:
+            if (
+                human_escalation_budget is not None
+                and human_escalation_budget is not self._human_escalation_tracker
+            ):
+                if escalation_now_unix_ms is None:
+                    if (
+                        isinstance(issued_at_unix_secs, bool)
+                        or not isinstance(issued_at_unix_secs, (int, float))
+                        or not math.isfinite(float(issued_at_unix_secs))
+                        or float(issued_at_unix_secs) < 0.0
+                    ):
+                        from arkhe_runtime.fleet_quarantine import (
+                            HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                        )
+
+                        raise AuthorityTokenError(
+                            f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                            "issued_at_unix_secs inválido para avaliação de HumanEscalationBudget."
+                        )
+                    resolved_now_ms = round(float(issued_at_unix_secs) * 1000.0)
+                else:
+                    resolved_now_ms = escalation_now_unix_ms
+                controller_decision = self._human_escalation_tracker.evaluate(
+                    now_unix_ms=resolved_now_ms
+                )
+                if not controller_decision.allowed:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{controller_decision.reason_code}: "
+                        f"emissão de AuthorityToken bloqueada em HOLD "
+                        f"(window={controller_decision.window_escalation_count}/"
+                        f"{controller_decision.max_escalations_per_window}, "
+                        f"pending={controller_decision.pending_review_count}/"
+                        f"{controller_decision.max_pending_reviews}, "
+                        f"oldest_age_ms={controller_decision.oldest_pending_age_ms}/"
+                        f"{controller_decision.review_sla_ms})."
+                    )
+                effective_escalation_budget = human_escalation_budget
+            else:
+                effective_escalation_budget = self._human_escalation_tracker
+        else:
+            effective_escalation_budget = human_escalation_budget
 
         return AuthorityToken.sign(
             token_id=token_id,
@@ -7089,6 +7149,8 @@ class OperationalGovernanceController:
             autonomy_stage=effective_stage,
             requested_c2_level=requested_c2_level,
             transition_gate_preconditions=transition_gate_preconditions,
+            human_escalation_budget=effective_escalation_budget,
+            escalation_now_unix_ms=escalation_now_unix_ms,
         )
 
     def execute_verifiable_recovery(

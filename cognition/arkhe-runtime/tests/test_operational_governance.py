@@ -4489,12 +4489,27 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
         return replace(tok, signature_hex=priv_key.sign(tok.signing_bytes()).hex())
 
     for bad_const_tok, expected_err in (
-        (replace(non_shadow_tok, constitution_sha256=None), "authority_token_missing_transition_binding"),
-        (replace(non_shadow_tok, constitution_sha256="not-a-sha256"), "authority_token_invalid_transition_binding"),
+        (
+            replace(non_shadow_tok, constitution_sha256=None),
+            "authority_token_missing_transition_binding",
+        ),
+        (
+            replace(non_shadow_tok, constitution_sha256="not-a-sha256"),
+            "authority_token_invalid_transition_binding",
+        ),
         (replace(non_shadow_tok, phi_c_verdict=None), "authority_token_missing_transition_binding"),
-        (replace(non_shadow_tok, phi_c_verdict="Fail"), "authority_token_invalid_transition_binding"),
-        (replace(non_shadow_tok, phi_c_verdict="Inconclusive"), "authority_token_invalid_transition_binding"),
-        (replace(non_shadow_tok, phi_c_verdict="pass"), "authority_token_invalid_transition_binding"),
+        (
+            replace(non_shadow_tok, phi_c_verdict="Fail"),
+            "authority_token_invalid_transition_binding",
+        ),
+        (
+            replace(non_shadow_tok, phi_c_verdict="Inconclusive"),
+            "authority_token_invalid_transition_binding",
+        ),
+        (
+            replace(non_shadow_tok, phi_c_verdict="pass"),
+            "authority_token_invalid_transition_binding",
+        ),
     ):
         forged = _resign(bad_const_tok)
         with pytest.raises(AuthorityTokenError, match=expected_err):
@@ -4539,7 +4554,7 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
 
     budget = HumanEscalationBudget(
         max_escalations_per_window=1,
-        window_ms=60_000,
+        window_duration_ms=60_000,
         max_pending_reviews=1,
         review_sla_ms=10_000,
     )
@@ -4571,14 +4586,14 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
 
     # Esgota o orçamento anexado -> emissão bloqueada em HOLD (mesmo tentando passar orçamento novo).
     tracker.record_escalation(
-        escalation_id="esc-1",
-        timestamp_unix_ms=101_000,
+        "esc-1",
         scope="asi1.actuate",
+        now_unix_ms=101_000,
     )
     tracker.record_escalation(
-        escalation_id="esc-2",
-        timestamp_unix_ms=102_000,
+        "esc-2",
         scope="asi1.actuate",
+        now_unix_ms=102_000,
     )
     with pytest.raises(
         AuthorityTokenError,
@@ -4601,7 +4616,7 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
 
     fresh_budget = HumanEscalationBudget(
         max_escalations_per_window=5,
-        window_ms=60_000,
+        window_duration_ms=60_000,
         max_pending_reviews=5,
         review_sla_ms=10_000,
     )
@@ -4645,4 +4660,3 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
             human_escalation_budget=tracker,
             escalation_now_unix_ms=103_000,
         )
-
