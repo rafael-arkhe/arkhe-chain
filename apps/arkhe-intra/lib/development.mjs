@@ -59,6 +59,7 @@ export function catalog() {
     test: 'cargo test --locked --offline -p ' + id,
   }; });
 }
+export const DEVELOPMENT_SCHEMA_KEY = 'development-v1';
 function table() { db().exec('CREATE TABLE IF NOT EXISTS development_runs(id TEXT PRIMARY KEY,value TEXT NOT NULL)'); }
 function save(run) { table(); db().prepare('INSERT INTO development_runs(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(run.id, JSON.stringify(run)); }
 export function getRun(id) { table(); const row = db().prepare('SELECT value FROM development_runs WHERE id=?').get(id); demand(row, 404, 'Execução não encontrada.'); return JSON.parse(row.value); }

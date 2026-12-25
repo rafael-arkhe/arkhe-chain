@@ -6,6 +6,8 @@ import { contentBytes } from './crypto.mjs';
 import { demand, readDocument } from './documents.mjs';
 import { db, transaction, appendEvent } from './store.mjs';
 
+export const NATIVE_DRAFTS_SCHEMA_KEY = 'native-drafts-v1';
+
 function table() {
   db().exec(`CREATE TABLE IF NOT EXISTS native_document_drafts(
     document_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,

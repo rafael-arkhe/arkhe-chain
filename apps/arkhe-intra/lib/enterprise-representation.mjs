@@ -14,6 +14,7 @@ import {
 } from './custody-client.mjs';
 
 const SUPPORTED_KINDS = new Set(['ECnpj', 'PowerOfAttorney']);
+export const ENTERPRISE_REPRESENTATION_SCHEMA_KEY = 'enterprise-representation-v1';
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 
 export const representationPolicy = () => {

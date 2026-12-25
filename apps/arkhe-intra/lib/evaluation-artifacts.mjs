@@ -5,6 +5,17 @@ import { db } from './store.mjs';
 import { demand } from './documents.mjs';
 import { hash, canonical, preregisteredManifestVersion, validatePreregisteredManifest, ComputeCostSummary, COMPUTE_COST_NOT_INFORMED, f3CycleBudgetPolicy } from './evaluation-core.mjs';
 const directory=join(local,'evaluation-artifacts');
+export const EVALUATION_ARTIFACTS_SCHEMA_KEY = 'evaluation-artifacts-v1';
+export const EVALUATION_REQUIRED_INDEXES = Object.freeze({
+  cyclesByStudy: 'evaluation_cycles_study_id',
+  historyByStudySeq: 'evaluation_history_study_id_seq',
+});
+export const AUXILIARY_SCHEMA_KEYS = Object.freeze({
+  enterpriseRepresentation: 'enterprise-representation-v1',
+  nativeDrafts: 'native-drafts-v1',
+  development: 'development-v1',
+  preview: 'preview-v1',
+});
 export function evaluationTables() {
   db().exec(`CREATE TABLE IF NOT EXISTS evaluation_artifacts(id TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS no_artifact_update BEFORE UPDATE ON evaluation_artifacts BEGIN SELECT RAISE(ABORT,'immutable artifact'); END;

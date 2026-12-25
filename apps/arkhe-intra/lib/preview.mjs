@@ -15,6 +15,7 @@ function load(path){const bytes=readFileSync(path);demand(bytes.length<=262144,4
 export function cockpitBinding(run){
   return digest(Buffer.concat([Buffer.from('AKG:PREVIEW:COCKPIT:v1\0'),Buffer.from(JSON.stringify({runId:run.id,actorId:run.actorId,moduleId:run.moduleId,baselineDigest:run.baselineDigest,proposalDigest:run.proposalDigest,evidenceDigest:run.evidenceDigest,image:run.image}))]));
 }
+export const PREVIEW_SCHEMA_KEY = 'preview-v1';
 function table(){db().exec('CREATE TABLE IF NOT EXISTS development_preview_links(run_id TEXT PRIMARY KEY,operation_id TEXT NOT NULL)');}
 // Dependency injection is for tests only; production paths are operator-controlled.
 export function createPreviewBridge({configuration,runFor,execute,linkFor,saveLink}){
