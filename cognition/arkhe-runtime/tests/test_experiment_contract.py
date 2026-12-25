@@ -2303,11 +2303,13 @@ def test_mup_and_isoflop_contracts_separate_numeric_tolerance_from_exact_digest(
 
 
 def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> None:
-    """Valida invariantes fail-closed de FineTuningDatasetManifestF1 e FineTuningAdapterArtifact."""
+    """Valida invariantes fail-closed de FineTuningDatasetManifestF1 (incluindo DATA-G1..G3) e FineTuningAdapterArtifact."""
     from arkhe_runtime.experiment_contract import (
         FineTuningAdapterArtifact,
         FineTuningDatasetManifestF1,
         FineTuningMethod,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
     )
 
     valid_filter = ContaminationFilterSpec(
@@ -2315,6 +2317,21 @@ def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> No
         ngram_size=5,
         blocked_ngrams_index_sha256="1" * 64,
         max_overlap_ratio=0.0,
+    )
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="arkhe-curated-ft-corpus-v1",
+            license="Apache-2.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.0.0",
+        hash="a" * 64,
+        changelog=("1.0.0: dataset de pós-treino filtrado contra F2/F6 e PII",),
     )
     valid_manifest = FineTuningDatasetManifestF1(
         dataset_id="arkhe-ft-f1-unit-v1",
@@ -2326,9 +2343,34 @@ def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> No
         eval_contamination_rate_pct=0.0,
         contaminated_eval_items=0,
         eval_suites_checked=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
     )
+    canonical = valid_manifest.to_canonical_dict()
+    assert len(canonical["training_data_provenance_digest"]) == 64
+    assert len(canonical["versioned_data_card_digest"]) == 64
     digest = valid_manifest.canonical_digest()
     assert len(digest) == 64
+
+    # DATA-G1/G2: ausência de TrainingDataProvenanceRecord falha fechado
+    with pytest.raises(ExperimentContractError) as exc_no_prov:
+        replace(valid_manifest, training_data_provenance=()).to_canonical_dict()
+    assert exc_no_prov.value.reason == "missing_training_data_provenance"
+
+    # DATA-G2: contaminação sinalizada falha fechado
+    with pytest.raises(ExperimentContractError) as exc_dirty_prov:
+        replace(
+            valid_manifest,
+            training_data_provenance=(
+                replace(valid_provenance[0], contamination_flags=("f6_overlap",)),
+            ),
+        ).to_canonical_dict()
+    assert exc_dirty_prov.value.reason == "gpai_training_data_contamination_flagged"
+
+    # DATA-G3: ausência de VersionedDataCard falha fechado
+    with pytest.raises(ExperimentContractError) as exc_no_card:
+        replace(valid_manifest, versioned_data_card=None).to_canonical_dict()
+    assert exc_no_card.value.reason == "missing_versioned_data_card"
 
     # Contaminação > 0% falha fechado
     with pytest.raises(ExperimentContractError) as exc_contam:

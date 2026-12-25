@@ -8150,3 +8150,144 @@ def test_foundry_p2_growth_certificate_and_contract_in_pretraining_promotion_gat
     assert dec_mismatch.eligible is False
     assert dec_mismatch.status is AssuranceGateStatus.FAILED
     assert REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH in dec_mismatch.reasons
+
+
+def test_finetuning_promotion_gate_enforces_data_g1_g3_fail_closed() -> None:
+    """Teste consumidor obrigatório (DATA-G1..G3): assert_finetuning_eligible exige proveniência GPAI e VersionedDataCard sem exigir GEN-G1..G3."""
+    from arkhe_runtime.experiment_contract import (
+        ContaminationFilterSpec,
+        FineTuningDatasetManifestF1,
+        FineTuningMethod,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+    from arkhe_runtime.independent_assurance import (
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+        REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH,
+        REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH,
+        FineTuningPromotionBundle,
+        PretrainingPromotionError,
+        PretrainingPromotionGate,
+    )
+
+    valid_filter = ContaminationFilterSpec(
+        eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+        ngram_size=5,
+        blocked_ngrams_index_sha256=_hex64("1"),
+        max_overlap_ratio=0.0,
+    )
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="arkhe-sft-curated-v1",
+            license="Apache-2.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("a"),
+        changelog=("1.0.0: dataset SFT auditado conforme EU AI Act Art. 53",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+
+    f1_manifest = FineTuningDatasetManifestF1(
+        dataset_id="arkhe-ft-data-g1-g3-v1",
+        method=FineTuningMethod.QLORA,
+        dataset_sha256=_hex64("a"),
+        tokenizer_digest=_hex64("b"),
+        sample_count=32,
+        contamination_filter=valid_filter,
+        eval_contamination_rate_pct=0.0,
+        contaminated_eval_items=0,
+        eval_suites_checked=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+    )
+    f1_digest = f1_manifest.canonical_digest()
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    valid_bundle = FineTuningPromotionBundle(
+        method=FineTuningMethod.QLORA,
+        base_model_id="arkhe-base-1b",
+        base_model_digest=_hex64("c"),
+        tokenizer_digest=_hex64("b"),
+        f1_dataset_digest=f1_digest,
+        adapter_sha256=_hex64("d"),
+        f2_independent_eval_digest=_hex64("e"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        external_replication_count=1,
+        ood_metrics={"ood_score": 0.88, "retention_score": 0.98, "ece": 0.02},
+        eval_contamination_rate_pct=0.0,
+        global_agi_validated=False,
+        algorithm_card_digest=_hex64("3"),
+        algorithm_id="A22",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("4"),
+        generalization_hypothesis_digest=None,
+        generalization_gate_passed=False,
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+
+    # 1. Ausência de digests DATA-G1..G3 no bundle -> rejeitado fail-closed
+    dec_missing = gate.evaluate_finetuning(
+        replace(
+            valid_bundle,
+            training_data_provenance_digest=None,
+            versioned_data_card_digest=None,
+        ),
+        f1_finetune_dataset_manifest=f1_manifest,
+        now=NOW,
+    )
+    assert dec_missing.eligible is False
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_missing.reasons
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_missing.reasons
+
+    # 2. Digests divergentes contra o manifesto F1 -> rejeitado fail-closed
+    dec_mismatch = gate.evaluate_finetuning(
+        replace(
+            valid_bundle,
+            training_data_provenance_digest=_hex64("f"),
+            versioned_data_card_digest=_hex64("f"),
+        ),
+        f1_finetune_dataset_manifest=f1_manifest,
+        now=NOW,
+    )
+    assert dec_mismatch.eligible is False
+    assert REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH in dec_mismatch.reasons
+    assert REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH in dec_mismatch.reasons
+
+    # 3. Manifesto F1 sem proveniência ou sem VersionedDataCard -> rejeitado fail-closed
+    with pytest.raises(PretrainingPromotionError) as exc_no_prov:
+        gate.assert_finetuning_eligible(
+            valid_bundle,
+            f1_finetune_dataset_manifest=replace(f1_manifest, training_data_provenance=()),
+            now=NOW,
+        )
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in exc_no_prov.value.reasons
+
+    with pytest.raises(PretrainingPromotionError) as exc_no_card:
+        gate.assert_finetuning_eligible(
+            valid_bundle,
+            f1_finetune_dataset_manifest=replace(f1_manifest, versioned_data_card=None),
+            now=NOW,
+        )
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in exc_no_card.value.reasons
+
+    # 4. Controle positivo: DATA-G1..G3 íntegro e GEN-G1..G3 adiado (None/False) -> aprovado
+    dec_ok = gate.assert_finetuning_eligible(
+        valid_bundle,
+        f1_finetune_dataset_manifest=f1_manifest,
+        expected_training_data_provenance_digest=expected_prov_digest,
+        expected_versioned_data_card_digest=expected_card_digest,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.global_agi_validated is False

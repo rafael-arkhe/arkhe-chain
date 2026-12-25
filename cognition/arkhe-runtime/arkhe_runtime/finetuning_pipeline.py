@@ -66,9 +66,12 @@ from arkhe_runtime.experiment_contract import (
     FineTuningAdapterArtifact,
     FineTuningDatasetManifestF1,
     FineTuningMethod,
+    TrainingDataProvenanceRecord,
+    VersionedDataCard,
     jcs_canonical_bytes,
     sha256_jcs_canonical,
     validate_finetuning_dataset_contamination,
+    validate_gpai_training_data_provenance,
 )
 from arkhe_runtime.independent_assurance import (
     ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS,
@@ -925,6 +928,8 @@ class RayFineTuningPipeline:
             )
 
         f1_contamination_rate: float | None = None
+        f1_training_data_provenance_digest: str | None = None
+        f1_versioned_data_card_digest: str | None = None
         if f1_finetune_dataset_manifest is not None:
             if not isinstance(f1_finetune_dataset_manifest, FineTuningDatasetManifestF1):
                 raise FineTuningPipelineError(
@@ -959,6 +964,10 @@ class RayFineTuningPipeline:
                     reason="f1_dataset_manifest_mismatch",
                 )
             f1_contamination_rate = float(f1_canonical["eval_contamination_rate_pct"])
+            f1_training_data_provenance_digest = str(
+                f1_canonical["training_data_provenance_digest"]
+            )
+            f1_versioned_data_card_digest = str(f1_canonical["versioned_data_card_digest"])
 
         tasks = [
             _FineTuningShardTask(
@@ -1177,6 +1186,8 @@ class RayFineTuningPipeline:
             s5_permutation_verdict=ood_evidence.s5_permutation_verdict,
             out_of_class_declared=bool(ood_evidence.out_of_class_declared),
             negative_boundary_cases=tuple(ood_evidence.negative_boundary_cases),
+            training_data_provenance_digest=f1_training_data_provenance_digest,
+            versioned_data_card_digest=f1_versioned_data_card_digest,
         )
         signed_bundle = sign_finetuning_promotion_bundle(
             unsigned_bundle,
@@ -1769,8 +1780,10 @@ def build_f1_finetuning_dataset_manifest(
     tokenizer_digest: str,
     eval_texts_by_suite: Mapping[str, Sequence[str]],
     ngram_size: int = 5,
+    training_data_provenance: Sequence[TrainingDataProvenanceRecord] = (),
+    versioned_data_card: VersionedDataCard | None = None,
 ) -> FineTuningDatasetManifestF1:
-    """Constrói e verifica o `FineTuningDatasetManifestF1` bloqueando contaminação > 0% contra F2/F6."""
+    """Constrói e verifica o `FineTuningDatasetManifestF1` bloqueando contaminação > 0% contra F2/F6 e exigindo DATA-G1..G3."""
     if not isinstance(samples, Sequence) or len(samples) == 0:
         raise ExperimentContractError(
             "Dataset de fine-tuning não pode estar vazio.",
@@ -1802,6 +1815,12 @@ def build_f1_finetuning_dataset_manifest(
         max_overlap_ratio=0.0,
     )
 
+    prov_value: Any = (
+        tuple(training_data_provenance)
+        if not isinstance(training_data_provenance, (str, bytes))
+        and isinstance(training_data_provenance, Sequence)
+        else training_data_provenance
+    )
     manifest = FineTuningDatasetManifestF1(
         dataset_id=dataset_id,
         method=method,
@@ -1812,6 +1831,8 @@ def build_f1_finetuning_dataset_manifest(
         eval_contamination_rate_pct=0.0,
         contaminated_eval_items=0,
         eval_suites_checked=excluded_suites,
+        training_data_provenance=prov_value,
+        versioned_data_card=versioned_data_card,
     )
 
     finetuning_texts: list[str] = []
@@ -2012,8 +2033,22 @@ def build_finetuning_promotion_bundle(
     algorithm_card_digest: str | None = None,
     derived_epistemic_state: str | None = None,
     epistemic_derivation_digest: str | None = None,
+    training_data_provenance_digest: str | None = None,
+    versioned_data_card_digest: str | None = None,
 ) -> FineTuningPromotionBundle:
     """Constrói `FineTuningPromotionBundle` canônico pronto para assinatura e submissão ao `PretrainingModelRegistry`."""
+    resolved_prov_digest = training_data_provenance_digest
+    resolved_data_card_digest = versioned_data_card_digest
+    if resolved_prov_digest is None or resolved_data_card_digest is None:
+        gpai_summary = validate_gpai_training_data_provenance(
+            run_result.dataset_manifest.training_data_provenance,
+            run_result.dataset_manifest.versioned_data_card,
+        )
+        if resolved_prov_digest is None:
+            resolved_prov_digest = str(gpai_summary["training_data_provenance_digest"])
+        if resolved_data_card_digest is None:
+            resolved_data_card_digest = str(gpai_summary["data_card_digest"])
+
     (
         resolved_algo_id,
         resolved_card_digest,
@@ -2058,6 +2093,8 @@ def build_finetuning_promotion_bundle(
         algorithm_id=resolved_algo_id,
         derived_epistemic_state=resolved_epistemic_state,
         epistemic_derivation_digest=resolved_derivation_digest,
+        training_data_provenance_digest=resolved_prov_digest,
+        versioned_data_card_digest=resolved_data_card_digest,
     )
 
 
