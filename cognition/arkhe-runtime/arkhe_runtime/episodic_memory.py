@@ -1008,7 +1008,16 @@ def classify_action_severity(
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
-    Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
+    Contrato fail-closed de severidade Unicode/ASCII:
+    1. Aplica normalização adversarial Unicode (remoção de invisíveis/`Cf`/`Cc`, `NFKC`,
+       dobramento de homóglifos UTS #39 e remoção de marcas combinantes `Mn`) sobre o
+       identificador da ação e os campos de severidade da telemetria (`operation`, `method`,
+       `mode`, `action_category`, `url`) antes da classificação.
+    2. Regra estrutural fail-closed: nenhum identificador contendo caracteres não-ASCII,
+       categorias `Cf`/`Cc`/`Mn` ou mistura de scripts pode ser rebaixado para `read_only`
+       — em caso de dúvida, a severidade mínima retorna `write` (disparando `HOLD` imediato
+       sob cautela verbalizada).
+    3. Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
     parts = [str(action or "").lower()]
     if telemetry is not None:
