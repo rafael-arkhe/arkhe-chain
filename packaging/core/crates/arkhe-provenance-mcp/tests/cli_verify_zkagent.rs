@@ -13,9 +13,13 @@ use arkhe_flow::{
 };
 use arkhe_provenance_mcp::{
     canonical_receipt_payload_digest, Fips204Context, MmrProofRef, ReceiptEnvelope, ZkAgentBundle,
-    ZKAGENT_BUNDLE_SCHEMA,
+    ZKAGENT_BUNDLE_SCHEMA, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
 };
+use arkhe_verify_core::afir::{AfirV2Receipt, AFIR_RECEIPT_VERSION, AFIR_V2_FIPS204_CONTEXT};
 use arkhe_verify_core::mmr::{InclusionProof, Mmr};
+use arkhe_verify_core::zkagent::{
+    encode_zkagent_bytes, AgentExecutionMetadata, AgentIoCommitments, SnarkScheme, ZkAgentPackager,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -434,18 +438,146 @@ fn cli_verify_zkagent_verifies_pqc_envelope_and_rejects_tampered_receipt() {
 }
 
 #[test]
-fn cli_verify_zkagent_rejects_canonical_zkagent_v1_wire_and_directs_to_verify_core() {
+fn cli_verify_zkagent_dispatches_canonical_wire_fixture_via_verify_core() {
+    assert_eq!(ZKAGENT_ENVELOPE_SCHEMA, "arkhe-zkagent/v1");
     assert_eq!(ZKAGENT_BUNDLE_SCHEMA, "arkhe-zkagent-bundle/v1");
-    assert_ne!(ZKAGENT_BUNDLE_SCHEMA, "arkhe-zkagent/v1");
 
-    let fx = build_fixture("reject-canonical-v1");
+    let fx = build_fixture("canonical-wire-fixture");
+    let golden_json =
+        include_str!("../../../../../python/arkhe-attestation/tests/fixtures/zkagent_wire_v1.json")
+            .trim();
+    let mut golden_wire = ZKAGENT_MAGIC.to_vec();
+    golden_wire.extend_from_slice(golden_json.as_bytes());
+    let wire_path = fx.dir.join("golden_wire_v1.zkagent");
+    std::fs::write(&wire_path, &golden_wire).expect("gravar fixture canônico wire");
 
-    // 1. Pacote ZkAgentBundle declarando o schema colidente "arkhe-zkagent/v1" -> FAIL_CLOSED.
-    let mut legacy_schema_bundle = fx.bundle.clone();
-    legacy_schema_bundle.schema = "arkhe-zkagent/v1".to_string();
-    let legacy_bundle_path = fx.dir.join("legacy-schema.zkagent");
-    write_json(&legacy_bundle_path, &legacy_schema_bundle)
-        .expect("gravar .zkagent com schema arkhe-zkagent/v1");
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&wire_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+
+    assert_eq!(
+        code, 1,
+        "fixture wire sintético deve falhar fechado em AFiR/MMR/SNARK: {verdict}"
+    );
+    assert_eq!(verdict["kind"], "zkagent-wire");
+    assert_eq!(verdict["receipt_id"], hex::encode([0x77u8; 32]));
+    assert_eq!(verdict["components"]["zkagent_schema"], "PASS");
+    assert_eq!(verdict["components"]["purpose"], "PASS");
+    assert_eq!(verdict["components"]["zkagent_statement"], "PASS");
+    assert_eq!(verdict["components"]["afir_signature"], "FAIL");
+    assert_eq!(verdict["components"]["mmr"], "FAIL");
+    assert_eq!(verdict["components"]["snark"], "FAIL");
+    assert_eq!(verdict["overall"], "FAIL");
+}
+
+#[test]
+fn cli_verify_zkagent_verifies_signed_canonical_wire_afir_and_mmr_with_fail_closed_snark() {
+    let fx = build_fixture("signed-canonical-wire");
+    let (mldsa_pk, mldsa_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x65u8; 32]);
+
+    let mut afir_receipt = AfirV2Receipt {
+        version: AFIR_RECEIPT_VERSION,
+        session_id: "sess-cli-wire-001".to_string(),
+        sequence_number: 1,
+        timestamp: 1_800_000_123,
+        nonce: [0x5Au8; 16],
+        model_weights_cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+            .to_string(),
+        input_digest: [0x33u8; 32],
+        output_digest: [0x44u8; 32],
+        inference_root: [0x99u8; 32],
+        signer_public_key: mldsa_pk.to_bytes().to_vec(),
+        signature: Vec::new(),
+    };
+    let signing_payload = afir_receipt
+        .compute_signing_payload()
+        .expect("payload de assinatura AFiR v2");
+    afir_receipt.signature = mldsa_sk
+        .sign_deterministic(&signing_payload, AFIR_V2_FIPS204_CONTEXT)
+        .expect("assinar AFiR v2 em ML-DSA-65")
+        .to_vec();
+
+    let metadata = AgentExecutionMetadata {
+        agent_id: "arkhe.agent.canonical-wire".to_string(),
+        session_id: afir_receipt.session_id.clone(),
+        sequence_number: afir_receipt.sequence_number,
+        model_weights_cid: afir_receipt.model_weights_cid.clone(),
+        executed_at_unix_secs: afir_receipt.timestamp,
+        policy_digest: [0x11u8; 32],
+        trace_digest: [0x22u8; 32],
+    };
+    let io_commitments = AgentIoCommitments {
+        input_digest: afir_receipt.input_digest,
+        output_digest: afir_receipt.output_digest,
+        state_before_digest: [0x55u8; 32],
+        state_after_digest: [0x66u8; 32],
+    };
+    let mut mmr = Mmr::new();
+    mmr.append([0x10u8; 32]);
+    let pkg = ZkAgentPackager::package_with_mmr(
+        metadata,
+        io_commitments,
+        afir_receipt,
+        &mut mmr,
+        SnarkScheme::Bn254Groth16,
+        "vk:bn254:groth16:agent-exec:v1".to_string(),
+        [0xAAu8; 32],
+        vec![0xDE, 0xAD, 0xBE, 0xEF],
+    )
+    .expect("empacotar ZkAgentPackage canônico");
+
+    let wire_bytes = encode_zkagent_bytes(&pkg).expect("codificar wire canônico");
+    let wire_path = fx.dir.join("signed_wire.zkagent");
+    let mmr_root_hex = hex::encode(pkg.afir_mmr.mmr_root);
+    let proof_path = fx.dir.join("signed_wire_mmr_proof.json");
+    std::fs::write(&wire_path, &wire_bytes).expect("gravar wire assinado");
+    write_json(&proof_path, &pkg.afir_mmr.mmr_inclusion_proof).expect("gravar prova MMR");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&wire_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+        "--expect-mmr-root",
+        &mmr_root_hex,
+        "--mmr-proof",
+        path_str(&proof_path),
+    ]);
+
+    assert_eq!(
+        code, 1,
+        "sem backend SNARK configurado, o veredito deve permanecer fail-closed: {verdict}"
+    );
+    assert_eq!(verdict["kind"], "zkagent-wire");
+    assert_eq!(verdict["receipt_id"], hex::encode(pkg.afir_mmr.receipt_id));
+    assert_eq!(verdict["components"]["zkagent_schema"], "PASS");
+    assert_eq!(verdict["components"]["purpose"], "PASS");
+    assert_eq!(verdict["components"]["zkagent_statement"], "PASS");
+    assert_eq!(verdict["components"]["afir_signature"], "PASS");
+    assert_eq!(verdict["components"]["mmr"], "PASS");
+    assert_eq!(verdict["components"]["snark"], "FAIL");
+    assert_eq!(verdict["overall"], "FAIL");
+}
+
+#[test]
+fn cli_verify_zkagent_rejects_mixed_schema_payloads_fail_closed() {
+    let fx = build_fixture("mixed-schemas");
+    let golden_json =
+        include_str!("../../../../../python/arkhe-attestation/tests/fixtures/zkagent_wire_v1.json")
+            .trim();
+
+    // 1. Bundle interno (7 chaves) declarando o schema colidente antigo `"arkhe-zkagent/v1"` (JSON puro).
+    let mut legacy_bundle = fx.bundle.clone();
+    legacy_bundle.schema = ZKAGENT_ENVELOPE_SCHEMA.to_string();
+    let legacy_bundle_path = fx.dir.join("bundle_with_wire_schema.json");
+    write_json(&legacy_bundle_path, &legacy_bundle).expect("gravar bundle com schema colidente");
 
     let (code, verdict, _) = run_verify_zkagent(&[
         "--bundle",
@@ -454,89 +586,130 @@ fn cli_verify_zkagent_rejects_canonical_zkagent_v1_wire_and_directs_to_verify_co
         path_str(&fx.trust_path),
         "--expect-purpose",
         GATE0_PURPOSE,
-        "--subject",
-        path_str(&fx.subject_path),
-        "--policy",
-        path_str(&fx.policy_path),
     ]);
     assert_eq!(
         code, 1,
-        "schema arkhe-zkagent/v1 deve ser rejeitado em verify-zkagent: {verdict}"
+        "bundle interno com schema wire deve falhar: {verdict}"
     );
     assert_eq!(verdict["overall"], "FAIL");
     assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
-    let notes = verdict["notes"]
-        .as_array()
-        .expect("verdict.notes deve ser array")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        notes.contains("arkhe-zkagent/v1")
-            && notes.contains("arkhe-verify-core")
-            && notes.contains(ZKAGENT_BUNDLE_SCHEMA),
-        "notas devem direcionar explicitamente a arkhe-verify-core: {notes}"
-    );
 
-    // 2. Wire JSON canônico de 6 chaves ("arkhe-zkagent/v1") -> erro explícito direcionando a arkhe-verify-core.
-    let canonical_wire_json = br#"{"schema":"arkhe-zkagent/v1","version":1,"metadata":{"agent_id":"agent-01"},"io_commitments":{},"afir_mmr":{},"snark":{}}"#;
-    let canonical_json_path = fx.dir.join("canonical-wire.zkagent");
-    std::fs::write(&canonical_json_path, canonical_wire_json)
-        .expect("gravar wire JSON canônico arkhe-zkagent/v1");
+    // 2. Bundle interno (7 chaves) enquadrado com o prefixo mágico `ARKHE:ZKAGENT:v1`.
+    let mut magic_bundle = ZKAGENT_MAGIC.to_vec();
+    magic_bundle.extend_from_slice(&serde_json::to_vec(&legacy_bundle).expect("serializar bundle"));
+    let magic_bundle_path = fx.dir.join("magic_with_bundle_fields.zkagent");
+    std::fs::write(&magic_bundle_path, &magic_bundle).expect("gravar bundle com magic");
 
-    let bin = env!("CARGO_BIN_EXE_arkhe-provenance-mcp");
-    let json_output = Command::new(bin)
-        .arg("verify-zkagent")
-        .args([
-            "--bundle",
-            path_str(&canonical_json_path),
-            "--trust",
-            path_str(&fx.trust_path),
-            "--expect-purpose",
-            GATE0_PURPOSE,
-        ])
-        .output()
-        .expect("executar verify-zkagent com wire JSON canônico");
-    assert!(
-        !json_output.status.success(),
-        "wire JSON canônico arkhe-zkagent/v1 não pode passar"
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&magic_bundle_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "bundle interno enquadrado com magic wire deve falhar: {verdict}"
     );
-    let json_stderr = String::from_utf8_lossy(&json_output.stderr);
-    assert!(
-        json_stderr.contains("arkhe-zkagent/v1")
-            && json_stderr.contains("arkhe-verify-core")
-            && json_stderr.contains(ZKAGENT_BUNDLE_SCHEMA),
-        "stderr deve direcionar explicitamente a arkhe-verify-core: {json_stderr}"
-    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
 
-    // 3. Wire binário canônico com prefixo mágico ARKHE:ZKAGENT:v1 -> erro explícito direcionando a arkhe-verify-core.
-    let mut framed_wire = b"ARKHE:ZKAGENT:v1".to_vec();
-    framed_wire.extend_from_slice(canonical_wire_json);
-    let framed_wire_path = fx.dir.join("canonical-framed.zkagent");
-    std::fs::write(&framed_wire_path, &framed_wire).expect("gravar wire binário ARKHE:ZKAGENT:v1");
+    // 3. Payload wire canônico (6 chaves) com `"schema": "arkhe-zkagent-bundle/v1"` em JSON puro.
+    let mut wire_as_bundle: Value =
+        serde_json::from_str(golden_json).expect("parse golden wire JSON");
+    wire_as_bundle["schema"] = Value::String(ZKAGENT_BUNDLE_SCHEMA.to_string());
+    let wire_as_bundle_path = fx.dir.join("wire_with_bundle_schema.json");
+    std::fs::write(
+        &wire_as_bundle_path,
+        serde_json::to_vec(&wire_as_bundle).expect("serializar wire com schema de bundle"),
+    )
+    .expect("gravar wire com schema de bundle");
 
-    let framed_output = Command::new(bin)
-        .arg("verify-zkagent")
-        .args([
-            "--bundle",
-            path_str(&framed_wire_path),
-            "--trust",
-            path_str(&fx.trust_path),
-            "--expect-purpose",
-            GATE0_PURPOSE,
-        ])
-        .output()
-        .expect("executar verify-zkagent com wire binário ARKHE:ZKAGENT:v1");
-    assert!(
-        !framed_output.status.success(),
-        "wire binário ARKHE:ZKAGENT:v1 não pode passar"
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&wire_as_bundle_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "payload wire com schema de bundle interno deve falhar: {verdict}"
     );
-    let framed_stderr = String::from_utf8_lossy(&framed_output.stderr);
-    assert!(
-        framed_stderr.contains("arkhe-zkagent/v1")
-            && framed_stderr.contains("arkhe-verify-core")
-            && framed_stderr.contains(ZKAGENT_BUNDLE_SCHEMA),
-        "stderr deve direcionar explicitamente a arkhe-verify-core: {framed_stderr}"
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+
+    // 4. Payload wire canônico (6 chaves) com prefixo mágico mas `"schema": "arkhe-zkagent-bundle/v1"`.
+    let mut magic_wire_wrong_schema = ZKAGENT_MAGIC.to_vec();
+    magic_wire_wrong_schema
+        .extend_from_slice(&serde_json::to_vec(&wire_as_bundle).expect("serializar"));
+    let magic_wire_wrong_schema_path = fx.dir.join("magic_wire_bundle_schema.zkagent");
+    std::fs::write(&magic_wire_wrong_schema_path, &magic_wire_wrong_schema)
+        .expect("gravar wire com magic e schema de bundle");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&magic_wire_wrong_schema_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "wire com magic e schema de bundle deve falhar: {verdict}"
     );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+
+    // 5. Payload wire canônico com campo extra de `ZkAgentBundle` injetado (`mmr_root_hex`).
+    let mut wire_with_extra: Value =
+        serde_json::from_str(golden_json).expect("parse golden wire JSON");
+    wire_with_extra
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert(
+            "mmr_root_hex".to_string(),
+            Value::String(fx.mmr_root_hex.clone()),
+        );
+    let mut magic_wire_extra = ZKAGENT_MAGIC.to_vec();
+    magic_wire_extra.extend_from_slice(&serde_json::to_vec(&wire_with_extra).expect("serializar"));
+    let magic_wire_extra_path = fx.dir.join("wire_with_bundle_extra_field.zkagent");
+    std::fs::write(&magic_wire_extra_path, &magic_wire_extra).expect("gravar wire com campo extra");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&magic_wire_extra_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "wire com campo extra de bundle deve ser rejeitado por deny_unknown_fields: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+
+    // 6. Fixture wire canônico em JSON puro sem prefixo mágico `ARKHE:ZKAGENT:v1`.
+    let unframed_wire_path = fx.dir.join("unframed_wire_v1.json");
+    std::fs::write(&unframed_wire_path, golden_json).expect("gravar wire sem magic");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&unframed_wire_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "wire arkhe-zkagent/v1 sem prefixo mágico ARKHE:ZKAGENT:v1 deve falhar fechado: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
 }
