@@ -43,6 +43,8 @@ export {
   exportCspTelemetry7d,
   extractCspViolations,
   normalizeCspAppScope,
+  redactCspSample,
+  sanitizeCspUri,
   validateCspTelemetry7dArtifact,
 } from "./csp-report-handler.js";
 export type {

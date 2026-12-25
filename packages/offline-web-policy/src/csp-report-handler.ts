@@ -24,8 +24,13 @@ const DAY_MS = 86_400_000;
 const SQLITE_RETENTION_DAYS = 30;
 const SQLITE_TELEMETRY_SOURCE = "csp_report_sqlite";
 
+interface SqliteStatementRunResult {
+  readonly changes?: number | bigint;
+  readonly lastInsertRowid?: number | bigint;
+}
+
 interface SqliteStatementLike {
-  run(...params: unknown[]): unknown;
+  run(...params: unknown[]): SqliteStatementRunResult | undefined;
   get(...params: unknown[]): Record<string, unknown> | undefined;
   all(...params: unknown[]): Record<string, unknown>[];
 }
@@ -54,6 +59,114 @@ const BROWSER_QUIRK_URI_PATTERN =
 
 const SCRIPT_OR_TRUSTED_TYPES_DIRECTIVE_PATTERN =
   /^(?:require-trusted-types-for|trusted-types|script-src|script-src-elem|script-src-attr)\b/i;
+
+const HTTP_LIKE_SCHEME_PATTERN = /^(?:https?|wss?|ftp):\/\//i;
+const URI_CREDENTIALS_PATTERN = /(:\/\/)[^/@\s]+@/g;
+
+const JWT_TOKEN_PATTERN =
+  /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const LABELED_TOKEN_PATTERN =
+  /\b(access_token|id_token|refresh_token|api_key|apikey|secret_key|token)\s*([:=])\s*["']?[A-Za-z0-9._~+/=-]{6,}["']?/gi;
+const EMAIL_PATTERN =
+  /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/g;
+const CNPJ_FORMATTED_PATTERN = /\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g;
+const CNPJ_LABELED_PATTERN = /\b(cnpj\s*[:=]\s*["']?)\d{14}(["']?)/gi;
+const CPF_FORMATTED_PATTERN = /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g;
+const CPF_LABELED_PATTERN = /\b(cpf\s*[:=]\s*["']?)\d{11}(["']?)/gi;
+const PHONE_BR_HYPHEN_PATTERN =
+  /(?:\+55\s?)?(?:\(\d{2}\)|\b\d{2})\s?9?\d{4}-\d{4}\b/g;
+const PHONE_BR_INTL_PATTERN =
+  /\+55\s?\(?\d{2}\)?\s?9?\d{4}[\s-]?\d{4}\b/g;
+
+function assertPositiveFiniteNumber(value: unknown, fieldName: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new RangeError(
+      `FAIL_CLOSED: ${fieldName} deve ser um número finito positivo (> 0); recebido ${String(value)}.`,
+    );
+  }
+  return value;
+}
+
+function redactPiiPatterns(text: string): string {
+  return text
+    .replace(JWT_TOKEN_PATTERN, "[REDACTED_JWT]")
+    .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED_TOKEN]")
+    .replace(LABELED_TOKEN_PATTERN, "$1$2[REDACTED_TOKEN]")
+    .replace(EMAIL_PATTERN, "[REDACTED_EMAIL]")
+    .replace(CNPJ_FORMATTED_PATTERN, "[REDACTED_CNPJ]")
+    .replace(CNPJ_LABELED_PATTERN, "$1[REDACTED_CNPJ]$2")
+    .replace(CPF_FORMATTED_PATTERN, "[REDACTED_CPF]")
+    .replace(CPF_LABELED_PATTERN, "$1[REDACTED_CPF]$2")
+    .replace(PHONE_BR_HYPHEN_PATTERN, "[REDACTED_PHONE]")
+    .replace(PHONE_BR_INTL_PATTERN, "[REDACTED_PHONE]");
+}
+
+/**
+ * Sanitiza URIs de relatórios CSP em modo LGPD determinístico (`UTF-8 -> NFC`):
+ * remove `?query`, `#fragment`, credenciais `user:pass@` e redige padrões de PII/tokens
+ * em caminhos e esquemas não-HTTP antes de logar ou persistir.
+ */
+export function sanitizeCspUri(
+  value: unknown,
+  maxLength: number = MAX_URI_FIELD_CHARS,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+  const normalized = value.replace(/\0/g, "").normalize("NFC").trim();
+  if (!normalized) {
+    return "";
+  }
+
+  let sanitized = normalized;
+  if (HTTP_LIKE_SCHEME_PATTERN.test(normalized)) {
+    try {
+      const parsed = new URL(normalized);
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = "";
+      parsed.hash = "";
+      sanitized = parsed.href;
+    } catch {
+      const withoutHash = normalized.split("#", 1)[0] ?? "";
+      const withoutQuery = withoutHash.split("?", 1)[0] ?? "";
+      sanitized = withoutQuery.replace(URI_CREDENTIALS_PATTERN, "$1");
+    }
+  } else {
+    const withoutHash = normalized.split("#", 1)[0] ?? "";
+    const withoutQuery = withoutHash.split("?", 1)[0] ?? "";
+    sanitized = withoutQuery.replace(URI_CREDENTIALS_PATTERN, "$1");
+  }
+
+  const redacted = redactPiiPatterns(sanitized).normalize("NFC").trim();
+  if (redacted.length <= maxLength) {
+    return redacted;
+  }
+  return redacted.slice(0, maxLength);
+}
+
+/**
+ * Redige padrões de PII/tokens (e-mail, CPF, CNPJ, telefone BR, JWT/Bearer) em `script_sample`
+ * em modo determinístico (`UTF-8 -> NFC`) antes de truncar, logar ou persistir.
+ */
+export function redactCspSample(
+  value: unknown,
+  maxLength: number = MAX_SAMPLE_FIELD_CHARS,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+  const normalized = value.replace(/\0/g, "").normalize("NFC").trim();
+  if (!normalized) {
+    return "";
+  }
+  const redacted = redactPiiPatterns(normalized).normalize("NFC").trim();
+  if (redacted.length <= maxLength) {
+    return redacted;
+  }
+  return redacted.slice(0, maxLength);
+}
 
 type NodeRequestWithOptionalBody = IncomingMessage & {
   body?: unknown;
@@ -410,7 +523,7 @@ function buildCanonicalViolation(
   source: Record<string, unknown>,
   fallbackDocumentUri = "",
 ): CanonicalCspViolation | null {
-  const documentUri = canonicalizeCspField(
+  const documentUri = sanitizeCspUri(
     source["document-uri"] ?? source["documentURL"] ?? fallbackDocumentUri,
     MAX_URI_FIELD_CHARS,
   );
@@ -421,15 +534,15 @@ function buildCanonicalViolation(
       source["violatedDirective"],
     MAX_URI_FIELD_CHARS,
   ).toLowerCase();
-  const blockedUri = canonicalizeCspField(
+  const blockedUri = sanitizeCspUri(
     source["blocked-uri"] ?? source["blockedURL"],
     MAX_URI_FIELD_CHARS,
   );
-  const scriptSample = canonicalizeCspField(
+  const scriptSample = redactCspSample(
     source["script-sample"] ?? source["sample"],
     MAX_SAMPLE_FIELD_CHARS,
   );
-  const sourceFile = canonicalizeCspField(
+  const sourceFile = sanitizeCspUri(
     source["source-file"] ?? source["sourceFile"],
     MAX_URI_FIELD_CHARS,
   );
@@ -721,7 +834,16 @@ export function createSqliteCspReportStore(
 ): CspReportStore {
   const normalizedScope = normalizeCspAppScope(appScope);
   const resolvedPath = normalizeStorePath(storePath);
-  const maxDedupEntries = options.maxDedupEntries ?? DEFAULT_MAX_DEDUP_ENTRIES;
+  const maxDedupEntries = assertPositiveFiniteNumber(
+    options.maxDedupEntries ?? DEFAULT_MAX_DEDUP_ENTRIES,
+    "maxDedupEntries",
+  );
+  const retentionMs = Math.trunc(
+    assertPositiveFiniteNumber(
+      options.retentionMs ?? SQLITE_RETENTION_DAYS * DAY_MS,
+      "retentionMs",
+    ),
+  );
 
   let db: SqliteDatabaseLike | null = null;
 
@@ -784,12 +906,28 @@ export function createSqliteCspReportStore(
           `FAIL_CLOSED: spoofing de appScope rejeitado no store (esperado "${normalizedScope}", recebido "${recordScope}").`,
         );
       }
-      if (!Number.isFinite(nowMs) || nowMs < 0) {
-        throw new RangeError(
-          "FAIL_CLOSED: timestamp inválido em recordIfNotDuplicate.",
-        );
-      }
-      const ts = Math.trunc(nowMs);
+      const validNowMs = assertPositiveFiniteNumber(nowMs, "nowMs");
+      const validDedupWindowMs = assertPositiveFiniteNumber(
+        dedupWindowMs,
+        "dedupWindowMs",
+      );
+      const ts = Math.trunc(validNowMs);
+      const sanitizedDocumentUri = sanitizeCspUri(
+        record.violation.documentUri,
+        MAX_URI_FIELD_CHARS,
+      );
+      const sanitizedBlockedUri = sanitizeCspUri(
+        record.violation.blockedUri,
+        MAX_URI_FIELD_CHARS,
+      );
+      const sanitizedScriptSample = redactCspSample(
+        record.violation.scriptSample,
+        MAX_SAMPLE_FIELD_CHARS,
+      );
+      const sanitizedSourceFile = sanitizeCspUri(
+        record.violation.sourceFile,
+        MAX_URI_FIELD_CHARS,
+      );
       const instance = ensureDb();
       instance.exec("BEGIN IMMEDIATE");
       try {
@@ -815,7 +953,7 @@ export function createSqliteCspReportStore(
 
         if (
           existing !== undefined &&
-          ts - Number(existing["last_seen_ms"]) < dedupWindowMs
+          ts - Number(existing["last_seen_ms"]) < validDedupWindowMs
         ) {
           instance.exec("COMMIT");
           return false;
@@ -852,11 +990,11 @@ export function createSqliteCspReportStore(
             record.category,
             record.receivedAt,
             ts,
-            record.violation.documentUri,
+            sanitizedDocumentUri,
             record.violation.violatedDirective,
-            record.violation.blockedUri,
-            record.violation.scriptSample,
-            record.violation.sourceFile,
+            sanitizedBlockedUri,
+            sanitizedScriptSample,
+            sanitizedSourceFile,
             record.violation.disposition,
           );
 
@@ -871,10 +1009,10 @@ export function createSqliteCspReportStore(
               `DELETE FROM csp_report_dedup
                WHERE app_scope = ? AND last_seen_ms <= ?`,
             )
-            .run(normalizedScope, ts - dedupWindowMs);
+            .run(normalizedScope, ts - validDedupWindowMs);
         }
 
-        const retentionCutoff = ts - SQLITE_RETENTION_DAYS * DAY_MS;
+        const retentionCutoff = ts - retentionMs;
         if (retentionCutoff > 0) {
           instance
             .prepare(
@@ -919,12 +1057,10 @@ export function createSqliteCspReportStore(
         );
       }
 
-      const nowMs = exportOptions.now ?? Date.now();
-      if (!Number.isFinite(nowMs) || nowMs < 0) {
-        throw new RangeError(
-          "FAIL_CLOSED: timestamp now inválido em exportTelemetry7d.",
-        );
-      }
+      const nowMs = assertPositiveFiniteNumber(
+        exportOptions.now ?? Date.now(),
+        "now",
+      );
 
       const instance = ensureDb();
       const windowStartMs = nowMs - targetWindowDays * DAY_MS;
@@ -982,8 +1118,48 @@ export function createSqliteCspReportStore(
       return artifact;
     },
 
-    purgeExpired(_nowMs?: number): CspPurgeReceipt {
-      throw new Error("FAIL_CLOSED: purgeExpired ainda não implementado.");
+    purgeExpired(nowMs?: number): CspPurgeReceipt {
+      const validNowMs = assertPositiveFiniteNumber(
+        nowMs ?? Date.now(),
+        "nowMs",
+      );
+      const ts = Math.trunc(validNowMs);
+      const cutoffMs = Math.max(0, ts - retentionMs);
+      const instance = ensureDb();
+      instance.exec("BEGIN IMMEDIATE");
+      try {
+        const eventsResult = instance
+          .prepare(
+            `DELETE FROM csp_report_events
+             WHERE app_scope = ? AND received_at_ms < ?`,
+          )
+          .run(normalizedScope, cutoffMs);
+        const dedupResult = instance
+          .prepare(
+            `DELETE FROM csp_report_dedup
+             WHERE app_scope = ? AND last_seen_ms < ?`,
+          )
+          .run(normalizedScope, cutoffMs);
+        instance.exec("COMMIT");
+
+        const receipt: CspPurgeReceipt = {
+          app_scope: normalizedScope,
+          cutoff_ms: cutoffMs,
+          deleted_dedup: Number(dedupResult?.changes ?? 0),
+          deleted_events: Number(eventsResult?.changes ?? 0),
+          purged_at_ms: ts,
+          retention_ms: retentionMs,
+          schema: `${normalizedScope}/${CSP_PURGE_RECEIPT_SCHEMA_SUFFIX}`,
+        };
+        return JSON.parse(canonicalizeJcs(receipt)) as CspPurgeReceipt;
+      } catch (error) {
+        try {
+          instance.exec("ROLLBACK");
+        } catch {
+          // Ignora falha secundária de rollback.
+        }
+        throw error;
+      }
     },
 
     close(): void {
@@ -1040,9 +1216,18 @@ export function createCspReportHandler(
   options: CspReportHandlerOptions,
 ): CspReportRequestHandler {
   const appScope = normalizeCspAppScope(options.appScope);
-  const maxBytes = options.maxBytes ?? MAX_CSP_REPORT_BYTES;
-  const dedupWindowMs = options.dedupWindowMs ?? DEDUP_WINDOW_MS;
-  const maxDedupEntries = options.maxDedupEntries ?? DEFAULT_MAX_DEDUP_ENTRIES;
+  const maxBytes = assertPositiveFiniteNumber(
+    options.maxBytes ?? MAX_CSP_REPORT_BYTES,
+    "maxBytes",
+  );
+  const dedupWindowMs = assertPositiveFiniteNumber(
+    options.dedupWindowMs ?? DEDUP_WINDOW_MS,
+    "dedupWindowMs",
+  );
+  const maxDedupEntries = assertPositiveFiniteNumber(
+    options.maxDedupEntries ?? DEFAULT_MAX_DEDUP_ENTRIES,
+    "maxDedupEntries",
+  );
   const now = options.now ?? (() => Date.now());
 
   let activeStore: CspReportStore | null = null;
@@ -1150,7 +1335,7 @@ export function createCspReportHandler(
     }
 
     const violations = extractCspViolations(parsed);
-    const nowMs = now();
+    const nowMs = assertPositiveFiniteNumber(now(), "nowMs");
     const receivedAt = new Date(nowMs).toISOString();
 
     for (const violation of violations) {

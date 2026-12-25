@@ -373,10 +373,11 @@ test('POST /api/csp-report persiste em SQLite 7d entre reinícios, exporta telem
 
   const legitimateBody = JSON.stringify({
     'csp-report': {
-      'document-uri': 'http://127.0.0.1:3000/',
+      'document-uri':
+        'http://operador:segredo@127.0.0.1:3000/?email=usuario@corp.br&cpf=123.456.789-01&token=secret_tok_99#secao',
       'violated-directive': "require-trusted-types-for 'script'",
       'blocked-uri': 'trusted-types-sink',
-      'script-sample': 'el.innerHTML = payload',
+      'script-sample': 'el.innerHTML = payload /* usuario@corp.br 123.456.789-01 */',
     },
   });
   const extensionBody = JSON.stringify([
@@ -483,6 +484,25 @@ test('POST /api/csp-report persiste em SQLite 7d entre reinícios, exporta telem
       canonicalizeJcs(telemetry),
       '{"app_scope":"preflight","eligible_for_enforce":false,"schema":"preflight/trusted-types-telemetry-7d/v1","sources_independent":["csp_report_sqlite"],"violations_legitimate":1,"window_days":0}',
     );
+
+    const {DatabaseSync} = await import('node:sqlite');
+    const sqliteDb = new DatabaseSync(dbPath);
+    try {
+      const persistedRows = sqliteDb
+        .prepare(
+          'SELECT document_uri, script_sample FROM csp_report_events WHERE app_scope = ? AND category = ?',
+        )
+        .all('preflight', 'legitimate') as Array<{document_uri: string; script_sample: string}>;
+      assert.equal(persistedRows.length, 1);
+      assert.equal(persistedRows[0].document_uri, 'http://127.0.0.1:3000/');
+      assert.doesNotMatch(
+        JSON.stringify(persistedRows[0]),
+        /operador:segredo|email=|cpf=|token=|#secao|usuario@corp\.br|123\.456\.789-01/,
+        'Relatórios CSP persistidos em SQLite devem chegar já redigidos (LGPD)',
+      );
+    } finally {
+      sqliteDb.close();
+    }
   } finally {
     rmSync(tempDir, {recursive: true, force: true});
   }
