@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NoReturn
 
 from arkhe_runtime.aaca_algorithm_card import (
     CANONICAL_FAMILY_BY_ALGORITHM,
@@ -418,9 +418,12 @@ def _index_and_validate_execution_receipts(
 def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, ...]:
     """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed (F0.1).
 
-    Contrato F0.1: proíbe constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) via
-    `parse_constant=_reject_non_finite_json_constant`, alinhado a
-    `load_patchwork_evidence_manifest_file()`.
+    Contrato F0.1 fail-closed (alinhado a `load_patchwork_evidence_manifest_file()`):
+    - Constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) devem ser rejeitadas
+      no parser JSON via `parse_constant=_reject_non_finite_json_constant`, levantando
+      `PatchworkAuditError(reason="invalid_patchwork_manifest_payload")`.
+    - Erros de leitura/UTF-8/sintaxe JSON ou estrutura raiz inválida levantam
+      `PatchworkAuditError(reason="invalid_execution_receipt_payload")`.
     """
     try:
         parsed = json.loads(
@@ -576,7 +579,8 @@ _CONTAINMENT_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _reject_non_finite_json_constant(token: str) -> Any:
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
     raise PatchworkAuditError(
         f"constante JSON não finita rejeitada em modo fail-closed: {token!r}",
         reason="invalid_patchwork_manifest_payload",
