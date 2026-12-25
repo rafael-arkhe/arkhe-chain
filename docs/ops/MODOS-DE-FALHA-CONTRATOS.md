@@ -5,7 +5,8 @@ Referência operacional no padrão **`what fails → what happens → what you s
 - **`ActionGate`** (`contracts/agievm/src/ActionGate.sol`) e **`AgiN1GateFacade`** (`contracts/agievm/src/AgiN1GateFacade.sol`);
 - **`SafetyPlane`** (`contracts/agievm/src/SafetyPlane.sol`), diretamente acoplado a `ActionGate` e `AgiN1GateFacade`;
 - **`ReceiptAnchor`**, nas implementações canônicas CosmWasm (`contracts/cosmwasm/receipt-anchor/src/contract.rs` e `error.rs`) e EVM (`contracts/agievm/src/WormGraphReceiptAnchor.sol` e `contracts/agi-n1/WormGraphN1Anchor.sol`);
-- **`PinnedSkillRegistry`**, consolidado no código-fonte atual em **`AegisPolicyRegistry`** (`contracts/agievm/src/AegisPolicyRegistry.sol`).
+- **`PinnedSkillRegistry`**, consolidado no código-fonte atual em **`AegisPolicyRegistry`** (`contracts/agievm/src/AegisPolicyRegistry.sol`);
+- **`ReasonCodes`** (`contracts/agievm/src/ReasonCodes.sol`), catálogo normativo canônico de códigos `REJECTED_*` e `SAFETY_VETO` do AGIEVM.
 
 > **Convenções de leitura:**
 > - Códigos `REJECTED_*` e `SAFETY_VETO` em Solidity são hashes canônicos `keccak256("<LITERAL>")` definidos em `contracts/agievm/src/ReasonCodes.sol` e retornados em `GateResult.reasonCode` (`ActionGate`), `FacadeDecision.reasonCode` / `SealedReceipt.decisionCode` (`AgiN1GateFacade`) ou `(bool, bytes32)` (`SafetyPlane`, `AegisPolicyRegistry`).
@@ -268,3 +269,46 @@ Acoplado a `AgiN1GateFacade.evaluateAndAnchorWithCompliance` e `WormGraphReceipt
 | `setOodDemotionQuorum` com `newQuorum < MIN_OOD_DEMOTION_QUORUM` | Transação reverte preservando o quórum mínimo de instâncias distintas da frota L10 para rebaixamento OOD | Revert `InvalidOodQuorum()` | `AegisPolicyRegistry.sol` (`setOodDemotionQuorum`) |
 | `reportFleetOodShift` com `instanceId == bytes32(0)` ou `oodEvidenceDigest == bytes32(0)` | Transação reverte sem contabilizar reporte OOD | Revert `InvalidOodReport()` | `AegisPolicyRegistry.sol` (`reportFleetOodShift`) |
 | `promotePolicyStage` quando o estágio atual já é `0` ou `targetStage != previousStage - 1` (tentativa de pular estágios graduais) | Transação reverte exigindo recuperação estritamente degrau a degrau | Revert `InvalidStageTransition()` | `AegisPolicyRegistry.sol` (`promotePolicyStage`) |
+
+---
+
+## 6. `ReasonCodes` — Catálogo Canônico Complementar (`contracts/agievm/src/ReasonCodes.sol`)
+
+Códigos `REJECTED_*` declarados em `contracts/agievm/src/ReasonCodes.sol` e emitidos por verificadores auxiliares acoplados ao `ActionGate` (`HtnStepVerifier`, `LeanIMTPlus`, `SeamS7AuthorityVerifier`, `BitLlmReceiptValidator`), pelo `MetacognitiveGate` / `Uni7BridgeReceiver` ou reservados no catálogo canônico L7/Trust para paridade bidirecional com o manifesto ABI.
+
+### 6.1 Verificadores auxiliares acoplados ao `ActionGate` (HTN, OpenAC+ G0, Seam S7, BitLLM G4)
+
+| O que falha (what fails) | O que acontece (what happens) | O que você vê (what you see) | Origem |
+| --- | --- | --- | --- |
+| `HtnStepVerifier`: `planId == bytes32(0)` ou plano não registrado / inválido na verificação de passo HTN | Verificação HTN retorna `false`; `ActionGate` aborta em modo fail-closed sem avançar `lastNonce` | `(false, REJECTED_HTN_INVALID_PLAN)` propagado em `GateResult.reasonCode` | `HtnStepVerifier.sol`, `ReasonCodes.sol` |
+| `HtnStepVerifier`: `parentReceiptHash` do passo HTN não está ancorado ou não corresponde ao recibo predecessor esperado | Verificação HTN retorna `false`; `ActionGate` bloqueia encadeamento inválido | `(false, REJECTED_HTN_PARENT_NOT_ANCHORED)` propagado em `GateResult.reasonCode` | `HtnStepVerifier.sol`, `ReasonCodes.sol` |
+| `LeanIMTPlus` (OpenAC+ G0): política/escopo da prova de identidade diverge da política esperada | Portão G0 rejeita a prova sem consumir nullifier | `(false, REJECTED_IDENTITY_POLICY_MISMATCH)` propagado em `GateResult.reasonCode` | `LeanIMTPlus.sol`, `ReasonCodes.sol` |
+| `LeanIMTPlus` (OpenAC+ G0): prova ou credencial de identidade expirada (`block.timestamp` após validade) | Portão G0 rejeita a prova sem consumir nullifier | `(false, REJECTED_IDENTITY_EXPIRED)` propagado em `GateResult.reasonCode` | `LeanIMTPlus.sol`, `ReasonCodes.sol` |
+| `LeanIMTPlus` (OpenAC+ G0): `nullifier` já consumido anteriormente (tentativa de replay de identidade) | Portão G0 rejeita em modo fail-closed impedindo reutilização do nullifier | `(false, REJECTED_IDENTITY_NULLIFIER_REPLAY)` propagado em `GateResult.reasonCode` | `LeanIMTPlus.sol`, `ReasonCodes.sol` |
+| `LeanIMTPlus` (OpenAC+ G0): `issuerId` não autorizado, ausente ou inativo no registro de emissores | Portão G0 rejeita a credencial em modo fail-closed | `(false, REJECTED_UNAUTHORIZED_ISSUER)` propagado em `GateResult.reasonCode` | `LeanIMTPlus.sol`, `ReasonCodes.sol` |
+| `LeanIMTPlus` (OpenAC+ G0): credencial ou raiz de identidade revogada | Portão G0 rejeita a credencial em modo fail-closed | `(false, REJECTED_IDENTITY_REVOKED)` propagado em `GateResult.reasonCode` | `LeanIMTPlus.sol`, `ReasonCodes.sol` |
+| `SeamS7AuthorityVerifier`: atestado de `AuthorityToken` L9 revogado para o contexto `(proposalHash, modelId)` | Seam S7 retorna veredito `REVOKE`; `ActionGate` / `AgiN1GateFacade` interrompe com `G_FAIL` | `(false, REVOKE, REJECTED_SEAM_S7_REVOKED)` propagado em `GateResult.reasonCode` / `FacadeDecision.reasonCode` | `SeamS7AuthorityVerifier.sol`, `ReasonCodes.sol` |
+| `SeamS7AuthorityVerifier`: ausência de evidência de pré-registro / refutação exigida no envelope L9 | Seam S7 retorna veredito `REVOKE` em modo fail-closed | `(false, REVOKE, REJECTED_MISSING_PREREG_REFUTATION)` propagado em `GateResult.reasonCode` / `FacadeDecision.reasonCode` | `SeamS7AuthorityVerifier.sol`, `ReasonCodes.sol` |
+| `BitLlmReceiptValidator`: hash de pesos (`bitLlmReceipt.weights`) diverge do `modelWeightsHash` registrado para `modelId` | Camada G4 rejeita o recibo de inferência sem ancorar | `(false, REJECTED_MODEL_WEIGHTS_MISMATCH)` propagado em `GateResult.reasonCode` / `FacadeDecision.reasonCode` | `BitLlmReceiptValidator.sol`, `ReasonCodes.sol` |
+
+### 6.2 `MetacognitiveGate`, ponte `Uni7BridgeReceiver` e códigos canônicos reservados (L7 / Trust)
+
+| O que falha (what fails) | O que acontece (what happens) | O que você vê (what you see) | Origem |
+| --- | --- | --- | --- |
+| `MetacognitiveGate`: métricas da proposta fora dos invariantes estruturais ou valores inválidos | Proposta de atualização rejeitada sem autorizar integração | `REJECTED_INVALID_METRICS` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: violação de autoridade ou escopo de aprovação na proposta | Proposta rejeitada em modo fail-closed | `REJECTED_AUTHORITY_VIOLATION` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: tentativa de replay de aprovação, nonce ou proposta já processada | Proposta rejeitada preservando proteção anti-replay | `REJECTED_APPROVAL_REPLAY` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: divergência entre métricas declaradas e métricas verificadas (evidência falsificada) | Proposta rejeitada em modo fail-closed | `REJECTED_FALSIFIED_METRICS` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: predecessor de estado obsoleto (`parentStateHash` divergente do estado atual) | Proposta rejeitada evitando bifurcação de estado | `REJECTED_STALE_PREDECESSOR` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: norma do delta de atualização excede o teto permitido | Proposta rejeitada preservando estabilidade de atualização | `REJECTED_DELTA_NORM_VIOLATION` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: orçamento de atualização esgotado na janela atual | Proposta rejeitada sem consumir orçamento adicional | `REJECTED_BUDGET_EXHAUSTED` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: risco de esquecimento catastrófico acima do limiar permitido (EWC) | Proposta rejeitada para preservar retenção de capacidades | `REJECTED_CATASTROPHIC_FORGETTING_RISK` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: orçamento cumulativo de delta excedido ao longo das iterações | Proposta rejeitada em modo fail-closed | `REJECTED_CUMULATIVE_BUDGET_EXCEEDED` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: ausência de evidência de ablação ACAL obrigatória para a proposta | Proposta rejeitada em modo fail-closed | `REJECTED_MISSING_ABLATION_EVIDENCE` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate`: resultado estatístico de ablação ACAL sem significância mínima exigida | Proposta rejeitada em modo fail-closed | `REJECTED_ABLATION_NOT_SIGNIFICANT` | `MetacognitiveGate.sol`, `ReasonCodes.sol` |
+| `MetacognitiveGate` / `Uni7BridgeReceiver`: ausência de mandato DAO / governança ativo para a proposta ou mensagem cross-chain | Proposta ou payload bridge rejeitado sem mutar estado nem anti-replay | `REJECTED_NO_MANDATE` | `MetacognitiveGate.sol`, `Uni7BridgeReceiver.sol`, `ReasonCodes.sol` |
+| Código canônico reservado no catálogo `ReasonCodes` para pausa acionada por guardião | Bloqueio fail-closed quando pausa de guardião é sinalizada pelo verificador/plano compatível | `REJECTED_GUARDIAN_PAUSED` | `ReasonCodes.sol` |
+| Código canônico reservado no catálogo `ReasonCodes` para ações L7 que exigem quórum 2-de-3 do Warden Triumvirate | Operação L7 negada enquanto quórum de guardiões não for atingido | `REJECTED_WARDEN_QUORUM_REQUIRED` | `ReasonCodes.sol` |
+| Código canônico reservado no catálogo `ReasonCodes` para papel de Guardian AI não autorizado na camada L7 | Operação L7 negada em modo fail-closed | `REJECTED_GUARDIAN_ROLE_UNAUTHORIZED` | `ReasonCodes.sol` |
+| Código canônico reservado no catálogo `ReasonCodes` para proposta/execução bloqueada por estado `HOLD` ativo na camada L7 | Execução suspensa em modo fail-closed enquanto `HOLD` estiver ativo | `REJECTED_HOLD_ACTIVE` | `ReasonCodes.sol` |
+| Código canônico reservado no catálogo `ReasonCodes` para nível de confiança insuficiente no modelo de Trust Decay | Execução negada em modo fail-closed por confiança abaixo do mínimo exigido | `REJECTED_INSUFFICIENT_TRUST` | `ReasonCodes.sol` |

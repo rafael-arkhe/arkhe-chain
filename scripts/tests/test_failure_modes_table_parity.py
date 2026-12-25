@@ -3,7 +3,7 @@
 Valida automaticamente que:
 1. Todos os códigos `REJECTED_*` e `SAFETY_VETO` declarados nos contratos críticos
    (`ActionGate`, `AgiN1GateFacade`, `SafetyPlane`, `AegisPolicyRegistry` / `PinnedSkillRegistry`,
-   e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
+   `ReasonCodes` e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
 2. Nenhum código `REJECTED_*` ou `SAFETY_VETO` inexistente nesses contratos foi inventado na tabela.
 3. Todos os custom errors Solidity dos contratos críticos (incluindo `WormGraphReceiptAnchor`
    e `WormGraphN1Anchor`) estão documentados na tabela operacional.
@@ -30,6 +30,7 @@ REJECTION_CODE_CONTRACTS: tuple[Path, ...] = (
     REPO_ROOT / "contracts/agievm/src/AgiN1GateFacade.sol",
     REPO_ROOT / "contracts/agievm/src/SafetyPlane.sol",
     REPO_ROOT / "contracts/agievm/src/AegisPolicyRegistry.sol",
+    REPO_ROOT / "contracts/agievm/src/ReasonCodes.sol",
     REPO_ROOT / "contracts/cosmwasm/receipt-anchor/src/error.rs",
 )
 
