@@ -581,7 +581,24 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
             ) : null}
           </section>
 
-          {native.data?.configured && (nativeRecord || d.state === 'draft') ? (
+          {native.isError ? (
+            <section className="panel">
+              <h2>Registro da versão no kernel</h2>
+              <Notice error>
+                {native.error instanceof Error && native.error.message.trim()
+                  ? native.error.message
+                  : 'Não foi possível consultar o status do registro nativo.'}
+              </Notice>
+              <button
+                type="button"
+                className="button secondary full"
+                disabled={native.isFetching}
+                onClick={() => void native.refetch()}
+              >
+                Tentar novamente
+              </button>
+            </section>
+          ) : native.data?.configured && (nativeRecord || d.state === 'draft') ? (
             <section className="panel">
               <h2>Registro da versão no kernel</h2>
               <p>
