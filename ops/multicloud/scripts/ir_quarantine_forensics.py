@@ -433,6 +433,11 @@ def build_sha256sums_manifest(
     }
 
 
+def parse_strict_json_object(raw_text: str, *, source: str) -> dict[str, Any]:
+    """Wrapper fino compatível delegando para ``strict_io.strict_json_load_object``."""
+    return strict_json_load_object(raw_text, source=source)
+
+
 def _read_forensic_json_object(
     path: Path, rel_path: str, findings: list[VerificationFinding]
 ) -> dict[str, Any] | None:
@@ -1647,7 +1652,7 @@ def run_security_recovery_drill(
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         if not lines:
             raise RuntimeError("security_recovery_drill.py não produziu relatório JSON.")
-        report = strict_json_load_object(lines[-1], source="security_recovery_drill.py")
+        report = strict_json_load_object(lines[-1], source=drill_script.name)
         for key in ("sqliteBackupRestore", "integrityCheck", "syntheticCredentialReplacement"):
             if report.get(key) != "PASS":
                 raise RuntimeError(

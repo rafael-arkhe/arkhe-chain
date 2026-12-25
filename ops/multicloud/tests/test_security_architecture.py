@@ -740,6 +740,75 @@ def test_stride_cross_repo_anchors_enforce_l10_audit_store_and_post_2105_surface
                 assert stride.main(["--root", str(repo)]) == 1
 
 
+def test_stride_anchors_cover_post_2263_arkhe_chain_surfaces() -> None:
+    """Teste consumidor fail-closed: garante âncoras internas pós-#2263 em `arkhe-chain`."""
+    expected_local_by_doc: dict[str, tuple[str, ...]] = {
+        "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+            "p2p/services/governance-sidecar/src/ipc.rs::SidecarIpcClient",
+            "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
+        ),
+        "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
+            "p2p/services/l4-governance-gateway/src/http.rs::StrictJson",
+            "p2p/crates/common/arkhe-p2p-core/src/canonical/mod.rs::from_strict_json_slice",
+            "orchestration/arkhe-attestation-daemon/src/verifier.rs::IsolatedAttestationService",
+            "kernel/arkhe-kernel/src/constitutional.rs::GovernanceGateVerifier",
+            "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs::PaymentChannel",
+        ),
+    }
+
+    for rel_doc, anchors in expected_local_by_doc.items():
+        registered = set(stride.REQUIRED_SURFACE_ANCHORS.get(rel_doc, ()))
+        missing = set(anchors) - registered
+        assert not missing, (
+            f"REQUIRED_SURFACE_ANCHORS[{rel_doc!r}] omitiu âncoras obrigatórias pós-#2263: {missing}"
+        )
+
+    # 1. Repositório real deve passar integralmente na auditoria STRIDE.
+    real_findings = stride.audit_stride_threat_models(ROOT)
+    assert real_findings == [], (
+        f"Auditoria STRIDE no repositório real falhou para âncoras pós-#2263: {real_findings}"
+    )
+    assert stride.main(["--root", str(ROOT)]) == 0
+
+    # 2. Teste negativo fail-closed: remover cada âncora pós-#2263 do threat model correspondente falha fechado.
+    for rel_doc, anchors in expected_local_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                for threat in payload["threats"]:
+                    refs = threat.get("mitigation_ref")
+                    if isinstance(refs, list):
+                        remaining = [r for r in refs if r != anchor]
+                        threat["mitigation_ref"] = (
+                            remaining
+                            if remaining
+                            else ["ops/multicloud/scripts/check_stride_threat_models.py"]
+                        )
+                    elif refs == anchor:
+                        threat["mitigation_ref"] = [
+                            "ops/multicloud/scripts/check_stride_threat_models.py"
+                        ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+
+                findings = stride.audit_stride_threat_models(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_REQUIRED_SURFACE_MISSING in codes, (
+                    f"Remover `{anchor}` de `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_SURFACE_MISSING}, obtido: {findings}"
+                )
+                assert stride.main(["--root", str(repo)]) == 1
+
+
 def test_pr_template_and_matrix_link_ir_playbooks() -> None:
     """Garante que PULL_REQUEST_TEMPLATE.md e ZERO-TRUST-PKI-PQC-MATRIX.md apontam IR para ir-playbooks.md."""
     pr_tpl_text = (ROOT / soc.PR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
@@ -935,6 +1004,9 @@ class SecurityArchitectureTests(unittest.TestCase):
         self,
     ) -> None:
         test_stride_cross_repo_anchors_enforce_l10_audit_store_and_post_2105_surfaces()
+
+    def test_stride_anchors_cover_post_2263_arkhe_chain_surfaces(self) -> None:
+        test_stride_anchors_cover_post_2263_arkhe_chain_surfaces()
 
     def test_missing_mitigation_or_verification_path_fails_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
