@@ -20,6 +20,7 @@ MLOPS_COMPOSE_FILE = ROOT / "ops" / "mlops" / "docker-compose.yml"
 FEDERATION_COMPOSE_FILE = ROOT / "deploy" / "federation" / "docker-compose.yml"
 SOLANA_FIREWALL_COMPOSE_FILE = ROOT / "ops" / "solana-swap-firewall" / "docker-compose.yml"
 ONPREM_CORE_COMPOSE_FILE = ROOT / "packaging" / "core" / "deploy" / "compose.yaml"
+TESTNET_COMPOSE_FILE = ROOT / "testnet" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
 
@@ -510,6 +511,43 @@ class ContainerHardeningTests(unittest.TestCase):
     def test_operational_compose_hardening_and_loopback_binds(self) -> None:
         compose_specs = (
             (
+                "docker-compose.yml",
+                COMPOSE_FILE,
+                {},
+                (),
+                (),
+                {
+                    "runtime-health-agent": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                    },
+                },
+                (),
+                False,
+            ),
+            (
+                "testnet/docker-compose.yml",
+                TESTNET_COMPOSE_FILE,
+                {
+                    "val1": {"127.0.0.1:30333:30333"},
+                    "val2": {"127.0.0.1:30334:30334"},
+                    "val3": {"127.0.0.1:30335:30335"},
+                    "val4": {"127.0.0.1:30336:30336"},
+                },
+                (),
+                (),
+                {
+                    f"val{idx}": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    }
+                    for idx in range(1, 5)
+                },
+                (),
+                False,
+            ),
+            (
                 "deploy/federation/docker-compose.yml",
                 FEDERATION_COMPOSE_FILE,
                 {
@@ -884,6 +922,93 @@ class ContainerHardeningTests(unittest.TestCase):
                             f"Porta renderizada de '{service_name}' em {rel_path} sem host_ip=127.0.0.1: "
                             f"{port_entry!r}",
                         )
+
+        rendered_compose_checks = (
+            (
+                "docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "--profile",
+                    "local-observability",
+                    "--profile",
+                    "gpu",
+                    "-f",
+                    str(COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {
+                    "ARKHE_POSTGRES_PASSWORD": "ci-postgres-secret",
+                    "ARKHE_RUNTIME_DATABASE_URL": "postgres://test:test@postgres:5432/arkhe",
+                    "ARKHE_API_TOKEN": "ci-api-token",
+                    "ARKHE_GRAFANA_PASSWORD": "ci-grafana-secret",
+                },
+                {},
+            ),
+            (
+                "testnet/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(TESTNET_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {},
+                {
+                    f"val{idx}": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    }
+                    for idx in range(1, 5)
+                },
+            ),
+        )
+
+        for rel_path, cmd, extra_env, strict_rendered in rendered_compose_checks:
+            render_env = os.environ.copy()
+            render_env.update(extra_env)
+            ok_res = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                env=render_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            rendered = json.loads(ok_res.stdout)
+            rendered_services = rendered.get("services", {})
+            self.assertTrue(rendered_services, f"{rel_path} renderizou sem serviços.")
+            for service_name, svc in rendered_services.items():
+                with self.subTest(compose=rel_path, rendered_service=service_name):
+                    self.assertIn(
+                        "no-new-privileges:true",
+                        svc.get("security_opt", []),
+                        f"Serviço renderizado '{service_name}' em {rel_path} sem no-new-privileges:true.",
+                    )
+                    for port_entry in svc.get("ports", []):
+                        self.assertEqual(
+                            str(port_entry.get("host_ip", "")).strip(),
+                            "127.0.0.1",
+                            f"Porta renderizada de '{service_name}' em {rel_path} sem host_ip=127.0.0.1: "
+                            f"{port_entry!r}",
+                        )
+                    if service_name in strict_rendered:
+                        reqs = strict_rendered[service_name]
+                        for cap in reqs.get("cap_drop", ()):
+                            self.assertIn(cap, svc.get("cap_drop", []))
+                        if reqs.get("read_only"):
+                            self.assertIs(svc.get("read_only"), True)
+                        tmpfs_list = svc.get("tmpfs", [])
+                        tmpfs_targets = {str(item).split(":", 1)[0].strip() for item in tmpfs_list}
+                        for mount in reqs.get("tmpfs", ()):
+                            self.assertIn(mount, tmpfs_targets)
 
 
 if __name__ == "__main__":

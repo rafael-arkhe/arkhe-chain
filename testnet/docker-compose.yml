@@ -14,6 +14,10 @@ services:
       dockerfile: testnet/docker/Dockerfile
     container_name: arkhe-val1
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     command:
       - "--id"
       - "val1"
@@ -45,7 +49,7 @@ services:
       arkhe-testnet:
         ipv4_address: 172.28.0.11
     ports:
-      - "30333:30333"
+      - "127.0.0.1:30333:30333"
 
   val2:
     build:
@@ -53,6 +57,10 @@ services:
       dockerfile: testnet/docker/Dockerfile
     container_name: arkhe-val2
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     command:
       - "--id"
       - "val2"
@@ -75,7 +83,7 @@ services:
       arkhe-testnet:
         ipv4_address: 172.28.0.12
     ports:
-      - "30334:30334"
+      - "127.0.0.1:30334:30334"
 
   val3:
     build:
@@ -83,6 +91,10 @@ services:
       dockerfile: testnet/docker/Dockerfile
     container_name: arkhe-val3
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     command:
       - "--id"
       - "val3"
@@ -105,7 +117,7 @@ services:
       arkhe-testnet:
         ipv4_address: 172.28.0.13
     ports:
-      - "30335:30335"
+      - "127.0.0.1:30335:30335"
 
   val4:
     build:
@@ -113,6 +125,10 @@ services:
       dockerfile: testnet/docker/Dockerfile
     container_name: arkhe-val4
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     command:
       - "--id"
       - "val4"
@@ -135,7 +151,7 @@ services:
       arkhe-testnet:
         ipv4_address: 172.28.0.14
     ports:
-      - "30336:30336"
+      - "127.0.0.1:30336:30336"
 
 volumes:
   val1-data:
