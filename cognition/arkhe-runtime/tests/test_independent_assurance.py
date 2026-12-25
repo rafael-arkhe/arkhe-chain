@@ -95,7 +95,10 @@ from arkhe_runtime.experiment_contract import (
     ShardManifestEntry,
     ShardVerificationReport,
     TokenizerFertilityReport,
+    TrainingDataProvenanceRecord,
+    VersionedDataCard,
     sign_cognitive_prereg_contract,
+    validate_gpai_training_data_provenance,
 )
 from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.operational_governance import (
@@ -6410,3 +6413,294 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     )
     assert promo_record.model_id == stage_manifest.model_id
     assert promo_record.global_agi_validated is False
+
+
+def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
+    """Teste consumidor obrigatório (DATA-G1..G3): PretrainingPromotionGate bloqueia promoção sem proveniência GPAI ou VersionedDataCard."""
+    from arkhe_runtime.independent_assurance import (
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+        REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH,
+        REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        ArchitectureSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchitectureOptimizerContract,
+        ScaleTier,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-data-g1-provenance",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-data-g1-provenance-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+
+    fertility_draft = TokenizerFertilityReport(
+        corpus_sha256=_hex64("d"),
+        pt_br_fertility=1.36,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=65_536,
+        report_digest="0" * 64,
+    )
+    measured_report = replace(
+        fertility_draft,
+        report_digest=fertility_draft.expected_report_digest(),
+    )
+    measured_tokenizer = FrozenBpeTokenizerSpec.from_measured_report(
+        measured_report,
+        frozen_sha256=_hex64("1"),
+        supported_domains=("pt-BR", "code", "en"),
+        max_pt_br_fertility=2.0,
+    )
+
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.1.0",
+        hash=_hex64("6"),
+        changelog=("v1.1.0: deduplicação MinHash LSH e auditoria de contaminação F2/F6",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+
+    base_data_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=1.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id="shard-ptbr-0001",
+                sha256=_hex64("a"),
+                token_count=1_000_000,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("e"),
+        ),
+        tokenizer=measured_tokenizer,
+    )
+
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    measured_arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2_000,
+            stable_steps=40_000,
+            decay_steps=8_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+        mup_coordinate_check=measured_mup_spec,
+    )
+    gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-data-g1-gate-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+
+    manifest_missing_prov = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        is_gpai_promotion=False,
+        pretraining_data_contract=base_data_contract,
+        pretraining_arch_contract=measured_arch_contract,
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=(),
+        versioned_data_card=valid_data_card,
+    )
+    manifest_missing_card = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        is_gpai_promotion=False,
+        pretraining_data_contract=base_data_contract,
+        pretraining_arch_contract=measured_arch_contract,
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=None,
+    )
+    manifest_valid = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        is_gpai_promotion=False,
+        pretraining_data_contract=replace(
+            base_data_contract,
+            training_data_provenance=valid_provenance,
+            data_card=valid_data_card,
+        ),
+        pretraining_arch_contract=measured_arch_contract,
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+    )
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-data-g1-001",
+        experiment_id=manifest_valid.experiment_id,
+        dependency_root_digest=manifest_valid.dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.39,
+        confidence_interval=(1.32, 1.46),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=manifest_valid.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("9"),
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+        tokenizer_digest=measured_tokenizer.frozen_sha256,
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
+        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
+        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+        global_agi_validated=False,
+    )
+
+    # 1. is_pretraining=True sem TrainingDataProvenanceRecord (is_gpai_promotion=False) -> rejeitado fail-closed
+    dec_no_prov = gate.evaluate(
+        replace(valid_bundle, f1_experiment_hash=manifest_missing_prov.artifact_digest()),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_missing_prov,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_no_prov.eligible is False
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_no_prov.reasons
+
+    # 2. is_pretraining=True sem VersionedDataCard -> rejeitado fail-closed
+    dec_no_card = gate.evaluate(
+        replace(valid_bundle, f1_experiment_hash=manifest_missing_card.artifact_digest()),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_missing_card,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_no_card.eligible is False
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_no_card.reasons
+
+    # 3. Digest ausente ou divergente no bundle -> rejeitado fail-closed
+    dec_missing_bundle_digests = gate.evaluate(
+        replace(
+            valid_bundle,
+            training_data_provenance_digest=None,
+            versioned_data_card_digest=None,
+        ),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_missing_bundle_digests.eligible is False
+    assert (
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_missing_bundle_digests.reasons
+    )
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_missing_bundle_digests.reasons
+
+    dec_mismatch_digests = gate.evaluate(
+        replace(
+            valid_bundle,
+            training_data_provenance_digest=_hex64("0"),
+            versioned_data_card_digest=_hex64("0"),
+        ),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_mismatch_digests.eligible is False
+    assert REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH in dec_mismatch_digests.reasons
+    assert REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH in dec_mismatch_digests.reasons
+
+    # 4. Controle positivo: proveniência + VersionedDataCard válidos e digests íntegros -> aprovado
+    dec_ok = gate.enforce(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.global_agi_validated is False

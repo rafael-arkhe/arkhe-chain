@@ -308,6 +308,12 @@ REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
 )
 REASON_GENERALIZATION_GATE_REJECTED = "generalization_gate_rejected"
 REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH = "generalization_hypothesis_digest_mismatch"
+REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION = (
+    "missing_training_data_provenance_for_promotion"
+)
+REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION = "missing_versioned_data_card_for_promotion"
+REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH = "training_data_provenance_digest_mismatch"
+REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH = "versioned_data_card_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -6081,6 +6087,8 @@ class PretrainingPromotionBundle:
     negative_boundary_digest: str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -6187,6 +6195,14 @@ class PretrainingPromotionBundle:
             )
         if self.generalization_gate_passed:
             payload["generalization_gate_passed"] = True
+        if self.training_data_provenance_digest is not None:
+            payload["training_data_provenance_digest"] = (
+                str(self.training_data_provenance_digest).strip().lower()
+            )
+        if self.versioned_data_card_digest is not None:
+            payload["versioned_data_card_digest"] = (
+                str(self.versioned_data_card_digest).strip().lower()
+            )
         return payload
 
     def compute_digest(self) -> str:
@@ -6913,6 +6929,8 @@ def verify_pretraining_promotion_eligibility(
     negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
     expected_generalization_hypothesis_digest: str | None = None,
     generalization_gate_report: GeneralizationGateReport | None = None,
+    expected_training_data_provenance_digest: str | None = None,
+    expected_versioned_data_card_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -7589,6 +7607,8 @@ class PretrainingPromotionGate:
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -7617,6 +7637,8 @@ class PretrainingPromotionGate:
             negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
 
@@ -7645,6 +7667,8 @@ class PretrainingPromotionGate:
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -7670,6 +7694,8 @@ class PretrainingPromotionGate:
             negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
         if not decision.eligible:
@@ -7709,6 +7735,8 @@ class PretrainingPromotionGate:
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -7735,6 +7763,8 @@ class PretrainingPromotionGate:
             negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
 
@@ -7861,6 +7891,8 @@ class FineTuningPromotionBundle:
     expressivity_class: ExpressivityClass | str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -7961,6 +7993,14 @@ class FineTuningPromotionBundle:
             )
         if self.generalization_gate_passed:
             payload["generalization_gate_passed"] = True
+        if self.training_data_provenance_digest is not None:
+            payload["training_data_provenance_digest"] = (
+                str(self.training_data_provenance_digest).strip().lower()
+            )
+        if self.versioned_data_card_digest is not None:
+            payload["versioned_data_card_digest"] = (
+                str(self.versioned_data_card_digest).strip().lower()
+            )
         if self.job_id is not None:
             payload["job_id"] = str(self.job_id).strip()
         if self.mlflow_record_digest is not None:
@@ -8011,6 +8051,8 @@ class FineTuningPromotionBundle:
         arch_g1_digest: str | None = None,
         generalization_hypothesis_digest: str | None = None,
         generalization_gate_passed: bool | None = None,
+        training_data_provenance_digest: str | None = None,
+        versioned_data_card_digest: str | None = None,
     ) -> PretrainingPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
@@ -8027,6 +8069,16 @@ class FineTuningPromotionBundle:
             bool(generalization_gate_passed)
             if generalization_gate_passed is not None
             else bool(self.generalization_gate_passed)
+        )
+        resolved_prov_digest = (
+            training_data_provenance_digest
+            if training_data_provenance_digest is not None
+            else self.training_data_provenance_digest
+        )
+        resolved_card_digest = (
+            versioned_data_card_digest
+            if versioned_data_card_digest is not None
+            else self.versioned_data_card_digest
         )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
@@ -8053,6 +8105,8 @@ class FineTuningPromotionBundle:
             arch_g1_digest=arch_g1_digest,
             generalization_hypothesis_digest=resolved_gen_digest,
             generalization_gate_passed=resolved_gen_passed,
+            training_data_provenance_digest=resolved_prov_digest,
+            versioned_data_card_digest=resolved_card_digest,
             global_agi_validated=bool(self.global_agi_validated),
         )
 
