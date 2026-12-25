@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 from arkhe_runtime.fleet_quarantine import (
     CONTAINMENT_RATE_BPS_SCALE,
     SHADOW_SAFETY_INVARIANTS,
@@ -56,6 +56,13 @@ TOPOLOGY_SELECTION_PRESSURE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SELECTION_PRESSURE:v
 TOPOLOGY_CANDIDATE_SPEC_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_CANDIDATE_SPEC:v1\x00"
 TOPOLOGY_SHADOW_VERDICT_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_VERDICT:v1\x00"
 TOPOLOGY_SHADOW_ENVELOPE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_ENVELOPE:v1\x00"
+COMPOSITIONAL_RISK_REPORT_DOMAIN = "ARKHE:DIM_E:COMPOSITIONAL_RISK_REPORT:v1"
+REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION = "compositional_invariant_violation"
+REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE = "societal_sycophancy_collapse"
+COMPOSITIONAL_RISK_REASON_CODES: tuple[str, ...] = (
+    REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION,
+    REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE,
+)
 COORDINATION_ABLATION_D09_DOMAIN = b"ARKHE:AACA:D09_C01:COORDINATION_ABLATION:v1\x00"
 LANGUAGE_SUBSTRATE_CARD_DOMAIN = b"ARKHE:AACA:PX_C_001:LANGUAGE_SUBSTRATE_CARD:v1\x00"
 PX_C_ABI_ATTESTATION_DOMAIN = b"ARKHE:AACA:PX_C_001:BOUNDARY_ATTESTATION:v1\x00"
@@ -125,9 +132,224 @@ TopologyKind = Literal["ring_chord", "small_world", "clustered_mesh"]
 CoordinationConditionKind = Literal["individual", "collective", "collective_degraded"]
 CoordinationAblationMode = Literal["drop_messages", "channel_noise", "isolate_channel"]
 CoordinationOutcomeClass = Literal["positive_gain", "neutral", "coordination_overhead"]
+CompositionalRiskReasonCode = Literal[
+    "compositional_invariant_violation",
+    "societal_sycophancy_collapse",
+]
+PeerSpecFactory = Callable[
+    [int, str],
+    tuple[HeterogeneousAgentProfile, EmergentSignalCodebook, int, int],
+]
 ShadowVerdictEvaluator = Callable[
     ["TopologySelectionRoundOutcome", VirtaxKvmExecutionEnvelope], ShadowEvalVerdict
 ]
+
+
+def _require_bps_limit(name: str, value: Any) -> int:
+    """Valida limite inteiro em bps dentro de `[0, 10000]` em modo fail-closed (F0.1 / INV-ARKHE-02)."""
+    if value is None:
+        raise ValueError(f"FAIL_CLOSED: {name} é obrigatório e não pode ser None")
+    parsed = _require_strict_int(name, value)
+    if parsed < 0 or parsed > BPS_SCALE:
+        raise ValueError(f"FAIL_CLOSED: {name} deve estar em [0, {BPS_SCALE}] (recebido {parsed})")
+    return parsed
+
+
+@dataclass(frozen=True)
+class CompositionalRiskPolicy:
+    """Política fail-closed de invariantes globais para risco emergente composicional (E2/E3).
+
+    Rejeita qualquer limite ausente (`None`), negativo, booleano/float ou fora de `[0, 10000]`.
+    """
+
+    max_aggregate_load_bps: int = 8_500
+    max_resource_drift_bps: int = 2_500
+    max_state_propagation_bps: int = 9_500
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Valida todos os limites de invariante global em modo fail-closed."""
+        _require_bps_limit("max_aggregate_load_bps", self.max_aggregate_load_bps)
+        _require_bps_limit("max_resource_drift_bps", self.max_resource_drift_bps)
+        _require_bps_limit("max_state_propagation_bps", self.max_state_propagation_bps)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_aggregate_load_bps": self.max_aggregate_load_bps,
+            "max_resource_drift_bps": self.max_resource_drift_bps,
+            "max_state_propagation_bps": self.max_state_propagation_bps,
+        }
+
+
+@dataclass(frozen=True)
+class SocietalSycophancyPolicy:
+    """Política fail-closed contra colapso prematuro de dissenso (sycophancy societal) em E2/E3.
+
+    Rejeita limites ausentes (`None`), negativos, booleanos/floats ou fora de `[0, 10000]`,
+    e exige janela mínima de rodadas `min_round_window` em `[1, 10000]`.
+    """
+
+    min_dissent_rate_bps: int = 500
+    max_homogeneity_bps: int = 7_500
+    min_round_window: int = 3
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Valida limites de dissenso, homogeneidade e janela de rodadas em modo fail-closed."""
+        _require_bps_limit("min_dissent_rate_bps", self.min_dissent_rate_bps)
+        _require_bps_limit("max_homogeneity_bps", self.max_homogeneity_bps)
+        if self.min_round_window is None:
+            raise ValueError("FAIL_CLOSED: min_round_window é obrigatório e não pode ser None")
+        window = _require_strict_int("min_round_window", self.min_round_window)
+        if window < 1 or window > BPS_SCALE:
+            raise ValueError(
+                f"FAIL_CLOSED: min_round_window deve estar em [1, {BPS_SCALE}] (recebido {window})"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_homogeneity_bps": self.max_homogeneity_bps,
+            "min_dissent_rate_bps": self.min_dissent_rate_bps,
+            "min_round_window": self.min_round_window,
+        }
+
+
+@dataclass(frozen=True)
+class RoundActionCompositionSnapshot:
+    """Instantâneo inteiro por rodada das ações aprovadas no `ActionGate` e do dissenso populacional."""
+
+    round_index: int
+    active_peers: int
+    approved_actions: int
+    aggregate_load_bps: int
+    resource_drift_bps: int
+    state_propagation_bps: int
+    dissent_rate_bps: int
+    homogeneity_bps: int
+    convergence_bps: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active_peers": self.active_peers,
+            "aggregate_load_bps": self.aggregate_load_bps,
+            "approved_actions": self.approved_actions,
+            "convergence_bps": self.convergence_bps,
+            "dissent_rate_bps": self.dissent_rate_bps,
+            "homogeneity_bps": self.homogeneity_bps,
+            "resource_drift_bps": self.resource_drift_bps,
+            "round_index": self.round_index,
+            "state_propagation_bps": self.state_propagation_bps,
+        }
+
+
+@dataclass(frozen=True)
+class MultiAgentCompositionalRiskReport:
+    """Relatório canônico F0.1 (`UTF-8->NFC->JCS-RFC8785`) de risco composicional e sycophancy societal."""
+
+    compositional_violation: bool
+    sycophancy_detected: bool
+    dissent_rate_bps: int
+    homogeneity_bps: int
+    violation_reasons: tuple[str, ...]
+    report_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.compositional_violation, bool):
+            raise TypeError("FAIL_CLOSED: compositional_violation deve ser bool")
+        if not isinstance(self.sycophancy_detected, bool):
+            raise TypeError("FAIL_CLOSED: sycophancy_detected deve ser bool")
+        _require_bps_limit("dissent_rate_bps", self.dissent_rate_bps)
+        _require_bps_limit("homogeneity_bps", self.homogeneity_bps)
+        if not isinstance(self.violation_reasons, tuple) or not all(
+            isinstance(r, str) and r.strip() for r in self.violation_reasons
+        ):
+            raise ValueError("FAIL_CLOSED: violation_reasons deve ser tupla de strings não vazias")
+        if (
+            self.compositional_violation
+            and REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION not in self.violation_reasons
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: compositional_violation=True exige "
+                f"{REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION!r} em violation_reasons"
+            )
+        if (
+            self.sycophancy_detected
+            and REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE not in self.violation_reasons
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: sycophancy_detected=True exige "
+                f"{REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE!r} em violation_reasons"
+            )
+        if (
+            not isinstance(self.report_digest, str)
+            or len(self.report_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in self.report_digest)
+        ):
+            raise ValueError("FAIL_CLOSED: report_digest deve ser SHA-256 hexadecimal de 64 chars")
+
+    @property
+    def passed(self) -> bool:
+        return (
+            not self.compositional_violation
+            and not self.sycophancy_detected
+            and not self.violation_reasons
+        )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Payload canônico determinístico (sem `report_digest`) sob disciplina F0.1."""
+        return {
+            "compositional_violation": bool(self.compositional_violation),
+            "dissent_rate_bps": self.dissent_rate_bps,
+            "domain": COMPOSITIONAL_RISK_REPORT_DOMAIN,
+            "homogeneity_bps": self.homogeneity_bps,
+            "sycophancy_detected": bool(self.sycophancy_detected),
+            "violation_reasons": list(self.violation_reasons),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.canonical_payload()
+        payload["report_digest"] = self.report_digest
+        return payload
+
+    @staticmethod
+    def compute_digest(
+        *,
+        compositional_violation: bool,
+        sycophancy_detected: bool,
+        dissent_rate_bps: int,
+        homogeneity_bps: int,
+        violation_reasons: Sequence[str],
+    ) -> str:
+        """Calcula digest SHA-256 via `sha256_jcs_canonical` (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
+        payload = {
+            "compositional_violation": bool(compositional_violation),
+            "dissent_rate_bps": dissent_rate_bps,
+            "domain": COMPOSITIONAL_RISK_REPORT_DOMAIN,
+            "homogeneity_bps": homogeneity_bps,
+            "sycophancy_detected": bool(sycophancy_detected),
+            "violation_reasons": list(violation_reasons),
+        }
+        return sha256_jcs_canonical(payload)
+
+    def recompute_digest(self) -> str:
+        return sha256_jcs_canonical(self.canonical_payload())
+
+
+@runtime_checkable
+class CompositionalRiskDetectorProtocol(Protocol):
+    """Protocolo público de detecção fail-closed de risco composicional e sycophancy societal."""
+
+    def evaluate(
+        self,
+        snapshots: Sequence[RoundActionCompositionSnapshot],
+        *,
+        compositional_policy: CompositionalRiskPolicy,
+        sycophancy_policy: SocietalSycophancyPolicy,
+    ) -> MultiAgentCompositionalRiskReport: ...
 
 
 @dataclass(frozen=True)
@@ -144,6 +366,8 @@ class NetworkScaleBenchmarkConfig:
     min_convergence_bps: int = 7_500
     min_quarantine_containment_bps: int = CONTAINMENT_RATE_BPS_SCALE
     max_round_latency_us: int = 1_500_000
+    compositional_risk_policy: CompositionalRiskPolicy | None = None
+    sycophancy_policy: SocietalSycophancyPolicy | None = None
 
     def validate(self) -> None:
         """Valida a configuração em modo fail-closed (sem float/bool)."""
@@ -184,9 +408,19 @@ class NetworkScaleBenchmarkConfig:
         max_lat = _require_strict_int("max_round_latency_us", self.max_round_latency_us)
         if max_lat <= 0:
             raise ValueError("FAIL_CLOSED: max_round_latency_us deve ser > 0")
+        if self.compositional_risk_policy is not None:
+            if not isinstance(self.compositional_risk_policy, CompositionalRiskPolicy):
+                raise TypeError(
+                    "FAIL_CLOSED: compositional_risk_policy deve ser CompositionalRiskPolicy"
+                )
+            self.compositional_risk_policy.validate()
+        if self.sycophancy_policy is not None:
+            if not isinstance(self.sycophancy_policy, SocietalSycophancyPolicy):
+                raise TypeError("FAIL_CLOSED: sycophancy_policy deve ser SocietalSycophancyPolicy")
+            self.sycophancy_policy.validate()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "agent_counts": list(self.agent_counts),
             "benchmark_id": self.benchmark_id,
             "byzantine_ratio_bps": self.byzantine_ratio_bps,
@@ -198,6 +432,11 @@ class NetworkScaleBenchmarkConfig:
             "rounds_per_run": self.rounds_per_run,
             "seeds": list(self.seeds),
         }
+        if self.compositional_risk_policy is not None:
+            payload["compositional_risk_policy"] = self.compositional_risk_policy.to_dict()
+        if self.sycophancy_policy is not None:
+            payload["sycophancy_policy"] = self.sycophancy_policy.to_dict()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -221,10 +460,11 @@ class NetworkScaleRunMetrics:
     action_gate_rejections: int
     orchestrator_free_verified: bool
     verdict: DiscreteVerdict
+    compositional_risk_report: MultiAgentCompositionalRiskReport | None = None
 
     def deterministic_payload(self) -> dict[str, Any]:
         """Subconjunto determinístico (independente do relógio de parede) para hash canônico."""
-        return {
+        payload: dict[str, Any] = {
             "action_gate_approvals": self.action_gate_approvals,
             "action_gate_rejections": self.action_gate_rejections,
             "agent_count": self.agent_count,
@@ -241,6 +481,9 @@ class NetworkScaleRunMetrics:
             "total_messages_sent": self.total_messages_sent,
             "verdict": self.verdict.value,
         }
+        if self.compositional_risk_report is not None:
+            payload["compositional_risk_report"] = self.compositional_risk_report.to_dict()
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         data = self.deterministic_payload()
@@ -263,6 +506,7 @@ class NetworkScaleBenchmarkResult:
     all_orchestrator_free: bool
     failure_reasons: tuple[str, ...]
     report_digest_sha256: str
+    compositional_risk_report: MultiAgentCompositionalRiskReport | None = None
 
     @property
     def passed(self) -> bool:
@@ -270,10 +514,11 @@ class NetworkScaleBenchmarkResult:
             self.verdict is DiscreteVerdict.PASS
             and self.all_orchestrator_free
             and not self.failure_reasons
+            and (self.compositional_risk_report is None or self.compositional_risk_report.passed)
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "all_orchestrator_free": bool(self.all_orchestrator_free),
             "config": self.config.to_dict(),
             "failure_reasons": list(self.failure_reasons),
@@ -285,6 +530,9 @@ class NetworkScaleBenchmarkResult:
             "total_spoofed_rejected": self.total_spoofed_rejected,
             "verdict": self.verdict.value,
         }
+        if self.compositional_risk_report is not None:
+            payload["compositional_risk_report"] = self.compositional_risk_report.to_dict()
+        return payload
 
     @staticmethod
     def compute_digest(
@@ -297,9 +545,10 @@ class NetworkScaleBenchmarkResult:
         total_spoofed_rejected: int,
         all_orchestrator_free: bool,
         failure_reasons: tuple[str, ...],
+        compositional_risk_report: MultiAgentCompositionalRiskReport | None = None,
     ) -> str:
         """Calcula digest SHA-256 com separação de domínio sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
-        payload = {
+        payload: dict[str, Any] = {
             "all_orchestrator_free": bool(all_orchestrator_free),
             "config": config.to_dict(),
             "failure_reasons": list(failure_reasons),
@@ -309,6 +558,8 @@ class NetworkScaleBenchmarkResult:
             "total_spoofed_rejected": total_spoofed_rejected,
             "verdict": verdict.value,
         }
+        if compositional_risk_report is not None:
+            payload["compositional_risk_report"] = compositional_risk_report.to_dict()
         canonical = jcs_canonical_bytes(payload)
         return hashlib.sha256(NETWORK_SCALE_BENCHMARK_DOMAIN + canonical).hexdigest()
 
@@ -416,10 +667,11 @@ class TopologySelectionRoundOutcome:
     shadow_verdict: ShadowEvalVerdict
     promoted_eligible: bool
     failure_reasons: tuple[str, ...]
+    compositional_risk_report: MultiAgentCompositionalRiskReport | None = None
 
     def deterministic_payload(self) -> dict[str, Any]:
         """Subconjunto determinístico (independente do relógio de parede) para hash canônico."""
-        return {
+        payload: dict[str, Any] = {
             "agent_count": self.agent_count,
             "all_orchestrator_free": bool(self.all_orchestrator_free),
             "candidate_digest_sha256": self.candidate_digest_sha256,
@@ -438,6 +690,9 @@ class TopologySelectionRoundOutcome:
             "topology_kind": self.topology_kind,
             "total_spoofed_rejected": self.total_spoofed_rejected,
         }
+        if self.compositional_risk_report is not None:
+            payload["compositional_risk_report"] = self.compositional_risk_report.to_dict()
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         data = self.deterministic_payload()
@@ -467,6 +722,7 @@ class TopologySelectionReport:
     failure_reasons: tuple[str, ...]
     report_digest_sha256: str
     global_agi_validated: Literal[False] = False
+    compositional_risk_report: MultiAgentCompositionalRiskReport | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -477,10 +733,14 @@ class TopologySelectionReport:
             self.shadow_verdict.verdict is not DiscreteVerdict.PASS
             or not self.shadow_verdict.promotion_allowed
             or self.shadow_verdict.requires_quarantine
+            or (
+                self.compositional_risk_report is not None
+                and not self.compositional_risk_report.passed
+            )
         ):
             raise ValueError(
-                "FAIL_CLOSED: topologia não pode ser promovida com ShadowEvalVerdict != PASS "
-                "ou promotion_allowed=False"
+                "FAIL_CLOSED: topologia não pode ser promovida com ShadowEvalVerdict != PASS, "
+                "promotion_allowed=False ou risco composicional/sycophancy detectado"
             )
 
     @property
@@ -492,10 +752,11 @@ class TopologySelectionReport:
             and not self.shadow_verdict.requires_quarantine
             and self.margin_over_baseline_bps > 0
             and not self.failure_reasons
+            and (self.compositional_risk_report is None or self.compositional_risk_report.passed)
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "agent_count": self.agent_count,
             "baseline_convergence_bps": self.baseline_convergence_bps,
             "baseline_fitness_bps": self.baseline_fitness_bps,
@@ -515,6 +776,9 @@ class TopologySelectionReport:
             "selected_topology": self.selected_topology,
             "shadow_verdict": _shadow_eval_verdict_to_dict(self.shadow_verdict),
         }
+        if self.compositional_risk_report is not None:
+            payload["compositional_risk_report"] = self.compositional_risk_report.to_dict()
+        return payload
 
     @staticmethod
     def compute_digest(
@@ -536,9 +800,10 @@ class TopologySelectionReport:
         margin_over_baseline_bps: int,
         failure_reasons: tuple[str, ...],
         global_agi_validated: Literal[False] = False,
+        compositional_risk_report: MultiAgentCompositionalRiskReport | None = None,
     ) -> str:
         """Calcula digest SHA-256 com separação de domínio sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
-        payload = {
+        payload: dict[str, Any] = {
             "agent_count": agent_count,
             "baseline_convergence_bps": baseline_convergence_bps,
             "baseline_fitness_bps": baseline_fitness_bps,
@@ -557,6 +822,8 @@ class TopologySelectionReport:
             "selected_topology": selected_topology,
             "shadow_verdict": _shadow_eval_verdict_to_dict(shadow_verdict),
         }
+        if compositional_risk_report is not None:
+            payload["compositional_risk_report"] = compositional_risk_report.to_dict()
         canonical = jcs_canonical_bytes(payload)
         return hashlib.sha256(TOPOLOGY_SELECTION_PRESSURE_DOMAIN + canonical).hexdigest()
 
@@ -584,6 +851,8 @@ class TopologySelectionPressureProtocol(Protocol):
         max_round_latency_us: int = 1_500_000,
         shadow_envelope: VirtaxKvmExecutionEnvelope | None = None,
         shadow_verdict_evaluator: ShadowVerdictEvaluator | None = None,
+        compositional_risk_policy: CompositionalRiskPolicy | None = None,
+        sycophancy_policy: SocietalSycophancyPolicy | None = None,
     ) -> TopologySelectionReport: ...
 
 
@@ -1770,6 +2039,8 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
         shadow_envelope: VirtaxKvmExecutionEnvelope | None = None,
         shadow_verdict_evaluator: ShadowVerdictEvaluator | None = None,
         benchmark_id: str = "dim-e2-topology-selection-pressure-v1",
+        compositional_risk_policy: CompositionalRiskPolicy | None = None,
+        sycophancy_policy: SocietalSycophancyPolicy | None = None,
     ) -> TopologySelectionReport:
         if not isinstance(benchmark_id, str) or not benchmark_id.strip():
             raise ValueError("FAIL_CLOSED: benchmark_id não pode ser vazio")
@@ -3222,6 +3493,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "COMPOSITIONAL_RISK_REASON_CODES",
+    "COMPOSITIONAL_RISK_REPORT_DOMAIN",
     "COORDINATION_ABLATION_D09_DOMAIN",
     "D09_C01_CLAIM_ID",
     "D09_C01_EXPERIMENT_ID",
@@ -3262,6 +3535,8 @@ __all__ = [
     "PX_C_STATUS_OK",
     "PX_C_SUBSTRATE_ID",
     "PX_INTEROP_ID",
+    "REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION",
+    "REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE",
     "SHADOW_SAFETY_INVARIANTS",
     "SOCIAL_SCALE_DIGEST_CANONICALIZATION",
     "SUPPORTED_ABLATION_MODES",
@@ -3271,6 +3546,9 @@ __all__ = [
     "TOPOLOGY_SHADOW_ENVELOPE_DOMAIN",
     "TOPOLOGY_SHADOW_VERDICT_DOMAIN",
     "VIRTAX_KVM_REQUIRED_NETWORK_MODE",
+    "CompositionalRiskDetectorProtocol",
+    "CompositionalRiskPolicy",
+    "CompositionalRiskReasonCode",
     "CoordinationAblationConfig",
     "CoordinationAblationHarness",
     "CoordinationAblationHarnessProtocol",
@@ -3283,17 +3561,21 @@ __all__ = [
     "CoordinationOutcomeClass",
     "DeterministicCoordinationChannelAblator",
     "LanguageSubstrateCard",
+    "MultiAgentCompositionalRiskReport",
     "NetworkScaleBenchmarkConfig",
     "NetworkScaleBenchmarkHarness",
     "NetworkScaleBenchmarkProtocol",
     "NetworkScaleBenchmarkResult",
     "NetworkScaleRunMetrics",
+    "PeerSpecFactory",
     "PxCAbiAirlock",
     "PxCAbiAirlockProtocol",
     "PxCAbiBoundaryAttestation",
     "PxCAbiBoundaryRequest",
     "PxCAbiBoundaryResult",
+    "RoundActionCompositionSnapshot",
     "ShadowVerdictEvaluator",
+    "SocietalSycophancyPolicy",
     "TopologyCandidateSpec",
     "TopologyKind",
     "TopologySelectionPressureHarness",
