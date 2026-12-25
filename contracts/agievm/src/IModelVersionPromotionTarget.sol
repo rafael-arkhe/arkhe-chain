@@ -30,6 +30,7 @@ interface IModelVersionPromotionTarget {
     error InvalidIntegrityHash();
     error OpenWeightRequiresAdvisoryOnly();
     error OpenWeightBundleAlreadyBound(bytes32 modelId);
+    error OpenWeightSpecAlreadyBound(bytes32 modelId);
     error MissingProvenanceOrIntegrity(bytes32 modelId);
     error InvalidArchExpressivityDigest();
     error ModelArchExpressivityDigestAlreadyBound(bytes32 modelId);
@@ -58,6 +59,8 @@ interface IModelVersionPromotionTarget {
     function openWeightBundleSpec(bytes32 modelId) external view returns (OpenWeightBundleSpec memory);
 
     function isOpenWeightAdvisoryOnly(bytes32 modelId) external view returns (bool);
+
+    function requiresProvenanceAndIntegrityOnActivate(bytes32 modelId) external view returns (bool);
 
     function modelPreregHash(bytes32 modelId) external view returns (bytes32);
 
