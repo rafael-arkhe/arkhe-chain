@@ -4405,6 +4405,42 @@ def test_agi_to_asi_transition_gate_enforces_phi_c_gap1_boundary_and_camada0_non
     assert approved_auth.global_agi_validated is False
 
 
+def test_asm_candidate_act_digest_is_f01_nfc_nfd_invariant() -> None:
+    """Teste consumidor F0.1: AsmCandidateAct.digest() deve usar `UTF-8 -> NFC -> JCS` (NFC == NFD)."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.operational_governance import AsmCandidateAct, AsmTransitionKind
+
+    nfc_key = unicodedata.normalize("NFC", "memória-ação-café")
+    nfd_key = unicodedata.normalize("NFD", "memória-ação-café")
+    assert nfc_key != nfd_key
+
+    nfc_scope = unicodedata.normalize("NFC", "asm:transição-estado")
+    nfd_scope = unicodedata.normalize("NFD", "asm:transição-estado")
+    assert nfc_scope != nfd_scope
+
+    act_nfc = AsmCandidateAct(
+        transition_kind=AsmTransitionKind.ASM_RETRO_REWEIGHT,
+        target_keys=(nfc_key,),
+        rationale_digest=_hex64("a"),
+        action_scope=nfc_scope,
+        delta=0.25,
+        causal_parents=(nfc_key,),
+    )
+    act_nfd = AsmCandidateAct(
+        transition_kind=AsmTransitionKind.ASM_RETRO_REWEIGHT,
+        target_keys=(nfd_key,),
+        rationale_digest=_hex64("a"),
+        action_scope=nfd_scope,
+        delta=0.25,
+        causal_parents=(nfd_key,),
+    )
+
+    expected_digest = sha256_jcs_canonical(act_nfc.canonical_payload())
+    assert act_nfc.digest() == act_nfd.digest() == expected_digest
+
+
 def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed() -> None:
     """Teste consumidor fail-closed: emissão não-shadow em ASI-2+ ou C2>=2 exige HumanEscalationBudget explícito."""
     from arkhe_runtime.fleet_quarantine import (
