@@ -29,6 +29,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_loads  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_VERSION = "1.0"
 STRIDE_SYMBOL_NOT_FOUND = "STRIDE_SYMBOL_NOT_FOUND"
@@ -261,8 +267,8 @@ def audit_stride_threat_model(
         ]
 
     try:
-        payload = json.loads(matches[0].group(1))
-    except json.JSONDecodeError as exc:
+        payload = strict_json_loads(matches[0].group(1), source=rel_doc)
+    except StrictParseError as exc:
         return [
             Finding(
                 code="STRIDE_SCHEMA_INVALID_JSON",

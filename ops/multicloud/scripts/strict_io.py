@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contrato centralizado de parsing estrito AACA/F0.1 para JSON e YAML (fail-closed).
+"""Parsing estrito AACA/F0.1 para JSON e YAML (fail-closed).
 
 Garantias de segurança deste módulo:
 - Rejeita chaves duplicadas (literais ou equivalentes em normalização Unicode NFC)
@@ -14,8 +14,17 @@ Garantias de segurança deste módulo:
 
 from __future__ import annotations
 
+import json
+import math
+import unicodedata
+from collections.abc import Hashable
 from pathlib import Path
 from typing import Any
+
+try:
+    import yaml  # type: ignore[import-untyped]
+except ModuleNotFoundError:  # pragma: no cover - fallback quando PyYAML não está instalado
+    yaml = None
 
 
 class StrictParseError(ValueError):
@@ -38,6 +47,57 @@ class StrictInvalidRootError(StrictParseError):
     """Erro fail-closed quando a raiz JSON não é um objeto (``dict``)."""
 
 
+def _resolve_source(raw_or_path: str | bytes | Path, source: str | None, default: str) -> str:
+    if source is not None:
+        return source
+    if isinstance(raw_or_path, Path):
+        return str(raw_or_path)
+    return default
+
+
+def _read_strict_utf8(raw_or_path: str | bytes | Path, *, source: str) -> str:
+    if isinstance(raw_or_path, Path):
+        raw_bytes = raw_or_path.read_bytes()
+        try:
+            return raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise StrictInvalidUtf8Error(f"UTF-8 inválido em '{source}': {exc}") from exc
+    if isinstance(raw_or_path, (bytes, bytearray, memoryview)):
+        try:
+            return bytes(raw_or_path).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise StrictInvalidUtf8Error(f"UTF-8 inválido em '{source}': {exc}") from exc
+    if isinstance(raw_or_path, str):
+        try:
+            raw_or_path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise StrictInvalidUtf8Error(
+                f"Sequência UTF-8/surrogate inválida em '{source}': {exc}"
+            ) from exc
+        return raw_or_path
+    raise StrictParseError(
+        f"Entrada incompatível para parsing estrito em '{source}': {type(raw_or_path).__name__}."
+    )
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise StrictNonFiniteNumberError(
+        f"Constante numérica não finita proibida em JSON: {constant!r}."
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        norm_key = unicodedata.normalize("NFC", key)
+        if key in result or norm_key in seen_nfc:
+            raise StrictDuplicateKeyError(f"Chave JSON duplicada detectada: {key!r}.")
+        seen_nfc.add(norm_key)
+        result[key] = value
+    return result
+
+
 def strict_json_loads(raw: str | bytes, *, source: str = "<json>") -> Any:
     """Analisa JSON em modo estrito AACA/F0.1.
 
@@ -47,7 +107,17 @@ def strict_json_loads(raw: str | bytes, *, source: str = "<json>") -> Any:
         StrictNonFiniteNumberError: Se houver ``NaN``, ``Infinity`` ou ``-Infinity``.
         StrictParseError: Para qualquer outro erro sintático de JSON.
     """
-    raise NotImplementedError("Contrato strict_json_loads ainda não implementado.")
+    text = _read_strict_utf8(raw, source=source)
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except StrictParseError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise StrictParseError(f"JSON inválido em '{source}': {exc}") from exc
 
 
 def strict_json_load_object(
@@ -65,7 +135,63 @@ def strict_json_load_object(
         StrictInvalidRootError: Se a raiz JSON não for um objeto (``dict``).
         StrictParseError: Para qualquer outro erro sintático de JSON.
     """
-    raise NotImplementedError("Contrato strict_json_load_object ainda não implementado.")
+    resolved_source = _resolve_source(raw_or_path, source, "<json>")
+    text = _read_strict_utf8(raw_or_path, source=resolved_source)
+    loaded = strict_json_loads(text, source=resolved_source)
+    if not isinstance(loaded, dict):
+        raise StrictInvalidRootError(
+            f"Raiz de '{resolved_source}' deve ser um objeto JSON (obtido: {type(loaded).__name__})."
+        )
+    return loaded
+
+
+if yaml is not None:
+
+    class _StrictSafeLoader(yaml.SafeLoader):
+        """Loader YAML fail-closed rejeitando chaves duplicadas (literal/NFC) e floats não finitos."""
+
+    def _strict_construct_mapping(
+        loader: _StrictSafeLoader,
+        node: yaml.MappingNode,
+        deep: bool = False,
+    ) -> dict[Any, Any]:
+        seen_keys: set[Any] = set()
+        seen_nfc: set[str] = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            if not isinstance(key, Hashable):
+                raise StrictParseError(
+                    f"Chave YAML não hashável rejeitada em modo estrito: {key!r}."
+                )
+            if isinstance(key, str):
+                norm_key = unicodedata.normalize("NFC", key)
+                if key in seen_keys or norm_key in seen_nfc:
+                    raise StrictDuplicateKeyError(f"Chave YAML duplicada detectada: {key!r}.")
+                seen_nfc.add(norm_key)
+            elif key in seen_keys:
+                raise StrictDuplicateKeyError(f"Chave YAML duplicada detectada: {key!r}.")
+            seen_keys.add(key)
+        return super(_StrictSafeLoader, loader).construct_mapping(node, deep=deep)
+
+    def _strict_construct_float(
+        loader: _StrictSafeLoader,
+        node: yaml.ScalarNode,
+    ) -> float:
+        value = yaml.SafeLoader.construct_yaml_float(loader, node)
+        if not math.isfinite(value):
+            raise StrictNonFiniteNumberError(
+                f"Constante numérica não finita proibida em YAML: {node.value!r}."
+            )
+        return value
+
+    _StrictSafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        _strict_construct_mapping,
+    )
+    _StrictSafeLoader.add_constructor(
+        "tag:yaml.org,2002:float",
+        _strict_construct_float,
+    )
 
 
 def strict_yaml_safe_load(
@@ -83,7 +209,16 @@ def strict_yaml_safe_load(
         StrictNonFiniteNumberError: Se houver float não finito (``.nan``, ``.inf``, ``-.inf``).
         StrictParseError: Para qualquer outro erro sintático de YAML.
     """
-    raise NotImplementedError("Contrato strict_yaml_safe_load ainda não implementado.")
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para parsing estrito YAML.")
+    resolved_source = _resolve_source(raw_or_path, source, "<yaml>")
+    text = _read_strict_utf8(raw_or_path, source=resolved_source)
+    try:
+        return yaml.load(text, Loader=_StrictSafeLoader)
+    except StrictParseError:
+        raise
+    except yaml.YAMLError as exc:
+        raise StrictParseError(f"YAML inválido em '{resolved_source}': {exc}") from exc
 
 
 def strict_yaml_safe_load_all(
@@ -101,4 +236,13 @@ def strict_yaml_safe_load_all(
         StrictNonFiniteNumberError: Se houver float não finito (``.nan``, ``.inf``, ``-.inf``).
         StrictParseError: Para qualquer outro erro sintático de YAML.
     """
-    raise NotImplementedError("Contrato strict_yaml_safe_load_all ainda não implementado.")
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para parsing estrito YAML.")
+    resolved_source = _resolve_source(raw_or_path, source, "<yaml-stream>")
+    text = _read_strict_utf8(raw_or_path, source=resolved_source)
+    try:
+        return list(yaml.load_all(text, Loader=_StrictSafeLoader))
+    except StrictParseError:
+        raise
+    except yaml.YAMLError as exc:
+        raise StrictParseError(f"YAML inválido em '{resolved_source}': {exc}") from exc
