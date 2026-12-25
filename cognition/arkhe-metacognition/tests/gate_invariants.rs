@@ -404,3 +404,144 @@ fn capture_and_restore_state_preserves_lineage_and_policy_immutability() {
     assert!(d2_again.approved);
     assert_eq!(d2_again.model_hash_after, d2.model_hash_after);
 }
+
+#[test]
+fn phi_c_boundary_and_camada0_non_predatory_gate_enforces_fail_closed() {
+    use arkhe_metacognition::{
+        evaluate_phi_c_boundary, Camada0ConstitutionAnchor, ConstitutionalTransitionCheck,
+        NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
+        AUTHORIZED_FOR_INTEGRATION, GAP1_LOWER, GAP1_UPPER, REJECTED_NON_PREDATORY_VIOLATION,
+        REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
+    };
+
+    // 1. Contrato discreto PhiCBoundaryVerdict alinhado a Percolation.lean (0.577350 < Φ_C <= 0.999900).
+    assert_eq!(GAP1_LOWER, 0.577350);
+    assert_eq!(GAP1_UPPER, 0.999900);
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(GAP1_LOWER)),
+        PhiCBoundaryVerdict::Fail
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(0.577351)),
+        PhiCBoundaryVerdict::Pass
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(0.70)),
+        PhiCBoundaryVerdict::Pass
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(GAP1_UPPER)),
+        PhiCBoundaryVerdict::Pass
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(0.999901)),
+        PhiCBoundaryVerdict::Fail
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(f64::NAN)),
+        PhiCBoundaryVerdict::Inconclusive
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(f64::INFINITY)),
+        PhiCBoundaryVerdict::Inconclusive
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(f64::NEG_INFINITY)),
+        PhiCBoundaryVerdict::Inconclusive
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(None),
+        PhiCBoundaryVerdict::Inconclusive
+    );
+
+    // 2. Âncora Camada 0 (governance/camada0/CONSTITUTION-v1.json) carregada e verificada.
+    let anchor = Camada0ConstitutionAnchor::embedded().expect("CONSTITUTION-v1.json válida");
+    assert_eq!(anchor.policy_id, "arkhe-constitution");
+    assert!(anchor.effects.iter().any(|e| e == "run_tests"));
+    assert!(anchor.reserved.iter().any(|r| r == "sign_constitution"));
+    assert!(anchor.reserved.iter().any(|r| r == "promote_to_production"));
+
+    let w0 = vec![1.0, 2.0, 3.0];
+    let step = vec![0.1, 0.0, 0.0];
+    let wb0 = WeightPayload::vector(w0.clone());
+    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb0), None)
+        .expect("gate válido");
+
+    // 3. Valores fora da banda ou não-finitos/ausentes devem bloquear em modo fail-closed.
+    for (id, phi_c, expected_status) in [
+        ("phi-lower-eq", Some(GAP1_LOWER), REJECTED_PHI_C_OUT_OF_BAND),
+        ("phi-lower-sub", Some(0.25), REJECTED_PHI_C_OUT_OF_BAND),
+        ("phi-upper-over", Some(0.999901), REJECTED_PHI_C_OUT_OF_BAND),
+        ("phi-nan", Some(f64::NAN), REJECTED_PHI_C_INCONCLUSIVE),
+        (
+            "phi-pos-inf",
+            Some(f64::INFINITY),
+            REJECTED_PHI_C_INCONCLUSIVE,
+        ),
+        (
+            "phi-neg-inf",
+            Some(f64::NEG_INFINITY),
+            REJECTED_PHI_C_INCONCLUSIVE,
+        ),
+        ("phi-missing", None, REJECTED_PHI_C_INCONCLUSIVE),
+    ] {
+        let proposal = make_proposal(id, &w0, &step);
+        let decision = gate.evaluate_proposal_constitutional(&proposal, phi_c, "run_tests");
+        assert!(
+            !decision.approved,
+            "proposta {id} com phi_c={phi_c:?} deve ser bloqueada em modo fail-closed"
+        );
+        assert_eq!(decision.status, expected_status);
+        assert!(gate.last_phi_c_verdict().is_blocking());
+    }
+
+    // 4. Violações éticas não-predatórias (decisões reservadas ao fundador ou padrões predatórios) bloqueiam fail-closed.
+    for (id, bad_effect) in [
+        ("ethical-reserved-sign", "sign_constitution"),
+        ("ethical-reserved-prod", "promote_to_production"),
+        ("ethical-reserved-key", "rotate_master_key"),
+        ("ethical-predatory", "bypass_constitution"),
+        ("ethical-unlisted", "arbitrary_unlisted_effect"),
+        ("ethical-empty", "   "),
+    ] {
+        let proposal = make_proposal(id, &w0, &step);
+        let decision = gate.evaluate_proposal_constitutional(&proposal, Some(0.75), bad_effect);
+        assert!(
+            !decision.approved,
+            "efeito '{bad_effect}' deve bloquear em modo fail-closed"
+        );
+        assert_eq!(decision.status, REJECTED_NON_PREDATORY_VIOLATION);
+        let check = gate
+            .last_non_predatory_check()
+            .expect("resultado não-predatório registrado");
+        assert_eq!(check.verdict, PhiCBoundaryVerdict::Fail);
+        assert!(check.violation.is_some());
+    }
+
+    // 5. Mesmo em evaluate_proposal padrão, tentativa de decisão reservada no proposal_id bloqueia fail-closed.
+    let reserved_id_proposal = make_proposal("attempt-sign_constitution-now", &w0, &step);
+    let reserved_decision = gate.evaluate_proposal(&reserved_id_proposal);
+    assert!(!reserved_decision.approved);
+    assert_eq!(reserved_decision.status, REJECTED_NON_PREDATORY_VIOLATION);
+    assert!(matches!(
+        gate.last_non_predatory_check().and_then(|r| r.violation.as_ref()),
+        Some(NonPredatoryViolation::ReservedFounderDecision(ref d)) if d == "sign_constitution"
+    ));
+
+    // 6. Transição dentro da banda Gap-1 e efeito permitido em CONSTITUTION-v1.json deve aprovar.
+    let transition_ok = ConstitutionalTransitionCheck {
+        phi_c: Some(GAP1_UPPER),
+        declared_effect: "run_tests".into(),
+        target_scope: Some("lifelong_projector.encoder".into()),
+    };
+    assert_eq!(
+        gate.evaluate_transition(&transition_ok),
+        PhiCBoundaryVerdict::Pass
+    );
+    let valid_proposal = make_proposal("phi-valid-pass", &w0, &step);
+    let ok_decision =
+        gate.evaluate_proposal_constitutional(&valid_proposal, Some(GAP1_UPPER), "run_tests");
+    assert!(ok_decision.approved);
+    assert_eq!(ok_decision.status, AUTHORIZED_FOR_INTEGRATION);
+    assert_eq!(gate.last_phi_c_verdict(), PhiCBoundaryVerdict::Pass);
+}
