@@ -220,14 +220,20 @@ test('desenvolvimento page formats native challenge expiration with explicit pt-
 });
 
 test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value', async () => {
-  const { readValidatedPemFile } = await import('../lib/client.ts');
+  const { readValidatedPemFile, PEM_KEY_EMPTY_ERROR, PEM_KEY_MAX_BYTES_ERROR } = await import('../lib/client.ts');
+  const { formatPemLoadError, DEFAULT_PEM_LOAD_ERROR } = await import('../lib/development-view-state.mjs');
 
-  // 1. Contrato puro readValidatedPemFile: aceita até 2 KiB, rejeita excesso, ausência e erro de leitura
+  // 1. Contrato puro readValidatedPemFile: aceita até 2 KiB, rejeita vazio, excesso, ausência e erro de leitura
   const pemContent = '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n';
   assert.equal(
     await readValidatedPemFile({ size: 2048, text: async () => pemContent }),
     pemContent,
     'arquivo PEM de exatamente 2048 bytes deve ser aceito',
+  );
+  await assert.rejects(
+    () => readValidatedPemFile({ size: 0, text: async () => '' }),
+    /O arquivo de chave PEM está vazio\./,
+    'arquivo PEM vazio deve ser rejeitado com erro específico',
   );
   await assert.rejects(
     () => readValidatedPemFile({ size: 2049, text: async () => pemContent }),
@@ -256,12 +262,44 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
     'falha de leitura do arquivo PEM deve ser rejeitada com erro explícito',
   );
 
-  // 2. Consumidor app/desenvolvimento/page.tsx: handler único handlePemFileChange com try/catch/finally e reset do input
+  // 2. Contrato puro formatPemLoadError: preserva erro específico de readValidatedPemFile e aplica fallback fail-closed
+  assert.equal(
+    formatPemLoadError(new Error(PEM_KEY_EMPTY_ERROR)),
+    PEM_KEY_EMPTY_ERROR,
+    'formatPemLoadError deve preservar a mensagem específica de arquivo PEM vazio',
+  );
+  assert.equal(
+    formatPemLoadError(new Error(PEM_KEY_MAX_BYTES_ERROR)),
+    PEM_KEY_MAX_BYTES_ERROR,
+    'formatPemLoadError deve preservar a mensagem específica de arquivo PEM acima de 2 KiB',
+  );
+  assert.equal(
+    formatPemLoadError('Chave PEM corrompida.'),
+    'Chave PEM corrompida.',
+    'formatPemLoadError deve aceitar string não vazia',
+  );
+  assert.equal(
+    formatPemLoadError(new Error('   ')),
+    DEFAULT_PEM_LOAD_ERROR,
+    'formatPemLoadError deve aplicar fallback fail-closed para Error com mensagem vazia',
+  );
+  assert.equal(
+    formatPemLoadError(null),
+    DEFAULT_PEM_LOAD_ERROR,
+    'formatPemLoadError deve aplicar fallback fail-closed para causa nula ou desconhecida',
+  );
+
+  // 3. Consumidor app/desenvolvimento/page.tsx: handler único handlePemFileChange preservando erro específico via formatPemLoadError
   const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
   assert.match(
     pageSource,
     /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
     'app/desenvolvimento/page.tsx deve importar readValidatedPemFile de @/lib/client',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bformatPemLoadError\b[^}]*\}\s*from\s*['"]@\/lib\/development-view-state\.mjs['"]/,
+    'app/desenvolvimento/page.tsx deve importar formatPemLoadError de @/lib/development-view-state.mjs',
   );
 
   const handlerMatch = pageSource.match(
@@ -271,13 +309,13 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
   const handlerSource = handlerMatch[0];
   assert.match(handlerSource, /\breadValidatedPemFile\s*\(/, 'handlePemFileChange deve delegar validação/leitura para readValidatedPemFile');
   assert.match(handlerSource, /\btry\s*\{/, 'handlePemFileChange deve usar try');
-  assert.match(handlerSource, /\bcatch\b/, 'handlePemFileChange deve tratar erros em catch');
+  assert.match(handlerSource, /\bcatch\s*\(\s*\w+\s*\)/, 'handlePemFileChange deve capturar o erro em catch(err)');
   assert.match(handlerSource, /\bfinally\s*\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]\s*;/, "handlePemFileChange deve sempre resetar event.target.value = '' em finally");
   assert.match(handlerSource, /setError\(['"]['"]\)/, "handlePemFileChange deve limpar erro anterior com setError('') em sucesso");
   assert.match(
     handlerSource,
-    /setError\(['"]Selecione uma chave PEM de até 2 KiB\.['"]\)/,
-    "handlePemFileChange deve reportar setError('Selecione uma chave PEM de até 2 KiB.') em falha",
+    /setError\(\s*formatPemLoadError\s*\(\s*\w+\s*\)\s*\)/,
+    'handlePemFileChange deve preservar o erro específico via setError(formatPemLoadError(err))',
   );
   assert.match(handlerSource, /onLoaded\(['"]['"]\)/, "handlePemFileChange deve limpar a chave carregada com onLoaded('') em falha");
 
@@ -303,5 +341,128 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
     pageSource,
     /file\.text\(\)\.then\(setReviewerPem\)/,
     'handler inline antigo de #native-preview-key deve ser removido',
+  );
+});
+
+test('test_resolve_development_view_state_fail_closed', async () => {
+  const { resolveDevelopmentViewState } = await import('../lib/development-view-state.mjs');
+
+  // 1. loading-session: enquanto user.isPending é verdadeiro, nunca exibe forbidden nem habilita bancada
+  const loadingState = resolveDevelopmentViewState({
+    user: { isPending: true, error: null, data: undefined },
+    overview: { isPending: true, error: null, data: undefined },
+    detail: { isPending: true, error: null, data: undefined },
+    effectiveSelected: '',
+  });
+  assert.equal(loadingState.kind, 'loading-session');
+  assert.equal(loadingState.isOwner, false);
+  assert.equal(loadingState.showWorkbench, false);
+  assert.equal(loadingState.useDetailData, false);
+
+  // 2. session-error: falha em /api/me prioriza session-error com retry e não mascara como forbidden
+  const sessionErrorState = resolveDevelopmentViewState({
+    user: { isPending: false, isError: true, error: new Error('HTTP 503'), data: undefined },
+    overview: { isPending: false, error: null, data: undefined },
+    detail: { isPending: false, error: null, data: undefined },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(sessionErrorState.kind, 'session-error');
+  assert.equal(sessionErrorState.isOwner, false);
+  assert.equal(sessionErrorState.showWorkbench, false);
+
+  // 3. forbidden (fail-closed): papel diferente de owner ou usuário ausente bloqueia acesso
+  for (const userCase of [
+    { isPending: false, error: null, data: { role: 'author' } },
+    { isPending: false, error: null, data: { role: 'reviewer' } },
+    { isPending: false, error: null, data: null },
+    null,
+  ]) {
+    const forbiddenState = resolveDevelopmentViewState({
+      user: userCase,
+      overview: { isPending: false, error: null, data: null },
+      detail: { isPending: false, error: null, data: null },
+      effectiveSelected: '',
+    });
+    assert.equal(forbiddenState.kind, 'forbidden');
+    assert.equal(forbiddenState.isOwner, false);
+    assert.equal(forbiddenState.showWorkbench, false);
+  }
+
+  // 4. detail-error: falha ao buscar detalhes de execução selecionada recusa fallback silencioso
+  const detailErrorState = resolveDevelopmentViewState({
+    user: { isPending: false, error: null, data: { role: 'owner' } },
+    overview: { isPending: false, error: null, data: { runs: [{ id: 'run-1' }] } },
+    detail: { isPending: false, isError: true, error: new Error('Falha ao carregar execução'), data: { id: 'run-1' } },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(detailErrorState.kind, 'detail-error');
+  assert.equal(detailErrorState.isOwner, true);
+  assert.equal(detailErrorState.showWorkbench, true);
+  assert.equal(detailErrorState.isDetailError, true);
+  assert.equal(detailErrorState.isDetailPending, false);
+  assert.equal(detailErrorState.useDetailData, false);
+
+  // 5. ready com detalhe pendente: sinaliza isDetailPending sem liberar activeRun
+  const detailPendingState = resolveDevelopmentViewState({
+    user: { isPending: false, error: null, data: { role: 'owner' } },
+    overview: { isPending: false, error: null, data: { runs: [{ id: 'run-1' }] } },
+    detail: { isPending: true, error: null, data: undefined },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(detailPendingState.kind, 'ready');
+  assert.equal(detailPendingState.isDetailPending, true);
+  assert.equal(detailPendingState.isDetailError, false);
+  assert.equal(detailPendingState.useDetailData, false);
+
+  // 6. ready com detalhe carregado: libera useDetailData
+  const readyState = resolveDevelopmentViewState({
+    user: { isPending: false, error: null, data: { role: 'owner' } },
+    overview: { isPending: false, error: null, data: { runs: [{ id: 'run-1' }] } },
+    detail: { isPending: false, error: null, data: { id: 'run-1', state: 'passed' } },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(readyState.kind, 'ready');
+  assert.equal(readyState.isOwner, true);
+  assert.equal(readyState.showWorkbench, true);
+  assert.equal(readyState.isDetailPending, false);
+  assert.equal(readyState.isDetailError, false);
+  assert.equal(readyState.useDetailData, true);
+
+  // 7. Consumidor app/desenvolvimento/page.tsx: usa resolveDevelopmentViewState, trata sessão/detalhe com LoadingCards e QueryPanelState e remove fallback silencioso
+  const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bresolveDevelopmentViewState\b[^}]*\}\s*from\s*['"]@\/lib\/development-view-state\.mjs['"]/,
+    'app/desenvolvimento/page.tsx deve importar resolveDevelopmentViewState de @/lib/development-view-state.mjs',
+  );
+  assert.match(
+    pageSource,
+    /resolveDevelopmentViewState\(\s*\{\s*user\s*,\s*overview\s*,\s*detail\s*,\s*effectiveSelected\s*\}\s*\)/,
+    'app/desenvolvimento/page.tsx deve invocar resolveDevelopmentViewState({ user, overview, detail, effectiveSelected })',
+  );
+  assert.match(
+    pageSource,
+    /viewState\.kind\s*===\s*['"]loading-session['"][\s\S]{0,220}<LoadingCards\s*\/>/,
+    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> no estado loading-session',
+  );
+  assert.match(
+    pageSource,
+    /viewState\.kind\s*===\s*['"]session-error['"][\s\S]{0,320}<QueryPanelState[\s\S]{0,260}error=\{user\.error\}[\s\S]{0,220}onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]{0,140}retryDisabled=\{user\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve renderizar QueryPanelState com user.refetch() e user.isFetching no estado session-error',
+  );
+  assert.match(
+    pageSource,
+    /viewState\.kind\s*===\s*['"]forbidden['"]/,
+    'app/desenvolvimento/page.tsx deve tratar explicitamente o estado forbidden',
+  );
+  assert.match(
+    pageSource,
+    /<QueryPanelState[\s\S]{0,240}isPending=\{viewState\.isDetailPending\}[\s\S]{0,140}isError=\{viewState\.isDetailError\}[\s\S]{0,140}error=\{detail\.error\}[\s\S]{0,220}onRetry=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}[\s\S]{0,140}retryDisabled=\{detail\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve envolver o detalhe da execução em QueryPanelState com detail.refetch() e detail.isFetching',
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /detail\.data\s*\?\?\s*selectedSummary/,
+    'app/desenvolvimento/page.tsx não deve fazer fallback silencioso de detail.data para selectedSummary',
   );
 });
