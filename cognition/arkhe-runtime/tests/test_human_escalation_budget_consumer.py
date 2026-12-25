@@ -334,3 +334,44 @@ def test_action_gate_bitllm_and_clock_regression_fail_closed_to_hold() -> None:
     assert (
         client.last_human_escalation_decision.reason_code == HUMAN_ESCALATION_CLOCK_REGRESSION_CODE
     )
+
+
+def test_authority_token_sign_asi2_requires_human_escalation_budget_fail_closed() -> None:
+    """Teste consumidor fail-closed: AuthorityToken.sign não-shadow em ASI-2+ ou C2>=2 exige HumanEscalationBudget."""
+    priv_hex, _ = generate_authority_keypair()
+
+    with pytest.raises(
+        AuthorityTokenError, match=f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}"
+    ):
+        AuthorityToken.sign(
+            token_id="tok-asi2-no-budget",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="fleet:act",
+            epoch_id=1,
+            issued_at_unix_secs=400.0,
+            ttl_secs=60.0,
+            private_key_hex=priv_hex,
+            stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            human_escalation_budget=None,
+        )
+
+    with pytest.raises(
+        AuthorityTokenError, match=f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}"
+    ):
+        AuthorityToken.sign(
+            token_id="tok-c2-no-budget",
+            subject_did="did:arkhe:agent-c2",
+            capability_scope="fleet:act",
+            epoch_id=1,
+            issued_at_unix_secs=400.0,
+            ttl_secs=60.0,
+            private_key_hex=priv_hex,
+            stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+            shadow_only=False,
+            autonomy_stage="ASI-1",
+            requested_c2_level=2,
+            human_escalation_budget=None,
+        )
