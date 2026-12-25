@@ -16,6 +16,7 @@ on:
       - "site/**"
       - "vendor/**"
       - "apps/preflight/**"
+      - ".github/workflows/offline-web-policy.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import sys
 import tempfile
@@ -358,6 +359,180 @@ jobs:
             divergent,
             [],
             msg="Divergent rafael-arkhe/arkhe Hub SHA-40 pins detected:\n" + "\n".join(divergent),
+        )
+
+    @staticmethod
+    def _workflow_path_matches_pattern(rel_wf: str, pattern: str) -> bool:
+        normalized = pattern.strip()
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        if not normalized:
+            return False
+        if normalized == rel_wf:
+            return True
+        if normalized.endswith("/**"):
+            return rel_wf.startswith(normalized[:-2])
+        return fnmatch.fnmatchcase(rel_wf, normalized)
+
+    @classmethod
+    def _find_missing_workflow_self_paths(cls, doc: dict[object, object], rel_wf: str) -> list[str]:
+        on_block = doc.get("on")
+        if on_block is None and True in doc:
+            on_block = doc.get(True)
+        if not isinstance(on_block, dict):
+            return []
+
+        missing: list[str] = []
+        for trigger in ("push", "pull_request", "pull_request_target"):
+            trigger_cfg = on_block.get(trigger)
+            if not isinstance(trigger_cfg, dict):
+                continue
+            paths = trigger_cfg.get("paths")
+            if not isinstance(paths, list):
+                continue
+
+            matched = False
+            for raw_pattern in paths:
+                if not isinstance(raw_pattern, str):
+                    continue
+                pattern = raw_pattern.strip()
+                if not pattern:
+                    continue
+                if pattern.startswith("!"):
+                    if cls._workflow_path_matches_pattern(rel_wf, pattern[1:]):
+                        matched = False
+                elif cls._workflow_path_matches_pattern(rel_wf, pattern):
+                    matched = True
+
+            if not matched:
+                missing.append(
+                    f"{rel_wf} [{trigger}.paths]: missing self-path '{rel_wf}' (paths={paths!r})"
+                )
+        return missing
+
+    def test_path_filtered_workflows_include_self_path(self) -> None:
+        # Synthetic negative checks: omitting the workflow self-path in push.paths or
+        # pull_request.paths (or negating it) must fail immediately.
+        missing_push_doc = cwp.load_yaml_document(
+            """
+name: synthetic-missing-push-self
+on:
+  pull_request:
+    paths:
+      - "packages/example/**"
+      - ".github/workflows/synthetic.yml"
+  push:
+    branches: [main]
+    paths:
+      - "packages/example/**"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        )
+        self.assertEqual(
+            len(
+                self._find_missing_workflow_self_paths(
+                    missing_push_doc, ".github/workflows/synthetic.yml"
+                )
+            ),
+            1,
+        )
+
+        missing_pr_doc = cwp.load_yaml_document(
+            """
+name: synthetic-missing-pr-self
+on:
+  pull_request:
+    paths:
+      - "packages/example/**"
+  push:
+    branches: [main]
+    paths:
+      - "packages/example/**"
+      - ".github/workflows/synthetic.yml"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        )
+        self.assertEqual(
+            len(
+                self._find_missing_workflow_self_paths(
+                    missing_pr_doc, ".github/workflows/synthetic.yml"
+                )
+            ),
+            1,
+        )
+
+        negated_self_doc = cwp.load_yaml_document(
+            """
+name: synthetic-negated-self
+on:
+  push:
+    paths:
+      - ".github/workflows/**"
+      - "!.github/workflows/synthetic.yml"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        )
+        self.assertEqual(
+            len(
+                self._find_missing_workflow_self_paths(
+                    negated_self_doc, ".github/workflows/synthetic.yml"
+                )
+            ),
+            1,
+        )
+
+        glob_self_doc = cwp.load_yaml_document(
+            """
+name: synthetic-glob-self
+on:
+  push:
+    paths:
+      - ".github/workflows/**"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        )
+        self.assertEqual(
+            self._find_missing_workflow_self_paths(
+                glob_self_doc, ".github/workflows/synthetic.yml"
+            ),
+            [],
+        )
+
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        workflow_files = sorted(
+            list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml"))
+        )
+        self.assertGreater(len(workflow_files), 0)
+
+        missing_self_paths: list[str] = []
+        for wf_path in workflow_files:
+            rel_wf = wf_path.relative_to(REPO_ROOT).as_posix()
+            doc = cwp.load_yaml_document(wf_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(doc, dict):
+                continue
+            missing_self_paths.extend(self._find_missing_workflow_self_paths(doc, rel_wf))
+
+        self.assertEqual(
+            missing_self_paths,
+            [],
+            msg="Path-filtered workflows missing self-path in trigger paths:\n"
+            + "\n".join(missing_self_paths),
         )
 
     @staticmethod
