@@ -20,6 +20,7 @@ on:
       - "package.json"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
+      - ".github/workflows/i18n-kit.yml"
   release:
     types: [published]
 
