@@ -386,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error::auditoria SMT falhou: {exc}", file=sys.stderr)
         return 1
 
-    text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(text, encoding="utf-8")

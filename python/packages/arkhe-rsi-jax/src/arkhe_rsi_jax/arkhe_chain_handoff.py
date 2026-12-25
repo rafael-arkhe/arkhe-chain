@@ -25,6 +25,7 @@ import blake3
 import numpy as np
 
 from arkhe_rsi_jax import rsi_evidence
+from arkhe_rsi_jax._canonical_jcs import CanonicalJcsError, strict_json_loads
 
 DEFAULT_MODULE_ID = "arkhe-learning"
 DEFAULT_MODULE_VERSION = "3.3.0"
@@ -42,6 +43,15 @@ REQUIRED_WORKER_RECORD_FIELDS = (
     "output_digest",
     "evidence_refs",
     "execution_id",
+)
+ALLOWED_WORKER_RECORD_FIELDS = frozenset(
+    {
+        *REQUIRED_WORKER_RECORD_FIELDS,
+        "confidence_bps",
+        "uncertainty_note",
+        "ewc_metadata",
+        "ewc_metadata_digest",
+    }
 )
 
 
@@ -240,6 +250,12 @@ def validate_worker_execution_record(record: Mapping[str, Any]) -> None:
     if not isinstance(record, Mapping):
         raise HandoffValidationError("WorkerExecutionRecord deve ser um objeto JSON.")
 
+    unknown_fields = sorted(set(record.keys()) - ALLOWED_WORKER_RECORD_FIELDS)
+    if unknown_fields:
+        raise HandoffValidationError(
+            f"Campos desconhecidos não permitidos em WorkerExecutionRecord: {unknown_fields!r}"
+        )
+
     for field in REQUIRED_WORKER_RECORD_FIELDS:
         if field not in record:
             raise HandoffValidationError(f"Campo obrigatório ausente: {field!r}")
@@ -306,7 +322,10 @@ def write_worker_execution_record(path: str | Path, record: Mapping[str, Any]) -
 
 def load_and_validate_worker_execution_record(path: str | Path) -> dict[str, Any]:
     """Carrega e valida um arquivo JSON ``WorkerExecutionRecord``."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        raw = strict_json_loads(Path(path).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
+        raise HandoffValidationError(f"JSON inválido em WorkerExecutionRecord: {exc}") from exc
     validate_worker_execution_record(raw)
     return raw
 
@@ -452,7 +471,9 @@ def main(argv: list[str] | None = None) -> int:
         token=args.token,
         timeout_secs=args.timeout,
     )
-    sys.stdout.write(json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stdout.write(
+        json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+    )
     return 0
 
 

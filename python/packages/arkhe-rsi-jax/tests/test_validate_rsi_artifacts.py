@@ -167,11 +167,11 @@ def test_rejects_empty_bundle_without_replication_manifest(tmp_path: Path) -> No
         ({"seeds": [99]}, "constar na lista 'seeds'"),
         (
             {"compute_cost": {"estimated_flops": float("nan"), "wall_clock_seconds": 1.0}},
-            "estimated_flops",
+            "NaN",
         ),
         (
             {"compute_cost": {"estimated_flops": 100.0, "wall_clock_seconds": float("inf")}},
-            "wall_clock_seconds",
+            "Infinity",
         ),
         (
             {"compute_cost": {"estimated_flops": True, "wall_clock_seconds": 1.0}},

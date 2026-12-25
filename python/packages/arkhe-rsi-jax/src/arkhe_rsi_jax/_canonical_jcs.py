@@ -102,7 +102,7 @@ def _jcs_encode_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return _jcs_encode_number(value)
     if isinstance(value, str):
-        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False)
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False, allow_nan=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
     if isinstance(value, Mapping):
@@ -122,7 +122,7 @@ def _jcs_encode_value(value: Any) -> str:
             normalized_items[normalized_key] = item_value
         sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
         members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(normalized_items[k])}"
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode_value(normalized_items[k])}"
             for k in sorted_keys
         ]
         return "{" + ",".join(members) + "}"
@@ -137,6 +137,36 @@ def canonical_jcs_bytes(payload: Any) -> bytes:
     return _jcs_encode_value(payload).encode("utf-8")
 
 
+def _reject_json_constant(constant: str) -> Any:
+    """Rejeita constantes JSON não finitas (NaN/Infinity/-Infinity) em modo fail-closed."""
+    raise CanonicalJcsError(
+        f"Constante JSON não finita proibida (RFC 8259 / F0-I03): {constant!r}",
+        reason="invalid_jcs_non_finite_number",
+    )
+
+
+def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves duplicadas literais e colisões após normalização Unicode NFC."""
+    result: dict[str, Any] = {}
+    seen_nfc: dict[str, str] = {}
+    for key, value in pairs:
+        normalized_key = _jcs_normalize_utf8_nfc(key)
+        if key in result:
+            raise CanonicalJcsError(
+                f"Chave JSON duplicada proibida (RFC 8785 / F0-I03): {key!r}",
+                reason="json_duplicate_key",
+            )
+        if normalized_key in seen_nfc:
+            raise CanonicalJcsError(
+                f"Colisão de chaves JSON após normalização NFC (RFC 8785 / F0-I03): "
+                f"{seen_nfc[normalized_key]!r} vs {key!r} -> {normalized_key!r}",
+                reason="jcs_nfc_key_collision",
+            )
+        seen_nfc[normalized_key] = key
+        result[key] = value
+    return result
+
+
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Decodifica JSON em modo fail-closed (RFC 8259 / RFC 8785 / ``F0-I03``).
 
@@ -149,7 +179,25 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     - Rejeita colisões de chaves após normalização Unicode NFC com
       ``CanonicalJcsError(reason="jcs_nfc_key_collision")``.
     """
-    raise NotImplementedError("strict_json_loads contract pending implementation")
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise CanonicalJcsError(
+                f"Payload JSON inválido em UTF-8 estrito: {exc}",
+                reason="invalid_jcs_utf8_string",
+            ) from exc
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise TypeError(
+            f"strict_json_loads espera str, bytes ou bytearray, recebido {type(raw).__name__}"
+        )
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs_hook,
+        parse_constant=_reject_json_constant,
+    )
 
 
 __all__ = [

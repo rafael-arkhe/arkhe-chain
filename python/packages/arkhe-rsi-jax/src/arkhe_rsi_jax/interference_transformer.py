@@ -1139,7 +1139,7 @@ def _write_text(path_str, content):
 def _write_json(path_str, payload):
     path = Path(path_str)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def main(argv=None):
