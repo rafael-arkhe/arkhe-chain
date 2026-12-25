@@ -168,7 +168,7 @@ class FailureModesTableParityTests(unittest.TestCase):
         )
 
         # 2. .pre-commit-config.yaml: deve declarar hook executando o teste de paridade
-        #    e disparar ao alterar `contracts/agievm/src/ReasonCodes.sol`.
+        # e monitorar `contracts/agievm/src/ReasonCodes.sol` em `files:`.
         self.assertTrue(PRECOMMIT_PATH.is_file(), f"Pre-commit config ausente: {PRECOMMIT_PATH}")
         precommit_text = PRECOMMIT_PATH.read_text(encoding="utf-8")
         self.assertRegex(
@@ -177,20 +177,29 @@ class FailureModesTableParityTests(unittest.TestCase):
             f"Hook local executando `{PARITY_TEST_REL}` ausente em `.pre-commit-config.yaml`.",
         )
         hook_match = re.search(
-            r"id:\s*failure-modes-table-parity\b.*?\n\s*files:\s*['\"]([^'\"]+)['\"]",
+            r"-\s+id:\s*failure-modes-table-parity\b.*?(?=\n\s*-\s+(?:id|repo):|\Z)",
             precommit_text,
             re.DOTALL,
         )
         self.assertIsNotNone(
             hook_match,
-            "Hook `failure-modes-table-parity` com filtro `files:` ausente em `.pre-commit-config.yaml`.",
+            "Hook `failure-modes-table-parity` ausente em `.pre-commit-config.yaml`.",
         )
         assert hook_match is not None
-        hook_files_pattern = hook_match.group(1)
+        files_match = re.search(
+            r"^\s*files:\s*['\"](.+?)['\"]\s*$",
+            hook_match.group(0),
+            re.MULTILINE,
+        )
         self.assertIsNotNone(
-            re.search(hook_files_pattern, "contracts/agievm/src/ReasonCodes.sol"),
-            "Filtro `files:` do hook `failure-modes-table-parity` em `.pre-commit-config.yaml` "
-            "deve cobrir `contracts/agievm/src/ReasonCodes.sol`.",
+            files_match,
+            "Atributo `files:` ausente no hook `failure-modes-table-parity` em `.pre-commit-config.yaml`.",
+        )
+        assert files_match is not None
+        self.assertRegex(
+            "contracts/agievm/src/ReasonCodes.sol",
+            files_match.group(1),
+            "Hook `failure-modes-table-parity` em `.pre-commit-config.yaml` deve cobrir `contracts/agievm/src/ReasonCodes.sol` em `files:`.",
         )
 
         # 3. .github/workflows/agievm-contracts.yml: deve executar o teste e monitorar doc + teste em extra-paths.
