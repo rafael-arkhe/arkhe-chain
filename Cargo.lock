@@ -1273,6 +1273,7 @@ dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
+ "arkhe-metacognition",
  "arkhe-world-model",
  "ed25519-dalek",
  "serde",

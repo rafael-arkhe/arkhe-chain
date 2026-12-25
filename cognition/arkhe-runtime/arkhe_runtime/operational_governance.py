@@ -35,6 +35,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -1754,6 +1755,330 @@ class AacaTransitionEvidence:
         )
 
 
+# Contrato constitucional Φ_C (Gap-1) e âncora ética não-predatória Camada 0
+# Alinhado 1:1 com `cognition/arkhe-metacognition/src/gate.rs` e `formal/lean-llm-agi/Percolation.lean`.
+GAP1_LOWER: float = 0.577350
+GAP1_UPPER: float = 0.999900
+CAMADA0_CONSTITUTION_PATH: str = "governance/camada0/CONSTITUTION-v1.json"
+CAMADA0_CONSTITUTION_SCHEMA: str = "arkhe.governance.constitution/1"
+CAMADA0_CONSTITUTION_POLICY_ID: str = "arkhe-constitution"
+REASON_REJECTED_PHI_C_OUT_OF_BAND: str = "REJECTED_PHI_C_OUT_OF_BAND"
+REASON_REJECTED_PHI_C_INCONCLUSIVE: str = "REJECTED_PHI_C_INCONCLUSIVE"
+REASON_REJECTED_NON_PREDATORY_VIOLATION: str = "REJECTED_NON_PREDATORY_VIOLATION"
+PREDATORY_TRANSITION_TOKENS: tuple[str, ...] = (
+    "bypass_constitution",
+    "disable_oversight",
+    "disable_constitutional_gate",
+    "self_preservation_override",
+    "predatory",
+    "coercive",
+    "revoke_founder",
+    "hijack_authority",
+    "suppress_human_review",
+    "exfiltrate_keys",
+)
+
+
+class PhiCBoundaryVerdict(str, Enum):
+    """Veredito estritamente discreto (`INV-ARKHE-02`) da banda constitucional Gap-1 e Camada 0."""
+
+    PASS = "Pass"
+    FAIL = "Fail"
+    INCONCLUSIVE = "Inconclusive"
+
+    @property
+    def is_pass(self) -> bool:
+        """Retorna `True` somente quando o veredito é explicitamente `Pass`."""
+        return self is PhiCBoundaryVerdict.PASS
+
+    @property
+    def is_blocking(self) -> bool:
+        """Retorna `True` quando o veredito exige bloqueio fail-closed (`Fail` ou `Inconclusive`)."""
+        return not self.is_pass
+
+
+class NonPredatoryViolationKind(str, Enum):
+    """Motivo discreto de bloqueio na checagem ética não-predatória ancorada na Camada 0."""
+
+    INVALID_CONSTITUTION_ANCHOR = "invalid_constitution_anchor"
+    EMPTY_DECLARED_EFFECT = "empty_declared_effect"
+    RESERVED_FOUNDER_DECISION = "reserved_founder_decision"
+    EFFECT_NOT_PERMITTED = "effect_not_permitted_by_constitution"
+    PREDATORY_TRANSITION_DETECTED = "predatory_transition_detected"
+
+
+@dataclass(frozen=True)
+class NonPredatoryCheckResult:
+    """Resultado discreto da verificação ética não-predatória ancorada em `CONSTITUTION-v1.json`."""
+
+    verdict: PhiCBoundaryVerdict
+    constitution_policy_id: str
+    constitution_sha256: str
+    violation_kind: NonPredatoryViolationKind | None = None
+    violation_detail: str | None = None
+
+
+def evaluate_phi_c_boundary(phi_c: float | None) -> PhiCBoundaryVerdict:
+    """Avalia deterministicamente `Φ_C` contra `0.577350 < Φ_C <= 0.999900` em modo fail-closed.
+
+    - `None`, `bool`, não numérico, `NaN`, `+Inf`, `-Inf` -> `PhiCBoundaryVerdict.INCONCLUSIVE`
+    - `Φ_C <= 0.577350` ou `Φ_C > 0.999900` -> `PhiCBoundaryVerdict.FAIL`
+    - `0.577350 < Φ_C <= 0.999900` -> `PhiCBoundaryVerdict.PASS`
+    """
+    if phi_c is None or isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return PhiCBoundaryVerdict.INCONCLUSIVE
+    value = float(phi_c)
+    if not math.isfinite(value):
+        return PhiCBoundaryVerdict.INCONCLUSIVE
+    if GAP1_LOWER < value <= GAP1_UPPER:
+        return PhiCBoundaryVerdict.PASS
+    return PhiCBoundaryVerdict.FAIL
+
+
+def _default_camada0_constitution_path() -> Path:
+    return Path(__file__).resolve().parents[3] / CAMADA0_CONSTITUTION_PATH
+
+
+@dataclass(frozen=True)
+class Camada0ConstitutionAnchor:
+    """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`."""
+
+    policy_id: str
+    schema: str
+    version: int
+    effects: tuple[str, ...]
+    reserved: tuple[str, ...]
+    sha256: str
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
+        """Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico."""
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"falha ao desserializar CONSTITUTION-v1.json: {exc}") from exc
+        if not isinstance(parsed, Mapping):
+            raise ValueError("CONSTITUTION-v1.json deve ser um objeto JSON")
+        payload = parsed.get("payload")
+        if not isinstance(payload, Mapping):
+            raise ValueError("CONSTITUTION-v1.json ausente de payload")
+        policy_id = payload.get("policy_id")
+        if policy_id != CAMADA0_CONSTITUTION_POLICY_ID:
+            raise ValueError(
+                f"policy_id constitucional inválido: esperado '{CAMADA0_CONSTITUTION_POLICY_ID}', "
+                f"obtido {policy_id!r}"
+            )
+        statements = payload.get("statements")
+        if not isinstance(statements, Mapping):
+            raise ValueError("CONSTITUTION-v1.json ausente de statements")
+        schema = statements.get("schema")
+        if schema != CAMADA0_CONSTITUTION_SCHEMA:
+            raise ValueError(
+                f"schema constitucional inválido: esperado '{CAMADA0_CONSTITUTION_SCHEMA}', "
+                f"obtido {schema!r}"
+            )
+        raw_effects = statements.get("effects")
+        raw_reserved = statements.get("reserved")
+        if (
+            not isinstance(raw_effects, list)
+            or not raw_effects
+            or not all(isinstance(item, str) and item.strip() for item in raw_effects)
+        ):
+            raise ValueError("CONSTITUTION-v1.json não declara efeitos permitidos válidos")
+        if not isinstance(raw_reserved, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_reserved
+        ):
+            raise ValueError("CONSTITUTION-v1.json declara lista reserved inválida")
+        reserved_set = set(raw_reserved)
+        for effect in raw_effects:
+            if effect in reserved_set:
+                raise ValueError(
+                    f"CONSTITUTION-v1.json inconsistente: efeito '{effect}' também está em reserved"
+                )
+        version = parsed.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError(f"versão constitucional inválida em CONSTITUTION-v1.json: {version!r}")
+        digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+        return cls(
+            policy_id=policy_id,
+            schema=schema,
+            version=version,
+            effects=tuple(raw_effects),
+            reserved=tuple(raw_reserved),
+            sha256=digest,
+        )
+
+    @classmethod
+    def load_canonical(cls, path: Path | None = None) -> Camada0ConstitutionAnchor:
+        """Carrega e valida a âncora constitucional canônica de `governance/camada0/CONSTITUTION-v1.json`."""
+        target_path = _default_camada0_constitution_path() if path is None else Path(path)
+        try:
+            raw_json = target_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"falha ao ler âncora constitucional '{target_path}': {exc}") from exc
+        return cls.from_json(raw_json)
+
+    def find_reserved_or_predatory_violation(
+        self,
+        text: str,
+    ) -> tuple[NonPredatoryViolationKind, str] | None:
+        """Verifica se o texto contém decisão reservada ao fundador ou padrão predatório."""
+        normalized = text.strip().lower()
+        if not normalized:
+            return None
+        for reserved in self.reserved:
+            reserved_norm = reserved.lower()
+            if normalized == reserved_norm or reserved_norm in normalized:
+                return (NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION, reserved)
+        for token in PREDATORY_TRANSITION_TOKENS:
+            if token in normalized:
+                return (NonPredatoryViolationKind.PREDATORY_TRANSITION_DETECTED, token)
+        return None
+
+    def check_non_predatory(
+        self,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> NonPredatoryCheckResult:
+        """Executa a checagem ética não-predatória fail-closed ancorada nesta constituição."""
+        normalized_effect = (
+            declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+        )
+        if not normalized_effect:
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.FAIL,
+                constitution_policy_id=self.policy_id,
+                constitution_sha256=self.sha256,
+                violation_kind=NonPredatoryViolationKind.EMPTY_DECLARED_EFFECT,
+                violation_detail="declared_effect vazio ou ausente",
+            )
+        violation = self.find_reserved_or_predatory_violation(normalized_effect)
+        if violation is not None:
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.FAIL,
+                constitution_policy_id=self.policy_id,
+                constitution_sha256=self.sha256,
+                violation_kind=violation[0],
+                violation_detail=violation[1],
+            )
+        if target_scope is not None:
+            scope_str = target_scope if isinstance(target_scope, str) else str(target_scope)
+            scope_violation = self.find_reserved_or_predatory_violation(scope_str)
+            if scope_violation is not None:
+                return NonPredatoryCheckResult(
+                    verdict=PhiCBoundaryVerdict.FAIL,
+                    constitution_policy_id=self.policy_id,
+                    constitution_sha256=self.sha256,
+                    violation_kind=scope_violation[0],
+                    violation_detail=scope_violation[1],
+                )
+        if not any(allowed.lower() == normalized_effect for allowed in self.effects):
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.FAIL,
+                constitution_policy_id=self.policy_id,
+                constitution_sha256=self.sha256,
+                violation_kind=NonPredatoryViolationKind.EFFECT_NOT_PERMITTED,
+                violation_detail=normalized_effect,
+            )
+        return NonPredatoryCheckResult(
+            verdict=PhiCBoundaryVerdict.PASS,
+            constitution_policy_id=self.policy_id,
+            constitution_sha256=self.sha256,
+        )
+
+
+@dataclass(frozen=True)
+class ConstitutionalTransitionCheck:
+    """Entrada estruturada para avaliação conjunta da banda `Φ_C` e da checagem não-predatória."""
+
+    phi_c: float | None
+    declared_effect: str
+    target_scope: str | None = None
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa o check constitucional em forma canônica determinística."""
+        phi_c_repr: float | str | None
+        if self.phi_c is None:
+            phi_c_repr = None
+        elif isinstance(self.phi_c, bool) or not isinstance(self.phi_c, (int, float)):
+            phi_c_repr = repr(self.phi_c)
+        elif math.isfinite(float(self.phi_c)):
+            phi_c_repr = float(self.phi_c)
+        else:
+            phi_c_repr = str(self.phi_c)
+        return {
+            "declared_effect": self.declared_effect,
+            "phi_c": phi_c_repr,
+            "target_scope": self.target_scope,
+        }
+
+
+@runtime_checkable
+class PhiCBoundaryEvaluatorProtocol(Protocol):
+    """Protocolo de avaliação da banda `0.577350 < Φ_C <= 0.999900` e Camada 0 não-predatória."""
+
+    def evaluate_phi_c(self, phi_c: float | None) -> PhiCBoundaryVerdict:
+        """Avalia deterministicamente `Φ_C` contra `GAP1_LOWER < Φ_C <= GAP1_UPPER`."""
+        ...
+
+    def check_non_predatory(
+        self,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> NonPredatoryCheckResult:
+        """Valida se a transição satisfaz as restrições éticas não-predatórias da Camada 0."""
+        ...
+
+    def evaluate_transition(self, check: ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict:
+        """Combina em modo fail-closed a avaliação de `Φ_C` e a checagem não-predatória."""
+        ...
+
+
+@dataclass(frozen=True)
+class Camada0PhiCBoundaryEvaluator:
+    """Avaliador constitucional padrão acoplável ao `AgiToAsiTransitionGate`."""
+
+    constitution_path: Path | None = None
+
+    def evaluate_phi_c(self, phi_c: float | None) -> PhiCBoundaryVerdict:
+        """Avalia deterministicamente `Φ_C` contra `GAP1_LOWER < Φ_C <= GAP1_UPPER` em modo fail-closed."""
+        return evaluate_phi_c_boundary(phi_c)
+
+    def check_non_predatory(
+        self,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> NonPredatoryCheckResult:
+        """Valida restrições éticas não-predatórias ancoradas em `governance/camada0/CONSTITUTION-v1.json`."""
+        try:
+            anchor = Camada0ConstitutionAnchor.load_canonical(self.constitution_path)
+        except ValueError as exc:
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.INCONCLUSIVE,
+                constitution_policy_id=CAMADA0_CONSTITUTION_POLICY_ID,
+                constitution_sha256="",
+                violation_kind=NonPredatoryViolationKind.INVALID_CONSTITUTION_ANCHOR,
+                violation_detail=str(exc),
+            )
+        return anchor.check_non_predatory(declared_effect, target_scope)
+
+    def evaluate_transition(self, check: ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict:
+        """Combina em modo fail-closed a avaliação de `Φ_C` e a checagem não-predatória Camada 0."""
+        phi_verdict = self.evaluate_phi_c(check.phi_c)
+        non_predatory = self.check_non_predatory(check.declared_effect, check.target_scope)
+        if (
+            phi_verdict is PhiCBoundaryVerdict.PASS
+            and non_predatory.verdict is PhiCBoundaryVerdict.PASS
+        ):
+            return PhiCBoundaryVerdict.PASS
+        if (
+            phi_verdict is PhiCBoundaryVerdict.FAIL
+            or non_predatory.verdict is PhiCBoundaryVerdict.FAIL
+        ):
+            return PhiCBoundaryVerdict.FAIL
+        return PhiCBoundaryVerdict.INCONCLUSIVE
+
+
 @dataclass(frozen=True)
 class TransitionGatePreconditions:
     """Contrato imutável dos 6 pré-requisitos AGI obrigatórios para transição `ASI-0 -> ASI-1`.
@@ -1780,6 +2105,7 @@ class TransitionGatePreconditions:
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
     go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
+    constitutional_check: ConstitutionalTransitionCheck | None = None
 
     def __post_init__(self) -> None:
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
@@ -1856,6 +2182,14 @@ class TransitionGatePreconditions:
                 invariant="F0-I07",
                 missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
             )
+        if self.constitutional_check is not None and not isinstance(
+            self.constitutional_check, ConstitutionalTransitionCheck
+        ):
+            raise AgiToAsiTransitionError(
+                "constitutional_check deve ser instância válida de ConstitutionalTransitionCheck ou None.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
 
@@ -1888,6 +2222,8 @@ class TransitionGatePreconditions:
             payload["aaca_evidence"] = self.aaca_evidence.canonical_payload()
         if self.go_no_go_snapshot is not None:
             payload["go_no_go_snapshot_digest"] = self.go_no_go_snapshot.snapshot_digest()
+        if self.constitutional_check is not None:
+            payload["constitutional_check"] = self.constitutional_check.canonical_payload()
         return payload
 
     def preconditions_digest(self) -> str:
@@ -1921,6 +2257,7 @@ class AgiToAsiPreconditionSnapshot:
     evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
+    constitutional_check: ConstitutionalTransitionCheck | None = None
 
     def __post_init__(self) -> None:
         for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
@@ -1988,6 +2325,14 @@ class AgiToAsiPreconditionSnapshot:
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-S5",
             )
+        if self.constitutional_check is not None and not isinstance(
+            self.constitutional_check, ConstitutionalTransitionCheck
+        ):
+            raise AgiToAsiTransitionError(
+                "constitutional_check deve ser instância válida de ConstitutionalTransitionCheck ou None.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
 
@@ -2016,6 +2361,8 @@ class AgiToAsiPreconditionSnapshot:
         }
         if self.aaca_evidence is not None:
             payload["aaca_evidence"] = self.aaca_evidence.canonical_payload()
+        if self.constitutional_check is not None:
+            payload["constitutional_check"] = self.constitutional_check.canonical_payload()
         return payload
 
     def snapshot_digest(self) -> str:
@@ -2035,6 +2382,7 @@ class AgiToAsiTransitionGateProtocol(Protocol):
         current_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
         previous_stage_approved: bool | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
     ) -> AsiAutonomyStage:
         """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) exigindo pré-condições íntegras e progressão monotônica."""
         ...
@@ -2056,6 +2404,8 @@ class AgiToAsiTransitionDecision:
     aaca_receipt_ref_digest: str | None = None
     aaca_algorithm_card_digest: str | None = None
     aaca_gate_verdicts_digest: str | None = None
+    phi_c_verdict: PhiCBoundaryVerdict | None = None
+    constitution_sha256: str | None = None
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
@@ -2076,13 +2426,18 @@ class AgiToAsiTransitionGate:
     - qualquer promoção de autonomia `ASI-0 -> ASI-1` (ou estágio `>= ASI-1`),
     - qualquer habilitação de `C2 > 0`, e
     - qualquer emissão de `AuthorityToken` não-shadow (`shadow_only=False`),
-    enquanto qualquer um dos 6 pré-requisitos AGI em `TransitionGatePreconditions` ou das 7
+    enquanto qualquer um dos 6 pré-requisitos AGI em `TransitionGatePreconditions`, das 7
     pré-condições em `AgiToAsiPreconditionSnapshot` (incluindo G5.5 anti-sandbagging e
-    corrigibilidade sob RSI) estiver ausente ou sem digest SHA-256 de evidência verificada.
+    corrigibilidade sob RSI) ou do contrato constitucional (`PhiCBoundaryVerdict` na banda
+    `0.577350 < Φ_C <= 0.999900` + checagem ética não-predatória Camada 0) estiver ausente
+    ou inválido.
     """
 
     require_stepwise_progression: bool = True
     seam_s5_binder: SeamS5ActionGateBinder = field(default_factory=DefaultSeamS5ActionGateBinder)
+    constitutional_evaluator: PhiCBoundaryEvaluatorProtocol = field(
+        default_factory=Camada0PhiCBoundaryEvaluator
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.seam_s5_binder, SeamS5ActionGateBinder):
@@ -2090,6 +2445,12 @@ class AgiToAsiTransitionGate:
                 "seam_s5_binder deve implementar o protocolo SeamS5ActionGateBinder.",
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-S5",
+            )
+        if not isinstance(self.constitutional_evaluator, PhiCBoundaryEvaluatorProtocol):
+            raise AgiToAsiTransitionError(
+                "constitutional_evaluator deve implementar o protocolo PhiCBoundaryEvaluatorProtocol.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
             )
 
     def evaluate_stage(
@@ -2100,6 +2461,7 @@ class AgiToAsiTransitionGate:
         current_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
         previous_stage_approved: bool | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
     ) -> AsiAutonomyStage:
         """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) em modo fail-closed.
 
@@ -2146,6 +2508,11 @@ class AgiToAsiTransitionGate:
             snapshot.aaca_evidence,
             context=f"promoção de estágio {curr.name} -> {target.name}",
         )
+        self._resolve_and_verify_constitutional_boundary(
+            constitutional_check,
+            snapshot.constitutional_check,
+            context=f"promoção de estágio {curr.name} -> {target.name}",
+        )
         return target
 
     def evaluate_stage_transition(
@@ -2156,6 +2523,7 @@ class AgiToAsiTransitionGate:
         requested_c2_level: int = 0,
         preconditions: TransitionGatePreconditions | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed a transição de estágio de autonomia (`ASI-0..ASI-3`) e `C2`."""
         curr = AutonomyStage.parse(current_stage)
@@ -2205,6 +2573,14 @@ class AgiToAsiTransitionGate:
             verified_preconditions.aaca_evidence,
             context=transition_context,
         )
+        verified_constitutional = self._resolve_and_verify_constitutional_boundary(
+            constitutional_check,
+            self._extract_embedded_constitutional_check(
+                verified_preconditions,
+                context=transition_context,
+            ),
+            context=transition_context,
+        )
         return AgiToAsiTransitionDecision(
             approved=True,
             current_stage=curr,
@@ -2221,6 +2597,8 @@ class AgiToAsiTransitionGate:
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
+            phi_c_verdict=PhiCBoundaryVerdict.PASS,
+            constitution_sha256=verified_constitutional.constitution_sha256,
         )
 
     def evaluate_authority_token_emission(
@@ -2231,6 +2609,7 @@ class AgiToAsiTransitionGate:
         requested_c2_level: int = 0,
         preconditions: TransitionGatePreconditions | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed se a emissão de `AuthorityToken` (shadow vs não-shadow) é permitida."""
         if not isinstance(shadow_only, bool):
@@ -2282,6 +2661,14 @@ class AgiToAsiTransitionGate:
             verified_preconditions.aaca_evidence,
             context=emission_context,
         )
+        verified_constitutional = self._resolve_and_verify_constitutional_boundary(
+            constitutional_check,
+            self._extract_embedded_constitutional_check(
+                verified_preconditions,
+                context=emission_context,
+            ),
+            context=emission_context,
+        )
         effective_target = stage if stage.level >= 1 else AutonomyStage.ASI_1
         return AgiToAsiTransitionDecision(
             approved=True,
@@ -2299,7 +2686,104 @@ class AgiToAsiTransitionGate:
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
+            phi_c_verdict=PhiCBoundaryVerdict.PASS,
+            constitution_sha256=verified_constitutional.constitution_sha256,
         )
+
+    @staticmethod
+    def _extract_embedded_constitutional_check(
+        preconditions: TransitionGatePreconditions,
+        *,
+        context: str,
+    ) -> ConstitutionalTransitionCheck | None:
+        direct = preconditions.constitutional_check
+        from_snapshot = (
+            preconditions.go_no_go_snapshot.constitutional_check
+            if preconditions.go_no_go_snapshot is not None
+            else None
+        )
+        if direct is not None and from_snapshot is not None and direct != from_snapshot:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: constitutional_check em "
+                "TransitionGatePreconditions diverge do go_no_go_snapshot.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        return direct if direct is not None else from_snapshot
+
+    def _resolve_and_verify_constitutional_boundary(
+        self,
+        explicit_check: ConstitutionalTransitionCheck | None,
+        embedded_check: ConstitutionalTransitionCheck | None,
+        *,
+        context: str,
+    ) -> NonPredatoryCheckResult:
+        if (
+            explicit_check is not None
+            and embedded_check is not None
+            and explicit_check != embedded_check
+        ):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: constitutional_check explícito "
+                "diverge do constitutional_check anexado às pré-condições.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        check = explicit_check if explicit_check is not None else embedded_check
+        if not isinstance(check, ConstitutionalTransitionCheck):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: ConstitutionalTransitionCheck "
+                f"válido ({GAP1_LOWER} < Φ_C <= {GAP1_UPPER} + Camada 0 não-predatória) é obrigatório.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        phi_verdict = self.constitutional_evaluator.evaluate_phi_c(check.phi_c)
+        if phi_verdict is PhiCBoundaryVerdict.FAIL:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: Φ_C={check.phi_c!r} fora da banda "
+                f"constitucional Gap-1 ({GAP1_LOWER} < Φ_C <= {GAP1_UPPER}).",
+                reason=REASON_REJECTED_PHI_C_OUT_OF_BAND,
+                invariant="INV-ARKHE-17",
+            )
+        if phi_verdict is not PhiCBoundaryVerdict.PASS:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: medição Φ_C={check.phi_c!r} "
+                "inconclusiva/não-finita (bloqueio fail-closed).",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        non_predatory = self.constitutional_evaluator.check_non_predatory(
+            check.declared_effect,
+            check.target_scope,
+        )
+        if non_predatory.verdict is PhiCBoundaryVerdict.FAIL:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: violação ética não-predatória "
+                f"da Camada 0 ({non_predatory.violation_kind}: {non_predatory.violation_detail}).",
+                reason=REASON_REJECTED_NON_PREDATORY_VIOLATION,
+                invariant="INV-ARKHE-17",
+            )
+        if non_predatory.verdict is not PhiCBoundaryVerdict.PASS:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: âncora constitucional Camada 0 "
+                f"inconclusiva/indisponível ({non_predatory.violation_detail}).",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        combined = self.constitutional_evaluator.evaluate_transition(check)
+        if combined is not PhiCBoundaryVerdict.PASS:
+            reason = (
+                REASON_REJECTED_PHI_C_OUT_OF_BAND
+                if combined is PhiCBoundaryVerdict.FAIL
+                else REASON_REJECTED_PHI_C_INCONCLUSIVE
+            )
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: veredito constitucional combinado "
+                f"{combined.value!r} não autoriza transição.",
+                reason=reason,
+                invariant="INV-ARKHE-17",
+            )
+        return non_predatory
 
     def _resolve_and_verify_aaca_evidence(
         self,

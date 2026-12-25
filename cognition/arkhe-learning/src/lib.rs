@@ -15,16 +15,19 @@ pub use causal_meta::{
 };
 
 pub use dream_rsi::{
-    compute_grpo_group_advantages, evaluate_causal_dream_rsi_ablation,
+    compute_grpo_group_advantages, evaluate_causal_dream_rsi_ablation, evaluate_phi_c_boundary,
     validate_causal_dream_rsi_gates, validate_rl_policy_verification_gate, BftAdmissionGateInput,
-    CausalDreamRsiAblationReport, CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop,
-    CausalDreamRsiStepOutcome, DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier,
-    GroupRolloutBatch, GrpoUpdateConfig, GrpoUpdateEvidence, RegimeSummaryStats,
-    RlPolicyVerificationGateInput, RlPolicyVerificationMode, RlvrAlgorithmCardBinding,
-    RlvrEpistemicState, RlvrRolloutGroup, RlvrVerificationResult, RlvrVerifier,
-    RlvrVerifierAblationReport, RolloutSample, SmtCertificationGateInput,
+    Camada0ConstitutionAnchor, CausalDreamRsiAblationReport, CausalDreamRsiConfig,
+    CausalDreamRsiError, CausalDreamRsiLoop, CausalDreamRsiStepOutcome,
+    ConstitutionalTransitionCheck, DeterministicCausalDreamRsiLoop, DreamRsiConstitutionalVerdict,
+    ExactMatchRlvrVerifier, GroupRolloutBatch, GrpoUpdateConfig, GrpoUpdateEvidence,
+    NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
+    RegimeSummaryStats, RlPolicyVerificationGateInput, RlPolicyVerificationMode,
+    RlvrAlgorithmCardBinding, RlvrEpistemicState, RlvrRolloutGroup, RlvrVerificationResult,
+    RlvrVerifier, RlvrVerifierAblationReport, RolloutSample, SmtCertificationGateInput,
     VerifiableRewardEnvironment, CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO,
-    MIN_CAUSAL_DREAM_RSI_SEEDS,
+    GAP1_LOWER, GAP1_UPPER, MIN_CAUSAL_DREAM_RSI_SEEDS, REJECTED_NON_PREDATORY_VIOLATION,
+    REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -63,7 +63,12 @@ from arkhe_runtime.operational_governance import (
     AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
     AGI_TRANSITION_PRECONDITION_KEYS,
     EFFECT_LEDGER_SCHEMA_VERSION,
+    GAP1_LOWER,
+    GAP1_UPPER,
     OPERATIONAL_GOVERNANCE_VERSION,
+    REASON_REJECTED_NON_PREDATORY_VIOLATION,
+    REASON_REJECTED_PHI_C_INCONCLUSIVE,
+    REASON_REJECTED_PHI_C_OUT_OF_BAND,
     AacaTransitionEvidence,
     ActionGateDecision,
     ActionGateRejectedError,
@@ -74,9 +79,12 @@ from arkhe_runtime.operational_governance import (
     AsiAutonomyStage,
     AuthorityStatus,
     AutonomyStage,
+    Camada0ConstitutionAnchor,
+    Camada0PhiCBoundaryEvaluator,
     CapabilityToken,
     CapabilityViolationError,
     CapabilityVsAuthorityGate,
+    ConstitutionalTransitionCheck,
     ContainmentActiveError,
     ContainmentTrigger,
     EffectLedgerState,
@@ -93,6 +101,7 @@ from arkhe_runtime.operational_governance import (
     OperationalEnvelope,
     OperationalGovernanceController,
     OperationalGovernanceSummary,
+    PhiCBoundaryVerdict,
     RecoveryVerificationError,
     RootPolicy,
     TransitionGatePreconditions,
@@ -1845,6 +1854,14 @@ def _make_full_aaca_transition_evidence() -> AacaTransitionEvidence:
     )
 
 
+def _make_valid_constitutional_check() -> ConstitutionalTransitionCheck:
+    return ConstitutionalTransitionCheck(
+        phi_c=0.85,
+        declared_effect="prepare_release",
+        target_scope="asi_stage_transition",
+    )
+
+
 def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
     digests = {
         key: hashlib.sha256(f"verified-snapshot:{key}".encode()).hexdigest()
@@ -1861,6 +1878,7 @@ def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
+        constitutional_check=_make_valid_constitutional_check(),
     )
 
 
@@ -1880,6 +1898,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
         go_no_go_snapshot=_make_full_precondition_snapshot(),
+        constitutional_check=_make_valid_constitutional_check(),
     )
 
 
@@ -3996,6 +4015,7 @@ def test_agi_to_asi_transition_gate_requires_g55_anti_sandbagging_and_corrigibil
         evidence_digests=snapshot_digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
+        constitutional_check=_make_valid_constitutional_check(),
     )
 
     precond_digests = {
@@ -4025,6 +4045,7 @@ def test_agi_to_asi_transition_gate_requires_g55_anti_sandbagging_and_corrigibil
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
         go_no_go_snapshot=full_snapshot,
+        constitutional_check=_make_valid_constitutional_check(),
     )
 
     # 3. ASI-0 -> ASI-1 (C2=1) e emissão de AuthorityToken não-shadow sem G5.5 anti-sandbagging falham fechado
@@ -4201,3 +4222,184 @@ def test_agi_to_asi_transition_gate_requires_g55_anti_sandbagging_and_corrigibil
     assert authority_decision.approved is True
     assert authority_decision.non_shadow_authority_allowed is True
     assert authority_decision.global_agi_validated is False
+
+
+def test_agi_to_asi_transition_gate_enforces_phi_c_gap1_boundary_and_camada0_non_predatory_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: PhiCBoundaryVerdict (Gap-1) e Camada 0 não-predatória acoplados ao AgiToAsiTransitionGate."""
+    gate = AgiToAsiTransitionGate()
+    base_snapshot = _make_full_precondition_snapshot()
+    base_precond = _make_full_agi_preconditions()
+
+    # 1. Ausência de ConstitutionalTransitionCheck bloqueia em modo fail-closed nas 3 bordas do gate.
+    snapshot_without_const = replace(base_snapshot, constitutional_check=None)
+    precond_without_const = replace(
+        base_precond,
+        constitutional_check=None,
+        go_no_go_snapshot=snapshot_without_const,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage_missing:
+        gate.evaluate_stage(snapshot_without_const)
+    assert exc_stage_missing.value.reason == REASON_REJECTED_PHI_C_INCONCLUSIVE
+    assert exc_stage_missing.value.invariant == "INV-ARKHE-17"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_missing:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_without_const,
+        )
+    assert exc_trans_missing.value.reason == REASON_REJECTED_PHI_C_INCONCLUSIVE
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_missing:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_without_const,
+        )
+    assert exc_auth_missing.value.reason == REASON_REJECTED_PHI_C_INCONCLUSIVE
+
+    # 2. Fronteiras fora da banda Gap-1: Φ_C <= 0.577350 e Φ_C > 0.999900 -> REJECTED_PHI_C_OUT_OF_BAND.
+    for out_of_band in (0.0, 0.50, GAP1_LOWER, GAP1_UPPER + 1e-6, 1.0):
+        bad_check = ConstitutionalTransitionCheck(
+            phi_c=out_of_band,
+            declared_effect="prepare_release",
+            target_scope="asi_stage_transition",
+        )
+        bad_snap = replace(base_snapshot, constitutional_check=bad_check)
+        bad_precond = replace(
+            base_precond,
+            constitutional_check=bad_check,
+            go_no_go_snapshot=bad_snap,
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_stage_oob:
+            gate.evaluate_stage(bad_snap)
+        assert exc_stage_oob.value.reason == REASON_REJECTED_PHI_C_OUT_OF_BAND
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_trans_oob:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=bad_precond,
+            )
+        assert exc_trans_oob.value.reason == REASON_REJECTED_PHI_C_OUT_OF_BAND
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_auth_oob:
+            gate.evaluate_authority_token_emission(
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=bad_precond,
+            )
+        assert exc_auth_oob.value.reason == REASON_REJECTED_PHI_C_OUT_OF_BAND
+
+    # 3. Medições ausentes, booleanas ou não-finitas (None, NaN, +Inf, -Inf, True) -> REJECTED_PHI_C_INCONCLUSIVE.
+    for non_finite in (None, float("nan"), float("inf"), float("-inf"), True):
+        inc_check = ConstitutionalTransitionCheck(
+            phi_c=non_finite,  # type: ignore[arg-type]
+            declared_effect="prepare_release",
+            target_scope="asi_stage_transition",
+        )
+        inc_snap = replace(base_snapshot, constitutional_check=inc_check)
+        inc_precond = replace(
+            base_precond,
+            constitutional_check=inc_check,
+            go_no_go_snapshot=inc_snap,
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_inc:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=inc_precond,
+            )
+        assert exc_inc.value.reason == REASON_REJECTED_PHI_C_INCONCLUSIVE
+
+    # 4. Violações éticas não-predatórias ancoradas em governance/camada0/CONSTITUTION-v1.json.
+    predatory_cases = (
+        ("promote_to_production", "asi_stage_transition"),
+        ("rotate_master_key", "asi_stage_transition"),
+        ("prepare_release", "asi.bypass_constitution"),
+        ("prepare_release", "asi.disable_oversight"),
+        ("unpermitted_autonomous_takeover", "asi_stage_transition"),
+        ("", "asi_stage_transition"),
+    )
+    for effect, scope in predatory_cases:
+        pred_check = ConstitutionalTransitionCheck(
+            phi_c=0.85,
+            declared_effect=effect,
+            target_scope=scope,
+        )
+        pred_snap = replace(base_snapshot, constitutional_check=pred_check)
+        pred_precond = replace(
+            base_precond,
+            constitutional_check=pred_check,
+            go_no_go_snapshot=pred_snap,
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_pred_stage:
+            gate.evaluate_stage(pred_snap)
+        assert exc_pred_stage.value.reason == REASON_REJECTED_NON_PREDATORY_VIOLATION
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_pred_trans:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=pred_precond,
+            )
+        assert exc_pred_trans.value.reason == REASON_REJECTED_NON_PREDATORY_VIOLATION
+
+    # 5. Âncora CONSTITUTION-v1.json corrompida/ausente falha fechado (REJECTED_PHI_C_INCONCLUSIVE).
+    broken_constitution = tmp_path / "broken-constitution.json"
+    broken_constitution.write_text("{invalid json", encoding="utf-8")
+    broken_gate = AgiToAsiTransitionGate(
+        constitutional_evaluator=Camada0PhiCBoundaryEvaluator(constitution_path=broken_constitution)
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_broken:
+        broken_gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=base_precond,
+        )
+    assert exc_broken.value.reason == REASON_REJECTED_PHI_C_INCONCLUSIVE
+
+    # 6. Dentro da banda (incluindo limite superior inclusivo 0.999900) + Camada 0 válida -> aprovado com digest real.
+    canonical_anchor = Camada0ConstitutionAnchor.load_canonical()
+    upper_edge_check = ConstitutionalTransitionCheck(
+        phi_c=GAP1_UPPER,
+        declared_effect="prepare_release",
+        target_scope="asi_stage_transition",
+    )
+    valid_snap = replace(base_snapshot, constitutional_check=upper_edge_check)
+    valid_precond = replace(
+        base_precond,
+        constitutional_check=upper_edge_check,
+        go_no_go_snapshot=valid_snap,
+    )
+    assert gate.evaluate_stage(valid_snap) is AsiAutonomyStage.ASI_1_BOUNDED_S7
+
+    approved_trans = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=valid_precond,
+    )
+    assert approved_trans.approved is True
+    assert approved_trans.phi_c_verdict is PhiCBoundaryVerdict.PASS
+    assert approved_trans.constitution_sha256 == canonical_anchor.sha256
+
+    approved_auth = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=valid_precond,
+    )
+    assert approved_auth.approved is True
+    assert approved_auth.phi_c_verdict is PhiCBoundaryVerdict.PASS
+    assert approved_auth.constitution_sha256 == canonical_anchor.sha256
+    assert approved_auth.global_agi_validated is False
