@@ -20,5 +20,20 @@ Restart=always
 RestartSec=3
 LimitNOFILE=65535
 
+# Endurecimento de privilégio mínimo (sistema de arquivos raiz somente leitura, sem capabilities)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+ReadWritePaths=/var/lib/arkhe
+
 [Install]
 WantedBy=multi-user.target
