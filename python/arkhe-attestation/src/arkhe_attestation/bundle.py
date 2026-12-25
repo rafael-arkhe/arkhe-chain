@@ -117,7 +117,11 @@ def build_wormgraph_node(
 
 
 def canonical_agent_identity(nodes: Sequence[Mapping[str, Any]]) -> str:
-    """Calcula a identidade canônica do agente sobre a lista ordenada de nós."""
+    """Calcula a identidade canônica do agente sobre a lista ordenada de nós.
+
+    Serializa o payload em JSON estrito conforme RFC 8259 (`allow_nan=False`),
+    levantando `ValueError` para valores não finitos (`NaN`, `Infinity`, `-Infinity`).
+    """
     serialized = json.dumps(list(nodes), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return _hash_text(serialized)
 
@@ -132,7 +136,11 @@ def compute_ovb_mmr_root(leaves: Sequence[bytes | str]) -> str:
 
 
 def ovb_signing_message(ovb: Mapping[str, Any]) -> bytes:
-    """Constrói a mensagem canônica com separação de domínio para assinatura de OVB."""
+    """Constrói a mensagem canônica com separação de domínio para assinatura de OVB.
+
+    Serializa o payload em JSON estrito conforme RFC 8259 (`allow_nan=False`),
+    levantando `ValueError` para valores não finitos (`NaN`, `Infinity`, `-Infinity`).
+    """
     payload = json.dumps(
         {
             "bundle_version": ovb["bundle_version"],

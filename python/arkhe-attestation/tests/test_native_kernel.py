@@ -423,3 +423,22 @@ def test_verify_ovb_bundle_fail_closed_default_and_strict_mmr(monkeypatch):
     monkeypatch.setattr(bundle_mod, "verify_ed25519", None)
     with pytest.raises(RuntimeError, match="arkhe_native"):
         verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[ed_pk])
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_bundle_canonical_rejects_nan_and_infinity(non_finite: float):
+    """RFC 8259 estrito: canonical_agent_identity e ovb_signing_message rejeitam NaN/Infinity."""
+    from arkhe_attestation import canonical_agent_identity, ovb_signing_message
+
+    with pytest.raises(ValueError):
+        canonical_agent_identity([{"node_id": "n1", "score": non_finite}])
+
+    with pytest.raises(ValueError):
+        ovb_signing_message(
+            {
+                "bundle_version": non_finite,
+                "agent_identity": "a" * 64,
+                "mmr_root": "b" * 64,
+                "trust_root_id": "rekor:prod:root",
+            }
+        )
