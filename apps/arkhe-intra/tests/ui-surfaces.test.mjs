@@ -3666,6 +3666,48 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
 });
 
+test('test_avaliacoes_roleplay_and_runs_queries_render_query_panel_state_with_retry', () => {
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+
+  // 1. Mantém QueryPanelState dedicado para overview (carregamento independente)
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
+    'app/avaliacoes/page.tsx deve preservar QueryPanelState independente para overview',
+  );
+
+  // 2. Etapa 3: seletor de candidatos (#evaluation-candidate) protegido por QueryPanelState para runs
+  const step3Match = avalSrc.match(
+    /<h2>3\. Comparar em tarefas reservadas<\/h2>[\s\S]*?<\/section>/,
+  );
+  assert.ok(step3Match, 'app/avaliacoes/page.tsx deve conter a seção 3 (Comparar em tarefas reservadas)');
+  const step3Block = step3Match[0];
+  assert.match(
+    step3Block,
+    /<QueryPanelState\b[^>]*isPending=\{runs\.isPending\}[^>]*isError=\{Boolean\(runs\.error\)\}[^>]*error=\{runs\.error\}[^>]*errorMessage="[^"]+"[^>]*onRetry=\{\(\)\s*=>\s*void\s+runs\.refetch\(\)\}[^>]*retryDisabled=\{runs\.isFetching\}>[\s\S]*?id="evaluation-candidate"[\s\S]*?<\/QueryPanelState>/,
+    'Etapa 3 em app/avaliacoes/page.tsx deve envolver #evaluation-candidate com QueryPanelState para runs (isPending, isError, error, errorMessage, onRetry e retryDisabled)',
+  );
+
+  // 3. Seção 5: Roleplay Verificável pré-fila N1 protegido por QueryPanelState para roleplay
+  const roleplaySectionMatch = avalSrc.match(
+    /<section\b[^>]*aria-labelledby="roleplay-n1-heading"[\s\S]*?<\/section>/,
+  );
+  assert.ok(roleplaySectionMatch, 'app/avaliacoes/page.tsx deve conter a seção 5 (Roleplay Verificável pré-fila N1)');
+  const roleplayBlock = roleplaySectionMatch[0];
+  assert.match(
+    roleplayBlock,
+    /<QueryPanelState\b[^>]*isPending=\{roleplay\.isPending\}[^>]*isError=\{Boolean\(roleplay\.error\)\}[^>]*error=\{roleplay\.error\}[^>]*errorMessage="Não foi possível carregar os dados do roleplay pré-fila N1\."[^>]*onRetry=\{\(\)\s*=>\s*void\s+roleplay\.refetch\(\)\}[^>]*retryDisabled=\{roleplay\.isFetching\}>[\s\S]*?id="roleplay-n1-template"[\s\S]*?Nenhum recibo pré-fila N1 emitido\.[\s\S]*?<\/QueryPanelState>/,
+    'Seção 5 em app/avaliacoes/page.tsx deve envolver templates, manifestos e recibos em QueryPanelState para roleplay sem mascarar erro como estado vazio',
+  );
+
+  // 4. Garante que haja ao menos 3 instâncias distintas de QueryPanelState (overview, runs, roleplay)
+  const queryPanelCount = (avalSrc.match(/<QueryPanelState\b/g) || []).length;
+  assert.ok(
+    queryPanelCount >= 3,
+    `app/avaliacoes/page.tsx deve renderizar QueryPanelState dedicado para overview, runs e roleplay (encontrado: ${queryPanelCount})`,
+  );
+});
+
 function collectMarkupSourceFiles(dir) {
   const results = [];
   if (!existsSync(dir)) return results;
