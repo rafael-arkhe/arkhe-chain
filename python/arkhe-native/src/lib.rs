@@ -21,7 +21,7 @@ use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof, Mmr as RustMmrV2,
     AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID, AKG_MMR_V2_PROFILE_VERSION,
 };
-use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
@@ -55,18 +55,24 @@ fn domain_blake3_hex(domain: &[u8], payload: &[u8]) -> String {
 
 const MAX_CANONICAL_JSON_DEPTH: usize = 128;
 
-fn validate_canonical_json_contract(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<()> {
+fn py_to_canonical_json_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<serde_json::Value> {
     if depth > MAX_CANONICAL_JSON_DEPTH {
         return Err(PyValueError::new_err(
             "profundidade máxima de aninhamento excedida em JSON canônico",
         ));
     }
-    if obj.is_none() || obj.is_instance_of::<PyBool>() || obj.is_instance_of::<PyString>() {
-        return Ok(());
+    if obj.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(serde_json::Value::Bool(obj.extract::<bool>()?));
     }
     if obj.is_instance_of::<PyInt>() {
-        if obj.extract::<i64>().is_ok() || obj.extract::<u64>().is_ok() {
-            return Ok(());
+        if let Ok(v) = obj.extract::<i64>() {
+            return Ok(serde_json::Value::Number(serde_json::Number::from(v)));
+        }
+        if let Ok(v) = obj.extract::<u64>() {
+            return Ok(serde_json::Value::Number(serde_json::Number::from(v)));
         }
         return Err(PyValueError::new_err(
             "inteiro fora do intervalo suportado em JSON canônico",
@@ -79,7 +85,13 @@ fn validate_canonical_json_contract(obj: &Bound<'_, PyAny>, depth: usize) -> PyR
                 "NaN e Infinity não são permitidos em JSON canônico (RFC 8259)",
             ));
         }
-        return Ok(());
+        let num = serde_json::Number::from_f64(f).ok_or_else(|| {
+            PyValueError::new_err("NaN e Infinity não são permitidos em JSON canônico (RFC 8259)")
+        })?;
+        return Ok(serde_json::Value::Number(num));
+    }
+    if obj.is_instance_of::<PyString>() {
+        return Ok(serde_json::Value::String(obj.extract::<String>()?));
     }
     if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
         return Err(PyTypeError::new_err(
@@ -87,18 +99,26 @@ fn validate_canonical_json_contract(obj: &Bound<'_, PyAny>, depth: usize) -> PyR
         ));
     }
     if let Ok(dict) = obj.downcast::<PyDict>() {
+        let mut sorted = BTreeMap::new();
         for (k, v) in dict.iter() {
             if !k.is_instance_of::<PyString>() {
                 return Err(PyTypeError::new_err(
                     "chaves de objeto em JSON canônico devem ser str",
                 ));
             }
-            validate_canonical_json_contract(&v, depth + 1)?;
+            let key: String = k.extract()?;
+            let val = py_to_canonical_json_value(&v, depth + 1)?;
+            sorted.insert(key, val);
         }
-        return Ok(());
+        let mut map = serde_json::Map::with_capacity(sorted.len());
+        for (k, v) in sorted {
+            map.insert(k, v);
+        }
+        return Ok(serde_json::Value::Object(map));
     }
     if let Ok(mapping) = obj.downcast::<PyMapping>() {
         let items = mapping.items()?;
+        let mut sorted = BTreeMap::new();
         for item in items.iter() {
             let pair = item.downcast::<PyTuple>()?;
             let k = pair.get_item(0)?;
@@ -108,21 +128,29 @@ fn validate_canonical_json_contract(obj: &Bound<'_, PyAny>, depth: usize) -> PyR
                     "chaves de objeto em JSON canônico devem ser str",
                 ));
             }
-            validate_canonical_json_contract(&v, depth + 1)?;
+            let key: String = k.extract()?;
+            let val = py_to_canonical_json_value(&v, depth + 1)?;
+            sorted.insert(key, val);
         }
-        return Ok(());
+        let mut map = serde_json::Map::with_capacity(sorted.len());
+        for (k, v) in sorted {
+            map.insert(k, v);
+        }
+        return Ok(serde_json::Value::Object(map));
     }
     if let Ok(list) = obj.downcast::<PyList>() {
+        let mut arr = Vec::with_capacity(list.len());
         for item in list.iter() {
-            validate_canonical_json_contract(&item, depth + 1)?;
+            arr.push(py_to_canonical_json_value(&item, depth + 1)?);
         }
-        return Ok(());
+        return Ok(serde_json::Value::Array(arr));
     }
     if let Ok(tuple) = obj.downcast::<PyTuple>() {
+        let mut arr = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
-            validate_canonical_json_contract(&item, depth + 1)?;
+            arr.push(py_to_canonical_json_value(&item, depth + 1)?);
         }
-        return Ok(());
+        return Ok(serde_json::Value::Array(arr));
     }
     Err(PyTypeError::new_err(
         "tipo não suportado para serialização em JSON canônico (RFC 8259)",
@@ -131,13 +159,12 @@ fn validate_canonical_json_contract(obj: &Bound<'_, PyAny>, depth: usize) -> PyR
 
 #[pyfunction]
 fn canonical_json_bytes<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    validate_canonical_json_contract(value, 0)?;
-    Err(PyNotImplementedError::new_err(
-        "canonical_json_bytes pendente de implementação (Commit 2)",
-    ))
+    let canonical = py_to_canonical_json_value(value, 0)?;
+    let bytes = serde_json::to_vec(&canonical).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &bytes))
 }
 
 pub(crate) fn parse_hash32(bytes: &[u8], field: &str) -> PyResult<[u8; 32]> {

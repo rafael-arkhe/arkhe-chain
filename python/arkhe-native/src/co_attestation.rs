@@ -13,21 +13,32 @@ use arkhe_tee::co_attestation::{
     derive_co_attestation_report_data_with_domain as rust_derive_co_attestation_report_data_with_domain,
     derive_co_attestation_report_data_with_manifest as rust_derive_co_attestation_report_data_with_manifest,
     derive_co_attestation_report_data_with_workload_bytes as rust_derive_co_attestation_report_data_with_workload_bytes,
+    verify_co_attestation_binding as rust_verify_co_attestation_binding,
     ProofSchemeId as RustProofSchemeId, ProofSchemePolicy as RustProofSchemePolicy,
-    ProofSchemeStatus as RustProofSchemeStatus, TrustedBaseManifest as RustTrustedBaseManifest,
-    APPROVED as CO_ATTESTATION_APPROVED, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2,
-    CO_ATTESTATION_MANIFEST_DOMAIN, PQ_STARK_DOMAIN, REJECTED_DEPRECATED_PROOF_SCHEME,
-    REJECTED_INVALID_PROOF, REJECTED_INVALID_TEE_ATTESTATION, REJECTED_MISSING_TEE_ATTESTATION,
+    ProofSchemeStatus as RustProofSchemeStatus, SchemeProofEnvelope as RustSchemeProofEnvelope,
+    TeeCoAttestationBundle as RustTeeCoAttestationBundle,
+    TrustedBaseManifest as RustTrustedBaseManifest, APPROVED as CO_ATTESTATION_APPROVED,
+    CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, CO_ATTESTATION_MANIFEST_DOMAIN,
+    PQ_STARK_DOMAIN, REJECTED_DEPRECATED_PROOF_SCHEME, REJECTED_INVALID_PROOF,
+    REJECTED_INVALID_TEE_ATTESTATION, REJECTED_MISSING_TEE_ATTESTATION,
     REJECTED_UNSUPPORTED_PROOF_SCHEME,
 };
-use arkhe_tee::types::Digest32 as TeeDigest32;
-use pyo3::exceptions::{PyNotImplementedError, PyValueError};
+use arkhe_tee::types::{Digest32 as TeeDigest32, ReportData64 as TeeReportData64};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::parse_hash32;
 
 const ZERO_DIGEST_32: [u8; 32] = [0u8; 32];
+
+fn constant_time_eq_64(a: &[u8; 64], b: &[u8; 64]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 fn parse_nonzero_hash32(bytes: &[u8], field: &str) -> PyResult<[u8; 32]> {
     let parsed = parse_hash32(bytes, field)?;
@@ -266,30 +277,74 @@ fn verify_co_attestation_binding(
     public_inputs_hex: Option<Vec<String>>,
     manifest_bound_report_data: bool,
 ) -> PyResult<bool> {
-    let _scheme =
+    let scheme =
         RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let _image_id = parse_nonzero_hex32(image_id_hex, "image_id")?;
-    let _action = parse_nonzero_hash32(action_digest, "action_digest")?;
-    let _workload = parse_nonzero_hash32(workload_id, "workload_id")?;
-    let _rd = parse_report_data64(report_data)?;
+    let image_id = parse_nonzero_hex32(image_id_hex, "image_id")?;
+    let action = parse_nonzero_hash32(action_digest, "action_digest")?;
+    let workload = parse_nonzero_hash32(workload_id, "workload_id")?;
+    let rd = parse_report_data64(report_data)?;
+    let mut public_inputs = Vec::new();
     if let Some(inputs) = &public_inputs_hex {
+        public_inputs.reserve(inputs.len());
         for raw in inputs {
-            let _ = parse_hex32(raw, "public_inputs_hex")?;
+            public_inputs.push(TeeDigest32::from(parse_hex32(raw, "public_inputs_hex")?));
         }
     }
-    let _ = (
-        proof_bytes,
-        source_hash,
-        binary_hash,
-        compiler_version,
-        axioms_manifest_hash,
-        enclave_measurement_hex,
-        issued_at_secs,
-        manifest_bound_report_data,
+    let envelope = RustSchemeProofEnvelope {
+        proof_scheme_id: scheme,
+        image_id: TeeDigest32::from(image_id),
+        proof_bytes: proof_bytes.to_vec(),
+        public_inputs,
+    };
+    let manifest = RustTrustedBaseManifest {
+        source_hash: source_hash.to_string(),
+        binary_hash: binary_hash.to_string(),
+        compiler_version: compiler_version.to_string(),
+        axioms_manifest_hash: axioms_manifest_hash.to_string(),
+        enclave_measurement_hex: enclave_measurement_hex.to_string(),
+    };
+    let action_d = TeeDigest32::from(action);
+    let workload_d = TeeDigest32::from(workload);
+
+    if manifest_bound_report_data {
+        let bundle = RustTeeCoAttestationBundle {
+            envelope,
+            action_digest: action_d,
+            workload_id: workload_d,
+            report_data: TeeReportData64::from(rd),
+            trusted_base_manifest: manifest,
+            issued_at_secs,
+        };
+        return Ok(rust_verify_co_attestation_binding(&bundle));
+    }
+
+    let proof_digest = envelope.proof_digest();
+    let manifest_digest = manifest.digest();
+    let manifest_rd = rust_derive_co_attestation_report_data_with_manifest(
+        scheme,
+        &action_d,
+        &proof_digest,
+        &workload_d,
+        &manifest_digest,
     );
-    Err(PyNotImplementedError::new_err(
-        "verify_co_attestation_binding pendente de implementação (Commit 2)",
-    ))
+    let structural_bundle = RustTeeCoAttestationBundle {
+        envelope,
+        action_digest: action_d,
+        workload_id: workload_d,
+        report_data: TeeReportData64::from(manifest_rd),
+        trusted_base_manifest: manifest,
+        issued_at_secs,
+    };
+    if !rust_verify_co_attestation_binding(&structural_bundle) {
+        return Ok(false);
+    }
+    let expected_workload_rd = rust_derive_co_attestation_report_data_with_workload_bytes(
+        scheme.as_tag().as_bytes(),
+        &action,
+        proof_digest.as_bytes(),
+        &workload,
+    );
+    Ok(constant_time_eq_64(&rd, &expected_workload_rd))
 }
 
 pub(crate) fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {

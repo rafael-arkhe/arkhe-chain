@@ -19,6 +19,7 @@ from .contract import _require_native
 CO_ATTESTATION_DOMAIN_V1 = b"ARKHE-TEE-COATTEST-V1"
 CO_ATTESTATION_DOMAIN_V2 = b"ARKHE-TEE-COATTEST-V2"
 CO_ATTESTATION_DOMAIN = CO_ATTESTATION_DOMAIN_V2
+CO_ATTESTATION_MANIFEST_DOMAIN = b"ARKHE-TEE-COATTEST-MANIFEST-V2"
 PQ_STARK_DOMAIN = b"ARKHE-PQ-STARK-HASH-V1"
 
 APPROVED = "APPROVED"
@@ -192,6 +193,61 @@ def derive_co_attestation_report_data_with_workload(
     )
 
 
+def derive_co_attestation_report_data_with_manifest(
+    scheme_id: ProofSchemeId | str,
+    action_digest: bytes,
+    proof_digest: bytes,
+    workload_id: bytes,
+    manifest_digest: bytes,
+) -> bytes:
+    """Deriva `report_data` V2 (SHA-256) com `workload_id` e `TrustedBaseManifest` via `arkhe-native`."""
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
+    return bytes(
+        native.derive_co_attestation_report_data_with_manifest(
+            scheme_str, action_digest, proof_digest, workload_id, manifest_digest
+        )
+    )
+
+
+def verify_co_attestation_binding(
+    scheme_id: ProofSchemeId | str,
+    image_id_hex: str,
+    proof_bytes: bytes,
+    action_digest: bytes,
+    workload_id: bytes,
+    report_data: bytes,
+    trusted_base_manifest: TrustedBaseManifest,
+    issued_at_secs: int,
+    public_inputs_hex: Sequence[str] | None = None,
+    *,
+    manifest_bound_report_data: bool = True,
+) -> bool:
+    """Delega a verificação fail-closed do vínculo de co-atestação diretamente ao `arkhe-tee` via `arkhe-native`."""
+    if issued_at_secs < 0:
+        raise ValueError("issued_at_secs deve ser um inteiro não negativo")
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
+    return bool(
+        native.verify_co_attestation_binding(
+            scheme_str,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            workload_id,
+            report_data,
+            trusted_base_manifest.source_hash,
+            trusted_base_manifest.binary_hash,
+            trusted_base_manifest.compiler_version,
+            trusted_base_manifest.axioms_manifest_hash,
+            trusted_base_manifest.enclave_measurement_hex,
+            issued_at_secs,
+            list(public_inputs_hex) if public_inputs_hex is not None else None,
+            manifest_bound_report_data,
+        )
+    )
+
+
 def derive_co_attestation_report_data_with_domain(
     domain: bytes,
     scheme_id: ProofSchemeId | str,
@@ -292,8 +348,6 @@ class MultiSchemeProverRelayer:
         workload_id: bytes,
         trusted_base_manifest: TrustedBaseManifest,
     ) -> CoAttestedProofBundle:
-        if len(workload_id) != 32:
-            raise ValueError("workload_id deve conter exatamente 32 bytes")
         if not trusted_base_manifest.is_complete():
             raise ValueError(REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST)
         if trusted_base_manifest.enclave_measurement_hex.lower() != enclave_measurement_hex.lower():
@@ -308,6 +362,19 @@ class MultiSchemeProverRelayer:
         report_data = derive_co_attestation_report_data_with_workload(
             scheme_id, action_digest, envelope.proof_digest(), workload_id
         )
+        if not verify_co_attestation_binding(
+            scheme_id,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            workload_id,
+            report_data,
+            trusted_base_manifest,
+            issued_at_secs,
+            public_inputs_hex,
+            manifest_bound_report_data=False,
+        ):
+            raise ValueError(REJECTED_INVALID_TEE_ATTESTATION)
         secret = self._attestor_secrets[attestor_id]
         sig = _sign_tee_attestation(
             secret,
@@ -352,9 +419,6 @@ class MultiSchemeProverRelayer:
         if all(c in "0x" for c in bundle.envelope.image_id_hex.lower()):
             return False, REJECTED_INVALID_PROOF
 
-        if len(bundle.action_digest) != 32 or len(bundle.workload_id) != 32:
-            return False, REJECTED_INVALID_TEE_ATTESTATION
-
         if not bundle.trusted_base_manifest.is_complete():
             return False, REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST
 
@@ -374,13 +438,22 @@ class MultiSchemeProverRelayer:
         if now_secs - tee.issued_at_secs > self._max_tee_age_secs:
             return False, REJECTED_INVALID_TEE_ATTESTATION
 
-        expected_rd = derive_co_attestation_report_data_with_workload(
-            scheme_id,
-            bundle.action_digest,
-            bundle.envelope.proof_digest(),
-            bundle.workload_id,
-        )
-        if not hmac.compare_digest(tee.report_data, expected_rd):
+        try:
+            binding_ok = verify_co_attestation_binding(
+                scheme_id,
+                bundle.envelope.image_id_hex,
+                bundle.envelope.proof_bytes,
+                bundle.action_digest,
+                bundle.workload_id,
+                tee.report_data,
+                bundle.trusted_base_manifest,
+                tee.issued_at_secs,
+                bundle.envelope.public_inputs_hex,
+                manifest_bound_report_data=False,
+            )
+        except ValueError:
+            return False, REJECTED_INVALID_TEE_ATTESTATION
+        if not binding_ok:
             return False, REJECTED_INVALID_TEE_ATTESTATION
 
         secret = self._attestor_secrets.get(tee.attestor_id)
@@ -389,7 +462,7 @@ class MultiSchemeProverRelayer:
         expected_sig = _sign_tee_attestation(
             secret,
             tee.enclave_measurement_hex,
-            expected_rd,
+            tee.report_data,
             tee.issued_at_secs,
             bundle.workload_id,
             bundle.trusted_base_manifest.digest(),
@@ -405,6 +478,7 @@ __all__ = [
     "CO_ATTESTATION_DOMAIN",
     "CO_ATTESTATION_DOMAIN_V1",
     "CO_ATTESTATION_DOMAIN_V2",
+    "CO_ATTESTATION_MANIFEST_DOMAIN",
     "CoAttestedProofBundle",
     "MultiSchemeProverRelayer",
     "PQ_STARK_DOMAIN",
@@ -423,5 +497,7 @@ __all__ = [
     "derive_co_attestation_report_data",
     "derive_co_attestation_report_data_v1",
     "derive_co_attestation_report_data_with_domain",
+    "derive_co_attestation_report_data_with_manifest",
     "derive_co_attestation_report_data_with_workload",
+    "verify_co_attestation_binding",
 ]
