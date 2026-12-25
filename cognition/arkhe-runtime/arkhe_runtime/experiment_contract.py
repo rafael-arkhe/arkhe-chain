@@ -5748,9 +5748,19 @@ class FineTuningDatasetManifestF1:
     eval_contamination_rate_pct: float = 0.0
     contaminated_eval_items: int = 0
     eval_suites_checked: tuple[str, ...] = ()
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
+    versioned_data_card: VersionedDataCard | None = None
+    generalization_hypothesis: GeneralizationHypothesis | None = None
     schema_version: str = FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION
 
-    def to_canonical_dict(self) -> dict[str, Any]:
+    def validate_gpai_provenance(self) -> dict[str, Any]:
+        """Valida em modo fail-closed proveniência GPAI e VersionedDataCard via validador canônico."""
+        return validate_gpai_training_data_provenance(
+            self.training_data_provenance,
+            self.versioned_data_card,
+        )
+
+    def to_canonical_dict(self, *, require_gpai_data_provenance: bool = False) -> dict[str, Any]:
         """Valida em modo fail-closed o manifesto F1 de fine-tuning e bloqueia contaminação > 0%."""
         if self.schema_version != FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION:
             raise ExperimentContractError(
@@ -5822,7 +5832,7 @@ class FineTuningDatasetManifestF1:
                 invariant="F0-I03",
             )
 
-        return {
+        canonical: dict[str, Any] = {
             "contaminated_eval_items": contaminated_items,
             "contamination_filter": contamination_cfg,
             "dataset_id": dataset_id,
@@ -5834,6 +5844,76 @@ class FineTuningDatasetManifestF1:
             "schema_version": self.schema_version,
             "tokenizer_digest": tokenizer_digest,
         }
+
+        has_provenance = (
+            not isinstance(self.training_data_provenance, (str, bytes))
+            and isinstance(self.training_data_provenance, Sequence)
+            and len(self.training_data_provenance) > 0
+        )
+        if isinstance(self.training_data_provenance, (str, bytes)) or not isinstance(
+            self.training_data_provenance, Sequence
+        ):
+            raise ExperimentContractError(
+                "training_data_provenance deve ser sequência de TrainingDataProvenanceRecord.",
+                reason="invalid_training_data_provenance_record",
+                invariant="F0-I03",
+            )
+
+        if require_gpai_data_provenance or (
+            has_provenance and self.versioned_data_card is not None
+        ):
+            gpai_summary = validate_gpai_training_data_provenance(
+                self.training_data_provenance,
+                self.versioned_data_card,
+            )
+            canonical["training_data_provenance"] = gpai_summary["training_data_provenance"]
+            canonical["training_data_provenance_digest"] = gpai_summary[
+                "training_data_provenance_digest"
+            ]
+            canonical["versioned_data_card"] = gpai_summary["data_card"]
+            canonical["versioned_data_card_digest"] = gpai_summary["data_card_digest"]
+        else:
+            if has_provenance:
+                prov_canonical: list[dict[str, Any]] = []
+                for record in self.training_data_provenance:
+                    if not isinstance(record, TrainingDataProvenanceRecord):
+                        raise ExperimentContractError(
+                            "Cada entrada de training_data_provenance deve ser TrainingDataProvenanceRecord.",
+                            reason="invalid_training_data_provenance_record",
+                            invariant="F0-I03",
+                        )
+                    prov_canonical.append(record.to_canonical_dict())
+                prov_canonical.sort(key=lambda item: (item["source"], item["license"]))
+                canonical["training_data_provenance"] = prov_canonical
+                canonical["training_data_provenance_digest"] = sha256_canonical(prov_canonical)
+            if self.versioned_data_card is not None:
+                if not isinstance(self.versioned_data_card, VersionedDataCard):
+                    raise ExperimentContractError(
+                        "versioned_data_card deve ser instância válida de VersionedDataCard.",
+                        reason="invalid_versioned_data_card",
+                        invariant="F0-I03",
+                    )
+                canonical["versioned_data_card"] = self.versioned_data_card.to_canonical_dict()
+                canonical["versioned_data_card_digest"] = (
+                    self.versioned_data_card.canonical_digest()
+                )
+
+        if self.generalization_hypothesis is not None:
+            if not isinstance(self.generalization_hypothesis, GeneralizationHypothesis):
+                raise ExperimentContractError(
+                    "generalization_hypothesis deve ser instância válida de GeneralizationHypothesis.",
+                    reason="invalid_generalization_hypothesis",
+                    invariant="F0-I03",
+                )
+            self.generalization_hypothesis.validate()
+            canonical["generalization_hypothesis"] = (
+                self.generalization_hypothesis.to_canonical_dict()
+            )
+            canonical["generalization_hypothesis_digest"] = (
+                self.generalization_hypothesis.canonical_digest()
+            )
+
+        return canonical
 
     def canonical_digest(self) -> str:
         """Retorna o digest SHA-256 canônico do manifesto F1 de fine-tuning."""
