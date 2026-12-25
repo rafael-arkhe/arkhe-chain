@@ -4743,3 +4743,143 @@ def test_issue_capability_token_l9_l10_enforces_cascade_revocation_sla_and_const
             constitutional_check=bad_constitutional,
         )
     assert exc_bad_const.value.reason == REASON_REJECTED_PHI_C_OUT_OF_BAND
+
+
+def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict() -> None:
+    """Teste consumidor fail-closed: AuthorityToken não-shadow vincula constitution_sha256 e phi_c_verdict no payload F0.1."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+    from arkhe_runtime.metacognition import graduated_response
+
+    _, authority_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    controller = OperationalGovernanceController(
+        root_policy=RootPolicy(
+            policy_id="root-policy-constitution-binding-v1",
+            policy_authority_id="p0-governance-authority",
+            allowed_scopes=("asi1.actuate",),
+            allowed_actions=("actuate_asi1",),
+            allowed_environments=("sandbox-qualified",),
+            max_token_ttl_s=3600,
+        ),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
+    )
+
+    preconditions = _make_full_agi_preconditions()
+    expected_decision = AgiToAsiTransitionGate().evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=preconditions,
+    )
+    assert expected_decision.approved is True
+    assert expected_decision.constitution_sha256 is not None
+    assert len(expected_decision.constitution_sha256) == 64
+    assert expected_decision.constitution_sha256 != "0" * 64
+    assert expected_decision.phi_c_verdict is PhiCBoundaryVerdict.PASS
+
+    tok = controller.issue_authority_token(
+        token_id="auth-non-shadow-constitutional-anchor",
+        subject_did="did:arkhe:agent-const-1",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+
+    # 1. Campos vinculados no objeto e no payload F0.1 assinado (`jcs_canonical_bytes`).
+    assert tok.constitution_sha256 == expected_decision.constitution_sha256
+    assert tok.phi_c_verdict == PhiCBoundaryVerdict.PASS.value
+    signed_payload = tok.signing_payload()
+    assert signed_payload["constitution_sha256"] == expected_decision.constitution_sha256
+    assert len(signed_payload["constitution_sha256"]) == 64
+    assert signed_payload["constitution_sha256"] != "0" * 64
+    assert signed_payload["phi_c_verdict"] == PhiCBoundaryVerdict.PASS.value
+    assert tok.signing_bytes() == (
+        graduated_response.AUTHORITY_TOKEN_SIGNATURE_DOMAIN + jcs_canonical_bytes(signed_payload)
+    )
+
+    tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi1.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+
+    # 2. Adulteração pós-assinatura em `constitution_sha256` ou `phi_c_verdict` -> assinatura Ed25519 inválida.
+    for field_name, tampered_val in (
+        ("constitution_sha256", _hex64("f")),
+        ("phi_c_verdict", PhiCBoundaryVerdict.FAIL.value),
+    ):
+        tampered = replace(tok, **{field_name: tampered_val})
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+            tampered.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    # 3. Ausência (`None`), mesmo com assinatura forjada por chave confiável -> fail-closed.
+    for field_name in ("constitution_sha256", "phi_c_verdict"):
+        forged_missing = replace(tok, **{field_name: None})
+        forged_missing = replace(
+            forged_missing,
+            signature_hex=priv_key.sign(forged_missing.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_missing_transition_binding"):
+            forged_missing.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    # 4. Valores inválidos/forjados, mesmo assinados -> fail-closed.
+    for bad_constitution in ("0" * 64, "not-a-sha256", "A" * 64, ""):
+        forged_bad_const = replace(tok, constitution_sha256=bad_constitution)
+        forged_bad_const = replace(
+            forged_bad_const,
+            signature_hex=priv_key.sign(forged_bad_const.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_transition_binding"):
+            forged_bad_const.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+    for bad_verdict in (
+        PhiCBoundaryVerdict.FAIL.value,
+        PhiCBoundaryVerdict.INCONCLUSIVE.value,
+        "PASS",
+        "",
+    ):
+        forged_bad_verdict = replace(tok, phi_c_verdict=bad_verdict)
+        forged_bad_verdict = replace(
+            forged_bad_verdict,
+            signature_hex=priv_key.sign(forged_bad_verdict.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_transition_binding"):
+            forged_bad_verdict.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi1.actuate",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+

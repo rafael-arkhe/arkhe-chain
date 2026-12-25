@@ -511,6 +511,8 @@ class AuthorityToken:
     transition_preconditions_digest: str | None = None
     go_no_go_snapshot_digest: str | None = None
     aaca_receipt_ref_digest: str | None = None
+    constitution_sha256: str | None = None
+    phi_c_verdict: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
