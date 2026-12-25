@@ -32,6 +32,7 @@ DECENTRALIZED_SOCIAL_ACTIONS = (
     "TRANSLATE_HETEROGENEOUS_SIGNAL",
 )
 HETEROGENEOUS_SCHEMA_VERSION = "arkhe.social.heterogeneous.v1"
+SOCIAL_CANONICALIZATION_SCHEME = "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
 SOCIAL_DIGEST_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
 HETEROGENEOUS_PROFILE_DOMAIN = b"ARKHE:SOCIAL:HETEROGENEOUS_PROFILE:v1\x00"
 ASYMMETRIC_ENVELOPE_DOMAIN = b"ARKHE:SOCIAL:ASYMMETRIC_ENVELOPE:v1\x00"
@@ -331,8 +332,8 @@ class EmergentSignalCodebook:
     def canonical_hash(self) -> str:
         """Retorna o hash SHA-256 canônico do estado atual do codebook sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed).
 
-        Rejeita fail-closed valores não finitos (`NaN`/`Inf`), colisões de chaves após
-        normalização Unicode NFC e tipos não suportados pela RFC 8785.
+        Rejeita fail-closed valores não finitos (`NaN`/`Inf`), surrogates UTF-8 inválidos,
+        colisões de chaves após normalização Unicode NFC e tipos não suportados pela RFC 8785.
         """
         return sha256_jcs_canonical(
             {
@@ -498,8 +499,8 @@ def compute_signal_proposal_digest(
 ) -> str:
     """Calcula digest SHA-256 canônico da proposta de sinalização emergente sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed).
 
-    Rejeita fail-closed valores não finitos (`NaN`/`Inf`), colisões de chaves NFC
-    e tipos não JSON antes do cálculo de digest.
+    Rejeita fail-closed valores não finitos (`NaN`/`Inf`), surrogates UTF-8 inválidos,
+    colisões de chaves NFC e tipos não JSON antes do cálculo de digest.
     """
     return sha256_jcs_canonical(
         {
@@ -524,8 +525,8 @@ def compute_topology_proposal_digest(
 ) -> str:
     """Calcula digest SHA-256 canônico da proposta de topologia sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed).
 
-    Rejeita fail-closed valores não finitos (`NaN`/`Inf`), colisões de chaves NFC
-    e tipos não JSON nas arestas propostas.
+    Rejeita fail-closed valores não finitos (`NaN`/`Inf`), surrogates UTF-8 inválidos,
+    colisões de chaves NFC e tipos não JSON nas arestas propostas.
     """
     return sha256_jcs_canonical(
         {

@@ -1796,7 +1796,7 @@ def test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed(
 
 
 def test_social_digests_enforce_f01_nfc_jcs_and_reject_non_finite() -> None:
-    """Consumidor F0.1 em social.py: exige UTF-8->NFC->JCS nos digests/envelopes e rejeita NaN/Inf e colisão NFC."""
+    """Consumidor F0.1 em social.py: exige UTF-8->NFC->JCS nos digests/envelopes e rejeita NaN/Inf, surrogates e colisão NFC."""
     import hashlib
     import unicodedata
 
@@ -1808,12 +1808,14 @@ def test_social_digests_enforce_f01_nfc_jcs_and_reject_non_finite() -> None:
     from arkhe_runtime.social import (
         ASYMMETRIC_ENVELOPE_DOMAIN,
         HETEROGENEOUS_PROFILE_DOMAIN,
+        SOCIAL_CANONICALIZATION_SCHEME,
         SOCIAL_DIGEST_CANONICALIZATION,
         PeerTopologyEdge,
         compute_signal_proposal_digest,
         compute_topology_proposal_digest,
     )
 
+    assert SOCIAL_CANONICALIZATION_SCHEME == "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
     assert SOCIAL_DIGEST_CANONICALIZATION == "UTF-8->NFC->JCS-RFC8785"
 
     nfc_text = "sinal_canônico_café"
@@ -2168,3 +2170,17 @@ def test_social_digests_enforce_f01_nfc_jcs_and_reject_non_finite() -> None:
         assert res.accepted is False
         assert res.terminal_state == "G_FAIL"
         assert res.rejection_reason == "malformed_payload"
+
+    # 11. Fail-closed: surrogate UTF-8 inválido deve ser rejeitado com invalid_jcs_utf8_string
+    with pytest.raises(ExperimentContractError) as exc_sig_surr:
+        compute_signal_proposal_digest(
+            action="UPDATE_SIGNAL_CODEBOOK",
+            symbol="\ud800",
+            target_action="OFFER_CAPACITY",
+            target_peers=("peer-1",),
+            codebook_hash_before=cb_nfc.canonical_hash(),
+            codebook_hash_after=cb_nfc.canonical_hash(),
+            delta_bps=100,
+            own_anchor="peer-0",
+        )
+    assert exc_sig_surr.value.reason == "invalid_jcs_utf8_string"
