@@ -8150,3 +8150,98 @@ def test_foundry_p2_growth_certificate_and_contract_in_pretraining_promotion_gat
     assert dec_mismatch.eligible is False
     assert dec_mismatch.status is AssuranceGateStatus.FAILED
     assert REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH in dec_mismatch.reasons
+
+
+def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
+    """Teste consumidor ARCH-G2: valida fonte única de verdade no bundle e adaptador explícito de depreciação para BatteryVerdict F2."""
+    import dataclasses
+
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_CANONICAL_BUNDLE_FIELDS,
+        ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS,
+        EXPRESSIVITY_CLASS_NC1,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_DIGEST_MISMATCH,
+        REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        ArchExpressivityBenchError,
+        ArchG2CanonicalEvidence,
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
+        PermutationCompositionSuite,
+        adapt_f2_battery_verdict_to_arch_g2,
+        build_negative_boundary_report,
+        verify_single_arch_g2_bundle_contract,
+    )
+
+    # 1. PretrainingPromotionBundle deve expor apenas uma fonte de verdade ARCH-G2 (sem campos legados duplicados)
+    canonical_fields = verify_single_arch_g2_bundle_contract(PretrainingPromotionBundle)
+    assert canonical_fields == ARCH_G2_CANONICAL_BUNDLE_FIELDS
+    bundle_field_names = {f.name for f in dataclasses.fields(PretrainingPromotionBundle)}
+    for legacy_field in ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS:
+        assert legacy_field not in bundle_field_names
+
+    # 2. Contrato canônico unificado a partir de PermutationCompositionReport + NegativeBoundaryBenchmarkReport
+    suite = PermutationCompositionSuite(seed=20260401, instances_per_length=4)
+    s5_fail_report = suite.evaluate(lambda _seq: (0, 1, 2, 3, 4))
+    neg_report = build_negative_boundary_report(
+        (
+            CanonicalNegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_fail_report.accuracy_by_length[16],
+                max_expected_accuracy=0.25,
+                confirmed_failure=True,
+            ),
+        )
+    )
+    canonical_ev = ArchG2CanonicalEvidence.from_reports(s5_fail_report, neg_report)
+    assert canonical_ev.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
+    assert canonical_ev.permutation_composition_digest == s5_fail_report.report_digest
+    assert canonical_ev.negative_boundary_digest == neg_report.report_digest
+    assert set(canonical_ev.bundle_fields().keys()) == set(ARCH_G2_CANONICAL_BUNDLE_FIELDS)
+
+    # 3. Adaptador explícito de depreciação para BatteryVerdict F2 emite DeprecationWarning e converte para contrato canônico
+    fx = _make_full_f1_to_f5_fixture()
+    with pytest.warns(DeprecationWarning, match="depreciada"):
+        adapted_passed = adapt_f2_battery_verdict_to_arch_g2(fx["f2_verdict"])
+    assert adapted_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
+    assert adapted_passed.permutation_composition_report is not None
+    assert adapted_passed.negative_boundary_report is not None
+    assert (
+        adapted_passed.permutation_composition_digest
+        == adapted_passed.permutation_composition_report.report_digest
+    )
+    assert (
+        adapted_passed.negative_boundary_digest
+        == adapted_passed.negative_boundary_report.report_digest
+    )
+
+    # 4. Adaptador F2 falha fechado para falha S5 sem OUT_OF_CLASS, digest adulterado ou fronteira negativa vazia
+    s5_failed_no_ooc = evaluate_s5_permutation_composition(
+        lambda _chain: (0, 1, 2, 3, 4),
+        seed=42,
+        chain_lengths=(4, 8),
+        cases_per_length=2,
+        out_of_class_declared=False,
+    )
+    f2_failed_no_ooc = replace(
+        fx["f2_verdict"],
+        s5_permutation_verdict=s5_failed_no_ooc,
+        out_of_class_declared=False,
+    )
+    with pytest.raises(ArchExpressivityBenchError) as exc_ooc:
+        adapt_f2_battery_verdict_to_arch_g2(f2_failed_no_ooc, emit_warning=False)
+    assert exc_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
+
+    tampered_s5 = replace(fx["f2_verdict"].s5_permutation_verdict, evidence_digest=_hex64("f"))
+    f2_tampered = replace(fx["f2_verdict"], s5_permutation_verdict=tampered_s5)
+    with pytest.raises(ArchExpressivityBenchError) as exc_tamper:
+        adapt_f2_battery_verdict_to_arch_g2(f2_tampered, emit_warning=False)
+    assert exc_tamper.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
+
+    f2_empty_neg = replace(fx["f2_verdict"], negative_boundary_cases=())
+    with pytest.raises(ArchExpressivityBenchError) as exc_empty:
+        adapt_f2_battery_verdict_to_arch_g2(f2_empty_neg, emit_warning=False)
+    assert exc_empty.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
+
