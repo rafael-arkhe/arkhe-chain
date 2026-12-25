@@ -519,6 +519,7 @@ impl IsolatedAttestationService {
             agi_metrics: AttestedAgiMetrics::from(agi_metrics),
             issued_at: now_epoch,
             expires_at,
+            compute_receipt_digest: None,
         };
         let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))?;
