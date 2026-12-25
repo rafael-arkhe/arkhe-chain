@@ -20,6 +20,12 @@ use arkhe_cognition_sdk::{
     AgiInvariantVerdict, AgiVerdictCode, Digest32, EvidenceReader, HostAdmission, LeanGateError,
     LeanInvariantGate, MetaGeneralizationMetrics, VerifyCoreInvariantGate,
 };
+pub use arkhe_metacognition::{
+    evaluate_phi_c_boundary, Camada0ConstitutionAnchor, ConstitutionalTransitionCheck,
+    NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
+    GAP1_LOWER, GAP1_UPPER, REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE,
+    REJECTED_PHI_C_OUT_OF_BAND,
+};
 use arkhe_world_model::{
     CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
     LinearScmBaselineSimulator,
@@ -2186,12 +2192,26 @@ impl RlvrVerifier for ExactMatchRlvrVerifier {
     }
 }
 
+/// Resultado discreto do portão constitucional (`Φ_C` Gap-1 + Camada 0 não-predatória)
+/// avaliado no ciclo Dream-RSI (`VerifiableRewardEnvironment`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamRsiConstitutionalVerdict {
+    /// Veredito discreto da banda `0.577350 < Φ_C <= 0.999900`.
+    pub phi_c_verdict: PhiCBoundaryVerdict,
+    /// Resultado da verificação ética não-predatória ancorada em `CONSTITUTION-v1.json`.
+    pub non_predatory: NonPredatoryCheckResult,
+    /// Veredito combinado fail-closed (`Pass` somente se ambos forem `Pass`).
+    pub combined_verdict: PhiCBoundaryVerdict,
+    /// Código discreto de rejeição quando `combined_verdict` é bloqueante.
+    pub rejection_code: Option<String>,
+}
+
 /// Ambiente RLVR/GRPO integrado ao loop causal Dream-RSI com gates fail-closed
 /// SMT/BFT (`validate_causal_dream_rsi_gates`) e hooks de ablação ACAL.
 ///
 /// Todos os resultados são classificados como `τ = "DERIVADO"`. Nenhuma
-/// mutação de política ocorre se qualquer gate SMT, BFT, KL ou de verificador
-/// rejeitar a atualização.
+/// mutação de política ocorre se qualquer gate SMT, BFT, KL, constitucional
+/// (`Φ_C` Gap-1 / Camada 0) ou de verificador rejeitar a atualização.
 #[derive(Debug, Clone)]
 pub struct VerifiableRewardEnvironment<V: RlvrVerifier> {
     verifier: V,
@@ -2203,6 +2223,10 @@ pub struct VerifiableRewardEnvironment<V: RlvrVerifier> {
     last_evidence_digest: Digest32,
     rl_policy_gate: Option<RlPolicyVerificationGateInput>,
     meta_ood_gate: Option<(OodAdaptationRequest, MetaLearningGateConfig)>,
+    constitution_anchor: Result<Camada0ConstitutionAnchor, String>,
+    constitutional_gate: Option<ConstitutionalTransitionCheck>,
+    last_phi_c_verdict: PhiCBoundaryVerdict,
+    last_constitutional_verdict: Option<DreamRsiConstitutionalVerdict>,
 }
 
 impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
@@ -2217,11 +2241,70 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             last_evidence_digest: Digest32::ZERO,
             rl_policy_gate: None,
             meta_ood_gate: None,
+            constitution_anchor: Camada0ConstitutionAnchor::embedded(),
+            constitutional_gate: None,
+            last_phi_c_verdict: PhiCBoundaryVerdict::Inconclusive,
+            last_constitutional_verdict: None,
         }
     }
 
     pub fn with_default_config(verifier: V) -> Self {
         Self::new(verifier, GrpoUpdateConfig::default())
+    }
+
+    /// Configura o contrato constitucional (`Φ_C` Gap-1 + efeito declarado na Camada 0)
+    /// aplicado em modo fail-closed em [`Self::evaluate_and_gate_update`] e
+    /// [`CausalDreamRsiLoop::run_step`].
+    pub fn set_constitutional_gate(&mut self, gate: Option<ConstitutionalTransitionCheck>) {
+        self.constitutional_gate = gate;
+    }
+
+    /// Configura o contrato constitucional (`Φ_C` Gap-1 + Camada 0) em estilo builder.
+    #[must_use]
+    pub fn with_constitutional_gate(mut self, gate: ConstitutionalTransitionCheck) -> Self {
+        self.constitutional_gate = Some(gate);
+        self
+    }
+
+    /// Retorna o contrato constitucional atualmente acoplado a este ambiente.
+    #[must_use]
+    pub fn constitutional_gate(&self) -> Option<&ConstitutionalTransitionCheck> {
+        self.constitutional_gate.as_ref()
+    }
+
+    /// Retorna a âncora constitucional Camada 0 carregada neste ambiente.
+    pub fn constitution_anchor(&self) -> Result<&Camada0ConstitutionAnchor, &str> {
+        self.constitution_anchor.as_ref().map_err(String::as_str)
+    }
+
+    /// Retorna o último veredito discreto [`PhiCBoundaryVerdict`] avaliado pelo ambiente.
+    #[must_use]
+    pub fn last_phi_c_verdict(&self) -> PhiCBoundaryVerdict {
+        self.last_phi_c_verdict
+    }
+
+    /// Retorna o último veredito constitucional completo avaliado pelo ambiente.
+    #[must_use]
+    pub fn last_constitutional_verdict(&self) -> Option<&DreamRsiConstitutionalVerdict> {
+        self.last_constitutional_verdict.as_ref()
+    }
+
+    /// Avalia e submete uma atualização GRPO com um [`ConstitutionalTransitionCheck`]
+    /// explícito para esta chamada, preservando o contrato constitucional previamente configurado.
+    pub fn evaluate_and_gate_update_constitutional<B: GroupRolloutBatch>(
+        &mut self,
+        batch: &B,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+        rl_policy_gate: &RlPolicyVerificationGateInput,
+        constitutional_check: &ConstitutionalTransitionCheck,
+    ) -> Result<GrpoUpdateEvidence, CausalDreamRsiError> {
+        let prev = self
+            .constitutional_gate
+            .replace(constitutional_check.clone());
+        let result = self.evaluate_and_gate_update(batch, smt_gate, bft_gate, rl_policy_gate);
+        self.constitutional_gate = prev;
+        result
     }
 
     /// Configura um gate explícito de verificação de política RL (`AACA` `A23`)
