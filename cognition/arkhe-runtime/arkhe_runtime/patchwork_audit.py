@@ -426,7 +426,10 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
       `PatchworkAuditError(reason="invalid_execution_receipt_payload")`.
     """
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        parsed = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de recibos de execução '{path}': {exc}",
@@ -2468,6 +2471,11 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
         passed=True,
     )
+    e3_compositional_sycophancy_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed",
+        passed=True,
+    )
     e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
         test_name="test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
@@ -2798,7 +2806,12 @@ def build_default_patchwork_scorecard_v2(
     items["E3"] = PatchworkItemAssessment(
         item_id="E3",
         level=2,
-        evidence=(e3_network_scale_ref, e3_d09_c01_ablation_ref, e3_px_c001_substrate_ref),
+        evidence=(
+            e3_network_scale_ref,
+            e3_d09_c01_ablation_ref,
+            e3_px_c001_substrate_ref,
+            e3_compositional_sycophancy_ref,
+        ),
         notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada, ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B e fronteira C ABI PX-INTEROP-001/PX-C-001 com LanguageSubstrateCard sob ASan/UBSan.",
     )
     items["E4"] = PatchworkItemAssessment(

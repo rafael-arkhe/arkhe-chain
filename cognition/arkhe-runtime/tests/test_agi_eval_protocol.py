@@ -2806,3 +2806,66 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     assert bundles_payload["aaca_epistemic_states"]["D4"] == [
         AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value
     ]
+
+
+def test_load_execution_receipts_file_rejects_non_finite_json_constants(
+    tmp_path: Path,
+) -> None:
+    """Consumidor F0.1 fail-closed: rejeita NaN/Infinity/-Infinity em load_execution_receipts_file() e registra evidência E3 sem promover Dim E."""
+    import json
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_default_execution_receipts,
+        build_default_patchwork_scorecard_v2,
+        load_execution_receipts_file,
+    )
+
+    default_receipts = build_default_execution_receipts()
+    assert len(default_receipts) == 5
+    valid_receipt_dict = default_receipts[0].to_dict()
+    valid_receipt_json = json.dumps(valid_receipt_dict, sort_keys=True)
+
+    # 1. Controle positivo: arquivo JSON finito válido é carregado integralmente.
+    valid_path = tmp_path / "valid_receipts.json"
+    valid_path.write_text(f'{{"receipts": [{valid_receipt_json}]}}', encoding="utf-8")
+    loaded = load_execution_receipts_file(valid_path)
+    assert loaded == (default_receipts[0],)
+
+    # 2. Controles negativos F0.1: NaN, Infinity e -Infinity devem falhar fechado no parser JSON
+    # tanto em chave irmã do objeto wrapper quanto dentro de um campo de recibo.
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        wrapper_path = tmp_path / f"receipts_wrapper_non_finite_{idx}.json"
+        wrapper_path.write_text(
+            f'{{"receipts": [{valid_receipt_json}], "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_wrapper:
+            load_execution_receipts_file(wrapper_path)
+        assert exc_wrapper.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_wrapper.value)
+
+        field_path = tmp_path / f"receipts_field_non_finite_{idx}.json"
+        field_payload = valid_receipt_json.replace(
+            '"multi_seed": true',
+            f'"multi_seed": {token}',
+        )
+        assert token in field_payload
+        field_path.write_text(f"[{field_payload}]", encoding="utf-8")
+        with pytest.raises(PatchworkAuditError) as exc_field:
+            load_execution_receipts_file(field_path)
+        assert exc_field.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_field.value)
+
+    # 3. Evidência E3 inclui test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed
+    # sem promover E1/E3/E4 nem alterar Dim E (permanece em Nível 2 no scorecard padrão).
+    scorecard = build_default_patchwork_scorecard_v2()
+    e3_test_names = {ref.test_name for ref in scorecard.items["E3"].evidence}
+    assert (
+        "test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed" in e3_test_names
+    )
+    assert scorecard.items["E1"].level == 2
+    assert scorecard.items["E2"].level == 3
+    assert scorecard.items["E3"].level == 2
+    assert scorecard.items["E4"].level == 2
+    assert scorecard.dimension_scores()["E"] == 2
