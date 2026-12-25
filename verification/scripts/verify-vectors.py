@@ -29,16 +29,24 @@ for v in data["vectors"]:
         assert v["status"] == "READY", f"C2PA vector must be READY: {v['id']} ({v['status']})"
     if v["component"] == "WormGraph MMR":
         assert v["status"] == "READY", v["id"]
+        assert "inclusion_proof_kinds" not in v["expected_output"], (
+            f"campo legado inclusion_proof_kinds proibido em AKG-MMR-v2: {v['id']}"
+        )
         proofs = v["expected_output"]["proofs"]
         assert len(proofs) == v["input"]["leaf_count"]
         for p in proofs:
+            assert "inclusion_proof_kinds" not in p, (
+                f"campo legado inclusion_proof_kinds proibido em AKG-MMR-v2: {v['id']}"
+            )
             hs = p["inclusion_proof_hashes"]
             ds = p["inclusion_proof_directions"]
-            ks = p["inclusion_proof_kinds"]
-            assert len(hs) == len(ds) == len(ks)
-            assert all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hs)
-            assert all(x in ("left", "right") for x in ds)
-            assert all(x in ("node", "bag") for x in ks)
+            assert len(hs) == len(ds)
+            assert all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in hs)
+            assert all(
+                isinstance(x, str)
+                and (x in ("left", "right") or re.fullmatch(r"bag_peak_\d+", x, re.ASCII))
+                for x in ds
+            )
     elif v["component"] == "C2PA Manifest Parsing":
         assert v["status"] == "READY", f"C2PA vector must be READY: {v['id']}"
         if v["id"] == "C2PA-001":
@@ -59,11 +67,6 @@ assert c2pa_file["id"] == "C2PA-001" and c2pa_file["status"] == "READY", (
     "valid-minimal.json must be READY"
 )
 assert "standard_cose_sign1" in c2pa_file, "valid-minimal.json missing standard_cose_sign1"
-
-c2pa_minimal = json.loads((root / "vectors/c2pa/valid-minimal.json").read_text())
-assert c2pa_minimal["id"] == "C2PA-001" and c2pa_minimal["status"] == "READY", (
-    "valid-minimal.json must be READY"
-)
 
 print("PASS: static golden-vector contract")
 print("vectors:", len(data["vectors"]))
