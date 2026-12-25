@@ -86,6 +86,9 @@ export class NativeDialogService {
     options: AccessibleDialogOptions<D>,
   ): NativeDialogRef<R> {
     const dialogRef = new NativeDialogRef<R>();
+    if (options.canClose) {
+      dialogRef.setCloseGuard(options.canClose);
+    }
 
     if (!isPlatformBrowser(this.platformId)) {
       return dialogRef;
@@ -139,6 +142,9 @@ export class NativeDialogService {
 
     const onCancel = (event: Event) => {
       event.preventDefault();
+      if (!dialogRef.canClose()) {
+        return;
+      }
       dialogRef.close();
     };
 
@@ -146,12 +152,18 @@ export class NativeDialogService {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        if (!dialogRef.canClose()) {
+          return;
+        }
         dialogRef.close();
       }
     };
 
     const onBackdropClick = (event: MouseEvent) => {
       if (event.target === dialog) {
+        if (!dialogRef.canClose()) {
+          return;
+        }
         dialogRef.close();
       }
     };
@@ -201,9 +213,9 @@ export class NativeDialogService {
     return dialogRef;
   }
 
-  closeAll(): void {
+  closeAll(options?: { force?: boolean }): void {
     for (const ref of Array.from(this.openDialogs)) {
-      ref.close();
+      ref.close(undefined, { force: options?.force ?? true });
     }
   }
 }
