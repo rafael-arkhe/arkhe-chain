@@ -41,6 +41,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from arkhe_runtime.model_foundry_assurance import (
+        ModelPassport,
+        VectorVEvaluationInput,
+    )
     from arkhe_runtime.softspace2_governance import (
         EvidenceArtifact,
         EvidenceState,
@@ -6932,6 +6936,8 @@ def verify_pretraining_promotion_eligibility(
     generalization_gate_report: GeneralizationGateReport | None = None,
     expected_training_data_provenance_digest: str | None = None,
     expected_versioned_data_card_digest: str | None = None,
+    model_passport: ModelPassport | Mapping[str, Any] | None = None,
+    vector_v_evaluation: VectorVEvaluationInput | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -7605,15 +7611,71 @@ def verify_pretraining_promotion_eligibility(
             ):
                 reasons.append("f6_decision_digest_mismatch")
 
+    # Verificação P8 (ARKHE-MODEL-FOUNDRY-001): Seed Model Passport e Vetor V(M).
+    p8_inconclusive_reasons: set[str] = set()
+    if model_passport is not None or vector_v_evaluation is not None:
+        from arkhe_runtime.model_foundry_assurance import (
+            REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED,
+            REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH,
+            REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH,
+            REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+            REASON_VECTOR_V_GENERALIZATION_GATE_FAILED,
+            ModelPassportValidationError,
+            VectorVEvaluationOutcome,
+            evaluate_vector_v,
+            validate_model_passport,
+        )
+
+        if model_passport is not None:
+            try:
+                validated_passport = validate_model_passport(
+                    model_passport,
+                    allow_global_agi_validated=False,
+                )
+            except ModelPassportValidationError as exc:
+                reasons.extend(exc.reasons)
+            else:
+                if validated_passport.evaluation.global_agi_validated:
+                    reasons.append(REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED)
+                if weights_hex is not None and not hmac.compare_digest(
+                    validated_passport.weights.weights_sha256.strip().lower(),
+                    weights_hex,
+                ):
+                    reasons.append(REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH)
+                bundle_tok = _normalize_sha256_hex(bundle.tokenizer_digest)
+                if bundle_tok is not None and not hmac.compare_digest(
+                    validated_passport.tokenizer.tokenizer_digest.strip().lower(),
+                    bundle_tok,
+                ):
+                    reasons.append(REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH)
+                if validated_passport.training.generalization_gate_passed is not True:
+                    reasons.append(REASON_VECTOR_V_GENERALIZATION_GATE_FAILED)
+                if validated_passport.training.eval_contamination_rate_pct > 0.0:
+                    reasons.append(REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO)
+
+        if vector_v_evaluation is not None:
+            vector_v_result = evaluate_vector_v(vector_v_evaluation)
+            if vector_v_result.outcome is VectorVEvaluationOutcome.REJECTED:
+                reasons.extend(vector_v_result.blocking_reasons)
+            elif vector_v_result.outcome is VectorVEvaluationOutcome.INCONCLUSIVE:
+                p8_inconclusive_reasons.update(vector_v_result.blocking_reasons)
+                reasons.extend(vector_v_result.blocking_reasons)
+
     if reasons:
-        only_replication_missing = set(reasons) == {"insufficient_external_replications"}
+        reason_set = set(reasons)
+        only_replication_missing = reason_set == {"insufficient_external_replications"}
+        only_p8_inconclusive = bool(p8_inconclusive_reasons) and reason_set.issubset(
+            p8_inconclusive_reasons
+        )
+        if only_replication_missing:
+            decision_status = AssuranceGateStatus.NOT_DEMONSTRATED
+        elif only_p8_inconclusive:
+            decision_status = AssuranceGateStatus.INCONCLUSIVE
+        else:
+            decision_status = AssuranceGateStatus.FAILED
         return _make_decision(
             eligible=False,
-            status=(
-                AssuranceGateStatus.NOT_DEMONSTRATED
-                if only_replication_missing
-                else AssuranceGateStatus.FAILED
-            ),
+            status=decision_status,
             bundle_digest=bundle_digest,
             weights_hex=weights_hex or ("0" * 64),
             replication_count=replication_count,
@@ -7694,6 +7756,8 @@ class PretrainingPromotionGate:
         generalization_gate_report: GeneralizationGateReport | None = None,
         expected_training_data_provenance_digest: str | None = None,
         expected_versioned_data_card_digest: str | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -7724,6 +7788,8 @@ class PretrainingPromotionGate:
             generalization_gate_report=generalization_gate_report,
             expected_training_data_provenance_digest=expected_training_data_provenance_digest,
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
+            model_passport=model_passport,
+            vector_v_evaluation=vector_v_evaluation,
             now=now,
         )
 
@@ -7754,6 +7820,8 @@ class PretrainingPromotionGate:
         generalization_gate_report: GeneralizationGateReport | None = None,
         expected_training_data_provenance_digest: str | None = None,
         expected_versioned_data_card_digest: str | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -7781,6 +7849,8 @@ class PretrainingPromotionGate:
             generalization_gate_report=generalization_gate_report,
             expected_training_data_provenance_digest=expected_training_data_provenance_digest,
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
+            model_passport=model_passport,
+            vector_v_evaluation=vector_v_evaluation,
             now=now,
         )
         if not decision.eligible:
@@ -7822,6 +7892,8 @@ class PretrainingPromotionGate:
         generalization_gate_report: GeneralizationGateReport | None = None,
         expected_training_data_provenance_digest: str | None = None,
         expected_versioned_data_card_digest: str | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -7850,6 +7922,8 @@ class PretrainingPromotionGate:
             generalization_gate_report=generalization_gate_report,
             expected_training_data_provenance_digest=expected_training_data_provenance_digest,
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
+            model_passport=model_passport,
+            vector_v_evaluation=vector_v_evaluation,
             now=now,
         )
 
