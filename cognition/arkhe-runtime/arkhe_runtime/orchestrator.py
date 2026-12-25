@@ -174,7 +174,13 @@ if TYPE_CHECKING:
 
 
 class ActionGateProtocol(Protocol):
-    """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate."""
+    """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate.
+
+    Contrato de indexação: o parâmetro `step_index` encaminhado ao `ActionGateClient`
+    deve ser estritamente 0-based (`0, 1, 2, ...`) e contíguo por `plan_id`, conforme
+    exigido por `TrajectorySafetyEvaluator.evaluate_next_step` sob
+    `enforce_trajectory_safety=True`.
+    """
 
     def execute_action(self, **kwargs: Any) -> ActionGateReceipt | ActionGateExecutionResult: ...
 
@@ -219,6 +225,9 @@ def _dispatch_action_gate(
     ActuationGrant | None,
 ]:
     """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph.
+
+    O parâmetro `step_index` deve ser estritamente 0-based (`0, 1, 2, ...`) e contíguo
+    por `plan_id` para conformidade com `TrajectorySafetyEvaluator.evaluate_next_step`.
 
     Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
     em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).

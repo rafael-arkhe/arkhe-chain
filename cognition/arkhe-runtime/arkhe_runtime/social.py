@@ -174,7 +174,11 @@ class TopologySelectionDecision:
 
 
 class TopologyActionGateContract(Protocol):
-    """Contrato explícito de validação pelo `ActionGate` para mudanças de topologia."""
+    """Contrato explícito de validação pelo `ActionGate` para mudanças de topologia.
+
+    Contrato de indexação: `step_index` encaminhado ao `ActionGateClient` deve ser
+    estritamente 0-based (`0, 1, 2, ...`) e contíguo por `plan_id`.
+    """
 
     def execute_action(self, **kwargs: Any) -> Any: ...
 
@@ -1849,7 +1853,12 @@ class DecentralizedCooperationProtocol(Protocol):
 
 @runtime_checkable
 class SocialActionGateProtocol(Protocol):
-    """Contrato estrutural compatível com `LocalActionGateClient` e mocks `execute_action`."""
+    """Contrato estrutural compatível com `ActionGateClient`, `LocalActionGateClient` e mocks `execute_action`.
+
+    Contrato de indexação: `step_index` encaminhado ao `ActionGateClient` é estritamente
+    0-based (`0, 1, 2, ...`) e contíguo por `plan_id`, conforme exigido por
+    `TrajectorySafetyEvaluator.evaluate_next_step` sob `enforce_trajectory_safety=True`.
+    """
 
     def execute_action(
         self,
