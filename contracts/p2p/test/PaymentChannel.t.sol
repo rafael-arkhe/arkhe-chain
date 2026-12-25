@@ -5,6 +5,11 @@ import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
 import {PaymentChannel} from "../PaymentChannel.sol";
 import {ZkTestHelper} from "./ZkTestHelper.sol";
 
+interface VmChannelExt {
+    function chainId(uint256 newChainId) external;
+    function etch(address target, bytes calldata newRuntimeBytecode) external;
+}
+
 contract PaymentChannelTest is ZkTestHelper {
     ArkheZkVerifier internal verifier;
     PaymentChannel internal channelContract;
@@ -132,5 +137,27 @@ contract PaymentChannelTest is ZkTestHelper {
         channelContract.withdraw();
         require(sender.balance == senderBalBefore + 0.6 ether, "sender received refund");
         require(channelContract.pendingWithdrawals(sender) == 0, "sender balance cleared");
+    }
+
+    function testCrossLanguageChannelIdParityWithRustSdk() public {
+        // Vetor determinístico compartilhado com
+        // `arkhe_hyperspace_sdk::payment::tests::test_channel_id_matches_payment_channel_sol_and_rejects_unknown_fields`.
+        uint256 expectedChainId = 31337;
+        address verifyingContract = address(0x5000);
+        bytes32 expectedPubkeyHash = 0x55a8a6589ee7ac606fd26724f10c0f1f5f3d6b1d119c56f0a54a40f287713fe0;
+        bytes32 expectedChannelId = 0x1b935520266a8053b4e08fc7502d71b1183732d0edde17d5465c9a4e4e7ce564;
+
+        bytes32 directAbiHash =
+            keccak256(abi.encode(expectedChainId, verifyingContract, sender, worker, expectedPubkeyHash, uint256(1)));
+        require(directAbiHash == expectedChannelId, "ABI channelId diverged from Rust SDK vector");
+
+        VmChannelExt vmExt = VmChannelExt(address(vm));
+        vmExt.chainId(expectedChainId);
+        vmExt.etch(verifyingContract, address(channelContract).code);
+
+        vm.prank(sender);
+        bytes32 onChainChannelId =
+            PaymentChannel(verifyingContract).openChannel{value: 1 ether}(worker, expectedPubkeyHash);
+        require(onChainChannelId == expectedChannelId, "openChannel channelId diverged from Rust SDK vector");
     }
 }

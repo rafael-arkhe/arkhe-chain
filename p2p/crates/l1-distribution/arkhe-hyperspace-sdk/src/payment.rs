@@ -24,8 +24,7 @@ pub struct EvmBinding {
 /// Calcula o resumo BLAKE3 da chave pública ML-DSA-65 do remetente (`senderPubkeyHash` em
 /// `PaymentChannel.sol::openChannel` e `arkhe-zkvm-guest`).
 pub fn compute_sender_pubkey_hash(sender_pubkey: &MlDsa65PublicKey) -> [u8; 32] {
-    let _ = sender_pubkey;
-    todo!("implementação adicionada no commit seguinte")
+    *arkhe_core::hash_blake3(&sender_pubkey.key_bytes).as_bytes()
 }
 
 /// Calcula `keccak256(abi.encode(chain_id, verifying_contract, sender, recipient, sender_pubkey_hash, creation_nonce))`
@@ -38,16 +37,14 @@ pub fn compute_evm_channel_id(
     sender_pubkey_hash: [u8; 32],
     creation_nonce: u64,
 ) -> [u8; 32] {
-    let _ = (
-        chain_id,
-        verifying_contract,
-        sender,
-        recipient,
-        sender_pubkey_hash,
-        creation_nonce,
-        Keccak256::new,
-    );
-    todo!("implementação adicionada no commit seguinte")
+    let mut buf = [0u8; 192];
+    buf[24..32].copy_from_slice(&chain_id.to_be_bytes());
+    buf[44..64].copy_from_slice(&verifying_contract);
+    buf[76..96].copy_from_slice(&sender);
+    buf[108..128].copy_from_slice(&recipient);
+    buf[128..160].copy_from_slice(&sender_pubkey_hash);
+    buf[184..192].copy_from_slice(&creation_nonce.to_be_bytes());
+    Keccak256::digest(buf).into()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,5 +392,140 @@ mod tests {
         let nonce_err = chan.stream_payment(1, &sender_kp).unwrap_err();
         assert_eq!(nonce_err, ChannelError::ArithmeticOverflow);
         assert_eq!(chan.nonce, u64::MAX);
+    }
+
+    #[test]
+    fn test_channel_id_matches_payment_channel_sol_and_rejects_unknown_fields() {
+        // Vetor determinístico compartilhado com
+        // `contracts/p2p/test/PaymentChannel.t.sol::testCrossLanguageChannelIdParityWithRustSdk`.
+        let chain_id: u64 = 31337;
+
+        let mut verifying_contract = [0u8; 20];
+        verifying_contract[18] = 0x50;
+        verifying_contract[19] = 0x00;
+
+        let mut sender_address = [0u8; 20];
+        sender_address[17] = 0x0a;
+        sender_address[18] = 0x11;
+        sender_address[19] = 0xce;
+
+        let mut recipient_address = [0u8; 20];
+        recipient_address[18] = 0x0b;
+        recipient_address[19] = 0x0b;
+
+        let deterministic_pk = MlDsa65PublicKey {
+            key_bytes: vec![0xabu8; MLDSA65_PUBLIC_KEY_LEN],
+        };
+        let sender_pubkey_hash = compute_sender_pubkey_hash(&deterministic_pk);
+        let expected_sender_pubkey_hash =
+            hex::decode("55a8a6589ee7ac606fd26724f10c0f1f5f3d6b1d119c56f0a54a40f287713fe0")
+                .unwrap();
+        assert_eq!(sender_pubkey_hash.as_slice(), expected_sender_pubkey_hash);
+        assert_eq!(
+            sender_pubkey_hash,
+            *arkhe_core::hash_blake3(&deterministic_pk.key_bytes).as_bytes()
+        );
+
+        let creation_nonce: u64 = 1;
+        let channel_id = compute_evm_channel_id(
+            chain_id,
+            verifying_contract,
+            sender_address,
+            recipient_address,
+            sender_pubkey_hash,
+            creation_nonce,
+        );
+        let expected_channel_id =
+            hex::decode("1b935520266a8053b4e08fc7502d71b1183732d0edde17d5465c9a4e4e7ce564")
+                .unwrap();
+        assert_eq!(
+            channel_id.as_slice(),
+            expected_channel_id,
+            "compute_evm_channel_id divergiu do vetor canônico de PaymentChannel.sol"
+        );
+
+        // Valida sensibilidade à ordem/conteúdo dos parâmetros (reversão para 160 bytes ou
+        // troca de sender_pubkey_hash / creation_nonce deve divergir).
+        let channel_id_next_nonce = compute_evm_channel_id(
+            chain_id,
+            verifying_contract,
+            sender_address,
+            recipient_address,
+            sender_pubkey_hash,
+            creation_nonce + 1,
+        );
+        assert_ne!(channel_id, channel_id_next_nonce);
+
+        let mut other_pubkey_hash = sender_pubkey_hash;
+        other_pubkey_hash[0] ^= 0x01;
+        let channel_id_other_pk = compute_evm_channel_id(
+            chain_id,
+            verifying_contract,
+            sender_address,
+            recipient_address,
+            other_pubkey_hash,
+            creation_nonce,
+        );
+        assert_ne!(channel_id, channel_id_other_pk);
+
+        let binding = EvmBinding {
+            chain_id,
+            verifying_contract,
+            channel_id,
+            sender_address,
+            recipient_address,
+            sender_pubkey_hash,
+            creation_nonce,
+        };
+
+        let sender_kp = MlDsa65KeyPair::generate();
+        let mut trust_roots = TrustRootRegistry::new();
+        trust_roots
+            .register_mldsa65(sender_kp.public.clone())
+            .unwrap();
+
+        let mut chan = PaymentChannel::new_with_evm_binding(
+            format!("0x{}", hex::encode(sender_address)),
+            sender_kp.public.clone(),
+            format!("0x{}", hex::encode(recipient_address)),
+            1_000_000_000_000_000_000,
+            binding.clone(),
+        );
+        let settlement = chan
+            .stream_payment(250_000_000_000_000_000, &sender_kp)
+            .unwrap();
+        assert!(settlement.verify_offline(&trust_roots).is_ok());
+
+        // #[serde(deny_unknown_fields)] deve rejeitar campos desconhecidos / legados em EvmBinding,
+        // PaymentChannel e StreamingSettlement (ex.: evm_envelope ou campos extras).
+        let mut binding_json: serde_json::Value = serde_json::to_value(&binding).unwrap();
+        binding_json
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".into(), serde_json::json!(true));
+        assert!(
+            serde_json::from_value::<EvmBinding>(binding_json).is_err(),
+            "EvmBinding deve rejeitar campos desconhecidos"
+        );
+
+        let mut channel_json: serde_json::Value = serde_json::to_value(&chan).unwrap();
+        channel_json
+            .as_object_mut()
+            .unwrap()
+            .insert("legacy_secp256k1".into(), serde_json::json!("forbidden"));
+        assert!(
+            serde_json::from_value::<PaymentChannel>(channel_json).is_err(),
+            "PaymentChannel deve rejeitar campos desconhecidos"
+        );
+
+        let mut settlement_json: serde_json::Value = serde_json::to_value(&settlement).unwrap();
+        settlement_json
+            .as_object_mut()
+            .unwrap()
+            .insert("evm_envelope".into(), serde_json::json!(null));
+        assert!(
+            serde_json::from_value::<StreamingSettlement>(settlement_json).is_err(),
+            "StreamingSettlement deve rejeitar campo legado evm_envelope"
+        );
     }
 }
