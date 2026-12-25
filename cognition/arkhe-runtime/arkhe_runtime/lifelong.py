@@ -19,10 +19,10 @@ three things, in this order:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import struct
+import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -45,6 +45,7 @@ from arkhe_runtime.attestation_bridge import (
     SidecarEd25519Attester,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.gate import (
     AuthorityProvider,
     GateProfile,
@@ -628,31 +629,36 @@ def compute_task_schema_digest(
     input_dim: int | None = None,
     version: str = "v1",
 ) -> str:
-    """Calcula o digest SHA-256 canônico do esquema de representação de uma tarefa."""
-    cleaned_domain = domain_id.strip() if isinstance(domain_id, str) else ""
+    """Calcula o digest SHA-256 canônico (UTF-8 -> NFC -> JCS, RFC 8785) do esquema de uma tarefa."""
+    cleaned_domain = (
+        unicodedata.normalize("NFC", domain_id).strip() if isinstance(domain_id, str) else ""
+    )
     if not cleaned_domain:
         raise ValueError("`domain_id` deve ser uma string não vazia")
-    cleaned_features = tuple(str(name).strip() for name in feature_names if str(name).strip())
+    cleaned_features = tuple(
+        normalized
+        for name in feature_names
+        if (normalized := unicodedata.normalize("NFC", str(name)).strip())
+    )
     if not cleaned_features:
         raise ValueError("`feature_names` deve conter ao menos um identificador de canal")
     resolved_dim = len(cleaned_features) if input_dim is None else int(input_dim)
     if resolved_dim <= 0:
         raise ValueError("`input_dim` deve ser estritamente positivo")
-    cleaned_version = version.strip() if isinstance(version, str) else ""
+    cleaned_version = (
+        unicodedata.normalize("NFC", version).strip() if isinstance(version, str) else ""
+    )
     if not cleaned_version:
         raise ValueError("`version` deve ser uma string não vazia")
-    canonical = json.dumps(
+    digest_hex = sha256_jcs_canonical(
         {
             "domain_id": cleaned_domain,
             "feature_names": list(cleaned_features),
             "input_dim": resolved_dim,
             "version": cleaned_version,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+        }
+    )
+    return f"sha256:{digest_hex}"
 
 
 @dataclass(frozen=True)
