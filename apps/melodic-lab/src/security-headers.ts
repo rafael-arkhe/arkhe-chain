@@ -9,12 +9,22 @@ import {
   buildTrustedTypesReportOnlyCsp,
 } from '@arkhe/offline-web-policy';
 
+export interface RequestCspOptions {
+  readonly enforceTrustedTypes?: boolean;
+}
+
 export const OFFLINE_CSP = buildOfflineCsp({
   allowInlineStyle: true,
   allowLocalhostConnect: false,
 });
 
+export const TRUSTED_TYPES_POLICIES = [
+  ...DEFAULT_TRUSTED_TYPES_POLICIES,
+  'angular#components',
+] as const;
+
 export const TRUSTED_TYPES_REPORT_ONLY_CSP = buildTrustedTypesReportOnlyCsp({
+  policies: TRUSTED_TYPES_POLICIES,
   reportUri: REPORT_URI,
   reportTo: REPORTING_ENDPOINT_GROUP,
 });
@@ -40,16 +50,16 @@ export function generateCspNonce(): string {
   return randomBytes(16).toString('hex');
 }
 
-export function buildRequestCsp(
-  nonce: string,
-  options: { readonly enforceTrustedTypes?: boolean } = {},
-): string {
+export function buildRequestCsp(nonce: string, options: RequestCspOptions = {}): string {
+  const enforce = options.enforceTrustedTypes === true;
   return buildOfflineCsp({
     scriptNonce: nonce,
     allowInlineStyle: true,
     allowLocalhostConnect: false,
-    enforceTrustedTypes: options.enforceTrustedTypes === true,
+    enforceTrustedTypes: enforce,
     trustedTypesPolicies: ENFORCE_TRUSTED_TYPES_POLICIES,
+    reportUri: enforce ? REPORT_URI : undefined,
+    reportTo: enforce ? REPORTING_ENDPOINT_GROUP : undefined,
   });
 }
 

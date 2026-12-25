@@ -17,6 +17,8 @@
     "pretest:api": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/preflight-ui",
     "test:api": "node --experimental-strip-types --test tests/*.test.ts",
     "test:e2e:tt": "node --test e2e/trusted-types.spec.mjs",
+    "xss:gate": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope preflight",
+    "xss:audit": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope preflight --report-only",
     "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source none"
   },
   "private": true,

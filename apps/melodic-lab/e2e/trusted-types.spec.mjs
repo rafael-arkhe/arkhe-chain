@@ -20,6 +20,7 @@ const SERVER_ENTRY = resolve(APP_ROOT, 'dist', 'app', 'server', 'server.mjs');
 const EVIDENCE_PATH =
   process.env.ARKHE_TT_EVIDENCE_PATH ||
   resolve(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
+const REQUIRED_POLICIES = [...DEFAULT_TRUSTED_TYPES_POLICIES, 'angular#components'];
 const CORE_ROUTES = ['/'];
 
 async function loadPlaywrightChromium() {
@@ -226,6 +227,14 @@ test('Trusted Types Enforce (Chromium) — hidratação Angular 21 SSR/CSR, isol
       const combinedCsp = `${enforceCsp}; ${reportOnlyCsp}`;
       const directives = parseCsp(enforceCsp);
 
+      assert.equal(headers['x-content-type-options'], 'nosniff');
+      assert.equal(headers['cache-control'], 'no-store');
+      assert.match(headers['vary'] || '', /Cookie/i);
+      assert.match(headers['vary'] || '', /Authorization/i);
+      assert.equal(headers['reporting-endpoints'], 'csp-endpoint="/api/csp-report"');
+      assert.match(enforceCsp, /script-src[^;]*'nonce-[0-9a-f]{32}'/);
+      assert.doesNotMatch(enforceCsp, /script-src[^;]*'unsafe-inline'/);
+
       const requireTt = directives.get('require-trusted-types-for') ?? [];
       const policies = directives.get('trusted-types') ?? [];
       const hasEnforcedRequireTt = requireTt.includes("'script'");
@@ -244,7 +253,7 @@ test('Trusted Types Enforce (Chromium) — hidratação Angular 21 SSR/CSR, isol
         false,
         `Rota ${route}: política wildcard/default proibida em trusted-types (${policies.join(' ')})`,
       );
-      for (const requiredPolicy of DEFAULT_TRUSTED_TYPES_POLICIES) {
+      for (const requiredPolicy of REQUIRED_POLICIES) {
         assert.ok(
           policies.includes(requiredPolicy),
           `Rota ${route}: política obrigatória '${requiredPolicy}' ausente em trusted-types (${policies.join(' ')})`,

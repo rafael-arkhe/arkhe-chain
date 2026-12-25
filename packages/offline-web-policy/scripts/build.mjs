@@ -73,6 +73,10 @@ function buildFallbackDts(file) {
 export interface TrustedTypesEnforcementOptions {
   readonly enforceTrustedTypes?: boolean;
   readonly trustedTypesPolicies?: readonly string[];
+  readonly enforce?: boolean;
+  readonly policies?: readonly string[];
+  readonly reportUri?: string;
+  readonly reportTo?: string;
 }
 export interface CspOptions extends TrustedTypesEnforcementOptions {
   readonly allowWasm?: boolean;
@@ -85,6 +89,7 @@ export interface CspOptions extends TrustedTypesEnforcementOptions {
   readonly mediaSrc?: readonly string[];
   readonly workerSrc?: readonly string[];
   readonly target?: CspTarget;
+  readonly trustedTypes?: TrustedTypesEnforcementOptions;
 }
 export interface VercelHeaderItem {
   readonly key: string;

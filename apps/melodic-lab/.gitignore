@@ -39,6 +39,7 @@ yarn-error.log
 /coverage
 /.data/
 /test-results/
+/xss_audit_report.yaml
 /libpeerconnection.log
 testem.log
 /typings

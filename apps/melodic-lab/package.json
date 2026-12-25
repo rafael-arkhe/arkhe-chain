@@ -15,7 +15,9 @@
     "lint": "ng lint",
     "serve:ssr:app": "node dist/app/server/server.mjs",
     "test:api": "node --experimental-strip-types --test tests/*.test.ts",
-    "test:e2e:tt": "node --test e2e/trusted-types.spec.mjs"
+    "test:e2e:tt": "node --test e2e/trusted-types.spec.mjs",
+    "xss:gate": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope melodic-lab",
+    "xss:audit": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope melodic-lab --report-only"
   },
   "private": true,
   "publishConfig": {
