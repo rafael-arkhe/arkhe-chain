@@ -416,3 +416,197 @@ def test_relayer_v2_rejects_workload_substitution_and_incomplete_trusted_base_ma
         False,
         REJECTED_INVALID_TEE_ATTESTATION,
     )
+
+
+def test_verify_co_attestation_binding_parity_and_rejects_zero_digests() -> None:
+    """Valida paridade direta com arkhe-tee::verify_co_attestation_binding e rejeição de digests zerados."""
+    now = 1_800_000_000
+    action_digest = bytes.fromhex("55" * 32)
+    proof_bytes = b"\xab" * 192
+    image_id_hex = "11" * 32
+    proof_digest = arkhe_native.blake3_bytes(proof_bytes)
+    manifest_digest = VALID_TRUSTED_BASE_MANIFEST.digest()
+
+    report_data = arkhe_native.derive_co_attestation_report_data_with_manifest(
+        ProofSchemeId.BLS12_381_GROTH16.value,
+        action_digest,
+        proof_digest,
+        WORKLOAD_ID,
+        manifest_digest,
+    )
+    assert (
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            WORKLOAD_ID,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+            ["01" * 32, "02" * 32],
+        )
+        is True
+    )
+
+    # report_data derivado apenas sob ARKHE-TEE-COATTEST-V2 (sem manifesto) deve falhar fechado.
+    workload_only_rd = derive_co_attestation_report_data_with_workload(
+        ProofSchemeId.BLS12_381_GROTH16,
+        action_digest,
+        proof_digest,
+        WORKLOAD_ID,
+    )
+    assert (
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            WORKLOAD_ID,
+            workload_only_rd,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+        is False
+    )
+
+    # Digests zerados devem falhar com ValueError explícito em verify_co_attestation_binding.
+    with pytest.raises(ValueError, match="action_digest"):
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            b"\x00" * 32,
+            WORKLOAD_ID,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+
+    with pytest.raises(ValueError, match="workload_id"):
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            b"\x00" * 32,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+
+    with pytest.raises(ValueError, match="image_id"):
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            "00" * 32,
+            proof_bytes,
+            action_digest,
+            WORKLOAD_ID,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+
+    # Relayer também deve rejeitar action_digest e workload_id zerados em emit_bundle e verify_bundle.
+    relayer = MultiSchemeProverRelayer(
+        policies={
+            ProofSchemeId.BLS12_381_GROTH16: ProofSchemePolicy(
+                scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+                status=ProofSchemeStatus.ACTIVE,
+                sunset_timestamp=0,
+                requires_tee_co_attestation=True,
+            ),
+        },
+        pinned_measurements=[ENCLAVE_MEASUREMENT],
+        attestor_secrets={ATTESTOR_ID: ATTESTOR_SECRET},
+    )
+    relayer.bind_model("model-v2-bls12", ProofSchemeId.BLS12_381_GROTH16, now)
+
+    with pytest.raises(ValueError, match="action_digest"):
+        relayer.emit_bundle(
+            model_id="model-v2-bls12",
+            scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+            image_id_hex=image_id_hex,
+            action_digest=b"\x00" * 32,
+            proof_bytes=proof_bytes,
+            public_inputs_hex=("01" * 32,),
+            enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+            attestor_id=ATTESTOR_ID,
+            issued_at_secs=now,
+            workload_id=WORKLOAD_ID,
+            trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+        )
+
+    with pytest.raises(ValueError, match="workload_id"):
+        relayer.emit_bundle(
+            model_id="model-v2-bls12",
+            scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+            image_id_hex=image_id_hex,
+            action_digest=action_digest,
+            proof_bytes=proof_bytes,
+            public_inputs_hex=("01" * 32,),
+            enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+            attestor_id=ATTESTOR_ID,
+            issued_at_secs=now,
+            workload_id=b"\x00" * 32,
+            trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+        )
+
+    valid_bundle = relayer.emit_bundle(
+        model_id="model-v2-bls12",
+        scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+        image_id_hex=image_id_hex,
+        action_digest=action_digest,
+        proof_bytes=proof_bytes,
+        public_inputs_hex=("01" * 32,),
+        enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+        attestor_id=ATTESTOR_ID,
+        issued_at_secs=now,
+        workload_id=WORKLOAD_ID,
+        trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+    )
+    zero_action_bundle = CoAttestedProofBundle(
+        model_id=valid_bundle.model_id,
+        action_digest=b"\x00" * 32,
+        workload_id=valid_bundle.workload_id,
+        trusted_base_manifest=valid_bundle.trusted_base_manifest,
+        envelope=valid_bundle.envelope,
+        tee_attestation=valid_bundle.tee_attestation,
+    )
+    assert relayer.verify_bundle(zero_action_bundle, now) == (
+        False,
+        REJECTED_INVALID_TEE_ATTESTATION,
+    )
+
+    zero_workload_bundle = CoAttestedProofBundle(
+        model_id=valid_bundle.model_id,
+        action_digest=valid_bundle.action_digest,
+        workload_id=b"\x00" * 32,
+        trusted_base_manifest=valid_bundle.trusted_base_manifest,
+        envelope=valid_bundle.envelope,
+        tee_attestation=valid_bundle.tee_attestation,
+    )
+    assert relayer.verify_bundle(zero_workload_bundle, now) == (
+        False,
+        REJECTED_INVALID_TEE_ATTESTATION,
+    )

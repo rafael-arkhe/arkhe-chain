@@ -7,7 +7,6 @@
 //! - `arkhe-metacognition`: gate metacognitivo MG-1..MG-7 e hash canônico de pesos.
 
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use arkhe_core::{Digest32, CONSTITUTIONAL_MANIFEST_SHA256, CONSTITUTIONAL_MANIFEST_VERSION};
 use arkhe_metacognition::{
@@ -17,26 +16,18 @@ use arkhe_metacognition::{
     WeightTensor, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_UNVERIFIED_FORGETTING,
 };
-use arkhe_tee::co_attestation::{
-    derive_co_attestation_report_data_v1 as rust_derive_co_attestation_report_data_v1,
-    derive_co_attestation_report_data_v2 as rust_derive_co_attestation_report_data_v2,
-    derive_co_attestation_report_data_with_domain as rust_derive_co_attestation_report_data_with_domain,
-    derive_co_attestation_report_data_with_workload_bytes as rust_derive_co_attestation_report_data_with_workload_bytes,
-    ProofSchemeId as RustProofSchemeId, ProofSchemePolicy as RustProofSchemePolicy,
-    ProofSchemeStatus as RustProofSchemeStatus, TrustedBaseManifest as RustTrustedBaseManifest,
-    APPROVED as CO_ATTESTATION_APPROVED, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2,
-    PQ_STARK_DOMAIN, REJECTED_DEPRECATED_PROOF_SCHEME, REJECTED_INVALID_PROOF,
-    REJECTED_INVALID_TEE_ATTESTATION, REJECTED_MISSING_TEE_ATTESTATION,
-    REJECTED_UNSUPPORTED_PROOF_SCHEME,
-};
 use arkhe_verify_core::attestation::{self, AttestationRecord};
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof, Mmr as RustMmrV2,
     AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID, AKG_MMR_V2_PROFILE_VERSION,
 };
-use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyMapping, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
+};
+
+mod co_attestation;
 
 // ---------------------------------------------------------------------------
 // arkhe-core: BLAKE3 & domain-separated digests
@@ -62,7 +53,94 @@ fn domain_blake3_hex(domain: &[u8], payload: &[u8]) -> String {
 // arkhe-verify-core: AKG-MMR-v2 (arkhe-mmr)
 // ---------------------------------------------------------------------------
 
-fn parse_hash32(bytes: &[u8], field: &str) -> PyResult<[u8; 32]> {
+const MAX_CANONICAL_JSON_DEPTH: usize = 128;
+
+fn validate_canonical_json_contract(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<()> {
+    if depth > MAX_CANONICAL_JSON_DEPTH {
+        return Err(PyValueError::new_err(
+            "profundidade máxima de aninhamento excedida em JSON canônico",
+        ));
+    }
+    if obj.is_none() || obj.is_instance_of::<PyBool>() || obj.is_instance_of::<PyString>() {
+        return Ok(());
+    }
+    if obj.is_instance_of::<PyInt>() {
+        if obj.extract::<i64>().is_ok() || obj.extract::<u64>().is_ok() {
+            return Ok(());
+        }
+        return Err(PyValueError::new_err(
+            "inteiro fora do intervalo suportado em JSON canônico",
+        ));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        let f: f64 = obj.extract()?;
+        if !f.is_finite() {
+            return Err(PyValueError::new_err(
+                "NaN e Infinity não são permitidos em JSON canônico (RFC 8259)",
+            ));
+        }
+        return Ok(());
+    }
+    if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
+        return Err(PyTypeError::new_err(
+            "bytes/bytearray não são permitidos em JSON canônico (RFC 8259)",
+        ));
+    }
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        for (k, v) in dict.iter() {
+            if !k.is_instance_of::<PyString>() {
+                return Err(PyTypeError::new_err(
+                    "chaves de objeto em JSON canônico devem ser str",
+                ));
+            }
+            validate_canonical_json_contract(&v, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if let Ok(mapping) = obj.downcast::<PyMapping>() {
+        let items = mapping.items()?;
+        for item in items.iter() {
+            let pair = item.downcast::<PyTuple>()?;
+            let k = pair.get_item(0)?;
+            let v = pair.get_item(1)?;
+            if !k.is_instance_of::<PyString>() {
+                return Err(PyTypeError::new_err(
+                    "chaves de objeto em JSON canônico devem ser str",
+                ));
+            }
+            validate_canonical_json_contract(&v, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if let Ok(list) = obj.downcast::<PyList>() {
+        for item in list.iter() {
+            validate_canonical_json_contract(&item, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if let Ok(tuple) = obj.downcast::<PyTuple>() {
+        for item in tuple.iter() {
+            validate_canonical_json_contract(&item, depth + 1)?;
+        }
+        return Ok(());
+    }
+    Err(PyTypeError::new_err(
+        "tipo não suportado para serialização em JSON canônico (RFC 8259)",
+    ))
+}
+
+#[pyfunction]
+fn canonical_json_bytes<'py>(
+    _py: Python<'py>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    validate_canonical_json_contract(value, 0)?;
+    Err(PyNotImplementedError::new_err(
+        "canonical_json_bytes pendente de implementação (Commit 2)",
+    ))
+}
+
+pub(crate) fn parse_hash32(bytes: &[u8], field: &str) -> PyResult<[u8; 32]> {
     bytes
         .try_into()
         .map_err(|_| PyValueError::new_err(format!("{field} deve conter exatamente 32 bytes")))
@@ -1436,157 +1514,12 @@ fn compute_weights_hash(weights: &Bound<'_, PyAny>) -> PyResult<String> {
 }
 
 // ---------------------------------------------------------------------------
-// arkhe-tee: Co-atestação TEE multi-esquema (BN254, BLS12-381, PQ STARK)
+// Registro do módulo PyO3 `_native`
 // ---------------------------------------------------------------------------
-
-#[pyfunction]
-fn derive_co_attestation_report_data<'py>(
-    py: Python<'py>,
-    scheme_id: &str,
-    action_digest: &[u8],
-    proof_digest: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let scheme =
-        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let action = parse_hash32(action_digest, "action_digest")?;
-    let proof = parse_hash32(proof_digest, "proof_digest")?;
-    let rd = rust_derive_co_attestation_report_data_v2(scheme, &action, &proof);
-    Ok(PyBytes::new(py, &rd))
-}
-
-#[pyfunction]
-fn derive_co_attestation_report_data_v1<'py>(
-    py: Python<'py>,
-    scheme_id: &str,
-    action_digest: &[u8],
-    proof_digest: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let scheme =
-        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let action = parse_hash32(action_digest, "action_digest")?;
-    let proof = parse_hash32(proof_digest, "proof_digest")?;
-    let rd = rust_derive_co_attestation_report_data_v1(scheme, &action, &proof);
-    Ok(PyBytes::new(py, &rd))
-}
-
-#[pyfunction]
-fn derive_co_attestation_report_data_with_workload<'py>(
-    py: Python<'py>,
-    scheme_id: &str,
-    action_digest: &[u8],
-    proof_digest: &[u8],
-    workload_id: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let scheme =
-        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let action = parse_hash32(action_digest, "action_digest")?;
-    let proof = parse_hash32(proof_digest, "proof_digest")?;
-    let workload = parse_hash32(workload_id, "workload_id")?;
-    let rd = rust_derive_co_attestation_report_data_with_workload_bytes(
-        scheme.as_tag().as_bytes(),
-        &action,
-        &proof,
-        &workload,
-    );
-    Ok(PyBytes::new(py, &rd))
-}
-
-#[pyfunction]
-fn derive_co_attestation_report_data_with_domain<'py>(
-    py: Python<'py>,
-    domain: &[u8],
-    scheme_id: &str,
-    action_digest: &[u8],
-    proof_digest: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    if domain == CO_ATTESTATION_DOMAIN_V2 {
-        return Err(PyValueError::new_err(
-            "CO_ATTESTATION_DOMAIN_V2 exige SHA-256 com workload_id via derive_co_attestation_report_data_with_workload",
-        ));
-    }
-    let scheme =
-        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let action = parse_hash32(action_digest, "action_digest")?;
-    let proof = parse_hash32(proof_digest, "proof_digest")?;
-    let rd = rust_derive_co_attestation_report_data_with_domain(domain, scheme, &action, &proof);
-    Ok(PyBytes::new(py, &rd))
-}
-
-#[pyfunction]
-fn trusted_base_manifest_digest<'py>(
-    py: Python<'py>,
-    source_hash: &str,
-    binary_hash: &str,
-    compiler_version: &str,
-    axioms_manifest_hash: &str,
-    enclave_measurement_hex: &str,
-) -> Bound<'py, PyBytes> {
-    let manifest = RustTrustedBaseManifest {
-        source_hash: source_hash.to_string(),
-        binary_hash: binary_hash.to_string(),
-        compiler_version: compiler_version.to_string(),
-        axioms_manifest_hash: axioms_manifest_hash.to_string(),
-        enclave_measurement_hex: enclave_measurement_hex.to_string(),
-    };
-    let digest = manifest.digest();
-    PyBytes::new(py, digest.as_bytes())
-}
-
-#[pyfunction]
-fn validate_trusted_base_manifest(
-    source_hash: &str,
-    binary_hash: &str,
-    compiler_version: &str,
-    axioms_manifest_hash: &str,
-    enclave_measurement_hex: &str,
-) -> bool {
-    let manifest = RustTrustedBaseManifest {
-        source_hash: source_hash.to_string(),
-        binary_hash: binary_hash.to_string(),
-        compiler_version: compiler_version.to_string(),
-        axioms_manifest_hash: axioms_manifest_hash.to_string(),
-        enclave_measurement_hex: enclave_measurement_hex.to_string(),
-    };
-    manifest.is_complete()
-}
-
-#[pyfunction]
-fn validate_proof_scheme_policy(
-    scheme_id: &str,
-    status: &str,
-    sunset_timestamp: u64,
-    requires_tee_co_attestation: bool,
-) -> PyResult<()> {
-    let scheme =
-        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let st = RustProofSchemeStatus::from_str(status)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    RustProofSchemePolicy::new(scheme, st, sunset_timestamp, requires_tee_co_attestation)
-        .map(|_| ())
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-#[pyfunction]
-fn evaluate_proof_scheme_policy(
-    scheme_id: &str,
-    status: &str,
-    sunset_timestamp: u64,
-    requires_tee_co_attestation: bool,
-    now_secs: u64,
-) -> PyResult<(bool, &'static str)> {
-    let scheme =
-        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let st = RustProofSchemeStatus::from_str(status)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let policy =
-        RustProofSchemePolicy::new(scheme, st, sunset_timestamp, requires_tee_co_attestation)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(policy.evaluate(now_secs))
-}
 
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // arkhe-core constants & hashing
+    // arkhe-core constants, hashing & canonical JSON
     m.add(
         "CONSTITUTIONAL_MANIFEST_VERSION",
         CONSTITUTIONAL_MANIFEST_VERSION,
@@ -1598,6 +1531,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(blake3_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(blake3_hex, m)?)?;
     m.add_function(wrap_pyfunction!(domain_blake3_hex, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical_json_bytes, m)?)?;
 
     // arkhe-verify-core AKG-MMR-v2
     m.add("AKG_MMR_V2_PROFILE_ID", AKG_MMR_V2_PROFILE_ID)?;
@@ -1645,51 +1579,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_weights_hash, m)?)?;
 
     // arkhe-tee co-attestation
-    m.add(
-        "CO_ATTESTATION_DOMAIN",
-        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V2),
-    )?;
-    m.add(
-        "CO_ATTESTATION_DOMAIN_V1",
-        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V1),
-    )?;
-    m.add(
-        "CO_ATTESTATION_DOMAIN_V2",
-        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V2),
-    )?;
-    m.add("PQ_STARK_DOMAIN", PyBytes::new(py, PQ_STARK_DOMAIN))?;
-    m.add("CO_ATTESTATION_APPROVED", CO_ATTESTATION_APPROVED)?;
-    m.add(
-        "REJECTED_DEPRECATED_PROOF_SCHEME",
-        REJECTED_DEPRECATED_PROOF_SCHEME,
-    )?;
-    m.add(
-        "REJECTED_MISSING_TEE_ATTESTATION",
-        REJECTED_MISSING_TEE_ATTESTATION,
-    )?;
-    m.add(
-        "REJECTED_INVALID_TEE_ATTESTATION",
-        REJECTED_INVALID_TEE_ATTESTATION,
-    )?;
-    m.add(
-        "REJECTED_UNSUPPORTED_PROOF_SCHEME",
-        REJECTED_UNSUPPORTED_PROOF_SCHEME,
-    )?;
-    m.add("REJECTED_INVALID_PROOF", REJECTED_INVALID_PROOF)?;
-    m.add_function(wrap_pyfunction!(derive_co_attestation_report_data, m)?)?;
-    m.add_function(wrap_pyfunction!(derive_co_attestation_report_data_v1, m)?)?;
-    m.add_function(wrap_pyfunction!(
-        derive_co_attestation_report_data_with_workload,
-        m
-    )?)?;
-    m.add_function(wrap_pyfunction!(
-        derive_co_attestation_report_data_with_domain,
-        m
-    )?)?;
-    m.add_function(wrap_pyfunction!(trusted_base_manifest_digest, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_trusted_base_manifest, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_proof_scheme_policy, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluate_proof_scheme_policy, m)?)?;
+    co_attestation::register(py, m)?;
 
     Ok(())
 }
