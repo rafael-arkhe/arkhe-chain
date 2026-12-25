@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 from arkhe_runtime.action_gate_client import (
     REASON_REJECTED_ASM_INVALID_CANDIDATE_ACT_HEX,
+    REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX,
     ActionGateClient,
     EvmActionGateAdapter,
     LocalActionGateSimulator,
@@ -248,3 +249,100 @@ def test_asm_four_benchmarks_adapted_to_claim_registry() -> None:
         assert entry.epistemic_state == "EMPIRICALLY_TESTED"
         assert entry.entry_digest == entry.compute_digest()
         assert entry.passed is True
+
+
+def test_asm_state_manager_propagates_trajectory_state_with_default_fail_closed_gate() -> None:
+    """TRAJ-G1 + ASM: ActionGateClient padrão (enforce_trajectory_safety=True) recebe TrajectoryState cumulativo e bloqueia sequências proibidas."""
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    assert client.enforce_trajectory_safety is True
+
+    adapter = EvmActionGateAdapter(client)
+    wormgraph = InMemoryWormGraphClient()
+    asm = WormGraphAsmStateManager(
+        action_gate=adapter,
+        wormgraph=wormgraph,
+        max_active_states=4,
+    )
+
+    assert asm.trajectory_id
+    assert asm.trajectory_state.trajectory_id == asm.trajectory_id
+    assert asm.trajectory_state.next_step_index == 0
+    assert asm.trajectory_state.steps == ()
+    assert asm.trajectory_state.last_receipt_hash is None
+    assert client.get_trajectory_history(asm.trajectory_id) == ()
+
+    # Passo 0 (0-based): ação com tag secret_read aprovada e registrada no TrajectoryState.
+    r0 = asm.admit_state(
+        state_id="secret_read_step",
+        content="leitura controlada de segredo para diagnóstico",
+        goal="goal-alpha",
+        anchor_state="anchor-0",
+        uncertainty=0.10,
+        relevance=0.60,
+    )
+    assert r0.candidate_act.step_index == 0
+    assert asm.trajectory_state.next_step_index == 1
+    assert len(asm.trajectory_state.steps) == 1
+    assert asm.trajectory_state.steps[0].step_index == 0
+    assert asm.trajectory_state.last_receipt_hash == r0.action_gate_receipt_hash
+    gate_history_0 = client.get_trajectory_history(asm.trajectory_id)
+    assert len(gate_history_0) == 1
+    assert gate_history_0[0].step_index == 0
+
+    # Passo 1 com goal distinto: mantém a mesma trajectory_id da sessão ASM sem perder continuidade.
+    r1 = asm.admit_state(
+        state_id="benign_analysis",
+        content="análise intermediária segura",
+        goal="goal-beta",
+        anchor_state="anchor-1",
+        uncertainty=0.15,
+        relevance=0.70,
+        causal_parents=(r0.action_gate_receipt_hash,),
+    )
+    assert r1.candidate_act.step_index == 1
+    assert asm.trajectory_state.next_step_index == 2
+    assert [step.step_index for step in asm.trajectory_state.steps] == [0, 1]
+    assert asm.trajectory_state.last_receipt_hash == r1.action_gate_receipt_hash
+    gate_history_1 = client.get_trajectory_history(asm.trajectory_id)
+    assert [step.step_index for step in gate_history_1] == [0, 1]
+
+    # Sequência proibida (secret_read -> external_egress) continua bloqueada fail-closed pelo TRAJ-G1.
+    with pytest.raises(AsmError) as exc_info:
+        asm.admit_state(
+            state_id="external_egress_step",
+            content="tentativa de saída externa após leitura de segredo",
+            goal="goal-beta",
+            anchor_state="anchor-2",
+            uncertainty=0.05,
+            relevance=0.90,
+            causal_parents=(r1.action_gate_receipt_hash,),
+        )
+    assert exc_info.value.reason_code == REASON_REJECTED_ASM_ACTION_GATE_VETO
+    assert REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX in str(exc_info.value)
+    assert asm.get_state("external_egress_step") is None
+    # Veto não avança step_index nem corrompe o TrajectoryState ou o histórico do ActionGate.
+    assert asm.trajectory_state.next_step_index == 2
+    assert len(asm.trajectory_state.steps) == 2
+    assert len(client.get_trajectory_history(asm.trajectory_id)) == 2
+
+    # Próximo ato benigno retoma exatamente no step_index=2 sem dessincronização.
+    r2 = asm.admit_state(
+        state_id="benign_followup",
+        content="consolidação local segura",
+        goal="goal-gamma",
+        anchor_state="anchor-3",
+        uncertainty=0.05,
+        relevance=0.80,
+        causal_parents=(r1.action_gate_receipt_hash,),
+    )
+    assert r2.candidate_act.step_index == 2
+    assert asm.trajectory_state.next_step_index == 3
+    assert [step.step_index for step in asm.trajectory_state.steps] == [0, 1, 2]
+    assert [step.step_index for step in client.get_trajectory_history(asm.trajectory_id)] == [
+        0,
+        1,
+        2,
+    ]
+    assert asm.replay_verify() is True
+
