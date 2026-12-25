@@ -56,7 +56,7 @@ def loads_strict_json_object(raw: str) -> dict[str, object]:
 
 
 root = Path(__file__).resolve().parents[1]
-data = json.loads((root / "tests/golden_vectors.json").read_text())
+data = loads_strict_json_object((root / "tests/golden_vectors.json").read_text(encoding="utf-8"))
 
 ids = [v["id"] for v in data["vectors"]]
 assert len(ids) == len(set(ids)), "duplicate vector ids"
@@ -114,7 +114,9 @@ for v in data["vectors"]:
             assert cose["negative"]["expected_c2pa_standard_validation"] == "FAILED"
             assert cose["negative"]["expected_authority"] is False
 
-c2pa_file = json.loads((root / "vectors/c2pa/valid-minimal.json").read_text())
+c2pa_file = loads_strict_json_object(
+    (root / "vectors/c2pa/valid-minimal.json").read_text(encoding="utf-8")
+)
 assert c2pa_file["id"] == "C2PA-001" and c2pa_file["status"] == "READY", (
     "valid-minimal.json must be READY"
 )
