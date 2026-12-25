@@ -45,6 +45,10 @@ if TYPE_CHECKING:
         ModelPassport,
         VectorVEvaluationInput,
     )
+    from arkhe_runtime.model_foundry_growth import (
+        GrowthCertificate,
+        TransformationContract,
+    )
     from arkhe_runtime.softspace2_governance import (
         EvidenceArtifact,
         EvidenceState,
@@ -6938,6 +6942,8 @@ def verify_pretraining_promotion_eligibility(
     expected_versioned_data_card_digest: str | None = None,
     model_passport: ModelPassport | Mapping[str, Any] | None = None,
     vector_v_evaluation: VectorVEvaluationInput | None = None,
+    growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+    transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -7613,6 +7619,7 @@ def verify_pretraining_promotion_eligibility(
 
     # Verificação P8 (ARKHE-MODEL-FOUNDRY-001): Seed Model Passport e Vetor V(M).
     p8_inconclusive_reasons: set[str] = set()
+    validated_passport_p8: ModelPassport | None = None
     if model_passport is not None or vector_v_evaluation is not None:
         from arkhe_runtime.model_foundry_assurance import (
             REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED,
@@ -7635,6 +7642,7 @@ def verify_pretraining_promotion_eligibility(
             except ModelPassportValidationError as exc:
                 reasons.extend(exc.reasons)
             else:
+                validated_passport_p8 = validated_passport
                 if validated_passport.evaluation.global_agi_validated:
                     reasons.append(REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED)
                 if weights_hex is not None and not hmac.compare_digest(
@@ -7660,6 +7668,35 @@ def verify_pretraining_promotion_eligibility(
             elif vector_v_result.outcome is VectorVEvaluationOutcome.INCONCLUSIVE:
                 p8_inconclusive_reasons.update(vector_v_result.blocking_reasons)
                 reasons.extend(vector_v_result.blocking_reasons)
+
+    # Verificação Fase 2 (ARKHE-MODEL-FOUNDRY-001): GrowthCertificate e TransformationContract.
+    is_evolved_passport = False
+    if validated_passport_p8 is not None:
+        from arkhe_runtime.model_foundry_assurance import PassportKind
+
+        kind_val = (
+            validated_passport_p8.passport_kind.value
+            if isinstance(validated_passport_p8.passport_kind, PassportKind)
+            else str(validated_passport_p8.passport_kind).strip().upper()
+        )
+        is_evolved_passport = kind_val == PassportKind.EVOLVED.value
+
+    if is_evolved_passport or growth_certificate is not None or transformation_contract is not None:
+        from arkhe_runtime.model_foundry_growth import (
+            verify_growth_artifacts_against_passport_and_manifest,
+        )
+
+        growth_check = verify_growth_artifacts_against_passport_and_manifest(
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
+            model_passport=validated_passport_p8,
+            expected_weights_sha256=weights_hex,
+        )
+        if growth_check.blocking_reasons:
+            reasons.extend(growth_check.blocking_reasons)
+        if growth_check.inconclusive_reasons:
+            p8_inconclusive_reasons.update(growth_check.inconclusive_reasons)
+            reasons.extend(growth_check.inconclusive_reasons)
 
     if reasons:
         reason_set = set(reasons)
@@ -7758,6 +7795,8 @@ class PretrainingPromotionGate:
         expected_versioned_data_card_digest: str | None = None,
         model_passport: ModelPassport | Mapping[str, Any] | None = None,
         vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -7790,6 +7829,8 @@ class PretrainingPromotionGate:
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             model_passport=model_passport,
             vector_v_evaluation=vector_v_evaluation,
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
             now=now,
         )
 
@@ -7822,6 +7863,8 @@ class PretrainingPromotionGate:
         expected_versioned_data_card_digest: str | None = None,
         model_passport: ModelPassport | Mapping[str, Any] | None = None,
         vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -7851,6 +7894,8 @@ class PretrainingPromotionGate:
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             model_passport=model_passport,
             vector_v_evaluation=vector_v_evaluation,
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
             now=now,
         )
         if not decision.eligible:
@@ -7894,6 +7939,8 @@ class PretrainingPromotionGate:
         expected_versioned_data_card_digest: str | None = None,
         model_passport: ModelPassport | Mapping[str, Any] | None = None,
         vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -7924,6 +7971,8 @@ class PretrainingPromotionGate:
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             model_passport=model_passport,
             vector_v_evaluation=vector_v_evaluation,
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
             now=now,
         )
 

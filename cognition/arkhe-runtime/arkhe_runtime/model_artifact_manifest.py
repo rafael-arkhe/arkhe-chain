@@ -2025,6 +2025,8 @@ class ModelPromotionRecord:
     versioned_data_card_digest: str | None = None
     passport_digest: str | None = None
     vector_v_evaluation_digest: str | None = None
+    growth_certificate_digest: str | None = None
+    transformation_contract_digest: str | None = None
 
 
 @dataclass(frozen=True)

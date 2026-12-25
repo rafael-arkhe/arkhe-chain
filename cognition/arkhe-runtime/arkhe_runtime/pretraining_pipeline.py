@@ -117,12 +117,22 @@ from arkhe_runtime.model_foundry_assurance import (
     REASON_MISSING_MODEL_PASSPORT,
     ModelPassport,
     ModelPassportValidationError,
+    PassportKind,
     VectorV,
     VectorVEvaluationInput,
     VectorVTolerances,
     evaluate_vector_v,
     validate_model_passport,
     verify_passport_against_manifest,
+)
+from arkhe_runtime.model_foundry_growth import (
+    GrowthCertificate,
+    GrowthCertificateValidationError,
+    TransformationContract,
+    TransformationContractValidationError,
+    validate_growth_certificate,
+    validate_transformation_contract,
+    verify_growth_artifacts_against_passport_and_manifest,
 )
 from arkhe_runtime.mup_coordinate_check import (
     ADAMW_PROXY_PARAM_GROUPS,
@@ -1007,6 +1017,8 @@ class PretrainingModelRegistry:
         self._weights: dict[str, bytes] = {}
         self._open_weight_bundles: dict[str, Any] = {}
         self._passports: dict[str, ModelPassport] = {}
+        self._growth_certificates: dict[str, GrowthCertificate] = {}
+        self._transformation_contracts: dict[str, TransformationContract] = {}
         self._promotions: dict[str, ModelPromotionRecord] = {}
         self._negative_benchmark_reports: dict[str, NegativeBenchmarkReport] = {}
         self._active_model_id: str | None = None
@@ -1024,6 +1036,18 @@ class PretrainingModelRegistry:
         if not isinstance(model_id, str) or not model_id.strip():
             return None
         return self._passports.get(model_id.strip())
+
+    def get_growth_certificate(self, model_id: str) -> GrowthCertificate | None:
+        """Retorna o `GrowthCertificate` verificado e associado a `model_id`, se existir."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._growth_certificates.get(model_id.strip())
+
+    def get_transformation_contract(self, model_id: str) -> TransformationContract | None:
+        """Retorna o `TransformationContract` verificado e associado a `model_id`, se existir."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._transformation_contracts.get(model_id.strip())
 
     def get_negative_benchmark_report(self, model_id: str) -> NegativeBenchmarkReport | None:
         """Retorna o `NegativeBenchmarkReport` persistido para `model_id` após promoção L2."""
@@ -1676,6 +1700,8 @@ class PretrainingModelRegistry:
         vector_v_required_subsuites: Sequence[str] = (),
         vector_v_tolerances: VectorVTolerances = DEFAULT_VECTOR_V_TOLERANCES,
         vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -2135,6 +2161,8 @@ class PretrainingModelRegistry:
             "expected_versioned_data_card_digest",
             "model_passport",
             "vector_v_evaluation",
+            "growth_certificate",
+            "transformation_contract",
         ):
             extra_kwargs.pop(reserved_aaca, None)
 
@@ -2191,6 +2219,61 @@ class PretrainingModelRegistry:
         if effective_vector_v_eval is not None:
             verified_vector_v_digest = evaluate_vector_v(effective_vector_v_eval).evaluation_digest
 
+        is_evolved_passport = False
+        if validated_passport is not None:
+            p_kind = (
+                validated_passport.passport_kind.value
+                if isinstance(validated_passport.passport_kind, PassportKind)
+                else str(validated_passport.passport_kind).strip().upper()
+            )
+            is_evolved_passport = p_kind == PassportKind.EVOLVED.value
+
+        validated_growth_cert: GrowthCertificate | None = None
+        validated_transformation_contract: TransformationContract | None = None
+        verified_growth_cert_digest: str | None = None
+        verified_transformation_contract_digest: str | None = None
+
+        if (
+            is_evolved_passport
+            or growth_certificate is not None
+            or transformation_contract is not None
+        ):
+            growth_check = verify_growth_artifacts_against_passport_and_manifest(
+                growth_certificate=growth_certificate,
+                transformation_contract=transformation_contract,
+                model_passport=validated_passport,
+                manifest=pinned_manifest,
+                expected_weights_sha256=pin_record.weights_sha256,
+            )
+            if not growth_check.verified:
+                all_reasons = growth_check.blocking_reasons + growth_check.inconclusive_reasons
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (Foundry Fase 2): promote bloqueado na verificação de "
+                    f"GrowthCertificate/TransformationContract (razões={list(all_reasons)}).",
+                    reason=all_reasons[0] if all_reasons else "invalid_growth_certificate",
+                    reasons=all_reasons,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            try:
+                assert growth_certificate is not None
+                assert transformation_contract is not None
+                validated_growth_cert = validate_growth_certificate(growth_certificate)
+                validated_transformation_contract = validate_transformation_contract(
+                    transformation_contract
+                )
+            except (
+                GrowthCertificateValidationError,
+                TransformationContractValidationError,
+            ) as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (Foundry Fase 2): promote bloqueado — {exc}",
+                    reason=exc.reason,
+                    reasons=exc.reasons,
+                    invariant=exc.invariant,
+                ) from exc
+            verified_growth_cert_digest = growth_check.growth_certificate_digest
+            verified_transformation_contract_digest = growth_check.transformation_contract_digest
+
         try:
             decision = self._promotion_gate.assert_eligible(
                 effective_promotion_bundle,
@@ -2209,6 +2292,8 @@ class PretrainingModelRegistry:
                 expected_versioned_data_card_digest=verified_card_digest_data,
                 model_passport=validated_passport,
                 vector_v_evaluation=effective_vector_v_eval,
+                growth_certificate=validated_growth_cert,
+                transformation_contract=validated_transformation_contract,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -2241,9 +2326,15 @@ class PretrainingModelRegistry:
             versioned_data_card_digest=verified_card_digest_data,
             passport_digest=verified_passport_digest,
             vector_v_evaluation_digest=verified_vector_v_digest,
+            growth_certificate_digest=verified_growth_cert_digest,
+            transformation_contract_digest=verified_transformation_contract_digest,
         )
         if validated_passport is not None:
             self._passports[clean_model_id] = validated_passport
+        if validated_growth_cert is not None:
+            self._growth_certificates[clean_model_id] = validated_growth_cert
+        if validated_transformation_contract is not None:
+            self._transformation_contracts[clean_model_id] = validated_transformation_contract
         self._promotions[clean_model_id] = promotion_record
         self._negative_benchmark_reports[clean_model_id] = (
             expressivity_gate.negative_benchmark_report
