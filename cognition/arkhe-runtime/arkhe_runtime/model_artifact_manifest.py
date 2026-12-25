@@ -2021,6 +2021,8 @@ class ModelPromotionRecord:
     negative_benchmark_digest: str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
 
 
 @dataclass(frozen=True)
