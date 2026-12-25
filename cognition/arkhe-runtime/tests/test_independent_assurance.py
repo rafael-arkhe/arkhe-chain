@@ -1424,12 +1424,32 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         max_ood_degradation=0.10,
         preregistered_at=NOW - 200,
     )
+    default_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    default_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    default_gpai_summary = validate_gpai_training_data_provenance(
+        default_gpai_prov, default_gpai_card
+    )
     manifest_synthetic_mup = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=synthetic_arch_contract,
         generalization_hypothesis=default_gen_hyp,
+        training_data_provenance=default_gpai_prov,
+        versioned_data_card=default_gpai_card,
     )
     manifest_missing_arch = replace(
         fx["manifest"],
@@ -1437,6 +1457,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=None,
         generalization_hypothesis=default_gen_hyp,
+        training_data_provenance=default_gpai_prov,
+        versioned_data_card=default_gpai_card,
     )
     manifest_measured_mup = replace(
         fx["manifest"],
@@ -1444,6 +1466,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=measured_arch_contract,
         generalization_hypothesis=default_gen_hyp,
+        training_data_provenance=default_gpai_prov,
+        versioned_data_card=default_gpai_card,
     )
 
     def _build_shard_report(
@@ -1531,6 +1555,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             negative_boundary_digest=_hex64("d"),
             generalization_hypothesis_digest=default_gen_hyp.canonical_digest(),
             generalization_gate_passed=True,
+            training_data_provenance_digest=default_gpai_summary["training_data_provenance_digest"],
+            versioned_data_card_digest=default_gpai_summary["data_card_digest"],
             global_agi_validated=False,
         )
 
@@ -2015,12 +2041,32 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         max_ood_degradation=0.10,
         preregistered_at=NOW - 200,
     )
+    measured_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    measured_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    measured_gpai_summary = validate_gpai_training_data_provenance(
+        measured_gpai_prov, measured_gpai_card
+    )
     manifest_measured = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=measured_contract,
         pretraining_arch_contract=measured_arch_contract,
         generalization_hypothesis=measured_gen_hyp,
+        training_data_provenance=measured_gpai_prov,
+        versioned_data_card=measured_gpai_card,
     )
     shard_report_measured = _build_clean_shard_report(measured_contract)
     forecast_measured = ForecastRecord(
@@ -2058,6 +2104,8 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=measured_gen_hyp.canonical_digest(),
         generalization_gate_passed=True,
+        training_data_provenance_digest=measured_gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=measured_gpai_summary["data_card_digest"],
         global_agi_validated=False,
     )
     dec_measured = gate.enforce(
@@ -5242,7 +5290,30 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         max_ood_degradation=0.10,
         preregistered_at=NOW - 200,
     )
-    fx_manifest_with_hyp = replace(fx["manifest"], generalization_hypothesis=arch_gen_hyp)
+    arch_g1_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    arch_g1_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    arch_g1_gpai_summary = validate_gpai_training_data_provenance(
+        arch_g1_gpai_prov, arch_g1_gpai_card
+    )
+    fx_manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=arch_gen_hyp,
+        training_data_provenance=arch_g1_gpai_prov,
+        versioned_data_card=arch_g1_gpai_card,
+    )
     valid_bundle = PretrainingPromotionBundle(
         f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
         isoflop_forecast_id=f4_forecast.forecast_id,
@@ -5268,6 +5339,8 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=arch_gen_hyp.canonical_digest(),
         generalization_gate_passed=True,
+        training_data_provenance_digest=arch_g1_gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=arch_g1_gpai_summary["data_card_digest"],
         global_agi_validated=False,
     )
 
@@ -5793,6 +5866,8 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=gen_hyp_digest,
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("5"),
+        versioned_data_card_digest=_hex64("6"),
         global_agi_validated=False,
     )
 
@@ -6030,7 +6105,30 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         max_ood_degradation=0.10,
         preregistered_at=NOW - 200,
     )
-    fx_manifest_with_hyp = replace(fx["manifest"], generalization_hypothesis=arch_g2_gen_hyp)
+    arch_g2_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    arch_g2_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    arch_g2_gpai_summary = validate_gpai_training_data_provenance(
+        arch_g2_gpai_prov, arch_g2_gpai_card
+    )
+    fx_manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=arch_g2_gen_hyp,
+        training_data_provenance=arch_g2_gpai_prov,
+        versioned_data_card=arch_g2_gpai_card,
+    )
     arch_g2_gen_report = GeneralizationGateReport(
         gen_g1_hypothesis_preregistered=True,
         gen_g2_grokking_verified=True,
@@ -6064,6 +6162,8 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         negative_boundary_digest=neg_report.report_digest,
         generalization_hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
         generalization_gate_passed=True,
+        training_data_provenance_digest=arch_g2_gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=arch_g2_gpai_summary["data_card_digest"],
         global_agi_validated=False,
     )
 
@@ -6678,8 +6778,8 @@ def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
     dec_mismatch_digests = gate.evaluate(
         replace(
             valid_bundle,
-            training_data_provenance_digest=_hex64("0"),
-            versioned_data_card_digest=_hex64("0"),
+            training_data_provenance_digest=_hex64("f"),
+            versioned_data_card_digest=_hex64("f"),
         ),
         expected_weights_sha256=weights_sha256,
         f1_manifest=manifest_valid,

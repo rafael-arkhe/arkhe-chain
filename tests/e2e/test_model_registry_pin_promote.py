@@ -245,6 +245,29 @@ def _make_valid_generalization_hypothesis(
 
 DEFAULT_GENERALIZATION_HYPOTHESIS = _make_valid_generalization_hypothesis()
 DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST = DEFAULT_GENERALIZATION_HYPOTHESIS.canonical_digest()
+DEFAULT_TRAINING_DATA_PROVENANCE = (
+    TrainingDataProvenanceRecord(
+        source="brwac-ptbr-curated-v2",
+        license="CC-BY-4.0",
+        consent_status="OPEN_LICENSE_VERIFIED",
+        copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+        contamination_flags=(),
+        benchmark_overlap_impact="NONE",
+    ),
+)
+DEFAULT_VERSIONED_DATA_CARD = VersionedDataCard(
+    version="1.0.0",
+    hash="6" * 64,
+    changelog=("v1.0.0: corpus pré-treino deduplicado MinHash LSH e auditado contra F2/F6",),
+)
+_DEFAULT_GPAI_PROVENANCE_SUMMARY = validate_gpai_training_data_provenance(
+    DEFAULT_TRAINING_DATA_PROVENANCE,
+    DEFAULT_VERSIONED_DATA_CARD,
+)
+DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST = _DEFAULT_GPAI_PROVENANCE_SUMMARY[
+    "training_data_provenance_digest"
+]
+DEFAULT_VERSIONED_DATA_CARD_DIGEST = _DEFAULT_GPAI_PROVENANCE_SUMMARY["data_card_digest"]
 
 
 def _make_valid_promotion_bundle(
@@ -262,6 +285,8 @@ def _make_valid_promotion_bundle(
     uses_external_memory: bool = False,
     generalization_hypothesis_digest: str | None = DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
     generalization_gate_passed: bool = True,
+    training_data_provenance_digest: str | None = DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+    versioned_data_card_digest: str | None = DEFAULT_VERSIONED_DATA_CARD_DIGEST,
 ) -> PretrainingPromotionBundle:
     card = (
         algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
@@ -312,6 +337,8 @@ def _make_valid_promotion_bundle(
         negative_boundary_digest="b" * 64,
         generalization_hypothesis_digest=generalization_hypothesis_digest,
         generalization_gate_passed=generalization_gate_passed,
+        training_data_provenance_digest=training_data_provenance_digest,
+        versioned_data_card_digest=versioned_data_card_digest,
         global_agi_validated=False,
     )
 
@@ -321,6 +348,10 @@ def _make_f1_pretraining_manifest(
     *,
     tokenizer_frozen_sha256: str,
     generalization_hypothesis: GeneralizationHypothesis | None = DEFAULT_GENERALIZATION_HYPOTHESIS,
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = (
+        DEFAULT_TRAINING_DATA_PROVENANCE
+    ),
+    versioned_data_card: VersionedDataCard | None = DEFAULT_VERSIONED_DATA_CARD,
 ) -> ExperimentManifest:
     fertility_draft = TokenizerFertilityReport(
         corpus_sha256="f" * 64,
@@ -360,6 +391,8 @@ def _make_f1_pretraining_manifest(
             supported_domains=("pt-BR", "code", "en"),
             max_pt_br_fertility=2.0,
         ),
+        training_data_provenance=training_data_provenance,
+        data_card=versioned_data_card,
     )
     return ExperimentManifest(
         experiment_id="exp-f1-w3-1b-tokenizer",
@@ -428,6 +461,8 @@ def _make_f1_pretraining_manifest(
         is_pretraining=True,
         pretraining_arch_contract=artifact_1b.arch_contract,
         generalization_hypothesis=generalization_hypothesis,
+        training_data_provenance=training_data_provenance,
+        versioned_data_card=versioned_data_card,
         pin_id=artifact_1b.manifest.model_id,
     )
 
@@ -854,6 +889,8 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         expressivity_class=ExpressivityClass.TC0,
         generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
         generalization_gate_passed=True,
+        training_data_provenance_digest=DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+        versioned_data_card_digest=DEFAULT_VERSIONED_DATA_CARD_DIGEST,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -1396,6 +1433,8 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         negative_boundary_digest="b" * 64,
         generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
         generalization_gate_passed=True,
+        training_data_provenance_digest=DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+        versioned_data_card_digest=DEFAULT_VERSIONED_DATA_CARD_DIGEST,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(

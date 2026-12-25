@@ -227,6 +227,7 @@ from arkhe_runtime.experiment_contract import (
     GeneralizationGateReport,
     MeasurementRecord,
     ShardVerificationReport,
+    validate_gpai_training_data_provenance,
     verify_measurement,
 )
 from arkhe_runtime.operational_governance import (
@@ -7118,6 +7119,26 @@ def verify_pretraining_promotion_eligibility(
             gen_hyp_digest, expected_gen_digest
         ):
             reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+
+    # Validação DATA-G1..G3: digests canônicos de proveniência GPAI e VersionedDataCard.
+    prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if expected_training_data_provenance_digest is not None:
+        expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
+        if prov_digest is None:
+            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+        elif expected_prov_digest is None or not hmac.compare_digest(
+            prov_digest, expected_prov_digest
+        ):
+            reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+    if expected_versioned_data_card_digest is not None:
+        expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
+        if card_digest is None:
+            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+        elif expected_card_digest is None or not hmac.compare_digest(
+            card_digest, expected_card_digest
+        ):
+            reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
     if bundle.generalization_gate_passed is not True:
         reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
     if generalization_gate_report is not None:
@@ -7232,10 +7253,14 @@ def verify_pretraining_promotion_eligibility(
         if not isinstance(f1_manifest, ExperimentManifest):
             reasons.append("invalid_f1_manifest")
         else:
+            require_gpai_provenance = bool(
+                f1_manifest.is_pretraining or f1_manifest.is_gpai_promotion
+            )
             try:
                 f1_manifest.validate(
                     require_measured_mup_evidence=True,
                     require_measured_tokenizer_fertility=True,
+                    require_gpai_data_provenance=require_gpai_provenance,
                 )
                 if f1_manifest.pretraining_arch_contract is not None:
                     validate_arch_optimizer_contract(
@@ -7252,6 +7277,10 @@ def verify_pretraining_promotion_eligibility(
                 reasons.append("invalid_f1_manifest")
                 if exc.reason:
                     reasons.append(exc.reason)
+                if exc.reason == "missing_training_data_provenance":
+                    reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                elif exc.reason == "missing_versioned_data_card":
+                    reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
             else:
                 if not verify_exact_digest(
                     f1_manifest.artifact_digest(),
@@ -7355,6 +7384,62 @@ def verify_pretraining_promotion_eligibility(
                         reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
                 elif f1_manifest.is_pretraining:
                     reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+
+                effective_provenance = (
+                    f1_manifest.training_data_provenance
+                    if f1_manifest.training_data_provenance
+                    else (
+                        f1_manifest.pretraining_data_contract.training_data_provenance
+                        if f1_manifest.pretraining_data_contract is not None
+                        else ()
+                    )
+                )
+                effective_data_card = (
+                    f1_manifest.versioned_data_card
+                    if f1_manifest.versioned_data_card is not None
+                    else (
+                        f1_manifest.pretraining_data_contract.data_card
+                        if f1_manifest.pretraining_data_contract is not None
+                        else None
+                    )
+                )
+                if (
+                    require_gpai_provenance
+                    or effective_provenance
+                    or effective_data_card is not None
+                ):
+                    try:
+                        gpai_summary = validate_gpai_training_data_provenance(
+                            effective_provenance,
+                            effective_data_card,
+                        )
+                    except ExperimentContractError as exc:
+                        reasons.append("invalid_f1_manifest")
+                        if exc.reason:
+                            reasons.append(exc.reason)
+                        if exc.reason == "missing_training_data_provenance":
+                            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                        elif exc.reason == "missing_versioned_data_card":
+                            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+                    else:
+                        manifest_prov_digest = _normalize_sha256_hex(
+                            gpai_summary["training_data_provenance_digest"]
+                        )
+                        manifest_card_digest = _normalize_sha256_hex(
+                            gpai_summary["data_card_digest"]
+                        )
+                        if prov_digest is None:
+                            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                        elif manifest_prov_digest is not None and not hmac.compare_digest(
+                            prov_digest, manifest_prov_digest
+                        ):
+                            reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+                        if card_digest is None:
+                            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+                        elif manifest_card_digest is not None and not hmac.compare_digest(
+                            card_digest, manifest_card_digest
+                        ):
+                            reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
 
     # Verificação cruzada F1 (ShardVerificationReport em disco).
     if effective_shard_report is not None:
