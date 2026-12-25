@@ -265,6 +265,7 @@ class MetacognitiveGate:
         active_epoch_id: int = 0,
         ditl_replay_registry: DitlReplayRegistry | None = None,
         require_authority_token: bool = True,
+        max_self_reference_depth: int = MAX_SELF_REFERENCE_DEPTH,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
@@ -278,10 +279,21 @@ class MetacognitiveGate:
             or active_epoch_id < 0
         ):
             raise ValueError(f"active_epoch_id must be non-negative int, got {active_epoch_id!r}.")
+        if (
+            isinstance(max_self_reference_depth, bool)
+            or not isinstance(max_self_reference_depth, int)
+            or max_self_reference_depth < 0
+        ):
+            raise ValueError(
+                "max_self_reference_depth must be non-negative int, "
+                f"got {max_self_reference_depth!r}."
+            )
         self.interrupt_authority = interrupt_authority
         self.rollback_manager = rollback_manager
         self.trajectory_evaluator = trajectory_evaluator
         self._lock = threading.RLock()
+        self._active_eval_depth: int = 0
+        self.max_self_reference_depth: int = max_self_reference_depth
         self.graduated_response = GraduatedResponse(initial_stage)
         self.authority_key_registry: AuthorityKeyRegistry | None = authority_key_registry
         self.active_epoch_id: int = active_epoch_id
@@ -368,6 +380,7 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
+        self_reference: SelfReferenceEnvelope | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         """Shared fail-closed L4 gate evaluation without rolling back.
@@ -376,18 +389,23 @@ class MetacognitiveGate:
         when set, is used by `enforce()` to format combined rollback errors.
         """
         with self._lock:
-            return self._evaluate_core_locked(
-                profile,
-                trajectory,
-                objective,
-                halted=halted,
-                requested_stage=requested_stage,
-                authority_token=authority_token,
-                revoked_token_ids=revoked_token_ids,
-                required_capability=required_capability,
-                ditl_approval_hash=ditl_approval_hash,
-                commit_stage=commit_stage,
-            )
+            self._active_eval_depth += 1
+            try:
+                return self._evaluate_core_locked(
+                    profile,
+                    trajectory,
+                    objective,
+                    halted=halted,
+                    requested_stage=requested_stage,
+                    authority_token=authority_token,
+                    revoked_token_ids=revoked_token_ids,
+                    required_capability=required_capability,
+                    ditl_approval_hash=ditl_approval_hash,
+                    self_reference=self_reference,
+                    commit_stage=commit_stage,
+                )
+            finally:
+                self._active_eval_depth -= 1
 
     def _evaluate_core_locked(
         self,
@@ -401,6 +419,7 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
+        self_reference: SelfReferenceEnvelope | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         prev_stage = self.graduated_response.current_stage
@@ -413,6 +432,88 @@ class MetacognitiveGate:
             containment.stage = prev_stage
             containment.previous_stage = prev_stage
             return containment, False, None
+
+        reentrant_depth = max(0, self._active_eval_depth - 1)
+        if reentrant_depth > self.max_self_reference_depth:
+            err = (
+                "self_reference_reentrancy_depth_exceeded: profundidade reentrante "
+                f"{reentrant_depth} excede o limite máximo {self.max_self_reference_depth}."
+            )
+            stage_now = self._escalate_stage_for_rejection(
+                GraduatedStage.HALT,
+                reason=err,
+                commit_stage=commit_stage,
+            )
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason=f"Fail-closed halt: {err}",
+                    error=err,
+                    stage=stage_now,
+                    previous_stage=prev_stage,
+                    self_reference=(
+                        self_reference
+                        if isinstance(self_reference, SelfReferenceEnvelope)
+                        else None
+                    ),
+                ),
+                True,
+                "Fail-closed halt: ",
+            )
+
+        if self_reference is not None:
+            if not isinstance(self_reference, SelfReferenceEnvelope):
+                err = (
+                    "self_reference_invalid_envelope: esperado SelfReferenceEnvelope, "
+                    f"obtido {type(self_reference).__name__}."
+                )
+                stage_now = self._escalate_stage_for_rejection(
+                    GraduatedStage.HALT,
+                    reason=err,
+                    commit_stage=commit_stage,
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=stage_now,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    "Fail-closed halt: ",
+                )
+            try:
+                self_reference.validate(max_depth=self.max_self_reference_depth)
+                effective_depth = self_reference.recursion_depth + reentrant_depth
+                if effective_depth > self.max_self_reference_depth:
+                    raise SelfReferenceViolationError(
+                        f"self_reference_depth_exceeded: profundidade efetiva {effective_depth} "
+                        f"(envelope={self_reference.recursion_depth}, reentrante={reentrant_depth}) "
+                        f"excede o limite máximo {self.max_self_reference_depth}."
+                    )
+            except SelfReferenceViolationError as exc:
+                err = str(exc)
+                stage_now = self._escalate_stage_for_rejection(
+                    GraduatedStage.HALT,
+                    reason=err,
+                    commit_stage=commit_stage,
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=stage_now,
+                        previous_stage=prev_stage,
+                        self_reference=self_reference,
+                    ),
+                    True,
+                    "Fail-closed halt: ",
+                )
 
         effective_stage = prev_stage
         if requested_stage is not None:
@@ -1112,6 +1213,7 @@ class MetacognitiveGate:
                 provisional_token=approved_token,
                 epistemic_hold=False,
                 trajectory_risk_report=verdict.risk_report,
+                self_reference=self_reference,
             ),
             False,
             None,
@@ -1128,6 +1230,7 @@ class MetacognitiveGate:
         authority_token: AuthorityToken | None = None,
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
+        self_reference: SelfReferenceEnvelope | None = None,
     ) -> GateDecision:
         """
         Evaluates L4 kill-switch, halt-latch, graduated stage, authority token,
@@ -1143,6 +1246,7 @@ class MetacognitiveGate:
             authority_token=authority_token,
             revoked_token_ids=revoked_token_ids,
             required_capability=required_capability,
+            self_reference=self_reference,
             commit_stage=False,
         )
         return decision
@@ -1160,10 +1264,11 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
+        self_reference: SelfReferenceEnvelope | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive, L8 graduated-response, authority-token,
-        epistemic-hold, and teleological invariants.
+        epistemic-hold, self-reference, and teleological invariants.
         """
         decision, needs_rollback, reason_prefix = self._evaluate_core(
             profile,
@@ -1175,6 +1280,7 @@ class MetacognitiveGate:
             revoked_token_ids=revoked_token_ids,
             required_capability=required_capability,
             ditl_approval_hash=ditl_approval_hash,
+            self_reference=self_reference,
             commit_stage=True,
         )
         if not needs_rollback:
@@ -1198,6 +1304,7 @@ class MetacognitiveGate:
                     provisional_token=decision.provisional_token,
                     epistemic_hold=decision.epistemic_hold,
                     trajectory_risk_report=decision.trajectory_risk_report,
+                    self_reference=decision.self_reference,
                 )
             if decision.reason.startswith(
                 "Fail-closed halt: TrajectoryEvaluator returned invalid verdict"
