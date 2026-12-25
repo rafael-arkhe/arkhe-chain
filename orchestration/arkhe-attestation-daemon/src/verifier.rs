@@ -425,8 +425,10 @@ impl IsolatedAttestationService {
         // 1c. Validar ModelAttestation (base_model_sha256, adaptadores Ed25519 e memory_patch_guard).
         self.validate_model_attestation(req)?;
 
-        // 1d. Validar ComputeMeteringReceipt (COMP-G1..G3) e avaliar alerta WINDOW_CLOSING (COMP-G4).
-        let window_closing_alert = self.validate_compute_attestation(req)?;
+        // 1d. Validar ComputeMeteringReceipt (COMP-G1..G3), vínculo cruzado com model_digest
+        //     e avaliar alerta WINDOW_CLOSING (COMP-G4).
+        let (compute_receipt_digest, window_closing_alert) =
+            self.validate_compute_attestation(req)?;
 
         // 2. Ler estado formal anterior persistido (nunca fabricar gênese).
         let prior = self
@@ -519,7 +521,7 @@ impl IsolatedAttestationService {
             agi_metrics: AttestedAgiMetrics::from(agi_metrics),
             issued_at: now_epoch,
             expires_at,
-            compute_receipt_digest: None,
+            compute_receipt_digest,
         };
         let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))?;
@@ -535,29 +537,35 @@ impl IsolatedAttestationService {
     fn validate_compute_attestation(
         &self,
         req: &AttestationRequest,
-    ) -> Result<Option<WindowClosingAlert>, VerifierError> {
-        match (
+    ) -> Result<(Option<Digest32>, Option<WindowClosingAlert>), VerifierError> {
+        let (receipt, alert) = match (
             self.compute_attestation_policy.as_ref(),
             req.compute_metering_receipt.as_ref(),
         ) {
-            (Some(policy), Some(receipt)) => verify_model_promotion_receipt(
-                receipt,
-                policy,
-                req.fab_concentration_snapshot.as_ref(),
-            )
-            .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string())),
-            (Some(_), None) => Err(VerifierError::ComputeAttestationRejected(
-                "FAIL_CLOSED: compute_metering_receipt obrigatório ausente com ComputeAttestationPolicy ativa (COMP-G1..G4)"
-                    .into(),
-            )),
+            (Some(policy), Some(receipt)) => {
+                let alert = verify_model_promotion_receipt(
+                    receipt,
+                    policy,
+                    req.fab_concentration_snapshot.as_ref(),
+                )
+                .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string()))?;
+                (receipt, alert)
+            }
+            (Some(_), None) => {
+                return Err(VerifierError::ComputeAttestationRejected(
+                    "FAIL_CLOSED: compute_metering_receipt obrigatório ausente com ComputeAttestationPolicy ativa (COMP-G1..G4)"
+                        .into(),
+                ));
+            }
             (None, Some(receipt)) => {
                 let default_policy = ComputeAttestationPolicy::default();
-                verify_model_promotion_receipt(
+                let alert = verify_model_promotion_receipt(
                     receipt,
                     &default_policy,
                     req.fab_concentration_snapshot.as_ref(),
                 )
-                .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string()))
+                .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string()))?;
+                (receipt, alert)
             }
             (None, None) => {
                 if req.fab_concentration_snapshot.is_some() {
@@ -566,9 +574,25 @@ impl IsolatedAttestationService {
                             .into(),
                     ));
                 }
-                Ok(None)
+                return Ok((None, None));
             }
+        };
+
+        // Vínculo cruzado fail-closed: o recibo MTACE deve corresponder ao modelo atestado
+        // em runtime (`model_attestation.base_model_sha256`) e/ou ao `--expected-model-digest`.
+        if let Some(model_att) = req.model_attestation.as_ref() {
+            receipt
+                .verify_model_digest_binding(model_att.base_model_sha256)
+                .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string()))?;
         }
+        if let Some(expected_model_digest) = self.model_attestation_policy.expected_model_digest {
+            receipt
+                .verify_model_digest_binding(expected_model_digest)
+                .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string()))?;
+        }
+
+        let compute_receipt_digest = Digest32(receipt.digest().to_array());
+        Ok((Some(compute_receipt_digest), alert))
     }
 
     fn validate_identity_and_coi(&self, req: &AttestationRequest) -> Result<(), VerifierError> {

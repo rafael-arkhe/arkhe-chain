@@ -318,6 +318,11 @@ impl SignedConstitutionalAttestation {
                 "policy_digest diverge do PolicyBinding".into(),
             ));
         }
+        if self.payload.compute_receipt_digest == Some(Digest32::ZERO) {
+            return Err(AttestationError::BindingMismatch(
+                "compute_receipt_digest nulo (Digest32::ZERO) rejeitado na atestação".into(),
+            ));
+        }
 
         // 3. Validar janela temporal estrita (INV-ARKHE-10).
         if self.payload.issued_at < 0

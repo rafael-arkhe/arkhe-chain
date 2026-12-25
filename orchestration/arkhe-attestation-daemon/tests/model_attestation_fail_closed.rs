@@ -1475,7 +1475,8 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
 
     // Adulterar compute_receipt_digest no payload deve invalidar a assinatura Ed25519.
     let mut tampered = signed.clone();
-    tampered.payload.compute_receipt_digest = Some(Digest32(mismatched_receipt.digest().to_array()));
+    tampered.payload.compute_receipt_digest =
+        Some(Digest32(mismatched_receipt.digest().to_array()));
     assert!(
         tampered
             .verify(

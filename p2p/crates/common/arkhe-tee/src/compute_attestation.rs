@@ -543,8 +543,17 @@ impl ComputeMeteringReceipt {
     /// `ModelAttestationPolicy.expected_model_digest`).
     pub fn verify_model_digest_binding(
         &self,
-        _expected_model_digest: Digest32,
+        expected_model_digest: Digest32,
     ) -> Result<(), ComputeAttestationError> {
+        if expected_model_digest.is_zero() {
+            return Err(ComputeAttestationError::ZeroModelDigest);
+        }
+        if self.model_digest != expected_model_digest {
+            return Err(ComputeAttestationError::ModelDigestMismatch {
+                expected: expected_model_digest.to_hex(),
+                actual: self.model_digest.to_hex(),
+            });
+        }
         Ok(())
     }
 }
