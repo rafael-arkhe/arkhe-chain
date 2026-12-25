@@ -17,6 +17,13 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_load_object  # noqa: E402
 
 DIGEST_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
 WEBHOOK_NAME_DEFAULT = "policy.sigstore.dev"
@@ -86,7 +93,10 @@ def check_policy_controller_fail_closed(
         raise RuntimeError(
             f"Sigstore Policy Controller webhook {webhook_name!r} unavailable (fail-closed): {stderr.strip()}"
         )
-    config = json.loads(stdout)
+    config = strict_json_load_object(
+        stdout,
+        source=f"validatingwebhookconfiguration/{webhook_name}",
+    )
     webhooks = config.get("webhooks") or []
     if not webhooks:
         raise RuntimeError(f"ValidatingWebhookConfiguration {webhook_name!r} defines no webhooks")

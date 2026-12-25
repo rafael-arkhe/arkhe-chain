@@ -29,6 +29,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_loads  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_VERSION = "1.0"
 STRIDE_SYMBOL_NOT_FOUND = "STRIDE_SYMBOL_NOT_FOUND"
@@ -99,6 +105,7 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "quadratic-agi/packages/agi-core/src/agi_core/browser_dom.py::BrowserDomTool",
         "quadratic-agi/packages/agi-core/src/agi_core/code_interpreter.py::LandlockCodeInterpreter",
         "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::CodeInterpreterLimits",
+        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::strict_json_loads",
         "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop.rs::DesktopAction",
         "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop_mcp.rs::DesktopSandboxPolicy",
         "quadratic-agi/packages/agi-core/src/agi_core/runtime_client.py::VisionGatewayClient",
@@ -106,6 +113,7 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "quadratic-agi/packages/agi-core/src/agi_core/copilot/propose.py::ActionGateCopilotClient",
         "quadratic-agi/packages/agi-core/src/agi_core/copilot/effect_ledger.py::SqliteProposalEffectLedger",
         "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::AibomDocument",
+        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::ModelVersionRegistryClient",
         "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::verify_aibom_document",
         "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/anti_pickle_guard.py::assert_not_pickle_artifact",
     ),
@@ -114,6 +122,7 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::verify_workload_receipt",
         "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/transport.py::_validate_rpc_url",
         "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::HttpMcpTransport",
+        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::strict_json_loads",
         "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/uni7_client.py::UrllibUni7HttpTransport",
         "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::_validate_rpc_url",
         "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/l10_audit_store.rs::PersistedWorkloadIdentityBinding",
@@ -268,8 +277,8 @@ def audit_stride_threat_model(
         ]
 
     try:
-        payload = json.loads(matches[0].group(1))
-    except json.JSONDecodeError as exc:
+        payload = strict_json_loads(matches[0].group(1), source=rel_doc)
+    except StrictParseError as exc:
         return [
             Finding(
                 code="STRIDE_SCHEMA_INVALID_JSON",

@@ -1288,6 +1288,64 @@ resource "azurerm_network_security_group" "unsafe" {
                 f"run_all_checks deveria detectar networkPolicy.enabled=false em arkhe-ray-cluster: {findings_disabled}",
             )
 
+    def test_soc_auditor_rejects_duplicate_yaml_keys_in_rules(self) -> None:
+        test_soc_auditor_rejects_duplicate_yaml_keys_in_rules()
+
+
+def test_soc_auditor_rejects_duplicate_yaml_keys_in_rules() -> None:
+    """Auditor SOC falha em modo fail-closed ao detectar chave YAML duplicada em regras Falco/Prometheus."""
+    runbooks = ROOT / "ops/runbooks"
+
+    # 1. Chave duplicada em regra Falco (arkhe-runtime-rules.yaml)
+    with tempfile.TemporaryDirectory(prefix="arkhe-soc-dup-falco-") as tmp:
+        ops_tmp = Path(tmp) / "ops"
+        prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+        runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+        falco_path = prom_copy / "falco/arkhe-runtime-rules.yaml"
+        falco_raw = falco_path.read_text(encoding="utf-8")
+        mutated_falco = falco_raw.replace(
+            "  priority: CRITICAL",
+            "  priority: DEBUG\n  priority: CRITICAL",
+            1,
+        )
+        assert mutated_falco != falco_raw
+        falco_path.write_text(mutated_falco, encoding="utf-8")
+
+        findings_falco = soc.audit_falco_and_prometheus_soc(
+            prom_copy,
+            runbooks_dir=runbooks_copy,
+            base=Path(tmp),
+        )
+        codes_falco = {f.code for f in findings_falco}
+        assert "FALCO_RULES_INVALID_YAML" in codes_falco, (
+            f"Esperado FALCO_RULES_INVALID_YAML para chave duplicada em Falco, obtido: {findings_falco}"
+        )
+
+    # 2. Chave duplicada em regra Prometheus SOC (soc-security-rules.yml)
+    with tempfile.TemporaryDirectory(prefix="arkhe-soc-dup-prom-") as tmp:
+        ops_tmp = Path(tmp) / "ops"
+        prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+        runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+        soc_path = prom_copy / "soc-security-rules.yml"
+        soc_raw = soc_path.read_text(encoding="utf-8")
+        mutated_soc = soc_raw.replace(
+            "          severity: critical",
+            "          severity: warning\n          severity: critical",
+            1,
+        )
+        assert mutated_soc != soc_raw
+        soc_path.write_text(mutated_soc, encoding="utf-8")
+
+        findings_prom = soc.audit_falco_and_prometheus_soc(
+            prom_copy,
+            runbooks_dir=runbooks_copy,
+            base=Path(tmp),
+        )
+        codes_prom = {f.code for f in findings_prom}
+        assert "PROM_SOC_RULES_INVALID_YAML" in codes_prom, (
+            f"Esperado PROM_SOC_RULES_INVALID_YAML para chave duplicada em Prometheus SOC, obtido: {findings_prom}"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
