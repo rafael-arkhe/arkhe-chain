@@ -28,6 +28,9 @@ REJECTED_INVALID_TEE_ATTESTATION = "REJECTED_INVALID_TEE_ATTESTATION"
 REJECTED_UNSUPPORTED_PROOF_SCHEME = "REJECTED_UNSUPPORTED_PROOF_SCHEME"
 REJECTED_INVALID_PROOF = "REJECTED_INVALID_PROOF"
 REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST = "REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST"
+ZERO_ACTION_DIGEST = "ZERO_ACTION_DIGEST"
+ZERO_WORKLOAD_ID = "ZERO_WORKLOAD_ID"
+_ZERO_DIGEST_32 = b"\x00" * 32
 
 
 class ProofSchemeId(str, Enum):
@@ -292,8 +295,21 @@ class MultiSchemeProverRelayer:
         workload_id: bytes,
         trusted_base_manifest: TrustedBaseManifest,
     ) -> CoAttestedProofBundle:
+        """Emite pacote co-atestado (prova ZK/PQ + atestação TEE WAVS/SGX).
+
+        Contrato fail-closed alinhado a `arkhe-tee/src/co_attestation.rs`:
+        rejeita com `ValueError` caso `action_digest` (`ZERO_ACTION_DIGEST`) ou
+        `workload_id` (`ZERO_WORKLOAD_ID`) sejam compostos por 32 bytes zerados
+        ou não possuam exatamente 32 bytes.
+        """
+        if len(action_digest) != 32:
+            raise ValueError("action_digest deve conter exatamente 32 bytes")
+        if action_digest == _ZERO_DIGEST_32:
+            raise ValueError(ZERO_ACTION_DIGEST)
         if len(workload_id) != 32:
             raise ValueError("workload_id deve conter exatamente 32 bytes")
+        if workload_id == _ZERO_DIGEST_32:
+            raise ValueError(ZERO_WORKLOAD_ID)
         if not trusted_base_manifest.is_complete():
             raise ValueError(REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST)
         if trusted_base_manifest.enclave_measurement_hex.lower() != enclave_measurement_hex.lower():
@@ -334,6 +350,12 @@ class MultiSchemeProverRelayer:
         )
 
     def verify_bundle(self, bundle: CoAttestedProofBundle, now_secs: int) -> tuple[bool, str]:
+        """Verifica pacote co-atestado de forma fail-closed.
+
+        Retorna `(False, ZERO_ACTION_DIGEST)` se `bundle.action_digest == b"\\x00" * 32`
+        e `(False, ZERO_WORKLOAD_ID)` se `bundle.workload_id == b"\\x00" * 32`,
+        espelhando a regra fail-closed de `arkhe-tee/src/co_attestation.rs`.
+        """
         scheme_id = bundle.envelope.proof_scheme_id
         bound = self._model_bindings.get(bundle.model_id)
         if bound is not None and bound != scheme_id:
@@ -354,6 +376,10 @@ class MultiSchemeProverRelayer:
 
         if len(bundle.action_digest) != 32 or len(bundle.workload_id) != 32:
             return False, REJECTED_INVALID_TEE_ATTESTATION
+        if bundle.action_digest == _ZERO_DIGEST_32:
+            return False, ZERO_ACTION_DIGEST
+        if bundle.workload_id == _ZERO_DIGEST_32:
+            return False, ZERO_WORKLOAD_ID
 
         if not bundle.trusted_base_manifest.is_complete():
             return False, REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST
@@ -420,6 +446,8 @@ __all__ = [
     "SchemeProofEnvelope",
     "TrustedBaseManifest",
     "WavsSgxTeeAttestation",
+    "ZERO_ACTION_DIGEST",
+    "ZERO_WORKLOAD_ID",
     "derive_co_attestation_report_data",
     "derive_co_attestation_report_data_v1",
     "derive_co_attestation_report_data_with_domain",
