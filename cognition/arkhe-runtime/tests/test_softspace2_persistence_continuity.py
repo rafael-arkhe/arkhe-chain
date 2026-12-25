@@ -580,3 +580,394 @@ def test_missing_step_zero_trajectory_state_fails_closed() -> None:
     assert receipt.trajectory_verdict == "HOLD"
     assert receipt.trajectory_triggered_rule == "missing_trajectory_state"
     assert receipt.trajectory_offending_step_index == 1
+
+
+def _make_nested_dict(depth: int) -> dict:
+    current: dict = {"leaf": "ok"}
+    for _ in range(depth):
+        current = {"nested": current}
+    return current
+
+
+def test_working_memory_asm_cross_instance_handoff_validates_self_reference_envelope_and_rolls_back() -> (
+    None
+):
+    """Guardrail 1: falha se `SelfReferenceEnvelope` ou rollback determinístico em `WorkingMemoryAsmEngine` for removido."""
+    from arkhe_runtime.episodic_memory import (
+        CrossInstanceContinuityProtocol,
+        SelfReferenceContinuityError,
+        WorkingMemoryAsmEngine,
+        WorkingMemorySnapshot,
+    )
+    from arkhe_runtime.metacognition import (
+        MAX_SELF_REFERENCE_DEPTH,
+        SelfReferenceEnvelope,
+        VerificationOutcome,
+    )
+
+    asm_a = WorkingMemoryAsmEngine(max_active_slots=3)
+    assert isinstance(asm_a, CrossInstanceContinuityProtocol)
+
+    asm_a.admit(
+        "slot-root",
+        "contexto-inicial-instancia-a",
+        relevance=0.8,
+        uncertainty=0.2,
+        step_index=0,
+    )
+    asm_a.admit(
+        "slot-uncertain",
+        "hipotese-incerta",
+        relevance=0.6,
+        uncertainty=0.75,
+        step_index=1,
+        causal_parents=("slot-root",),
+    )
+
+    snap_a = asm_a.export_snapshot(
+        instance_id="instance-alpha",
+        metadata={"phase": "handoff-1", "tags": ["a", "b"]},
+    )
+    assert isinstance(snap_a, WorkingMemorySnapshot)
+    assert snap_a.self_reference.recursion_depth == 0
+    assert snap_a.self_reference.non_predatory_verdict is VerificationOutcome.PASS
+    assert len(snap_a.self_reference.lineage_hashes) == 1
+
+    # Handoff cross-instância válido: instance-alpha -> instance-beta
+    asm_b = WorkingMemoryAsmEngine(max_active_slots=3)
+    restored_b = asm_b.restore_snapshot(
+        snap_a.to_dict(),
+        target_instance_id="instance-beta",
+        expected_lineage_prefix=snap_a.self_reference.lineage_hashes,
+    )
+    assert restored_b.snapshot_digest == snap_a.snapshot_digest
+    assert asm_b.get_slot("slot-root") is not None
+    assert asm_b.get_slot("slot-uncertain") is not None
+
+    asm_b.admit(
+        "slot-beta",
+        "continuacao-instancia-b",
+        relevance=0.9,
+        uncertainty=0.15,
+        step_index=2,
+        causal_parents=("slot-uncertain",),
+    )
+    snap_b = asm_b.export_snapshot(instance_id="instance-beta")
+    assert snap_b.self_reference.recursion_depth == 1
+    assert len(snap_b.self_reference.lineage_hashes) == 2
+
+    # Ciclo cross-instância: retornar snap_b para instance-alpha (já presente na linhagem) falha fechado e faz rollback.
+    slots_before_a = tuple(s.slot_id for s in asm_a.active_slots())
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_CROSS_INSTANCE_CYCLE"):
+        asm_a.restore_snapshot(snap_b, target_instance_id="instance-alpha")
+    assert tuple(s.slot_id for s in asm_a.active_slots()) == slots_before_a
+    assert asm_a.get_slot("slot-beta") is None
+
+    # Excesso de profundidade (> MAX_SELF_REFERENCE_DEPTH) falha fechado.
+    too_deep_env = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
+        lineage_hashes=tuple(f"sha256:hop-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
+        asm_b.export_snapshot(instance_id="instance-beta", self_reference=too_deep_env)
+
+    # Ciclo ou ponto fixo degenerado no envelope falha fechado.
+    cyclic_env = SelfReferenceEnvelope(
+        recursion_depth=3,
+        lineage_hashes=("sha256:a", "sha256:b", "sha256:a"),
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="self_reference_lineage_cycle"):
+        asm_b.export_snapshot(instance_id="instance-beta", self_reference=cyclic_env)
+
+    # Veredictos não-PASS / contínuos em float (INV-ARKHE-02) falham fechado.
+    for bad_verdict in (VerificationOutcome.FAIL, VerificationOutcome.INCONCLUSIVE, 0.99, "pass"):
+        bad_env = SelfReferenceEnvelope(
+            recursion_depth=1,
+            lineage_hashes=("sha256:root",),
+            non_predatory_verdict=bad_verdict,  # type: ignore[arg-type]
+        )
+        with pytest.raises(SelfReferenceContinuityError):
+            asm_b.export_snapshot(instance_id="instance-beta", self_reference=bad_env)
+
+    # Envelope malformado/corrompido ou digest adulterado na restauração aciona rollback determinístico.
+    asm_c = WorkingMemoryAsmEngine(max_active_slots=3)
+    asm_c.admit("slot-local-safe", "estado-saudavel", relevance=0.7, uncertainty=0.1, step_index=0)
+    corrupted_dict = snap_b.to_dict()
+    corrupted_dict["self_reference"] = {"recursion_depth": 1}
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_MALFORMED_ENVELOPE"):
+        asm_c.restore_snapshot(corrupted_dict, target_instance_id="instance-gamma")
+    assert asm_c.get_slot("slot-local-safe") is not None
+    assert asm_c.get_slot("slot-beta") is None
+
+    tampered_dict = snap_b.to_dict()
+    tampered_dict["metadata"] = {"tampered": True}
+    with pytest.raises(
+        SelfReferenceContinuityError, match="SELF_REFERENCE_SNAPSHOT_DIGEST_MISMATCH"
+    ):
+        asm_c.restore_snapshot(tampered_dict, target_instance_id="instance-gamma")
+    assert asm_c.get_slot("slot-local-safe") is not None
+    assert asm_c.get_slot("slot-beta") is None
+
+
+def test_working_memory_asm_rejects_depth_exceeding_max_state_depth_and_cyclic_state_fail_closed() -> (
+    None
+):
+    """Guardrail 1: falha se a guarda `MAX_STATE_DEPTH` / anti-ciclo for removida de `WorkingMemoryAsmEngine`."""
+    from arkhe_runtime.episodic_memory import (
+        SelfReferenceContinuityError,
+        WorkingMemoryAsmEngine,
+    )
+    from arkhe_runtime.metacognition import MAX_STATE_DEPTH
+
+    asm = WorkingMemoryAsmEngine(max_active_slots=4)
+    asm.admit("slot-ok", "estado-estavel", relevance=0.7, uncertainty=0.2, step_index=0)
+
+    # 1. Profundidade > MAX_STATE_DEPTH (65 e 1500) bloqueada sem RecursionError na exportação.
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
+        asm.export_snapshot(
+            instance_id="inst-deep",
+            metadata=_make_nested_dict(MAX_STATE_DEPTH + 1),
+        )
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
+        asm.export_snapshot(
+            instance_id="inst-deep-1500",
+            metadata=_make_nested_dict(1500),
+        )
+
+    # 2. Referência cíclica em metadata bloqueada fail-closed na exportação e na restauração.
+    cyclic_meta: dict = {"step": 1}
+    cyclic_meta["self"] = cyclic_meta
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_CYCLE"):
+        asm.export_snapshot(instance_id="inst-cycle", metadata=cyclic_meta)
+
+    valid_snap = asm.export_snapshot(instance_id="inst-clean")
+    cyclic_snap_dict = valid_snap.to_dict()
+    cyclic_snap_dict["metadata"] = cyclic_meta
+    target_asm = WorkingMemoryAsmEngine(max_active_slots=4)
+    target_asm.admit("slot-target", "preservado", relevance=0.6, uncertainty=0.2, step_index=0)
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_CYCLE"):
+        target_asm.restore_snapshot(cyclic_snap_dict, target_instance_id="inst-target")
+    assert target_asm.get_slot("slot-target") is not None
+    assert target_asm.get_slot("slot-ok") is None
+
+    # 3. Telemetria cíclica ou profunda (> MAX_STATE_DEPTH) bloqueada em evaluate_cycle.
+    cyclic_telem: dict = {"cpu_usage": 20.0, "memory_usage": 30.0, "network_latency": 10.0}
+    cyclic_telem["loop"] = cyclic_telem
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_CYCLE"):
+        target_asm.evaluate_cycle(
+            anchor="NOMINAL", telemetry=cyclic_telem, step_index=1, mutate=True
+        )
+    assert len(target_asm.active_slots()) == 1
+
+    # 4. Ciclo causal entre slots em snapshot forjado é bloqueado com rollback determinístico.
+    bad_causal_dict = valid_snap.to_dict()
+    bad_causal_dict["slots"][0]["causal_parents"] = ["slot-ok"]
+    bad_causal_dict["snapshot_digest"] = WorkingMemoryAsmEngine._compute_snapshot_digest(
+        schema_version=bad_causal_dict["schema_version"],
+        instance_id=bad_causal_dict["instance_id"],
+        max_active_slots=bad_causal_dict["max_active_slots"],
+        uncertainty_retention_threshold=bad_causal_dict["uncertainty_retention_threshold"],
+        backprop_decay=bad_causal_dict["backprop_decay"],
+        act_seq=bad_causal_dict["act_seq"],
+        cycle_seq=bad_causal_dict["cycle_seq"],
+        insertion_order=bad_causal_dict["insertion_order"],
+        slots=bad_causal_dict["slots"],
+        candidate_acts=bad_causal_dict["candidate_acts"],
+        self_reference_serialized=bad_causal_dict["self_reference"],
+        metadata=bad_causal_dict["metadata"],
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_CAUSAL_CYCLE"):
+        target_asm.restore_snapshot(bad_causal_dict, target_instance_id="inst-target")
+    assert target_asm.get_slot("slot-target") is not None
+    assert target_asm.get_slot("slot-ok") is None
+
+
+def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_and_block_cycles(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: falha se `Softspace²` (`EpisodicMemoryWormGraphAdapter`) deixar de validar `SelfReferenceEnvelope`."""
+    from arkhe_runtime.episodic_memory import (
+        SelfReferenceContinuityError,
+        WorkingMemoryAsmEngine,
+    )
+    from arkhe_runtime.metacognition import (
+        MAX_SELF_REFERENCE_DEPTH,
+        MAX_STATE_DEPTH,
+        SelfReferenceEnvelope,
+        VerificationOutcome,
+    )
+
+    storage_dir = tmp_path / "softspace2_self_ref"
+    replay_secret = b"arkhe-softspace2-selfref-key-32b"
+    _, memory, receipt_hashes = _seed_anchored_receipts(count=2)
+
+    wg_s1 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-1",
+        replay_secret=replay_secret,
+    )
+    wm_s1 = WorkingMemoryAsmEngine(max_active_slots=4)
+    wm_s1.admit("wm-slot-1", "mem-sessao-1", relevance=0.8, uncertainty=0.2, step_index=0)
+
+    # Snapshot com envelope inválido falha fechado ANTES de gravar WAL ou âncora.
+    bad_env = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
+        lineage_hashes=tuple(f"sha256:h-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
+        wg_s1.commit_atomic_snapshot(timestamp_unix=1_000, self_reference=bad_env)
+    assert not (storage_dir / "commit.anchor").exists()
+
+    # Snapshot válido com working_memory acoplada vincula SelfReferenceEnvelope na âncora e no WAL.
+    anchor_1 = wg_s1.commit_atomic_snapshot(timestamp_unix=1_000, working_memory=wm_s1)
+    assert anchor_1.self_reference is not None
+    assert anchor_1.self_reference["recursion_depth"] == 0
+    assert anchor_1.self_reference["non_predatory_verdict"] == "pass"
+
+    # Token de continuidade avança recursion_depth automaticamente e vincula ao MAC.
+    token_1_to_2 = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-2",
+        now_unix=1_050,
+        ttl_secs=120,
+    )
+    assert token_1_to_2.self_reference is not None
+    assert token_1_to_2.self_reference["recursion_depth"] == 1
+    assert anchor_1.anchor_hash in token_1_to_2.self_reference["lineage_hashes"]
+
+    # Adulteração do envelope no token invalida o MAC em modo fail-closed.
+    wg_s2 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-2",
+        replay_secret=replay_secret,
+    )
+    tampered_token = replace(
+        token_1_to_2,
+        self_reference={
+            **token_1_to_2.self_reference,
+            "recursion_depth": 0,
+        },
+    )
+    with pytest.raises(PersistenceContinuityError, match="REPLAY_TOKEN_MAC_INVALID"):
+        wg_s2.resume_session_with_replay_token(
+            tampered_token,
+            session_id="session-2",
+            now_unix=1_060,
+        )
+
+    # Retomada válida na sessão 2 preserva continuidade.
+    resumed = wg_s2.resume_session_with_replay_token(
+        token_1_to_2,
+        session_id="session-2",
+        now_unix=1_060,
+    )
+    assert resumed == anchor_1
+
+    # Tentativa de retomada com ciclo cross-instância (âncora já visitada na linhagem de wg_s2) falha fechado.
+    token_cycle = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-2",
+        now_unix=1_070,
+        ttl_secs=120,
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_CROSS_INSTANCE_CYCLE"):
+        wg_s2.resume_session_with_replay_token(
+            token_cycle,
+            session_id="session-2",
+            now_unix=1_075,
+        )
+
+    # Emissão de token no limite máximo (recursion_depth == MAX_SELF_REFERENCE_DEPTH) bloqueia próximo salto.
+    at_limit_env = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH,
+        lineage_hashes=tuple(f"sha256:lim-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH)),
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+    wg_s2.commit_atomic_snapshot(timestamp_unix=1_100, self_reference=at_limit_env)
+    with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
+        wg_s2.issue_continuity_replay_token(
+            target_session_id="session-3",
+            now_unix=1_110,
+            ttl_secs=120,
+        )
+
+    # Payload PII cíclico ou com profundidade > MAX_STATE_DEPTH falha fechado antes da cifra.
+    cyclic_pii: dict = {"nome": "Teste"}
+    cyclic_pii["self"] = cyclic_pii
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_CYCLE"):
+        wg_s2.store_subject_pii_payload(
+            receipt_hash=receipt_hashes[0],
+            subject_id="titular-ciclo",
+            pii_payload=cyclic_pii,
+            timestamp_unix=1_200,
+        )
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
+        wg_s2.store_subject_pii_payload(
+            receipt_hash=receipt_hashes[0],
+            subject_id="titular-profundo",
+            pii_payload=_make_nested_dict(MAX_STATE_DEPTH + 1),
+            timestamp_unix=1_201,
+        )
+
+
+def test_softspace2_recovery_rejects_corrupted_envelope_and_deep_nesting_above_max_state_depth(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: falha se `recover_from_crash()` aceitar envelope corrompido ou JSON > `MAX_STATE_DEPTH`."""
+    from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+    from arkhe_runtime.metacognition import (
+        MAX_STATE_DEPTH,
+        SelfReferenceEnvelope,
+        VerificationOutcome,
+    )
+
+    storage_dir = tmp_path / "softspace2_corrupt_recovery"
+    replay_secret = b"arkhe-softspace2-corrupt-key-32b"
+    _, memory, _ = _seed_anchored_receipts(count=2)
+
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-rec",
+        replay_secret=replay_secret,
+    )
+    root_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=("sha256:root-rec",),
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+    anchor_good = wg.commit_atomic_snapshot(timestamp_unix=2_000, self_reference=root_env)
+    good_anchor_bytes = (storage_dir / "commit.anchor").read_bytes()
+
+    # 1. Envelope corrompido em commit.anchor (veredicto FAIL) falha fechado e preserva estado em memória.
+    corrupt_anchor = json.loads(good_anchor_bytes.decode("utf-8"))
+    corrupt_anchor["self_reference"]["non_predatory_verdict"] = "fail"
+    (storage_dir / "commit.anchor").write_text(json.dumps(corrupt_anchor), encoding="utf-8")
+    with pytest.raises(SelfReferenceContinuityError, match="self_reference_predatory_verdict"):
+        wg.recover_from_crash()
+    assert wg._last_anchor == anchor_good
+
+    # 2. JSON aninhado além de MAX_STATE_DEPTH em commit.anchor falha fechado sem RecursionError.
+    (storage_dir / "commit.anchor").write_text(
+        json.dumps(_make_nested_dict(MAX_STATE_DEPTH + 5)),
+        encoding="utf-8",
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
+        wg.recover_from_crash()
+    assert wg._last_anchor == anchor_good
+
+    # 3. Restaura commit.anchor válido e injeta JSON > MAX_STATE_DEPTH em pii_vault.json -> falha fechado com rollback.
+    (storage_dir / "commit.anchor").write_bytes(good_anchor_bytes)
+    (storage_dir / "pii_vault.json").write_text(
+        json.dumps(_make_nested_dict(MAX_STATE_DEPTH + 2)),
+        encoding="utf-8",
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
+        wg.recover_from_crash()
+    assert wg._last_anchor == anchor_good
