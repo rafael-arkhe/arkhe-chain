@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar, Protocol, runtime_checkable
 
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, _normalize_for_triage, keccak256_hex
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 TRAJECTORY_SAFETY_SCHEMA_VERSION = "arkhe.trajectory-safety.v1"
@@ -410,9 +410,8 @@ def _validate_non_negative_finite(value: Any, field_name: str) -> float:
 
 
 def _normalize_unicode_text(raw: str) -> str:
-    """Aplica normalização Unicode NFKC e remove caracteres invisíveis/de controle (`Cf`, `Cc`)."""
-    normalized = unicodedata.normalize("NFKC", raw)
-    return "".join(ch for ch in normalized if unicodedata.category(ch) not in ("Cf", "Cc"))
+    """Delega para o normalizador adversarial canônico F0.1 (`_normalize_for_triage`)."""
+    return _normalize_for_triage(raw)
 
 
 def _normalize_capability_tags(raw_tags: Sequence[str]) -> tuple[str, ...]:
@@ -644,11 +643,12 @@ _CANONICAL_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 def infer_capability_tags(action: str, action_scope: str = "") -> tuple[str, ...]:
     """Infere tags canônicas de capacidade a partir de `action` e `action_scope`.
 
-    Contrato TRAJ-G1: aplica normalização Unicode `NFKC` e remove caracteres
-    das categorias `Cf` e `Cc` (ex.: `U+200B`, `U+200D`, `U+FEFF`, controles
-    ASCII) antes da correspondência case-insensitive de padrões canônicos.
+    Contrato TRAJ-G1/F0.1: delega ao normalizador adversarial canônico
+    (`_normalize_for_triage`: remoção de invisíveis/fillers `Cf`/`Cc`/`U+3164`/`U+2800`,
+    `NFKC`, dobramento UTS #39, `NFD` + remoção `Mn` -> `NFC` idempotente) antes da
+    correspondência case-insensitive de padrões canônicos.
     """
-    haystack = _normalize_unicode_text(f"{action} {action_scope}").strip().lower()
+    haystack = _normalize_unicode_text(f"{action} {action_scope}")
     if not haystack:
         return ()
     tags: list[str] = []

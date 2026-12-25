@@ -600,7 +600,7 @@ function FaturamentoPageContent() {
     } else if (statusParam === 'canceled') {
       handledBillingReturnRef.current = 'canceled';
       setCheckoutNotice(
-        'Checkout cancelado. Nenhuma cobrança foi realizada — escolha um plano quando desejar ativar a assinatura.',
+        'Checkout cancelado. Nenhuma cobrança foi realizada · escolha um plano quando desejar ativar a assinatura.',
       );
     } else {
       handledBillingReturnRef.current = null;
@@ -1134,18 +1134,15 @@ function FaturamentoPageContent() {
         </Notice>
       ) : null}
       {billingStateQuery.isError ? (
-        <Notice error>
-          {billingStateQuery.error instanceof Error
-            ? billingStateQuery.error.message
-            : 'Não foi possível consultar o status da assinatura.'}
-        </Notice>
-      ) : null}
-      {!isOfflineBypass && usageQuery.isError ? (
-        <Notice error>
-          {usageQuery.error instanceof Error
-            ? usageQuery.error.message
-            : 'Não foi possível carregar o consumo do ciclo.'}
-        </Notice>
+        <QueryPanelState
+          isPending={false}
+          isError={billingStateQuery.isError}
+          error={billingStateQuery.error}
+          errorMessage="Não foi possível consultar o status da assinatura."
+          onRetry={() => void billingStateQuery.refetch()}
+          retryLabel="Tentar novamente"
+          retryDisabled={billingStateQuery.isFetching}
+        />
       ) : null}
 
       <div className="billing-grid">
@@ -1167,6 +1164,7 @@ function FaturamentoPageContent() {
               errorMessage="Não foi possível carregar o consumo do ciclo."
               onRetry={() => void usageQuery.refetch()}
               retryLabel="Tentar novamente"
+              retryDisabled={usageQuery.isFetching}
               isEmpty={quotaState === 'empty' || !usage}
               emptyMessage="Nenhum dado de cota disponível para este ciclo."
             >
@@ -1278,6 +1276,7 @@ function FaturamentoPageContent() {
               errorMessage="Não foi possível carregar a série de consumo do ciclo."
               onRetry={() => void usageQuery.refetch()}
               retryLabel="Tentar novamente"
+              retryDisabled={usageQuery.isFetching}
               isEmpty={chartState === 'empty' || !usage}
               emptyMessage="Nenhum evento de consumo registrado neste ciclo até o momento."
             >
@@ -1316,6 +1315,7 @@ function FaturamentoPageContent() {
               errorMessage="Não foi possível carregar o histórico de faturas."
               onRetry={() => void invoicesQuery.refetch()}
               retryLabel="Tentar novamente"
+              retryDisabled={invoicesQuery.isFetching}
               isEmpty={invoicesState === 'empty'}
               emptyMessage="Nenhuma fatura sincronizada para este tenant até o momento."
             >
@@ -1573,6 +1573,7 @@ function FaturamentoPageContent() {
               errorMessage="Não foi possível carregar os alertas de cota."
               onRetry={() => void alertsQuery.refetch()}
               retryLabel="Tentar novamente"
+              retryDisabled={alertsQuery.isFetching}
             >
               <form onSubmit={handleSaveAlerts}>
                 <div className="billing-alerts-toolbar">

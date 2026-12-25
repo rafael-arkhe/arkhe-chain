@@ -227,6 +227,21 @@ fn build_bridge_http_client() -> Result<reqwest::Client, BridgeError> {
         .map_err(|e| BridgeError::XClockQuery(format!("falha ao construir cliente HTTP: {e}")))
 }
 
+/// Injeta cabeçalhos W3C (`traceparent` e `tracestate`) do span ativo na requisição HTTP
+/// sem sobrescrever cabeçalhos já definidos explicitamente pelo chamador.
+fn with_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |builder, name| {
+            builder
+                .try_clone()
+                .and_then(|cloned| cloned.build().ok())
+                .is_some_and(|built| built.headers().contains_key(name))
+        },
+        |builder, name, value| builder.header(name, value),
+    )
+}
+
 async fn read_bridge_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -282,10 +297,7 @@ impl XClockSource for CosmWasmRpcXClockSource {
             "{}/cosmwasm/wasm/v1/contract/{}/smart/{}",
             self.lcd_url, self.contract_address, query_b64
         );
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(DEFAULT_BRIDGE_TIMEOUT)
+        let resp = with_w3c_trace_headers(self.client.get(&url).timeout(DEFAULT_BRIDGE_TIMEOUT))
             .send()
             .await
             .map_err(|e| BridgeError::XClockQuery(e.to_string()))?;
@@ -408,14 +420,15 @@ impl SafetyPlaneContractSink for EvmRpcSafetyPlaneSink {
                 "data": calldata_hex,
             }]
         });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .timeout(DEFAULT_BRIDGE_TIMEOUT)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| BridgeError::ContractCall(e.to_string()))?;
+        let resp = with_w3c_trace_headers(
+            self.client
+                .post(&self.rpc_url)
+                .timeout(DEFAULT_BRIDGE_TIMEOUT)
+                .json(&body),
+        )
+        .send()
+        .await
+        .map_err(|e| BridgeError::ContractCall(e.to_string()))?;
         let status = resp.status();
         if status.is_redirection() {
             return Err(BridgeError::RedirectRejected(status.as_u16()));
@@ -1120,5 +1133,152 @@ mod tests {
 
         let _ = admin_shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_clients_propagate_w3c_traceparent_and_tracestate() {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-heartbeat-bridge-test", "info").await;
+            })
+            .await;
+
+        let captured: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_clone = Arc::clone(&captured);
+        let mock_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let head = text.split("\r\n\r\n").next().unwrap_or("");
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                captured_clone.lock().unwrap().push(headers);
+
+                let body = if request_line.starts_with("GET ") {
+                    r#"{"data":{"tick_count":1,"last_block_height":42,"last_block_time":1700000000,"last_hash":"abc"}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let parent_tracestate = "arkhe=heartbeat-bridge-w3c";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), parent_tracestate.to_string());
+        let parent_span = tracing::info_span!("test.heartbeat_bridge.w3c_headers");
+        arkhe_telemetry::restore_parent(&parent_span, &incoming);
+
+        let base_url = format!("http://{addr}");
+
+        // 1. Verificar contrato de não-sobrescrita em `with_w3c_trace_headers`.
+        {
+            let _entered = parent_span.enter();
+            let client = reqwest::Client::new();
+            let explicit_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+            let built =
+                with_w3c_trace_headers(client.post(&base_url).header("TraceParent", explicit_tp))
+                    .build()
+                    .expect("construir requisição com traceparent explícito");
+            let tp_values: Vec<&str> = built
+                .headers()
+                .get_all("traceparent")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            assert_eq!(
+                tp_values,
+                vec![explicit_tp],
+                "with_w3c_trace_headers não deve sobrescrever nem duplicar traceparent explícito"
+            );
+            assert_eq!(
+                built
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                Some(parent_tracestate),
+                "with_w3c_trace_headers deve injetar tracestate quando ausente"
+            );
+        }
+
+        // 2. Exercitar ambos os pontos de saída RPC sob o span pai ativo.
+        let xclock = CosmWasmRpcXClockSource::new(&base_url, "juno1contract").unwrap();
+        xclock
+            .fetch_heartbeat_state()
+            .instrument(parent_span.clone())
+            .await
+            .expect("CosmWasmRpcXClockSource::fetch_heartbeat_state deve obter resposta 200");
+
+        let sink = EvmRpcSafetyPlaneSink::new(&base_url, "0x1111", "0x2222").unwrap();
+        sink.record_heartbeat(10, 1_700_000_000, [0xAAu8; 32])
+            .instrument(parent_span)
+            .await
+            .expect("EvmRpcSafetyPlaneSink::record_heartbeat deve obter resposta 200");
+
+        mock_task.await.unwrap();
+
+        let recorded = captured.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "esperadas 2 requisições RPC capturadas no servidor mock"
+        );
+        let labels = [
+            "CosmWasmRpcXClockSource::fetch_heartbeat_state",
+            "EvmRpcSafetyPlaneSink::record_heartbeat",
+        ];
+        for (idx, label) in labels.iter().enumerate() {
+            let headers = &recorded[idx];
+            let tp = headers
+                .get("traceparent")
+                .unwrap_or_else(|| panic!("{label} deve propagar cabeçalho W3C traceparent"));
+            let parts: Vec<&str> = tp.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "{label}: traceparent W3C deve ter 4 segmentos, obtido: {tp}"
+            );
+            assert!(
+                tp.starts_with(&format!("00-{parent_trace_id}-")),
+                "{label}: traceparent deve preservar o trace_id pai, obtido: {tp}"
+            );
+            assert_eq!(
+                headers.get("tracestate").map(String::as_str),
+                Some(parent_tracestate),
+                "{label}: tracestate deve preservar o contexto W3C pai"
+            );
+        }
     }
 }

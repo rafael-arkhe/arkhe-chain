@@ -103,6 +103,7 @@ fn sign_attestation(
         agi_metrics: AttestedAgiMetrics::from(*metrics),
         issued_at: 100,
         expires_at: 300,
+        compute_receipt_digest: None,
     };
     SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
 }

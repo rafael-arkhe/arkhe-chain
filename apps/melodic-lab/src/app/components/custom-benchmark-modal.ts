@@ -41,10 +41,11 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
 
         <button
           type="button"
+          [disabled]="isBusy()"
           (click)="dialogRef.close()"
           aria-label="Fechar comparador melódico personalizado"
           title="Fechar modal"
-          class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+          class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
         >
           <mat-icon class="text-lg" aria-hidden="true" svgIcon="close"></mat-icon>
         </button>
@@ -107,8 +108,9 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
       <div class="px-5 py-4 border-t border-slate-800 bg-slate-950/70 flex items-center justify-end gap-3">
         <button
           type="button"
+          [disabled]="isBusy()"
           (click)="dialogRef.close()"
-          class="px-4 py-2 rounded-lg border melodic-control-border bg-slate-800 text-slate-200 text-xs font-medium hover:bg-slate-700 transition cursor-pointer"
+          class="px-4 py-2 rounded-lg border melodic-control-border bg-slate-800 text-slate-200 text-xs font-medium hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
         >
           Cancelar
         </button>
@@ -152,6 +154,10 @@ export class CustomBenchmarkModal {
   readonly ingestingA = signal<boolean>(false);
   readonly ingestingB = signal<boolean>(false);
   readonly isBusy = computed(() => this.ingestingA() || this.ingestingB());
+
+  constructor() {
+    this.dialogRef.setCloseGuard?.(() => !this.isBusy());
+  }
 
   readonly midiA = computed<IngestedMidiResult | null>(() => {
     const m = this.mediaA();
@@ -331,7 +337,7 @@ export class CustomBenchmarkModal {
       const targetB = this.resolveTarget('B');
 
       this.pipeline.applyCustomTargets(targetA, targetB);
-      this.dialogRef.close();
+      this.dialogRef.close(undefined, { force: true });
     } catch (error) {
       this.error.set(error instanceof Error ? error.message : 'Não foi possível ler as notas.');
     }

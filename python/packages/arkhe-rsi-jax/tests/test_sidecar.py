@@ -232,6 +232,43 @@ class TestJaxSidecar(unittest.TestCase):
             finally:
                 supervisor.stop()
 
+    def test_sidecar_rejects_duplicate_and_nfc_colliding_json_keys(self) -> None:
+        """Servidor sidecar deve rejeitar chaves JSON duplicadas e colisões pós-NFC fail-closed."""
+        with tempfile.TemporaryDirectory(prefix="arkhe-sidecar-dupkeys-") as tmpdir:
+            sock_path = Path(tmpdir) / "sidecar.sock"
+            supervisor = sidecar.SidecarSupervisor(
+                sock_path,
+                max_memory_mb=4096,
+                startup_timeout_secs=15.0,
+            )
+            try:
+                supervisor.start_worker()
+                malicious_requests = (
+                    (
+                        '{"op":"health","op":"propose","telemetry":{"cpu_usage":10.0,'
+                        '"network_latency":10.0,"active_connections":10.0,"memory_usage":10.0}}\n'
+                    ),
+                    (
+                        '{"op":"propose","caf\\u00e9":1,"cafe\\u0301":2,'
+                        '"telemetry":{"cpu_usage":10.0,"network_latency":10.0,'
+                        '"active_connections":10.0,"memory_usage":10.0}}\n'
+                    ),
+                )
+                for raw_req in malicious_requests:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_client:
+                        raw_client.settimeout(5.0)
+                        raw_client.connect(str(sock_path))
+                        raw_client.sendall(raw_req.encode("utf-8"))
+                        raw_resp = raw_client.recv(65536).decode("utf-8").strip()
+                    parsed_resp = json.loads(raw_resp)
+                    self.assertIn("error", parsed_resp)
+                    self.assertNotIn("worker_execution_record", parsed_resp)
+
+                health = sidecar.query_sidecar(sock_path, {"op": "health"})
+                self.assertEqual(health["requests_served"], 0)
+            finally:
+                supervisor.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

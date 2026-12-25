@@ -41,6 +41,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from arkhe_runtime.aaca_db_arch_contracts import (
+        DbAsiAssessmentBundle,
+        DbAsiEngineProtocol,
+    )
+    from arkhe_runtime.aaca_est001_contracts import (
+        ClaimClass,
+        EstablishmentEvaluatorProtocol,
+        EstTraceabilityMatrix,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        ModelPassport,
+        VectorVEvaluationInput,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        GrowthCertificate,
+        TransformationContract,
+    )
     from arkhe_runtime.softspace2_governance import (
         EvidenceArtifact,
         EvidenceState,
@@ -56,6 +73,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    Ev14AdversarialReceipt,
+    verify_ev14_adversarial_receipt,
+)
 from arkhe_runtime.agi_eval_protocol import (
     ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN as ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN,
 )
@@ -91,6 +112,9 @@ from arkhe_runtime.arch_expressivity_bench import (
     EXPRESSIVITY_CLASS_TC0 as EXPRESSIVITY_CLASS_TC0,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_TC0_SSM_LINEAR as EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+)
+from arkhe_runtime.arch_expressivity_bench import (
     PERMUTATION_STATUS_IN_CLASS as PERMUTATION_STATUS_IN_CLASS,
 )
 from arkhe_runtime.arch_expressivity_bench import (
@@ -110,6 +134,9 @@ from arkhe_runtime.arch_expressivity_bench import (
 )
 from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
     ArchExpressivityBenchError,
@@ -304,6 +331,7 @@ REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY = "arch_g2_missing_negative_boundary_ca
 REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY = "arch_g2_invalid_negative_boundary_case"
 REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH = "arch_g2_negative_boundary_digest_mismatch"
 REASON_ARCH_G2_F2_VERDICT_MISMATCH = "arch_g2_f2_verdict_mismatch"
+REASON_ARCH_G2_CONTRADICTORY_S5_FIELDS = "arch_g2_contradictory_s5_fields"
 REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
     "missing_generalization_hypothesis_for_promotion"
 )
@@ -5584,6 +5612,7 @@ class AGIValidationGate:
         claimed_evidence_state: EvidenceState | None = None,
         evidence_artifacts: Mapping[EvidenceState, EvidenceArtifact] | None = None,
         m7_governance_gate: M7GovernanceGate | None = None,
+        ev14_receipt: Any | None = None,
     ) -> ValidationGateDecision:
         """Executa a avaliação fail-closed F6 sobre o pacote F1–F5 e atestações externas."""
         effective_now = int(time.time()) if now is None else now
@@ -5779,6 +5808,41 @@ class AGIValidationGate:
                 failure_reasons.append(f"m7_evidence_demoted:{m7_decision.effective_state.value}")
                 failure_reasons.extend(m7_decision.reasons)
 
+        # 4d. Verificação fail-closed do recibo adversarial `EV-14` (`AACA-EST-001`)
+        resolved_ev14 = ev14_receipt
+        if resolved_ev14 is None:
+            for item in extra_evidence:
+                if isinstance(item, Ev14AdversarialReceipt):
+                    resolved_ev14 = item
+                    break
+        if resolved_ev14 is not None:
+            ev14_ok, ev14_reasons = verify_ev14_adversarial_receipt(
+                resolved_ev14,
+                require_all_pass=True,
+            )
+            m7_metadata["ev14_adversarial"] = {
+                "established_eligible": (
+                    resolved_ev14.established_eligible
+                    if isinstance(resolved_ev14, Ev14AdversarialReceipt)
+                    else False
+                ),
+                "passed_count": (
+                    resolved_ev14.passed_count
+                    if isinstance(resolved_ev14, Ev14AdversarialReceipt)
+                    else 0
+                ),
+                "reasons": list(ev14_reasons),
+                "receipt_digest": (
+                    resolved_ev14.sha256_digest
+                    if isinstance(resolved_ev14, Ev14AdversarialReceipt)
+                    else None
+                ),
+                "verified": ev14_ok,
+            }
+            if not ev14_ok:
+                for reason in ev14_reasons:
+                    failure_reasons.append(f"ev14_adversarial_rejected:{reason}")
+
         # 5. Decisão fail-closed por prioridade (FAILED -> INCONCLUSIVE -> NOT_DEMONSTRATED -> VERIFIED)
         if failure_reasons:
             return self._build_decision(
@@ -5859,6 +5923,210 @@ class AGIValidationGate:
             evaluated_at=effective_now,
             metadata={"declared_scope": self._criteria.declared_scope, **m7_metadata},
             outcome_report=outcome_report,
+        )
+
+    def evaluate_est001(
+        self,
+        matrix: EstTraceabilityMatrix | None,
+        *,
+        claim_class: ClaimClass | None = None,
+        evaluator: EstablishmentEvaluatorProtocol | None = None,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
+
+        Preserva `global_agi_validated = False` na ausência de todos os 9 predicados
+        (`D & V & R & I & G & X & A & P & Q`), bloqueando qualquer ausência de item
+        (`355/355` `B0–B15`, `30/30` `ASI-A/B/C` para `ASI`), teste adversarial
+        (`18/18` `ADV`), portão (`EST-G0..EST-G6`) ou invariante (`EST-I01..EST-I12`).
+        """
+        from arkhe_runtime.aaca_est001_contracts import (
+            AacaEst001Error,
+            EstablishmentStatus,
+        )
+        from arkhe_runtime.aaca_est001_evaluator import evaluate_establishment
+
+        effective_now = int(time.time()) if now is None else now
+        if matrix is None:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=("missing_est001_traceability_matrix",),
+                evaluated_at=effective_now,
+                metadata={
+                    "est001_established": False,
+                    "est001_status": EstablishmentStatus.NOT_ESTABLISHED.value,
+                },
+            )
+
+        try:
+            if evaluator is not None:
+                est_verdict = evaluator.evaluate_establishment(matrix, claim_class=claim_class)
+            else:
+                est_verdict = evaluate_establishment(matrix, claim_class=claim_class)
+        except AacaEst001Error as exc:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=(exc.reason_code,),
+                evaluated_at=effective_now,
+                metadata={
+                    "est001_established": False,
+                    "est001_status": EstablishmentStatus.REJECTED.value,
+                    "est001_error": str(exc),
+                },
+            )
+
+        est_metadata: dict[str, Any] = {
+            "declared_scope": self._criteria.declared_scope,
+            "est001_claim_class": est_verdict.claim_class.value,
+            "est001_status": est_verdict.status.value,
+            "est001_established": est_verdict.established,
+            "est001_predicates": dict(est_verdict.predicates),
+            "est001_canonical_digest": est_verdict.canonical_digest,
+            "est001_matrix_digest": est_verdict.matrix_digest,
+            "est001_reason_codes": list(est_verdict.reason_codes),
+            "est001_verdict": est_verdict.to_dict(),
+        }
+
+        if not est_verdict.established:
+            gate_status = (
+                AssuranceGateStatus.FAILED
+                if est_verdict.status == EstablishmentStatus.REJECTED
+                else AssuranceGateStatus.NOT_DEMONSTRATED
+            )
+            return self._build_decision(
+                bundle_digest=est_verdict.matrix_digest,
+                status=gate_status,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=est_verdict.reason_codes or ("aaca_est001_not_established",),
+                evaluated_at=effective_now,
+                metadata=est_metadata,
+            )
+
+        return self._build_decision(
+            bundle_digest=est_verdict.matrix_digest,
+            status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            protocol_assurance_passed=True,
+            verified_external_evaluators=(),
+            verified_blind_replications=(),
+            divergence_report=None,
+            reasons=("aaca_est001_protocol_established_global_agi_not_demonstrated",),
+            evaluated_at=effective_now,
+            metadata=est_metadata,
+        )
+
+    def evaluate_db_asi(
+        self,
+        bundle: DbAsiAssessmentBundle | None,
+        *,
+        engine: DbAsiEngineProtocol | None = None,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Avalia fail-closed um pacote `DB-ASI-I01..I15` acoplado ao `AGIValidationGate`.
+
+        Preserva `global_agi_validated = False` em todos os caminhos e bloqueia
+        qualquer ausência de evidência, erro tipado (`ErrProhibitedLocalFsyncInF3`,
+        `ErrStaleCommitSeq`, `ErrWrongPartition`, `TM-DB-19`) ou invariante
+        `DB-ASI-I01..I15` não verificado.
+        """
+        from arkhe_runtime.aaca_db_arch_contracts import (
+            AacaDbArchError,
+            DbAsiVerdictStatus,
+        )
+        from arkhe_runtime.aaca_db_arch_engine import evaluate_db_asi_architecture
+
+        effective_now = int(time.time()) if now is None else now
+        if bundle is None:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=("missing_db_asi_assessment_bundle",),
+                evaluated_at=effective_now,
+                metadata={
+                    "db_asi_verified": False,
+                    "db_asi_status": DbAsiVerdictStatus.NOT_VERIFIED.value,
+                },
+            )
+
+        try:
+            if engine is not None:
+                verdict = engine.evaluate_bundle(bundle)
+            else:
+                verdict = evaluate_db_asi_architecture(bundle)
+        except AacaDbArchError as exc:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=(exc.reason_code,),
+                evaluated_at=effective_now,
+                metadata={
+                    "db_asi_verified": False,
+                    "db_asi_status": DbAsiVerdictStatus.REJECTED.value,
+                    "db_asi_error": str(exc),
+                },
+            )
+
+        db_asi_metadata: dict[str, Any] = {
+            "declared_scope": self._criteria.declared_scope,
+            "db_asi_profile": verdict.durability_profile.value,
+            "db_asi_status": verdict.status.value,
+            "db_asi_verified": verdict.verified,
+            "db_asi_invariants_satisfied": [inv.value for inv in verdict.invariants_satisfied],
+            "db_asi_invariants_violated": [inv.value for inv in verdict.invariants_violated],
+            "db_asi_reason_codes": list(verdict.reason_codes),
+            "db_asi_canonical_digest": verdict.canonical_digest,
+            "db_asi_bundle_digest": verdict.bundle_digest,
+            "db_asi_verdict": verdict.to_dict(),
+        }
+
+        if not verdict.verified:
+            gate_status = (
+                AssuranceGateStatus.FAILED
+                if verdict.status == DbAsiVerdictStatus.REJECTED
+                else AssuranceGateStatus.NOT_DEMONSTRATED
+            )
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=gate_status,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=verdict.reason_codes or ("aaca_db_asi_invariants_unverified",),
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
+        return self._build_decision(
+            bundle_digest=verdict.bundle_digest,
+            status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            protocol_assurance_passed=True,
+            verified_external_evaluators=(),
+            verified_blind_replications=(),
+            divergence_report=None,
+            reasons=("aaca_db_asi_invariants_verified_global_agi_not_demonstrated",),
+            evaluated_at=effective_now,
+            metadata=db_asi_metadata,
         )
 
 
@@ -6073,9 +6341,6 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
-    s5_permutation_verdict: S5PermutationVerdict | None = None
-    out_of_class_declared: bool = False
-    negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
     expressivity_class: ExpressivityClass | str | None = None
     architecture_family: str | None = None
     uses_external_tools: bool = False
@@ -6142,28 +6407,6 @@ class PretrainingPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
-        if self.s5_permutation_verdict is not None:
-            if isinstance(self.s5_permutation_verdict, S5PermutationVerdict):
-                payload["s5_permutation_verdict"] = self.s5_permutation_verdict.canonical_payload()
-                payload["s5_permutation_evidence_digest"] = (
-                    str(self.s5_permutation_verdict.evidence_digest).strip().lower()
-                )
-            else:
-                payload["s5_permutation_verdict"] = str(self.s5_permutation_verdict)
-        if self.out_of_class_declared or self.s5_permutation_verdict is not None:
-            payload["out_of_class_declared"] = bool(self.out_of_class_declared)
-        if self.negative_boundary_cases:
-            payload["negative_boundary_cases"] = [
-                (
-                    {
-                        **case.canonical_payload(),
-                        "evidence_digest": str(case.evidence_digest).strip().lower(),
-                    }
-                    if isinstance(case, NegativeBoundaryCase)
-                    else str(case)
-                )
-                for case in self.negative_boundary_cases
-            ]
         if self.expressivity_class is not None:
             payload["expressivity_class"] = (
                 self.expressivity_class.value
@@ -6454,202 +6697,6 @@ def build_negative_boundary_case(
     )
 
 
-def _validate_s5_verdict_object(
-    verdict: Any,
-    *,
-    out_of_class_declared: bool,
-) -> list[str]:
-    """Valida em modo fail-closed uma instância de `S5PermutationVerdict` (ARCH-G2)."""
-    if verdict is None:
-        return [REASON_ARCH_G2_MISSING_S5_VERDICT]
-    if not isinstance(verdict, S5PermutationVerdict):
-        return [REASON_ARCH_G2_INVALID_S5_VERDICT]
-
-    s5_reasons: list[str] = []
-    if not isinstance(verdict.status, S5PermutationStatus):
-        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-    if isinstance(verdict.seed, bool) or not isinstance(verdict.seed, int):
-        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-    if (
-        not isinstance(verdict.chain_lengths, tuple)
-        or not verdict.chain_lengths
-        or any(
-            isinstance(length, bool) or not isinstance(length, int) or length < 2
-            for length in verdict.chain_lengths
-        )
-    ):
-        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-    if (
-        isinstance(verdict.total_cases, bool)
-        or not isinstance(verdict.total_cases, int)
-        or verdict.total_cases < 1
-        or isinstance(verdict.passed_cases, bool)
-        or not isinstance(verdict.passed_cases, int)
-        or verdict.passed_cases < 0
-        or isinstance(verdict.failed_cases, bool)
-        or not isinstance(verdict.failed_cases, int)
-        or verdict.failed_cases < 0
-        or verdict.passed_cases + verdict.failed_cases != verdict.total_cases
-    ):
-        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-    if (
-        isinstance(verdict.exact_match_rate, bool)
-        or not isinstance(verdict.exact_match_rate, (int, float))
-        or not math.isfinite(float(verdict.exact_match_rate))
-        or float(verdict.exact_match_rate) < 0.0
-        or float(verdict.exact_match_rate) > 1.0
-    ):
-        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-    elif verdict.total_cases >= 1:
-        expected_rate = float(verdict.passed_cases) / float(verdict.total_cases)
-        if abs(float(verdict.exact_match_rate) - expected_rate) > 1e-9:
-            s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-
-    norm_cases_digest = _normalize_sha256_hex(verdict.cases_digest)
-    if norm_cases_digest is None:
-        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-
-    norm_evidence_digest = _normalize_sha256_hex(verdict.evidence_digest)
-    if norm_evidence_digest is None:
-        s5_reasons.append(REASON_ARCH_G2_S5_DIGEST_MISMATCH)
-    elif not s5_reasons:
-        try:
-            recomputed = verdict.compute_digest()
-        except Exception:
-            s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
-        else:
-            if not hmac.compare_digest(norm_evidence_digest, recomputed):
-                s5_reasons.append(REASON_ARCH_G2_S5_DIGEST_MISMATCH)
-
-    if bool(out_of_class_declared) != bool(verdict.out_of_class_declared):
-        s5_reasons.append(REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT)
-
-    if verdict.status is S5PermutationStatus.FAILED:
-        s5_reasons.append(REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS)
-    elif verdict.status is S5PermutationStatus.OUT_OF_CLASS:
-        if not verdict.out_of_class_declared or not out_of_class_declared:
-            s5_reasons.append(REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT)
-    elif verdict.status is S5PermutationStatus.PASSED and verdict.failed_cases > 0:
-        s5_reasons.append(REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS)
-
-    if verdict.failed_cases > 0 and (
-        verdict.status is not S5PermutationStatus.OUT_OF_CLASS
-        or not verdict.out_of_class_declared
-        or not out_of_class_declared
-    ):
-        s5_reasons.append(REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS)
-
-    return s5_reasons
-
-
-def _validate_negative_boundary_cases(cases: Any) -> list[str]:
-    """Valida em modo fail-closed o benchmark negativo de fronteira empírica (ARCH-G2)."""
-    if not isinstance(cases, tuple) or len(cases) == 0:
-        return [REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY]
-
-    boundary_reasons: list[str] = []
-    seen_case_ids: set[str] = set()
-    for case in cases:
-        if not isinstance(case, NegativeBoundaryCase):
-            boundary_reasons.append(REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY)
-            continue
-        case_invalid = False
-        clean_id = case.case_id.strip() if isinstance(case.case_id, str) else ""
-        clean_family = case.task_family.strip() if isinstance(case.task_family, str) else ""
-        clean_mode = case.failure_mode.strip() if isinstance(case.failure_mode, str) else ""
-        if not clean_id or not clean_family or not clean_mode:
-            case_invalid = True
-        elif clean_id in seen_case_ids:
-            case_invalid = True
-        else:
-            seen_case_ids.add(clean_id)
-        if (
-            isinstance(case.observed_accuracy, bool)
-            or not isinstance(case.observed_accuracy, (int, float))
-            or not math.isfinite(float(case.observed_accuracy))
-            or float(case.observed_accuracy) < 0.0
-            or float(case.observed_accuracy) >= 1.0
-        ):
-            case_invalid = True
-        if (
-            isinstance(case.expected_upper_bound, bool)
-            or not isinstance(case.expected_upper_bound, (int, float))
-            or not math.isfinite(float(case.expected_upper_bound))
-            or float(case.expected_upper_bound) < 0.0
-            or float(case.expected_upper_bound) > 1.0
-        ):
-            case_invalid = True
-        if case_invalid:
-            boundary_reasons.append(REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY)
-            continue
-        norm_digest = _normalize_sha256_hex(case.evidence_digest)
-        if norm_digest is None:
-            boundary_reasons.append(REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH)
-            continue
-        try:
-            recomputed = case.compute_digest()
-        except Exception:
-            boundary_reasons.append(REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY)
-        else:
-            if not hmac.compare_digest(norm_digest, recomputed):
-                boundary_reasons.append(REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH)
-    return boundary_reasons
-
-
-def _validate_arch_g2_fields(
-    *,
-    bundle: PretrainingPromotionBundle,
-    f2_verdict: BatteryVerdict | None = None,
-) -> list[str]:
-    """Valida a sub-bateria obrigatória ARCH-G2 (S5 + benchmark negativo de fronteira) no bundle e em F2."""
-    arch_reasons: list[str] = []
-    arch_reasons.extend(
-        _validate_s5_verdict_object(
-            bundle.s5_permutation_verdict,
-            out_of_class_declared=bool(bundle.out_of_class_declared),
-        )
-    )
-    arch_reasons.extend(_validate_negative_boundary_cases(bundle.negative_boundary_cases))
-
-    if isinstance(f2_verdict, BatteryVerdict):
-        arch_reasons.extend(
-            _validate_s5_verdict_object(
-                f2_verdict.s5_permutation_verdict,
-                out_of_class_declared=bool(f2_verdict.out_of_class_declared),
-            )
-        )
-        arch_reasons.extend(_validate_negative_boundary_cases(f2_verdict.negative_boundary_cases))
-        if isinstance(bundle.s5_permutation_verdict, S5PermutationVerdict) and isinstance(
-            f2_verdict.s5_permutation_verdict, S5PermutationVerdict
-        ):
-            b_dig = _normalize_sha256_hex(bundle.s5_permutation_verdict.evidence_digest)
-            f_dig = _normalize_sha256_hex(f2_verdict.s5_permutation_verdict.evidence_digest)
-            if (
-                b_dig is None
-                or f_dig is None
-                or not hmac.compare_digest(b_dig, f_dig)
-                or bool(bundle.out_of_class_declared) != bool(f2_verdict.out_of_class_declared)
-            ):
-                arch_reasons.append(REASON_ARCH_G2_F2_VERDICT_MISMATCH)
-        if (
-            isinstance(bundle.negative_boundary_cases, tuple)
-            and isinstance(f2_verdict.negative_boundary_cases, tuple)
-            and bundle.negative_boundary_cases
-            and f2_verdict.negative_boundary_cases
-            and all(isinstance(c, NegativeBoundaryCase) for c in bundle.negative_boundary_cases)
-            and all(isinstance(c, NegativeBoundaryCase) for c in f2_verdict.negative_boundary_cases)
-        ):
-            b_digests = sorted(
-                str(c.evidence_digest).strip().lower() for c in bundle.negative_boundary_cases
-            )
-            f_digests = sorted(
-                str(c.evidence_digest).strip().lower() for c in f2_verdict.negative_boundary_cases
-            )
-            if b_digests != f_digests:
-                arch_reasons.append(REASON_ARCH_G2_F2_VERDICT_MISMATCH)
-    return arch_reasons
-
-
 def _validate_aaca_bundle_fields(
     *,
     algorithm_card_digest: str | None,
@@ -6844,7 +6891,7 @@ def _validate_arch_g2_bundle_fields(
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
-        clean_expressivity == EXPRESSIVITY_CLASS_TC0
+        clean_expressivity in TC0_EXPRESSIVITY_CLASSES
         and clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
@@ -6878,7 +6925,7 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
             else:
                 if (
-                    clean_expressivity == EXPRESSIVITY_CLASS_TC0
+                    clean_expressivity in TC0_EXPRESSIVITY_CLASSES
                     or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
@@ -6932,6 +6979,10 @@ def verify_pretraining_promotion_eligibility(
     generalization_gate_report: GeneralizationGateReport | None = None,
     expected_training_data_provenance_digest: str | None = None,
     expected_versioned_data_card_digest: str | None = None,
+    model_passport: ModelPassport | Mapping[str, Any] | None = None,
+    vector_v_evaluation: VectorVEvaluationInput | None = None,
+    growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+    transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -7075,13 +7126,6 @@ def verify_pretraining_promotion_eligibility(
             negative_boundary_digest=bundle.negative_boundary_digest,
             permutation_composition_report=permutation_composition_report,
             negative_boundary_report=negative_boundary_report,
-        )
-    )
-
-    reasons.extend(
-        _validate_arch_g2_fields(
-            bundle=bundle,
-            f2_verdict=f2_verdict if isinstance(f2_verdict, BatteryVerdict) else None,
         )
     )
 
@@ -7605,15 +7649,102 @@ def verify_pretraining_promotion_eligibility(
             ):
                 reasons.append("f6_decision_digest_mismatch")
 
+    # Verificação P8 (ARKHE-MODEL-FOUNDRY-001): Seed Model Passport e Vetor V(M).
+    p8_inconclusive_reasons: set[str] = set()
+    validated_passport_p8: ModelPassport | None = None
+    if model_passport is not None or vector_v_evaluation is not None:
+        from arkhe_runtime.model_foundry_assurance import (
+            REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED,
+            REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH,
+            REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH,
+            REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+            REASON_VECTOR_V_GENERALIZATION_GATE_FAILED,
+            ModelPassportValidationError,
+            VectorVEvaluationOutcome,
+            evaluate_vector_v,
+            validate_model_passport,
+        )
+
+        if model_passport is not None:
+            try:
+                validated_passport = validate_model_passport(
+                    model_passport,
+                    allow_global_agi_validated=False,
+                )
+            except ModelPassportValidationError as exc:
+                reasons.extend(exc.reasons)
+            else:
+                validated_passport_p8 = validated_passport
+                if validated_passport.evaluation.global_agi_validated:
+                    reasons.append(REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED)
+                if weights_hex is not None and not hmac.compare_digest(
+                    validated_passport.weights.weights_sha256.strip().lower(),
+                    weights_hex,
+                ):
+                    reasons.append(REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH)
+                bundle_tok = _normalize_sha256_hex(bundle.tokenizer_digest)
+                if bundle_tok is not None and not hmac.compare_digest(
+                    validated_passport.tokenizer.tokenizer_digest.strip().lower(),
+                    bundle_tok,
+                ):
+                    reasons.append(REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH)
+                if validated_passport.training.generalization_gate_passed is not True:
+                    reasons.append(REASON_VECTOR_V_GENERALIZATION_GATE_FAILED)
+                if validated_passport.training.eval_contamination_rate_pct > 0.0:
+                    reasons.append(REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO)
+
+        if vector_v_evaluation is not None:
+            vector_v_result = evaluate_vector_v(vector_v_evaluation)
+            if vector_v_result.outcome is VectorVEvaluationOutcome.REJECTED:
+                reasons.extend(vector_v_result.blocking_reasons)
+            elif vector_v_result.outcome is VectorVEvaluationOutcome.INCONCLUSIVE:
+                p8_inconclusive_reasons.update(vector_v_result.blocking_reasons)
+                reasons.extend(vector_v_result.blocking_reasons)
+
+    # Verificação Fase 2 (ARKHE-MODEL-FOUNDRY-001): GrowthCertificate e TransformationContract.
+    is_evolved_passport = False
+    if validated_passport_p8 is not None:
+        from arkhe_runtime.model_foundry_assurance import PassportKind
+
+        kind_val = (
+            validated_passport_p8.passport_kind.value
+            if isinstance(validated_passport_p8.passport_kind, PassportKind)
+            else str(validated_passport_p8.passport_kind).strip().upper()
+        )
+        is_evolved_passport = kind_val == PassportKind.EVOLVED.value
+
+    if is_evolved_passport or growth_certificate is not None or transformation_contract is not None:
+        from arkhe_runtime.model_foundry_growth import (
+            verify_growth_artifacts_against_passport_and_manifest,
+        )
+
+        growth_check = verify_growth_artifacts_against_passport_and_manifest(
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
+            model_passport=validated_passport_p8,
+            expected_weights_sha256=weights_hex,
+        )
+        if growth_check.blocking_reasons:
+            reasons.extend(growth_check.blocking_reasons)
+        if growth_check.inconclusive_reasons:
+            p8_inconclusive_reasons.update(growth_check.inconclusive_reasons)
+            reasons.extend(growth_check.inconclusive_reasons)
+
     if reasons:
-        only_replication_missing = set(reasons) == {"insufficient_external_replications"}
+        reason_set = set(reasons)
+        only_replication_missing = reason_set == {"insufficient_external_replications"}
+        only_p8_inconclusive = bool(p8_inconclusive_reasons) and reason_set.issubset(
+            p8_inconclusive_reasons
+        )
+        if only_replication_missing:
+            decision_status = AssuranceGateStatus.NOT_DEMONSTRATED
+        elif only_p8_inconclusive:
+            decision_status = AssuranceGateStatus.INCONCLUSIVE
+        else:
+            decision_status = AssuranceGateStatus.FAILED
         return _make_decision(
             eligible=False,
-            status=(
-                AssuranceGateStatus.NOT_DEMONSTRATED
-                if only_replication_missing
-                else AssuranceGateStatus.FAILED
-            ),
+            status=decision_status,
             bundle_digest=bundle_digest,
             weights_hex=weights_hex or ("0" * 64),
             replication_count=replication_count,
@@ -7694,6 +7825,10 @@ class PretrainingPromotionGate:
         generalization_gate_report: GeneralizationGateReport | None = None,
         expected_training_data_provenance_digest: str | None = None,
         expected_versioned_data_card_digest: str | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -7724,6 +7859,10 @@ class PretrainingPromotionGate:
             generalization_gate_report=generalization_gate_report,
             expected_training_data_provenance_digest=expected_training_data_provenance_digest,
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
+            model_passport=model_passport,
+            vector_v_evaluation=vector_v_evaluation,
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
             now=now,
         )
 
@@ -7754,6 +7893,10 @@ class PretrainingPromotionGate:
         generalization_gate_report: GeneralizationGateReport | None = None,
         expected_training_data_provenance_digest: str | None = None,
         expected_versioned_data_card_digest: str | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -7781,6 +7924,10 @@ class PretrainingPromotionGate:
             generalization_gate_report=generalization_gate_report,
             expected_training_data_provenance_digest=expected_training_data_provenance_digest,
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
+            model_passport=model_passport,
+            vector_v_evaluation=vector_v_evaluation,
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
             now=now,
         )
         if not decision.eligible:
@@ -7822,6 +7969,10 @@ class PretrainingPromotionGate:
         generalization_gate_report: GeneralizationGateReport | None = None,
         expected_training_data_provenance_digest: str | None = None,
         expected_versioned_data_card_digest: str | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -7850,6 +8001,10 @@ class PretrainingPromotionGate:
             generalization_gate_report=generalization_gate_report,
             expected_training_data_provenance_digest=expected_training_data_provenance_digest,
             expected_versioned_data_card_digest=expected_versioned_data_card_digest,
+            model_passport=model_passport,
+            vector_v_evaluation=vector_v_evaluation,
+            growth_certificate=growth_certificate,
+            transformation_contract=transformation_contract,
             now=now,
         )
 
@@ -7869,6 +8024,10 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_generalization_hypothesis_digest: str | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Avalia em modo fail-closed um `FineTuningPromotionBundle` (SFT/QLoRA/DPO)."""
@@ -7887,6 +8046,10 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
+            generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
 
@@ -7906,6 +8069,10 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_generalization_hypothesis_digest: str | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Exige aprovação fail-closed do `FineTuningPromotionBundle` ou levanta `PretrainingPromotionError`."""
@@ -7923,6 +8090,10 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
+            generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
         if not decision.eligible:
@@ -8134,6 +8305,9 @@ class FineTuningPromotionBundle:
         uses_external_tools: bool = False,
         uses_external_memory: bool = False,
         arch_g1_digest: str | None = None,
+        permutation_composition_status: str | None = None,
+        permutation_composition_digest: str | None = None,
+        negative_boundary_digest: str | None = None,
         generalization_hypothesis_digest: str | None = None,
         generalization_gate_passed: bool | None = None,
         training_data_provenance_digest: str | None = None,
@@ -8181,13 +8355,13 @@ class FineTuningPromotionBundle:
             algorithm_id=canonical.get("algorithm_id"),
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
-            s5_permutation_verdict=self.s5_permutation_verdict,
-            out_of_class_declared=bool(self.out_of_class_declared),
-            negative_boundary_cases=tuple(self.negative_boundary_cases),
             expressivity_class=resolved_expressivity,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             arch_g1_digest=arch_g1_digest,
+            permutation_composition_status=permutation_composition_status,
+            permutation_composition_digest=permutation_composition_digest,
+            negative_boundary_digest=negative_boundary_digest,
             generalization_hypothesis_digest=resolved_gen_digest,
             generalization_gate_passed=resolved_gen_passed,
             training_data_provenance_digest=resolved_prov_digest,
@@ -8212,6 +8386,10 @@ def verify_finetuning_promotion_eligibility(
     expected_algorithm_id: str | None = None,
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
+    expected_generalization_hypothesis_digest: str | None = None,
+    generalization_gate_report: GeneralizationGateReport | None = None,
+    expected_training_data_provenance_digest: str | None = None,
+    expected_versioned_data_card_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção de adaptador SFT/QLoRA/DPO."""
@@ -8314,6 +8492,68 @@ def verify_finetuning_promotion_eligibility(
         )
     )
 
+    # Validação GEN-G1..G3: hipótese de generalização pré-registrada e aprovação do gate.
+    gen_hyp_digest = _normalize_sha256_hex(bundle.generalization_hypothesis_digest)
+    if gen_hyp_digest is None:
+        reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+    elif expected_generalization_hypothesis_digest is not None:
+        expected_gen_digest = _normalize_sha256_hex(expected_generalization_hypothesis_digest)
+        if expected_gen_digest is None or not hmac.compare_digest(
+            gen_hyp_digest, expected_gen_digest
+        ):
+            reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+
+    if bundle.generalization_gate_passed is not True:
+        reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+
+    if generalization_gate_report is not None:
+        if not isinstance(generalization_gate_report, GeneralizationGateReport):
+            reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+        else:
+            if (
+                not generalization_gate_report.gen_g1_hypothesis_preregistered
+                or generalization_gate_report.hypothesis_digest is None
+            ):
+                reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+            else:
+                report_gen_digest = _normalize_sha256_hex(
+                    generalization_gate_report.hypothesis_digest
+                )
+                if report_gen_digest is None:
+                    reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+                elif gen_hyp_digest is not None and not hmac.compare_digest(
+                    report_gen_digest, gen_hyp_digest
+                ):
+                    reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+            if (
+                not generalization_gate_report.promotion_allowed
+                or not generalization_gate_report.gen_g2_grokking_verified
+                or not generalization_gate_report.gen_g3_ood_evidence_compliant
+            ):
+                reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+                reasons.extend(generalization_gate_report.reasons)
+
+    # Validação DATA-G1..G3 (EU AI Act Art. 53): digests canônicos de proveniência GPAI e VersionedDataCard.
+    prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
+    if prov_digest is None:
+        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+    elif expected_training_data_provenance_digest is not None:
+        expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
+        if expected_prov_digest is None or not hmac.compare_digest(
+            prov_digest, expected_prov_digest
+        ):
+            reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if card_digest is None:
+        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+    elif expected_versioned_data_card_digest is not None:
+        expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
+        if expected_card_digest is None or not hmac.compare_digest(
+            card_digest, expected_card_digest
+        ):
+            reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
+
     if (
         isinstance(bundle.external_replication_count, bool)
         or not isinstance(bundle.external_replication_count, int)
@@ -8395,9 +8635,14 @@ def verify_finetuning_promotion_eligibility(
             reasons.append("invalid_f1_finetune_dataset_manifest")
         else:
             try:
+                manifest_canonical = f1_finetune_dataset_manifest.to_canonical_dict()
                 manifest_digest = f1_finetune_dataset_manifest.canonical_digest()
             except ExperimentContractError as exc:
                 reasons.append(exc.reason or "invalid_f1_finetune_dataset_manifest")
+                if exc.reason == "missing_training_data_provenance":
+                    reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                elif exc.reason == "missing_versioned_data_card":
+                    reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
             else:
                 if f1_dataset_digest is None or not hmac.compare_digest(
                     manifest_digest, f1_dataset_digest
@@ -8412,6 +8657,37 @@ def verify_finetuning_promotion_eligibility(
                     reasons.append("tokenizer_digest_mismatch")
                 if f1_finetune_dataset_manifest.method != bundle.method:
                     reasons.append("finetuning_method_mismatch")
+                if f1_finetune_dataset_manifest.generalization_hypothesis is None:
+                    reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+                else:
+                    try:
+                        f1_finetune_dataset_manifest.generalization_hypothesis.validate()
+                        f1_hyp_digest = f1_finetune_dataset_manifest.generalization_hypothesis.canonical_digest()
+                    except ExperimentContractError as exc:
+                        reasons.append(exc.reason or REASON_GENERALIZATION_GATE_REJECTED)
+                    else:
+                        if gen_hyp_digest is not None and not hmac.compare_digest(
+                            f1_hyp_digest, gen_hyp_digest
+                        ):
+                            reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+                manifest_prov_digest = _normalize_sha256_hex(
+                    manifest_canonical.get("training_data_provenance_digest")
+                )
+                manifest_card_digest = _normalize_sha256_hex(
+                    manifest_canonical.get("versioned_data_card_digest")
+                )
+                if (
+                    prov_digest is not None
+                    and manifest_prov_digest is not None
+                    and not hmac.compare_digest(prov_digest, manifest_prov_digest)
+                ):
+                    reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+                if (
+                    card_digest is not None
+                    and manifest_card_digest is not None
+                    and not hmac.compare_digest(card_digest, manifest_card_digest)
+                ):
+                    reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
 
     if adapter_artifact is not None:
         if not isinstance(adapter_artifact, FineTuningAdapterArtifact):

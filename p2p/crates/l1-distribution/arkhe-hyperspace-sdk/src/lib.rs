@@ -6,5 +6,6 @@ pub use consensus::{
     WaveCertificate, DAG_BLOCK_PQC_OVERHEAD_BYTES, MAX_DAG_BLOCK_GOSSIP_BYTES,
 };
 pub use payment::{
-    ChannelError, EvmBinding, EvmSettlementEnvelope, PaymentChannel, StreamingSettlement,
+    compute_evm_channel_id, compute_sender_pubkey_hash, ChannelError, EvmBinding, PaymentChannel,
+    StreamingSettlement,
 };

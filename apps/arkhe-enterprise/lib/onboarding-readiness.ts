@@ -1,4 +1,8 @@
-import type { EnterpriseState } from '../../arkhe-intra/lib/enterprise-types';
+import type {
+  EnterpriseState,
+  OnboardingReadiness as ServerOnboardingReadiness,
+  Sector,
+} from '../../arkhe-intra/lib/enterprise-types';
 
 export type OnboardingReadinessInput = Pick<
   EnterpriseState,
@@ -25,8 +29,10 @@ export type OnboardingReadiness = {
   summary: string;
 };
 
+export type Step5CommitReadinessSource = OnboardingReadiness | ServerOnboardingReadiness;
+
 export type Step5CommitInput = {
-  readiness: OnboardingReadiness;
+  readiness: Step5CommitReadinessSource;
   representationId: string;
   confirmed: boolean;
   previewExpired: boolean;
@@ -35,7 +41,40 @@ export type Step5CommitInput = {
 export type Step5CommitReadiness = {
   canCommit: boolean;
   pending: string[];
+  blockers: string[];
 };
+
+export type OnboardingSearchableSector = Pick<Sector, 'id' | 'name' | 'retention'>;
+
+function normalizeSectorSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function filterOnboardingSectors<T extends OnboardingSearchableSector>(
+  sectors: readonly T[],
+  query: string,
+): T[] {
+  const normalizedQuery = normalizeSectorSearchText(query);
+  if (!normalizedQuery) return [...sectors];
+
+  return sectors.filter(sector =>
+    [sector.name, sector.retention, sector.id].some(
+      field =>
+        typeof field === 'string' &&
+        normalizeSectorSearchText(field).includes(normalizedQuery),
+    ),
+  );
+}
+
+function isServerOnboardingReadiness(
+  readiness: Step5CommitReadinessSource,
+): readiness is ServerOnboardingReadiness {
+  return 'canCommit' in readiness;
+}
 
 export function evaluateOnboardingReadiness(
   input: OnboardingReadinessInput,
@@ -94,9 +133,19 @@ export function evaluateOnboardingReadiness(
 export function evaluateStep5CommitReadiness(
   input: Step5CommitInput,
 ): Step5CommitReadiness {
-  const pending: string[] = input.readiness.missingServices.map(item => item.message);
+  const serverReady = isServerOnboardingReadiness(input.readiness)
+    ? Boolean(input.readiness.canCommit)
+    : Boolean(input.readiness.ready);
 
-  if (input.readiness.missingServices.length === 0 && !input.readiness.powersVerified) {
+  const pending: string[] = isServerOnboardingReadiness(input.readiness)
+    ? input.readiness.blockers.map(item => item.detail || item.title)
+    : input.readiness.missingServices.map(item => item.message);
+
+  if (isServerOnboardingReadiness(input.readiness)) {
+    if (!serverReady && pending.length === 0) {
+      pending.push('Pré-requisitos obrigatórios do servidor ainda não estão configurados.');
+    }
+  } else if (input.readiness.missingServices.length === 0 && !input.readiness.powersVerified) {
     pending.push('Verificação de poderes ICP-Brasil indisponível no servidor.');
   }
 
@@ -113,10 +162,10 @@ export function evaluateStep5CommitReadiness(
   }
 
   const canCommit =
-    input.readiness.ready &&
+    serverReady &&
     Boolean(input.representationId.trim()) &&
     input.confirmed &&
     !input.previewExpired;
 
-  return { canCommit, pending };
+  return { canCommit, pending, blockers: pending };
 }

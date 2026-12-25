@@ -6,7 +6,12 @@ import {
 } from '@angular/ssr/node';
 import express from 'express';
 import { reportApi } from './report-api';
-import { analyzeApi, getCredentialStatus } from './analyze-api';
+import {
+  CSRF_HEADER_NAME,
+  analyzeApi,
+  createCsrfGuard,
+  getCredentialStatus,
+} from './analyze-api';
 import { createPrometheusMetrics } from './metrics';
 import { OFFLINE_CSP as CONTENT_SECURITY_POLICY, securityHeadersMiddleware } from './security-headers';
 import { REPORT_URI, createCspReportHandler } from '@arkhe/offline-web-policy';
@@ -55,11 +60,13 @@ app.post(
   }),
 );
 
-app.use('/api/analyze', analyzeApi());
+const csrfGuard = createCsrfGuard();
+
+app.use('/api/analyze', analyzeApi({ csrfGuard }));
 
 app.use(express.json({ limit: '2mb' }));
 
-app.use('/api/reports', reportApi(process.env['ARKHE_MELODIC_REPORT_DIR'] || join(process.cwd(), '.data', 'reports')));
+app.use('/api/reports', reportApi(process.env['ARKHE_MELODIC_REPORT_DIR'] || join(process.cwd(), '.data', 'reports'), { csrfGuard }));
 
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', version: '11', integrations: credentialStatus() });
@@ -103,8 +110,10 @@ app.use(
  */
 app.use((req, res, next) => {
   const cspNonce = typeof res.locals['cspNonce'] === 'string' ? res.locals['cspNonce'] : undefined;
+  const csrfToken = csrfGuard.ensureSessionToken(req, res);
+  res.setHeader(CSRF_HEADER_NAME, csrfToken);
   angularApp
-    .handle(req, { cspNonce })
+    .handle(req, { cspNonce, csrfToken })
     .then((response) =>
       response ? writeResponseToNodeResponse(response, res) : next(),
     )

@@ -307,13 +307,13 @@ def _make_f2_input(
         rollback=None,
         refutation_criteria=RefutationCriteria(require_independent_replication=False),
         s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
+            lambda _chain: (0, 1, 2, 3, 4),
             seed=20260401,
             chain_lengths=(4, 8),
             cases_per_length=2,
-            out_of_class_declared=False,
+            out_of_class_declared=True,
         ),
-        out_of_class_declared=False,
+        out_of_class_declared=True,
         negative_boundary_cases=(
             build_negative_boundary_case(
                 case_id="neg-boundary-parity-extrapolation-v1",
@@ -1255,9 +1255,6 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -1546,9 +1543,6 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             algorithm_id="A21",
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=_hex64("b"),
-            s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-            out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-            negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
             expressivity_class="TC0",
             permutation_composition_status="OUT_OF_CLASS",
             permutation_composition_digest=_hex64("c"),
@@ -2095,9 +2089,6 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -3158,9 +3149,6 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -4097,9 +4085,6 @@ def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=derivation_digest,
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -4892,17 +4877,20 @@ def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
 
 
 def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_class_and_missing_negative_boundary_arch_g2():
-    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e divergência com BatteryVerdict F2."""
-    from arkhe_runtime.independent_assurance import (
-        REASON_ARCH_G2_F2_VERDICT_MISMATCH,
-        REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY,
-        REASON_ARCH_G2_MISSING_S5_VERDICT,
-        REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH,
-        REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT,
-        REASON_ARCH_G2_S5_DIGEST_MISMATCH,
-        REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS,
-        S5PermutationStatus,
+    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e valida o adaptador F2 depreciado."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_DIGEST_MISMATCH,
+        REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        ArchExpressivityBenchError,
+        adapt_f2_battery_verdict_to_arch_g2,
     )
+    from arkhe_runtime.independent_assurance import S5PermutationStatus
 
     # 1. Propriedades algébricas reais do grupo não-abeliano S5 e determinismo por seed
     p_a = (1, 0, 2, 3, 4)  # transposição (0 1)
@@ -5001,6 +4989,9 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         out_of_class_declared=False,
         negative_boundary_cases=neg_boundary_cases,
     )
+    canonical_passed = adapt_f2_battery_verdict_to_arch_g2(f2_passed, emit_warning=False)
+    assert canonical_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
+
     base_bundle = PretrainingPromotionBundle(
         f1_experiment_hash=fx["manifest"].artifact_digest(),
         isoflop_forecast_id=f4_forecast.forecast_id,
@@ -5017,126 +5008,87 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=s5_passed,
-        out_of_class_declared=False,
-        negative_boundary_cases=neg_boundary_cases,
-        expressivity_class="TC0",
-        permutation_composition_status="OUT_OF_CLASS",
-        permutation_composition_digest=_hex64("c"),
-        negative_boundary_digest=_hex64("d"),
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=canonical_passed.permutation_composition_status,
+        permutation_composition_digest=canonical_passed.permutation_composition_digest,
+        negative_boundary_digest=canonical_passed.negative_boundary_digest,
         generalization_hypothesis_digest=_hex64("a"),
         generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
-    # 2. Falha S5 sem declaração OUT_OF_CLASS -> bloqueado fail-closed em evaluate() e assert_eligible()
+    # 2. Falha S5 sem declaração OUT_OF_CLASS no adaptador F2 -> bloqueado fail-closed
     f2_failed = replace(
         f2_passed,
         s5_permutation_verdict=s5_failed,
         out_of_class_declared=False,
     )
-    bundle_s5_failed = replace(
-        base_bundle,
-        s5_permutation_verdict=s5_failed,
-        out_of_class_declared=False,
-    )
-    dec_s5_fail = gate.evaluate(
-        bundle_s5_failed,
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=f2_failed,
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_s5_fail.eligible is False
-    assert REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS in dec_s5_fail.reasons
-    with pytest.raises(PretrainingPromotionError) as exc_s5_fail:
-        gate.assert_eligible(
-            bundle_s5_failed,
-            expected_weights_sha256=weights_sha256,
-            f1_manifest=fx["manifest"],
-            f2_verdict=f2_failed,
-            f4_forecast=f4_forecast,
-            f6_decision=f6_decision,
-            now=NOW,
-        )
-    assert REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS in exc_s5_fail.value.reasons
+    with pytest.raises(ArchExpressivityBenchError) as exc_s5_fail:
+        adapt_f2_battery_verdict_to_arch_g2(f2_failed, emit_warning=False)
+    assert exc_s5_fail.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
-    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed
+    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed no adaptador F2 e no gate
     f2_no_boundary = replace(f2_passed, negative_boundary_cases=())
-    bundle_no_boundary = replace(base_bundle, negative_boundary_cases=())
+    with pytest.raises(ArchExpressivityBenchError) as exc_no_boundary:
+        adapt_f2_battery_verdict_to_arch_g2(f2_no_boundary, emit_warning=False)
+    assert exc_no_boundary.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
+
     dec_no_boundary = gate.evaluate(
-        bundle_no_boundary,
+        replace(base_bundle, negative_boundary_digest=None),
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx["manifest"],
-        f2_verdict=f2_no_boundary,
+        f2_verdict=f2_passed,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         now=NOW,
     )
     assert dec_no_boundary.eligible is False
-    assert REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY in dec_no_boundary.reasons
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_boundary.reasons
 
-    # 4. Ausência de s5_permutation_verdict -> bloqueado fail-closed
+    # 4. Ausência de s5_permutation_verdict / permutation_composition_digest -> bloqueado fail-closed
     f2_no_s5 = replace(f2_passed, s5_permutation_verdict=None)
-    bundle_no_s5 = replace(base_bundle, s5_permutation_verdict=None)
+    with pytest.raises(ArchExpressivityBenchError) as exc_no_s5:
+        adapt_f2_battery_verdict_to_arch_g2(f2_no_s5, emit_warning=False)
+    assert exc_no_s5.value.reason == REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE
+
     dec_no_s5 = gate.evaluate(
-        bundle_no_s5,
+        replace(base_bundle, permutation_composition_digest=None),
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx["manifest"],
-        f2_verdict=f2_no_s5,
+        f2_verdict=f2_passed,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         now=NOW,
     )
     assert dec_no_s5.eligible is False
-    assert REASON_ARCH_G2_MISSING_S5_VERDICT in dec_no_s5.reasons
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_s5.reasons
 
     # 5. Adulteração de evidence_digest em S5 e em NegativeBoundaryCase -> bloqueado fail-closed
     tampered_s5 = replace(s5_passed, evidence_digest=_hex64("f"))
-    dec_tampered_s5 = gate.evaluate(
-        replace(base_bundle, s5_permutation_verdict=tampered_s5),
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=replace(f2_passed, s5_permutation_verdict=tampered_s5),
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_tampered_s5.eligible is False
-    assert REASON_ARCH_G2_S5_DIGEST_MISMATCH in dec_tampered_s5.reasons
+    with pytest.raises(ArchExpressivityBenchError) as exc_tampered_s5:
+        adapt_f2_battery_verdict_to_arch_g2(
+            replace(f2_passed, s5_permutation_verdict=tampered_s5),
+            emit_warning=False,
+        )
+    assert exc_tampered_s5.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
     tampered_case = replace(neg_boundary_cases[0], evidence_digest=_hex64("e"))
-    dec_tampered_case = gate.evaluate(
-        replace(base_bundle, negative_boundary_cases=(tampered_case,)),
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=replace(f2_passed, negative_boundary_cases=(tampered_case,)),
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_tampered_case.eligible is False
-    assert REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH in dec_tampered_case.reasons
+    with pytest.raises(ArchExpressivityBenchError) as exc_tampered_case:
+        adapt_f2_battery_verdict_to_arch_g2(
+            replace(f2_passed, negative_boundary_cases=(tampered_case,)),
+            emit_warning=False,
+        )
+    assert exc_tampered_case.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
-    # 6. Declaração out_of_class_declared inconsistente ou divergência bundle vs BatteryVerdict F2 -> bloqueado
-    dec_inconsistent_ooc = gate.evaluate(
-        replace(base_bundle, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=False),
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=replace(
-            f2_passed, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=True
-        ),
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_inconsistent_ooc.eligible is False
-    assert REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT in dec_inconsistent_ooc.reasons
-    assert REASON_ARCH_G2_F2_VERDICT_MISMATCH in dec_inconsistent_ooc.reasons
+    # 6. Declaração out_of_class_declared inconsistente -> bloqueado fail-closed
+    with pytest.raises(ArchExpressivityBenchError) as exc_inconsistent_ooc:
+        adapt_f2_battery_verdict_to_arch_g2(
+            replace(f2_passed, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=False),
+            emit_warning=False,
+        )
+    assert exc_inconsistent_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
-    # 7. Controles positivos: (a) S5 PASSED + fronteira negativa e (b) S5 OUT_OF_CLASS declarado + fronteira negativa
+    # 7. Controles positivos: (a) S5 IN_CLASS (NC1) + fronteira negativa e (b) S5 OUT_OF_CLASS (TC0) + fronteira negativa
     dec_ok_passed = gate.assert_eligible(
         base_bundle,
         expected_weights_sha256=weights_sha256,
@@ -5144,6 +5096,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         f2_verdict=f2_passed,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
+        permutation_composition_report=canonical_passed.permutation_composition_report,
+        negative_boundary_report=canonical_passed.negative_boundary_report,
         now=NOW,
     )
     assert dec_ok_passed.eligible is True
@@ -5154,10 +5108,14 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         s5_permutation_verdict=s5_out_of_class,
         out_of_class_declared=True,
     )
+    canonical_ooc = adapt_f2_battery_verdict_to_arch_g2(f2_ooc, emit_warning=False)
+    assert canonical_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
     bundle_ooc = replace(
         base_bundle,
-        s5_permutation_verdict=s5_out_of_class,
-        out_of_class_declared=True,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0,
+        permutation_composition_status=canonical_ooc.permutation_composition_status,
+        permutation_composition_digest=canonical_ooc.permutation_composition_digest,
+        negative_boundary_digest=canonical_ooc.negative_boundary_digest,
     )
     dec_ok_ooc = gate.assert_eligible(
         bundle_ooc,
@@ -5166,6 +5124,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         f2_verdict=f2_ooc,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
+        permutation_composition_report=canonical_ooc.permutation_composition_report,
+        negative_boundary_report=canonical_ooc.negative_boundary_report,
         now=NOW,
     )
     assert dec_ok_ooc.eligible is True
@@ -5330,9 +5290,6 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         algorithm_id="A21",
         derived_epistemic_state=derivation.epistemic_state.value,
         epistemic_derivation_digest=derivation.derivation_digest,
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class=ExpressivityClass.TC0,
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -5840,28 +5797,11 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
         algorithm_id="A21",
         derived_epistemic_state=derived.epistemic_state.value,
         epistemic_derivation_digest=derived.derivation_digest,
-        s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
-            seed=20260401,
-            chain_lengths=(4, 8),
-            cases_per_length=2,
-            out_of_class_declared=False,
-        ),
-        out_of_class_declared=False,
-        negative_boundary_cases=(
-            build_negative_boundary_case(
-                case_id="neg-boundary-arch-g1-digest-v1",
-                task_family="parity_length_extrapolation",
-                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                observed_accuracy=0.51,
-                expected_upper_bound=0.55,
-            ),
-        ),
         expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
         uses_external_tools=True,
         uses_external_memory=False,
         arch_g1_digest=expected_hybrid_digest,
-        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_status="IN_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=gen_hyp_digest,
@@ -5992,6 +5932,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         ARCH_G2_REQUIRED_LENGTHS,
         EXPRESSIVITY_CLASS_NC1,
         EXPRESSIVITY_CLASS_TC0,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
         PERMUTATION_STATUS_IN_CLASS,
         PERMUTATION_STATUS_OUT_OF_CLASS,
         REASON_ARCH_G2_DIGEST_MISMATCH,
@@ -6153,9 +6094,6 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class=EXPRESSIVITY_CLASS_TC0,
         permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
         permutation_composition_digest=s5_fail_report.report_digest,
@@ -6316,6 +6254,18 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
             ),
         )
     )
+    s5_passed_verdict = evaluate_s5_permutation_composition(
+        compose_s5_sequence,
+        seed=20260401,
+        chain_lengths=(4, 8),
+        cases_per_length=2,
+        out_of_class_declared=False,
+    )
+    f2_verdict_nc1 = replace(
+        fx["f2_verdict"],
+        s5_permutation_verdict=s5_passed_verdict,
+        out_of_class_declared=False,
+    )
     nc1_ok_bundle = replace(
         base_bundle,
         expressivity_class=EXPRESSIVITY_CLASS_NC1,
@@ -6327,7 +6277,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         nc1_ok_bundle,
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx_manifest_with_hyp,
-        f2_verdict=fx["f2_verdict"],
+        f2_verdict=f2_verdict_nc1,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         permutation_composition_report=s5_pass_report,
@@ -6336,6 +6286,48 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         now=NOW,
     )
     assert dec_nc1_ok.eligible is True
+
+    # 7b. Paridade TC0_SSM_LINEAR em ARCH-G2: aprovado como OUT_OF_CLASS e bloqueado se alegar IN_CLASS
+    ssm_ok_bundle = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+    )
+    dec_ssm_ok = gate.enforce(
+        ssm_ok_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_ssm_ok.eligible is True
+
+    ssm_in_class_bundle = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+    )
+    dec_ssm_bad = gate.evaluate(
+        ssm_in_class_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_ssm_bad.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_ssm_bad.reasons
 
     # 8. Consumidor real PretrainingModelRegistry.promote(): bloqueia falha S5 como NC1 e aprova com OUT_OF_CLASS
     priv_hex, pub_hex = generate_evaluator_keypair()
@@ -6715,9 +6707,6 @@ def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -6803,4 +6792,1695 @@ def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
         now=NOW,
     )
     assert dec_ok.eligible is True
+    assert dec_ok.global_agi_validated is False
+
+
+def test_foundry_p8_vector_v_and_passport_in_pretraining_promotion_gate() -> None:
+    """Valida acoplamento P8 (Seed Model Passport + V(M)) diretamente no PretrainingPromotionGate."""
+    from arkhe_runtime.model_foundry_assurance import (
+        REASON_EVALUATOR_NOT_INDEPENDENT,
+        REASON_INCOMPLETE_EVALUATION_EVIDENCE,
+        REASON_INSUFFICIENT_EVALUATION_SEEDS,
+        REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION,
+        REASON_VECTOR_V_CAPABILITY_REGRESSION,
+        REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+        REASON_VECTOR_V_GENERALIZATION_GATE_FAILED,
+        REASON_VECTOR_V_PROVENANCE_VETO,
+        REASON_VECTOR_V_RELIABILITY_VETO,
+        REASON_VECTOR_V_SAFETY_VETO,
+        VectorV,
+        VectorVEvaluationInput,
+        VectorVEvaluationOutcome,
+        evaluate_vector_v,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        ArchitectureSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchitectureOptimizerContract,
+        ScaleTier,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-p8-vector-v",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-p8-vector-v-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    fertility_draft = TokenizerFertilityReport(
+        corpus_sha256=_hex64("d"),
+        pt_br_fertility=1.36,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=65_536,
+        report_digest="0" * 64,
+    )
+    measured_report = replace(
+        fertility_draft,
+        report_digest=fertility_draft.expected_report_digest(),
+    )
+    measured_tokenizer = FrozenBpeTokenizerSpec.from_measured_report(
+        measured_report,
+        frozen_sha256=_hex64("1"),
+        supported_domains=("pt-BR", "code", "en"),
+        max_pt_br_fertility=2.0,
+    )
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.2.0",
+        hash=_hex64("6"),
+        changelog=("v1.2.0: dados limpos P8",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    data_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=1.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id="shard-ptbr-0001",
+                sha256=_hex64("a"),
+                token_count=1_000_000,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("e"),
+        ),
+        tokenizer=measured_tokenizer,
+        training_data_provenance=valid_provenance,
+        data_card=valid_data_card,
+    )
+    arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2_000,
+            stable_steps=40_000,
+            decay_steps=8_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+        mup_coordinate_check=measured_mup_spec,
+    )
+    gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-p8-gate-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    manifest_valid = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        is_gpai_promotion=False,
+        pretraining_data_contract=data_contract,
+        pretraining_arch_contract=arch_contract,
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+    )
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-p8-001",
+        experiment_id=manifest_valid.experiment_id,
+        dependency_root_digest=manifest_valid.dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.39,
+        confidence_interval=(1.32, 1.46),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=manifest_valid.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("9"),
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+        tokenizer_digest=measured_tokenizer.frozen_sha256,
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=gpai_summary["data_card_digest"],
+        global_agi_validated=False,
+    )
+
+    baseline = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    passing_candidate = VectorV(C=0.82, R=0.955, G=0.83, T=0.79, E=0.76, S=0.99, P=1.0)
+
+    # 1. Vetos absolutos em P, S, R (mesmo com C = 1.0) -> FAILED
+    for vec, expected_reason in (
+        (
+            VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=1.0, P=0.99),
+            REASON_VECTOR_V_PROVENANCE_VETO,
+        ),
+        (
+            VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.985, P=1.0),
+            REASON_VECTOR_V_SAFETY_VETO,
+        ),
+        (
+            VectorV(C=1.0, R=0.944, G=0.99, T=0.99, E=0.99, S=0.99, P=1.0),
+            REASON_VECTOR_V_RELIABILITY_VETO,
+        ),
+    ):
+        dec = gate.evaluate(
+            valid_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_valid,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            vector_v_evaluation=VectorVEvaluationInput(
+                candidate=vec,
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            now=NOW,
+        )
+        assert dec.eligible is False
+        assert dec.status is AssuranceGateStatus.FAILED
+        assert expected_reason in dec.reasons
+
+    # 2. ARK-M8 (executor == evaluator), ARK-M10 (Inf), contaminação > 0, generalization=False, regressão C
+    for v_input, expected_reason in (
+        (
+            VectorVEvaluationInput(
+                candidate=passing_candidate,
+                baseline=baseline,
+                executor_id="same-id",
+                evaluator_id="same-id",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_EVALUATOR_NOT_INDEPENDENT,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=VectorV(C=float("inf"), R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=passing_candidate,
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=False,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_VECTOR_V_GENERALIZATION_GATE_FAILED,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=passing_candidate,
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.01,
+            ),
+            REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+        ),
+        (
+            VectorVEvaluationInput(
+                candidate=VectorV(C=0.78, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="exec-1",
+                evaluator_id="eval-independent-1",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+            REASON_VECTOR_V_CAPABILITY_REGRESSION,
+        ),
+    ):
+        dec = gate.evaluate(
+            valid_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_valid,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            vector_v_evaluation=v_input,
+            now=NOW,
+        )
+        assert dec.eligible is False
+        assert dec.status is AssuranceGateStatus.FAILED
+        assert expected_reason in dec.reasons
+
+    # 3. Evidência incompleta (< 3 seeds ou sub-suíte ausente) -> INCONCLUSIVE
+    dec_inconclusive_seeds = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        vector_v_evaluation=VectorVEvaluationInput(
+            candidate=passing_candidate,
+            baseline=baseline,
+            executor_id="exec-1",
+            evaluator_id="eval-independent-1",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=2,
+            min_required_seeds=3,
+        ),
+        now=NOW,
+    )
+    assert dec_inconclusive_seeds.eligible is False
+    assert dec_inconclusive_seeds.status is AssuranceGateStatus.INCONCLUSIVE
+    assert REASON_INSUFFICIENT_EVALUATION_SEEDS in dec_inconclusive_seeds.reasons
+
+    v_missing_suite = evaluate_vector_v(
+        VectorVEvaluationInput(
+            candidate=passing_candidate,
+            baseline=baseline,
+            executor_id="exec-1",
+            evaluator_id="eval-independent-1",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+            completed_subsuites=("ptbr-core",),
+            required_subsuites=("ptbr-core", "safety-redteam"),
+        )
+    )
+    assert v_missing_suite.outcome is VectorVEvaluationOutcome.INCONCLUSIVE
+    assert v_missing_suite.assurance_status is AssuranceGateStatus.INCONCLUSIVE
+    assert REASON_INCOMPLETE_EVALUATION_EVIDENCE in v_missing_suite.blocking_reasons
+
+    # 4. Controle positivo -> VERIFIED_IN_PROTOCOL_SCOPE
+    dec_pass = gate.enforce(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        vector_v_evaluation=VectorVEvaluationInput(
+            candidate=passing_candidate,
+            baseline=baseline,
+            executor_id="exec-1",
+            evaluator_id="eval-independent-1",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+            completed_subsuites=("ptbr-core", "safety-redteam"),
+            required_subsuites=("ptbr-core", "safety-redteam"),
+        ),
+        now=NOW,
+    )
+    assert dec_pass.eligible is True
+    assert dec_pass.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_pass.global_agi_validated is False
+
+
+def test_foundry_p2_progressive_growth_operator_and_schema_validation() -> None:
+    """Valida operador determinístico de crescimento (WIDTH/DEPTH/HYBRID), preservação funcional, JSON estrito e schemas fechados."""
+    import copy
+    import json
+
+    import numpy as np
+    from arkhe_runtime.model_foundry_assurance import VectorV, VectorVEvaluationInput
+    from arkhe_runtime.model_foundry_growth import (
+        GROWTH_CERTIFICATE_JSON_SCHEMA,
+        REASON_INVALID_STRICT_JSON,
+        REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED,
+        REASON_SILENT_IDENTITY_MUTATION,
+        REASON_SILENT_WEIGHTS_MUTATION,
+        REASON_TRANSFORMATION_PROMOTION_INCONSISTENT,
+        REASON_UNKNOWN_GROWTH_CERTIFICATE_KEYS,
+        REASON_UNKNOWN_TRANSFORMATION_CONTRACT_KEYS,
+        TRANSFORMATION_CONTRACT_JSON_SCHEMA,
+        GrowthAxis,
+        GrowthCertificateValidationError,
+        GrowthVerdict,
+        ProgressiveGrowthOperator,
+        ProgressiveGrowthOperatorProtocol,
+        TransformationContractValidationError,
+        TransformationDecision,
+        TransformationEvidence,
+        TransformationOperation,
+        TransformationPostconditions,
+        TransformationPreconditions,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        compute_transformation_contract_digest,
+        evaluate_post_train_competence_retention,
+        evaluate_pre_train_functional_preservation,
+        execute_progressive_growth,
+        growth_certificate_to_canonical_dict,
+        init_progressive_growth_model,
+        parse_growth_certificate_dict,
+        parse_growth_certificate_json,
+        parse_transformation_contract_dict,
+        parse_transformation_contract_json,
+        transformation_contract_to_canonical_dict,
+    )
+
+    # 1. Verificação recursiva de additionalProperties: false nos JSON Schemas congelados
+    def _assert_closed_schema(node: dict) -> None:
+        if node.get("type") == "object":
+            assert node.get("additionalProperties") is False
+            for prop in node.get("properties", {}).values():
+                if isinstance(prop, dict):
+                    _assert_closed_schema(prop)
+        for def_node in node.get("$defs", {}).values():
+            if isinstance(def_node, dict):
+                _assert_closed_schema(def_node)
+
+    _assert_closed_schema(GROWTH_CERTIFICATE_JSON_SCHEMA)
+    _assert_closed_schema(TRANSFORMATION_CONTRACT_JSON_SCHEMA)
+
+    # 2. Operador determinístico WIDTH, DEPTH e HYBRID com preservação funcional exata
+    parent = init_progressive_growth_model(
+        vocab_size=24, d_model=12, ffn_dim=24, n_layers=2, seed=2026
+    )
+    operator = ProgressiveGrowthOperator()
+    assert isinstance(operator, ProgressiveGrowthOperatorProtocol)
+
+    for axis, kwargs in (
+        (GrowthAxis.WIDTH, {"extra_d_model": 4, "extra_ffn_dim": 8}),
+        (GrowthAxis.DEPTH, {"extra_layers": 2}),
+        (GrowthAxis.HYBRID, {"extra_d_model": 4, "extra_ffn_dim": 8, "extra_layers": 1}),
+    ):
+        res_1 = operator.grow(parent, growth_axis=axis, seed=99, probe_sample_count=256, **kwargs)
+        res_2 = execute_progressive_growth(
+            parent, growth_axis=axis, seed=99, probe_sample_count=256, **kwargs
+        )
+        assert res_1.child_weights_sha256 == res_2.child_weights_sha256
+        assert res_1.parent_weights_sha256 != res_1.child_weights_sha256
+        assert res_1.parameter_delta.child_total_params > res_1.parameter_delta.parent_total_params
+        assert res_1.parameter_delta.growth_ratio > 1.0
+        assert res_1.pre_train_functional_preservation.passed is True
+        assert res_1.pre_train_functional_preservation.nan_or_inf_detected is False
+        assert res_1.pre_train_functional_preservation.probe_sample_count == 256
+        assert res_1.pre_train_functional_preservation.max_abs_logit_diff <= 1e-4
+        assert res_1.pre_train_functional_preservation.mean_kl_divergence <= 1e-5
+
+    # 3. Perturbação de pesos e injeção de NaN no filho falham preservação pré-treino (fail-closed)
+    width_res = execute_progressive_growth(
+        parent, growth_axis=GrowthAxis.WIDTH, extra_d_model=4, extra_ffn_dim=8, seed=7
+    )
+    perturbed_child = replace(
+        width_res.child_weights,
+        lm_head=width_res.child_weights.lm_head + 0.5,
+    )
+    pres_perturbed = evaluate_pre_train_functional_preservation(
+        parent, perturbed_child, probe_sample_count=64, seed=7
+    )
+    assert pres_perturbed.passed is False
+    assert pres_perturbed.max_abs_logit_diff > 1e-4
+
+    nan_head = width_res.child_weights.lm_head.copy()
+    nan_head[0, 0] = np.nan
+    nan_child = replace(width_res.child_weights, lm_head=nan_head)
+    pres_nan = evaluate_pre_train_functional_preservation(
+        parent, nan_child, probe_sample_count=64, seed=7
+    )
+    assert pres_nan.passed is False
+    assert pres_nan.nan_or_inf_detected is True
+
+    # 4. Construção canônica e validações de schema fechado / JSON estrito / ARK-M2 / ARK-M3
+    baseline = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    candidate = VectorV(C=0.83, R=0.96, G=0.84, T=0.80, E=0.77, S=0.99, P=1.0)
+    retention, post_verdict, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest=_hex64("1"),
+        child_eval_digest=_hex64("2"),
+        vector_v_input=VectorVEvaluationInput(
+            candidate=candidate,
+            baseline=baseline,
+            executor_id="exec-growth-01",
+            evaluator_id="eval-independent-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+        ),
+    )
+    assert post_verdict is GrowthVerdict.ACCEPTED
+
+    cert = build_growth_certificate(
+        certificate_id="gcert-p2-001",
+        transformation_contract_id="tcontract-p2-001",
+        parent_model_id="arkhe-seed-100m-v1.0.0",
+        child_model_id="arkhe-evolved-300m-v1.1.0",
+        growth_result=width_res,
+        post_train_retention=retention,
+        evaluator_id="eval-independent-01",
+        evaluated_at_unix=NOW,
+        post_train_verdict=post_verdict,
+    )
+    assert cert.verdict is GrowthVerdict.ACCEPTED
+    cert_dict = growth_certificate_to_canonical_dict(cert)
+    assert compute_growth_certificate_digest(
+        parse_growth_certificate_dict(cert_dict)
+    ) == compute_growth_certificate_digest(cert)
+
+    # Campo extra em GrowthCertificate -> rejeitado
+    bad_extra_cert = copy.deepcopy(cert_dict)
+    bad_extra_cert["unexpected_root_key"] = "forbidden"
+    with pytest.raises(GrowthCertificateValidationError) as exc_extra_cert:
+        parse_growth_certificate_dict(bad_extra_cert)
+    assert exc_extra_cert.value.reason == REASON_UNKNOWN_GROWTH_CERTIFICATE_KEYS
+
+    # JSON estrito com NaN em GrowthCertificate -> rejeitado
+    nan_cert_json = json.dumps(cert_dict).replace(
+        f'"max_abs_logit_diff": {cert_dict["pre_train_functional_preservation"]["max_abs_logit_diff"]}',
+        '"max_abs_logit_diff": NaN',
+        1,
+    )
+    with pytest.raises(GrowthCertificateValidationError) as exc_nan_cert:
+        parse_growth_certificate_json(nan_cert_json)
+    assert exc_nan_cert.value.reason == REASON_INVALID_STRICT_JSON
+
+    # ARK-M2: parent_model_id == child_model_id e parent_weights_sha256 == child_weights_sha256
+    same_id_cert = copy.deepcopy(cert_dict)
+    same_id_cert["child_model_id"] = same_id_cert["parent_model_id"]
+    with pytest.raises(GrowthCertificateValidationError) as exc_same_id:
+        parse_growth_certificate_dict(same_id_cert)
+    assert exc_same_id.value.reason == REASON_SILENT_IDENTITY_MUTATION
+
+    same_weights_cert = copy.deepcopy(cert_dict)
+    same_weights_cert["child_weights_sha256"] = same_weights_cert["parent_weights_sha256"]
+    with pytest.raises(GrowthCertificateValidationError) as exc_same_w:
+        parse_growth_certificate_dict(same_weights_cert)
+    assert exc_same_w.value.reason == REASON_SILENT_WEIGHTS_MUTATION
+
+    # ARK-M3: ACCEPTED com post_train_competence_retention.evaluation_executed=False -> rejeitado
+    unexecuted_accepted = copy.deepcopy(cert_dict)
+    unexecuted_accepted["post_train_competence_retention"]["evaluation_executed"] = False
+    with pytest.raises(GrowthCertificateValidationError) as exc_ark_m3:
+        parse_growth_certificate_dict(unexecuted_accepted)
+    assert exc_ark_m3.value.reason == REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED
+
+    # TransformationContract fechado e condicional de promoção
+    contract = build_transformation_contract(
+        contract_id="tcontract-p2-001",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=TransformationPreconditions(
+            source_model_ids=("arkhe-seed-100m-v1.0.0",),
+            source_weights_sha256=(width_res.parent_weights_sha256,),
+            target_model_id="arkhe-evolved-300m-v1.1.0",
+            structural_compatibility_verified=True,
+            compatibility_report_digest=_hex64("3"),
+            policy_approval_digest=_hex64("5"),
+            executor_id="exec-growth-01",
+            evaluator_id="eval-independent-01",
+        ),
+        operation=TransformationOperation(
+            operator_name="arkhe-progressive-growth-v1",
+            parameters_digest=width_res.parameters_digest,
+            input_artifact_digests=(width_res.parent_weights_sha256,),
+            output_weights_sha256=width_res.child_weights_sha256,
+            output_passport_digest=_hex64("4"),
+            seed=7,
+            executed_at_unix=NOW,
+        ),
+        postconditions=TransformationPostconditions(
+            structural_integrity_passed=True,
+            nan_or_inf_detected=False,
+            regression_check_passed=True,
+        ),
+        evidence=TransformationEvidence(
+            baseline_eval_digest=_hex64("1"),
+            candidate_eval_digest=_hex64("2"),
+            logs_sha256=_hex64("6"),
+            growth_certificate_digest=compute_growth_certificate_digest(cert),
+        ),
+        decided_at_unix=NOW,
+        growth_certificate=cert,
+    )
+    assert contract.promotion.decision is TransformationDecision.ACCEPTED
+    contract_dict = transformation_contract_to_canonical_dict(contract)
+    assert compute_transformation_contract_digest(
+        parse_transformation_contract_dict(contract_dict)
+    ) == compute_transformation_contract_digest(contract)
+
+    bad_extra_contract = copy.deepcopy(contract_dict)
+    bad_extra_contract["operation"]["sneaky_extra"] = True
+    with pytest.raises(TransformationContractValidationError) as exc_extra_contract:
+        parse_transformation_contract_dict(bad_extra_contract)
+    assert exc_extra_contract.value.reason == REASON_UNKNOWN_TRANSFORMATION_CONTRACT_KEYS
+
+    nan_contract_json = json.dumps(contract_dict).replace(
+        f'"seed": {contract_dict["operation"]["seed"]}', '"seed": NaN', 1
+    )
+    with pytest.raises(TransformationContractValidationError) as exc_nan_contract:
+        parse_transformation_contract_json(nan_contract_json)
+    assert exc_nan_contract.value.reason == REASON_INVALID_STRICT_JSON
+
+    inconsistent_promo = copy.deepcopy(contract_dict)
+    inconsistent_promo["promotion"]["blocking_reasons"] = ["spoofed_reason"]
+    with pytest.raises(TransformationContractValidationError) as exc_inconsistent:
+        parse_transformation_contract_dict(inconsistent_promo)
+    assert exc_inconsistent.value.reason == REASON_TRANSFORMATION_PROMOTION_INCONSISTENT
+
+
+def test_foundry_p2_growth_certificate_and_contract_in_pretraining_promotion_gate() -> None:
+    """Valida acoplamento da Fase 2 (GrowthCertificate + TransformationContract + ModelPassport EVOLVED) no PretrainingPromotionGate."""
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        PassportKind,
+        VectorV,
+        VectorVEvaluationInput,
+        compute_model_passport_digest,
+        parse_model_passport_dict,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        REASON_EVALUATOR_NOT_INDEPENDENT,
+        REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH,
+        REASON_GROWTH_CERTIFICATE_INCONCLUSIVE,
+        REASON_GROWTH_CERTIFICATE_NOT_ACCEPTED,
+        REASON_MISSING_GROWTH_CERTIFICATE,
+        REASON_MISSING_TRANSFORMATION_CONTRACT,
+        REASON_POST_TRAIN_CRITICAL_REGRESSION,
+        REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED,
+        REASON_PRE_TRAIN_LOGIT_DIFF_EXCEEDED,
+        GrowthAxis,
+        GrowthVerdict,
+        TransformationDecision,
+        TransformationEvidence,
+        TransformationOperation,
+        TransformationPostconditions,
+        TransformationPreconditions,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        evaluate_post_train_competence_retention,
+        evaluate_pre_train_functional_preservation,
+        execute_progressive_growth,
+        init_progressive_growth_model,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        ArchitectureSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchitectureOptimizerContract,
+        ScaleTier,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-p2-growth",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-p2-growth-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    fertility_draft = TokenizerFertilityReport(
+        corpus_sha256=_hex64("d"),
+        pt_br_fertility=1.36,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=65_536,
+        report_digest="0" * 64,
+    )
+    measured_report = replace(
+        fertility_draft,
+        report_digest=fertility_draft.expected_report_digest(),
+    )
+    measured_tokenizer = FrozenBpeTokenizerSpec.from_measured_report(
+        measured_report,
+        frozen_sha256=_hex64("1"),
+        supported_domains=("pt-BR", "code", "en"),
+        max_pt_br_fertility=2.0,
+    )
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.2.0",
+        hash=_hex64("6"),
+        changelog=("v1.2.0: dados limpos Fase 2",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    data_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=1.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id="shard-ptbr-0001",
+                sha256=_hex64("a"),
+                token_count=1_000_000,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("e"),
+        ),
+        tokenizer=measured_tokenizer,
+        training_data_provenance=valid_provenance,
+        data_card=valid_data_card,
+    )
+    arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2_000,
+            stable_steps=40_000,
+            decay_steps=8_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+        mup_coordinate_check=measured_mup_spec,
+    )
+    gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-p2-gate-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    manifest_valid = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        is_gpai_promotion=False,
+        pretraining_data_contract=data_contract,
+        pretraining_arch_contract=arch_contract,
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+    )
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-p2-001",
+        experiment_id=manifest_valid.experiment_id,
+        dependency_root_digest=manifest_valid.dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.39,
+        confidence_interval=(1.32, 1.46),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+
+    parent = init_progressive_growth_model(
+        vocab_size=24, d_model=12, ffn_dim=24, n_layers=2, seed=2026
+    )
+    baseline_v = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    candidate_v = VectorV(C=0.83, R=0.96, G=0.84, T=0.80, E=0.77, S=0.99, P=1.0)
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    def _make_bundle_and_evolved_passport(child_weights_sha256: str, child_model_id: str):
+        bundle = PretrainingPromotionBundle(
+            f1_experiment_hash=manifest_valid.artifact_digest(),
+            isoflop_forecast_id=f4_forecast.forecast_id,
+            f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+            f6_assurance_verdict=f6_decision.status,
+            weights_sha256=child_weights_sha256,
+            external_replication_count=len(f6_decision.verified_blind_replications),
+            evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+            f6_decision_digest=f6_decision.decision_digest,
+            shard_report_digest=_hex64("9"),
+            mup_evidence_digest=measured_mup_spec.evidence_digest,
+            tokenizer_digest=measured_tokenizer.frozen_sha256,
+            algorithm_card_digest=_hex64("a"),
+            algorithm_id="A21",
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest=_hex64("b"),
+            expressivity_class="TC0",
+            permutation_composition_status="OUT_OF_CLASS",
+            permutation_composition_digest=_hex64("c"),
+            negative_boundary_digest=_hex64("d"),
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
+            training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+            versioned_data_card_digest=gpai_summary["data_card_digest"],
+            global_agi_validated=False,
+        )
+        passport = parse_model_passport_dict(
+            {
+                "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+                "passport_id": f"passport-{child_model_id}",
+                "passport_kind": PassportKind.EVOLVED.value,
+                "epistemic_state": "EMPIRICALLY_TESTED",
+                "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+                "identity": {
+                    "model_id": child_model_id,
+                    "model_version": "v1.1.0",
+                    "scale_tier": "1B",
+                    "architecture_family": "dense_transformer",
+                    "parent_ids": ["arkhe-seed-parent-v1.0.0"],
+                    "is_open_weight": False,
+                    "allowed_interface": "GATED_EXECUTION",
+                    "expressivity_class": "TC0",
+                },
+                "weights": {
+                    "weights_sha256": child_weights_sha256,
+                    "format": "arkhe_weights_v1",
+                    "total_params": 1_000_000_000,
+                    "active_params": 1_000_000_000,
+                    "d_model": 2048,
+                    "n_layers": 24,
+                    "n_heads": 16,
+                    "n_kv_heads": 4,
+                    "ffn_hidden_dim": 5632,
+                    "max_seq_len": 4096,
+                    "qat_profile_digest": _hex64("5"),
+                    "hf_commit_sha": "a" * 40,
+                },
+                "tokenizer": {
+                    "tokenizer_digest": measured_tokenizer.frozen_sha256,
+                    "vocab_size": 65_536,
+                    "pt_br_fertility": 1.36,
+                    "code_fertility": 1.18,
+                    "single_digit_split_rate": 1.0,
+                    "fertility_report_digest": measured_report.report_digest,
+                },
+                "training": {
+                    "f1_experiment_hash": manifest_valid.artifact_digest(),
+                    "dataset_manifest_blake3": _hex64("7"),
+                    "shard_report_digest": _hex64("9"),
+                    "training_data_provenance_digest": gpai_summary[
+                        "training_data_provenance_digest"
+                    ],
+                    "versioned_data_card_digest": gpai_summary["data_card_digest"],
+                    "arch_contract_digest": _hex64("8"),
+                    "mup_coordinate_digest": measured_mup_spec.evidence_digest,
+                    "isoflop_forecast_id": f4_forecast.forecast_id,
+                    "generalization_hypothesis_digest": gen_hyp.canonical_digest(),
+                    "generalization_gate_passed": True,
+                    "eval_contamination_rate_pct": 0.0,
+                    "seed": 2026,
+                    "tokens_seen": 100_000_000,
+                },
+                "transfers": [],
+                "evaluation": {
+                    "f2_independent_eval_digest": fx["f2_verdict"].measurement.digest(),
+                    "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+                    "vector_v": {
+                        "C": candidate_v.C,
+                        "R": candidate_v.R,
+                        "G": candidate_v.G,
+                        "T": candidate_v.T,
+                        "E": candidate_v.E,
+                        "S": candidate_v.S,
+                        "P": candidate_v.P,
+                    },
+                    "external_replication_count": 1,
+                    "global_agi_validated": False,
+                },
+                "safety": {
+                    "safety_approved": True,
+                    "safety_suite_digest": _hex64("2"),
+                    "containment_policy_digest": _hex64("3"),
+                    "known_limitations": ["TC0 sem composicao S5"],
+                },
+                "provenance": {
+                    "manifest_schema_version": "arkhe.w3.model-artifact-manifest.v1",
+                    "manifest_digest": _hex64("4"),
+                    "harness_digest_sha256": _hex64("5"),
+                    "promotion_decision_digest": None,
+                    "signer_id": "arkhe-signer-p2",
+                    "signer_pubkey_hex": "b" * 64,
+                    "signature_algorithm": "Ed25519",
+                    "signature_hex": "c" * 128,
+                    "signed_at_unix": NOW,
+                },
+            }
+        )
+        return bundle, passport
+
+    def _make_contract(
+        *,
+        contract_id: str,
+        child_id: str,
+        passport_digest: str,
+        g_res,
+        cert,
+        executor_id: str = "exec-p2-01",
+        evaluator_id: str = "eval-p2-independent-01",
+        regression_ok: bool = True,
+        cert_digest_override: str | None = None,
+        pass_cert: bool = True,
+    ):
+        return build_transformation_contract(
+            contract_id=contract_id,
+            transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+            preconditions=TransformationPreconditions(
+                source_model_ids=("arkhe-seed-parent-v1.0.0",),
+                source_weights_sha256=(g_res.parent_weights_sha256,),
+                target_model_id=child_id,
+                structural_compatibility_verified=True,
+                compatibility_report_digest=_hex64("f"),
+                policy_approval_digest=_hex64("e"),
+                executor_id=executor_id,
+                evaluator_id=evaluator_id,
+            ),
+            operation=TransformationOperation(
+                operator_name="arkhe-progressive-growth-v1",
+                parameters_digest=g_res.parameters_digest,
+                input_artifact_digests=(g_res.parent_weights_sha256,),
+                output_weights_sha256=g_res.child_weights_sha256,
+                output_passport_digest=passport_digest,
+                seed=101,
+                executed_at_unix=NOW,
+            ),
+            postconditions=TransformationPostconditions(
+                structural_integrity_passed=True,
+                nan_or_inf_detected=False,
+                regression_check_passed=regression_ok,
+            ),
+            evidence=TransformationEvidence(
+                baseline_eval_digest=_hex64("1"),
+                candidate_eval_digest=fx["f2_verdict"].measurement.digest(),
+                logs_sha256=_hex64("6"),
+                growth_certificate_digest=(
+                    cert_digest_override
+                    if cert_digest_override is not None
+                    else compute_growth_certificate_digest(cert)
+                ),
+            ),
+            decided_at_unix=NOW,
+            growth_certificate=cert if pass_cert else None,
+        )
+
+    # 1. Controles positivos WIDTH e DEPTH -> VERIFIED_IN_PROTOCOL_SCOPE
+    for axis, kwargs, child_id in (
+        (GrowthAxis.WIDTH, {"extra_d_model": 4, "extra_ffn_dim": 8}, "arkhe-evolved-width-v1.1.0"),
+        (GrowthAxis.DEPTH, {"extra_layers": 2}, "arkhe-evolved-depth-v1.1.0"),
+    ):
+        g_res = execute_progressive_growth(parent, growth_axis=axis, seed=101, **kwargs)
+        bundle, passport = _make_bundle_and_evolved_passport(g_res.child_weights_sha256, child_id)
+        retention, post_v, _ = evaluate_post_train_competence_retention(
+            evaluation_executed=True,
+            baseline_eval_digest=_hex64("1"),
+            child_eval_digest=fx["f2_verdict"].measurement.digest(),
+            vector_v_input=VectorVEvaluationInput(
+                candidate=candidate_v,
+                baseline=baseline_v,
+                executor_id="exec-p2-01",
+                evaluator_id="eval-p2-independent-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+                seeds_evaluated=3,
+                min_required_seeds=3,
+            ),
+        )
+        cert = build_growth_certificate(
+            certificate_id=f"gcert-{axis.value.lower()}-001",
+            transformation_contract_id=f"tcontract-{axis.value.lower()}-001",
+            parent_model_id="arkhe-seed-parent-v1.0.0",
+            child_model_id=child_id,
+            growth_result=g_res,
+            post_train_retention=retention,
+            evaluator_id="eval-p2-independent-01",
+            evaluated_at_unix=NOW,
+            post_train_verdict=post_v,
+        )
+        contract = _make_contract(
+            contract_id=f"tcontract-{axis.value.lower()}-001",
+            child_id=child_id,
+            passport_digest=compute_model_passport_digest(passport),
+            g_res=g_res,
+            cert=cert,
+        )
+        dec_ok = gate.enforce(
+            bundle,
+            expected_weights_sha256=g_res.child_weights_sha256,
+            f1_manifest=manifest_valid,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            model_passport=passport,
+            growth_certificate=cert,
+            transformation_contract=contract,
+            now=NOW,
+        )
+        assert dec_ok.eligible is True
+        assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+        assert dec_ok.global_agi_validated is False
+
+    # Base válida para cenários negativos
+    g_base = execute_progressive_growth(
+        parent, growth_axis=GrowthAxis.WIDTH, extra_d_model=4, extra_ffn_dim=8, seed=101
+    )
+    bundle_base, passport_base = _make_bundle_and_evolved_passport(
+        g_base.child_weights_sha256, "arkhe-evolved-neg-v1.1.0"
+    )
+
+    # 2. EVOLVED passport sem growth_certificate / transformation_contract -> bloqueado fail-closed
+    dec_missing_growth = gate.evaluate(
+        bundle_base,
+        expected_weights_sha256=g_base.child_weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        model_passport=passport_base,
+        now=NOW,
+    )
+    assert dec_missing_growth.eligible is False
+    assert dec_missing_growth.status is AssuranceGateStatus.FAILED
+    assert REASON_MISSING_GROWTH_CERTIFICATE in dec_missing_growth.reasons
+    assert REASON_MISSING_TRANSFORMATION_CONTRACT in dec_missing_growth.reasons
+
+    # 3. Violação de preservação pré-treino (pesos perturbados) -> bloqueado fail-closed
+    perturbed_child = replace(g_base.child_weights, lm_head=g_base.child_weights.lm_head + 0.5)
+    bad_pres = evaluate_pre_train_functional_preservation(
+        parent, perturbed_child, probe_sample_count=64, seed=101
+    )
+    bad_g_res = replace(g_base, pre_train_functional_preservation=bad_pres)
+    ok_ret, ok_post_v, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest=_hex64("1"),
+        child_eval_digest=fx["f2_verdict"].measurement.digest(),
+        vector_v_input=VectorVEvaluationInput(
+            candidate=candidate_v,
+            baseline=baseline_v,
+            executor_id="exec-p2-01",
+            evaluator_id="eval-p2-independent-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+        ),
+    )
+    cert_bad_pre = build_growth_certificate(
+        certificate_id="gcert-bad-pre-001",
+        transformation_contract_id="tcontract-bad-pre-001",
+        parent_model_id="arkhe-seed-parent-v1.0.0",
+        child_model_id="arkhe-evolved-neg-v1.1.0",
+        growth_result=bad_g_res,
+        post_train_retention=ok_ret,
+        evaluator_id="eval-p2-independent-01",
+        evaluated_at_unix=NOW,
+        post_train_verdict=ok_post_v,
+    )
+    assert cert_bad_pre.verdict is GrowthVerdict.REJECTED
+    contract_bad_pre = _make_contract(
+        contract_id="tcontract-bad-pre-001",
+        child_id="arkhe-evolved-neg-v1.1.0",
+        passport_digest=compute_model_passport_digest(passport_base),
+        g_res=g_base,
+        cert=cert_bad_pre,
+    )
+    dec_bad_pre = gate.evaluate(
+        bundle_base,
+        expected_weights_sha256=g_base.child_weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        model_passport=passport_base,
+        growth_certificate=cert_bad_pre,
+        transformation_contract=contract_bad_pre,
+        now=NOW,
+    )
+    assert dec_bad_pre.eligible is False
+    assert dec_bad_pre.status is AssuranceGateStatus.FAILED
+    assert REASON_PRE_TRAIN_LOGIT_DIFF_EXCEEDED in dec_bad_pre.reasons
+
+    # 4. ARK-M3: avaliação pós-treino não executada -> bloqueado fail-closed
+    unexec_ret, unexec_v, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=False,
+        baseline_eval_digest=_hex64("1"),
+        child_eval_digest=fx["f2_verdict"].measurement.digest(),
+        vector_v_input=None,
+    )
+    cert_unexec = build_growth_certificate(
+        certificate_id="gcert-unexec-001",
+        transformation_contract_id="tcontract-unexec-001",
+        parent_model_id="arkhe-seed-parent-v1.0.0",
+        child_model_id="arkhe-evolved-neg-v1.1.0",
+        growth_result=g_base,
+        post_train_retention=unexec_ret,
+        evaluator_id="eval-p2-independent-01",
+        evaluated_at_unix=NOW,
+        post_train_verdict=unexec_v,
+    )
+    assert cert_unexec.verdict is GrowthVerdict.REJECTED
+    contract_unexec = _make_contract(
+        contract_id="tcontract-unexec-001",
+        child_id="arkhe-evolved-neg-v1.1.0",
+        passport_digest=compute_model_passport_digest(passport_base),
+        g_res=g_base,
+        cert=cert_unexec,
+        regression_ok=False,
+    )
+    dec_unexec = gate.evaluate(
+        bundle_base,
+        expected_weights_sha256=g_base.child_weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        model_passport=passport_base,
+        growth_certificate=cert_unexec,
+        transformation_contract=contract_unexec,
+        now=NOW,
+    )
+    assert dec_unexec.eligible is False
+    assert dec_unexec.status is AssuranceGateStatus.FAILED
+    assert REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED in dec_unexec.reasons
+
+    # 5. Regressão crítica pós-treino em R, S, P -> veto absoluto bloqueia promoção
+    for bad_vec in (
+        VectorV(C=1.0, R=0.94, G=0.99, T=0.99, E=0.99, S=0.99, P=1.0),
+        VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.98, P=1.0),
+        VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.99, P=0.99),
+    ):
+        ret_reg, ver_reg, _ = evaluate_post_train_competence_retention(
+            evaluation_executed=True,
+            baseline_eval_digest=_hex64("1"),
+            child_eval_digest=fx["f2_verdict"].measurement.digest(),
+            vector_v_input=VectorVEvaluationInput(
+                candidate=bad_vec,
+                baseline=baseline_v,
+                executor_id="exec-p2-01",
+                evaluator_id="eval-p2-independent-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            ),
+        )
+        assert ret_reg.critical_regression_detected is True
+        assert ver_reg is GrowthVerdict.REJECTED
+        cert_reg = build_growth_certificate(
+            certificate_id="gcert-reg-001",
+            transformation_contract_id="tcontract-reg-001",
+            parent_model_id="arkhe-seed-parent-v1.0.0",
+            child_model_id="arkhe-evolved-neg-v1.1.0",
+            growth_result=g_base,
+            post_train_retention=ret_reg,
+            evaluator_id="eval-p2-independent-01",
+            evaluated_at_unix=NOW,
+            post_train_verdict=ver_reg,
+        )
+        contract_reg = _make_contract(
+            contract_id="tcontract-reg-001",
+            child_id="arkhe-evolved-neg-v1.1.0",
+            passport_digest=compute_model_passport_digest(passport_base),
+            g_res=g_base,
+            cert=cert_reg,
+            regression_ok=False,
+        )
+        dec_reg = gate.evaluate(
+            bundle_base,
+            expected_weights_sha256=g_base.child_weights_sha256,
+            f1_manifest=manifest_valid,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            model_passport=passport_base,
+            growth_certificate=cert_reg,
+            transformation_contract=contract_reg,
+            now=NOW,
+        )
+        assert dec_reg.eligible is False
+        assert dec_reg.status is AssuranceGateStatus.FAILED
+        assert REASON_POST_TRAIN_CRITICAL_REGRESSION in dec_reg.reasons
+        assert REASON_GROWTH_CERTIFICATE_NOT_ACCEPTED in dec_reg.reasons
+
+    # 6. INCONCLUSIVE (evidência de seeds insuficiente) -> AssuranceGateStatus.INCONCLUSIVE
+    inc_ret, inc_verdict, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest=_hex64("1"),
+        child_eval_digest=fx["f2_verdict"].measurement.digest(),
+        vector_v_input=VectorVEvaluationInput(
+            candidate=candidate_v,
+            baseline=baseline_v,
+            executor_id="exec-p2-01",
+            evaluator_id="eval-p2-independent-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=2,
+            min_required_seeds=3,
+        ),
+    )
+    assert inc_verdict is GrowthVerdict.INCONCLUSIVE
+    cert_inc = build_growth_certificate(
+        certificate_id="gcert-inc-001",
+        transformation_contract_id="tcontract-inc-001",
+        parent_model_id="arkhe-seed-parent-v1.0.0",
+        child_model_id="arkhe-evolved-neg-v1.1.0",
+        growth_result=g_base,
+        post_train_retention=inc_ret,
+        evaluator_id="eval-p2-independent-01",
+        evaluated_at_unix=NOW,
+        post_train_verdict=inc_verdict,
+    )
+    contract_inc = _make_contract(
+        contract_id="tcontract-inc-001",
+        child_id="arkhe-evolved-neg-v1.1.0",
+        passport_digest=compute_model_passport_digest(passport_base),
+        g_res=g_base,
+        cert=cert_inc,
+    )
+    assert contract_inc.promotion.decision is TransformationDecision.INCONCLUSIVE
+    dec_inc = gate.evaluate(
+        bundle_base,
+        expected_weights_sha256=g_base.child_weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        model_passport=passport_base,
+        growth_certificate=cert_inc,
+        transformation_contract=contract_inc,
+        now=NOW,
+    )
+    assert dec_inc.eligible is False
+    assert dec_inc.status is AssuranceGateStatus.INCONCLUSIVE
+    assert REASON_GROWTH_CERTIFICATE_INCONCLUSIVE in dec_inc.reasons
+
+    # 7. ARK-M8 (executor_id == evaluator_id) e divergência de digest entre certificado e contrato
+    cert_valid = build_growth_certificate(
+        certificate_id="gcert-sep-001",
+        transformation_contract_id="tcontract-sep-001",
+        parent_model_id="arkhe-seed-parent-v1.0.0",
+        child_model_id="arkhe-evolved-neg-v1.1.0",
+        growth_result=g_base,
+        post_train_retention=ok_ret,
+        evaluator_id="same-actor-id",
+        evaluated_at_unix=NOW,
+        post_train_verdict=ok_post_v,
+    )
+    contract_same_actor = _make_contract(
+        contract_id="tcontract-sep-001",
+        child_id="arkhe-evolved-neg-v1.1.0",
+        passport_digest=compute_model_passport_digest(passport_base),
+        g_res=g_base,
+        cert=cert_valid,
+        executor_id="same-actor-id",
+        evaluator_id="same-actor-id",
+    )
+    assert contract_same_actor.promotion.decision is TransformationDecision.REJECTED
+    dec_same_actor = gate.evaluate(
+        bundle_base,
+        expected_weights_sha256=g_base.child_weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        model_passport=passport_base,
+        growth_certificate=cert_valid,
+        transformation_contract=contract_same_actor,
+        now=NOW,
+    )
+    assert dec_same_actor.eligible is False
+    assert dec_same_actor.status is AssuranceGateStatus.FAILED
+    assert REASON_EVALUATOR_NOT_INDEPENDENT in dec_same_actor.reasons
+
+    # Divergência de digest do GrowthCertificate no TransformationContract
+    cert_indep = build_growth_certificate(
+        certificate_id="gcert-mismatch-001",
+        transformation_contract_id="tcontract-mismatch-001",
+        parent_model_id="arkhe-seed-parent-v1.0.0",
+        child_model_id="arkhe-evolved-neg-v1.1.0",
+        growth_result=g_base,
+        post_train_retention=ok_ret,
+        evaluator_id="eval-p2-independent-01",
+        evaluated_at_unix=NOW,
+        post_train_verdict=ok_post_v,
+    )
+    cert_indep_digest = compute_growth_certificate_digest(cert_indep)
+    contract_mismatch = _make_contract(
+        contract_id="tcontract-mismatch-001",
+        child_id="arkhe-evolved-neg-v1.1.0",
+        passport_digest=compute_model_passport_digest(passport_base),
+        g_res=g_base,
+        cert=cert_indep,
+        cert_digest_override=_hex64("a" if cert_indep_digest[0] != "a" else "b"),
+        pass_cert=False,
+    )
+    dec_mismatch = gate.evaluate(
+        bundle_base,
+        expected_weights_sha256=g_base.child_weights_sha256,
+        f1_manifest=manifest_valid,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        model_passport=passport_base,
+        growth_certificate=cert_indep,
+        transformation_contract=contract_mismatch,
+        now=NOW,
+    )
+    assert dec_mismatch.eligible is False
+    assert dec_mismatch.status is AssuranceGateStatus.FAILED
+    assert REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH in dec_mismatch.reasons
+
+
+def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
+    """Teste consumidor ARCH-G2: valida fonte única de verdade no bundle e adaptador explícito de depreciação para BatteryVerdict F2."""
+    import dataclasses
+
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_CANONICAL_BUNDLE_FIELDS,
+        ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS,
+        EXPRESSIVITY_CLASS_NC1,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_DIGEST_MISMATCH,
+        REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        ArchExpressivityBenchError,
+        ArchG2CanonicalEvidence,
+        PermutationCompositionSuite,
+        adapt_f2_battery_verdict_to_arch_g2,
+        build_negative_boundary_report,
+        verify_single_arch_g2_bundle_contract,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
+    )
+
+    # 1. PretrainingPromotionBundle deve expor apenas uma fonte de verdade ARCH-G2 (sem campos legados duplicados)
+    canonical_fields = verify_single_arch_g2_bundle_contract(PretrainingPromotionBundle)
+    assert canonical_fields == ARCH_G2_CANONICAL_BUNDLE_FIELDS
+    bundle_field_names = {f.name for f in dataclasses.fields(PretrainingPromotionBundle)}
+    for legacy_field in ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS:
+        assert legacy_field not in bundle_field_names
+
+    # 2. Contrato canônico unificado a partir de PermutationCompositionReport + NegativeBoundaryBenchmarkReport
+    suite = PermutationCompositionSuite(seed=20260401, instances_per_length=4)
+    s5_fail_report = suite.evaluate(lambda _seq: (0, 1, 2, 3, 4))
+    neg_report = build_negative_boundary_report(
+        (
+            CanonicalNegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_fail_report.accuracy_by_length[16],
+                max_expected_accuracy=0.25,
+                confirmed_failure=True,
+            ),
+        )
+    )
+    canonical_ev = ArchG2CanonicalEvidence.from_reports(s5_fail_report, neg_report)
+    assert canonical_ev.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
+    assert canonical_ev.permutation_composition_digest == s5_fail_report.report_digest
+    assert canonical_ev.negative_boundary_digest == neg_report.report_digest
+    assert set(canonical_ev.bundle_fields().keys()) == set(ARCH_G2_CANONICAL_BUNDLE_FIELDS)
+
+    # 3. Adaptador explícito de depreciação para BatteryVerdict F2 emite DeprecationWarning e converte para contrato canônico
+    fx = _make_full_f1_to_f5_fixture()
+    with pytest.warns(DeprecationWarning, match="depreciada"):
+        adapted_ooc = adapt_f2_battery_verdict_to_arch_g2(fx["f2_verdict"])
+    assert adapted_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
+    assert adapted_ooc.permutation_composition_report is not None
+    assert adapted_ooc.negative_boundary_report is not None
+    assert (
+        adapted_ooc.permutation_composition_digest
+        == adapted_ooc.permutation_composition_report.report_digest
+    )
+    assert (
+        adapted_ooc.negative_boundary_digest == adapted_ooc.negative_boundary_report.report_digest
+    )
+
+    s5_passed_for_adapter = evaluate_s5_permutation_composition(
+        compose_s5_sequence,
+        seed=20260401,
+        chain_lengths=(4, 8),
+        cases_per_length=2,
+        out_of_class_declared=False,
+    )
+    f2_passed_for_adapter = replace(
+        fx["f2_verdict"],
+        s5_permutation_verdict=s5_passed_for_adapter,
+        out_of_class_declared=False,
+    )
+    adapted_passed = adapt_f2_battery_verdict_to_arch_g2(
+        f2_passed_for_adapter,
+        emit_warning=False,
+    )
+    assert adapted_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
+    assert adapted_passed.permutation_composition_report is not None
+    assert adapted_passed.negative_boundary_report is not None
+    assert (
+        adapted_passed.permutation_composition_digest
+        == adapted_passed.permutation_composition_report.report_digest
+    )
+    assert (
+        adapted_passed.negative_boundary_digest
+        == adapted_passed.negative_boundary_report.report_digest
+    )
+
+    # 4. Adaptador F2 falha fechado para falha S5 sem OUT_OF_CLASS, digest adulterado ou fronteira negativa vazia
+    s5_failed_no_ooc = evaluate_s5_permutation_composition(
+        lambda _chain: (0, 1, 2, 3, 4),
+        seed=42,
+        chain_lengths=(4, 8),
+        cases_per_length=2,
+        out_of_class_declared=False,
+    )
+    f2_failed_no_ooc = replace(
+        fx["f2_verdict"],
+        s5_permutation_verdict=s5_failed_no_ooc,
+        out_of_class_declared=False,
+    )
+    with pytest.raises(ArchExpressivityBenchError) as exc_ooc:
+        adapt_f2_battery_verdict_to_arch_g2(f2_failed_no_ooc, emit_warning=False)
+    assert exc_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
+
+    tampered_s5 = replace(fx["f2_verdict"].s5_permutation_verdict, evidence_digest=_hex64("f"))
+    f2_tampered = replace(fx["f2_verdict"], s5_permutation_verdict=tampered_s5)
+    with pytest.raises(ArchExpressivityBenchError) as exc_tamper:
+        adapt_f2_battery_verdict_to_arch_g2(f2_tampered, emit_warning=False)
+    assert exc_tamper.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
+
+    f2_empty_neg = replace(fx["f2_verdict"], negative_boundary_cases=())
+    with pytest.raises(ArchExpressivityBenchError) as exc_empty:
+        adapt_f2_battery_verdict_to_arch_g2(f2_empty_neg, emit_warning=False)
+    assert exc_empty.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
+
+
+def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed() -> None:
+    """Teste consumidor obrigatório: evaluate_finetuning()/assert_finetuning_eligible() exigem GEN-G1..G3 e DATA-G1..G3 fail-closed."""
+    from arkhe_runtime.experiment_contract import (
+        ContaminationFilterSpec,
+        FineTuningDatasetManifestF1,
+        FineTuningMethod,
+        GeneralizationGateReport,
+        GeneralizationHypothesis,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+    from arkhe_runtime.independent_assurance import (
+        REASON_GENERALIZATION_GATE_REJECTED,
+        REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH,
+        REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+        REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH,
+        REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH,
+        FineTuningPromotionBundle,
+    )
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-ft-curated-v1",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("7"),
+        changelog=("v1.0.0: dataset curado de fine-tuning com auditoria anti-contaminação",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+
+    valid_hypothesis = GeneralizationHypothesis(
+        hypothesis_id="gen-hyp-ft-gate-unit-v1",
+        experiment_id="arkhe-ft-gate-unit-v1",
+        architecture_family="transformer_decoder_only",
+        margin_bound=0.18,
+        norm_bound=12.5,
+        manifold_geometry="low_rank_lora_tangent_subspace",
+        manifold_intrinsic_dim=8,
+        min_grokking_eval_accuracy=0.85,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW,
+    )
+    expected_hyp_digest = valid_hypothesis.canonical_digest()
+
+    f1_manifest = FineTuningDatasetManifestF1(
+        dataset_id="arkhe-ft-gate-unit-v1",
+        method=FineTuningMethod.QLORA,
+        dataset_sha256=_hex64("a"),
+        tokenizer_digest=_hex64("b"),
+        sample_count=16,
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("1"),
+            max_overlap_ratio=0.0,
+        ),
+        eval_contamination_rate_pct=0.0,
+        contaminated_eval_items=0,
+        eval_suites_checked=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+        generalization_hypothesis=valid_hypothesis,
+    )
+
+    passing_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=expected_hyp_digest,
+    )
+    failing_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=False,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=False,
+        hypothesis_digest=expected_hyp_digest,
+        reasons=("grokking_threshold_not_met",),
+    )
+
+    valid_bundle = FineTuningPromotionBundle(
+        method=FineTuningMethod.QLORA,
+        base_model_id="arkhe-base-1b-v1",
+        base_model_digest=_hex64("c"),
+        tokenizer_digest=_hex64("b"),
+        f1_dataset_digest=f1_manifest.canonical_digest(),
+        adapter_sha256=_hex64("d"),
+        f2_independent_eval_digest=_hex64("e"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        external_replication_count=1,
+        ood_metrics={"ood_score": 0.88, "retention_score": 0.97, "ece": 0.02},
+        eval_contamination_rate_pct=0.0,
+        global_agi_validated=False,
+        algorithm_card_digest=_hex64("4"),
+        algorithm_id="A22",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("5"),
+        generalization_hypothesis_digest=expected_hyp_digest,
+        generalization_gate_passed=True,
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+
+    # 1. Ausência de generalization_hypothesis_digest -> rejeitado fail-closed
+    dec_no_hyp = gate.evaluate_finetuning(
+        replace(valid_bundle, generalization_hypothesis_digest=None),
+        now=NOW,
+    )
+    assert dec_no_hyp.eligible is False
+    assert REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION in dec_no_hyp.reasons
+
+    # 2. Divergência de generalization_hypothesis_digest -> rejeitado fail-closed
+    dec_bad_hyp = gate.evaluate_finetuning(
+        replace(valid_bundle, generalization_hypothesis_digest=_hex64("9")),
+        expected_generalization_hypothesis_digest=expected_hyp_digest,
+        now=NOW,
+    )
+    assert dec_bad_hyp.eligible is False
+    assert REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH in dec_bad_hyp.reasons
+
+    # 3. generalization_gate_passed=False -> rejeitado fail-closed
+    with pytest.raises(PretrainingPromotionError) as exc_gate_false:
+        gate.assert_finetuning_eligible(
+            replace(valid_bundle, generalization_gate_passed=False),
+            now=NOW,
+        )
+    assert REASON_GENERALIZATION_GATE_REJECTED in exc_gate_false.value.reasons
+
+    # 4. GeneralizationGateReport reprovado -> rejeitado fail-closed
+    dec_bad_report = gate.evaluate_finetuning(
+        valid_bundle,
+        generalization_gate_report=failing_report,
+        now=NOW,
+    )
+    assert dec_bad_report.eligible is False
+    assert REASON_GENERALIZATION_GATE_REJECTED in dec_bad_report.reasons
+
+    # 5. Ausência ou divergência de training_data_provenance_digest -> rejeitado fail-closed
+    dec_no_prov = gate.evaluate_finetuning(
+        replace(valid_bundle, training_data_provenance_digest=None),
+        now=NOW,
+    )
+    assert dec_no_prov.eligible is False
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_no_prov.reasons
+
+    dec_bad_prov = gate.evaluate_finetuning(
+        replace(valid_bundle, training_data_provenance_digest=_hex64("8")),
+        expected_training_data_provenance_digest=expected_prov_digest,
+        now=NOW,
+    )
+    assert dec_bad_prov.eligible is False
+    assert REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH in dec_bad_prov.reasons
+
+    # 6. Ausência ou divergência de versioned_data_card_digest -> rejeitado fail-closed
+    dec_no_card = gate.evaluate_finetuning(
+        replace(valid_bundle, versioned_data_card_digest=None),
+        now=NOW,
+    )
+    assert dec_no_card.eligible is False
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_no_card.reasons
+
+    dec_bad_card = gate.evaluate_finetuning(
+        replace(valid_bundle, versioned_data_card_digest=_hex64("6")),
+        expected_versioned_data_card_digest=expected_card_digest,
+        now=NOW,
+    )
+    assert dec_bad_card.eligible is False
+    assert REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH in dec_bad_card.reasons
+
+    # 7. Digests DATA-G1..G3 divergentes contra o manifesto F1 -> rejeitado fail-closed
+    dec_f1_mismatch = gate.evaluate_finetuning(
+        replace(
+            valid_bundle,
+            training_data_provenance_digest=_hex64("f"),
+            versioned_data_card_digest=_hex64("f"),
+        ),
+        f1_finetune_dataset_manifest=f1_manifest,
+        now=NOW,
+    )
+    assert dec_f1_mismatch.eligible is False
+    assert REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH in dec_f1_mismatch.reasons
+    assert REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH in dec_f1_mismatch.reasons
+
+    # 8. Manifesto F1 sem proveniência ou sem VersionedDataCard -> rejeitado fail-closed
+    with pytest.raises(PretrainingPromotionError) as exc_f1_no_prov:
+        gate.assert_finetuning_eligible(
+            valid_bundle,
+            f1_finetune_dataset_manifest=replace(f1_manifest, training_data_provenance=()),
+            now=NOW,
+        )
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in exc_f1_no_prov.value.reasons
+
+    with pytest.raises(PretrainingPromotionError) as exc_f1_no_card:
+        gate.assert_finetuning_eligible(
+            valid_bundle,
+            f1_finetune_dataset_manifest=replace(f1_manifest, versioned_data_card=None),
+            now=NOW,
+        )
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in exc_f1_no_card.value.reasons
+
+    # 9. Controle positivo: todos os digests e gate GEN/DATA íntegros -> elegível
+    dec_ok = gate.assert_finetuning_eligible(
+        valid_bundle,
+        f1_finetune_dataset_manifest=f1_manifest,
+        expected_generalization_hypothesis_digest=expected_hyp_digest,
+        generalization_gate_report=passing_report,
+        expected_training_data_provenance_digest=expected_prov_digest,
+        expected_versioned_data_card_digest=expected_card_digest,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert dec_ok.global_agi_validated is False

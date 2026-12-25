@@ -2,8 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Copy, Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
-import { api, copyTextToClipboard, formatUiError } from '@/lib/client';
+import { Eye, EyeOff, KeyRound } from 'lucide-react';
+import { api, formatUiError } from '@/lib/client';
 import {
   applyOptimisticTokenMint,
   applyOptimisticTokenRevoke,
@@ -11,7 +11,7 @@ import {
   resolveCallerTokensViewState,
   type CallerTokensListResult,
 } from '@/lib/api-tokens.mjs';
-import { CopyButton, Notice } from '@/components/ui';
+import { CopyButton, Notice, QueryPanelState } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import type { CallerTokenRevokeConfirmTarget } from '@/lib/types';
 
@@ -47,7 +47,6 @@ const TTL_OPTIONS = [
   { label: '24 horas', seconds: 86400 },
 ] as const;
 
-const DEFAULT_SEATS = ['prod-core-01', 'ci-runner-02', 'staging-edge-04'];
 const AVAILABLE_SCOPES = ['verify:read', 'billing:read'] as const;
 const TOKENS_LIST_QUERY_KEY = ['api-tokens-list'] as const;
 
@@ -82,10 +81,11 @@ export function ApiTokensPanel() {
     retry: false,
   });
 
-  const seats = configQuery.data?.seats?.length ? configQuery.data.seats : DEFAULT_SEATS;
+  const seats = configQuery.data?.seats ?? [];
+  const configReady = configQuery.isSuccess && seats.length > 0;
   const verifyEndpoint = configQuery.data?.verifyEndpoint || 'https://intra.arkhe.local/v1/verify';
 
-  const [seat, setSeat] = useState(DEFAULT_SEATS[0]);
+  const [seat, setSeat] = useState('');
   const [subject, setSubject] = useState('agent-verifier-ci');
   const [selectedScopes, setSelectedScopes] = useState<string[]>(['verify:read']);
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
@@ -97,31 +97,15 @@ export function ApiTokensPanel() {
   const [error, setError] = useState('');
   const [issued, setIssued] = useState<MintedToken | null>(null);
   const [showToken, setShowToken] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [copyAnnouncement, setCopyAnnouncement] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revokeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
-  useEffect(() => {
-    if (seats.length > 0 && !seats.includes(seat)) {
-      setSeat(seats[0]);
-    }
-  }, [seats, seat]);
+  const effectiveSeat = seats.includes(seat) ? seat : (seats[0] ?? '');
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
   }, []);
 
   function toggleScope(scope: string) {
@@ -132,21 +116,21 @@ export function ApiTokensPanel() {
 
   async function handleMint(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!configReady || !effectiveSeat) {
+      setError(
+        'Aguarde o carregamento da configuração autoritativa do servidor antes de emitir o token.',
+      );
+      return;
+    }
     if (selectedScopes.length === 0) {
       setError('Selecione ao menos um escopo para emitir o token.');
       return;
     }
     setBusy(true);
     setError('');
-    if (copyTimerRef.current) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    setCopied(false);
-    setCopyAnnouncement('');
     try {
       const result = await api<MintedToken>('credentials/tokens', {
-        seat,
+        seat: effectiveSeat,
         subject: subject.trim(),
         scopes: selectedScopes,
         ttlSeconds,
@@ -171,31 +155,6 @@ export function ApiTokensPanel() {
       setError(formatUiError(cause, 'Não foi possível emitir o token de API.'));
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function handleCopyBearer() {
-    if (!issued) return;
-    if (copyTimerRef.current) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    const result = await copyTextToClipboard(`Bearer ${issued.token}`);
-    if (result.ok) {
-      setError('');
-      setCopied(true);
-      setCopyAnnouncement('Bearer token copiado para a área de transferência.');
-      copyTimerRef.current = setTimeout(() => {
-        setCopied(false);
-        copyTimerRef.current = null;
-      }, 1800);
-    } else {
-      setCopied(false);
-      setCopyAnnouncement('Não foi possível copiar o Bearer token.');
-      setError(
-        result.error ||
-          'Não foi possível copiar o Bearer token. Verifique a permissão do navegador.',
-      );
     }
   }
 
@@ -245,7 +204,7 @@ export function ApiTokensPanel() {
     verifyUrl: activeVerifyUrl,
     token: issued?.token,
     showToken,
-    seat: issued ? issued.seat : seat,
+    seat: issued ? issued.seat : effectiveSeat,
     subject: issued ? issued.subject : subject,
   });
 
@@ -258,80 +217,95 @@ export function ApiTokensPanel() {
           <p className="api-tokens-subtitle">
             Assinado com a chave Ed25519 ativa do operador. O segredo é exibido uma única vez após a emissão.
           </p>
-          <form className="api-tokens-form" onSubmit={handleMint}>
-            <fieldset disabled={busy}>
-              <label htmlFor="api-token-seat">
-                Seat de medição
-                <select
-                  id="api-token-seat"
-                  className="mono"
-                  value={seat}
-                  onChange={event => setSeat(event.target.value)}
+          <QueryPanelState
+            isPending={configQuery.isPending}
+            isError={configQuery.isError}
+            error={configQuery.error}
+            errorMessage="Não foi possível carregar a configuração de emissão de CallerTokens."
+            onRetry={() => void configQuery.refetch()}
+            retryDisabled={configQuery.isFetching}
+            isEmpty={configQuery.isSuccess && seats.length === 0}
+            emptyMessage="Nenhum seat de medição disponível na configuração do servidor."
+          >
+            <form className="api-tokens-form" onSubmit={handleMint}>
+              <fieldset disabled={busy || !configReady}>
+                <label htmlFor="api-token-seat">
+                  Seat de medição
+                  <select
+                    id="api-token-seat"
+                    className="mono"
+                    value={effectiveSeat}
+                    onChange={event => setSeat(event.target.value)}
+                  >
+                    {seats.map(item => (
+                      <option key={item} value={item}>
+                        {item}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label htmlFor="api-token-subject">
+                  Identificador (subject)
+                  <input
+                    id="api-token-subject"
+                    className="mono"
+                    type="text"
+                    required
+                    maxLength={128}
+                    value={subject}
+                    onChange={event => setSubject(event.target.value)}
+                    placeholder="agent-verifier-ci"
+                  />
+                </label>
+
+                <fieldset className="api-tokens-field-group">
+                  <legend className="api-tokens-field-label">Escopos</legend>
+                  <div className="api-tokens-scopes">
+                    {AVAILABLE_SCOPES.map(scope => (
+                      <label key={scope} className="api-tokens-scope-option">
+                        <input
+                          type="checkbox"
+                          checked={selectedScopes.includes(scope)}
+                          onChange={() => toggleScope(scope)}
+                        />
+                        <span className="mono">{scope}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <div className="api-tokens-field-group">
+                  <span className="api-tokens-field-label">Validade do token</span>
+                  <div className="ttl-selector" role="group" aria-label="Validade do token">
+                    {TTL_OPTIONS.map(option => {
+                      const active = ttlSeconds === option.seconds;
+                      return (
+                        <button
+                          key={option.seconds}
+                          type="button"
+                          className={'ttl-option' + (active ? ' active' : '')}
+                          aria-pressed={active}
+                          onClick={() => setTtlSeconds(option.seconds)}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <button
+                  className="button full api-tokens-submit"
+                  type="submit"
+                  disabled={busy || !configReady}
                 >
-                  {seats.map(item => (
-                    <option key={item} value={item}>
-                      {item}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label htmlFor="api-token-subject">
-                Identificador (subject)
-                <input
-                  id="api-token-subject"
-                  className="mono"
-                  type="text"
-                  required
-                  maxLength={128}
-                  value={subject}
-                  onChange={event => setSubject(event.target.value)}
-                  placeholder="agent-verifier-ci"
-                />
-              </label>
-
-              <fieldset className="api-tokens-field-group">
-                <legend className="api-tokens-field-label">Escopos</legend>
-                <div className="api-tokens-scopes">
-                  {AVAILABLE_SCOPES.map(scope => (
-                    <label key={scope} className="api-tokens-scope-option">
-                      <input
-                        type="checkbox"
-                        checked={selectedScopes.includes(scope)}
-                        onChange={() => toggleScope(scope)}
-                      />
-                      <span className="mono">{scope}</span>
-                    </label>
-                  ))}
-                </div>
+                  <KeyRound size={16} aria-hidden="true" />
+                  {busy ? 'Emitindo…' : 'Emitir token assinado'}
+                </button>
               </fieldset>
-
-              <div className="api-tokens-field-group">
-                <span className="api-tokens-field-label">Validade do token</span>
-                <div className="ttl-selector" role="group" aria-label="Validade do token">
-                  {TTL_OPTIONS.map(option => {
-                    const active = ttlSeconds === option.seconds;
-                    return (
-                      <button
-                        key={option.seconds}
-                        type="button"
-                        className={'ttl-option' + (active ? ' active' : '')}
-                        aria-pressed={active}
-                        onClick={() => setTtlSeconds(option.seconds)}
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <button className="button full api-tokens-submit" type="submit" disabled={busy}>
-                <KeyRound size={16} aria-hidden="true" />
-                {busy ? 'Emitindo…' : 'Emitir token assinado'}
-              </button>
-            </fieldset>
-          </form>
+            </form>
+          </QueryPanelState>
         </section>
 
         <div className="api-tokens-right">
@@ -371,23 +345,27 @@ export function ApiTokensPanel() {
                   {showToken ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
                 </button>
               </div>
-              <button
-                type="button"
+              <CopyButton
+                key={issued?.nonce ?? 'no-token'}
+                value={issued ? `Bearer ${issued.token}` : ''}
+                label="Copiar Bearer"
+                copiedLabel="Copiado"
+                ariaLabel="Copiar Bearer token"
+                copiedAnnouncement="Bearer token copiado para a área de transferência."
+                failedAnnouncement="Não foi possível copiar o Bearer token."
                 className="button secondary token-copy-btn"
+                iconSize={15}
                 disabled={!issued}
-                onClick={handleCopyBearer}
-              >
-                <Copy size={15} aria-hidden="true" />
-                {copied ? 'Copiado' : 'Copiar Bearer'}
-              </button>
-              <span
-                className="sr-only"
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-              >
-                {copyAnnouncement}
-              </span>
+                onCopySuccess={() => setError('')}
+                onCopyError={cause =>
+                  setError(
+                    formatUiError(
+                      cause,
+                      'Não foi possível copiar o Bearer token. Verifique a permissão do navegador.',
+                    ),
+                  )
+                }
+              />
             </div>
 
             <div className="token-curl-block">
@@ -433,27 +411,16 @@ export function ApiTokensPanel() {
               </span>
             </div>
 
-            {listState.kind === 'loading' ? (
-              <p className="api-tokens-empty" role="status">
-                Carregando metadados de CallerTokens…
-              </p>
-            ) : listState.kind === 'error' ? (
-              <div className="api-tokens-error-state" role="alert">
-                <Notice error>{listState.errorMessage}</Notice>
-                <button
-                  type="button"
-                  className="button secondary"
-                  onClick={() => void tokensQuery.refetch()}
-                >
-                  <RefreshCw size={15} aria-hidden="true" />
-                  Tentar novamente
-                </button>
-              </div>
-            ) : listState.kind === 'empty' ? (
-              <p className="api-tokens-empty">
-                Nenhum CallerToken emitido até o momento. Os metadados dos tokens emitidos aparecem aqui para revogação imediata via <code>POST /v1/auth/revoke</code>.
-              </p>
-            ) : (
+            <QueryPanelState
+              isPending={listState.kind === 'loading'}
+              isError={listState.kind === 'error'}
+              error={tokensQuery.error}
+              errorMessage={listState.errorMessage ?? undefined}
+              onRetry={() => void tokensQuery.refetch()}
+              retryDisabled={tokensQuery.isFetching}
+              isEmpty={listState.kind === 'empty'}
+              emptyMessage="Nenhum CallerToken emitido até o momento. Os metadados dos tokens emitidos aparecem aqui para revogação imediata via POST /v1/auth/revoke."
+            >
               <div className="nonce-table-wrap">
                 <table className="nonce-table">
                   <thead>
@@ -520,7 +487,7 @@ export function ApiTokensPanel() {
                   </tbody>
                 </table>
               </div>
-            )}
+            </QueryPanelState>
           </section>
         </div>
       </div>

@@ -49,6 +49,7 @@ _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
 _DEFAULT_LEASE_TTL_SECONDS = 30
 _CHECKPOINT_SCHEMA_V1 = 1
 _CHECKPOINT_SCHEMA_V2 = 2
+MAX_STATE_DEPTH = 64
 
 # Layout binário canônico de 64 bytes compartilhado com `arkhe-kernel::kill_switch_shm`.
 _KS_SHM_MAGIC = b"ARKHKS01"
@@ -236,6 +237,18 @@ class CheckpointIntegrityError(RollbackVerificationError):
     """Raised fail-closed when cross-run WAL checkpoint verification or hydration fails."""
 
 
+class StateRecursionError(RollbackVerificationError):
+    """Erro tipado fail-closed para ciclos de referência ou profundidade excessiva de estado."""
+
+
+class CyclicStateReferenceError(StateRecursionError):
+    """Erro tipado fail-closed quando um ciclo de referência é detectado no estado."""
+
+
+class StateDepthExceededError(StateRecursionError):
+    """Erro tipado fail-closed quando o aninhamento de estado excede `MAX_STATE_DEPTH`."""
+
+
 @dataclass(frozen=True)
 class ContainmentStatus:
     """Atomic snapshot of L2 kill switch and PREPARED rollback lease containment state."""
@@ -251,36 +264,122 @@ class ContainmentStatus:
         return bool(self.kill_switch_engaged or self.has_prepared_lease)
 
 
-def _freeze_value(value: Any) -> Any:
-    """Recursively freezes mappings and sequences into immutable containers."""
-    if isinstance(value, Mapping):
-        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_value(item) for item in value)
+def _freeze_value(
+    value: Any,
+    *,
+    max_depth: int = MAX_STATE_DEPTH,
+    _depth: int = 0,
+    _active_ids: set[int] | None = None,
+) -> Any:
+    """Congela recursivamente mappings/sequências com detecção determinística de ciclos e profundidade."""
+    if _depth > max_depth:
+        raise StateDepthExceededError(
+            f"Profundidade de estado excedeu o limite máximo MAX_STATE_DEPTH={max_depth} ao congelar."
+        )
+    if isinstance(value, (Mapping, list, tuple)):
+        active = _active_ids if _active_ids is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            raise CyclicStateReferenceError(
+                f"Referência cíclica detectada ao congelar estado ({type(value).__qualname__})."
+            )
+        active.add(obj_id)
+        try:
+            if isinstance(value, Mapping):
+                return MappingProxyType(
+                    {
+                        k: _freeze_value(
+                            v,
+                            max_depth=max_depth,
+                            _depth=_depth + 1,
+                            _active_ids=active,
+                        )
+                        for k, v in value.items()
+                    }
+                )
+            return tuple(
+                _freeze_value(
+                    item,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    _active_ids=active,
+                )
+                for item in value
+            )
+        finally:
+            active.discard(obj_id)
     return value
 
 
-def _thaw_value(value: Any) -> Any:
-    """Recursively converts frozen mappings and sequences back to mutable containers."""
-    if isinstance(value, Mapping):
-        return {k: _thaw_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_thaw_value(item) for item in value]
-    return copy.deepcopy(value)
+def _thaw_value(
+    value: Any,
+    *,
+    max_depth: int = MAX_STATE_DEPTH,
+    _depth: int = 0,
+    _active_ids: set[int] | None = None,
+) -> Any:
+    """Descongela recursivamente mappings/sequências com guarda fail-closed contra ciclos e profundidade."""
+    if _depth > max_depth:
+        raise StateDepthExceededError(
+            f"Profundidade de estado excedeu o limite máximo MAX_STATE_DEPTH={max_depth} ao descongelar."
+        )
+    if isinstance(value, (Mapping, list, tuple)):
+        active = _active_ids if _active_ids is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            raise CyclicStateReferenceError(
+                f"Referência cíclica detectada ao serializar/descongelar estado ({type(value).__qualname__})."
+            )
+        active.add(obj_id)
+        try:
+            if isinstance(value, Mapping):
+                return {
+                    k: _thaw_value(
+                        v,
+                        max_depth=max_depth,
+                        _depth=_depth + 1,
+                        _active_ids=active,
+                    )
+                    for k, v in value.items()
+                }
+            return [
+                _thaw_value(
+                    item,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    _active_ids=active,
+                )
+                for item in value
+            ]
+        finally:
+            active.discard(obj_id)
+    try:
+        return copy.deepcopy(value)
+    except RecursionError as exc:
+        raise StateRecursionError(
+            f"Recursão excessiva detectada ao copiar valor do tipo {type(value).__qualname__}."
+        ) from exc
 
 
-def _canonical_json_bytes(value: Any) -> bytes:
-    """Serializes value to canonical UTF-8 JSON (strictly rejecting NaN/Inf)."""
+def _canonical_json_bytes(value: Any, *, max_depth: int = MAX_STATE_DEPTH) -> bytes:
+    """Serializes value to canonical UTF-8 JSON (strictly rejecting NaN/Inf, cycles, and deep nesting)."""
     return json.dumps(
-        _thaw_value(value),
+        _thaw_value(value, max_depth=max_depth),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
 
 
-def _diagnostic_canonicalize(value: Any) -> Any:
-    """Converts value into a canonical JSON-safe structure tagging NaN/Inf values."""
+def _diagnostic_canonicalize(
+    value: Any,
+    *,
+    max_depth: int = MAX_STATE_DEPTH,
+    _depth: int = 0,
+    _path: str = "$",
+    _active_paths: dict[int, str] | None = None,
+) -> Any:
+    """Converte valor em estrutura JSON diagnóstica marcando NaN/Inf, ciclos e profundidade sem RecursionError."""
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
@@ -291,13 +390,38 @@ def _diagnostic_canonicalize(value: Any) -> Any:
         if value == 0.0:
             return 0.0
         return value
-    if isinstance(value, Mapping):
-        return {
-            str(key): _diagnostic_canonicalize(val)
-            for key, val in sorted(value.items(), key=lambda item: str(item[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_diagnostic_canonicalize(item) for item in value]
+    if _depth > max_depth:
+        return {"__depth_exceeded__": max_depth}
+    if isinstance(value, (Mapping, list, tuple)):
+        active = _active_paths if _active_paths is not None else {}
+        obj_id = id(value)
+        if obj_id in active:
+            return {"__cycle__": active[obj_id]}
+        active[obj_id] = _path
+        try:
+            if isinstance(value, Mapping):
+                return {
+                    str(key): _diagnostic_canonicalize(
+                        val,
+                        max_depth=max_depth,
+                        _depth=_depth + 1,
+                        _path=f"{_path}.{key}",
+                        _active_paths=active,
+                    )
+                    for key, val in sorted(value.items(), key=lambda item: str(item[0]))
+                }
+            return [
+                _diagnostic_canonicalize(
+                    item,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    _path=f"{_path}[{idx}]",
+                    _active_paths=active,
+                )
+                for idx, item in enumerate(value)
+            ]
+        finally:
+            active.pop(obj_id, None)
     try:
         return {"__repr__": f"{type(value).__qualname__}:{repr(value)}"}
     except Exception:
@@ -305,7 +429,7 @@ def _diagnostic_canonicalize(value: Any) -> Any:
 
 
 def _compute_diagnostic_live_digest(layer_states: Mapping[str, Any]) -> str:
-    """Computes a diagnostic canonical digest over live layer states containing NaN/Inf."""
+    """Computes a diagnostic canonical digest over live layer states containing NaN/Inf/cycles."""
     payload = json.dumps(
         _diagnostic_canonicalize(layer_states),
         sort_keys=True,
@@ -327,7 +451,8 @@ def _compute_digest(state_id: str, layer_states: Mapping[str, Any]) -> str:
         {
             "checkpoint_id": state_id,
             "layer_states": _thaw_value(layer_states),
-        }
+        },
+        max_depth=MAX_STATE_DEPTH + 1,
     )
     return _domain_hash(_DOMAIN_CHECKPOINT, payload)
 
@@ -343,7 +468,8 @@ def _compute_digest_v2(
             "checkpoint_id": state_id,
             "layer_names": sorted(layer_names),
             "layer_states": _thaw_value(layer_states),
-        }
+        },
+        max_depth=MAX_STATE_DEPTH + 1,
     )
     return _domain_hash(_DOMAIN_CHECKPOINT_V2, payload)
 

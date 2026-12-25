@@ -783,6 +783,98 @@ def jcs_canonical_bytes(payload: Any) -> bytes:
     return _jcs_encode_value(payload).encode("utf-8")
 
 
+def _validate_strict_json_utf8(value: Any) -> None:
+    """Valida recursivamente que toda string decodificada de JSON é UTF-8 estrita (sem surrogates)."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ExperimentContractError(
+                f"String inválida em UTF-8 proibida na desserialização F0.1: {value!r}",
+                reason="invalid_jcs_utf8_string",
+                invariant="F0-I03",
+            ) from exc
+    elif isinstance(value, list):
+        for item in value:
+            _validate_strict_json_utf8(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _validate_strict_json_utf8(item)
+
+
+def strict_json_loads(raw: str) -> Any:
+    """Desserializa JSON estritamente sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`), fail-closed.
+
+    Rejeita com `ExperimentContractError` (`F0-I03`):
+    - entradas que não sejam `str` ou contenham UTF-8 inválido / surrogates isolados;
+    - constantes não finitas (`NaN`, `Infinity`, `-Infinity`) via `parse_constant`;
+    - chaves duplicadas exatas ou colisões de chave após normalização Unicode NFC
+      via `object_pairs_hook`;
+    - sintaxe JSON inválida (`json.JSONDecodeError`).
+    """
+    if not isinstance(raw, str):
+        raise ExperimentContractError(
+            f"Entrada JSON estrita F0.1 deve ser str, obtido {type(raw).__name__}",
+            reason="invalid_strict_json_input",
+            invariant="F0-I03",
+        )
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ExperimentContractError(
+            "Entrada JSON inválida em UTF-8 proibida sob disciplina F0.1",
+            reason="invalid_jcs_utf8_string",
+            invariant="F0-I03",
+        ) from exc
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise ExperimentContractError(
+            f"Constante JSON não finita proibida sob disciplina F0.1: {token!r}",
+            reason="invalid_jcs_non_finite_number",
+            invariant="F0-I03",
+        )
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_raw_keys: set[str] = set()
+        for key, value in pairs:
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if key in seen_raw_keys:
+                raise ExperimentContractError(
+                    f"Chave JSON duplicada proibida sob disciplina F0.1: {key!r}",
+                    reason="jcs_duplicate_key",
+                    invariant="F0-I03",
+                )
+            if normalized_key in result:
+                raise ExperimentContractError(
+                    "Colisão de chaves JSON após normalização NFC proibida sob disciplina F0.1: "
+                    f"{normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
+                    invariant="F0-I03",
+                )
+            seen_raw_keys.add(key)
+            result[normalized_key] = value
+        return result
+
+    try:
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_strict_object_pairs_hook,
+        )
+    except ExperimentContractError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise ExperimentContractError(
+            f"JSON inválido sob disciplina F0.1: {exc}",
+            reason="invalid_json_syntax",
+            invariant="F0-I03",
+        ) from exc
+
+    _validate_strict_json_utf8(parsed)
+    return parsed
+
+
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
@@ -5645,7 +5737,7 @@ def _coerce_finetuning_method(value: Any) -> FineTuningMethod:
 
 @dataclass(frozen=True)
 class FineTuningDatasetManifestF1:
-    """Manifesto F1 imutável de dataset de fine-tuning com filtro anti-contaminação F2/F6."""
+    """Manifesto F1 imutável de dataset de fine-tuning com filtro anti-contaminação F2/F6 e DATA-G1..G3."""
 
     dataset_id: str
     method: FineTuningMethod
@@ -5656,10 +5748,20 @@ class FineTuningDatasetManifestF1:
     eval_contamination_rate_pct: float = 0.0
     contaminated_eval_items: int = 0
     eval_suites_checked: tuple[str, ...] = ()
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
+    versioned_data_card: VersionedDataCard | None = None
+    generalization_hypothesis: GeneralizationHypothesis | None = None
     schema_version: str = FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION
 
-    def to_canonical_dict(self) -> dict[str, Any]:
-        """Valida em modo fail-closed o manifesto F1 de fine-tuning e bloqueia contaminação > 0%."""
+    def validate_gpai_provenance(self) -> dict[str, Any]:
+        """Valida em modo fail-closed proveniência GPAI e VersionedDataCard via validador canônico."""
+        return validate_gpai_training_data_provenance(
+            self.training_data_provenance,
+            self.versioned_data_card,
+        )
+
+    def to_canonical_dict(self, *, require_gpai_data_provenance: bool = True) -> dict[str, Any]:
+        """Valida em modo fail-closed o manifesto F1 de fine-tuning (contaminação <= 0% e DATA-G1..G3)."""
         if self.schema_version != FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION:
             raise ExperimentContractError(
                 "schema_version incompatível em FineTuningDatasetManifestF1: "
@@ -5730,7 +5832,7 @@ class FineTuningDatasetManifestF1:
                 invariant="F0-I03",
             )
 
-        return {
+        canonical: dict[str, Any] = {
             "contaminated_eval_items": contaminated_items,
             "contamination_filter": contamination_cfg,
             "dataset_id": dataset_id,
@@ -5742,6 +5844,76 @@ class FineTuningDatasetManifestF1:
             "schema_version": self.schema_version,
             "tokenizer_digest": tokenizer_digest,
         }
+
+        has_provenance = (
+            not isinstance(self.training_data_provenance, (str, bytes))
+            and isinstance(self.training_data_provenance, Sequence)
+            and len(self.training_data_provenance) > 0
+        )
+        if isinstance(self.training_data_provenance, (str, bytes)) or not isinstance(
+            self.training_data_provenance, Sequence
+        ):
+            raise ExperimentContractError(
+                "training_data_provenance deve ser sequência de TrainingDataProvenanceRecord.",
+                reason="invalid_training_data_provenance_record",
+                invariant="F0-I03",
+            )
+
+        if require_gpai_data_provenance or (
+            has_provenance and self.versioned_data_card is not None
+        ):
+            gpai_summary = validate_gpai_training_data_provenance(
+                self.training_data_provenance,
+                self.versioned_data_card,
+            )
+            canonical["training_data_provenance"] = gpai_summary["training_data_provenance"]
+            canonical["training_data_provenance_digest"] = gpai_summary[
+                "training_data_provenance_digest"
+            ]
+            canonical["versioned_data_card"] = gpai_summary["data_card"]
+            canonical["versioned_data_card_digest"] = gpai_summary["data_card_digest"]
+        else:
+            if has_provenance:
+                prov_canonical: list[dict[str, Any]] = []
+                for record in self.training_data_provenance:
+                    if not isinstance(record, TrainingDataProvenanceRecord):
+                        raise ExperimentContractError(
+                            "Cada entrada de training_data_provenance deve ser TrainingDataProvenanceRecord.",
+                            reason="invalid_training_data_provenance_record",
+                            invariant="F0-I03",
+                        )
+                    prov_canonical.append(record.to_canonical_dict())
+                prov_canonical.sort(key=lambda item: (item["source"], item["license"]))
+                canonical["training_data_provenance"] = prov_canonical
+                canonical["training_data_provenance_digest"] = sha256_canonical(prov_canonical)
+            if self.versioned_data_card is not None:
+                if not isinstance(self.versioned_data_card, VersionedDataCard):
+                    raise ExperimentContractError(
+                        "versioned_data_card deve ser instância válida de VersionedDataCard.",
+                        reason="invalid_versioned_data_card",
+                        invariant="F0-I03",
+                    )
+                canonical["versioned_data_card"] = self.versioned_data_card.to_canonical_dict()
+                canonical["versioned_data_card_digest"] = (
+                    self.versioned_data_card.canonical_digest()
+                )
+
+        if self.generalization_hypothesis is not None:
+            if not isinstance(self.generalization_hypothesis, GeneralizationHypothesis):
+                raise ExperimentContractError(
+                    "generalization_hypothesis deve ser instância válida de GeneralizationHypothesis.",
+                    reason="invalid_generalization_hypothesis",
+                    invariant="F0-I03",
+                )
+            self.generalization_hypothesis.validate()
+            canonical["generalization_hypothesis"] = (
+                self.generalization_hypothesis.to_canonical_dict()
+            )
+            canonical["generalization_hypothesis_digest"] = (
+                self.generalization_hypothesis.canonical_digest()
+            )
+
+        return canonical
 
     def canonical_digest(self) -> str:
         """Retorna o digest SHA-256 canônico do manifesto F1 de fine-tuning."""
@@ -6624,6 +6796,7 @@ __all__ = [
     "sha256_jcs_canonical",
     "sign_cognitive_prereg_contract",
     "sign_measurement",
+    "strict_json_loads",
     "transition_task_state",
     "validate_criteria_integrity",
     "validate_finetuning_dataset_contamination",

@@ -120,6 +120,11 @@ export function serializeDocumentListQuery(state: Partial<DocumentListQueryState
   return buildDocumentListQuery(state).toString();
 }
 
+export function buildGlobalSearchHref(query: string): string {
+  const serialized = buildDocumentListQuery({ q: query }).toString();
+  return serialized ? `/documentos?${serialized}` : '/documentos';
+}
+
 export function hasActiveDocumentListFilters(state: Partial<DocumentListQueryState>): boolean {
   const q = typeof state.q === 'string' ? state.q.trim() : '';
   const normalizedState = normalizeStateFilter(state.state);
@@ -347,7 +352,7 @@ export function writeLocalDraft(
   const target = resolveStorage(storage);
   if (!target) return null;
 
-  // Never persist credentials, Ed25519 private keys, passwords, or signatures —
+  // Never persist credentials, Ed25519 private keys, passwords, or signatures:
   // only the non-secret document draft fields and revision metadata.
   const payload: LocalDocumentDraft = {
     title: String(fields.title ?? ''),

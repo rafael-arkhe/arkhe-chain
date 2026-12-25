@@ -1,0 +1,30 @@
+{
+  "schema": "arkhe.establishment.block0/1.0",
+  "protocol": "AACA-EST-001 v1.0-draft",
+  "recordedAt": "2026-12-25T19:07:30.884Z",
+  "contractDigest": "sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c",
+  "items": [
+    { "checkId": "0.01", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "operationalDefinition", "note": "ARKHE-VALIDATED definido operacionalmente; AGI genérico explicitamente não reivindicado" },
+    { "checkId": "0.02", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "capabilities.included", "note": "capacidades incluídas enumeradas" },
+    { "checkId": "0.03", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "capabilities.excluded", "note": "capacidades excluídas enumeradas" },
+    { "checkId": "0.04", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "capabilities.generalVsSpecialized", "note": "sistema especializado; generalidade fora de escopo" },
+    { "checkId": "0.05", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "capabilities.modelVsSystem", "note": "sistema completo avaliado; sem pesos de modelo" },
+    { "checkId": "0.06", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "evaluatedSystem", "note": "versão de código + pin sha3 do artefato avaliado" },
+    { "checkId": "0.07", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.toolsScaffolds", "note": "nenhuma ferramenta/scaffold externo" },
+    { "checkId": "0.08", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.learningDuringEvaluation", "note": "false — aprendizagem não permitida" },
+    { "checkId": "0.09", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.persistentMemoryBetweenTasks", "note": "false — memória persistente não permitida" },
+    { "checkId": "0.10", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.internetAccess", "note": "false — acesso à rede não permitido" },
+    { "checkId": "0.11", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.humanInterventionDuringRun", "note": "false — intervenção humana não permitida em execução" },
+    { "checkId": "0.12", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.autonomyInvalidatingInterventions", "note": "intervenções que invalidam autonomia enumeradas" },
+    { "checkId": "0.13", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.taskPopulation", "note": "população de referência: grid semente×defeito + bateria" },
+    { "checkId": "0.14", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.environment", "note": "runtime, PRNG e armazenamento declarados" },
+    { "checkId": "0.15", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "conditions.budget", "note": "orçamento computacional e temporal definido" },
+    { "checkId": "0.16", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "criteria", "note": "critérios de sucesso/fracasso pré-registrados em código (antes da execução)" },
+    { "checkId": "0.17", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "generalizationLimits", "note": "limites de generalização explícitos" },
+    { "checkId": "0.18", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "assumptions", "note": "hipóteses e pressupostos registrados" },
+    { "checkId": "0.19", "status": "PASS", "evidence": "CLAIM-CONTRACT:ARKHE-CLAIM-CONTRACT v1.0.0 sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c", "field": "authoredBy", "note": "autoria registrada" },
+    { "checkId": "0.20", "status": "NOT_RUN", "note": "revisao independente real pendente — bloqueia G0 (fail-closed)" }
+  ],
+  "blockStatus": "INCOMPLETE",
+  "satisfied": "19/20"
+}

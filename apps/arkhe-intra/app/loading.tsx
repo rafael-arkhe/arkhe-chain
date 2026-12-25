@@ -1,1 +1,11 @@
-export default function Loading() { return <section className="panel status-page" role="status" aria-live="polite" aria-busy="true"><span className="spinner" style={{ display: "inline-block", marginBottom: 20 }} aria-hidden="true" /><p className="eyebrow">ARKHE-INTRA</p><h2>Preparando seu conteúdo</h2><p>Estamos consultando os documentos e as evidências do seu ambiente.</p></section>; }
+import { ArkheLoadingSkeleton } from '@arkhe/ui';
+
+export default function Loading() {
+  return (
+    <ArkheLoadingSkeleton
+      eyebrow="ARKHE-INTRA"
+      title="Preparando seu conteúdo"
+      description="Estamos consultando os documentos e as evidências do seu ambiente."
+    />
+  );
+}

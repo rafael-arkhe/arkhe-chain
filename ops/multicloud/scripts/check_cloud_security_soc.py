@@ -33,6 +33,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import (  # noqa: E402
+    StrictParseError,
+    strict_json_load_object,
+    strict_yaml_safe_load,
+    strict_yaml_safe_load_all,
+)
+
 try:
     import yaml  # type: ignore[import-untyped]
 except ModuleNotFoundError:  # pragma: no cover - fallback when running markdown-only audits
@@ -325,7 +336,23 @@ def _audit_rendered_network_policies(chart_dir: Path, base: Path) -> list[Findin
             )
             continue
 
-        docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+        try:
+            docs = [
+                d
+                for d in strict_yaml_safe_load_all(
+                    res.stdout, source=f"{_rel(chart_dir, base)} ({profile})"
+                )
+                if isinstance(d, dict)
+            ]
+        except StrictParseError as exc:
+            findings.append(
+                Finding(
+                    code="NETPOL_HELM_RENDER_FAILED",
+                    path=_rel(chart_dir, base),
+                    message=f"YAML inválido renderizado pelo helm template ({profile}): {exc}",
+                )
+            )
+            continue
         netpols = [d for d in docs if d.get("kind") == "NetworkPolicy"]
         if not netpols:
             findings.append(
@@ -385,8 +412,8 @@ def audit_network_policy(
         return [Finding("NETPOL_VALUES_MISSING", _rel(values_path, base), "values.yaml ausente.")]
 
     try:
-        values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
+        values = strict_yaml_safe_load(values_path, source=_rel(values_path, base))
+    except (OSError, StrictParseError) as exc:
         return [
             Finding(
                 "NETPOL_VALUES_INVALID_YAML",
@@ -466,8 +493,8 @@ def audit_network_policy(
         )
     else:
         try:
-            schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+            schema = strict_json_load_object(schema_path, source=_rel(schema_path, base))
+        except (OSError, StrictParseError) as exc:
             findings.append(
                 Finding(
                     "NETPOL_SCHEMA_INVALID_JSON",
@@ -1053,8 +1080,8 @@ def audit_falco_and_prometheus_soc(
         )
     else:
         try:
-            falco_entries = yaml.safe_load(falco_path.read_text(encoding="utf-8"))
-        except yaml.YAMLError as exc:
+            falco_entries = strict_yaml_safe_load(falco_path, source=_rel(falco_path, base))
+        except (OSError, StrictParseError) as exc:
             findings.append(
                 Finding(
                     "FALCO_RULES_INVALID_YAML",
@@ -1145,8 +1172,8 @@ def audit_falco_and_prometheus_soc(
         )
     else:
         try:
-            soc_doc = yaml.safe_load(soc_rules_path.read_text(encoding="utf-8"))
-        except yaml.YAMLError as exc:
+            soc_doc = strict_yaml_safe_load(soc_rules_path, source=_rel(soc_rules_path, base))
+        except (OSError, StrictParseError) as exc:
             findings.append(
                 Finding(
                     "PROM_SOC_RULES_INVALID_YAML",
@@ -1490,8 +1517,8 @@ def audit_falco_and_prometheus_soc(
         )
     else:
         try:
-            prom_cfg = yaml.safe_load(prom_path.read_text(encoding="utf-8"))
-        except yaml.YAMLError as exc:
+            prom_cfg = strict_yaml_safe_load(prom_path, source=_rel(prom_path, base))
+        except (OSError, StrictParseError) as exc:
             findings.append(
                 Finding(
                     "PROM_CONFIG_INVALID_YAML",
@@ -1670,8 +1697,8 @@ def audit_falco_and_prometheus_soc(
         )
     else:
         try:
-            am_cfg = yaml.safe_load(am_path.read_text(encoding="utf-8"))
-        except yaml.YAMLError as exc:
+            am_cfg = strict_yaml_safe_load(am_path, source=_rel(am_path, base))
+        except (OSError, StrictParseError) as exc:
             findings.append(
                 Finding(
                     "AM_CONFIG_INVALID_YAML",
@@ -1779,8 +1806,8 @@ def _overlay_enforces_strict_mtls(values_path: Path) -> bool:
     raw = values_path.read_text(encoding="utf-8")
     if yaml is not None:
         try:
-            doc = yaml.safe_load(raw)
-        except yaml.YAMLError:
+            doc = strict_yaml_safe_load(raw, source=str(values_path))
+        except StrictParseError:
             return False
         if not isinstance(doc, dict):
             return False

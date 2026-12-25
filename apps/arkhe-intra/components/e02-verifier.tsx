@@ -1,5 +1,5 @@
 'use client';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Cpu, FileJson, Play, ShieldAlert, ShieldCheck, WifiOff } from 'lucide-react';
 import { createReactI18n } from '@arkhe/i18n-pt-br/react';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
@@ -7,6 +7,8 @@ import e02Catalog from '@arkhe/i18n-pt-br/catalogs/e02';
 import { api } from '@/lib/client';
 import { validateE02UploadFile, verifyE02Browser } from '@/lib/e02-browser.mjs';
 import type { E02VerifierWasm } from '@/lib/e02-browser.mjs';
+import { formatE02ReportJson } from '@/lib/e02-report.mjs';
+import { CopyButton } from './copy-button';
 import { Digest, Notice } from './ui';
 
 import type { E02Result as Result } from '@/lib/e02.mjs';
@@ -53,6 +55,24 @@ export function E02Verifier() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const ready = Boolean(texts.dataset && texts.ref && texts.anchor);
+  const hasState = Boolean(
+    texts.dataset || texts.ref || texts.anchor || expectedCount || isDemo || result || error,
+  );
+  const formattedReport = useMemo(
+    () => formatE02ReportJson({ engine, isDemo, result }),
+    [engine, isDemo, result],
+  );
+
+  function clearAll() {
+    setTexts(EMPTY);
+    setNames(EMPTY);
+    setExpectedCount('');
+    setIsDemo(false);
+    setResult(null);
+    setEngine(null);
+    setDialogOpen(false);
+    setError('');
+  }
 
   function clearSlotOnError(key: SlotKey, message: string) {
     setIsDemo(Object.entries(names).some(([slot, name]) => slot !== key && name.endsWith('(demo)')));
@@ -156,9 +176,9 @@ export function E02Verifier() {
   }
 
   function download() {
-    if (!result) return;
+    if (!result || !formattedReport) return;
     triggerBlobDownload(
-      `${JSON.stringify({ engine, synthetic_demo: isDemo, ...result }, null, 2)}\n`,
+      `${formattedReport}\n`,
       'application/json',
       'laudo-e02.json',
     );
@@ -209,6 +229,14 @@ export function E02Verifier() {
             <button className="button secondary" type="button" onClick={demo} disabled={busy}>
               {t('actions.loadDemo')}
             </button>
+            <button
+              className="button secondary"
+              type="button"
+              onClick={clearAll}
+              disabled={busy || !hasState}
+            >
+              {t('actions.clear')}
+            </button>
           </div>
         </form>
 
@@ -242,28 +270,28 @@ export function E02Verifier() {
             <dl>
               <div>
                 <dt>{t('result.root')}</dt>
-                <dd>{result.observed.root ? <Digest value={result.observed.root} /> : '—'}</dd>
+                <dd>{result.observed.root ? <Digest value={result.observed.root} /> : '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.leaves')}</dt>
-                <dd>{result.observed.n ?? '—'}</dd>
+                <dd>{result.observed.n ?? '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.anchor')}</dt>
-                <dd>{result.observed.anchor_ref ? <Digest value={result.observed.anchor_ref} /> : '—'}</dd>
+                <dd>{result.observed.anchor_ref ? <Digest value={result.observed.anchor_ref} /> : '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.slotPayer')}</dt>
                 <dd>
-                  {result.observed.anchor_slot ?? '—'} ·{' '}
+                  {result.observed.anchor_slot ?? '–'} ·{' '}
                   <span className="mono">
-                    {result.observed.anchor_payer ? `${result.observed.anchor_payer.slice(0, 8)}…` : '—'}
+                    {result.observed.anchor_payer ? `${result.observed.anchor_payer.slice(0, 8)}…` : '–'}
                   </span>
                 </dd>
               </div>
               <div>
                 <dt>{t('result.datasetDigest')}</dt>
-                <dd>{result.observed.dataset_digest ? <Digest value={result.observed.dataset_digest} /> : '—'}</dd>
+                <dd>{result.observed.dataset_digest ? <Digest value={result.observed.dataset_digest} /> : '–'}</dd>
               </div>
               <div>
                 <dt>{t('result.provenance')}</dt>
@@ -276,11 +304,21 @@ export function E02Verifier() {
             </dl>
             <details>
               <summary>{t('result.jsonSummary')}</summary>
-              <pre className="mono break-all">{JSON.stringify(result, null, 2)}</pre>
+              <pre className="mono break-all">{formattedReport}</pre>
             </details>
-            <button className="button secondary" type="button" onClick={download}>
-              {t('actions.downloadReport')}
-            </button>
+            <div className="page-actions">
+              <CopyButton
+                value={formattedReport}
+                label={t('actions.copyReport')}
+                copiedLabel={t('actions.copyReportCopied')}
+                ariaLabel={t('actions.copyReportAriaLabel')}
+                copiedAnnouncement={t('actions.copyReportCopiedAnnouncement')}
+                failedAnnouncement={t('actions.copyReportFailedAnnouncement')}
+              />
+              <button className="button secondary" type="button" onClick={download}>
+                {t('actions.downloadReport')}
+              </button>
+            </div>
           </section>
         ) : null}
       </div>

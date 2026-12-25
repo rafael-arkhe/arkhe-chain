@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildDocumentListQuery,
+  buildGlobalSearchHref,
   clearLocalDraft,
   clearStaleDocumentDrafts,
   DEFAULT_DOCUMENT_LIST_QUERY,
@@ -477,5 +478,64 @@ test('documentos/novo binds Ctrl/Cmd+S shortcut with preventDefault, double-fire
     novoSrc,
     /Ctrl\+S[\s\S]*Cmd\+S/,
     'app/documentos/novo/page.tsx must display a discrete Ctrl+S / Cmd+S shortcut hint near the save button',
+  );
+});
+
+test('buildGlobalSearchHref builds /documentos?q=... via buildDocumentListQuery and omits empty queries', () => {
+  assert.equal(buildGlobalSearchHref(''), '/documentos');
+  assert.equal(buildGlobalSearchHref('   '), '/documentos');
+
+  const expected = `/documentos?${buildDocumentListQuery({ q: 'Política de IA' }).toString()}`;
+  assert.equal(buildGlobalSearchHref('Política de IA'), expected);
+  assert.equal(buildGlobalSearchHref('  Política de IA  '), expected);
+
+  const queryString = buildGlobalSearchHref('  governança  ').split('?')[1] ?? '';
+  assert.deepEqual(parseDocumentListQuery(queryString), {
+    ...DEFAULT_DOCUMENT_LIST_QUERY,
+    q: 'governança',
+  });
+});
+
+test('Shell global search syncs with /documentos ?q= query string and ui-store removes orphan search state', () => {
+  const uiStoreSrc = readFileSync(join(appRoot, 'lib/ui-store.ts'), 'utf8');
+  assert.equal(
+    /\bsearch\s*:/.test(uiStoreSrc),
+    false,
+    'lib/ui-store.ts must not export orphaned search state',
+  );
+  assert.equal(
+    /\bsetSearch\b/.test(uiStoreSrc),
+    false,
+    'lib/ui-store.ts must not export orphaned setSearch action',
+  );
+
+  const shellSrc = readFileSync(join(appRoot, 'components/shell.tsx'), 'utf8');
+  assert.equal(
+    shellSrc.includes('useUi'),
+    false,
+    'components/shell.tsx must not read orphaned search/setSearch from useUi',
+  );
+  assert.ok(
+    shellSrc.includes('buildGlobalSearchHref'),
+    'components/shell.tsx must import and use buildGlobalSearchHref',
+  );
+  assert.ok(
+    shellSrc.includes('useSearchParams'),
+    'components/shell.tsx must use useSearchParams to sync global search with /documentos',
+  );
+  assert.match(
+    shellSrc,
+    /searchParams\.get\(['"]q['"]\)/,
+    'components/shell.tsx must sync the global search input with searchParams.get("q") when on /documentos',
+  );
+  assert.match(
+    shellSrc,
+    /router\.push\(buildGlobalSearchHref\(/,
+    'components/shell.tsx must navigate via router.push(buildGlobalSearchHref(...)) on submit',
+  );
+  assert.match(
+    shellSrc,
+    /aria-label="Limpar pesquisa"[\s\S]*?onClick=\{[\s\S]*?pathname === ['"]\/documentos['"][\s\S]*?router\.push\(/,
+    'components/shell.tsx Limpar pesquisa button must clear ?q in the URL when already on /documentos',
   );
 });

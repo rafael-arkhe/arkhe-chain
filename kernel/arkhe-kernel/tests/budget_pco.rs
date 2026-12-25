@@ -285,6 +285,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
                 unsupervised_replication_requested: false,
             },
             invariant_outcomes,
+            compute_receipt_digest: None,
         },
         &signing_key,
     )

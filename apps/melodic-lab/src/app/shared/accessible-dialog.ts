@@ -23,6 +23,7 @@ export interface AccessibleDialogOptions<D = unknown> {
   width?: string;
   maxHeight?: string;
   panelClass?: string | string[];
+  canClose?: () => boolean;
 }
 
 const TABBABLE_SELECTOR = [
@@ -38,6 +39,7 @@ export class NativeDialogRef<R = unknown> {
   private readonly closedSubject = new Subject<R | undefined>();
   private isClosed = false;
   private disposeFn: (() => void) | null = null;
+  private closeGuard: (() => boolean) | null = null;
 
   readonly closed: Observable<R | undefined> = this.closedSubject.asObservable();
 
@@ -46,11 +48,23 @@ export class NativeDialogRef<R = unknown> {
     this.disposeFn = dispose;
   }
 
-  close(result?: R): void {
+  setCloseGuard(guard: (() => boolean) | null): void {
+    this.closeGuard = guard;
+  }
+
+  canClose(): boolean {
+    return this.closeGuard ? this.closeGuard() : true;
+  }
+
+  close(result?: R, options?: { force?: boolean }): void {
     if (this.isClosed) {
       return;
     }
+    if (!options?.force && !this.canClose()) {
+      return;
+    }
     this.isClosed = true;
+    this.closeGuard = null;
     const dispose = this.disposeFn;
     this.disposeFn = null;
     dispose?.();
@@ -72,6 +86,9 @@ export class NativeDialogService {
     options: AccessibleDialogOptions<D>,
   ): NativeDialogRef<R> {
     const dialogRef = new NativeDialogRef<R>();
+    if (options.canClose) {
+      dialogRef.setCloseGuard(options.canClose);
+    }
 
     if (!isPlatformBrowser(this.platformId)) {
       return dialogRef;
@@ -125,6 +142,9 @@ export class NativeDialogService {
 
     const onCancel = (event: Event) => {
       event.preventDefault();
+      if (!dialogRef.canClose()) {
+        return;
+      }
       dialogRef.close();
     };
 
@@ -132,12 +152,18 @@ export class NativeDialogService {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        if (!dialogRef.canClose()) {
+          return;
+        }
         dialogRef.close();
       }
     };
 
     const onBackdropClick = (event: MouseEvent) => {
       if (event.target === dialog) {
+        if (!dialogRef.canClose()) {
+          return;
+        }
         dialogRef.close();
       }
     };
@@ -187,9 +213,9 @@ export class NativeDialogService {
     return dialogRef;
   }
 
-  closeAll(): void {
+  closeAll(options?: { force?: boolean }): void {
     for (const ref of Array.from(this.openDialogs)) {
-      ref.close();
+      ref.close(undefined, { force: options?.force ?? true });
     }
   }
 }

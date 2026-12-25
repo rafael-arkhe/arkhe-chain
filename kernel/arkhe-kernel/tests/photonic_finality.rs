@@ -2041,7 +2041,7 @@ mod external_rust_h5_verifier_tests {
 
     fn compile_and_locate_external_verifier() -> PathBuf {
         let root = workspace_root();
-        let manifest_path = root.join("tools/photonic-h5-verifier/Cargo.toml");
+        let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
         assert!(
             manifest_path.is_file(),
             "manifesto do verificador externo ausente em {}",
@@ -2235,7 +2235,8 @@ mod external_rust_h5_verifier_tests {
     #[test]
     fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering() {
         // 1. Garante isolamento de TCB: Cargo.toml do verificador não depende de arkhe-kernel nem de outros crates arkhe-*.
-        let verifier_manifest_path = workspace_root().join("tools/photonic-h5-verifier/Cargo.toml");
+        let verifier_manifest_path =
+            workspace_root().join("verification/crates/photonic-h5-verifier/Cargo.toml");
         let manifest_raw = std::fs::read_to_string(&verifier_manifest_path).unwrap_or_else(|err| {
             panic!(
                 "manifesto do verificador externo ausente em {}: {err}",
@@ -2244,20 +2245,20 @@ mod external_rust_h5_verifier_tests {
         });
         assert!(
             !manifest_raw.contains("arkhe-kernel"),
-            "tools/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-kernel"
+            "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-kernel"
         );
         assert!(
             !manifest_raw.contains("arkhe-core"),
-            "tools/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-core"
+            "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-core"
         );
         assert!(
             !manifest_raw.contains("PhotonicFinalitySink"),
-            "tools/photonic-h5-verifier/Cargo.toml não pode referenciar PhotonicFinalitySink"
+            "verification/crates/photonic-h5-verifier/Cargo.toml não pode referenciar PhotonicFinalitySink"
         );
         for required_dep in ["serde_json", "blake3", "ed25519-dalek"] {
             assert!(
             manifest_raw.contains(required_dep),
-            "dependência obrigatória ausente em tools/photonic-h5-verifier/Cargo.toml: {required_dep}"
+            "dependência obrigatória ausente em verification/crates/photonic-h5-verifier/Cargo.toml: {required_dep}"
         );
         }
 

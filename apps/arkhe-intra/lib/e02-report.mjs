@@ -7,3 +7,16 @@ export function isCompleteE02Report(result) {
     result.checks.every((check, index) => check.id === index &&
       check.status === 'PASS' && check.reason === null);
 }
+
+export function formatE02ReportJson({ engine = null, isDemo = false, result } = {}) {
+  if (!result) return '';
+  return JSON.stringify(
+    {
+      engine: engine ?? null,
+      synthetic_demo: Boolean(isDemo),
+      ...result,
+    },
+    null,
+    2,
+  );
+}

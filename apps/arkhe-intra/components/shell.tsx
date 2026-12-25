@@ -2,9 +2,10 @@
 import Link from 'next/link';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useRef, useState } from 'react';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  ArrowRight,
   ShieldCheck,
   Search,
   LayoutDashboard,
@@ -23,8 +24,8 @@ import {
   Users,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
-import { api, buildLoginRedirectHref } from '@/lib/client';
-import { useUi } from '@/lib/ui-store';
+import { api, buildLoginRedirectHref, resolveShellStatusBannerState } from '@/lib/client';
+import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
 
@@ -80,14 +81,17 @@ function initials(name: string): string {
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname(),
     router = useRouter(),
+    searchParams = useSearchParams(),
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [isMobileViewport, setIsMobileViewport] = useState(false),
+    [logoutBusy, setLogoutBusy] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
-  const search = useUi(s => s.search),
-    setSearch = useUi(s => s.setSearch);
+  const [search, setSearch] = useState(() =>
+    pathname === '/documentos' ? (searchParams.get('q') ?? '') : '',
+  );
   const publicAccess =
     pathname === '/login' ||
     pathname === '/registro' ||
@@ -125,6 +129,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setMenuOpen(false);
   }, [pathname]);
+
+  useEffect(() => {
+    if (pathname !== '/documentos') return;
+    const nextQuery = searchParams.get('q') ?? '';
+    setSearch(current => (current.trim() === nextQuery.trim() ? current : nextQuery));
+  }, [pathname, searchParams]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -169,6 +179,26 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   const configuredSurfaceUrls = getConfiguredSurfaceUrls();
   const hasConfiguredSurfaces = Object.keys(configuredSurfaceUrls).length > 0;
+  const bannerState = resolveShellStatusBannerState({
+    data: dashboard.data,
+    isError: dashboard.isError,
+  });
+
+  async function handleLogout() {
+    if (logoutBusy) return;
+    setLogoutBusy(true);
+    setLogoutError('');
+    try {
+      await api('logout', {});
+      queryClient.clear();
+      setMenuOpen(false);
+      router.push('/login');
+    } catch {
+      setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
+    } finally {
+      setLogoutBusy(false);
+    }
+  }
 
   return (
     <>
@@ -201,7 +231,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           className="global-search"
           onSubmit={event => {
             event.preventDefault();
-            router.push('/documentos');
+            router.push(buildGlobalSearchHref(search));
           }}
         >
           <Search size={17} aria-hidden="true" />
@@ -219,6 +249,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
               aria-label="Limpar pesquisa"
               onClick={() => {
                 setSearch('');
+                if (pathname === '/documentos' && searchParams.has('q')) {
+                  const nextParams = new URLSearchParams(searchParams.toString());
+                  nextParams.delete('q');
+                  const serialized = nextParams.toString();
+                  router.push(serialized ? `/documentos?${serialized}` : buildGlobalSearchHref(''));
+                }
                 searchInput.current?.focus();
               }}
             >
@@ -249,38 +285,30 @@ export function Shell({ children }: { children: React.ReactNode }) {
           type="button"
           className="icon-button"
           aria-label="Sair da conta"
-          onClick={async () => {
-            try {
-              await api('logout', {});
-              queryClient.clear();
-              setMenuOpen(false);
-              router.push('/login');
-            } catch {
-              setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-            }
-          }}
+          disabled={logoutBusy}
+          aria-busy={logoutBusy || undefined}
+          onClick={() => void handleLogout()}
         >
           <LogOut size={18} />
         </button>
       </header>
       <div className="status-banner">
-        <LiveStatus
-          message={
-            dashboard.data
-              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'Aprovado' : 'Reprovado'} · ${dashboard.data.counts.events} eventos registrados`
-              : 'Integridade da trilha local: Consultando…'
-          }
-        >
-          <Badge
-            verdict={
-              dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
-            }
-          />{' '}
+        <LiveStatus message={bannerState.liveMessage}>
+          <Badge verdict={bannerState.verdict} />{' '}
           <span>
-            <strong>Integridade da trilha local</strong> ·{' '}
-            {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
+            <strong>Integridade da trilha local</strong> · {bannerState.summaryText}
           </span>
         </LiveStatus>
+        {bannerState.kind === 'error' ? (
+          <button
+            type="button"
+            className="billing-retry-btn"
+            disabled={dashboard.isFetching}
+            onClick={() => void dashboard.refetch()}
+          >
+            Tentar novamente
+          </button>
+        ) : null}
         <span className="banner-secondary">
           Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
           atestação de tenant
@@ -355,11 +383,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   <p>Cada estado informa o que foi efetivamente verificado.</p>
                   {canAccessRoute('/auditoria', user.data.role) ? (
                     <Link href="/auditoria" onClick={() => setMenuOpen(false)}>
-                      Explorar evidências →
+                      Explorar evidências <ArrowRight size={14} aria-hidden="true" />
                     </Link>
                   ) : (
                     <Link href="/verificar" onClick={() => setMenuOpen(false)}>
-                      Verificar evidências →
+                      Verificar evidências <ArrowRight size={14} aria-hidden="true" />
                     </Link>
                   )}
                 </div>
@@ -405,9 +433,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <strong>Confiança verificável</strong>
               <p>Cada estado informa o que foi efetivamente verificado.</p>
               {canAccessRoute('/auditoria', user.data.role) ? (
-                <Link href="/auditoria">Explorar evidências →</Link>
+                <Link href="/auditoria">
+                  Explorar evidências <ArrowRight size={14} aria-hidden="true" />
+                </Link>
               ) : (
-                <Link href="/verificar">Verificar evidências →</Link>
+                <Link href="/verificar">
+                  Verificar evidências <ArrowRight size={14} aria-hidden="true" />
+                </Link>
               )}
             </div>
           </aside>

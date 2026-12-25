@@ -1676,7 +1676,8 @@ def main(argv: list[str] | None = None) -> int:
         rp_path = Path(args.report_out)
         rp_path.parent.mkdir(parents=True, exist_ok=True)
         rp_path.write_text(
-            json.dumps(result["report"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            json.dumps(result["report"], indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
         print(f"Relatório Dream-RSI salvo em {rp_path}")
     return 1 if result["aborted"] else 0

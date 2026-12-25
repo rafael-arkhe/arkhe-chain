@@ -1,0 +1,626 @@
+"""Suíte consumidora fail-closed dos contratos e motor DB-ASI (`DB-ASI-I01..I15`).
+
+Cobre obrigatoriamente:
+- Validação G4 de todos os JSON Schemas Draft 2020-12 (`additionalProperties: false`
+  recursivo + vetores positivos/negativos);
+- Lei `Committed(T, Profile) ∧ (F ∈ F_covered(Profile)) ⇒ Recoverable(T, F, Profile)`
+  com rejeição explícita de `WAL_fsync_local` isolado em `F3` (`Replicated_ControlPlane`);
+- `CommitSequenceAuthority` subordinando `control_ctx` (`SERIALIZABLE`) a
+  `commit_seq ≡ LP_commit_seq`, abortando com `ERR_STALE_COMMIT_SEQ` em regressão,
+  divergência de LP ou `fencing_token` obsoleto, e `ERR_WRONG_PARTITION` em partição errada;
+- Marca d'água lógica monotônica `safe_reclaim_seq` em `(protocol_epoch, commit_seq)`
+  imune a `TM-DB-19` sob desvio arbitrário de `wall-clock`;
+- Reconciliação `O0 × DB-ASI` (incluindo `O0-I15` via `compute_idempotency_fingerprint`);
+- Todos os 15 invariantes `DB-ASI-I01..I15` e acoplamento fail-closed no consumidor
+  `independent_assurance.AGIValidationGate`.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from arkhe_runtime.aaca_db_arch_contracts import (
+    AACA_DB_ARCH_SCHEMA_FILENAMES,
+    AACA_DB_ARCH_SCHEMAS,
+    JSON_SCHEMA_DRAFT_2020_12,
+    REQUIRED_DB_ASI_INVARIANT_COUNT,
+    AacaDbArchError,
+    CommitReceipt,
+    DbAsiAssessmentBundle,
+    DbAsiEngineProtocol,
+    DbAsiInvariantId,
+    DbAsiMaturityVector,
+    DbAsiVerdictStatus,
+    DurabilityMechanism,
+    DurabilityProfile,
+    ErrProhibitedLocalFsyncInF3,
+    ErrStaleCommitSeq,
+    ErrWallClockComparisonProhibited,
+    ErrWrongPartition,
+    FailureClass,
+    IsolationLevel,
+    MonotonicSeq,
+    O0ReconciliationClass,
+    O0ReconciliationRecord,
+    SafeReclaimWatermark,
+    SnapshotWatermarkEntry,
+    get_db_arch_schema,
+    list_db_arch_schema_names,
+)
+from arkhe_runtime.aaca_db_arch_engine import (
+    AacaDbArchEngine,
+    CommitSequenceAuthority,
+    can_reclaim_seq,
+    compute_db_arch_jcs_digest,
+    compute_safe_reclaim_watermark,
+    evaluate_db_asi_architecture,
+    parse_db_arch_strict_json,
+    reconcile_o0_with_db_asi,
+    validate_db_arch_schema,
+    validate_durability_recoverability,
+)
+from arkhe_runtime.aema_p30_primitives import (
+    build_idempotency_payload_pr,
+    compute_idempotency_fingerprint,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.independent_assurance import (
+    AGIValidationGate,
+    AssuranceGateStatus,
+)
+from jsonschema import Draft202012Validator, ValidationError
+
+
+def _build_valid_o0_i15_payload_pr(tx_suffix: str = "tx-001") -> dict[str, Any]:
+    return build_idempotency_payload_pr(
+        authenticated_tenant_id="tenant-arkhe-control",
+        subject_id="control-plane-sequencer",
+        action_type="DB_CONTROL_COMMIT",
+        target_ref=f"partition/p0/{tx_suffix}",
+        authorized_arguments={"isolation": "SERIALIZABLE", "profile": "Replicated_ControlPlane"},
+        execution_arguments={"isolation": "SERIALIZABLE", "profile": "Replicated_ControlPlane"},
+        transformation_ref="transform:canonical-db-commit-v1",
+        adapter_id="arkhe-db-control-adapter",
+        adapter_version="1.0.0",
+    )
+
+
+def _build_complete_bundle(
+    *,
+    profile: DurabilityProfile = DurabilityProfile.REPLICATED_CONTROL_PLANE,
+    partition_id: str = "control-p0",
+) -> DbAsiAssessmentBundle:
+    mechanisms = (
+        (DurabilityMechanism.QUORUM_REPLICATED_WAL, DurabilityMechanism.WAL_FSYNC_LOCAL)
+        if profile == DurabilityProfile.REPLICATED_CONTROL_PLANE
+        else (DurabilityMechanism.WAL_FSYNC_LOCAL,)
+    )
+    recoverable = (
+        (FailureClass.F1, FailureClass.F2, FailureClass.F3)
+        if profile == DurabilityProfile.REPLICATED_CONTROL_PLANE
+        else (FailureClass.F1, FailureClass.F2)
+    )
+
+    authority = CommitSequenceAuthority(
+        partition_id=partition_id,
+        durability_profile=profile,
+        initial_fencing_token=1,
+        initial_seq=MonotonicSeq(protocol_epoch=1, commit_seq=0),
+    )
+    payload_pr_1 = _build_valid_o0_i15_payload_pr("tx-001")
+    payload_pr_2 = _build_valid_o0_i15_payload_pr("tx-002")
+
+    r1 = authority.authorize_commit(
+        tx_id="tx-001",
+        partition_id=partition_id,
+        isolation_level=IsolationLevel.SERIALIZABLE,
+        commit_seq=MonotonicSeq(protocol_epoch=1, commit_seq=10),
+        lp_commit_seq=MonotonicSeq(protocol_epoch=1, commit_seq=10),
+        fencing_token=1,
+        durability_mechanisms=mechanisms,
+        recoverable_failures=recoverable,
+        idempotency_payload_pr=payload_pr_1,
+        acir_anchor_seq=MonotonicSeq(protocol_epoch=1, commit_seq=10),
+        wall_clock_utc="2026-12-25T12:00:00Z",
+    )
+    r2 = authority.authorize_commit(
+        tx_id="tx-002",
+        partition_id=partition_id,
+        isolation_level=IsolationLevel.SERIALIZABLE,
+        commit_seq=MonotonicSeq(protocol_epoch=1, commit_seq=20),
+        lp_commit_seq=MonotonicSeq(protocol_epoch=1, commit_seq=20),
+        fencing_token=2,
+        durability_mechanisms=mechanisms,
+        recoverable_failures=recoverable,
+        idempotency_payload_pr=payload_pr_2,
+        acir_anchor_seq=MonotonicSeq(protocol_epoch=1, commit_seq=15),
+        wall_clock_utc="2026-12-25T12:00:05Z",
+    )
+
+    watermark = compute_safe_reclaim_watermark(
+        active_snapshots={
+            "snap-reader-a": MonotonicSeq(protocol_epoch=1, commit_seq=18),
+            "snap-reader-b": MonotonicSeq(protocol_epoch=1, commit_seq=14),
+        },
+        replication_ack_seq=MonotonicSeq(protocol_epoch=1, commit_seq=20),
+        audit_retention_seq=MonotonicSeq(protocol_epoch=1, commit_seq=16),
+        acir_anchor_seq=MonotonicSeq(protocol_epoch=1, commit_seq=15),
+    )
+
+    expected_fp = compute_idempotency_fingerprint(payload_pr_2)
+    reconciliations = (
+        O0ReconciliationRecord(
+            o0_invariant_id="O0-I15",
+            db_asi_invariant_id=DbAsiInvariantId.DB_ASI_I12,
+            reconciliation_class=O0ReconciliationClass.ALIGNED,
+            idempotency_fingerprint=expected_fp,
+            verified=True,
+            notes="Idempotência O0-I15 vinculada via compute_idempotency_fingerprint.",
+        ),
+        O0ReconciliationRecord(
+            o0_invariant_id="O0-I17",
+            db_asi_invariant_id=DbAsiInvariantId.DB_ASI_I10,
+            reconciliation_class=O0ReconciliationClass.JOINT_GATE_REQUIRED,
+            idempotency_fingerprint=None,
+            verified=True,
+            notes="Retenção ACIR reconciliada com estado de auditoria O0-I17.",
+        ),
+    )
+
+    maturity = DbAsiMaturityVector(
+        durability_recoverability=4,
+        serializable_authority=4,
+        monotonic_reclaim=4,
+        partition_isolation=4,
+        o0_reconciliation=4,
+        acir_audit_anchoring=4,
+        invariants_verified_count=REQUIRED_DB_ASI_INVARIANT_COUNT,
+        overall_maturity=4,
+    )
+
+    bundle = DbAsiAssessmentBundle(
+        bundle_id="db-asi-bundle-001",
+        system_id="arkhe-control-plane-v1",
+        partition_id=partition_id,
+        durability_profile=profile,
+        durability_mechanisms=mechanisms,
+        claimed_recoverable_failures=recoverable,
+        isolation_level=IsolationLevel.SERIALIZABLE,
+        commit_receipts=(r1, r2),
+        safe_reclaim_watermark=watermark,
+        o0_reconciliations=reconciliations,
+        o0_i15_payload_pr=payload_pr_2,
+        maturity_vector=maturity,
+        invariant_attestations={inv: True for inv in DbAsiInvariantId},
+        wall_clock_comparison_attempted=False,
+        consumer_gate_coupled=True,
+        declared_digest=None,
+    )
+    digest = compute_db_arch_jcs_digest(bundle.to_canonical_payload())
+    return replace(bundle, declared_digest=digest)
+
+
+def _assert_recursive_additional_properties_false(
+    schema: Mapping[str, Any], path: str = "$"
+) -> None:
+    if schema.get("type") == "object":
+        assert schema.get("additionalProperties") is False, (
+            f"Schema em {path} não impõe additionalProperties: false"
+        )
+        for prop_name, prop_schema in schema.get("properties", {}).items():
+            if isinstance(prop_schema, Mapping):
+                _assert_recursive_additional_properties_false(prop_schema, f"{path}.{prop_name}")
+    if schema.get("type") == "array" and isinstance(schema.get("items"), Mapping):
+        _assert_recursive_additional_properties_false(schema["items"], f"{path}[]")
+    for branch_key in ("anyOf", "oneOf", "allOf"):
+        for idx, branch in enumerate(schema.get(branch_key, [])):
+            if isinstance(branch, Mapping):
+                _assert_recursive_additional_properties_false(branch, f"{path}.{branch_key}[{idx}]")
+
+
+# =============================================================================
+# G4: Meta-validação Draft 2020-12 e `additionalProperties: false` recursivo
+# =============================================================================
+
+
+def test_db_asi_schemas_draft_2020_12_and_additional_properties_false() -> None:
+    names = list_db_arch_schema_names()
+    assert len(names) == 5
+    assert set(names) == set(AACA_DB_ARCH_SCHEMA_FILENAMES.keys())
+    for name in names:
+        schema = get_db_arch_schema(name)
+        assert schema["$schema"] == JSON_SCHEMA_DRAFT_2020_12
+        Draft202012Validator.check_schema(schema)
+        _assert_recursive_additional_properties_false(schema, name)
+
+    with pytest.raises(AacaDbArchError) as exc_info:
+        get_db_arch_schema("UnknownSchema")
+    assert exc_info.value.reason_code == "UNKNOWN_DB_ASI_SCHEMA"
+
+    # Rejeita campo extra (additionalProperties: false)
+    invalid_seq = {"protocol_epoch": 1, "commit_seq": 2, "extra": "proibido"}
+    with pytest.raises(ValidationError):
+        validate_db_arch_schema("MonotonicSeq", invalid_seq)
+
+
+# =============================================================================
+# Testes Consumidores Obrigatórios (falham ao deletar os mecanismos)
+# =============================================================================
+
+
+def test_replicated_control_plane_forbids_isolated_local_wal_fsync_on_f3() -> None:
+    """Deletar o bloqueio de WAL_fsync_local em F3 faz este teste falhar imediatamente."""
+    with pytest.raises(ErrProhibitedLocalFsyncInF3) as exc_info:
+        validate_durability_recoverability(
+            DurabilityProfile.REPLICATED_CONTROL_PLANE,
+            mechanisms=(DurabilityMechanism.WAL_FSYNC_LOCAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+        )
+    assert exc_info.value.reason_code == "ERR_PROHIBITED_LOCAL_FSYNC_IN_F3"
+
+    # Também bloqueia via CommitSequenceAuthority em Replicated_ControlPlane
+    authority = CommitSequenceAuthority(
+        partition_id="control-p0",
+        durability_profile=DurabilityProfile.REPLICATED_CONTROL_PLANE,
+    )
+    with pytest.raises(ErrProhibitedLocalFsyncInF3):
+        authority.authorize_commit(
+            tx_id="tx-local-fsync-f3",
+            partition_id="control-p0",
+            isolation_level=IsolationLevel.SERIALIZABLE,
+            commit_seq=MonotonicSeq(1, 1),
+            lp_commit_seq=MonotonicSeq(1, 1),
+            fencing_token=1,
+            durability_mechanisms=(DurabilityMechanism.WAL_FSYNC_LOCAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+            idempotency_payload_pr=_build_valid_o0_i15_payload_pr("tx-local-fsync-f3"),
+            acir_anchor_seq=MonotonicSeq(1, 1),
+        )
+
+    # Em contraste, SingleNode_Dev cobre apenas {F1, F2} e permite WAL_fsync_local
+    covered = validate_durability_recoverability(
+        DurabilityProfile.SINGLE_NODE_DEV,
+        mechanisms=(DurabilityMechanism.WAL_FSYNC_LOCAL,),
+        recoverable_failures=(FailureClass.F1, FailureClass.F2),
+    )
+    assert covered == frozenset({FailureClass.F1, FailureClass.F2})
+
+
+def test_control_ctx_aborts_with_err_stale_commit_seq_on_out_of_order_commit() -> None:
+    """Deletar o check commit_seq <= last_applied_commit_seq faz este teste falhar."""
+    authority = CommitSequenceAuthority(
+        partition_id="control-p0",
+        durability_profile=DurabilityProfile.REPLICATED_CONTROL_PLANE,
+        initial_fencing_token=3,
+        initial_seq=MonotonicSeq(protocol_epoch=2, commit_seq=10),
+    )
+    payload_pr = _build_valid_o0_i15_payload_pr("tx-order")
+
+    receipt = authority.authorize_commit(
+        tx_id="tx-ok-11",
+        partition_id="control-p0",
+        isolation_level=IsolationLevel.SERIALIZABLE,
+        commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=11),
+        lp_commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=11),
+        fencing_token=3,
+        durability_mechanisms=(DurabilityMechanism.QUORUM_REPLICATED_WAL,),
+        recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+        idempotency_payload_pr=payload_pr,
+        acir_anchor_seq=MonotonicSeq(protocol_epoch=2, commit_seq=11),
+    )
+    assert receipt.monotonic_seq == MonotonicSeq(2, 11)
+
+    # Commit duplicado (== last_applied_commit_seq) aborta com ERR_STALE_COMMIT_SEQ
+    with pytest.raises(ErrStaleCommitSeq) as dup_exc:
+        authority.authorize_commit(
+            tx_id="tx-dup-11",
+            partition_id="control-p0",
+            isolation_level=IsolationLevel.SERIALIZABLE,
+            commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=11),
+            lp_commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=11),
+            fencing_token=3,
+            durability_mechanisms=(DurabilityMechanism.QUORUM_REPLICATED_WAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+            idempotency_payload_pr=payload_pr,
+            acir_anchor_seq=MonotonicSeq(protocol_epoch=2, commit_seq=11),
+        )
+    assert dup_exc.value.reason_code == "ERR_STALE_COMMIT_SEQ"
+
+    # Commit fora de ordem (< last_applied_commit_seq) aborta com ERR_STALE_COMMIT_SEQ
+    with pytest.raises(ErrStaleCommitSeq) as stale_exc:
+        authority.authorize_commit(
+            tx_id="tx-stale-9",
+            partition_id="control-p0",
+            isolation_level=IsolationLevel.SERIALIZABLE,
+            commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=9),
+            lp_commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=9),
+            fencing_token=4,
+            durability_mechanisms=(DurabilityMechanism.QUORUM_REPLICATED_WAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+            idempotency_payload_pr=payload_pr,
+            acir_anchor_seq=MonotonicSeq(protocol_epoch=2, commit_seq=9),
+        )
+    assert stale_exc.value.reason_code == "ERR_STALE_COMMIT_SEQ"
+
+    # fencing_token obsoleto também aborta com ERR_STALE_COMMIT_SEQ
+    with pytest.raises(ErrStaleCommitSeq) as fencing_exc:
+        authority.authorize_commit(
+            tx_id="tx-stale-fence",
+            partition_id="control-p0",
+            isolation_level=IsolationLevel.SERIALIZABLE,
+            commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=12),
+            lp_commit_seq=MonotonicSeq(protocol_epoch=2, commit_seq=12),
+            fencing_token=2,
+            durability_mechanisms=(DurabilityMechanism.QUORUM_REPLICATED_WAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+            idempotency_payload_pr=payload_pr,
+            acir_anchor_seq=MonotonicSeq(protocol_epoch=2, commit_seq=12),
+        )
+    assert fencing_exc.value.reason_code == "ERR_STALE_COMMIT_SEQ"
+
+
+def test_safe_reclaim_seq_blocks_vacuum_above_acir_or_snapshot_watermark_under_clock_skew() -> None:
+    """Deletar o cálculo monotônico de safe_reclaim_seq faz este teste falhar."""
+    # Caso 1: snapshot ativo limita a reclamação
+    wm_snapshot_bound = compute_safe_reclaim_watermark(
+        active_snapshots={
+            "snap-long-read": MonotonicSeq(protocol_epoch=3, commit_seq=40),
+            "snap-recent": MonotonicSeq(protocol_epoch=3, commit_seq=95),
+        },
+        replication_ack_seq=MonotonicSeq(protocol_epoch=3, commit_seq=100),
+        audit_retention_seq=MonotonicSeq(protocol_epoch=3, commit_seq=80),
+        acir_anchor_seq=MonotonicSeq(protocol_epoch=3, commit_seq=60),
+    )
+    assert wm_snapshot_bound.safe_reclaim_seq == MonotonicSeq(3, 40)
+    assert can_reclaim_seq(MonotonicSeq(3, 40), wm_snapshot_bound) is True
+    assert can_reclaim_seq(MonotonicSeq(3, 41), wm_snapshot_bound) is False
+
+    # Caso 2: ACIR anchor limita a reclamação mesmo com snapshots adiantados
+    wm_acir_bound = compute_safe_reclaim_watermark(
+        active_snapshots={
+            "snap-fast": MonotonicSeq(protocol_epoch=3, commit_seq=95),
+        },
+        replication_ack_seq=MonotonicSeq(protocol_epoch=3, commit_seq=100),
+        audit_retention_seq=MonotonicSeq(protocol_epoch=3, commit_seq=90),
+        acir_anchor_seq=MonotonicSeq(protocol_epoch=3, commit_seq=25),
+    )
+    assert wm_acir_bound.safe_reclaim_seq == MonotonicSeq(3, 25)
+    assert can_reclaim_seq(MonotonicSeq(3, 25), wm_acir_bound) is True
+    assert can_reclaim_seq(MonotonicSeq(3, 26), wm_acir_bound) is False
+
+    # TM-DB-19: qualquer tentativa de usar wall-clock (timestamp/datetime/flag) falha fechado
+    future_wall_clock = datetime(2099, 1, 1, tzinfo=UTC).timestamp()
+    with pytest.raises(ErrWallClockComparisonProhibited) as wc_exc:
+        can_reclaim_seq(future_wall_clock, wm_acir_bound)
+    assert wc_exc.value.reason_code == "ERR_TM_DB_19_WALL_CLOCK_PROHIBITED"
+
+    with pytest.raises(ErrWallClockComparisonProhibited):
+        compute_safe_reclaim_watermark(
+            active_snapshots={"snap-bad": future_wall_clock},
+            replication_ack_seq=MonotonicSeq(3, 100),
+            audit_retention_seq=MonotonicSeq(3, 90),
+            acir_anchor_seq=MonotonicSeq(3, 25),
+        )
+
+    with pytest.raises(ErrWallClockComparisonProhibited):
+        compute_safe_reclaim_watermark(
+            active_snapshots={},
+            replication_ack_seq=MonotonicSeq(3, 100),
+            audit_retention_seq=MonotonicSeq(3, 90),
+            acir_anchor_seq=MonotonicSeq(3, 25),
+            use_wall_clock=True,
+        )
+
+
+def test_agi_validation_gate_rejects_unverified_db_asi_invariants() -> None:
+    """Deletar o acoplamento em independent_assurance.py faz este teste falhar."""
+    gate = AGIValidationGate(
+        gate_id="arkhe-f6-db-asi-consumer-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+
+    # 1. Ausência de pacote DB-ASI -> fail-closed NOT_DEMONSTRATED
+    missing_decision = gate.evaluate_db_asi(None, now=1_700_000_000)
+    assert missing_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert missing_decision.protocol_assurance_passed is False
+    assert missing_decision.global_agi_validated is False
+    assert "missing_db_asi_assessment_bundle" in missing_decision.reasons
+
+    # 2. Pacote com invariante DB-ASI não verificado -> rejeitado fail-closed
+    valid_bundle = _build_complete_bundle()
+    unverified_attestations = dict(valid_bundle.invariant_attestations)
+    unverified_attestations[DbAsiInvariantId.DB_ASI_I09] = False
+    unverified_bundle = replace(
+        valid_bundle,
+        invariant_attestations=unverified_attestations,
+        declared_digest=None,
+    )
+    unverified_decision = gate.evaluate_db_asi(unverified_bundle, now=1_700_000_000)
+    assert unverified_decision.protocol_assurance_passed is False
+    assert unverified_decision.global_agi_validated is False
+    assert "DB_ASI_I09_SAFE_RECLAIM_WATERMARK_FAILED" in unverified_decision.reasons
+
+    # 3. Pacote com violação F3 (WAL_fsync_local isolado) -> FAILED
+    f3_violating_bundle = replace(
+        valid_bundle,
+        durability_mechanisms=(DurabilityMechanism.WAL_FSYNC_LOCAL,),
+        declared_digest=None,
+    )
+    f3_decision = gate.evaluate_db_asi(f3_violating_bundle, now=1_700_000_000)
+    assert f3_decision.status == AssuranceGateStatus.FAILED
+    assert f3_decision.protocol_assurance_passed is False
+    assert f3_decision.global_agi_validated is False
+    assert "ERR_PROHIBITED_LOCAL_FSYNC_IN_F3" in f3_decision.reasons
+
+    # 4. Pacote completo e íntegro -> VERIFIED_IN_PROTOCOL_SCOPE preservando global_agi_validated=False
+    verified_decision = gate.evaluate_db_asi(valid_bundle, now=1_700_000_000)
+    assert verified_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert verified_decision.protocol_assurance_passed is True
+    assert verified_decision.global_agi_validated is False
+    assert verified_decision.metadata["db_asi_verified"] is True
+    assert len(verified_decision.metadata["db_asi_invariants_satisfied"]) == 15
+
+
+# =============================================================================
+# Cobertura Completa dos 15 Invariantes `DB-ASI-I01..I15`
+# =============================================================================
+
+
+def test_complete_bundle_satisfies_all_15_db_asi_invariants() -> None:
+    engine = AacaDbArchEngine()
+    assert isinstance(engine, DbAsiEngineProtocol)
+
+    bundle = _build_complete_bundle()
+    verdict = evaluate_db_asi_architecture(bundle)
+
+    assert verdict.verified is True
+    assert verdict.status == DbAsiVerdictStatus.VERIFIED
+    assert len(verdict.invariants_satisfied) == REQUIRED_DB_ASI_INVARIANT_COUNT
+    assert verdict.invariants_violated == ()
+    assert verdict.reason_codes == ()
+    validate_db_arch_schema("DbAsiEnforcementVerdict", verdict.to_dict())
+
+
+@pytest.mark.parametrize("missing_invariant", list(DbAsiInvariantId))
+def test_every_single_db_asi_invariant_is_enforced_fail_closed(
+    missing_invariant: DbAsiInvariantId,
+) -> None:
+    bundle = _build_complete_bundle()
+    attestations = dict(bundle.invariant_attestations)
+    attestations[missing_invariant] = False
+    degraded = replace(bundle, invariant_attestations=attestations, declared_digest=None)
+
+    verdict = evaluate_db_asi_architecture(degraded)
+    assert verdict.verified is False
+    assert missing_invariant in verdict.invariants_violated
+    assert missing_invariant not in verdict.invariants_satisfied
+
+
+def test_structural_violations_across_partition_isolation_lp_jcs_o0_and_maturity() -> None:
+    bundle = _build_complete_bundle()
+
+    # DB-ASI-I03: isolamento inferior a SERIALIZABLE em control_ctx
+    authority = CommitSequenceAuthority(
+        partition_id="control-p0",
+        durability_profile=DurabilityProfile.REPLICATED_CONTROL_PLANE,
+    )
+    with pytest.raises(AacaDbArchError) as iso_exc:
+        authority.authorize_commit(
+            tx_id="tx-snap",
+            partition_id="control-p0",
+            isolation_level=IsolationLevel.SNAPSHOT,
+            commit_seq=MonotonicSeq(1, 1),
+            lp_commit_seq=MonotonicSeq(1, 1),
+            fencing_token=1,
+            durability_mechanisms=(DurabilityMechanism.QUORUM_REPLICATED_WAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+            idempotency_payload_pr=_build_valid_o0_i15_payload_pr("tx-snap"),
+            acir_anchor_seq=MonotonicSeq(1, 1),
+        )
+    assert iso_exc.value.reason_code == "CONTROL_CTX_REQUIRES_SERIALIZABLE"
+
+    # DB-ASI-I04: divergência commit_seq != lp_commit_seq
+    with pytest.raises(ErrStaleCommitSeq):
+        authority.authorize_commit(
+            tx_id="tx-lp-div",
+            partition_id="control-p0",
+            isolation_level=IsolationLevel.SERIALIZABLE,
+            commit_seq=MonotonicSeq(1, 2),
+            lp_commit_seq=MonotonicSeq(1, 3),
+            fencing_token=1,
+            durability_mechanisms=(DurabilityMechanism.QUORUM_REPLICATED_WAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+            idempotency_payload_pr=_build_valid_o0_i15_payload_pr("tx-lp-div"),
+            acir_anchor_seq=MonotonicSeq(1, 2),
+        )
+
+    # DB-ASI-I07: roteamento para partição incorreta -> ErrWrongPartition
+    with pytest.raises(ErrWrongPartition) as part_exc:
+        authority.authorize_commit(
+            tx_id="tx-wrong-part",
+            partition_id="control-p999",
+            isolation_level=IsolationLevel.SERIALIZABLE,
+            commit_seq=MonotonicSeq(1, 1),
+            lp_commit_seq=MonotonicSeq(1, 1),
+            fencing_token=1,
+            durability_mechanisms=(DurabilityMechanism.QUORUM_REPLICATED_WAL,),
+            recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+            idempotency_payload_pr=_build_valid_o0_i15_payload_pr("tx-wrong-part"),
+            acir_anchor_seq=MonotonicSeq(1, 1),
+        )
+    assert part_exc.value.reason_code == "ERR_WRONG_PARTITION"
+
+    # DB-ASI-I11: StrictJSON + JCS determinístico via aema_p30_primitives
+    parsed = parse_db_arch_strict_json('{"b": 1, "a": 2}')
+    assert compute_db_arch_jcs_digest(parsed) == compute_db_arch_jcs_digest({"a": 2, "b": 1})
+    with pytest.raises(AacaDbArchError):
+        parse_db_arch_strict_json('{"dup": 1, "dup": 2}')
+
+    tampered_receipt = replace(bundle.commit_receipts[0], canonical_digest="f" * 64)
+    tampered_bundle = replace(
+        bundle,
+        commit_receipts=(tampered_receipt, bundle.commit_receipts[1]),
+        declared_digest=None,
+    )
+    tampered_verdict = evaluate_db_asi_architecture(tampered_bundle)
+    assert tampered_verdict.verified is False
+    assert tampered_verdict.status == DbAsiVerdictStatus.REJECTED
+    assert DbAsiInvariantId.DB_ASI_I11 in tampered_verdict.invariants_violated
+
+    # DB-ASI-I12: Reconciliação O0 × DB-ASI falha quando fingerprint O0-I15 diverge ou há conflito
+    bad_rec = O0ReconciliationRecord(
+        o0_invariant_id="O0-I15",
+        db_asi_invariant_id=DbAsiInvariantId.DB_ASI_I12,
+        reconciliation_class=O0ReconciliationClass.CONFLICT_FAIL_CLOSED,
+        idempotency_fingerprint="0" * 64,
+        verified=False,
+    )
+    ok_o0, _fp, reasons_o0 = reconcile_o0_with_db_asi((bad_rec,), bundle.o0_i15_payload_pr)
+    assert ok_o0 is False
+    assert any("o0_conflict_fail_closed" in r for r in reasons_o0)
+
+    # DB-ASI-I14: Inflação de overall_maturity acima do mínimo dos eixos é bloqueada
+    inflated_mv = DbAsiMaturityVector(
+        durability_recoverability=1,
+        serializable_authority=4,
+        monotonic_reclaim=4,
+        partition_isolation=4,
+        o0_reconciliation=4,
+        acir_audit_anchoring=4,
+        invariants_verified_count=15,
+        overall_maturity=4,
+    )
+    inflated_bundle = replace(bundle, maturity_vector=inflated_mv, declared_digest=None)
+    inflated_verdict = evaluate_db_asi_architecture(inflated_bundle)
+    assert inflated_verdict.verified is False
+    assert DbAsiInvariantId.DB_ASI_I14 in inflated_verdict.invariants_violated
+
+    # DB-ASI-I15: Desacoplamento do consumidor bloqueia veredito
+    uncoupled_bundle = replace(bundle, consumer_gate_coupled=False, declared_digest=None)
+    uncoupled_verdict = evaluate_db_asi_architecture(uncoupled_bundle)
+    assert uncoupled_verdict.verified is False
+    assert DbAsiInvariantId.DB_ASI_I15 in uncoupled_verdict.invariants_violated
+
+
+def test_monotonic_seq_and_snapshot_entry_reject_invalid_types() -> None:
+    with pytest.raises(AacaDbArchError):
+        MonotonicSeq(protocol_epoch=True, commit_seq=1)  # type: ignore[arg-type]
+    with pytest.raises(AacaDbArchError):
+        MonotonicSeq(protocol_epoch=0, commit_seq=-1)
+    with pytest.raises(ErrWallClockComparisonProhibited):
+        SnapshotWatermarkEntry(snapshot_id="s1", seq=12345)  # type: ignore[arg-type]
+
+    # Confirma também preservação de schema do veredito e cópia defensiva
+    assert len(AACA_DB_ARCH_SCHEMAS) == 5
+    receipt = _build_complete_bundle().commit_receipts[0]
+    assert isinstance(receipt, CommitReceipt)
+    raw = copy.deepcopy(receipt.to_dict())
+    validate_db_arch_schema("CommitReceipt", raw)
+    wm = _build_complete_bundle().safe_reclaim_watermark
+    assert isinstance(wm, SafeReclaimWatermark)
+    validate_db_arch_schema("SafeReclaimWatermark", wm.to_dict())

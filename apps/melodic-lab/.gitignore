@@ -38,6 +38,8 @@ yarn-error.log
 /connect.lock
 /coverage
 /.data/
+/test-results/
+/xss_audit_report.yaml
 /libpeerconnection.log
 testem.log
 /typings

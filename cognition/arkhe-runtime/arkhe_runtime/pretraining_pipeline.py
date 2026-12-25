@@ -41,8 +41,10 @@ from arkhe_runtime.aaca_gates import (
     derive_epistemic_state,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    ArchExpressivityBenchError,
     NegativeBoundaryBenchmarkReport,
     PermutationCompositionReport,
+    verify_single_arch_g2_bundle_contract,
 )
 from arkhe_runtime.arch_expressivity_contract import (
     ARCH_G1_INVARIANT,
@@ -110,6 +112,29 @@ from arkhe_runtime.model_artifact_manifest import (
     is_mutable_model_alias,
     sign_model_artifact_manifest,
     verify_model_artifact_manifest,
+)
+from arkhe_runtime.model_foundry_assurance import (
+    DEFAULT_MIN_EVALUATION_SEEDS,
+    DEFAULT_VECTOR_V_TOLERANCES,
+    REASON_MISSING_MODEL_PASSPORT,
+    ModelPassport,
+    ModelPassportValidationError,
+    PassportKind,
+    VectorV,
+    VectorVEvaluationInput,
+    VectorVTolerances,
+    evaluate_vector_v,
+    validate_model_passport,
+    verify_passport_against_manifest,
+)
+from arkhe_runtime.model_foundry_growth import (
+    GrowthCertificate,
+    GrowthCertificateValidationError,
+    TransformationContract,
+    TransformationContractValidationError,
+    validate_growth_certificate,
+    validate_transformation_contract,
+    verify_growth_artifacts_against_passport_and_manifest,
 )
 from arkhe_runtime.mup_coordinate_check import (
     ADAMW_PROXY_PARAM_GROUPS,
@@ -973,6 +998,7 @@ class PretrainingModelRegistry:
         key_registry: EvaluatorKeyRegistry,
         promotion_gate: PretrainingPromotionGate | None = None,
         require_weights_bytes_on_pin: bool = True,
+        require_model_passport: bool = False,
     ) -> None:
         if not isinstance(key_registry, EvaluatorKeyRegistry):
             raise ModelRegistryLifecycleError(
@@ -987,10 +1013,14 @@ class PretrainingModelRegistry:
             else PretrainingPromotionGate(min_external_replications=1)
         )
         self._require_weights_bytes_on_pin = bool(require_weights_bytes_on_pin)
+        self._require_model_passport = bool(require_model_passport)
         self._manifests: dict[str, ModelArtifactManifest] = {}
         self._pins: dict[str, ModelPinRecord] = {}
         self._weights: dict[str, bytes] = {}
         self._open_weight_bundles: dict[str, Any] = {}
+        self._passports: dict[str, ModelPassport] = {}
+        self._growth_certificates: dict[str, GrowthCertificate] = {}
+        self._transformation_contracts: dict[str, TransformationContract] = {}
         self._promotions: dict[str, ModelPromotionRecord] = {}
         self._negative_benchmark_reports: dict[str, NegativeBenchmarkReport] = {}
         self._active_model_id: str | None = None
@@ -1002,6 +1032,24 @@ class PretrainingModelRegistry:
     def active_model_id(self) -> str | None:
         """Retorna o `model_id` atualmente promovido (ou `None` se nenhum modelo foi promovido)."""
         return self._active_model_id
+
+    def get_model_passport(self, model_id: str) -> ModelPassport | None:
+        """Retorna o `ModelPassport` verificado e associado a `model_id`, se existir."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._passports.get(model_id.strip())
+
+    def get_growth_certificate(self, model_id: str) -> GrowthCertificate | None:
+        """Retorna o `GrowthCertificate` verificado e associado a `model_id`, se existir."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._growth_certificates.get(model_id.strip())
+
+    def get_transformation_contract(self, model_id: str) -> TransformationContract | None:
+        """Retorna o `TransformationContract` verificado e associado a `model_id`, se existir."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._transformation_contracts.get(model_id.strip())
 
     def get_negative_benchmark_report(self, model_id: str) -> NegativeBenchmarkReport | None:
         """Retorna o `NegativeBenchmarkReport` persistido para `model_id` após promoção L2."""
@@ -1046,6 +1094,7 @@ class PretrainingModelRegistry:
         *,
         actor_id: str,
         weights_bytes: bytes | None = None,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPinRecord:
         """Fixa em modo fail-closed um `ModelArtifactManifest` assinado no registro."""
@@ -1128,6 +1177,19 @@ class PretrainingModelRegistry:
                     reason=REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY,
                 )
 
+        validated_passport: ModelPassport | None = None
+        if model_passport is not None:
+            try:
+                validated_passport = validate_model_passport(model_passport)
+                verify_passport_against_manifest(validated_passport, manifest)
+            except ModelPassportValidationError as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (P8): pin bloqueado na validação do ModelPassport — {exc}",
+                    reason=exc.reason,
+                    reasons=exc.reasons,
+                    invariant=exc.invariant,
+                ) from exc
+
         effective_now = int(time.time()) if now is None else int(now)
         pin_record = ModelPinRecord(
             model_id=clean_model_id,
@@ -1146,6 +1208,8 @@ class PretrainingModelRegistry:
             self._weights[clean_model_id] = bytes(weights_bytes)
         if manifest.open_weight_bundle is not None:
             self._open_weight_bundles[clean_model_id] = manifest.open_weight_bundle
+        if validated_passport is not None:
+            self._passports[clean_model_id] = validated_passport
         return pin_record
 
     def is_open_weight_advisory_only(self, model_id: str) -> bool:
@@ -1338,8 +1402,8 @@ class PretrainingModelRegistry:
     def _validate_generalization_gates_for_promotion(
         self,
         *,
-        promotion_bundle: PretrainingPromotionBundle,
-        f1_manifest: ExperimentManifest | None,
+        promotion_bundle: PretrainingPromotionBundle | FineTuningPromotionBundle,
+        f1_manifest: ExperimentManifest | FineTuningDatasetManifestF1 | None,
         generalization_gate_report: GeneralizationGateReport | None,
         f2_verdict: Any | None,
         claim_registry: ClaimRegistry | None,
@@ -1347,16 +1411,17 @@ class PretrainingModelRegistry:
         """Valida em modo fail-closed GEN-G1..G3 (GeneralizationHypothesis, grokking e ClaimRegistry OOD)."""
         expected_hyp_digest: str | None = None
         if f1_manifest is not None:
-            if not isinstance(f1_manifest, ExperimentManifest):
+            if not isinstance(f1_manifest, (ExperimentManifest, FineTuningDatasetManifestF1)):
                 raise ModelRegistryLifecycleError(
-                    "INV-ARKHE-09: f1_manifest deve ser instância válida de ExperimentManifest.",
+                    "INV-ARKHE-09: f1_manifest deve ser instância válida de ExperimentManifest "
+                    "ou FineTuningDatasetManifestF1.",
                     reason="invalid_f1_manifest",
                     invariant=MODEL_ARTIFACT_INVARIANT,
                 )
             if f1_manifest.generalization_hypothesis is None:
                 raise ModelRegistryLifecycleError(
                     "INV-ARKHE-09 (GEN-G1): promote exige GeneralizationHypothesis pré-registrada "
-                    "no ExperimentManifest.",
+                    "no manifesto F1.",
                     reason=REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
                     invariant=MODEL_ARTIFACT_INVARIANT,
                 )
@@ -1479,12 +1544,21 @@ class PretrainingModelRegistry:
                     reason=REASON_GENERALIZATION_GATE_REJECTED,
                     invariant=MODEL_ARTIFACT_INVARIANT,
                 )
+            manifest_experiment_id = (
+                f1_manifest.experiment_id
+                if isinstance(f1_manifest, ExperimentManifest)
+                else (
+                    f1_manifest.dataset_id
+                    if isinstance(f1_manifest, FineTuningDatasetManifestF1)
+                    else None
+                )
+            )
             has_ood_failure = (
                 claim_registry.has_ood_failure_evidence(
-                    f1_manifest.experiment_id,
+                    manifest_experiment_id,
                     hypothesis_digest=bundle_hyp_digest,
                 )
-                if f1_manifest is not None
+                if manifest_experiment_id is not None
                 else any(
                     item.hypothesis_digest.strip().lower() == bundle_hyp_digest
                     for item in claim_registry.all_items()
@@ -1504,38 +1578,43 @@ class PretrainingModelRegistry:
     def _validate_gpai_data_provenance_for_promotion(
         self,
         *,
-        promotion_bundle: PretrainingPromotionBundle,
-        f1_manifest: ExperimentManifest | None,
+        promotion_bundle: PretrainingPromotionBundle | FineTuningPromotionBundle,
+        f1_manifest: ExperimentManifest | FineTuningDatasetManifestF1 | None,
         require_bundle_digests: bool,
     ) -> tuple[str | None, str | None]:
         """Valida em modo fail-closed DATA-G1..G3 (`TrainingDataProvenanceRecord` e `VersionedDataCard`)."""
         expected_prov_digest: str | None = None
         expected_card_digest: str | None = None
         if f1_manifest is not None:
-            if not isinstance(f1_manifest, ExperimentManifest):
+            if not isinstance(f1_manifest, (ExperimentManifest, FineTuningDatasetManifestF1)):
                 raise ModelRegistryLifecycleError(
-                    "INV-ARKHE-09 (DATA-G1..G3): f1_manifest deve ser instância válida de ExperimentManifest.",
+                    "INV-ARKHE-09 (DATA-G1..G3): f1_manifest deve ser instância válida de "
+                    "ExperimentManifest ou FineTuningDatasetManifestF1.",
                     reason="invalid_f1_manifest",
                     invariant=MODEL_ARTIFACT_INVARIANT,
                 )
-            effective_provenance = (
-                f1_manifest.training_data_provenance
-                if f1_manifest.training_data_provenance
-                else (
-                    f1_manifest.pretraining_data_contract.training_data_provenance
-                    if f1_manifest.pretraining_data_contract is not None
-                    else ()
+            if isinstance(f1_manifest, ExperimentManifest):
+                effective_provenance = (
+                    f1_manifest.training_data_provenance
+                    if f1_manifest.training_data_provenance
+                    else (
+                        f1_manifest.pretraining_data_contract.training_data_provenance
+                        if f1_manifest.pretraining_data_contract is not None
+                        else ()
+                    )
                 )
-            )
-            effective_data_card = (
-                f1_manifest.versioned_data_card
-                if f1_manifest.versioned_data_card is not None
-                else (
-                    f1_manifest.pretraining_data_contract.data_card
-                    if f1_manifest.pretraining_data_contract is not None
-                    else None
+                effective_data_card = (
+                    f1_manifest.versioned_data_card
+                    if f1_manifest.versioned_data_card is not None
+                    else (
+                        f1_manifest.pretraining_data_contract.data_card
+                        if f1_manifest.pretraining_data_contract is not None
+                        else None
+                    )
                 )
-            )
+            else:
+                effective_provenance = f1_manifest.training_data_provenance
+                effective_data_card = f1_manifest.versioned_data_card
             try:
                 gpai_summary = validate_gpai_training_data_provenance(
                     effective_provenance,
@@ -1628,6 +1707,18 @@ class PretrainingModelRegistry:
         claim_registry: ClaimRegistry | None = None,
         expected_dvc_manifest_sha256: str | None = None,
         min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
+        model_passport: ModelPassport | Mapping[str, Any] | None = None,
+        baseline_vector_v: VectorV | None = None,
+        vector_v_evaluator_id: str | None = None,
+        vector_v_executor_id: str | None = None,
+        vector_v_seeds_evaluated: int | None = None,
+        vector_v_min_required_seeds: int = DEFAULT_MIN_EVALUATION_SEEDS,
+        vector_v_completed_subsuites: Sequence[str] = (),
+        vector_v_required_subsuites: Sequence[str] = (),
+        vector_v_tolerances: VectorVTolerances = DEFAULT_VECTOR_V_TOLERANCES,
+        vector_v_evaluation: VectorVEvaluationInput | None = None,
+        growth_certificate: GrowthCertificate | Mapping[str, Any] | None = None,
+        transformation_contract: TransformationContract | Mapping[str, Any] | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -1761,6 +1852,15 @@ class PretrainingModelRegistry:
                 "INV-ARKHE-09: promote exige PretrainingPromotionBundle ou FineTuningPromotionBundle válido.",
                 reason="missing_promotion_bundle",
             )
+
+        try:
+            verify_single_arch_g2_bundle_contract(effective_promotion_bundle)
+        except ArchExpressivityBenchError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09 (ARCH-G2): contrato ARCH-G2 inválido ou duplicado no bundle — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
 
         extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
         extra_kwargs.pop("expected_weights_sha256", None)
@@ -2085,8 +2185,120 @@ class PretrainingModelRegistry:
             "expected_generalization_hypothesis_digest",
             "expected_training_data_provenance_digest",
             "expected_versioned_data_card_digest",
+            "model_passport",
+            "vector_v_evaluation",
+            "growth_certificate",
+            "transformation_contract",
         ):
             extra_kwargs.pop(reserved_aaca, None)
+
+        effective_passport_input = (
+            model_passport if model_passport is not None else self._passports.get(clean_model_id)
+        )
+        if self._require_model_passport and effective_passport_input is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (P8): promote exige Seed Model Passport verificado.",
+                reason=REASON_MISSING_MODEL_PASSPORT,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        validated_passport: ModelPassport | None = None
+        verified_passport_digest: str | None = None
+        if effective_passport_input is not None:
+            try:
+                validated_passport = validate_model_passport(effective_passport_input)
+                passport_check = verify_passport_against_manifest(
+                    validated_passport, pinned_manifest
+                )
+                verified_passport_digest = passport_check.passport_digest
+            except ModelPassportValidationError as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (P8): promote bloqueado na validação do ModelPassport — {exc}",
+                    reason=exc.reason,
+                    reasons=exc.reasons,
+                    invariant=exc.invariant,
+                ) from exc
+
+        effective_vector_v_eval: VectorVEvaluationInput | None = vector_v_evaluation
+        if effective_vector_v_eval is None and (
+            validated_passport is not None and baseline_vector_v is not None
+        ):
+            effective_vector_v_eval = VectorVEvaluationInput(
+                candidate=validated_passport.evaluation.vector_v,
+                baseline=baseline_vector_v,
+                executor_id=vector_v_executor_id or actor_id.strip(),
+                evaluator_id=vector_v_evaluator_id or "",
+                generalization_gate_passed=validated_passport.training.generalization_gate_passed,
+                eval_contamination_rate_pct=validated_passport.training.eval_contamination_rate_pct,
+                seeds_evaluated=(
+                    vector_v_seeds_evaluated
+                    if vector_v_seeds_evaluated is not None
+                    else DEFAULT_MIN_EVALUATION_SEEDS
+                ),
+                min_required_seeds=vector_v_min_required_seeds,
+                completed_subsuites=tuple(vector_v_completed_subsuites),
+                required_subsuites=tuple(vector_v_required_subsuites),
+                tolerances=vector_v_tolerances,
+            )
+
+        verified_vector_v_digest: str | None = None
+        if effective_vector_v_eval is not None:
+            verified_vector_v_digest = evaluate_vector_v(effective_vector_v_eval).evaluation_digest
+
+        is_evolved_passport = False
+        if validated_passport is not None:
+            p_kind = (
+                validated_passport.passport_kind.value
+                if isinstance(validated_passport.passport_kind, PassportKind)
+                else str(validated_passport.passport_kind).strip().upper()
+            )
+            is_evolved_passport = p_kind == PassportKind.EVOLVED.value
+
+        validated_growth_cert: GrowthCertificate | None = None
+        validated_transformation_contract: TransformationContract | None = None
+        verified_growth_cert_digest: str | None = None
+        verified_transformation_contract_digest: str | None = None
+
+        if (
+            is_evolved_passport
+            or growth_certificate is not None
+            or transformation_contract is not None
+        ):
+            growth_check = verify_growth_artifacts_against_passport_and_manifest(
+                growth_certificate=growth_certificate,
+                transformation_contract=transformation_contract,
+                model_passport=validated_passport,
+                manifest=pinned_manifest,
+                expected_weights_sha256=pin_record.weights_sha256,
+            )
+            if not growth_check.verified:
+                all_reasons = growth_check.blocking_reasons + growth_check.inconclusive_reasons
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (Foundry Fase 2): promote bloqueado na verificação de "
+                    f"GrowthCertificate/TransformationContract (razões={list(all_reasons)}).",
+                    reason=all_reasons[0] if all_reasons else "invalid_growth_certificate",
+                    reasons=all_reasons,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            try:
+                assert growth_certificate is not None
+                assert transformation_contract is not None
+                validated_growth_cert = validate_growth_certificate(growth_certificate)
+                validated_transformation_contract = validate_transformation_contract(
+                    transformation_contract
+                )
+            except (
+                GrowthCertificateValidationError,
+                TransformationContractValidationError,
+            ) as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (Foundry Fase 2): promote bloqueado — {exc}",
+                    reason=exc.reason,
+                    reasons=exc.reasons,
+                    invariant=exc.invariant,
+                ) from exc
+            verified_growth_cert_digest = growth_check.growth_certificate_digest
+            verified_transformation_contract_digest = growth_check.transformation_contract_digest
 
         try:
             decision = self._promotion_gate.assert_eligible(
@@ -2104,6 +2316,10 @@ class PretrainingModelRegistry:
                 generalization_gate_report=effective_gen_report,
                 expected_training_data_provenance_digest=verified_prov_digest,
                 expected_versioned_data_card_digest=verified_card_digest_data,
+                model_passport=validated_passport,
+                vector_v_evaluation=effective_vector_v_eval,
+                growth_certificate=validated_growth_cert,
+                transformation_contract=validated_transformation_contract,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -2134,7 +2350,17 @@ class PretrainingModelRegistry:
             generalization_gate_passed=True,
             training_data_provenance_digest=verified_prov_digest,
             versioned_data_card_digest=verified_card_digest_data,
+            passport_digest=verified_passport_digest,
+            vector_v_evaluation_digest=verified_vector_v_digest,
+            growth_certificate_digest=verified_growth_cert_digest,
+            transformation_contract_digest=verified_transformation_contract_digest,
         )
+        if validated_passport is not None:
+            self._passports[clean_model_id] = validated_passport
+        if validated_growth_cert is not None:
+            self._growth_certificates[clean_model_id] = validated_growth_cert
+        if validated_transformation_contract is not None:
+            self._transformation_contracts[clean_model_id] = validated_transformation_contract
         self._promotions[clean_model_id] = promotion_record
         self._negative_benchmark_reports[clean_model_id] = (
             expressivity_gate.negative_benchmark_report
@@ -2235,6 +2461,8 @@ class PretrainingModelRegistry:
         aibom_document: AibomDocument | None = None,
         algorithm_card: AlgorithmCardV1 | None = None,
         gate_evidence_bundle: GateEvidenceBundle | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
+        claim_registry: ClaimRegistry | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
@@ -2303,9 +2531,19 @@ class PretrainingModelRegistry:
         try:
             f1_dataset_digest = f1_finetune_dataset_manifest.canonical_digest()
         except ExperimentContractError as exc:
+            mapped_reason = exc.reason
+            if exc.reason == "missing_training_data_provenance":
+                mapped_reason = REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+            elif exc.reason == "missing_versioned_data_card":
+                mapped_reason = REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+            reasons = tuple(
+                dict.fromkeys((mapped_reason, exc.reason) if exc.reason else (mapped_reason,))
+            )
             raise ModelRegistryLifecycleError(
                 f"INV-ARKHE-09: f1_finetune_dataset_manifest rejeitado — {exc}",
-                reason=exc.reason,
+                reason=mapped_reason,
+                reasons=reasons,
+                invariant=MODEL_ARTIFACT_INVARIANT,
             ) from exc
 
         if not isinstance(promotion_bundle, FineTuningPromotionBundle):
@@ -2454,6 +2692,43 @@ class PretrainingModelRegistry:
         )
 
         extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
+
+        gate_gen_report = extra_kwargs.pop("generalization_gate_report", None)
+        if (
+            generalization_gate_report is not None
+            and gate_gen_report is not None
+            and generalization_gate_report != gate_gen_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (GEN-G1..G3): generalization_gate_report conflitante entre "
+                "argumento direto e gate_kwargs.",
+                reason=REASON_GENERALIZATION_GATE_REJECTED,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_arg_gen_report = (
+            generalization_gate_report
+            if generalization_gate_report is not None
+            else gate_gen_report
+        )
+
+        verified_gen_hyp_digest, effective_gen_report = (
+            self._validate_generalization_gates_for_promotion(
+                promotion_bundle=promotion_bundle,
+                f1_manifest=f1_finetune_dataset_manifest,
+                generalization_gate_report=effective_arg_gen_report,
+                f2_verdict=extra_kwargs.get("f2_verdict"),
+                claim_registry=claim_registry,
+            )
+        )
+
+        verified_prov_digest, verified_card_digest_data = (
+            self._validate_gpai_data_provenance_for_promotion(
+                promotion_bundle=promotion_bundle,
+                f1_manifest=f1_finetune_dataset_manifest,
+                require_bundle_digests=True,
+            )
+        )
+
         for reserved in (
             "expected_base_model_digest",
             "expected_tokenizer_digest",
@@ -2464,6 +2739,10 @@ class PretrainingModelRegistry:
             "expected_algorithm_id",
             "expected_derived_epistemic_state",
             "expected_epistemic_derivation_digest",
+            "expected_generalization_hypothesis_digest",
+            "generalization_gate_report",
+            "expected_training_data_provenance_digest",
+            "expected_versioned_data_card_digest",
             "now",
         ):
             extra_kwargs.pop(reserved, None)
@@ -2480,6 +2759,10 @@ class PretrainingModelRegistry:
                 expected_algorithm_id=verified_algorithm_id,
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
+                expected_generalization_hypothesis_digest=verified_gen_hyp_digest,
+                generalization_gate_report=effective_gen_report,
+                expected_training_data_provenance_digest=verified_prov_digest,
+                expected_versioned_data_card_digest=verified_card_digest_data,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -2506,6 +2789,10 @@ class PretrainingModelRegistry:
             aibom_digest=verified_aibom_digest,
             algorithm_card_digest=verified_card_digest,
             derived_epistemic_state=verified_epistemic_state,
+            generalization_hypothesis_digest=verified_gen_hyp_digest,
+            generalization_gate_passed=True,
+            training_data_provenance_digest=verified_prov_digest,
+            versioned_data_card_digest=verified_card_digest_data,
         )
         self._adapter_artifacts[clean_adapter_id] = adapter_artifact
         if adapter_bytes is not None:
@@ -2571,6 +2858,10 @@ class FineTunedAdapterPromotionRecord:
     aibom_digest: str | None = None
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
 
 
 __all__ = [

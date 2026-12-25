@@ -1053,6 +1053,13 @@ crate = "arkhe-mobile-verify"
 canonical_path = "p2p/crates/l3-evidence/arkhe-mobile-verify"
 trust_tier = "host-verifier"
 
+[tcb_graph.verifiers.photonic-h5-verifier]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-root"
+crate = "photonic-h5-verifier"
+canonical_path = "verification/crates/photonic-h5-verifier"
+trust_tier = "core-tcb"
+
 [tcb_graph.verifiers.arkhe-verify]
 repo = "rafael-arkhe/arkhe"
 workspace = "arkhe-root"
@@ -1187,6 +1194,11 @@ description = "Contrato CosmWasm canônico verificador BN254 Groth16 em rafael-a
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/agievm/stylus/p256-verifier"
 description = "Contrato Arbitrum Stylus canônico verificador secp256r1/P-256 em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.photonic-h5-verifier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "verification/crates/photonic-h5-verifier"
+description = "Verificador independente canônico de bundles fotônicos H5 (IETF-204, IETF-205, Optical-Lane) em rafael-arkhe/arkhe-chain"
 
 [canonical_verifiers.arkhe-verify]
 owner_repo = "rafael-arkhe/arkhe"

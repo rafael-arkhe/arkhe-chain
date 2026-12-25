@@ -44,6 +44,21 @@ fn build_hardened_client() -> Result<Client, String> {
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
+/// Aplica os cabeçalhos W3C Trace Context (`traceparent` e opcionalmente `tracestate`) do span
+/// ativo em requisições HTTP upstream do gateway Solana Swap (0x e Solana JSON-RPC).
+///
+/// Invariante de isolamento RFC 9421:
+/// - Os cabeçalhos de telemetria são injetados apenas no `reqwest::RequestBuilder` de saída.
+/// - `sanitized_req_headers` em `HttpRequestEvidence` permanece inalterado (contendo apenas
+///   `content-type` e `content-digest`), sem incluir `traceparent`, `tracestate` ou `0x-api-key`.
+pub fn apply_upstream_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |_, _| false,
+        |builder, name, value| builder.header(name, value),
+    )
+}
+
 async fn read_bounded_bytes(resp: reqwest::Response) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > MAX_UPSTREAM_BODY_BYTES as u64 {
@@ -142,14 +157,16 @@ impl ZeroXSwapClient {
             .map_err(|e| format!("failed serializing 0x quote request: {e}"))?;
         let req_digest = format_content_digest(&req_body);
 
-        let resp = self
-            .client
-            .post(&url)
-            .header("0x-api-key", &self.api_key)
-            .header("0x-version", "v2")
-            .header("content-type", "application/json")
-            .header("content-digest", &req_digest)
-            .body(req_body.clone())
+        let req = apply_upstream_trace_headers(
+            self.client
+                .post(&url)
+                .header("0x-api-key", &self.api_key)
+                .header("0x-version", "v2")
+                .header("content-type", "application/json")
+                .header("content-digest", &req_digest)
+                .body(req_body.clone()),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("0x upstream request failed: {e}"))?;
@@ -306,11 +323,13 @@ impl SolanaRpcReadOnlyClient {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .client
-            .post(url)
-            .header("content-type", "application/json")
-            .json(&body)
+        let req = apply_upstream_trace_headers(
+            self.client
+                .post(url)
+                .header("content-type", "application/json")
+                .json(&body),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Solana RPC {method} request failed: {e}"))?;

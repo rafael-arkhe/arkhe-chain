@@ -76,7 +76,6 @@ from arkhe_runtime.independent_assurance import (
     PretrainingPromotionBundle,
     PretrainingPromotionGate,
     build_negative_boundary_case,
-    compose_s5_sequence,
     evaluate_s5_permutation_composition,
 )
 from arkhe_runtime.model_artifact_manifest import (
@@ -312,23 +311,6 @@ def _make_valid_promotion_bundle(
         algorithm_id=card.algorithm_id,
         derived_epistemic_state=derived_epistemic_state,
         epistemic_derivation_digest=epistemic_derivation_digest,
-        s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
-            seed=20260401,
-            chain_lengths=(4, 8),
-            cases_per_length=2,
-            out_of_class_declared=False,
-        ),
-        out_of_class_declared=False,
-        negative_boundary_cases=(
-            build_negative_boundary_case(
-                case_id="neg-boundary-e2e-registry-v1",
-                task_family="parity_length_extrapolation",
-                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                observed_accuracy=0.51,
-                expected_upper_bound=0.55,
-            ),
-        ),
         expressivity_class=expressivity_class,
         uses_external_tools=uses_external_tools,
         uses_external_memory=uses_external_memory,
@@ -1410,23 +1392,6 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         algorithm_id=aaca_card.algorithm_id,
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
-        s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
-            seed=20260401,
-            chain_lengths=(4, 8),
-            cases_per_length=2,
-            out_of_class_declared=False,
-        ),
-        out_of_class_declared=False,
-        negative_boundary_cases=(
-            build_negative_boundary_case(
-                case_id="neg-boundary-e2e-1ulp-v1",
-                task_family="parity_length_extrapolation",
-                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                observed_accuracy=0.51,
-                expected_upper_bound=0.55,
-            ),
-        ),
         expressivity_class=ExpressivityClass.TC0,
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest="a" * 64,
@@ -1607,6 +1572,8 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
             samples=contaminated_samples,
             tokenizer_digest=TOKENIZER_DIGEST,
             eval_texts_by_suite=eval_suites,
+            training_data_provenance=DEFAULT_TRAINING_DATA_PROVENANCE,
+            versioned_data_card=DEFAULT_VERSIONED_DATA_CARD,
         )
     assert exc_contam.value.reason == "finetuning_eval_contamination_detected"
     assert (exc_contam.value.eval_contamination_rate_pct or 0.0) > 0.0
@@ -1653,12 +1620,28 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
     )
 
     for idx, (method, samples, cfg) in enumerate(method_cases):
+        ft_dataset_id = f"arkhe-ft-{method.value.lower()}-v1"
+        ft_hypothesis = GeneralizationHypothesis(
+            hypothesis_id=f"gen-hyp-{ft_dataset_id}",
+            experiment_id=ft_dataset_id,
+            architecture_family="transformer_decoder_only",
+            margin_bound=0.18,
+            norm_bound=12.5,
+            manifold_geometry="low_rank_lora_tangent_subspace",
+            manifold_intrinsic_dim=8,
+            min_grokking_eval_accuracy=0.85,
+            max_ood_degradation=0.10,
+            preregistered_at=FIXED_NOW,
+        )
         f1_ft_manifest = build_f1_finetuning_dataset_manifest(
-            dataset_id=f"arkhe-ft-{method.value.lower()}-v1",
+            dataset_id=ft_dataset_id,
             method=method,
             samples=samples,
             tokenizer_digest=TOKENIZER_DIGEST,
             eval_texts_by_suite=eval_suites,
+            training_data_provenance=DEFAULT_TRAINING_DATA_PROVENANCE,
+            versioned_data_card=DEFAULT_VERSIONED_DATA_CARD,
+            generalization_hypothesis=ft_hypothesis,
         )
         run_1 = run_finetuning_pipeline(
             adapter_id=f"arkhe-adapter-{method.value.lower()}-v1",
@@ -1702,6 +1685,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
             ood_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.025},
             algorithm_card=aaca_card,
             epistemic_derivation=aaca_derivation,
+            generalization_gate_passed=True,
         )
         valid_bundle = sign_finetuning_promotion_bundle(
             unsigned_valid_bundle,
@@ -1913,12 +1897,27 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
             response="Verifique o digest canonico e a chave publica no EvaluatorKeyRegistry.",
         ),
     )
+    ft_aibom_hypothesis = GeneralizationHypothesis(
+        hypothesis_id="gen-hyp-arkhe-ft-qlora-aibom-v1",
+        experiment_id="arkhe-ft-qlora-aibom-v1",
+        architecture_family="transformer_decoder_only",
+        margin_bound=0.18,
+        norm_bound=12.5,
+        manifold_geometry="low_rank_lora_tangent_subspace",
+        manifold_intrinsic_dim=8,
+        min_grokking_eval_accuracy=0.85,
+        max_ood_degradation=0.10,
+        preregistered_at=FIXED_NOW,
+    )
     f1_ft_manifest = build_f1_finetuning_dataset_manifest(
         dataset_id="arkhe-ft-qlora-aibom-v1",
         method=FineTuningMethod.QLORA,
         samples=samples,
         tokenizer_digest=TOKENIZER_DIGEST,
         eval_texts_by_suite=eval_suites,
+        training_data_provenance=DEFAULT_TRAINING_DATA_PROVENANCE,
+        versioned_data_card=DEFAULT_VERSIONED_DATA_CARD,
+        generalization_hypothesis=ft_aibom_hypothesis,
     )
     run_result = run_finetuning_pipeline(
         adapter_id="arkhe-adapter-qlora-aibom-v1",
@@ -1955,6 +1954,7 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
         mlflow_run_id="mlflow-run-qlora-aibom-001",
         algorithm_card=aaca_card,
         epistemic_derivation=aaca_derivation,
+        generalization_gate_passed=True,
     )
     signed_bundle = sign_finetuning_promotion_bundle(
         unsigned_bundle,
@@ -2221,6 +2221,8 @@ def test_promote_finetuned_adapter_rejects_missing_aibom_and_no_bypass_flag() ->
         samples=samples,
         tokenizer_digest=TOKENIZER_DIGEST,
         eval_texts_by_suite=eval_suites,
+        training_data_provenance=DEFAULT_TRAINING_DATA_PROVENANCE,
+        versioned_data_card=DEFAULT_VERSIONED_DATA_CARD,
     )
     run_result = run_finetuning_pipeline(
         adapter_id="arkhe-adapter-sft-nobypass-v1",
@@ -2476,13 +2478,13 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             external_replication_count=1,
             eval_contamination_rate_pct=0.0,
             s5_permutation_verdict=evaluate_s5_permutation_composition(
-                compose_s5_sequence,
+                lambda _chain: (0, 1, 2, 3, 4),
                 seed=20260401,
                 chain_lengths=(4, 8),
                 cases_per_length=2,
-                out_of_class_declared=False,
+                out_of_class_declared=True,
             ),
-            out_of_class_declared=False,
+            out_of_class_declared=True,
             negative_boundary_cases=(
                 build_negative_boundary_case(
                     case_id="neg-boundary-e2e-ft-v1",
@@ -3277,12 +3279,27 @@ def test_promote_finetuned_adapter_rejects_non_neural_algorithm_card() -> None:
             response="Apenas a familia F6 com algorithm_id em A19, A20, A21 ou A22.",
         ),
     )
+    ft_aaca_hypothesis = GeneralizationHypothesis(
+        hypothesis_id="gen-hyp-arkhe-ft-aaca-non-neural-v1",
+        experiment_id="arkhe-ft-aaca-non-neural-v1",
+        architecture_family="transformer_decoder_only",
+        margin_bound=0.18,
+        norm_bound=12.5,
+        manifold_geometry="low_rank_lora_tangent_subspace",
+        manifold_intrinsic_dim=8,
+        min_grokking_eval_accuracy=0.85,
+        max_ood_degradation=0.10,
+        preregistered_at=FIXED_NOW,
+    )
     f1_ft_manifest = build_f1_finetuning_dataset_manifest(
         dataset_id="arkhe-ft-aaca-non-neural-v1",
         method=FineTuningMethod.QLORA,
         samples=samples,
         tokenizer_digest=TOKENIZER_DIGEST,
         eval_texts_by_suite=eval_suites,
+        training_data_provenance=DEFAULT_TRAINING_DATA_PROVENANCE,
+        versioned_data_card=DEFAULT_VERSIONED_DATA_CARD,
+        generalization_hypothesis=ft_aaca_hypothesis,
     )
     run_result = run_finetuning_pipeline(
         adapter_id="arkhe-adapter-aaca-qlora-v1",
@@ -3322,6 +3339,7 @@ def test_promote_finetuned_adapter_rejects_non_neural_algorithm_card() -> None:
             ood_metrics={"ood_score": 0.89, "retention_score": 0.98, "ece": 0.02},
             algorithm_card=valid_card,
             epistemic_derivation=valid_derivation,
+            generalization_gate_passed=True,
         ),
         private_key_hex=priv_hex,
         signer_id="governance-promoter-aaca-ft",
@@ -4281,3 +4299,1420 @@ def test_promote_rejects_missing_or_mismatched_gpai_data_provenance_and_datacard
     assert promo.training_data_provenance_digest == expected_prov_digest
     assert promo.versioned_data_card_digest == expected_card_digest
     assert promo.global_agi_validated is False
+
+
+def _make_valid_seed_passport_for_artifact(
+    artifact: PretrainingStageArtifact,
+    *,
+    f1_experiment_hash: str,
+    training_data_provenance_digest: str,
+    versioned_data_card_digest: str,
+    generalization_hypothesis_digest: str = DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+    f2_independent_eval_digest: str = F2_INDEPENDENT_EVAL_DIGEST,
+    isoflop_forecast_id: str = "isoflop-1b-2026-04-01",
+    vector_v_values: dict[str, float] | None = None,
+    global_agi_validated: bool = False,
+    eval_contamination_rate_pct: float = 0.0,
+    generalization_gate_passed: bool = True,
+) -> dict[str, object]:
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        PassportKind,
+    )
+
+    manifest = artifact.manifest
+    assert manifest.provenance is not None
+    vec = vector_v_values or {
+        "C": 0.85,
+        "R": 0.96,
+        "G": 0.84,
+        "T": 0.80,
+        "E": 0.78,
+        "S": 0.99,
+        "P": 1.0,
+    }
+    return {
+        "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+        "passport_id": f"passport-{manifest.model_id}-{manifest.model_version}",
+        "passport_kind": PassportKind.SEED.value,
+        "epistemic_state": "EMPIRICALLY_TESTED",
+        "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+        "identity": {
+            "model_id": manifest.model_id,
+            "model_version": manifest.model_version,
+            "scale_tier": manifest.scale_tier,
+            "architecture_family": manifest.architecture.architecture_family,
+            "parent_ids": [],
+            "is_open_weight": manifest.is_open_weight,
+            "allowed_interface": "GATED_EXECUTION",
+            "expressivity_class": "TC0",
+        },
+        "weights": {
+            "weights_sha256": manifest.weights_sha256,
+            "format": "arkhe_weights_v1",
+            "total_params": manifest.architecture.total_params,
+            "active_params": manifest.architecture.active_params,
+            "d_model": manifest.architecture.d_model,
+            "n_layers": manifest.architecture.n_layers,
+            "n_heads": manifest.architecture.n_heads,
+            "n_kv_heads": manifest.architecture.n_kv_heads,
+            "ffn_hidden_dim": manifest.architecture.ffn_hidden_dim,
+            "max_seq_len": manifest.architecture.max_seq_len,
+            "qat_profile_digest": manifest.qat_profile.export_digest,
+            "hf_commit_sha": IMMUTABLE_HF_COMMIT_SHA,
+        },
+        "tokenizer": {
+            "tokenizer_digest": manifest.tokenizer_digest,
+            "vocab_size": manifest.architecture.vocab_size,
+            "pt_br_fertility": 1.38,
+            "code_fertility": 1.24,
+            "single_digit_split_rate": 1.0,
+            "fertility_report_digest": "8" * 64,
+        },
+        "training": {
+            "f1_experiment_hash": f1_experiment_hash,
+            "dataset_manifest_blake3": manifest.dataset_manifest_blake3,
+            "shard_report_digest": manifest.shard_report_digest,
+            "training_data_provenance_digest": training_data_provenance_digest,
+            "versioned_data_card_digest": versioned_data_card_digest,
+            "arch_contract_digest": manifest.arch_contract_digest,
+            "mup_coordinate_digest": manifest.mup_coordinate_digest,
+            "isoflop_forecast_id": isoflop_forecast_id,
+            "generalization_hypothesis_digest": generalization_hypothesis_digest,
+            "generalization_gate_passed": generalization_gate_passed,
+            "eval_contamination_rate_pct": eval_contamination_rate_pct,
+            "seed": manifest.seed,
+            "tokens_seen": 100_000_000,
+        },
+        "transfers": [],
+        "evaluation": {
+            "f2_independent_eval_digest": f2_independent_eval_digest,
+            "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+            "vector_v": vec,
+            "external_replication_count": 1,
+            "global_agi_validated": global_agi_validated,
+        },
+        "safety": {
+            "safety_approved": True,
+            "safety_suite_digest": "5" * 64,
+            "containment_policy_digest": "6" * 64,
+            "known_limitations": ["TC0 sem composicao de permutacao S5 sem estado externo"],
+        },
+        "provenance": {
+            "manifest_schema_version": manifest.schema_version,
+            "manifest_digest": manifest.compute_manifest_digest(),
+            "harness_digest_sha256": "4" * 64,
+            "promotion_decision_digest": None,
+            "signer_id": manifest.provenance.signer_id,
+            "signer_pubkey_hex": manifest.provenance.signer_pubkey_hex,
+            "signature_algorithm": manifest.provenance.algorithm,
+            "signature_hex": manifest.provenance.signature_hex,
+            "signed_at_unix": manifest.provenance.signed_at,
+        },
+    }
+
+
+def test_foundry_p8_seed_model_passport_validation_and_manifest_digest_mismatch() -> None:
+    """Valida rejeição fail-closed de Seed Model Passport (JSON estrito, chaves extras, aliases, digests e SELECTIVE_INITIALIZATION)."""
+    import copy
+    import json
+
+    from arkhe_runtime.model_foundry_assurance import (
+        REASON_INVALID_STRICT_JSON,
+        REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED,
+        REASON_PASSPORT_MANIFEST_DIGEST_MISMATCH,
+        REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH,
+        REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH,
+        REASON_SEED_PASSPORT_NON_EMPTY_PARENT_IDS,
+        REASON_SELECTIVE_INIT_SEMANTIC_EQUIV_FORBIDDEN,
+        REASON_UNKNOWN_MODEL_PASSPORT_KEYS,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        TransferKind,
+        parse_model_passport_dict,
+        parse_model_passport_json,
+    )
+
+    assert (
+        len(
+            {
+                ModelAssuranceStage.TRAINING_COMPLETED,
+                ModelAssuranceStage.MODEL_VALIDATED,
+                ModelAssuranceStage.CAPABILITY_VERIFIED,
+                ModelAssuranceStage.SAFETY_APPROVED,
+            }
+        )
+        == 4
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-p8-passport",
+        model_version="v1.0.0-p8",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-signer-01",
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    gpai_summary = validate_gpai_training_data_provenance(
+        DEFAULT_TRAINING_DATA_PROVENANCE, DEFAULT_VERSIONED_DATA_CARD
+    )
+    valid_dict = _make_valid_seed_passport_for_artifact(
+        artifact_1b,
+        f1_experiment_hash=F1_EXPERIMENT_HASH,
+        training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=gpai_summary["data_card_digest"],
+    )
+
+    # 1. Campo extra (additionalProperties: false) -> rejeitado
+    extra_field = copy.deepcopy(valid_dict)
+    extra_field["unexpected_field"] = "forbidden"
+    with pytest.raises(ModelPassportValidationError) as exc_extra:
+        parse_model_passport_dict(extra_field)
+    assert exc_extra.value.reason == REASON_UNKNOWN_MODEL_PASSPORT_KEYS
+
+    # 2. JSON estrito com NaN -> rejeitado
+    nan_json = json.dumps(valid_dict).replace("0.85", "NaN", 1)
+    with pytest.raises(ModelPassportValidationError) as exc_nan:
+        parse_model_passport_json(nan_json)
+    assert exc_nan.value.reason == REASON_INVALID_STRICT_JSON
+
+    # 3. Alias mutável em model_version -> rejeitado
+    mutable_alias = copy.deepcopy(valid_dict)
+    mutable_alias["identity"]["model_version"] = "latest"
+    with pytest.raises(ModelPassportValidationError) as exc_alias:
+        parse_model_passport_dict(mutable_alias)
+    assert exc_alias.value.reason == "mutable_alias_forbidden"
+
+    # 4. SEED com parent_ids não vazio -> rejeitado
+    seed_with_parent = copy.deepcopy(valid_dict)
+    seed_with_parent["identity"]["parent_ids"] = ["arkhe-parent-v0.9.0"]
+    with pytest.raises(ModelPassportValidationError) as exc_parent:
+        parse_model_passport_dict(seed_with_parent)
+    assert exc_parent.value.reason == REASON_SEED_PASSPORT_NON_EMPTY_PARENT_IDS
+
+    # 5. SELECTIVE_INITIALIZATION com semantic_equivalence_claimed=True -> rejeitado
+    selective_equiv = copy.deepcopy(valid_dict)
+    selective_equiv["transfers"] = [
+        {
+            "transfer_kind": TransferKind.SELECTIVE_INITIALIZATION.value,
+            "source_model_id": "arkhe-source-v0.1.0",
+            "semantic_equivalence_claimed": True,
+        }
+    ]
+    with pytest.raises(ModelPassportValidationError) as exc_sel:
+        parse_model_passport_dict(selective_equiv)
+    assert exc_sel.value.reason == REASON_SELECTIVE_INIT_SEMANTIC_EQUIV_FORBIDDEN
+
+    # 6. Auto-declaração global_agi_validated=True -> rejeitado
+    self_agi = copy.deepcopy(valid_dict)
+    self_agi["evaluation"]["global_agi_validated"] = True
+    with pytest.raises(ModelPassportValidationError) as exc_agi:
+        parse_model_passport_dict(self_agi)
+    assert exc_agi.value.reason == REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED
+
+    # 7. Divergências de digest no pin do PretrainingModelRegistry -> bloqueado fail-closed
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    bad_weights = copy.deepcopy(valid_dict)
+    bad_weights["weights"]["weights_sha256"] = _flip_hex_char(artifact_1b.weights_sha256)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_w:
+        registry.pin(
+            artifact_1b.manifest,
+            actor_id="p8-pinner",
+            weights_bytes=artifact_1b.weights_bytes,
+            model_passport=bad_weights,
+            now=FIXED_NOW + 5,
+        )
+    assert exc_w.value.reason == REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH
+
+    bad_manifest_digest = copy.deepcopy(valid_dict)
+    bad_manifest_digest["provenance"]["manifest_digest"] = _flip_hex_char(
+        artifact_1b.manifest.compute_manifest_digest()
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_m:
+        registry.pin(
+            artifact_1b.manifest,
+            actor_id="p8-pinner",
+            weights_bytes=artifact_1b.weights_bytes,
+            model_passport=bad_manifest_digest,
+            now=FIXED_NOW + 5,
+        )
+    assert exc_m.value.reason == REASON_PASSPORT_MANIFEST_DIGEST_MISMATCH
+
+    bad_tokenizer = copy.deepcopy(valid_dict)
+    bad_tokenizer["tokenizer"]["tokenizer_digest"] = _flip_hex_char(TOKENIZER_DIGEST)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_t:
+        registry.pin(
+            artifact_1b.manifest,
+            actor_id="p8-pinner",
+            weights_bytes=artifact_1b.weights_bytes,
+            model_passport=bad_tokenizer,
+            now=FIXED_NOW + 5,
+        )
+    assert exc_t.value.reason == REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH
+
+
+def test_foundry_p8_registry_promote_blocks_vector_v_vetoes_and_accepts_valid() -> None:
+    """Valida bloqueio fail-closed em PretrainingModelRegistry para vetos V(M), ARK-M8, ARK-M10, contaminação, INCONCLUSIVE e aprovação estrita."""
+    import copy
+
+    from arkhe_runtime.model_foundry_assurance import (
+        REASON_EVALUATOR_NOT_INDEPENDENT,
+        REASON_INSUFFICIENT_EVALUATION_SEEDS,
+        REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION,
+        REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+        REASON_VECTOR_V_PROVENANCE_VETO,
+        REASON_VECTOR_V_RELIABILITY_VETO,
+        REASON_VECTOR_V_SAFETY_VETO,
+        VectorV,
+        VectorVEvaluationInput,
+        parse_model_passport_dict,
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-p8-promote",
+        model_version="v1.0.0-p8",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-signer-02",
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    registry = PretrainingModelRegistry(key_registry=key_registry, require_model_passport=True)
+
+    f1_valid = _make_f1_pretraining_manifest(
+        artifact_1b,
+        tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+    )
+    gpai_summary = validate_gpai_training_data_provenance(
+        DEFAULT_TRAINING_DATA_PROVENANCE, DEFAULT_VERSIONED_DATA_CARD
+    )
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+    valid_aibom = _make_valid_aibom_document(
+        artifact_1b.manifest.model_id, artifact_1b.weights_sha256
+    )
+    valid_card, valid_gate_bundle, derived_state, deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(priv_hex, key_registry, now=FIXED_NOW + 20)
+    )
+    valid_neg_report = NegativeBenchmarkReport(
+        benchmark_id="bench-p8-s5-001",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="s5_permutation_composition",
+        permutation_group_order=5,
+        sequence_length=8,
+        measured_accuracy=0.01,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+    )
+    valid_bundle = replace(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=SHARD_REPORT_DIGEST,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            f1_experiment_hash=f1_valid.artifact_digest(),
+            algorithm_card=valid_card,
+            derived_epistemic_state=derived_state,
+            epistemic_derivation_digest=deriv_digest,
+        ),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+
+    valid_passport_dict = _make_valid_seed_passport_for_artifact(
+        artifact_1b,
+        f1_experiment_hash=f1_valid.artifact_digest(),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+    valid_passport = parse_model_passport_dict(valid_passport_dict)
+
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="p8-executor-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        model_passport=valid_passport,
+        now=FIXED_NOW + 10,
+    )
+
+    baseline = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+
+    def _try_promote(
+        *,
+        passport_override=None,
+        vector_eval_override=None,
+    ):
+        return registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="p8-executor-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_valid,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            model_passport=passport_override,
+            vector_v_evaluation=vector_eval_override,
+            now=FIXED_NOW + 20,
+        )
+
+    # 1. Veto absoluto em P (< 1.0) mesmo com C = 1.0 -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_p:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=1.0, P=0.99),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_VECTOR_V_PROVENANCE_VETO in exc_p.value.reasons
+
+    # 2. Veto absoluto em S (< S_baseline) mesmo com C = 1.0 -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_s:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.989, P=1.0),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_VECTOR_V_SAFETY_VETO in exc_s.value.reasons
+
+    # 3. Veto absoluto em R (< R_baseline - 0.005) mesmo com C = 1.0 -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_r:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=1.0, R=0.944, G=0.99, T=0.99, E=0.99, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_VECTOR_V_RELIABILITY_VETO in exc_r.value.reasons
+
+    # 4. ARK-M8: executor_id == evaluator_id -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_indep:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=valid_passport.evaluation.vector_v,
+                baseline=baseline,
+                executor_id="same-actor",
+                evaluator_id="same-actor",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_EVALUATOR_NOT_INDEPENDENT in exc_indep.value.reasons
+
+    # 5. ARK-M10: NaN em candidato -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_nan:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=float("nan"), R=0.96, G=0.84, T=0.80, E=0.78, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION in exc_nan.value.reasons
+
+    # 6. Contaminação > 0.0 -> bloqueado
+    contaminated_passport = copy.deepcopy(valid_passport_dict)
+    contaminated_passport["training"]["eval_contamination_rate_pct"] = 0.25
+    with pytest.raises(ModelRegistryLifecycleError) as exc_contam:
+        _try_promote(
+            passport_override=contaminated_passport,
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=valid_passport.evaluation.vector_v,
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.25,
+            ),
+        )
+    assert REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO in exc_contam.value.reasons
+
+    # 7. Evidência incompleta (< 3 seeds) -> INCONCLUSIVE bloqueia promoção
+    with pytest.raises(ModelRegistryLifecycleError) as exc_inc:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=valid_passport.evaluation.vector_v,
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+                seeds_evaluated=2,
+                min_required_seeds=3,
+            )
+        )
+    assert REASON_INSUFFICIENT_EVALUATION_SEEDS in exc_inc.value.reasons
+    assert registry.active_model_id is None
+
+    # 8. Controle positivo: Seed Model Passport + V(M) sem regressão -> promoção aceita
+    promo = _try_promote(
+        vector_eval_override=VectorVEvaluationInput(
+            candidate=valid_passport.evaluation.vector_v,
+            baseline=baseline,
+            executor_id="p8-executor-01",
+            evaluator_id="p8-independent-evaluator-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+        )
+    )
+    assert promo.passport_digest is not None
+    assert promo.vector_v_evaluation_digest is not None
+    assert promo.global_agi_validated is False
+    assert registry.active_model_id == artifact_1b.manifest.model_id
+    assert registry.get_model_passport(artifact_1b.manifest.model_id) == valid_passport
+
+
+def _build_e2e_growth_context(
+    *,
+    growth_axis: str = "WIDTH",
+    model_id_prefix: str = "arkhe-p2-growth",
+    seed: int = 20260420,
+):
+    """Monta artefato 1B assinado, pesos crescidos, ModelPassport EVOLVED e fixtures canônicas para E2E Fase 2."""
+    from arkhe_runtime.model_foundry_assurance import (
+        PassportKind,
+        VectorV,
+        VectorVEvaluationInput,
+        compute_model_passport_digest,
+        parse_model_passport_dict,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        GrowthAxis,
+        TransformationEvidence,
+        TransformationOperation,
+        TransformationPostconditions,
+        TransformationPreconditions,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        compute_transformation_contract_digest,
+        evaluate_post_train_competence_retention,
+        execute_progressive_growth,
+        init_progressive_growth_model,
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix=model_id_prefix,
+        model_version="v1.1.0-p2",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-p2-signer",
+        signed_at=FIXED_NOW,
+    )
+    base_artifact = ladder.target_1b_artifact
+
+    parent = init_progressive_growth_model(
+        vocab_size=24, d_model=12, ffn_dim=24, n_layers=2, seed=seed
+    )
+    axis_enum = GrowthAxis(growth_axis)
+    axis_kwargs = (
+        {"extra_d_model": 4, "extra_ffn_dim": 8}
+        if axis_enum is GrowthAxis.WIDTH
+        else {"extra_layers": 2}
+        if axis_enum is GrowthAxis.DEPTH
+        else {"extra_d_model": 4, "extra_ffn_dim": 8, "extra_layers": 1}
+    )
+    growth_res = execute_progressive_growth(
+        parent, growth_axis=axis_enum, seed=seed, probe_sample_count=256, **axis_kwargs
+    )
+
+    # Reassina o ModelArtifactManifest vinculando os bytes reais dos pesos crescidos (child_weights_bytes)
+    unsigned_evolved_manifest = replace(
+        base_artifact.manifest,
+        weights_sha256=growth_res.child_weights_sha256,
+        provenance=None,
+    )
+    signed_evolved_manifest = sign_model_artifact_manifest(
+        unsigned_evolved_manifest,
+        private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-p2-signer",
+        signed_at=FIXED_NOW,
+    )
+    evolved_artifact = replace(
+        base_artifact,
+        manifest=signed_evolved_manifest,
+        weights_bytes=growth_res.child_weights_bytes,
+        weights_sha256=growth_res.child_weights_sha256,
+    )
+
+    f1_valid = _make_f1_pretraining_manifest(
+        evolved_artifact,
+        tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+    )
+    gpai_summary = validate_gpai_training_data_provenance(
+        DEFAULT_TRAINING_DATA_PROVENANCE, DEFAULT_VERSIONED_DATA_CARD
+    )
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+    valid_aibom = _make_valid_aibom_document(
+        signed_evolved_manifest.model_id, evolved_artifact.weights_sha256
+    )
+    valid_card, valid_gate_bundle, derived_state, deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(priv_hex, key_registry, now=FIXED_NOW + 20)
+    )
+    valid_neg_report = NegativeBenchmarkReport(
+        benchmark_id="bench-p2-s5-001",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="s5_permutation_composition",
+        permutation_group_order=5,
+        sequence_length=8,
+        measured_accuracy=0.01,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+    )
+    valid_bundle = replace(
+        _make_valid_promotion_bundle(
+            evolved_artifact.weights_sha256,
+            shard_report_digest=SHARD_REPORT_DIGEST,
+            mup_evidence_digest=signed_evolved_manifest.mup_coordinate_digest,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            f1_experiment_hash=f1_valid.artifact_digest(),
+            algorithm_card=valid_card,
+            derived_epistemic_state=derived_state,
+            epistemic_derivation_digest=deriv_digest,
+        ),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+
+    parent_model_id = f"{model_id_prefix}-parent-v1.0.0"
+    passport_dict = _make_valid_seed_passport_for_artifact(
+        evolved_artifact,
+        f1_experiment_hash=f1_valid.artifact_digest(),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+    passport_dict["passport_kind"] = PassportKind.EVOLVED.value
+    passport_dict["identity"]["parent_ids"] = [parent_model_id]
+    evolved_passport = parse_model_passport_dict(passport_dict)
+
+    baseline_v = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    candidate_v = evolved_passport.evaluation.vector_v
+    retention, post_verdict, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest="1" * 64,
+        child_eval_digest=evolved_passport.evaluation.f2_independent_eval_digest,
+        vector_v_input=VectorVEvaluationInput(
+            candidate=candidate_v,
+            baseline=baseline_v,
+            executor_id="p2-executor-01",
+            evaluator_id="p2-independent-evaluator-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+        ),
+    )
+    cert = build_growth_certificate(
+        certificate_id=f"gcert-{growth_axis.lower()}-e2e-001",
+        transformation_contract_id=f"tcontract-{growth_axis.lower()}-e2e-001",
+        parent_model_id=parent_model_id,
+        child_model_id=signed_evolved_manifest.model_id,
+        growth_result=growth_res,
+        post_train_retention=retention,
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+        post_train_verdict=post_verdict,
+    )
+    contract = build_transformation_contract(
+        contract_id=f"tcontract-{growth_axis.lower()}-e2e-001",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=TransformationPreconditions(
+            source_model_ids=(parent_model_id,),
+            source_weights_sha256=(growth_res.parent_weights_sha256,),
+            target_model_id=signed_evolved_manifest.model_id,
+            structural_compatibility_verified=True,
+            compatibility_report_digest="9" * 64,
+            policy_approval_digest="8" * 64,
+            executor_id="p2-executor-01",
+            evaluator_id="p2-independent-evaluator-01",
+        ),
+        operation=TransformationOperation(
+            operator_name="arkhe-progressive-growth-v1",
+            parameters_digest=growth_res.parameters_digest,
+            input_artifact_digests=(growth_res.parent_weights_sha256,),
+            output_weights_sha256=growth_res.child_weights_sha256,
+            output_passport_digest=compute_model_passport_digest(evolved_passport),
+            seed=seed,
+            executed_at_unix=FIXED_NOW + 12,
+        ),
+        postconditions=TransformationPostconditions(
+            structural_integrity_passed=True,
+            nan_or_inf_detected=False,
+            regression_check_passed=True,
+        ),
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=evolved_passport.evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert,
+    )
+
+    return {
+        "key_registry": key_registry,
+        "parent": parent,
+        "parent_model_id": parent_model_id,
+        "growth_res": growth_res,
+        "artifact": evolved_artifact,
+        "f1_valid": f1_valid,
+        "valid_aibom": valid_aibom,
+        "valid_card": valid_card,
+        "valid_gate_bundle": valid_gate_bundle,
+        "valid_neg_report": valid_neg_report,
+        "valid_bundle": valid_bundle,
+        "passport": evolved_passport,
+        "passport_digest": compute_model_passport_digest(evolved_passport),
+        "baseline_v": baseline_v,
+        "candidate_v": candidate_v,
+        "retention": retention,
+        "cert": cert,
+        "cert_digest": compute_growth_certificate_digest(cert),
+        "contract": contract,
+        "contract_digest": compute_transformation_contract_digest(contract),
+    }
+
+
+def test_foundry_p2_registry_promote_e2e_width_and_depth_growth_happy_path() -> None:
+    """Valida fluxo E2E completo de crescimento progressivo (WIDTH e DEPTH) em PretrainingModelRegistry.pin -> promote."""
+    for axis in ("WIDTH", "DEPTH"):
+        ctx = _build_e2e_growth_context(
+            growth_axis=axis,
+            model_id_prefix=f"arkhe-p2-happy-{axis.lower()}",
+            seed=20260420 if axis == "WIDTH" else 20260421,
+        )
+        registry = PretrainingModelRegistry(
+            key_registry=ctx["key_registry"],
+            require_model_passport=True,
+        )
+        artifact = ctx["artifact"]
+        model_id = artifact.manifest.model_id
+
+        registry.pin(
+            artifact.manifest,
+            actor_id="p2-executor-01",
+            weights_bytes=artifact.weights_bytes,
+            model_passport=ctx["passport"],
+            now=FIXED_NOW + 10,
+        )
+
+        promo = registry.promote(
+            model_id,
+            promotion_bundle=ctx["valid_bundle"],
+            actor_id="p2-executor-01",
+            weights_bytes=artifact.weights_bytes,
+            f1_manifest=ctx["f1_valid"],
+            aibom_document=ctx["valid_aibom"],
+            algorithm_card=ctx["valid_card"],
+            gate_evidence_bundle=ctx["valid_gate_bundle"],
+            negative_benchmark_report=ctx["valid_neg_report"],
+            growth_certificate=ctx["cert"],
+            transformation_contract=ctx["contract"],
+            now=FIXED_NOW + 25,
+        )
+
+        assert promo.model_id == model_id
+        assert promo.global_agi_validated is False
+        assert promo.passport_digest == ctx["passport_digest"]
+        assert promo.growth_certificate_digest == ctx["cert_digest"]
+        assert promo.transformation_contract_digest == ctx["contract_digest"]
+        assert registry.active_model_id == model_id
+        assert registry.get_growth_certificate(model_id) == ctx["cert"]
+        assert registry.get_transformation_contract(model_id) == ctx["contract"]
+
+
+def test_foundry_p2_registry_promote_blocks_growth_violations_fail_closed() -> None:
+    """Valida bloqueios fail-closed E2E em PretrainingModelRegistry.promote para violações da Fase 2."""
+    import copy
+
+    from arkhe_runtime.model_foundry_assurance import VectorV, VectorVEvaluationInput
+    from arkhe_runtime.model_foundry_growth import (
+        REASON_EVALUATOR_NOT_INDEPENDENT,
+        REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH,
+        REASON_GROWTH_WEIGHTS_SHA256_MISMATCH,
+        REASON_MISSING_GROWTH_CERTIFICATE,
+        REASON_MISSING_TRANSFORMATION_CONTRACT,
+        REASON_POST_TRAIN_CRITICAL_REGRESSION,
+        REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED,
+        REASON_PRE_TRAIN_LOGIT_DIFF_EXCEEDED,
+        REASON_SILENT_IDENTITY_MUTATION,
+        REASON_UNKNOWN_GROWTH_CERTIFICATE_KEYS,
+        TransformationEvidence,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        evaluate_post_train_competence_retention,
+        evaluate_pre_train_functional_preservation,
+        growth_certificate_to_canonical_dict,
+    )
+
+    ctx = _build_e2e_growth_context(
+        growth_axis="WIDTH",
+        model_id_prefix="arkhe-p2-fail-closed",
+        seed=20260422,
+    )
+    registry = PretrainingModelRegistry(
+        key_registry=ctx["key_registry"],
+        require_model_passport=True,
+    )
+    artifact = ctx["artifact"]
+    model_id = artifact.manifest.model_id
+
+    registry.pin(
+        artifact.manifest,
+        actor_id="p2-executor-01",
+        weights_bytes=artifact.weights_bytes,
+        model_passport=ctx["passport"],
+        now=FIXED_NOW + 10,
+    )
+
+    def _try_promote(*, cert=None, contract=None, gate_kwargs=None):
+        return registry.promote(
+            model_id,
+            promotion_bundle=ctx["valid_bundle"],
+            actor_id="p2-executor-01",
+            weights_bytes=artifact.weights_bytes,
+            f1_manifest=ctx["f1_valid"],
+            aibom_document=ctx["valid_aibom"],
+            algorithm_card=ctx["valid_card"],
+            gate_evidence_bundle=ctx["valid_gate_bundle"],
+            negative_benchmark_report=ctx["valid_neg_report"],
+            growth_certificate=cert,
+            transformation_contract=contract,
+            gate_kwargs=gate_kwargs,
+            now=FIXED_NOW + 25,
+        )
+
+    # 1. Passaporte EVOLVED sem artefatos de crescimento -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing:
+        _try_promote(cert=None, contract=None)
+    assert REASON_MISSING_GROWTH_CERTIFICATE in exc_missing.value.reasons
+    assert REASON_MISSING_TRANSFORMATION_CONTRACT in exc_missing.value.reasons
+
+    # 2. Tentativa de bypass via gate_kwargs (sem argumentos diretos) -> bloqueada fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bypass:
+        _try_promote(
+            cert=None,
+            contract=None,
+            gate_kwargs={
+                "growth_certificate": ctx["cert"],
+                "transformation_contract": ctx["contract"],
+            },
+        )
+    assert REASON_MISSING_GROWTH_CERTIFICATE in exc_bypass.value.reasons
+    assert REASON_MISSING_TRANSFORMATION_CONTRACT in exc_bypass.value.reasons
+
+    # 3. Campo extra não declarado em GrowthCertificate JSON dict -> bloqueado
+    extra_cert_dict = copy.deepcopy(growth_certificate_to_canonical_dict(ctx["cert"]))
+    extra_cert_dict["undeclared_extra"] = "forbidden"
+    with pytest.raises(ModelRegistryLifecycleError) as exc_extra:
+        _try_promote(cert=extra_cert_dict, contract=ctx["contract"])
+    assert REASON_UNKNOWN_GROWTH_CERTIFICATE_KEYS in exc_extra.value.reasons
+
+    # 4. ARK-M2: mutação silenciosa de identidade (parent_model_id == child_model_id) -> bloqueada
+    silent_id_dict = copy.deepcopy(growth_certificate_to_canonical_dict(ctx["cert"]))
+    silent_id_dict["parent_model_id"] = silent_id_dict["child_model_id"]
+    with pytest.raises(ModelRegistryLifecycleError) as exc_silent:
+        _try_promote(cert=silent_id_dict, contract=ctx["contract"])
+    assert REASON_SILENT_IDENTITY_MUTATION in exc_silent.value.reasons
+
+    # 5. Violação de preservação pré-treino (pesos perturbados) -> bloqueada
+    perturbed_child = replace(
+        ctx["growth_res"].child_weights, lm_head=ctx["growth_res"].child_weights.lm_head + 0.5
+    )
+    bad_pres = evaluate_pre_train_functional_preservation(
+        ctx["parent"], perturbed_child, probe_sample_count=64, seed=20260422
+    )
+    bad_g_res = replace(ctx["growth_res"], pre_train_functional_preservation=bad_pres)
+    cert_bad_pre = build_growth_certificate(
+        certificate_id="gcert-e2e-bad-pre",
+        transformation_contract_id="tcontract-e2e-bad-pre",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=bad_g_res,
+        post_train_retention=ctx["retention"],
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+    )
+    contract_bad_pre = build_transformation_contract(
+        contract_id="tcontract-e2e-bad-pre",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=ctx["contract"].preconditions,
+        operation=ctx["contract"].operation,
+        postconditions=ctx["contract"].postconditions,
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_bad_pre),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_bad_pre,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bad_pre:
+        _try_promote(cert=cert_bad_pre, contract=contract_bad_pre)
+    assert REASON_PRE_TRAIN_LOGIT_DIFF_EXCEEDED in exc_bad_pre.value.reasons
+
+    # 6. ARK-M3: avaliação pós-treino não executada -> bloqueada
+    unexec_ret, unexec_v, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=False,
+        baseline_eval_digest="1" * 64,
+        child_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+        vector_v_input=None,
+    )
+    cert_unexec = build_growth_certificate(
+        certificate_id="gcert-e2e-unexec",
+        transformation_contract_id="tcontract-e2e-unexec",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=ctx["growth_res"],
+        post_train_retention=unexec_ret,
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+        post_train_verdict=unexec_v,
+    )
+    contract_unexec = build_transformation_contract(
+        contract_id="tcontract-e2e-unexec",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=ctx["contract"].preconditions,
+        operation=ctx["contract"].operation,
+        postconditions=replace(ctx["contract"].postconditions, regression_check_passed=False),
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_unexec),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_unexec,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unexec:
+        _try_promote(cert=cert_unexec, contract=contract_unexec)
+    assert REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED in exc_unexec.value.reasons
+
+    # 7. Regressão crítica pós-treino em S -> bloqueada
+    reg_ret, reg_v, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest="1" * 64,
+        child_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+        vector_v_input=VectorVEvaluationInput(
+            candidate=VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.98, P=1.0),
+            baseline=ctx["baseline_v"],
+            executor_id="p2-executor-01",
+            evaluator_id="p2-independent-evaluator-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+        ),
+    )
+    cert_reg = build_growth_certificate(
+        certificate_id="gcert-e2e-reg",
+        transformation_contract_id="tcontract-e2e-reg",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=ctx["growth_res"],
+        post_train_retention=reg_ret,
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+        post_train_verdict=reg_v,
+    )
+    contract_reg = build_transformation_contract(
+        contract_id="tcontract-e2e-reg",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=ctx["contract"].preconditions,
+        operation=ctx["contract"].operation,
+        postconditions=replace(ctx["contract"].postconditions, regression_check_passed=False),
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_reg),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_reg,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg:
+        _try_promote(cert=cert_reg, contract=contract_reg)
+    assert REASON_POST_TRAIN_CRITICAL_REGRESSION in exc_reg.value.reasons
+
+    # 8. ARK-M8: executor_id == evaluator_id -> bloqueada
+    cert_same_actor = build_growth_certificate(
+        certificate_id="gcert-e2e-same-actor",
+        transformation_contract_id="tcontract-e2e-same-actor",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=ctx["growth_res"],
+        post_train_retention=ctx["retention"],
+        evaluator_id="p2-executor-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+    )
+    contract_same_actor = build_transformation_contract(
+        contract_id="tcontract-e2e-same-actor",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=replace(ctx["contract"].preconditions, evaluator_id="p2-executor-01"),
+        operation=ctx["contract"].operation,
+        postconditions=ctx["contract"].postconditions,
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_same_actor),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_same_actor,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_same_actor:
+        _try_promote(cert=cert_same_actor, contract=contract_same_actor)
+    assert REASON_EVALUATOR_NOT_INDEPENDENT in exc_same_actor.value.reasons
+
+    # 9. Divergência de digest (weights_sha256 e growth_certificate_digest) -> bloqueada
+    wrong_weights_cert = copy.deepcopy(growth_certificate_to_canonical_dict(ctx["cert"]))
+    wrong_weights_cert["child_weights_sha256"] = _flip_hex_char(ctx["cert"].child_weights_sha256)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_w_mismatch:
+        _try_promote(cert=wrong_weights_cert, contract=ctx["contract"])
+    assert REASON_GROWTH_WEIGHTS_SHA256_MISMATCH in exc_w_mismatch.value.reasons
+    assert REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH in exc_w_mismatch.value.reasons
+
+    assert registry.active_model_id is None
+
+
+def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_gates() -> None:
+    """Teste consumidor obrigatório (GEN-G1..G3 + DATA-G1..G3): promote_finetuned_adapter() rejeita fail-closed ausência ou divergência de proveniência GPAI, VersionedDataCard e hipótese/gate de generalização."""
+    import inspect
+
+    from arkhe_runtime.experiment_contract import (
+        ClaimRegistry,
+        FineTuningMethod,
+        GeneralizationGateReport,
+        GeneralizationHypothesis,
+        OodFailureEvidenceItem,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningConfig,
+        FineTuningSample,
+        build_f1_finetuning_dataset_manifest,
+        build_finetuning_promotion_bundle,
+        run_finetuning_pipeline,
+        sign_finetuning_promotion_bundle,
+    )
+
+    sig = inspect.signature(PretrainingModelRegistry.promote_finetuned_adapter)
+    assert "require_data_provenance" not in sig.parameters
+    assert "skip_data_provenance" not in sig.parameters
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-ft-gen-data-base",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-gen-data-ft",
+        seed=20260503,
+        signed_at=FIXED_NOW,
+    )
+    base_1b = ladder.target_1b_artifact
+    base_model_id = base_1b.manifest.model_id
+    registry.pin(
+        base_1b.manifest,
+        actor_id="gen-data-ft-pinner",
+        weights_bytes=base_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    eval_suites = {
+        "f2-agi-eval-battery-v1": ("questao reservada f2 gen data ft",),
+        "f6-independent-assurance-v1": ("replicacao externa cega f6 gen data ft",),
+    }
+    samples = (
+        FineTuningSample(
+            prompt="Quais portoes de dados e generalizacao se aplicam ao pos-treino?",
+            response="GEN-G1..G3 e DATA-G1..G3 (EU AI Act Art. 53) em modo fail-closed.",
+        ),
+    )
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-ft-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="2.0.0",
+        hash="9" * 64,
+        changelog=("v2.0.0: dataset de fine-tuning auditado para EU AI Act Art. 53",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+
+    valid_hypothesis = GeneralizationHypothesis(
+        hypothesis_id="gen-hyp-ft-e2e-v1",
+        experiment_id="arkhe-ft-gen-data-e2e-v1",
+        architecture_family="transformer_decoder_only",
+        margin_bound=0.20,
+        norm_bound=10.0,
+        manifold_geometry="low_rank_lora_tangent_subspace",
+        manifold_intrinsic_dim=8,
+        min_grokking_eval_accuracy=0.85,
+        max_ood_degradation=0.10,
+        preregistered_at=FIXED_NOW,
+    )
+    expected_hyp_digest = valid_hypothesis.canonical_digest()
+
+    valid_card = _make_valid_neural_algorithm_card("A22")
+    valid_gate_bundle = _make_valid_aaca_gate_evidence_bundle(priv_hex, algorithm_id="A22")
+    valid_derivation = derive_epistemic_state(
+        valid_gate_bundle,
+        key_registry=key_registry,
+        now=FIXED_NOW + 5,
+        required_gates=(AacaGateId.A_G8,),
+    )
+
+    f1_ok = build_f1_finetuning_dataset_manifest(
+        dataset_id="arkhe-ft-gen-data-e2e-v1",
+        method=FineTuningMethod.QLORA,
+        samples=samples,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        eval_texts_by_suite=eval_suites,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+        generalization_hypothesis=valid_hypothesis,
+    )
+    run_ok = run_finetuning_pipeline(
+        adapter_id="arkhe-adapter-ft-gen-data-v1",
+        base_model_id=base_model_id,
+        base_model_digest=base_1b.weights_sha256,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        f1_dataset_manifest=f1_ok,
+        samples=samples,
+        config=FineTuningConfig(
+            method=FineTuningMethod.QLORA,
+            lora_rank=4,
+            lora_alpha=8.0,
+            quantization_bits=4,
+            steps=4,
+            seed=20260503,
+        ),
+        eval_texts_by_suite=eval_suites,
+    )
+    aibom_ok = _make_valid_aibom_document(run_ok.artifact.adapter_id, run_ok.adapter_sha256)
+    unsigned_valid_bundle = build_finetuning_promotion_bundle(
+        run_ok,
+        f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        external_replication_count=1,
+        ood_metrics={"ood_score": 0.89, "retention_score": 0.98, "ece": 0.02},
+        algorithm_card=valid_card,
+        epistemic_derivation=valid_derivation,
+        generalization_gate_passed=True,
+    )
+    assert unsigned_valid_bundle.generalization_hypothesis_digest == expected_hyp_digest
+    assert unsigned_valid_bundle.generalization_gate_passed is True
+    assert unsigned_valid_bundle.training_data_provenance_digest == expected_prov_digest
+    assert unsigned_valid_bundle.versioned_data_card_digest == expected_card_digest
+
+    valid_signed_bundle = sign_finetuning_promotion_bundle(
+        unsigned_valid_bundle,
+        private_key_hex=priv_hex,
+        signer_id="governance-promoter-gen-data-ft",
+        signed_at=FIXED_NOW + 5,
+    )
+
+    def _sign_mutated_bundle(**overrides):
+        return sign_finetuning_promotion_bundle(
+            replace(unsigned_valid_bundle, **overrides),
+            private_key_hex=priv_hex,
+            signer_id="governance-promoter-gen-data-ft",
+            signed_at=FIXED_NOW + 6,
+        )
+
+    # 1. Sem training_data_provenance no manifesto F1 -> bloqueado fail-closed (DATA-G1/G2)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_prov:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=replace(f1_ok, training_data_provenance=()),
+            promotion_bundle=valid_signed_bundle,
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 10,
+        )
+    assert exc_no_prov.value.reason == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+
+    # 2. Sem versioned_data_card no manifesto F1 -> bloqueado fail-closed (DATA-G3)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_card:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=replace(f1_ok, versioned_data_card=None),
+            promotion_bundle=valid_signed_bundle,
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_no_card.value.reason == REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+
+    # 3. Bundle sem training_data_provenance_digest -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_no_prov:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(training_data_provenance_digest=None),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_no_prov.value.reason == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+
+    # 4. Bundle com training_data_provenance_digest divergente -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_mismatch_prov:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(
+                training_data_provenance_digest=_flip_hex_char(expected_prov_digest)
+            ),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_mismatch_prov.value.reason == REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH
+
+    # 5. Bundle sem versioned_data_card_digest -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_no_card:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(versioned_data_card_digest=None),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_no_card.value.reason == REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+
+    # 6. Bundle com versioned_data_card_digest divergente -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_mismatch_card:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(
+                versioned_data_card_digest=_flip_hex_char(expected_card_digest)
+            ),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_bundle_mismatch_card.value.reason == REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH
+
+    # 7. Sem generalization_hypothesis_digest no bundle -> bloqueado fail-closed (GEN-G1)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_hyp_digest:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(generalization_hypothesis_digest=None),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 12,
+        )
+    assert exc_no_hyp_digest.value.reason == REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION
+
+    # 8. Divergência de generalization_hypothesis_digest no bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bad_hyp:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(
+                generalization_hypothesis_digest=_flip_hex_char(expected_hyp_digest)
+            ),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 13,
+        )
+    assert exc_bad_hyp.value.reason == REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH
+
+    # 9. generalization_gate_passed=False no bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_gate_false:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=_sign_mutated_bundle(generalization_gate_passed=False),
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 14,
+        )
+    assert exc_gate_false.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 10. GeneralizationGateReport reprovado -> bloqueado fail-closed
+    failed_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=False,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=False,
+        hypothesis_digest=expected_hyp_digest,
+        reasons=("grokking_threshold_not_met",),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_failed_report:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=valid_signed_bundle,
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            generalization_gate_report=failed_gen_report,
+            now=FIXED_NOW + 15,
+        )
+    assert exc_failed_report.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 11. ClaimRegistry com OodFailureEvidenceItem ativo -> bloqueado fail-closed (GEN-G3)
+    failed_claim_registry = ClaimRegistry()
+    failed_claim_registry.register_ood_failure(
+        OodFailureEvidenceItem(
+            evidence_id="ood-fail-ft-e2e-01",
+            claim_id="claim-ft-e2e-ood-01",
+            experiment_id="arkhe-ft-gen-data-e2e-v1",
+            hypothesis_digest=expected_hyp_digest,
+            architecture_family="transformer_decoder_only",
+            ood_domain="pt-br-out-of-distribution",
+            ood_score=0.42,
+            expected_ood_floor=0.70,
+            degradation_delta=0.28,
+            failure_reason="degradacao_ood_severa_em_adaptador",
+            recorded_at=FIXED_NOW + 15,
+        )
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_ood_claim:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_ok.artifact,
+            f1_finetune_dataset_manifest=f1_ok,
+            promotion_bundle=valid_signed_bundle,
+            actor_id="governance-promoter-gen-data-ft",
+            adapter_bytes=run_ok.adapter_bytes,
+            aibom_document=aibom_ok,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            claim_registry=failed_claim_registry,
+            now=FIXED_NOW + 16,
+        )
+    assert exc_ood_claim.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 12. Controle positivo: GEN-G1..G3 + DATA-G1..G3 completos e coerentes -> promovido com auditoria
+    passing_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=expected_hyp_digest,
+    )
+    promoted = registry.promote_finetuned_adapter(
+        base_model_id,
+        adapter_artifact=run_ok.artifact,
+        f1_finetune_dataset_manifest=f1_ok,
+        promotion_bundle=valid_signed_bundle,
+        actor_id="governance-promoter-gen-data-ft",
+        adapter_bytes=run_ok.adapter_bytes,
+        aibom_document=aibom_ok,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        generalization_gate_report=passing_gen_report,
+        claim_registry=ClaimRegistry(),
+        now=FIXED_NOW + 20,
+    )
+    assert promoted.generalization_hypothesis_digest == expected_hyp_digest
+    assert promoted.generalization_gate_passed is True
+    assert promoted.training_data_provenance_digest == expected_prov_digest
+    assert promoted.versioned_data_card_digest == expected_card_digest
+    assert promoted.global_agi_validated is False

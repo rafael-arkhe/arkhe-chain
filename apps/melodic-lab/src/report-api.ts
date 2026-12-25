@@ -2,16 +2,25 @@ import express from 'express';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import {
+  createCsrfGuard,
+  enforceSameOriginAndCsrf,
+  type CsrfGuard,
+} from './analyze-api.ts';
 import { reportPreimage } from './app/services/report-integrity.ts';
 
-export function reportApi(directory: string) {
+export interface ReportApiOptions {
+  csrfGuard?: CsrfGuard;
+}
+
+export function reportApi(directory: string, options: ReportApiOptions = {}) {
+  const csrfGuard = options.csrfGuard ?? createCsrfGuard();
   const router = express.Router();
   router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
   router.post('/', async (req, res, next) => {
     try {
-      const origin = req.headers.origin;
-      if (origin && origin !== `${req.protocol}://${req.get('host')}`) {
-        res.status(403).json({ error: 'Origem não permitida.' }); return;
+      if (!enforceSameOriginAndCsrf(req, res, csrfGuard)) {
+        return;
       }
       const report = req.body;
       if (!report || typeof report !== 'object' || Array.isArray(report) ||

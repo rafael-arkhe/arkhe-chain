@@ -93,3 +93,36 @@ def test_validate_evidence_bundle_allows_explicit_lab_opt_in() -> None:
         bundle, allow_untrusted_pubkeys=True, verify_with_rust=False
     )
     assert verified == bundle["final_accumulator_hash"]
+
+
+def test_loaders_and_nostr_content_reject_duplicate_keys_and_nan(tmp_path: Path) -> None:
+    """Loaders de arquivo e parse_nostr_content devem rejeitar chaves duplicadas, colisões NFC e NaN/Inf."""
+    bad_vectors = (
+        '{"a":1,"a":2}',
+        '{"caf\\u00e9":1,"cafe\\u0301":2}',
+        '{"a":NaN}',
+        '{"a":Infinity}',
+        '{"a":-Infinity}',
+    )
+
+    for idx, raw_json in enumerate(bad_vectors):
+        with pytest.raises(rsi_evidence.SchemaValidationError):
+            rsi_evidence.parse_nostr_content({"content": raw_json})
+
+        bad_file = tmp_path / f"bad_{idx}.json"
+        bad_file.write_text(raw_json, encoding="utf-8")
+
+        with pytest.raises(rsi_evidence.SchemaValidationError):
+            rsi_evidence.load_and_validate_evidence_file(bad_file, allow_untrusted_pubkeys=True)
+
+        with pytest.raises(rsi_evidence.SchemaValidationError):
+            rsi_evidence.load_and_validate_provenance_file(bad_file)
+
+        with pytest.raises(rsi_evidence.SchemaValidationError):
+            rsi_evidence.load_and_validate_extensions_file(bad_file)
+
+        with pytest.raises(rsi_evidence.SchemaValidationError):
+            rsi_evidence.load_and_verify_envelope_file(
+                bad_file,
+                trusted_ed25519_pubkeys=["0" * 64],
+            )

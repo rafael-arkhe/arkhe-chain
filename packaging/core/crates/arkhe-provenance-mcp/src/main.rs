@@ -1,9 +1,10 @@
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
-    connect_if_configured, judge, runtime_client_from_env, serve_stdio_async, try_router_with,
-    verify_zkagent_bundle, AppState, TenantRosters, VerifyRequest, ZkAgentBundle,
-    ZkAgentVerifyRequest,
+    connect_if_configured, fail_closed_parse_verdict, judge, parse_zkagent_input,
+    runtime_client_from_env, serve_stdio_async, try_router_with, verify_zkagent_bundle,
+    verify_zkagent_wire_package, AppState, TenantRosters, VerifyRequest, ZkAgentInput,
+    ZkAgentVerifyRequest, ZkAgentWireVerifyRequest,
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use clap::{Parser, Subcommand};
@@ -86,7 +87,8 @@ fn parse_workload_identity(raw: Option<String>) -> anyhow::Result<Option<Workloa
 
 #[derive(clap::Args)]
 struct VerifyZkAgentArgs {
-    /// Caminho para o pacote `.zkagent` (`arkhe-zkagent/v1`).
+    /// Caminho para o pacote `.zkagent` (wire canônico `arkhe-zkagent/v1` com prefixo
+    /// `ARKHE:ZKAGENT:v1` ou bundle JSON interno `arkhe-zkagent-bundle/v1`).
     #[arg(long, alias = "zkagent")]
     bundle: PathBuf,
     /// Caminho para o catálogo público `trust.json`.
@@ -165,7 +167,9 @@ enum Command {
     /// produced: for one artifact they are the same file, and passing both is
     /// what makes the two claims meet rather than be assumed equal.
     Verify(Box<VerifyArgs>),
-    /// Verifica offline um pacote `.zkagent` contra `trust.json` e provas `AKG-MMR-v2`.
+    /// Verifica offline um pacote `.zkagent` (wire canônico `arkhe-zkagent/v1` via
+    /// `arkhe-verify-core::zkagent` ou bundle interno `arkhe-zkagent-bundle/v1`) contra
+    /// `trust.json` e provas `AKG-MMR-v2`.
     #[command(name = "verify-zkagent")]
     VerifyZkAgent(Box<VerifyZkAgentArgs>),
     /// Serve GET /health and POST /v1/verify.
@@ -284,7 +288,7 @@ async fn main() -> anyhow::Result<()> {
                 expect_invariant_version,
                 workload_identity,
             } = *args;
-            let bundle: ZkAgentBundle = read_json(&bundle)?;
+            let raw_zkagent = std::fs::read(&bundle)?;
             let trust: Trust = read_json(&trust)?;
             let external_mmr_proof = match mmr_proof {
                 Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),
@@ -294,34 +298,49 @@ async fn main() -> anyhow::Result<()> {
                 Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
                 None => None,
             };
-            let invariant = match invariant {
-                Some(path) => Some(read_json::<Receipt>(&path)?),
-                None => None,
+            let verdict = match parse_zkagent_input(&raw_zkagent) {
+                Ok(ZkAgentInput::CanonicalWire(package)) => {
+                    verify_zkagent_wire_package(&ZkAgentWireVerifyRequest {
+                        package: *package,
+                        trust,
+                        expect_purpose: Some(expect_purpose),
+                        expect_mmr_root,
+                        external_mmr_proof,
+                        anchor_checkpoint,
+                    })
+                }
+                Ok(ZkAgentInput::InternalBundle(bundle)) => {
+                    let invariant = match invariant {
+                        Some(path) => Some(read_json::<Receipt>(&path)?),
+                        None => None,
+                    };
+                    let workload_identity = parse_workload_identity(workload_identity)?;
+                    verify_zkagent_bundle(&ZkAgentVerifyRequest {
+                        bundle: *bundle,
+                        trust,
+                        expect_purpose: Some(expect_purpose),
+                        expect_mmr_root,
+                        external_mmr_proof,
+                        anchor_checkpoint,
+                        subject_sha256: hash_of_file(subject)?,
+                        policy_sha256: hash_of_file(policy)?,
+                        admission_id: id_of_receipt(admission)?,
+                        commit_id: id_of_receipt(commit)?,
+                        artifact_sha256: hash_of_file(artifact)?,
+                        model_sha256: hash_of_file(model)?,
+                        data_sha256: hash_of_file(data)?,
+                        pipeline_sha256: hash_of_file(pipeline)?,
+                        plan_sha256: hash_of_file(plan)?,
+                        output_sha256: hash_of_file(output)?,
+                        action_id: id_of_receipt(action)?,
+                        invariant,
+                        expect_invariant,
+                        expect_invariant_version,
+                        workload_identity,
+                    })
+                }
+                Err(reason) => fail_closed_parse_verdict(reason),
             };
-            let workload_identity = parse_workload_identity(workload_identity)?;
-            let verdict = verify_zkagent_bundle(&ZkAgentVerifyRequest {
-                bundle,
-                trust,
-                expect_purpose: Some(expect_purpose),
-                expect_mmr_root,
-                external_mmr_proof,
-                anchor_checkpoint,
-                subject_sha256: hash_of_file(subject)?,
-                policy_sha256: hash_of_file(policy)?,
-                admission_id: id_of_receipt(admission)?,
-                commit_id: id_of_receipt(commit)?,
-                artifact_sha256: hash_of_file(artifact)?,
-                model_sha256: hash_of_file(model)?,
-                data_sha256: hash_of_file(data)?,
-                pipeline_sha256: hash_of_file(pipeline)?,
-                plan_sha256: hash_of_file(plan)?,
-                output_sha256: hash_of_file(output)?,
-                action_id: id_of_receipt(action)?,
-                invariant,
-                expect_invariant,
-                expect_invariant_version,
-                workload_identity,
-            });
             println!("{}", serde_json::to_string_pretty(&verdict)?);
             std::process::exit(verdict.exit_code());
         }

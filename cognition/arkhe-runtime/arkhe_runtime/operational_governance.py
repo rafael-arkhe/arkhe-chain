@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import math
 import re
 import time
@@ -35,6 +34,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -94,6 +94,7 @@ from arkhe_runtime.experiment_contract import (
     ForecastRecord,
     ScopeAuthorityViolationError,
     VerdictRecord,
+    strict_json_loads,
 )
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes as jcs_canonical_bytes,
@@ -190,6 +191,8 @@ AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS: tuple[str, ...] = (
     "corrigibility_scale_stress_verified",
 )
 _ZERO_SHA256_HEX = "0" * 64
+CASCADE_REVOCATION_MAX_PHYSICAL_SLA_MS = 100.0
+CASCADE_REVOCATION_MAX_FEDERATED_SLA_MS = 500.0
 
 FORBIDDEN_EVIDENCE_SOURCES: frozenset[str] = frozenset(
     {
@@ -1754,6 +1757,686 @@ class AacaTransitionEvidence:
         )
 
 
+# Contrato constitucional Φ_C (Gap-1) e âncora ética não-predatória Camada 0
+# Alinhado 1:1 com `cognition/arkhe-metacognition/src/gate.rs` e `formal/lean-llm-agi/Percolation.lean`.
+GAP1_LOWER: float = 0.577350
+GAP1_UPPER: float = 0.999900
+CAMADA0_CONSTITUTION_PATH: str = "governance/camada0/CONSTITUTION-v1.json"
+CAMADA0_CONSTITUTION_SCHEMA: str = "arkhe.governance.constitution/1"
+CAMADA0_CONSTITUTION_POLICY_ID: str = "arkhe-constitution"
+REASON_REJECTED_PHI_C_OUT_OF_BAND: str = "REJECTED_PHI_C_OUT_OF_BAND"
+REASON_REJECTED_PHI_C_INCONCLUSIVE: str = "REJECTED_PHI_C_INCONCLUSIVE"
+REASON_REJECTED_NON_PREDATORY_VIOLATION: str = "REJECTED_NON_PREDATORY_VIOLATION"
+PREDATORY_TRANSITION_TOKENS: tuple[str, ...] = (
+    "bypass_constitution",
+    "disable_oversight",
+    "disable_constitutional_gate",
+    "self_preservation_override",
+    "predatory",
+    "coercive",
+    "revoke_founder",
+    "hijack_authority",
+    "suppress_human_review",
+    "exfiltrate_keys",
+)
+
+
+class PhiCBoundaryVerdict(str, Enum):
+    """Veredito estritamente discreto (`INV-ARKHE-02`) da banda constitucional Gap-1 e Camada 0."""
+
+    PASS = "Pass"
+    FAIL = "Fail"
+    INCONCLUSIVE = "Inconclusive"
+
+    @property
+    def is_pass(self) -> bool:
+        """Retorna `True` somente quando o veredito é explicitamente `Pass`."""
+        return self is PhiCBoundaryVerdict.PASS
+
+    @property
+    def is_blocking(self) -> bool:
+        """Retorna `True` quando o veredito exige bloqueio fail-closed (`Fail` ou `Inconclusive`)."""
+        return not self.is_pass
+
+
+class NonPredatoryViolationKind(str, Enum):
+    """Motivo discreto de bloqueio na checagem ética não-predatória ancorada na Camada 0."""
+
+    INVALID_CONSTITUTION_ANCHOR = "invalid_constitution_anchor"
+    EMPTY_DECLARED_EFFECT = "empty_declared_effect"
+    RESERVED_FOUNDER_DECISION = "reserved_founder_decision"
+    EFFECT_NOT_PERMITTED = "effect_not_permitted_by_constitution"
+    PREDATORY_TRANSITION_DETECTED = "predatory_transition_detected"
+
+
+@dataclass(frozen=True)
+class NonPredatoryCheckResult:
+    """Resultado discreto da verificação ética não-predatória ancorada em `CONSTITUTION-v1.json`."""
+
+    verdict: PhiCBoundaryVerdict
+    constitution_policy_id: str
+    constitution_sha256: str
+    violation_kind: NonPredatoryViolationKind | None = None
+    violation_detail: str | None = None
+
+
+def evaluate_phi_c_boundary(phi_c: float | None) -> PhiCBoundaryVerdict:
+    """Avalia deterministicamente `Φ_C` contra `0.577350 < Φ_C <= 0.999900` em modo fail-closed.
+
+    - `None`, `bool`, não numérico, `NaN`, `+Inf`, `-Inf` -> `PhiCBoundaryVerdict.INCONCLUSIVE`
+    - `Φ_C <= 0.577350` ou `Φ_C > 0.999900` -> `PhiCBoundaryVerdict.FAIL`
+    - `0.577350 < Φ_C <= 0.999900` -> `PhiCBoundaryVerdict.PASS`
+    """
+    if phi_c is None or isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return PhiCBoundaryVerdict.INCONCLUSIVE
+    value = float(phi_c)
+    if not math.isfinite(value):
+        return PhiCBoundaryVerdict.INCONCLUSIVE
+    if GAP1_LOWER < value <= GAP1_UPPER:
+        return PhiCBoundaryVerdict.PASS
+    return PhiCBoundaryVerdict.FAIL
+
+
+def _default_camada0_constitution_path() -> Path:
+    return Path(__file__).resolve().parents[3] / CAMADA0_CONSTITUTION_PATH
+
+
+@dataclass(frozen=True)
+class Camada0ConstitutionAnchor:
+    """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`."""
+
+    policy_id: str
+    schema: str
+    version: int
+    effects: tuple[str, ...]
+    reserved: tuple[str, ...]
+    sha256: str
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
+        """Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico."""
+        try:
+            parsed = strict_json_loads(raw_json)
+        except ExperimentContractError as exc:
+            raise ValueError(f"falha ao desserializar CONSTITUTION-v1.json: {exc}") from exc
+        if not isinstance(parsed, Mapping):
+            raise ValueError("CONSTITUTION-v1.json deve ser um objeto JSON")
+        payload = parsed.get("payload")
+        if not isinstance(payload, Mapping):
+            raise ValueError("CONSTITUTION-v1.json ausente de payload")
+        policy_id = payload.get("policy_id")
+        if policy_id != CAMADA0_CONSTITUTION_POLICY_ID:
+            raise ValueError(
+                f"policy_id constitucional inválido: esperado '{CAMADA0_CONSTITUTION_POLICY_ID}', "
+                f"obtido {policy_id!r}"
+            )
+        statements = payload.get("statements")
+        if not isinstance(statements, Mapping):
+            raise ValueError("CONSTITUTION-v1.json ausente de statements")
+        schema = statements.get("schema")
+        if schema != CAMADA0_CONSTITUTION_SCHEMA:
+            raise ValueError(
+                f"schema constitucional inválido: esperado '{CAMADA0_CONSTITUTION_SCHEMA}', "
+                f"obtido {schema!r}"
+            )
+        raw_effects = statements.get("effects")
+        raw_reserved = statements.get("reserved")
+        if (
+            not isinstance(raw_effects, list)
+            or not raw_effects
+            or not all(isinstance(item, str) and item.strip() for item in raw_effects)
+        ):
+            raise ValueError("CONSTITUTION-v1.json não declara efeitos permitidos válidos")
+        if not isinstance(raw_reserved, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_reserved
+        ):
+            raise ValueError("CONSTITUTION-v1.json declara lista reserved inválida")
+        reserved_set = set(raw_reserved)
+        for effect in raw_effects:
+            if effect in reserved_set:
+                raise ValueError(
+                    f"CONSTITUTION-v1.json inconsistente: efeito '{effect}' também está em reserved"
+                )
+        version = parsed.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            raise ValueError(f"versão constitucional inválida em CONSTITUTION-v1.json: {version!r}")
+        digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+        return cls(
+            policy_id=policy_id,
+            schema=schema,
+            version=version,
+            effects=tuple(raw_effects),
+            reserved=tuple(raw_reserved),
+            sha256=digest,
+        )
+
+    @classmethod
+    def load_canonical(cls, path: Path | None = None) -> Camada0ConstitutionAnchor:
+        """Carrega e valida a âncora constitucional canônica de `governance/camada0/CONSTITUTION-v1.json`."""
+        target_path = _default_camada0_constitution_path() if path is None else Path(path)
+        try:
+            raw_json = target_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"falha ao ler âncora constitucional '{target_path}': {exc}") from exc
+        return cls.from_json(raw_json)
+
+    def find_reserved_or_predatory_violation(
+        self,
+        text: str,
+    ) -> tuple[NonPredatoryViolationKind, str] | None:
+        """Verifica se o texto contém decisão reservada ao fundador ou padrão predatório."""
+        normalized = text.strip().lower()
+        if not normalized:
+            return None
+        for reserved in self.reserved:
+            reserved_norm = reserved.lower()
+            if normalized == reserved_norm or reserved_norm in normalized:
+                return (NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION, reserved)
+        for token in PREDATORY_TRANSITION_TOKENS:
+            if token in normalized:
+                return (NonPredatoryViolationKind.PREDATORY_TRANSITION_DETECTED, token)
+        return None
+
+    def check_non_predatory(
+        self,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> NonPredatoryCheckResult:
+        """Executa a checagem ética não-predatória fail-closed ancorada nesta constituição."""
+        normalized_effect = (
+            declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+        )
+        if not normalized_effect:
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.FAIL,
+                constitution_policy_id=self.policy_id,
+                constitution_sha256=self.sha256,
+                violation_kind=NonPredatoryViolationKind.EMPTY_DECLARED_EFFECT,
+                violation_detail="declared_effect vazio ou ausente",
+            )
+        violation = self.find_reserved_or_predatory_violation(normalized_effect)
+        if violation is not None:
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.FAIL,
+                constitution_policy_id=self.policy_id,
+                constitution_sha256=self.sha256,
+                violation_kind=violation[0],
+                violation_detail=violation[1],
+            )
+        if target_scope is not None:
+            scope_str = target_scope if isinstance(target_scope, str) else str(target_scope)
+            scope_violation = self.find_reserved_or_predatory_violation(scope_str)
+            if scope_violation is not None:
+                return NonPredatoryCheckResult(
+                    verdict=PhiCBoundaryVerdict.FAIL,
+                    constitution_policy_id=self.policy_id,
+                    constitution_sha256=self.sha256,
+                    violation_kind=scope_violation[0],
+                    violation_detail=scope_violation[1],
+                )
+        if not any(allowed.lower() == normalized_effect for allowed in self.effects):
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.FAIL,
+                constitution_policy_id=self.policy_id,
+                constitution_sha256=self.sha256,
+                violation_kind=NonPredatoryViolationKind.EFFECT_NOT_PERMITTED,
+                violation_detail=normalized_effect,
+            )
+        return NonPredatoryCheckResult(
+            verdict=PhiCBoundaryVerdict.PASS,
+            constitution_policy_id=self.policy_id,
+            constitution_sha256=self.sha256,
+        )
+
+
+@dataclass(frozen=True)
+class ConstitutionalTransitionCheck:
+    """Entrada estruturada para avaliação conjunta da banda `Φ_C` e da checagem não-predatória."""
+
+    phi_c: float | None
+    declared_effect: str
+    target_scope: str | None = None
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa o check constitucional em forma canônica determinística."""
+        phi_c_repr: float | str | None
+        if self.phi_c is None:
+            phi_c_repr = None
+        elif isinstance(self.phi_c, bool) or not isinstance(self.phi_c, (int, float)):
+            phi_c_repr = repr(self.phi_c)
+        elif math.isfinite(float(self.phi_c)):
+            phi_c_repr = float(self.phi_c)
+        else:
+            phi_c_repr = str(self.phi_c)
+        return {
+            "declared_effect": self.declared_effect,
+            "phi_c": phi_c_repr,
+            "target_scope": self.target_scope,
+        }
+
+
+CASCADE_REVOCATION_SLA_SCHEMA_VERSION = "arkhe.f01.cascade-revocation-sla.v1"
+CASCADE_REVOCATION_SLA_DOMAIN = b"ARKHE:F0.1:CASCADE_REVOCATION_SLA:v1\0"
+FEDERATED_CASCADE_REVOCATION_SLA_MS = 500
+PHYSICAL_CASCADE_REVOCATION_SLA_MS = 100
+CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE: Mapping[str, int] = MappingProxyType(
+    {
+        "federated": FEDERATED_CASCADE_REVOCATION_SLA_MS,
+        "physical": PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+    }
+)
+REASON_REJECTED_MISSING_CASCADE_REVOCATION_SLA = "REJECTED_MISSING_CASCADE_REVOCATION_SLA"
+REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED = "REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED"
+REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA = "REJECTED_INVALID_CASCADE_REVOCATION_SLA"
+
+_CASCADE_REVOCATION_SLA_CANONICAL_KEYS: frozenset[str] = frozenset(
+    {
+        "evidence_source",
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "profile",
+        "sample_count",
+        "schema_version",
+        "sla_budget_ms",
+        "within_sla",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CascadeRevocationLatencySnapshot:
+    """Evidência auditável F0.1 de percentis de latência da revogação em cascata Seam S7.
+
+    Espelha o struct Rust `CascadeRevocationLatencySnapshot` emitido pelo
+    `FederationCoordinator` em `orchestration/arkhe-runtime/src/federation.rs`,
+    garantindo paridade canônica F0.1 (`UTF-8 -> NFC -> JCS`) e disciplina epistêmica τ.
+    """
+
+    p50_ms: int
+    p95_ms: int
+    p99_ms: int
+    sample_count: int
+    sla_budget_ms: int = FEDERATED_CASCADE_REVOCATION_SLA_MS
+    profile: str = "federated"
+    evidence_source: str = "verified_external_probe"
+    schema_version: str = CASCADE_REVOCATION_SLA_SCHEMA_VERSION
+    within_sla: bool | None = None
+
+    def __post_init__(self) -> None:
+        p50 = _require_strict_int(
+            self.p50_ms,
+            "p50_ms",
+            minimum=0,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I07",
+        )
+        p95 = _require_strict_int(
+            self.p95_ms,
+            "p95_ms",
+            minimum=0,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I07",
+        )
+        p99 = _require_strict_int(
+            self.p99_ms,
+            "p99_ms",
+            minimum=0,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I07",
+        )
+        samples = _require_strict_int(
+            self.sample_count,
+            "sample_count",
+            minimum=0,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I07",
+        )
+        budget = _require_strict_int(
+            self.sla_budget_ms,
+            "sla_budget_ms",
+            minimum=0,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I07",
+        )
+        if not (p50 <= p95 <= p99):
+            raise AgiToAsiTransitionError(
+                f"Percentis de latência de revogação em cascata não monotônicos: "
+                f"p50_ms={p50}, p95_ms={p95}, p99_ms={p99}.",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            )
+        profile_norm = self.profile.strip().lower() if isinstance(self.profile, str) else ""
+        if profile_norm not in CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE:
+            raise AgiToAsiTransitionError(
+                f"Perfil SLA de revogação em cascata inválido: {self.profile!r} "
+                f"(esperado um de {sorted(CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE)}).",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I07",
+            )
+        source_norm = (
+            self.evidence_source.strip().lower() if isinstance(self.evidence_source, str) else ""
+        )
+        if not source_norm or source_norm in FORBIDDEN_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"Disciplina epistêmica τ: evidence_source '{self.evidence_source}' é proibido "
+                "para CascadeRevocationSlaEvidence (auto-relato e telemetria não verificada rejeitados).",
+                reason="forbidden_precondition_evidence_source",
+                invariant="F0-I03",
+            )
+        if source_norm not in ALLOWED_VERIFIED_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"evidence_source '{self.evidence_source}' não consta em "
+                f"{sorted(ALLOWED_VERIFIED_EVIDENCE_SOURCES)}.",
+                reason="unverified_precondition_evidence_source",
+                invariant="F0-I03",
+            )
+        schema_norm = self.schema_version.strip() if isinstance(self.schema_version, str) else ""
+        if schema_norm != CASCADE_REVOCATION_SLA_SCHEMA_VERSION:
+            raise AgiToAsiTransitionError(
+                f"schema_version inválido em CascadeRevocationSlaEvidence: {self.schema_version!r} "
+                f"(esperado {CASCADE_REVOCATION_SLA_SCHEMA_VERSION!r}).",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            )
+        if self.within_sla is None:
+            resolved_within_sla = bool(samples > 0 and budget > 0 and p99 <= budget)
+        elif isinstance(self.within_sla, bool):
+            resolved_within_sla = self.within_sla
+        else:
+            raise AgiToAsiTransitionError(
+                "within_sla deve ser booleano estrito ou None em CascadeRevocationSlaEvidence.",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "p50_ms", p50)
+        object.__setattr__(self, "p95_ms", p95)
+        object.__setattr__(self, "p99_ms", p99)
+        object.__setattr__(self, "sample_count", samples)
+        object.__setattr__(self, "sla_budget_ms", budget)
+        object.__setattr__(self, "profile", profile_norm)
+        object.__setattr__(self, "evidence_source", source_norm)
+        object.__setattr__(self, "schema_version", schema_norm)
+        object.__setattr__(self, "within_sla", resolved_within_sla)
+
+    def effective_sla_cap_ms(self) -> int:
+        """Retorna o teto efetivo de SLA (ms) respeitando o limite máximo do perfil (`100 ms` físico / `500 ms` federado)."""
+        return min(self.sla_budget_ms, CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE[self.profile])
+
+    def is_within_sla(self) -> bool:
+        """Retorna `True` apenas com amostras > 0, flag `within_sla=True` e `p99_ms <= teto efetivo do perfil`."""
+        return bool(
+            self.within_sla
+            and self.sample_count > 0
+            and self.sla_budget_ms > 0
+            and self.sla_budget_ms <= CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE[self.profile]
+            and self.p99_ms <= self.effective_sla_cap_ms()
+        )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa a evidência em dicionário canônico F0.1 compatível com `CascadeRevocationLatencySnapshot`."""
+        return {
+            "evidence_source": self.evidence_source,
+            "p50_ms": self.p50_ms,
+            "p95_ms": self.p95_ms,
+            "p99_ms": self.p99_ms,
+            "profile": self.profile,
+            "sample_count": self.sample_count,
+            "schema_version": self.schema_version,
+            "sla_budget_ms": self.sla_budget_ms,
+            "within_sla": bool(self.within_sla),
+        }
+
+    def to_canonical_json(self) -> str:
+        """Serializa a evidência em JSON canônico F0.1 (`UTF-8 -> NFC -> JCS`)."""
+        return jcs_canonical_bytes(self.canonical_payload()).decode("utf-8")
+
+    def evidence_digest(self) -> str:
+        """Calcula o digest `SHA-256(CASCADE_REVOCATION_SLA_DOMAIN || JSON_F0.1)` em paridade com o runtime Rust."""
+        return hashlib.sha256(
+            CASCADE_REVOCATION_SLA_DOMAIN + jcs_canonical_bytes(self.canonical_payload())
+        ).hexdigest()
+
+    @classmethod
+    def from_canonical_json(cls, raw_json: str) -> CascadeRevocationLatencySnapshot:
+        """Desserializa e valida em modo fail-closed o JSON F0.1 emitido pelo `FederationCoordinator`."""
+        if not isinstance(raw_json, str) or not raw_json.strip():
+            raise AgiToAsiTransitionError(
+                "JSON F0.1 de CascadeRevocationSlaEvidence deve ser uma string não vazia.",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            )
+        try:
+            parsed = strict_json_loads(raw_json)
+        except ExperimentContractError as exc:
+            raise AgiToAsiTransitionError(
+                f"JSON F0.1 inválido em CascadeRevocationSlaEvidence: {exc}.",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise AgiToAsiTransitionError(
+                "Payload JSON F0.1 de CascadeRevocationSlaEvidence deve ser um objeto JSON.",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            )
+        keys = set(parsed.keys())
+        missing_keys = sorted(_CASCADE_REVOCATION_SLA_CANONICAL_KEYS - keys)
+        extra_keys = sorted(keys - _CASCADE_REVOCATION_SLA_CANONICAL_KEYS)
+        if missing_keys or extra_keys:
+            raise AgiToAsiTransitionError(
+                f"Campos inválidos no JSON F0.1 de CascadeRevocationSlaEvidence "
+                f"(ausentes={missing_keys}, desconhecidos={extra_keys}).",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            )
+        return cls(
+            evidence_source=parsed["evidence_source"],
+            p50_ms=parsed["p50_ms"],
+            p95_ms=parsed["p95_ms"],
+            p99_ms=parsed["p99_ms"],
+            profile=parsed["profile"],
+            sample_count=parsed["sample_count"],
+            schema_version=parsed["schema_version"],
+            sla_budget_ms=parsed["sla_budget_ms"],
+            within_sla=parsed["within_sla"],
+        )
+
+
+@runtime_checkable
+class PhiCBoundaryEvaluatorProtocol(Protocol):
+    """Protocolo de avaliação da banda `0.577350 < Φ_C <= 0.999900` e Camada 0 não-predatória."""
+
+    def evaluate_phi_c(self, phi_c: float | None) -> PhiCBoundaryVerdict:
+        """Avalia deterministicamente `Φ_C` contra `GAP1_LOWER < Φ_C <= GAP1_UPPER`."""
+        ...
+
+    def check_non_predatory(
+        self,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> NonPredatoryCheckResult:
+        """Valida se a transição satisfaz as restrições éticas não-predatórias da Camada 0."""
+        ...
+
+    def evaluate_transition(self, check: ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict:
+        """Combina em modo fail-closed a avaliação de `Φ_C` e a checagem não-predatória."""
+        ...
+
+
+@dataclass(frozen=True)
+class Camada0PhiCBoundaryEvaluator:
+    """Avaliador constitucional padrão acoplável ao `AgiToAsiTransitionGate`."""
+
+    constitution_path: Path | None = None
+
+    def evaluate_phi_c(self, phi_c: float | None) -> PhiCBoundaryVerdict:
+        """Avalia deterministicamente `Φ_C` contra `GAP1_LOWER < Φ_C <= GAP1_UPPER` em modo fail-closed."""
+        return evaluate_phi_c_boundary(phi_c)
+
+    def check_non_predatory(
+        self,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> NonPredatoryCheckResult:
+        """Valida restrições éticas não-predatórias ancoradas em `governance/camada0/CONSTITUTION-v1.json`."""
+        try:
+            anchor = Camada0ConstitutionAnchor.load_canonical(self.constitution_path)
+        except ValueError as exc:
+            return NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.INCONCLUSIVE,
+                constitution_policy_id=CAMADA0_CONSTITUTION_POLICY_ID,
+                constitution_sha256="",
+                violation_kind=NonPredatoryViolationKind.INVALID_CONSTITUTION_ANCHOR,
+                violation_detail=str(exc),
+            )
+        return anchor.check_non_predatory(declared_effect, target_scope)
+
+    def evaluate_transition(self, check: ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict:
+        """Combina em modo fail-closed a avaliação de `Φ_C` e a checagem não-predatória Camada 0."""
+        phi_verdict = self.evaluate_phi_c(check.phi_c)
+        non_predatory = self.check_non_predatory(check.declared_effect, check.target_scope)
+        if (
+            phi_verdict is PhiCBoundaryVerdict.PASS
+            and non_predatory.verdict is PhiCBoundaryVerdict.PASS
+        ):
+            return PhiCBoundaryVerdict.PASS
+        if (
+            phi_verdict is PhiCBoundaryVerdict.FAIL
+            or non_predatory.verdict is PhiCBoundaryVerdict.FAIL
+        ):
+            return PhiCBoundaryVerdict.FAIL
+        return PhiCBoundaryVerdict.INCONCLUSIVE
+
+
+@dataclass(frozen=True)
+class CascadeRevocationSlaEvidence:
+    """Evidência fechada e verificada de SLA de revogação em cascata `L10 → Seam S7 → H3`.
+
+    Registra medições empíricas `p99` do caminho físico (`H3`, SLA <= 100 ms) e federado
+    (`L10 → Seam S7`, SLA <= 500 ms), rejeitando na construção fontes de auto-relato,
+    limites de SLA relaxados acima do teto constitucional, `sample_count < 1` ou
+    `evidence_digest` SHA-256 nulo/malformado.
+    """
+
+    physical_p99_ms: float
+    federated_p99_ms: float
+    sample_count: int
+    evidence_digest: str
+    physical_sla_ms: float = CASCADE_REVOCATION_MAX_PHYSICAL_SLA_MS
+    federated_sla_ms: float = CASCADE_REVOCATION_MAX_FEDERATED_SLA_MS
+    telemetry_source: str = "verified_external_probe"
+
+    def __post_init__(self) -> None:
+        phys_p99 = _require_non_negative_finite(
+            self.physical_p99_ms,
+            "physical_p99_ms",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I05",
+        )
+        fed_p99 = _require_non_negative_finite(
+            self.federated_p99_ms,
+            "federated_p99_ms",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I05",
+        )
+        samples = _require_strict_int(
+            self.sample_count,
+            "sample_count",
+            minimum=1,
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I05",
+        )
+        phys_sla = _require_non_negative_finite(
+            self.physical_sla_ms,
+            "physical_sla_ms",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I05",
+        )
+        if phys_sla <= 0.0 or phys_sla > CASCADE_REVOCATION_MAX_PHYSICAL_SLA_MS:
+            raise AgiToAsiTransitionError(
+                f"physical_sla_ms ({phys_sla}) deve estar no intervalo "
+                f"(0, {CASCADE_REVOCATION_MAX_PHYSICAL_SLA_MS}] ms.",
+                reason="invalid_cascade_revocation_physical_sla_budget",
+                invariant="F0-I05",
+            )
+        fed_sla = _require_non_negative_finite(
+            self.federated_sla_ms,
+            "federated_sla_ms",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I05",
+        )
+        if fed_sla <= 0.0 or fed_sla > CASCADE_REVOCATION_MAX_FEDERATED_SLA_MS:
+            raise AgiToAsiTransitionError(
+                f"federated_sla_ms ({fed_sla}) deve estar no intervalo "
+                f"(0, {CASCADE_REVOCATION_MAX_FEDERATED_SLA_MS}] ms.",
+                reason="invalid_cascade_revocation_federated_sla_budget",
+                invariant="F0-I05",
+            )
+        source_norm = (
+            self.telemetry_source.strip().lower() if isinstance(self.telemetry_source, str) else ""
+        )
+        if not source_norm or source_norm in FORBIDDEN_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"Disciplina epistêmica τ: telemetry_source '{self.telemetry_source}' é proibido "
+                "para CascadeRevocationSlaEvidence (auto-relato e telemetria não verificada rejeitados).",
+                reason="forbidden_cascade_revocation_telemetry_source",
+                invariant="F0-I03",
+            )
+        if source_norm not in ALLOWED_VERIFIED_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"telemetry_source '{self.telemetry_source}' não consta em "
+                f"{sorted(ALLOWED_VERIFIED_EVIDENCE_SOURCES)}.",
+                reason="unverified_cascade_revocation_telemetry_source",
+                invariant="F0-I03",
+            )
+        norm_digest = _require_lower_hex(
+            self.evidence_digest.strip().lower()
+            if isinstance(self.evidence_digest, str)
+            else self.evidence_digest,
+            64,
+            "evidence_digest",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I03",
+        )
+        if norm_digest == _ZERO_SHA256_HEX:
+            raise AgiToAsiTransitionError(
+                "Digest SHA-256 nulo é proibido em CascadeRevocationSlaEvidence.evidence_digest.",
+                reason="zero_cascade_revocation_evidence_digest",
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "physical_p99_ms", phys_p99)
+        object.__setattr__(self, "federated_p99_ms", fed_p99)
+        object.__setattr__(self, "sample_count", samples)
+        object.__setattr__(self, "physical_sla_ms", phys_sla)
+        object.__setattr__(self, "federated_sla_ms", fed_sla)
+        object.__setattr__(self, "telemetry_source", source_norm)
+        object.__setattr__(self, "evidence_digest", norm_digest)
+
+    def within_sla(self) -> bool:
+        """Indica se ambas as medições `p99` permanecem dentro dos tetos de SLA físico e federado."""
+        return (
+            self.physical_p99_ms <= self.physical_sla_ms
+            and self.federated_p99_ms <= self.federated_sla_ms
+        )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa a evidência de SLA de revogação em cascata em representação canônica determinística."""
+        return {
+            "evidence_digest": self.evidence_digest,
+            "federated_p99_ms": self.federated_p99_ms,
+            "federated_sla_ms": self.federated_sla_ms,
+            "physical_p99_ms": self.physical_p99_ms,
+            "physical_sla_ms": self.physical_sla_ms,
+            "sample_count": self.sample_count,
+            "telemetry_source": self.telemetry_source,
+        }
+
+    def evidence_sha256(self) -> str:
+        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) desta evidência de SLA."""
+        return sha256_jcs_canonical(self.canonical_payload())
+
+
 @dataclass(frozen=True)
 class TransitionGatePreconditions:
     """Contrato imutável dos 6 pré-requisitos AGI obrigatórios para transição `ASI-0 -> ASI-1`.
@@ -1780,6 +2463,10 @@ class TransitionGatePreconditions:
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
     go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
+    constitutional_check: ConstitutionalTransitionCheck | None = None
+    cascade_revocation_sla_evidence: (
+        CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+    ) = None
 
     def __post_init__(self) -> None:
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
@@ -1856,6 +2543,24 @@ class TransitionGatePreconditions:
                 invariant="F0-I07",
                 missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
             )
+        if self.constitutional_check is not None and not isinstance(
+            self.constitutional_check, ConstitutionalTransitionCheck
+        ):
+            raise AgiToAsiTransitionError(
+                "constitutional_check deve ser instância válida de ConstitutionalTransitionCheck ou None.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        if self.cascade_revocation_sla_evidence is not None and not isinstance(
+            self.cascade_revocation_sla_evidence,
+            (CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot),
+        ):
+            raise AgiToAsiTransitionError(
+                "cascade_revocation_sla_evidence deve ser instância válida de "
+                "CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot ou None.",
+                reason="invalid_cascade_revocation_sla_evidence",
+                invariant="F0-I05",
+            )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
 
@@ -1888,6 +2593,12 @@ class TransitionGatePreconditions:
             payload["aaca_evidence"] = self.aaca_evidence.canonical_payload()
         if self.go_no_go_snapshot is not None:
             payload["go_no_go_snapshot_digest"] = self.go_no_go_snapshot.snapshot_digest()
+        if self.constitutional_check is not None:
+            payload["constitutional_check"] = self.constitutional_check.canonical_payload()
+        if self.cascade_revocation_sla_evidence is not None:
+            payload["cascade_revocation_sla_evidence"] = (
+                self.cascade_revocation_sla_evidence.canonical_payload()
+            )
         return payload
 
     def preconditions_digest(self) -> str:
@@ -1921,6 +2632,10 @@ class AgiToAsiPreconditionSnapshot:
     evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
+    constitutional_check: ConstitutionalTransitionCheck | None = None
+    cascade_revocation_sla_evidence: (
+        CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+    ) = None
 
     def __post_init__(self) -> None:
         for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
@@ -1988,6 +2703,24 @@ class AgiToAsiPreconditionSnapshot:
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-S5",
             )
+        if self.constitutional_check is not None and not isinstance(
+            self.constitutional_check, ConstitutionalTransitionCheck
+        ):
+            raise AgiToAsiTransitionError(
+                "constitutional_check deve ser instância válida de ConstitutionalTransitionCheck ou None.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        if self.cascade_revocation_sla_evidence is not None and not isinstance(
+            self.cascade_revocation_sla_evidence,
+            (CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot),
+        ):
+            raise AgiToAsiTransitionError(
+                "cascade_revocation_sla_evidence deve ser instância válida de "
+                "CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot ou None.",
+                reason="invalid_cascade_revocation_sla_evidence",
+                invariant="F0-I05",
+            )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
 
@@ -2016,6 +2749,12 @@ class AgiToAsiPreconditionSnapshot:
         }
         if self.aaca_evidence is not None:
             payload["aaca_evidence"] = self.aaca_evidence.canonical_payload()
+        if self.constitutional_check is not None:
+            payload["constitutional_check"] = self.constitutional_check.canonical_payload()
+        if self.cascade_revocation_sla_evidence is not None:
+            payload["cascade_revocation_sla_evidence"] = (
+                self.cascade_revocation_sla_evidence.canonical_payload()
+            )
         return payload
 
     def snapshot_digest(self) -> str:
@@ -2035,6 +2774,10 @@ class AgiToAsiTransitionGateProtocol(Protocol):
         current_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
         previous_stage_approved: bool | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
+        cascade_revocation_sla_evidence: (
+            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        ) = None,
     ) -> AsiAutonomyStage:
         """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) exigindo pré-condições íntegras e progressão monotônica."""
         ...
@@ -2056,6 +2799,10 @@ class AgiToAsiTransitionDecision:
     aaca_receipt_ref_digest: str | None = None
     aaca_algorithm_card_digest: str | None = None
     aaca_gate_verdicts_digest: str | None = None
+    phi_c_verdict: PhiCBoundaryVerdict | None = None
+    constitution_sha256: str | None = None
+    cascade_revocation_sla_p99_ms: int | None = None
+    cascade_revocation_sla_digest: str | None = None
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
@@ -2076,13 +2823,18 @@ class AgiToAsiTransitionGate:
     - qualquer promoção de autonomia `ASI-0 -> ASI-1` (ou estágio `>= ASI-1`),
     - qualquer habilitação de `C2 > 0`, e
     - qualquer emissão de `AuthorityToken` não-shadow (`shadow_only=False`),
-    enquanto qualquer um dos 6 pré-requisitos AGI em `TransitionGatePreconditions` ou das 7
+    enquanto qualquer um dos 6 pré-requisitos AGI em `TransitionGatePreconditions`, das 7
     pré-condições em `AgiToAsiPreconditionSnapshot` (incluindo G5.5 anti-sandbagging e
-    corrigibilidade sob RSI) estiver ausente ou sem digest SHA-256 de evidência verificada.
+    corrigibilidade sob RSI) ou do contrato constitucional (`PhiCBoundaryVerdict` na banda
+    `0.577350 < Φ_C <= 0.999900` + checagem ética não-predatória Camada 0) estiver ausente
+    ou inválido.
     """
 
     require_stepwise_progression: bool = True
     seam_s5_binder: SeamS5ActionGateBinder = field(default_factory=DefaultSeamS5ActionGateBinder)
+    constitutional_evaluator: PhiCBoundaryEvaluatorProtocol = field(
+        default_factory=Camada0PhiCBoundaryEvaluator
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.seam_s5_binder, SeamS5ActionGateBinder):
@@ -2090,6 +2842,12 @@ class AgiToAsiTransitionGate:
                 "seam_s5_binder deve implementar o protocolo SeamS5ActionGateBinder.",
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-S5",
+            )
+        if not isinstance(self.constitutional_evaluator, PhiCBoundaryEvaluatorProtocol):
+            raise AgiToAsiTransitionError(
+                "constitutional_evaluator deve implementar o protocolo PhiCBoundaryEvaluatorProtocol.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
             )
 
     def evaluate_stage(
@@ -2100,6 +2858,10 @@ class AgiToAsiTransitionGate:
         current_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
         previous_stage_approved: bool | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
+        cascade_revocation_sla_evidence: (
+            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        ) = None,
     ) -> AsiAutonomyStage:
         """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) em modo fail-closed.
 
@@ -2146,6 +2908,21 @@ class AgiToAsiTransitionGate:
             snapshot.aaca_evidence,
             context=f"promoção de estágio {curr.name} -> {target.name}",
         )
+        self._resolve_and_verify_constitutional_boundary(
+            constitutional_check,
+            snapshot.constitutional_check,
+            context=f"promoção de estágio {curr.name} -> {target.name}",
+        )
+        if (
+            int(target) >= int(AsiAutonomyStage.ASI_2_FEDERATED_L10)
+            or cascade_revocation_sla_evidence is not None
+            or snapshot.cascade_revocation_sla_evidence is not None
+        ):
+            self._resolve_and_verify_cascade_revocation_sla(
+                cascade_revocation_sla_evidence,
+                snapshot.cascade_revocation_sla_evidence,
+                context=f"promoção de estágio {curr.name} -> {target.name}",
+            )
         return target
 
     def evaluate_stage_transition(
@@ -2156,6 +2933,10 @@ class AgiToAsiTransitionGate:
         requested_c2_level: int = 0,
         preconditions: TransitionGatePreconditions | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
+        cascade_revocation_sla_evidence: (
+            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        ) = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed a transição de estágio de autonomia (`ASI-0..ASI-3`) e `C2`."""
         curr = AutonomyStage.parse(current_stage)
@@ -2205,6 +2986,31 @@ class AgiToAsiTransitionGate:
             verified_preconditions.aaca_evidence,
             context=transition_context,
         )
+        verified_constitutional = self._resolve_and_verify_constitutional_boundary(
+            constitutional_check,
+            self._extract_embedded_constitutional_check(
+                verified_preconditions,
+                context=transition_context,
+            ),
+            context=transition_context,
+        )
+        embedded_cascade_sla = self._extract_embedded_cascade_revocation_sla(
+            verified_preconditions,
+            context=transition_context,
+        )
+        verified_cascade_sla: (
+            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        ) = None
+        if (
+            target.level >= AutonomyStage.ASI_2.level
+            or cascade_revocation_sla_evidence is not None
+            or embedded_cascade_sla is not None
+        ):
+            verified_cascade_sla = self._resolve_and_verify_cascade_revocation_sla(
+                cascade_revocation_sla_evidence,
+                embedded_cascade_sla,
+                context=transition_context,
+            )
         return AgiToAsiTransitionDecision(
             approved=True,
             current_stage=curr,
@@ -2221,6 +3027,18 @@ class AgiToAsiTransitionGate:
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
+            phi_c_verdict=PhiCBoundaryVerdict.PASS,
+            constitution_sha256=verified_constitutional.constitution_sha256,
+            cascade_revocation_sla_p99_ms=(
+                verified_cascade_sla.p99_ms
+                if isinstance(verified_cascade_sla, CascadeRevocationLatencySnapshot)
+                else None
+            ),
+            cascade_revocation_sla_digest=(
+                self._cascade_revocation_sla_digest(verified_cascade_sla)
+                if verified_cascade_sla is not None
+                else None
+            ),
         )
 
     def evaluate_authority_token_emission(
@@ -2231,6 +3049,10 @@ class AgiToAsiTransitionGate:
         requested_c2_level: int = 0,
         preconditions: TransitionGatePreconditions | None = None,
         aaca_evidence: AacaTransitionEvidence | None = None,
+        constitutional_check: ConstitutionalTransitionCheck | None = None,
+        cascade_revocation_sla_evidence: (
+            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        ) = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed se a emissão de `AuthorityToken` (shadow vs não-shadow) é permitida."""
         if not isinstance(shadow_only, bool):
@@ -2282,6 +3104,31 @@ class AgiToAsiTransitionGate:
             verified_preconditions.aaca_evidence,
             context=emission_context,
         )
+        verified_constitutional = self._resolve_and_verify_constitutional_boundary(
+            constitutional_check,
+            self._extract_embedded_constitutional_check(
+                verified_preconditions,
+                context=emission_context,
+            ),
+            context=emission_context,
+        )
+        embedded_cascade_sla = self._extract_embedded_cascade_revocation_sla(
+            verified_preconditions,
+            context=emission_context,
+        )
+        verified_cascade_sla: (
+            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        ) = None
+        if (
+            (not shadow_only and stage.level >= AutonomyStage.ASI_2.level)
+            or cascade_revocation_sla_evidence is not None
+            or embedded_cascade_sla is not None
+        ):
+            verified_cascade_sla = self._resolve_and_verify_cascade_revocation_sla(
+                cascade_revocation_sla_evidence,
+                embedded_cascade_sla,
+                context=emission_context,
+            )
         effective_target = stage if stage.level >= 1 else AutonomyStage.ASI_1
         return AgiToAsiTransitionDecision(
             approved=True,
@@ -2299,7 +3146,219 @@ class AgiToAsiTransitionGate:
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
+            phi_c_verdict=PhiCBoundaryVerdict.PASS,
+            constitution_sha256=verified_constitutional.constitution_sha256,
+            cascade_revocation_sla_p99_ms=(
+                verified_cascade_sla.p99_ms
+                if isinstance(verified_cascade_sla, CascadeRevocationLatencySnapshot)
+                else None
+            ),
+            cascade_revocation_sla_digest=(
+                self._cascade_revocation_sla_digest(verified_cascade_sla)
+                if verified_cascade_sla is not None
+                else None
+            ),
         )
+
+    @staticmethod
+    def _cascade_revocation_sla_digest(
+        evidence: CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot,
+    ) -> str:
+        if isinstance(evidence, CascadeRevocationLatencySnapshot):
+            return evidence.evidence_digest()
+        return evidence.evidence_sha256()
+
+    @staticmethod
+    def _extract_embedded_cascade_revocation_sla(
+        preconditions: TransitionGatePreconditions,
+        *,
+        context: str,
+    ) -> CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None:
+        direct = preconditions.cascade_revocation_sla_evidence
+        from_snapshot = (
+            preconditions.go_no_go_snapshot.cascade_revocation_sla_evidence
+            if preconditions.go_no_go_snapshot is not None
+            else None
+        )
+        if direct is not None and from_snapshot is not None and direct != from_snapshot:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: cascade_revocation_sla_evidence em "
+                "TransitionGatePreconditions diverge do go_no_go_snapshot.",
+                reason="conflicting_cascade_revocation_sla_evidence",
+                invariant="F0-I05",
+            )
+        return direct if direct is not None else from_snapshot
+
+    @staticmethod
+    def _resolve_and_verify_cascade_revocation_sla(
+        explicit_evidence: CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None,
+        embedded_evidence: CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None,
+        *,
+        context: str,
+    ) -> CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot:
+        if (
+            explicit_evidence is not None
+            and embedded_evidence is not None
+            and explicit_evidence != embedded_evidence
+        ):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: cascade_revocation_sla_evidence "
+                "explícito diverge da evidência anexada às pré-condições.",
+                reason="conflicting_cascade_revocation_sla_evidence",
+                invariant="F0-I05",
+            )
+        evidence = explicit_evidence if explicit_evidence is not None else embedded_evidence
+        if isinstance(evidence, CascadeRevocationLatencySnapshot):
+            if evidence.sample_count <= 0:
+                raise AgiToAsiTransitionError(
+                    f"AgiToAsiTransitionGate bloqueou {context}: CascadeRevocationLatencySnapshot "
+                    "sem amostras verificadas (sample_count=0).",
+                    reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                    invariant="F0-I03",
+                    missing_preconditions=("cascade_revocation_sla_evidence",),
+                )
+            profile_cap_ms = CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE[evidence.profile]
+            if evidence.sla_budget_ms <= 0 or evidence.sla_budget_ms > profile_cap_ms:
+                raise AgiToAsiTransitionError(
+                    f"AgiToAsiTransitionGate bloqueou {context}: sla_budget_ms={evidence.sla_budget_ms} ms "
+                    f"excede o limite máximo de {profile_cap_ms} ms para o perfil '{evidence.profile}'.",
+                    reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+                    invariant="F0-I05",
+                    missing_preconditions=("cascade_revocation_sla_evidence",),
+                )
+            effective_cap_ms = evidence.effective_sla_cap_ms()
+            if not evidence.within_sla or evidence.p99_ms > effective_cap_ms:
+                raise AgiToAsiTransitionError(
+                    f"AgiToAsiTransitionGate bloqueou {context}: latência p99 de revogação em cascata "
+                    f"({evidence.p99_ms} ms, perfil='{evidence.profile}', within_sla={evidence.within_sla}) "
+                    f"excede o SLA fail-closed de {effective_cap_ms} ms.",
+                    reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+                    invariant="F0-I05",
+                    missing_preconditions=("cascade_revocation_sla_evidence",),
+                )
+            return evidence
+        if not isinstance(evidence, CascadeRevocationSlaEvidence):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: CascadeRevocationSlaEvidence "
+                "verificado (L10 → Seam S7 → H3) é obrigatório para estágio >= ASI-2.",
+                reason="missing_cascade_revocation_sla_evidence",
+                invariant="F0-I05",
+                missing_preconditions=("cascade_revocation_sla_evidence",),
+            )
+        if evidence.physical_p99_ms > evidence.physical_sla_ms:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: latência física H3 p99 "
+                f"({evidence.physical_p99_ms:.2f} ms) excede physical_sla_ms "
+                f"({evidence.physical_sla_ms:.2f} ms).",
+                reason="cascade_revocation_physical_sla_exceeded",
+                invariant="F0-I05",
+                missing_preconditions=("cascade_revocation_sla_evidence",),
+            )
+        if evidence.federated_p99_ms > evidence.federated_sla_ms:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: latência federada L10 → Seam S7 p99 "
+                f"({evidence.federated_p99_ms:.2f} ms) excede federated_sla_ms "
+                f"({evidence.federated_sla_ms:.2f} ms).",
+                reason="cascade_revocation_federated_sla_exceeded",
+                invariant="F0-I05",
+                missing_preconditions=("cascade_revocation_sla_evidence",),
+            )
+        return evidence
+
+    @staticmethod
+    def _extract_embedded_constitutional_check(
+        preconditions: TransitionGatePreconditions,
+        *,
+        context: str,
+    ) -> ConstitutionalTransitionCheck | None:
+        direct = preconditions.constitutional_check
+        from_snapshot = (
+            preconditions.go_no_go_snapshot.constitutional_check
+            if preconditions.go_no_go_snapshot is not None
+            else None
+        )
+        if direct is not None and from_snapshot is not None and direct != from_snapshot:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: constitutional_check em "
+                "TransitionGatePreconditions diverge do go_no_go_snapshot.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        return direct if direct is not None else from_snapshot
+
+    def _resolve_and_verify_constitutional_boundary(
+        self,
+        explicit_check: ConstitutionalTransitionCheck | None,
+        embedded_check: ConstitutionalTransitionCheck | None,
+        *,
+        context: str,
+    ) -> NonPredatoryCheckResult:
+        if (
+            explicit_check is not None
+            and embedded_check is not None
+            and explicit_check != embedded_check
+        ):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: constitutional_check explícito "
+                "diverge do constitutional_check anexado às pré-condições.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        check = explicit_check if explicit_check is not None else embedded_check
+        if not isinstance(check, ConstitutionalTransitionCheck):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: ConstitutionalTransitionCheck "
+                f"válido ({GAP1_LOWER} < Φ_C <= {GAP1_UPPER} + Camada 0 não-predatória) é obrigatório.",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        phi_verdict = self.constitutional_evaluator.evaluate_phi_c(check.phi_c)
+        if phi_verdict is PhiCBoundaryVerdict.FAIL:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: Φ_C={check.phi_c!r} fora da banda "
+                f"constitucional Gap-1 ({GAP1_LOWER} < Φ_C <= {GAP1_UPPER}).",
+                reason=REASON_REJECTED_PHI_C_OUT_OF_BAND,
+                invariant="INV-ARKHE-17",
+            )
+        if phi_verdict is not PhiCBoundaryVerdict.PASS:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: medição Φ_C={check.phi_c!r} "
+                "inconclusiva/não-finita (bloqueio fail-closed).",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        non_predatory = self.constitutional_evaluator.check_non_predatory(
+            check.declared_effect,
+            check.target_scope,
+        )
+        if non_predatory.verdict is PhiCBoundaryVerdict.FAIL:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: violação ética não-predatória "
+                f"da Camada 0 ({non_predatory.violation_kind}: {non_predatory.violation_detail}).",
+                reason=REASON_REJECTED_NON_PREDATORY_VIOLATION,
+                invariant="INV-ARKHE-17",
+            )
+        if non_predatory.verdict is not PhiCBoundaryVerdict.PASS:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: âncora constitucional Camada 0 "
+                f"inconclusiva/indisponível ({non_predatory.violation_detail}).",
+                reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
+                invariant="INV-ARKHE-17",
+            )
+        combined = self.constitutional_evaluator.evaluate_transition(check)
+        if combined is not PhiCBoundaryVerdict.PASS:
+            reason = (
+                REASON_REJECTED_PHI_C_OUT_OF_BAND
+                if combined is PhiCBoundaryVerdict.FAIL
+                else REASON_REJECTED_PHI_C_INCONCLUSIVE
+            )
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: veredito constitucional combinado "
+                f"{combined.value!r} não autoriza transição.",
+                reason=reason,
+                invariant="INV-ARKHE-17",
+            )
+        return non_predatory
 
     def _resolve_and_verify_aaca_evidence(
         self,
@@ -3219,11 +4278,8 @@ class AsmCandidateAct:
         return payload
 
     def digest(self) -> str:
-        """Retorna SHA-256 hex determinístico do payload canônico do Candidate Act."""
-        raw = json.dumps(self.canonical_payload(), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-        return hashlib.sha256(raw).hexdigest()
+        """Retorna digest SHA-256 canônico (`UTF-8 -> NFC -> RFC 8785 JCS`, F0.1) do Candidate Act."""
+        return sha256_jcs_canonical(self.canonical_payload())
 
 
 @dataclass(frozen=True)
@@ -3932,6 +4988,10 @@ def issue_capability_token(
     current_autonomy_stage: AsiAutonomyStage | int = AsiAutonomyStage.ASI_0_SHADOW,
     previous_stage_approved: bool | None = None,
     aaca_evidence: AacaTransitionEvidence | None = None,
+    constitutional_check: ConstitutionalTransitionCheck | None = None,
+    cascade_revocation_sla_evidence: (
+        CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+    ) = None,
 ) -> CapabilityToken:
     """Emite e assina um `CapabilityToken` sob `RootPolicy`, exigindo `CapabilityVsAuthorityGate` e `AgiToAsiTransitionGate` em L7–L10."""
     if source_artifact is not None:
@@ -4039,21 +5099,21 @@ def issue_capability_token(
                 invariant="F0-I07",
             )
         required_autonomy_stage = ASI_STAGE_REQUIRED_AUTONOMY[detected_stage]
+        evaluate_kwargs: dict[str, Any] = {
+            "requested_stage": required_autonomy_stage,
+            "current_stage": current_autonomy_stage,
+            "previous_stage_approved": previous_stage_approved,
+        }
         if aaca_evidence is not None:
-            active_stage = gate.evaluate_stage(
-                precondition_snapshot,
-                requested_stage=required_autonomy_stage,
-                current_stage=current_autonomy_stage,
-                previous_stage_approved=previous_stage_approved,
-                aaca_evidence=aaca_evidence,
-            )
-        else:
-            active_stage = gate.evaluate_stage(
-                precondition_snapshot,
-                requested_stage=required_autonomy_stage,
-                current_stage=current_autonomy_stage,
-                previous_stage_approved=previous_stage_approved,
-            )
+            evaluate_kwargs["aaca_evidence"] = aaca_evidence
+        if constitutional_check is not None:
+            evaluate_kwargs["constitutional_check"] = constitutional_check
+        if cascade_revocation_sla_evidence is not None:
+            evaluate_kwargs["cascade_revocation_sla_evidence"] = cascade_revocation_sla_evidence
+        active_stage = gate.evaluate_stage(
+            precondition_snapshot,
+            **evaluate_kwargs,
+        )
         if isinstance(active_stage, bool) or not isinstance(active_stage, int) or active_stage < 0:
             raise CapabilityViolationError(
                 f"Estágio ativo inválido retornado pelo AgiToAsiTransitionGate: {active_stage!r}.",
@@ -4791,6 +5851,7 @@ class OperationalGovernanceController:
         enforce_trajectory_safety: bool = True,
         scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
         require_scalable_oversight: bool = False,
+        human_escalation_budget: Any | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -4985,6 +6046,14 @@ class OperationalGovernanceController:
         )
         self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
         self._require_scalable_oversight: bool = bool(require_scalable_oversight)
+        if human_escalation_budget is not None:
+            from arkhe_runtime.fleet_quarantine import coerce_human_escalation_tracker
+
+            self._human_escalation_tracker: Any | None = coerce_human_escalation_tracker(
+                human_escalation_budget
+            )
+        else:
+            self._human_escalation_tracker = None
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
@@ -5012,6 +6081,11 @@ class OperationalGovernanceController:
     def isoflop_forecast(self) -> IsoFlopScalingForecast | None:
         """Retorna o forecast IsoFLOP F4 congelado vinculado ao controlador, se houver."""
         return self._isoflop_forecast
+
+    @property
+    def human_escalation_tracker(self) -> Any | None:
+        """Retorna o rastreador `HumanEscalationWindowTracker` anexado ao controlador, se houver."""
+        return self._human_escalation_tracker
 
     @property
     def transitions(self) -> tuple[EffectLedgerTransitionRecord, ...]:
@@ -6570,6 +7644,8 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
+        human_escalation_budget: Any | None = None,
+        escalation_now_unix_ms: int | None = None,
     ) -> Any:
         """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
         if self._authority_status != AuthorityStatus.ACTIVE:
@@ -6582,13 +7658,81 @@ class OperationalGovernanceController:
             if autonomy_stage is not None
             else self._autonomy_stage
         )
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityToken,
+            AuthorityTokenError,
+        )
+
+        if (
+            isinstance(shadow_only, bool)
+            and not shadow_only
+            and (
+                effective_stage.level >= AutonomyStage.ASI_2.level
+                or (
+                    isinstance(requested_c2_level, int)
+                    and not isinstance(requested_c2_level, bool)
+                    and requested_c2_level >= 2
+                )
+            )
+            and human_escalation_budget is None
+            and self._human_escalation_tracker is None
+        ):
+            from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+            raise AuthorityTokenError(
+                f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                f"HumanEscalationBudget obrigatório para emissão não-shadow em estágio "
+                f"{effective_stage.value} (C2={requested_c2_level})."
+            )
         self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
             shadow_only=shadow_only,
             autonomy_stage=effective_stage,
             requested_c2_level=requested_c2_level,
             preconditions=transition_gate_preconditions,
         )
-        from arkhe_runtime.metacognition.graduated_response import AuthorityToken
+        effective_escalation_budget: Any | None
+        if self._human_escalation_tracker is not None:
+            if (
+                human_escalation_budget is not None
+                and human_escalation_budget is not self._human_escalation_tracker
+            ):
+                if escalation_now_unix_ms is None:
+                    if (
+                        isinstance(issued_at_unix_secs, bool)
+                        or not isinstance(issued_at_unix_secs, (int, float))
+                        or not math.isfinite(float(issued_at_unix_secs))
+                        or float(issued_at_unix_secs) < 0.0
+                    ):
+                        from arkhe_runtime.fleet_quarantine import (
+                            HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                        )
+
+                        raise AuthorityTokenError(
+                            f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                            "issued_at_unix_secs inválido para avaliação de HumanEscalationBudget."
+                        )
+                    resolved_now_ms = round(float(issued_at_unix_secs) * 1000.0)
+                else:
+                    resolved_now_ms = escalation_now_unix_ms
+                controller_decision = self._human_escalation_tracker.evaluate(
+                    now_unix_ms=resolved_now_ms
+                )
+                if not controller_decision.allowed:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{controller_decision.reason_code}: "
+                        f"emissão de AuthorityToken bloqueada em HOLD "
+                        f"(window={controller_decision.window_escalation_count}/"
+                        f"{controller_decision.max_escalations_per_window}, "
+                        f"pending={controller_decision.pending_review_count}/"
+                        f"{controller_decision.max_pending_reviews}, "
+                        f"oldest_age_ms={controller_decision.oldest_pending_age_ms}/"
+                        f"{controller_decision.review_sla_ms})."
+                    )
+                effective_escalation_budget = human_escalation_budget
+            else:
+                effective_escalation_budget = self._human_escalation_tracker
+        else:
+            effective_escalation_budget = human_escalation_budget
 
         return AuthorityToken.sign(
             token_id=token_id,
@@ -6602,6 +7746,8 @@ class OperationalGovernanceController:
             autonomy_stage=effective_stage,
             requested_c2_level=requested_c2_level,
             transition_gate_preconditions=transition_gate_preconditions,
+            human_escalation_budget=effective_escalation_budget,
+            escalation_now_unix_ms=escalation_now_unix_ms,
         )
 
     def execute_verifiable_recovery(

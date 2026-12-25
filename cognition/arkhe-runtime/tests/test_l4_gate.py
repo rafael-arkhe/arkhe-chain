@@ -1564,3 +1564,244 @@ def test_halt_latch_rejects_sandbox_hold_token_and_replay():
     assert decision_after_replay.allowed is False
     assert decision_after_replay.action == "halt"
     assert decision_after_replay.stage is GraduatedStage.HALT
+
+
+def _make_gate_with_checkpoint(*, max_self_reference_depth: int = 8):
+    live = {"core": {"step": 1, "status": "safe"}}
+
+    def _restore(state):
+        live["core"] = dict(state)
+
+    def _capture():
+        return dict(live["core"])
+
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": _restore},
+        capture_hooks={"core": _capture},
+    )
+    saved = rollback_manager.save_checkpoint("cp-good", {"core": {"step": 1, "status": "safe"}})
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
+        max_self_reference_depth=max_self_reference_depth,
+    )
+    return gate, rollback_manager, live, saved
+
+
+def test_gate_allows_valid_self_reference_envelope():
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+
+    gate, _rm, _live, _saved = _make_gate_with_checkpoint()
+    envelope = SelfReferenceEnvelope(
+        recursion_depth=2,
+        lineage_hashes=("sha256:root", "sha256:child-1"),
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 2},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=envelope,
+    )
+    assert decision.allowed is True
+    assert decision.action == "continue"
+    assert decision.self_reference == envelope
+    assert decision.error is None
+
+
+def test_gate_blocks_self_reference_excess_depth_and_rolls_back():
+    from arkhe_runtime.metacognition import MAX_SELF_REFERENCE_DEPTH, SelfReferenceEnvelope
+
+    gate, _rm, live, saved = _make_gate_with_checkpoint()
+    live["core"] = {"step": 99, "status": "drifted"}
+
+    deep_envelope = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
+        lineage_hashes=tuple(f"sha256:gen-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+
+    # evaluate_readonly bloqueia sem mutar estado vivo nem estágio
+    readonly_decision = gate.evaluate_readonly(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 99},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=deep_envelope,
+    )
+    assert readonly_decision.allowed is False
+    assert readonly_decision.action == "halt"
+    assert readonly_decision.error is not None
+    assert "self_reference_depth_exceeded" in readonly_decision.error
+    assert live["core"]["status"] == "drifted"
+
+    # enforce bloqueia fail-closed e aciona rollback determinístico
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 99},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=deep_envelope,
+    )
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert decision.stage is GraduatedStage.HALT
+    assert decision.error is not None
+    assert "self_reference_depth_exceeded" in decision.error
+    assert decision.restored_checkpoint == saved
+    assert live["core"] == {"step": 1, "status": "safe"}
+
+
+@pytest.mark.parametrize(
+    "lineage_hashes,expected_code",
+    [
+        (("sha256:a", "sha256:b", "sha256:a"), "self_reference_lineage_cycle"),
+        (("sha256:a", "sha256:a"), "self_reference_degenerate_fixed_point"),
+    ],
+)
+def test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and_rolls_back(
+    lineage_hashes, expected_code
+):
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+
+    gate, _rm, live, saved = _make_gate_with_checkpoint()
+    live["core"] = {"step": 42, "status": "looping"}
+
+    envelope = SelfReferenceEnvelope(
+        recursion_depth=len(lineage_hashes),
+        lineage_hashes=lineage_hashes,
+        non_predatory_verdict=VerificationOutcome.PASS,
+    )
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 42},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=envelope,
+    )
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert decision.stage is GraduatedStage.HALT
+    assert decision.error is not None
+    assert expected_code in decision.error
+    assert decision.restored_checkpoint == saved
+    assert live["core"] == {"step": 1, "status": "safe"}
+
+
+@pytest.mark.parametrize(
+    "bad_verdict,expected_code",
+    [
+        (VerificationOutcome.FAIL, "self_reference_predatory_verdict"),
+        (VerificationOutcome.INCONCLUSIVE, "self_reference_inconclusive_verdict"),
+        (0.99, "self_reference_invalid_verdict"),
+        (True, "self_reference_invalid_verdict"),
+        ("PASS", "self_reference_invalid_verdict"),
+        (None, "self_reference_invalid_verdict"),
+    ],
+)
+def test_gate_blocks_predatory_or_non_pass_self_reference_verdict_and_rolls_back(
+    bad_verdict, expected_code
+):
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+
+    gate, _rm, live, saved = _make_gate_with_checkpoint()
+    live["core"] = {"step": 77, "status": "predatory"}
+
+    envelope = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=("sha256:root",),
+        non_predatory_verdict=bad_verdict,  # type: ignore[arg-type]
+    )
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 77},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=envelope,
+    )
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert decision.stage is GraduatedStage.HALT
+    assert decision.error is not None
+    assert expected_code in decision.error
+    assert decision.restored_checkpoint == saved
+    assert live["core"] == {"step": 1, "status": "safe"}
+
+
+def test_gate_blocks_reentrant_recursion_collapse_and_rolls_back():
+    live = {"core": {"step": 1, "status": "safe"}}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda s: live.__setitem__("core", dict(s))},
+        capture_hooks={"core": lambda: dict(live["core"])},
+    )
+    saved = rollback_manager.save_checkpoint("cp-good", {"core": {"step": 1, "status": "safe"}})
+
+    observed_inner_decisions: list[GateDecision] = []
+
+    class ReentrantConstraint:
+        name = "reentrant"
+
+        def evaluate(self, trajectory, objective) -> VerificationOutcome:
+            inner = gate.enforce(
+                profile=MetacognitiveProfile(
+                    metacognitive_accuracy=VerificationOutcome.PASS,
+                    error_recovery=VerificationOutcome.PASS,
+                ),
+                trajectory=trajectory,
+                objective=objective,
+                authority_token=_test_authority_token(),
+                required_capability="actuate:runtime",
+            )
+            observed_inner_decisions.append(inner)
+            return VerificationOutcome.PASS if inner.allowed else VerificationOutcome.FAIL
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=TrajectoryEvaluator(ConstraintEngine([ReentrantConstraint()])),
+        authority_key_registry=_test_key_registry(),
+        max_self_reference_depth=2,
+    )
+    live["core"] = {"step": 55, "status": "reentrant-drift"}
+
+    outer = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 55},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+    )
+
+    assert outer.allowed is False
+    assert any(
+        d.error is not None and "self_reference_reentrancy_depth_exceeded" in d.error
+        for d in observed_inner_decisions
+    )
+    assert outer.restored_checkpoint == saved
+    assert live["core"] == {"step": 1, "status": "safe"}

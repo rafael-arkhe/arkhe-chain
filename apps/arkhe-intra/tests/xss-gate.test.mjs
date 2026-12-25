@@ -16,8 +16,11 @@ import {
   DEFAULT_APP_SCOPE,
   SUPPORTED_APP_PROFILES,
   SUPPORTED_APP_SCOPES,
+  SUPPORTED_FRAMEWORKS,
   TRUSTED_TYPES_PHASES,
+  auditAngularSecurityHeaders,
   auditSecurityHeaders,
+  checkAngularServerRenderMode,
   exportTelemetry7d,
   parseCliArgs,
   resolveAppProfile,
@@ -903,20 +906,38 @@ test('G0/G2: xss-gate varre public/offline/*.mjs e falha ao detectar sink bruto 
 
 test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado e resolveAppProfile/parseCliArgs falham fechado para appScope desconhecido', () => {
   assert.equal(DEFAULT_APP_SCOPE, 'arkhe-intra');
-  assert.deepEqual(SUPPORTED_APP_SCOPES, ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']);
+  assert.deepEqual(SUPPORTED_APP_SCOPES, [
+    'arkhe-intra',
+    'arkhe-enterprise',
+    'arkhe-govtech',
+    'melodic-lab',
+    'preflight',
+  ]);
+  assert.deepEqual(SUPPORTED_FRAMEWORKS, ['nextjs', 'angular-ssr']);
   assert.deepEqual(TRUSTED_TYPES_PHASES, ['enforce', 'report-only']);
   assert.equal(Object.isFrozen(SUPPORTED_APP_PROFILES), true);
+  assert.equal(Object.isFrozen(SUPPORTED_FRAMEWORKS), true);
   assert.equal(Object.isFrozen(TRUSTED_TYPES_PHASES), true);
 
   const expectedPhaseByScope = {
     'arkhe-intra': 'enforce',
     'arkhe-enterprise': 'report-only',
     'arkhe-govtech': 'report-only',
+    'melodic-lab': 'report-only',
+    'preflight': 'report-only',
+  };
+  const expectedFrameworkByScope = {
+    'arkhe-intra': 'nextjs',
+    'arkhe-enterprise': 'nextjs',
+    'arkhe-govtech': 'nextjs',
+    'melodic-lab': 'angular-ssr',
+    'preflight': 'angular-ssr',
   };
 
-  for (const slug of ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']) {
+  for (const slug of ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech', 'melodic-lab', 'preflight']) {
     const profile = resolveAppProfile(slug);
     assert.equal(profile.appScope, slug);
+    assert.equal(profile.framework, expectedFrameworkByScope[slug]);
     assert.equal(profile.trustedTypesPhase, expectedPhaseByScope[slug]);
     assert.ok(Array.isArray(profile.scanDirs) && profile.scanDirs.length > 0);
     assert.equal(Object.isFrozen(profile.scanDirs), true);
@@ -925,6 +946,17 @@ test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado
     assert.equal(profile.reportFile, 'xss_audit_report.yaml');
     assert.equal(Object.isFrozen(profile), true);
   }
+
+  // Validação fail-closed do discriminador framework
+  assert.throws(
+    () =>
+      validateAppProfile({
+        ...resolveAppProfile('melodic-lab'),
+        framework: 'sveltekit',
+      }),
+    /FAIL_CLOSED: framework inválido/,
+    'validateAppProfile deve rejeitar framework fora do enum fechado',
+  );
 
   assert.ok(
     resolveAppProfile('arkhe-govtech').scanDirs.includes('public/govtech'),
@@ -1292,6 +1324,149 @@ test('G10/G15 consumidor multi-app real (arkhe-enterprise e arkhe-govtech): run(
     else process.env.ARKHE_TT_EVIDENCE_PATH = prevEvidence;
     if (prevTelemetry === undefined) delete process.env.ARKHE_TT_TELEMETRY_PATH;
     else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Angular SSR (--app melodic-lab e --app preflight): falha fechado sem e2e_playwright ou csp_report_7d, valida RenderMode.Server + securityHeadersMiddleware e passa com evidências válidas', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-angular-ssr-'));
+
+  const makeEvidence = (slug) =>
+    JSON.stringify({
+      schema: `${slug}/trusted-types-e2e/v1`,
+      app: slug,
+      timestamp: new Date().toISOString(),
+      browser: 'chromium',
+      mode: 'report-only',
+      routes_checked: ['/'],
+      hydration_violations: 0,
+      isolated_worlds: {
+        iframe_about_blank_probed: true,
+        inner_html_blocked: true,
+        script_text_blocked: true,
+        worker_plain_string_blocked: true,
+        without_tt: 0,
+      },
+    });
+
+  const makeTelemetry = (slug) =>
+    JSON.stringify({
+      schema: `${slug}/trusted-types-telemetry-7d/v1`,
+      app_scope: slug,
+      window_days: 7,
+      violations_legitimate: 0,
+      sources_independent: ['csp_report_sqlite'],
+      eligible_for_enforce: true,
+    });
+
+  try {
+    // Validação direta do contrato CLI --app e conflito --app vs --app-scope
+    const parsedMelodic = parseCliArgs(['--app', 'melodic-lab']);
+    assert.equal(parsedMelodic.appScope, 'melodic-lab');
+    assert.equal(parsedMelodic.profile.framework, 'angular-ssr');
+    const parsedPreflight = parseCliArgs(['--app', 'preflight']);
+    assert.equal(parsedPreflight.appScope, 'preflight');
+    assert.equal(parsedPreflight.profile.framework, 'angular-ssr');
+    assert.throws(
+      () => parseCliArgs(['--app', 'melodic-lab', '--app-scope', 'preflight']),
+      /FAIL_CLOSED: flags conflitantes/,
+    );
+
+    // Validação negativa: RenderMode.Prerender e ausência de securityHeadersMiddleware falham fechado
+    const prerenderCheck = checkAngularServerRenderMode(
+      `export const serverRoutes = [{ path: '**', renderMode: RenderMode.Prerender }];`,
+    );
+    assert.equal(prerenderCheck.ok, false);
+    assert.equal(prerenderCheck.code, 'REJECTED_STATIC_LAYOUT_NONCE_SKIP');
+
+    const missingMiddlewareAudit = auditAngularSecurityHeaders(
+      `export const x = 1;`,
+      `app.get('/', () => {});`,
+      { trustedTypesPhase: 'report-only' },
+    );
+    assert.ok(
+      missingMiddlewareAudit.violations.some(
+        (v) => v.gate === 'G4' && v.code === 'REJECTED_MISSING_SECURITY_HEADERS_MIDDLEWARE',
+      ),
+    );
+
+    for (const slug of ['melodic-lab', 'preflight']) {
+      const realAppDir = path.resolve(APP_ROOT, '..', slug);
+      const evidencePath = path.join(tmpDir, `${slug}-evidence.json`);
+      const telemetryPath = path.join(tmpDir, `${slug}-telemetry.json`);
+      const missingEvidencePath = path.join(tmpDir, `${slug}-missing-evidence.json`);
+      const missingTelemetryPath = path.join(tmpDir, `${slug}-missing-telemetry.json`);
+
+      fs.writeFileSync(evidencePath, makeEvidence(slug), 'utf8');
+      fs.writeFileSync(telemetryPath, makeTelemetry(slug), 'utf8');
+
+      // 1) Sem e2e_playwright -> CLI --app <slug> falha fechado (exit != 0)
+      assert.throws(
+        () =>
+          execFileSync('node', [XSS_GATE, '--app', slug], {
+            cwd: APP_ROOT,
+            encoding: 'utf8',
+            stdio: 'pipe',
+            env: {
+              ...process.env,
+              ARKHE_TT_EVIDENCE_PATH: missingEvidencePath,
+              ARKHE_TT_TELEMETRY_PATH: telemetryPath,
+            },
+          }),
+        `--app ${slug} deve falhar fechado quando e2e_playwright estiver ausente`,
+      );
+      const reportNoE2e = fs.readFileSync(path.join(realAppDir, 'xss_audit_report.yaml'), 'utf8');
+      assert.match(reportNoE2e, /type: "angular-ssr"/);
+      assert.match(reportNoE2e, /e2e_playwright: false/);
+      assert.match(reportNoE2e, /verdict: "FAIL_ISOLATED_WORLDS"/);
+
+      // 2) Sem csp_report_7d (trusted-types-telemetry-7d.json) -> CLI --app <slug> falha fechado (exit != 0)
+      assert.throws(
+        () =>
+          execFileSync('node', [XSS_GATE, '--app', slug], {
+            cwd: APP_ROOT,
+            encoding: 'utf8',
+            stdio: 'pipe',
+            env: {
+              ...process.env,
+              ARKHE_TT_EVIDENCE_PATH: evidencePath,
+              ARKHE_TT_TELEMETRY_PATH: missingTelemetryPath,
+            },
+          }),
+        `--app ${slug} deve falhar fechado quando csp_report_7d estiver ausente`,
+      );
+      const reportNoTel = fs.readFileSync(path.join(realAppDir, 'xss_audit_report.yaml'), 'utf8');
+      assert.match(reportNoTel, /telemetry_7d: false/);
+      assert.match(reportNoTel, /verdict: "FAIL_TELEMETRY"/);
+
+      // 3) Com ambas as evidências válidas -> CLI --app <slug> aprova (PASS)
+      execFileSync('node', [XSS_GATE, '--app', slug], {
+        cwd: APP_ROOT,
+        encoding: 'utf8',
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          ARKHE_TT_EVIDENCE_PATH: evidencePath,
+          ARKHE_TT_TELEMETRY_PATH: telemetryPath,
+        },
+      });
+      const passReport = fs.readFileSync(path.join(realAppDir, 'xss_audit_report.yaml'), 'utf8');
+      assert.match(passReport, new RegExp(`app_scope: "${slug}"`));
+      assert.match(passReport, /type: "angular-ssr"/);
+      assert.match(passReport, /render_mode_server: true/);
+      assert.match(passReport, /static_gate: true/);
+      assert.match(passReport, /e2e_playwright: true/);
+      assert.match(passReport, /telemetry_7d: true/);
+      assert.match(
+        passReport,
+        /policies_named: \["angular","angular#bundler","arkhe-worker","angular#components"\]/,
+      );
+      assert.match(passReport, /verdict: "PASS"/);
+
+      // Limpa relatório gerado no diretório real do app após a asserção
+      fs.rmSync(path.join(realAppDir, 'xss_audit_report.yaml'), { force: true });
+    }
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

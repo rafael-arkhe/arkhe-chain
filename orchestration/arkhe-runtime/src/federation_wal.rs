@@ -19,6 +19,122 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Identificador canônico do mecanismo de persistência baseado apenas em WAL com `fsync` local.
+pub const WAL_FSYNC_LOCAL_BACKEND: &str = "WAL_fsync_local";
+
+/// Variável de ambiente que seleciona o [`DurabilityProfile`] do runtime.
+pub const ENV_DURABILITY_PROFILE: &str = "ARKHE_DURABILITY_PROFILE";
+
+/// Classe de falha alvo avaliada contra [`DurabilityProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FailureClass {
+    /// Falha transitória de processo em nó único com disco local preservado.
+    F1ProcessCrash,
+    /// Falha de nó/host com perda do disco local (exige plano de controle replicado).
+    F3,
+}
+
+/// Perfil de durabilidade exigido para persistência do outbox e WALs de federação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DurabilityProfile {
+    /// Ambiente de desenvolvimento em nó único (aceita `WAL_fsync_local`).
+    #[default]
+    SingleNodeDev,
+    /// Plano de controle replicado (rejeita `WAL_fsync_local` isolado para classe de falha `F3`).
+    ReplicatedControlPlane,
+}
+
+/// Mecanismo de persistência apresentado para validação contra [`DurabilityProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DurabilityBackend {
+    /// WAL local em disco único com `fsync`/`sync_data` (`WAL_fsync_local`).
+    WalFsyncLocal,
+    /// Armazenamento replicado com confirmação em quórum (ex.: PostgreSQL síncrono / consenso).
+    ReplicatedQuorum,
+}
+
+/// Erros fail-closed emitidos na validação do contrato [`DurabilityProfile`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DurabilityPolicyError {
+    #[error(
+        "FAIL_CLOSED: perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
+    )]
+    LocalWalRejectedForF3 {
+        component: String,
+        profile: DurabilityProfile,
+        failure_class: FailureClass,
+    },
+    #[error(
+        "FAIL_CLOSED: valor inválido para {ENV_DURABILITY_PROFILE}: '{0}' (esperado: single_node_dev ou replicated_control_plane)"
+    )]
+    InvalidProfileEnv(String),
+}
+
+/// Contrato de validação fail-closed entre [`DurabilityProfile`], mecanismo de persistência
+/// e classe de falha alvo.
+pub trait DurabilityPolicy {
+    /// Valida se `backend` satisfaz este perfil para `failure_class` no `component` informado.
+    fn validate_backend(
+        &self,
+        backend: DurabilityBackend,
+        failure_class: FailureClass,
+        component: &str,
+    ) -> Result<(), DurabilityPolicyError>;
+
+    /// Atalho fail-closed para validar `WAL_fsync_local` isolado contra a classe de falha `F3`.
+    fn validate_local_wal_for_f3(&self, component: &str) -> Result<(), DurabilityPolicyError> {
+        self.validate_backend(
+            DurabilityBackend::WalFsyncLocal,
+            FailureClass::F3,
+            component,
+        )
+    }
+}
+
+impl DurabilityProfile {
+    /// Interpreta o nome textual canônico do perfil de durabilidade em modo fail-closed.
+    pub fn parse_str(raw: &str) -> Result<Self, DurabilityPolicyError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "single_node_dev" | "singlenodedev" => Ok(Self::SingleNodeDev),
+            "replicated_control_plane" | "replicatedcontrolplane" => {
+                Ok(Self::ReplicatedControlPlane)
+            }
+            other => Err(DurabilityPolicyError::InvalidProfileEnv(other.to_owned())),
+        }
+    }
+
+    /// Carrega [`DurabilityProfile`] de `ARKHE_DURABILITY_PROFILE`, assumindo
+    /// [`DurabilityProfile::SingleNodeDev`] quando ausente ou vazio e falhando fechado
+    /// para valores desconhecidos.
+    pub fn from_env() -> Result<Self, DurabilityPolicyError> {
+        match env::var(ENV_DURABILITY_PROFILE) {
+            Ok(raw) if !raw.trim().is_empty() => Self::parse_str(&raw),
+            _ => Ok(Self::SingleNodeDev),
+        }
+    }
+}
+
+impl DurabilityPolicy for DurabilityProfile {
+    fn validate_backend(
+        &self,
+        backend: DurabilityBackend,
+        failure_class: FailureClass,
+        component: &str,
+    ) -> Result<(), DurabilityPolicyError> {
+        if matches!(self, Self::ReplicatedControlPlane)
+            && matches!(backend, DurabilityBackend::WalFsyncLocal)
+            && matches!(failure_class, FailureClass::F3)
+        {
+            return Err(DurabilityPolicyError::LocalWalRejectedForF3 {
+                component: component.to_owned(),
+                profile: *self,
+                failure_class,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Converte uma [`NetworkQuarantineOrder`] assinada para [`QuarantineOrderSnapshot`] serializável em WAL.
 #[must_use]
 pub fn quarantine_order_to_snapshot(order: &NetworkQuarantineOrder) -> QuarantineOrderSnapshot {
@@ -204,15 +320,39 @@ pub struct WalQuarantineLedgerStore {
 }
 
 impl WalQuarantineLedgerStore {
-    /// Abre (ou cria) o WAL de quarentena L10 em `path` e reidrata todas as entradas
-    /// persistidas em modo estritamente fail-closed.
+    /// Abre (ou cria) o WAL de quarentena L10 em `path` sob o perfil padrão [`DurabilityProfile::SingleNodeDev`]
+    /// e reidrata todas as entradas persistidas em modo estritamente fail-closed.
     pub fn open(path: PathBuf) -> Result<Self, QuarantineLedgerError> {
+        Self::open_with_profile(path, DurabilityProfile::SingleNodeDev)
+    }
+
+    /// Abre (ou cria) o WAL de quarentena L10 em `path` validando [`DurabilityProfile`].
+    ///
+    /// Falha fechado quando `profile` é [`DurabilityProfile::ReplicatedControlPlane`],
+    /// rejeitando `WAL_fsync_local` isolado para a classe de falha `F3`.
+    pub fn open_with_profile(
+        path: PathBuf,
+        profile: DurabilityProfile,
+    ) -> Result<Self, QuarantineLedgerError> {
+        profile
+            .validate_local_wal_for_f3("WalQuarantineLedgerStore")
+            .map_err(|e| QuarantineLedgerError::Persistence(e.to_string()))?;
         Self::open_internal(path, false)
     }
 
     /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
     /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
     pub fn open_ephemeral() -> Result<Self, QuarantineLedgerError> {
+        Self::open_ephemeral_with_profile(DurabilityProfile::SingleNodeDev)
+    }
+
+    /// Abre um WAL temporário em disco validando [`DurabilityProfile`] em modo fail-closed.
+    pub fn open_ephemeral_with_profile(
+        profile: DurabilityProfile,
+    ) -> Result<Self, QuarantineLedgerError> {
+        profile
+            .validate_local_wal_for_f3("WalQuarantineLedgerStore")
+            .map_err(|e| QuarantineLedgerError::Persistence(e.to_string()))?;
         let path = env::temp_dir().join(format!(
             "arkhe-quarantine-wal-{}-{}.ndjson",
             std::process::id(),
@@ -774,15 +914,39 @@ pub struct WalSeamS7AuthorityStore {
 }
 
 impl WalSeamS7AuthorityStore {
-    /// Abre (ou cria) o WAL de autoridades Seam S7 em `path` e reidrata todas as entradas
-    /// persistidas em modo estritamente fail-closed.
+    /// Abre (ou cria) o WAL de autoridades Seam S7 em `path` sob [`DurabilityProfile::SingleNodeDev`]
+    /// e reidrata todas as entradas persistidas em modo estritamente fail-closed.
     pub fn open(path: PathBuf) -> Result<Self, SeamS7AuthorityStoreError> {
+        Self::open_with_profile(path, DurabilityProfile::SingleNodeDev)
+    }
+
+    /// Abre (ou cria) o WAL de autoridades Seam S7 validando [`DurabilityProfile`].
+    ///
+    /// Falha fechado quando `profile` é [`DurabilityProfile::ReplicatedControlPlane`],
+    /// rejeitando `WAL_fsync_local` isolado para a classe de falha `F3`.
+    pub fn open_with_profile(
+        path: PathBuf,
+        profile: DurabilityProfile,
+    ) -> Result<Self, SeamS7AuthorityStoreError> {
+        profile
+            .validate_local_wal_for_f3("WalSeamS7AuthorityStore")
+            .map_err(|e| SeamS7AuthorityStoreError::Persistence(e.to_string()))?;
         Self::open_internal(path, false)
     }
 
     /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
     /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
     pub fn open_ephemeral() -> Result<Self, SeamS7AuthorityStoreError> {
+        Self::open_ephemeral_with_profile(DurabilityProfile::SingleNodeDev)
+    }
+
+    /// Abre um WAL temporário de autoridades Seam S7 validando [`DurabilityProfile`] fail-closed.
+    pub fn open_ephemeral_with_profile(
+        profile: DurabilityProfile,
+    ) -> Result<Self, SeamS7AuthorityStoreError> {
+        profile
+            .validate_local_wal_for_f3("WalSeamS7AuthorityStore")
+            .map_err(|e| SeamS7AuthorityStoreError::Persistence(e.to_string()))?;
         let path = env::temp_dir().join(format!(
             "arkhe-seam-s7-wal-{}-{}.ndjson",
             std::process::id(),
@@ -1130,5 +1294,62 @@ mod tests {
             assert_eq!(reopened.list_active().unwrap(), vec![valid]);
         }
         let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn durability_profile_rejects_local_wal_for_f3_in_replicated_control_plane() {
+        assert_eq!(
+            DurabilityProfile::parse_str("single_node_dev").unwrap(),
+            DurabilityProfile::SingleNodeDev
+        );
+        assert_eq!(
+            DurabilityProfile::parse_str("replicated_control_plane").unwrap(),
+            DurabilityProfile::ReplicatedControlPlane
+        );
+        assert!(matches!(
+            DurabilityProfile::parse_str("invalid_profile"),
+            Err(DurabilityPolicyError::InvalidProfileEnv(_))
+        ));
+
+        // SingleNodeDev aceita WAL_fsync_local; ReplicatedControlPlane aceita ReplicatedQuorum.
+        assert!(DurabilityProfile::SingleNodeDev
+            .validate_local_wal_for_f3("WalQuarantineLedgerStore")
+            .is_ok());
+        assert!(DurabilityProfile::ReplicatedControlPlane
+            .validate_backend(
+                DurabilityBackend::ReplicatedQuorum,
+                FailureClass::F3,
+                "WalQuarantineLedgerStore"
+            )
+            .is_ok());
+
+        // ReplicatedControlPlane rejeita WAL_fsync_local isolado para classe de falha F3.
+        let err = DurabilityProfile::ReplicatedControlPlane
+            .validate_local_wal_for_f3("WalQuarantineLedgerStore")
+            .expect_err("ReplicatedControlPlane deve rejeitar WAL_fsync_local para F3");
+        assert!(matches!(
+            err,
+            DurabilityPolicyError::LocalWalRejectedForF3 {
+                profile: DurabilityProfile::ReplicatedControlPlane,
+                failure_class: FailureClass::F3,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains(WAL_FSYNC_LOCAL_BACKEND));
+        assert!(err.to_string().contains("F3"));
+
+        let q_err = WalQuarantineLedgerStore::open_ephemeral_with_profile(
+            DurabilityProfile::ReplicatedControlPlane,
+        )
+        .err()
+        .expect("WalQuarantineLedgerStore deve rejeitar ReplicatedControlPlane");
+        assert!(q_err.to_string().contains(WAL_FSYNC_LOCAL_BACKEND));
+
+        let s7_err = WalSeamS7AuthorityStore::open_ephemeral_with_profile(
+            DurabilityProfile::ReplicatedControlPlane,
+        )
+        .err()
+        .expect("WalSeamS7AuthorityStore deve rejeitar ReplicatedControlPlane");
+        assert!(s7_err.to_string().contains(WAL_FSYNC_LOCAL_BACKEND));
     }
 }

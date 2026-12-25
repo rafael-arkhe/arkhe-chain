@@ -142,6 +142,15 @@ export class ReportExportStore implements ReportExportStoreContract {
     }
   }
 
+  private readCsrfToken(): string | null {
+    if (typeof document === 'undefined') return null;
+    const content = document
+      .querySelector('meta[name="arkhe-csrf-token"]')
+      ?.getAttribute('content')
+      ?.trim();
+    return content || null;
+  }
+
   async saveReport(): Promise<void> {
     if (this.busy()) return;
     this.busy.set(true);
@@ -150,9 +159,15 @@ export class ReportExportStore implements ReportExportStoreContract {
       message: 'Salvando análise no servidor…',
     });
     try {
+      const csrfToken = this.readCsrfToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (csrfToken) {
+        headers['X-Arkhe-CSRF'] = csrfToken;
+      }
       const response = await fetch('/api/reports', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers,
         body: JSON.stringify(await this.exportReport()),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);

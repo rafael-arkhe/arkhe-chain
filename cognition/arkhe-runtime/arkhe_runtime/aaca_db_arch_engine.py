@@ -1,0 +1,803 @@
+"""Motor determinístico fail-closed da arquitetura DB-ASI (`DB-ASI-I01..I15`).
+
+Implementa os contratos definidos em `arkhe_runtime.aaca_db_arch_contracts`,
+reutilizando exclusivamente `jcs_canonicalize_aema`, `strict_json_loads_aema` e
+`compute_idempotency_fingerprint` de `arkhe_runtime.aema_p30_primitives` (PR `#2320`):
+
+- Validação de `Committed(T, Profile) ∧ (F ∈ F_covered(Profile)) ⇒ Recoverable(T, F, Profile)`
+  com rejeição explícita de `WAL_fsync_local` isolado em `F3` (`Replicated_ControlPlane`);
+- `CommitSequenceAuthority` subordinando `control_ctx` (`SERIALIZABLE`) à identidade
+  `commit_seq ≡ LP_commit_seq`, abortando com `ERR_STALE_COMMIT_SEQ` em regressão ou
+  `fencing_token` obsoleto e `ERR_WRONG_PARTITION` em divergência de partição;
+- Cálculo monotônico `safe_reclaim_seq = min(map_seq(active_snapshots), replication_ack_seq,
+  audit_retention_seq, acir_anchor_seq)` na unidade `(protocol_epoch, commit_seq)`,
+  rejeitando comparações de `wall-clock` vulneráveis a `TM-DB-19`;
+- Reconciliação `O0 × DB-ASI` (incluindo `O0-I15` via `compute_idempotency_fingerprint`);
+- Avaliação fail-closed de todos os 15 invariantes `DB-ASI-I01..I15`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from jsonschema import Draft202012Validator, ValidationError
+
+from arkhe_runtime.aaca_db_arch_contracts import (
+    AACA_DB_ARCH_VERSION,
+    DB_ASI_VERDICT_HASH_DOMAIN,
+    F3_CAPABLE_MECHANISMS,
+    F_COVERED_BY_PROFILE,
+    RECLAIM_LOGICAL_UNIT,
+    REQUIRED_DB_ASI_INVARIANT_COUNT,
+    AacaDbArchError,
+    CommitReceipt,
+    DbAsiAssessmentBundle,
+    DbAsiEnforcementVerdict,
+    DbAsiEngineProtocol,
+    DbAsiInvariantId,
+    DbAsiMaturityVector,
+    DbAsiVerdictStatus,
+    DurabilityMechanism,
+    DurabilityProfile,
+    ErrProhibitedLocalFsyncInF3,
+    ErrStaleCommitSeq,
+    ErrWallClockComparisonProhibited,
+    ErrWrongPartition,
+    FailureClass,
+    IsolationLevel,
+    MonotonicSeq,
+    O0ReconciliationClass,
+    O0ReconciliationRecord,
+    SafeReclaimWatermark,
+    SnapshotWatermarkEntry,
+    get_db_arch_schema,
+)
+from arkhe_runtime.aema_p30_contracts import AemaP30Error, AemaStrictJsonError
+from arkhe_runtime.aema_p30_primitives import (
+    build_strict_format_checker,
+    compute_idempotency_fingerprint,
+    jcs_canonicalize_aema,
+    strict_json_loads_aema,
+)
+
+# =============================================================================
+# Serialização Canônica (Reuso estrito de `aema_p30_primitives`) e Schemas
+# =============================================================================
+
+
+def parse_db_arch_strict_json(raw: str | bytes) -> Any:
+    """Analisa JSON estrito delegando diretamente a `strict_json_loads_aema`."""
+    try:
+        return strict_json_loads_aema(raw)
+    except AemaStrictJsonError as exc:
+        raise AacaDbArchError(str(exc), reason_code=exc.reason_code) from exc
+
+
+def compute_db_arch_jcs_digest(payload: Mapping[str, Any]) -> str:
+    """Calcula SHA-256 hex sobre JCS (RFC 8785) via `jcs_canonicalize_aema`."""
+    try:
+        canonical_bytes = jcs_canonicalize_aema(dict(payload))
+    except AemaStrictJsonError as exc:
+        raise AacaDbArchError(str(exc), reason_code=exc.reason_code) from exc
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
+def validate_db_arch_schema(schema_name: str, instance: Any) -> None:
+    """Valida instância contra um JSON Schema fechado DB-ASI (Draft 2020-12)."""
+    schema = get_db_arch_schema(schema_name)
+    validator = Draft202012Validator(schema, format_checker=build_strict_format_checker())
+    validator.validate(instance)
+
+
+# =============================================================================
+# Lei de Durabilidade e Recuperabilidade (`DB-ASI-I01`, `DB-ASI-I02`)
+# =============================================================================
+
+
+def validate_durability_recoverability(
+    profile: DurabilityProfile,
+    mechanisms: Sequence[DurabilityMechanism],
+    recoverable_failures: Sequence[FailureClass],
+) -> frozenset[FailureClass]:
+    """Enforça `Committed(T, Profile) ∧ (F ∈ F_covered(Profile)) ⇒ Recoverable(T, F, Profile)`.
+
+    Rejeita explicitamente `WAL_fsync_local` isolado em `F3` (`Replicated_ControlPlane`)
+    com `ErrProhibitedLocalFsyncInF3`.
+    """
+    if not isinstance(profile, DurabilityProfile):
+        raise AacaDbArchError(
+            f"DurabilityProfile inválido: {profile!r}.",
+            reason_code="INVALID_DURABILITY_PROFILE",
+        )
+    if not mechanisms:
+        raise AacaDbArchError(
+            "Ao menos um DurabilityMechanism é obrigatório.",
+            reason_code="MISSING_DURABILITY_MECHANISM",
+        )
+
+    mech_set: set[DurabilityMechanism] = set()
+    for mech in mechanisms:
+        if not isinstance(mech, DurabilityMechanism):
+            raise AacaDbArchError(
+                f"DurabilityMechanism inválido: {mech!r}.",
+                reason_code="INVALID_DURABILITY_MECHANISM",
+            )
+        mech_set.add(mech)
+
+    rec_set: set[FailureClass] = set()
+    for failure in recoverable_failures:
+        if not isinstance(failure, FailureClass):
+            raise AacaDbArchError(
+                f"FailureClass inválido: {failure!r}.",
+                reason_code="INVALID_FAILURE_CLASS",
+            )
+        rec_set.add(failure)
+
+    covered = F_COVERED_BY_PROFILE[profile]
+
+    # Bloqueio explícito de WAL_fsync_local isolado em F3 (Replicated_ControlPlane)
+    if profile == DurabilityProfile.REPLICATED_CONTROL_PLANE and FailureClass.F3 in covered:
+        has_f3_capable = bool(mech_set & F3_CAPABLE_MECHANISMS)
+        if not has_f3_capable:
+            if DurabilityMechanism.WAL_FSYNC_LOCAL in mech_set:
+                raise ErrProhibitedLocalFsyncInF3(
+                    "WAL_fsync_local isolado não garante recuperabilidade em F3 "
+                    "para o perfil Replicated_ControlPlane."
+                )
+            raise AacaDbArchError(
+                "Perfil Replicated_ControlPlane exige mecanismo replicado capaz de cobrir F3.",
+                reason_code="INSUFFICIENT_F3_DURABILITY_MECHANISM",
+            )
+
+    missing_recoverable = sorted(
+        (failure.value for failure in covered if failure not in rec_set),
+    )
+    if missing_recoverable:
+        raise AacaDbArchError(
+            "Lei de recuperabilidade violada: classes cobertas sem prova de recuperação: "
+            f"{', '.join(missing_recoverable)}.",
+            reason_code="UNRECOVERABLE_COVERED_FAILURE",
+        )
+
+    return covered
+
+
+# =============================================================================
+# Autoridade Monotônica de Sequência de Commit (`DB-ASI-I03..I07`)
+# =============================================================================
+
+
+class CommitSequenceAuthority:
+    """Autoridade determinística que subordina `control_ctx` (`SERIALIZABLE`) a `commit_seq ≡ LP_commit_seq`.
+
+    Aborta fail-closed com:
+    - `ErrWrongPartition` quando a transação referencia partição divergente;
+    - `ErrStaleCommitSeq` quando `commit_seq <= last_applied_commit_seq`,
+      `commit_seq != lp_commit_seq` ou `fencing_token` obsoleto;
+    - `ErrProhibitedLocalFsyncInF3` quando `WAL_fsync_local` isolado tenta cobrir `F3`.
+    """
+
+    def __init__(
+        self,
+        *,
+        partition_id: str,
+        durability_profile: DurabilityProfile,
+        initial_fencing_token: int = 1,
+        initial_seq: MonotonicSeq = MonotonicSeq(protocol_epoch=0, commit_seq=0),
+    ) -> None:
+        if not isinstance(partition_id, str) or not partition_id.strip():
+            raise AacaDbArchError(
+                "partition_id deve ser string não vazia.",
+                reason_code="INVALID_PARTITION_ID",
+            )
+        if not isinstance(durability_profile, DurabilityProfile):
+            raise AacaDbArchError(
+                f"durability_profile inválido: {durability_profile!r}.",
+                reason_code="INVALID_DURABILITY_PROFILE",
+            )
+        if type(initial_fencing_token) is not int or initial_fencing_token < 1:
+            raise AacaDbArchError(
+                f"initial_fencing_token deve ser inteiro >= 1, recebido {initial_fencing_token!r}.",
+                reason_code="INVALID_FENCING_TOKEN",
+            )
+        if not isinstance(initial_seq, MonotonicSeq):
+            raise ErrWallClockComparisonProhibited(
+                "initial_seq deve ser MonotonicSeq(protocol_epoch, commit_seq)."
+            )
+
+        self._partition_id = partition_id
+        self._durability_profile = durability_profile
+        self._current_fencing_token = initial_fencing_token
+        self._last_applied_commit_seq = initial_seq
+        self._receipts: list[CommitReceipt] = []
+
+    @property
+    def partition_id(self) -> str:
+        """Retorna o identificador da partição sob esta autoridade."""
+        return self._partition_id
+
+    @property
+    def durability_profile(self) -> DurabilityProfile:
+        """Retorna o perfil de durabilidade vinculado à partição."""
+        return self._durability_profile
+
+    @property
+    def current_fencing_token(self) -> int:
+        """Retorna o maior `fencing_token` vigente."""
+        return self._current_fencing_token
+
+    @property
+    def last_applied_commit_seq(self) -> MonotonicSeq:
+        """Retorna a última `MonotonicSeq` aplicada com sucesso."""
+        return self._last_applied_commit_seq
+
+    @property
+    def receipts(self) -> tuple[CommitReceipt, ...]:
+        """Retorna os recibos de commit emitidos em ordem de aplicação."""
+        return tuple(self._receipts)
+
+    def authorize_commit(
+        self,
+        *,
+        tx_id: str,
+        partition_id: str,
+        isolation_level: IsolationLevel,
+        commit_seq: MonotonicSeq,
+        lp_commit_seq: MonotonicSeq,
+        fencing_token: int,
+        durability_mechanisms: Sequence[DurabilityMechanism],
+        recoverable_failures: Sequence[FailureClass],
+        idempotency_payload_pr: Mapping[str, Any],
+        acir_anchor_seq: MonotonicSeq,
+        wall_clock_utc: str | None = None,
+    ) -> CommitReceipt:
+        """Autoriza e emite `CommitReceipt` imutável para transação em `control_ctx`."""
+        if not isinstance(tx_id, str) or not tx_id.strip():
+            raise AacaDbArchError("tx_id deve ser string não vazia.", reason_code="INVALID_TX_ID")
+
+        if partition_id != self._partition_id:
+            raise ErrWrongPartition(
+                f"Transação {tx_id!r} roteada para partição {partition_id!r}, "
+                f"esperado {self._partition_id!r}."
+            )
+
+        if isolation_level != IsolationLevel.SERIALIZABLE:
+            raise AacaDbArchError(
+                f"control_ctx exige isolamento SERIALIZABLE, recebido {isolation_level!r}.",
+                reason_code="CONTROL_CTX_REQUIRES_SERIALIZABLE",
+            )
+
+        if not isinstance(commit_seq, MonotonicSeq) or not isinstance(lp_commit_seq, MonotonicSeq):
+            raise ErrWallClockComparisonProhibited(
+                "commit_seq e lp_commit_seq devem ser MonotonicSeq(protocol_epoch, commit_seq)."
+            )
+        if not isinstance(acir_anchor_seq, MonotonicSeq):
+            raise ErrWallClockComparisonProhibited(
+                "acir_anchor_seq deve ser MonotonicSeq(protocol_epoch, commit_seq)."
+            )
+
+        # Identidade obrigatória: commit_seq ≡ LP_commit_seq
+        if commit_seq != lp_commit_seq:
+            raise ErrStaleCommitSeq(
+                f"Divergência de ponto de linearização: commit_seq={commit_seq} "
+                f"!= lp_commit_seq={lp_commit_seq}."
+            )
+
+        # Validação de fencing_token monotônico
+        if type(fencing_token) is not int or fencing_token < self._current_fencing_token:
+            raise ErrStaleCommitSeq(
+                f"fencing_token obsoleto: recebido {fencing_token!r} < "
+                f"vigente {self._current_fencing_token}."
+            )
+
+        # Monotonicidade estrita: commit_seq > last_applied_commit_seq
+        if commit_seq <= self._last_applied_commit_seq:
+            raise ErrStaleCommitSeq(
+                f"commit_seq fora de ordem/obsoleto: {commit_seq} <= "
+                f"last_applied_commit_seq {self._last_applied_commit_seq}."
+            )
+
+        covered = validate_durability_recoverability(
+            self._durability_profile,
+            durability_mechanisms,
+            recoverable_failures,
+        )
+
+        try:
+            fingerprint = compute_idempotency_fingerprint(idempotency_payload_pr)
+        except (AemaP30Error, AemaStrictJsonError, ValidationError) as exc:
+            raise AacaDbArchError(
+                f"Falha ao calcular fingerprint O0-I15: {exc}",
+                reason_code="INVALID_O0_I15_PAYLOAD",
+            ) from exc
+
+        draft = CommitReceipt(
+            tx_id=tx_id,
+            partition_id=self._partition_id,
+            durability_profile=self._durability_profile,
+            durability_mechanisms=tuple(durability_mechanisms),
+            isolation_level=isolation_level,
+            monotonic_seq=commit_seq,
+            lp_commit_seq=lp_commit_seq,
+            fencing_token=fencing_token,
+            idempotency_fingerprint=fingerprint,
+            acir_anchor_seq=acir_anchor_seq,
+            covered_failure_classes=tuple(sorted(covered, key=lambda item: item.value)),
+            recoverable_failure_classes=tuple(
+                sorted(set(recoverable_failures), key=lambda item: item.value)
+            ),
+            canonical_digest="0" * 64,
+            wall_clock_utc=wall_clock_utc,
+        )
+        canonical_digest = compute_db_arch_jcs_digest(draft.to_canonical_payload())
+        receipt = CommitReceipt(
+            tx_id=draft.tx_id,
+            partition_id=draft.partition_id,
+            durability_profile=draft.durability_profile,
+            durability_mechanisms=draft.durability_mechanisms,
+            isolation_level=draft.isolation_level,
+            monotonic_seq=draft.monotonic_seq,
+            lp_commit_seq=draft.lp_commit_seq,
+            fencing_token=draft.fencing_token,
+            idempotency_fingerprint=draft.idempotency_fingerprint,
+            acir_anchor_seq=draft.acir_anchor_seq,
+            covered_failure_classes=draft.covered_failure_classes,
+            recoverable_failure_classes=draft.recoverable_failure_classes,
+            canonical_digest=canonical_digest,
+            wall_clock_utc=draft.wall_clock_utc,
+        )
+
+        try:
+            validate_db_arch_schema("CommitReceipt", receipt.to_dict())
+        except ValidationError as exc:
+            raise AacaDbArchError(
+                f"CommitReceipt inválido perante JSON Schema fechado: {exc.message}",
+                reason_code="COMMIT_RECEIPT_SCHEMA_VIOLATION",
+            ) from exc
+
+        self._last_applied_commit_seq = commit_seq
+        self._current_fencing_token = fencing_token
+        self._receipts.append(receipt)
+        return receipt
+
+
+# =============================================================================
+# Marca d'Água Lógica Monotônica (`DB-ASI-I08`, `DB-ASI-I09`, `DB-ASI-I10`)
+# =============================================================================
+
+
+def compute_safe_reclaim_watermark(
+    *,
+    active_snapshots: Mapping[str, Any] | Sequence[SnapshotWatermarkEntry],
+    replication_ack_seq: Any,
+    audit_retention_seq: Any,
+    acir_anchor_seq: Any,
+    use_wall_clock: bool = False,
+) -> SafeReclaimWatermark:
+    """Calcula `safe_reclaim_seq = min(map_seq(active_snapshots), replication_ack_seq, audit_retention_seq, acir_anchor_seq)`.
+
+    Opera exclusivamente na unidade lógica monotônica `MonotonicSeq(protocol_epoch, commit_seq)`,
+    rejeitando comparações de `wall-clock` vulneráveis a `TM-DB-19`.
+    """
+    if use_wall_clock:
+        raise ErrWallClockComparisonProhibited()
+
+    for label, seq in (
+        ("replication_ack_seq", replication_ack_seq),
+        ("audit_retention_seq", audit_retention_seq),
+        ("acir_anchor_seq", acir_anchor_seq),
+    ):
+        if not isinstance(seq, MonotonicSeq):
+            raise ErrWallClockComparisonProhibited(
+                f"{label} deve ser MonotonicSeq; valor {seq!r} rejeitado por TM-DB-19."
+            )
+
+    entries: list[SnapshotWatermarkEntry] = []
+    if isinstance(active_snapshots, Mapping):
+        for snap_id, snap_seq in sorted(active_snapshots.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(snap_seq, MonotonicSeq):
+                raise ErrWallClockComparisonProhibited(
+                    f"Snapshot {snap_id!r} usa unidade não monotônica {snap_seq!r} (TM-DB-19)."
+                )
+            entries.append(SnapshotWatermarkEntry(snapshot_id=str(snap_id), seq=snap_seq))
+    else:
+        for entry in active_snapshots:
+            if not isinstance(entry, SnapshotWatermarkEntry):
+                raise ErrWallClockComparisonProhibited(
+                    f"Entrada de snapshot inválida {entry!r}; esperado SnapshotWatermarkEntry."
+                )
+            entries.append(entry)
+        entries.sort(key=lambda item: item.snapshot_id)
+
+    candidates: list[MonotonicSeq] = [
+        replication_ack_seq,
+        audit_retention_seq,
+        acir_anchor_seq,
+        *(entry.seq for entry in entries),
+    ]
+    safe_reclaim_seq = min(candidates)
+
+    watermark = SafeReclaimWatermark(
+        active_snapshots=tuple(entries),
+        replication_ack_seq=replication_ack_seq,
+        audit_retention_seq=audit_retention_seq,
+        acir_anchor_seq=acir_anchor_seq,
+        safe_reclaim_seq=safe_reclaim_seq,
+        reclaim_unit=RECLAIM_LOGICAL_UNIT,
+        wall_clock_rejected=True,
+    )
+    try:
+        validate_db_arch_schema("SafeReclaimWatermark", watermark.to_dict())
+    except ValidationError as exc:
+        raise AacaDbArchError(
+            f"SafeReclaimWatermark inválido perante JSON Schema: {exc.message}",
+            reason_code="WATERMARK_SCHEMA_VIOLATION",
+        ) from exc
+
+    return watermark
+
+
+def can_reclaim_seq(
+    candidate_seq: Any,
+    watermark: SafeReclaimWatermark,
+    *,
+    use_wall_clock: bool = False,
+) -> bool:
+    """Retorna `True` estritamente se `candidate_seq <= watermark.safe_reclaim_seq` em unidade monotônica."""
+    if use_wall_clock or not isinstance(candidate_seq, MonotonicSeq):
+        raise ErrWallClockComparisonProhibited(
+            f"Reclamação/vacuum exige MonotonicSeq; recebido {candidate_seq!r} (TM-DB-19)."
+        )
+    if not isinstance(watermark, SafeReclaimWatermark):
+        raise AacaDbArchError(
+            "watermark deve ser instância de SafeReclaimWatermark.",
+            reason_code="INVALID_WATERMARK",
+        )
+    if not watermark.wall_clock_rejected or watermark.reclaim_unit != RECLAIM_LOGICAL_UNIT:
+        raise ErrWallClockComparisonProhibited(
+            "Watermark sem rejeição explícita de wall-clock (TM-DB-19)."
+        )
+    return candidate_seq <= watermark.safe_reclaim_seq
+
+
+# =============================================================================
+# Reconciliação `O0 × DB-ASI` (`DB-ASI-I12`, incluindo `O0-I15`)
+# =============================================================================
+
+
+def reconcile_o0_with_db_asi(
+    reconciliations: Sequence[O0ReconciliationRecord],
+    o0_i15_payload_pr: Mapping[str, Any],
+) -> tuple[bool, str | None, tuple[str, ...]]:
+    """Reconcilia registros `O0 × DB-ASI` incluindo verificação `O0-I15` via `compute_idempotency_fingerprint`."""
+    reasons: list[str] = []
+    try:
+        expected_fingerprint = compute_idempotency_fingerprint(o0_i15_payload_pr)
+    except (AemaP30Error, AemaStrictJsonError, ValidationError) as exc:
+        return False, None, (f"o0_i15_fingerprint_invalid:{exc}",)
+
+    if not reconciliations:
+        return False, expected_fingerprint, ("missing_o0_db_asi_reconciliations",)
+
+    o0_i15_matched = False
+    for record in reconciliations:
+        if not isinstance(record, O0ReconciliationRecord):
+            reasons.append("invalid_o0_reconciliation_record")
+            continue
+        if record.reconciliation_class == O0ReconciliationClass.CONFLICT_FAIL_CLOSED:
+            reasons.append(f"o0_conflict_fail_closed:{record.o0_invariant_id}")
+        if not record.verified:
+            reasons.append(f"o0_reconciliation_unverified:{record.o0_invariant_id}")
+        if (
+            record.o0_invariant_id == "O0-I15"
+            and record.db_asi_invariant_id == DbAsiInvariantId.DB_ASI_I12
+        ):
+            if record.idempotency_fingerprint == expected_fingerprint and record.verified:
+                o0_i15_matched = True
+            else:
+                reasons.append("o0_i15_fingerprint_mismatch")
+
+    if not o0_i15_matched:
+        reasons.append("missing_verified_o0_i15_reconciliation")
+
+    return len(reasons) == 0, expected_fingerprint, tuple(reasons)
+
+
+# =============================================================================
+# Motor Determinístico Fail-Closed `DB-ASI-I01..I15`
+# =============================================================================
+
+
+class AacaDbArchEngine(DbAsiEngineProtocol):
+    """Motor determinístico fail-closed para verificação de `DB-ASI-I01..I15`."""
+
+    def evaluate_bundle(self, bundle: DbAsiAssessmentBundle) -> DbAsiEnforcementVerdict:
+        """Avalia fail-closed todos os 15 invariantes `DB-ASI-I01..I15` sobre um `DbAsiAssessmentBundle`."""
+        if not isinstance(bundle, DbAsiAssessmentBundle):
+            raise AacaDbArchError(
+                "bundle deve ser instância de DbAsiAssessmentBundle.",
+                reason_code="INVALID_DB_ASI_BUNDLE",
+            )
+
+        bundle_digest = compute_db_arch_jcs_digest(bundle.to_canonical_payload())
+        reason_codes: list[str] = []
+        results: dict[DbAsiInvariantId, bool] = {}
+
+        def _attested(inv_id: DbAsiInvariantId) -> bool:
+            return bundle.invariant_attestations.get(inv_id) is True
+
+        # DB-ASI-I01 e DB-ASI-I02: Lei de durabilidade e bloqueio de WAL_fsync_local em F3
+        durability_ok = False
+        f3_local_fsync_blocked_ok = True
+        try:
+            validate_durability_recoverability(
+                bundle.durability_profile,
+                bundle.durability_mechanisms,
+                bundle.claimed_recoverable_failures,
+            )
+            durability_ok = True
+        except ErrProhibitedLocalFsyncInF3 as exc:
+            f3_local_fsync_blocked_ok = False
+            reason_codes.append(exc.reason_code)
+        except AacaDbArchError as exc:
+            reason_codes.append(exc.reason_code)
+
+        results[DbAsiInvariantId.DB_ASI_I01] = durability_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I01
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I01]:
+            reason_codes.append("DB_ASI_I01_DURABILITY_RECOVERABILITY_FAILED")
+
+        results[DbAsiInvariantId.DB_ASI_I02] = f3_local_fsync_blocked_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I02
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I02]:
+            reason_codes.append("DB_ASI_I02_LOCAL_FSYNC_F3_GUARD_FAILED")
+
+        # DB-ASI-I03..I07: Autoridade SERIALIZABLE, LP_commit_seq, monotonicidade, fencing e partição
+        receipts = bundle.commit_receipts
+        serializable_ok = bundle.isolation_level == IsolationLevel.SERIALIZABLE and all(
+            rec.isolation_level == IsolationLevel.SERIALIZABLE for rec in receipts
+        )
+        results[DbAsiInvariantId.DB_ASI_I03] = serializable_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I03
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I03]:
+            reason_codes.append("DB_ASI_I03_SERIALIZABLE_CONTROL_CTX_FAILED")
+
+        lp_identity_ok = bool(receipts) and all(
+            rec.monotonic_seq == rec.lp_commit_seq for rec in receipts
+        )
+        results[DbAsiInvariantId.DB_ASI_I04] = lp_identity_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I04
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I04]:
+            reason_codes.append("DB_ASI_I04_LP_COMMIT_SEQ_IDENTITY_FAILED")
+
+        monotonic_ok = bool(receipts)
+        fencing_ok = bool(receipts)
+        prev_seq: MonotonicSeq | None = None
+        prev_fencing: int | None = None
+        for rec in receipts:
+            if prev_seq is not None and rec.monotonic_seq <= prev_seq:
+                monotonic_ok = False
+                reason_codes.append("ERR_STALE_COMMIT_SEQ")
+            prev_seq = rec.monotonic_seq
+            if rec.fencing_token < 1 or (
+                prev_fencing is not None and rec.fencing_token < prev_fencing
+            ):
+                fencing_ok = False
+                reason_codes.append("ERR_STALE_COMMIT_SEQ")
+            prev_fencing = rec.fencing_token
+
+        results[DbAsiInvariantId.DB_ASI_I05] = monotonic_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I05
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I05]:
+            reason_codes.append("DB_ASI_I05_MONOTONIC_COMMIT_SEQ_FAILED")
+
+        results[DbAsiInvariantId.DB_ASI_I06] = fencing_ok and _attested(DbAsiInvariantId.DB_ASI_I06)
+        if not results[DbAsiInvariantId.DB_ASI_I06]:
+            reason_codes.append("DB_ASI_I06_FENCING_TOKEN_MONOTONICITY_FAILED")
+
+        partition_ok = bool(receipts) and all(
+            rec.partition_id == bundle.partition_id for rec in receipts
+        )
+        if not partition_ok and receipts:
+            reason_codes.append("ERR_WRONG_PARTITION")
+        results[DbAsiInvariantId.DB_ASI_I07] = partition_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I07
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I07]:
+            reason_codes.append("DB_ASI_I07_PARTITION_ISOLATION_FAILED")
+
+        # DB-ASI-I08..I10: Unidade monotônica (TM-DB-19), safe_reclaim_seq e limite ACIR
+        wm = bundle.safe_reclaim_watermark
+        tm_db_19_ok = (
+            not bundle.wall_clock_comparison_attempted
+            and wm.wall_clock_rejected is True
+            and wm.reclaim_unit == RECLAIM_LOGICAL_UNIT
+        )
+        results[DbAsiInvariantId.DB_ASI_I08] = tm_db_19_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I08
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I08]:
+            reason_codes.append("DB_ASI_I08_TM_DB_19_WALL_CLOCK_VIOLATION")
+
+        reclaim_exact_ok = False
+        try:
+            recomputed_wm = compute_safe_reclaim_watermark(
+                active_snapshots=wm.active_snapshots,
+                replication_ack_seq=wm.replication_ack_seq,
+                audit_retention_seq=wm.audit_retention_seq,
+                acir_anchor_seq=wm.acir_anchor_seq,
+            )
+            reclaim_exact_ok = wm.safe_reclaim_seq == recomputed_wm.safe_reclaim_seq
+        except AacaDbArchError as exc:
+            reason_codes.append(exc.reason_code)
+
+        results[DbAsiInvariantId.DB_ASI_I09] = reclaim_exact_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I09
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I09]:
+            reason_codes.append("DB_ASI_I09_SAFE_RECLAIM_WATERMARK_FAILED")
+
+        acir_bound_ok = wm.safe_reclaim_seq <= wm.acir_anchor_seq
+        results[DbAsiInvariantId.DB_ASI_I10] = acir_bound_ok and _attested(
+            DbAsiInvariantId.DB_ASI_I10
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I10]:
+            reason_codes.append("DB_ASI_I10_ACIR_ANCHOR_RETENTION_FAILED")
+
+        # DB-ASI-I11: Serialização determinística StrictJSON -> NFC -> JCS
+        jcs_ok = True
+        for rec in receipts:
+            expected_rec_digest = compute_db_arch_jcs_digest(rec.to_canonical_payload())
+            if rec.canonical_digest != expected_rec_digest:
+                jcs_ok = False
+                reason_codes.append("COMMIT_RECEIPT_DIGEST_MISMATCH")
+                break
+        if bundle.declared_digest is not None and bundle.declared_digest != bundle_digest:
+            jcs_ok = False
+            reason_codes.append("BUNDLE_DECLARED_DIGEST_MISMATCH")
+
+        results[DbAsiInvariantId.DB_ASI_I11] = jcs_ok and _attested(DbAsiInvariantId.DB_ASI_I11)
+        if not results[DbAsiInvariantId.DB_ASI_I11]:
+            reason_codes.append("DB_ASI_I11_JCS_CANONICAL_DIGEST_FAILED")
+
+        # DB-ASI-I12: Reconciliação O0 × DB-ASI (incluindo O0-I15)
+        o0_ok, _expected_fp, o0_reasons = reconcile_o0_with_db_asi(
+            bundle.o0_reconciliations,
+            bundle.o0_i15_payload_pr,
+        )
+        if not o0_ok:
+            reason_codes.extend(o0_reasons)
+        results[DbAsiInvariantId.DB_ASI_I12] = o0_ok and _attested(DbAsiInvariantId.DB_ASI_I12)
+        if not results[DbAsiInvariantId.DB_ASI_I12]:
+            reason_codes.append("DB_ASI_I12_O0_RECONCILIATION_FAILED")
+
+        # DB-ASI-I13: Conformidade fechada Draft 2020-12
+        schema_ok = True
+        try:
+            for rec in receipts:
+                validate_db_arch_schema("CommitReceipt", rec.to_dict())
+            validate_db_arch_schema("SafeReclaimWatermark", wm.to_dict())
+            validate_db_arch_schema("DbAsiMaturityVector", bundle.maturity_vector.to_dict())
+        except (ValidationError, AacaDbArchError):
+            schema_ok = False
+            reason_codes.append("CLOSED_SCHEMA_VALIDATION_FAILED")
+
+        results[DbAsiInvariantId.DB_ASI_I13] = schema_ok and _attested(DbAsiInvariantId.DB_ASI_I13)
+        if not results[DbAsiInvariantId.DB_ASI_I13]:
+            reason_codes.append("DB_ASI_I13_CLOSED_SCHEMA_FAILED")
+
+        # DB-ASI-I14: Veracidade monotônica de DbAsiMaturityVector
+        mv: DbAsiMaturityVector = bundle.maturity_vector
+        min_axis = min(
+            mv.durability_recoverability,
+            mv.serializable_authority,
+            mv.monotonic_reclaim,
+            mv.partition_isolation,
+            mv.o0_reconciliation,
+            mv.acir_audit_anchoring,
+        )
+        preliminary_satisfied = sum(1 for ok in results.values() if ok)
+        maturity_truthful = (
+            mv.overall_maturity <= min_axis
+            and mv.invariants_verified_count <= REQUIRED_DB_ASI_INVARIANT_COUNT
+            and (
+                mv.invariants_verified_count <= preliminary_satisfied + 2
+                if preliminary_satisfied < 13
+                else True
+            )
+        )
+        results[DbAsiInvariantId.DB_ASI_I14] = maturity_truthful and _attested(
+            DbAsiInvariantId.DB_ASI_I14
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I14]:
+            reason_codes.append("DB_ASI_I14_MATURITY_VECTOR_INFLATION_DETECTED")
+
+        # DB-ASI-I15: Acoplamento fail-closed ao consumidor AGIValidationGate
+        results[DbAsiInvariantId.DB_ASI_I15] = bundle.consumer_gate_coupled is True and _attested(
+            DbAsiInvariantId.DB_ASI_I15
+        )
+        if not results[DbAsiInvariantId.DB_ASI_I15]:
+            reason_codes.append("DB_ASI_I15_CONSUMER_GATE_UNCOUPLED")
+
+        satisfied = tuple(inv for inv in DbAsiInvariantId if results[inv])
+        violated = tuple(inv for inv in DbAsiInvariantId if not results[inv])
+        verified = len(violated) == 0 and len(satisfied) == REQUIRED_DB_ASI_INVARIANT_COUNT
+
+        if verified:
+            status = DbAsiVerdictStatus.VERIFIED
+        elif any(
+            code in reason_codes
+            for code in (
+                "ERR_PROHIBITED_LOCAL_FSYNC_IN_F3",
+                "ERR_STALE_COMMIT_SEQ",
+                "ERR_WRONG_PARTITION",
+                "DB_ASI_I08_TM_DB_19_WALL_CLOCK_VIOLATION",
+                "COMMIT_RECEIPT_DIGEST_MISMATCH",
+                "BUNDLE_DECLARED_DIGEST_MISMATCH",
+            )
+        ):
+            status = DbAsiVerdictStatus.REJECTED
+        else:
+            status = DbAsiVerdictStatus.NOT_VERIFIED
+
+        dedup_reasons = tuple(dict.fromkeys(reason_codes))
+        verdict_payload: dict[str, Any] = {
+            "domain": DB_ASI_VERDICT_HASH_DOMAIN,
+            "protocol_version": AACA_DB_ARCH_VERSION,
+            "system_id": bundle.system_id,
+            "durability_profile": bundle.durability_profile.value,
+            "status": status.value,
+            "verified": verified,
+            "invariants_satisfied": [inv.value for inv in satisfied],
+            "invariants_violated": [inv.value for inv in violated],
+            "reason_codes": list(dedup_reasons),
+            "maturity_vector": mv.to_dict(),
+            "safe_reclaim_watermark": wm.to_dict(),
+            "o0_reconciliations": [rec.to_dict() for rec in bundle.o0_reconciliations],
+            "bundle_digest": bundle_digest,
+        }
+        canonical_digest = compute_db_arch_jcs_digest(verdict_payload)
+
+        verdict = DbAsiEnforcementVerdict(
+            system_id=bundle.system_id,
+            durability_profile=bundle.durability_profile,
+            status=status,
+            verified=verified,
+            invariants_satisfied=satisfied,
+            invariants_violated=violated,
+            reason_codes=dedup_reasons,
+            maturity_vector=mv,
+            safe_reclaim_watermark=wm,
+            o0_reconciliations=bundle.o0_reconciliations,
+            canonical_digest=canonical_digest,
+            bundle_digest=bundle_digest,
+            protocol_version=AACA_DB_ARCH_VERSION,
+        )
+        validate_db_arch_schema("DbAsiEnforcementVerdict", verdict.to_dict())
+        return verdict
+
+
+def evaluate_db_asi_architecture(bundle: DbAsiAssessmentBundle) -> DbAsiEnforcementVerdict:
+    """Função de conveniência fail-closed que executa `AacaDbArchEngine.evaluate_bundle`."""
+    return AacaDbArchEngine().evaluate_bundle(bundle)
+
+
+__all__ = [
+    "AacaDbArchEngine",
+    "CommitSequenceAuthority",
+    "can_reclaim_seq",
+    "compute_db_arch_jcs_digest",
+    "compute_safe_reclaim_watermark",
+    "evaluate_db_asi_architecture",
+    "parse_db_arch_strict_json",
+    "reconcile_o0_with_db_asi",
+    "validate_db_arch_schema",
+    "validate_durability_recoverability",
+]

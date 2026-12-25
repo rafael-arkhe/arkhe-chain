@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - plataformas sem fcntl
     fcntl = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
+    from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
     from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 from arkhe_runtime.experiment_contract import (
@@ -148,6 +149,229 @@ class PersistenceContinuityError(EpisodicMemoryVerificationError):
     """Falha fechada para invariantes `SS-I9..SS-I16`, mitigações `TM-09..TM-15` e `OD-23`."""
 
 
+class AsmStateError(ValueError):
+    """Falha fechada em transições de working memory ASM (NaN, deleção destrutiva ou contrato inválido)."""
+
+
+class SelfReferenceContinuityError(PersistenceContinuityError, AsmStateError):
+    """Falha fechada para violações de `SelfReferenceEnvelope`, ciclos ou profundidade > `MAX_STATE_DEPTH`."""
+
+
+WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION = "arkhe.asm.working-memory-snapshot.v1"
+
+
+def _load_self_reference_primitives() -> tuple[Any, ...]:
+    """Carrega preguiçosamente os contratos de `metacognition` evitando ciclos de importação."""
+    from arkhe_runtime.metacognition.gate import (
+        MAX_SELF_REFERENCE_DEPTH,
+        SelfReferenceEnvelope,
+        SelfReferenceViolationError,
+    )
+    from arkhe_runtime.metacognition.rollback import (
+        MAX_STATE_DEPTH,
+        CyclicStateReferenceError,
+        StateDepthExceededError,
+        StateRecursionError,
+        _thaw_value,
+    )
+    from arkhe_runtime.teleology.constraint_engine import VerificationOutcome
+
+    return (
+        MAX_SELF_REFERENCE_DEPTH,
+        SelfReferenceEnvelope,
+        SelfReferenceViolationError,
+        MAX_STATE_DEPTH,
+        CyclicStateReferenceError,
+        StateDepthExceededError,
+        StateRecursionError,
+        _thaw_value,
+        VerificationOutcome,
+    )
+
+
+def validate_state_recursion_guard(
+    value: Any,
+    *,
+    max_depth: int | None = None,
+    context: str = "state",
+) -> Any:
+    """Valida estado contra ciclos e profundidade `> MAX_STATE_DEPTH` reutilizando `metacognition.rollback`."""
+    (
+        _max_ref_depth,
+        _envelope_cls,
+        _ref_err,
+        default_max_state_depth,
+        cyclic_err,
+        depth_err,
+        recursion_err,
+        thaw_value,
+        _outcome_cls,
+    ) = _load_self_reference_primitives()
+
+    effective_max_depth = default_max_state_depth if max_depth is None else max_depth
+    if (
+        isinstance(effective_max_depth, bool)
+        or not isinstance(effective_max_depth, int)
+        or effective_max_depth < 0
+    ):
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_INVALID_MAX_STATE_DEPTH:{context}:{effective_max_depth!r}"
+        )
+
+    try:
+        return thaw_value(value, max_depth=effective_max_depth)
+    except cyclic_err as exc:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_STATE_CYCLE:{context}:{exc}"
+        ) from exc
+    except depth_err as exc:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:{context}:"
+            f"max_depth={effective_max_depth}:{exc}"
+        ) from exc
+    except (recursion_err, RecursionError) as exc:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_STATE_RECURSION:{context}:{exc}"
+        ) from exc
+
+
+def _loads_json_bounded(
+    raw: str | bytes,
+    *,
+    max_depth: int | None = None,
+    context: str = "json",
+) -> Any:
+    """Decodifica JSON com guarda fail-closed contra `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
+    try:
+        parsed = json.loads(raw)
+    except RecursionError as exc:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:{context}:json_recursion_error"
+        ) from exc
+    validate_state_recursion_guard(parsed, max_depth=max_depth, context=context)
+    return parsed
+
+
+def serialize_self_reference_envelope(
+    envelope: SelfReferenceEnvelope,
+    *,
+    max_depth: int | None = None,
+) -> dict[str, Any]:
+    """Valida e serializa `SelfReferenceEnvelope` em forma canônica fail-closed."""
+    (
+        default_max_ref_depth,
+        envelope_cls,
+        ref_err,
+        _default_max_state_depth,
+        _cyclic_err,
+        _depth_err,
+        _recursion_err,
+        _thaw_value,
+        _outcome_cls,
+    ) = _load_self_reference_primitives()
+
+    if not isinstance(envelope, envelope_cls):
+        raise SelfReferenceContinuityError(
+            "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:"
+            f"esperado SelfReferenceEnvelope, obtido {type(envelope).__name__}"
+        )
+    effective_max_depth = default_max_ref_depth if max_depth is None else max_depth
+    try:
+        envelope.validate(max_depth=effective_max_depth)
+    except ref_err as exc:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{exc}"
+        ) from exc
+    return {
+        "recursion_depth": int(envelope.recursion_depth),
+        "lineage_hashes": list(envelope.lineage_hashes),
+        "non_predatory_verdict": envelope.non_predatory_verdict.value,
+    }
+
+
+def deserialize_self_reference_envelope(
+    raw: Any,
+    *,
+    max_depth: int | None = None,
+    max_state_depth: int | None = None,
+) -> SelfReferenceEnvelope:
+    """Desserializa e valida `SelfReferenceEnvelope` em modo fail-closed."""
+    (
+        default_max_ref_depth,
+        envelope_cls,
+        ref_err,
+        _default_max_state_depth,
+        _cyclic_err,
+        _depth_err,
+        _recursion_err,
+        _thaw_value,
+        outcome_cls,
+    ) = _load_self_reference_primitives()
+
+    effective_max_depth = default_max_ref_depth if max_depth is None else max_depth
+
+    if isinstance(raw, envelope_cls):
+        try:
+            raw.validate(max_depth=effective_max_depth)
+        except ref_err as exc:
+            raise SelfReferenceContinuityError(
+                f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{exc}"
+            ) from exc
+        return raw
+
+    if not isinstance(raw, Mapping):
+        raise SelfReferenceContinuityError(
+            "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:"
+            f"esperado Mapping ou SelfReferenceEnvelope, obtido {type(raw).__name__}"
+        )
+
+    safe_raw = validate_state_recursion_guard(
+        raw,
+        max_depth=max_state_depth,
+        context="self_reference_envelope",
+    )
+    required_keys = ("recursion_depth", "lineage_hashes", "non_predatory_verdict")
+    missing = [key for key in required_keys if key not in safe_raw]
+    if missing:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:missing_keys={missing}"
+        )
+
+    raw_lineage = safe_raw["lineage_hashes"]
+    if not isinstance(raw_lineage, (list, tuple)):
+        raise SelfReferenceContinuityError(
+            "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:"
+            f"lineage_hashes deve ser list/tuple, obtido {type(raw_lineage).__name__}"
+        )
+
+    raw_verdict = safe_raw["non_predatory_verdict"]
+    if isinstance(raw_verdict, outcome_cls):
+        parsed_verdict: Any = raw_verdict
+    elif isinstance(raw_verdict, str):
+        verdict_map = {member.value: member for member in outcome_cls}
+        if raw_verdict not in verdict_map:
+            raise SelfReferenceContinuityError(
+                "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:"
+                f"non_predatory_verdict desconhecido: {raw_verdict!r}"
+            )
+        parsed_verdict = verdict_map[raw_verdict]
+    else:
+        parsed_verdict = raw_verdict
+
+    envelope = envelope_cls(
+        recursion_depth=safe_raw["recursion_depth"],
+        lineage_hashes=tuple(raw_lineage),
+        non_predatory_verdict=parsed_verdict,
+    )
+    try:
+        envelope.validate(max_depth=effective_max_depth)
+    except ref_err as exc:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{exc}"
+        ) from exc
+    return envelope
+
+
 RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
 CrashSimulationStage = Literal[
     "after_wal_before_anchor",
@@ -173,6 +397,7 @@ class SnapshotAnchor:
     prev_anchor_hash: str
     anchor_hash: str
     created_at_unix: int
+    self_reference: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +416,7 @@ class ContinuityReplayToken:
     issued_at_unix: int
     expires_at_unix: int
     token_mac: str
+    self_reference: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -702,20 +928,25 @@ def _strip_triage_invisibles(value: str) -> str:
 
 
 def _normalize_for_triage(value: str) -> str:
-    """Normaliza texto antes da triagem C3 sob contrato adversarial explícito.
+    """Normaliza texto antes da triagem C3 e avaliação composicional sob contrato F0.1 adversarial.
 
-    Contrato de normalização:
-    1. Remove caracteres de controle/formato (`Cf`/`Cc`, preservando `\\r`/`\\n`/`\\t` como espaço)
-       e fillers invisíveis não-`Cf`/`Cc` (`U+3164`, `U+2800`, `U+115F..U+1160`, `U+17B4..U+17B5`,
-       `U+180E`, `U+FFA0`, `U+FE00..U+FE0F`, `U+E0000..U+E01EF`) **antes e após** `NFKC`.
+    Contrato canônico fail-closed e idempotente (`f(f(x)) == f(x)`):
+    1. UTF-8 -> remove caracteres de controle/formato (`Cf`/`Cc`, preservando `\\r`/`\\n`/`\\t`
+       como espaço) e fillers invisíveis não-`Cf`/`Cc` (`U+3164`, `U+2800`, `U+115F..U+1160`,
+       `U+17B4..U+17B5`, `U+180E`, `U+FFA0`, `U+FE00..U+FE0F`, `U+E0000..U+E01EF`) **antes e após**
+       `NFKC`.
     2. Aplica dobramento de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
-    3. Colapsa espaços em branco, remove bordas e converte para minúsculas.
+    3. Aplica `NFD` + remoção determinística de marcas combinantes (`Mn`, ex.: `U+0301`) -> `NFC`
+       idempotente.
+    4. Colapsa espaços em branco, remove bordas e converte para minúsculas.
     """
     pre_cleaned = _strip_triage_invisibles(value)
     normalized = unicodedata.normalize("NFKC", pre_cleaned)
     post_cleaned = _strip_triage_invisibles(normalized)
     folded = post_cleaned.translate(_TRIAGE_UTS39_HOMOGLYPH_TABLE)
-    return re.sub(r"\s+", " ", folded).strip().lower()
+    stripped = _strip_combining_marks(folded)
+    nfc = unicodedata.normalize("NFC", stripped)
+    return re.sub(r"\s+", " ", nfc).strip().lower()
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
@@ -762,8 +993,8 @@ def _strip_combining_marks(value: str) -> str:
 
 
 def _normalize_for_caution_matching(value: str) -> str:
-    """Aplica normalização C3 (invisíveis + NFKC + UTS #39) seguida de dobramento de diacríticos."""
-    return _strip_combining_marks(_normalize_for_triage(value))
+    """Delega ao normalizador canônico C3/F0.1 (invisíveis + NFKC + UTS #39 + remoção `Mn` + NFC)."""
+    return _normalize_for_triage(value)
 
 
 def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
@@ -782,14 +1013,19 @@ def classify_action_severity(
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
+    Invariante de normalização: `action` (e campos textuais de `telemetry`) devem passar pela
+    normalização adversarial Unicode (`_normalize_for_caution_matching`: remoção de invisíveis,
+    `U+3164`/`U+2800`, NFKC, dobramento de homóglifos UTS #39 e remoção de marcas combinantes
+    `Mn`) antes da comparação de tokens, impedindo downgrade de severidade para `read_only`.
+
     Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    parts = [str(action or "").lower()]
+    parts = [_normalize_for_caution_matching(str(action or ""))]
     if telemetry is not None:
         for key in ("operation", "method", "mode", "action_category"):
             raw = telemetry.get(key)
             if isinstance(raw, str) and raw.strip():
-                parts.append(raw.lower())
+                parts.append(_normalize_for_caution_matching(raw))
     combined = " ".join(parts)
 
     if any(
@@ -823,7 +1059,7 @@ def classify_action_severity(
     if telemetry is not None:
         raw_url = telemetry.get("url")
         if isinstance(raw_url, str):
-            low_url = raw_url.strip().lower()
+            low_url = _normalize_for_caution_matching(raw_url)
             has_network_url = low_url.startswith(("http://", "https://"))
     if has_network_url or any(
         token in combined
@@ -2199,6 +2435,8 @@ class EpisodicMemoryWormGraphAdapter:
         storage_dir: str | Path | None = None,
         session_id: str = "default-session",
         replay_secret: bytes | None = None,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
     ) -> None:
         self.adapter = adapter
         self.verify = bool(verify)
@@ -2207,6 +2445,8 @@ class EpisodicMemoryWormGraphAdapter:
         self._replay_secret = (
             bytes(replay_secret) if replay_secret is not None else secrets.token_bytes(32)
         )
+        self._max_state_depth = max_state_depth
+        self._max_self_reference_depth = max_self_reference_depth
         self._tombstones: list[LgpdTombstoneRecord] = []
         self._retracted_targets: set[str] = set()
         self._pii_envelopes: dict[str, dict[str, Any]] = {}
@@ -2214,6 +2454,8 @@ class EpisodicMemoryWormGraphAdapter:
         self._shredded_subjects: dict[str, dict[str, Any]] = {}
         self._used_replay_tokens: set[str] = set()
         self._last_anchor: SnapshotAnchor | None = None
+        self._last_self_reference: SelfReferenceEnvelope | None = None
+        self._working_memory_snapshot: WorkingMemorySnapshot | None = None
         self._wal_seq: int = 0
         self._last_wal_frame_hash: str = ZERO_BYTES32_HEX
 
@@ -2339,7 +2581,13 @@ class EpisodicMemoryWormGraphAdapter:
         vault_path = self._safe_storage_path(self._PII_VAULT_FILE)
         if vault_path.exists():
             try:
-                raw_vault = json.loads(vault_path.read_text(encoding="utf-8"))
+                raw_vault = _loads_json_bounded(
+                    vault_path.read_text(encoding="utf-8"),
+                    max_depth=self._max_state_depth,
+                    context="pii_vault",
+                )
+            except SelfReferenceContinuityError:
+                raise
             except (OSError, json.JSONDecodeError) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:VAULT_CORRUPTION:{exc}") from exc
             if not isinstance(raw_vault, dict):
@@ -2351,7 +2599,13 @@ class EpisodicMemoryWormGraphAdapter:
         keys_path = self._safe_storage_path(self._SUBJECT_KEYS_FILE)
         if keys_path.exists():
             try:
-                raw_keys = json.loads(keys_path.read_text(encoding="utf-8"))
+                raw_keys = _loads_json_bounded(
+                    keys_path.read_text(encoding="utf-8"),
+                    max_depth=self._max_state_depth,
+                    context="subject_keys",
+                )
+            except SelfReferenceContinuityError:
+                raise
             except (OSError, json.JSONDecodeError) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}") from exc
             active = raw_keys.get("active_keys") or {}
@@ -2367,7 +2621,13 @@ class EpisodicMemoryWormGraphAdapter:
         tokens_path = self._safe_storage_path(self._REPLAYED_TOKENS_FILE)
         if tokens_path.exists():
             try:
-                raw_tokens = json.loads(tokens_path.read_text(encoding="utf-8"))
+                raw_tokens = _loads_json_bounded(
+                    tokens_path.read_text(encoding="utf-8"),
+                    max_depth=self._max_state_depth,
+                    context="replayed_tokens",
+                )
+            except SelfReferenceContinuityError:
+                raise
             except (OSError, json.JSONDecodeError) as exc:
                 raise PersistenceContinuityError(
                     f"FAIL_CLOSED:REPLAY_STORE_CORRUPTION:{exc}"
@@ -2400,13 +2660,21 @@ class EpisodicMemoryWormGraphAdapter:
 
     @staticmethod
     def _compute_anchor_hash(anchor_fields: Mapping[str, Any]) -> str:
-        canonical_fields = {k: v for k, v in anchor_fields.items() if k != "anchor_hash"}
+        canonical_fields = {
+            k: v
+            for k, v in anchor_fields.items()
+            if k != "anchor_hash" and not (k == "self_reference" and v is None)
+        }
         return "0x" + _canonical_sha256(canonical_fields)
 
     def _compute_replay_token_mac(self, token_fields: Mapping[str, Any]) -> str:
         try:
             canonical = jcs_canonical_bytes(
-                {k: v for k, v in token_fields.items() if k != "token_mac"}
+                {
+                    k: v
+                    for k, v in token_fields.items()
+                    if k != "token_mac" and not (k == "self_reference" and v is None)
+                }
             )
         except ExperimentContractError as exc:
             raise PersistenceContinuityError(f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}") from exc
@@ -2418,22 +2686,44 @@ class EpisodicMemoryWormGraphAdapter:
         return "0x" + digest
 
     @staticmethod
-    def _parse_anchor(raw: Mapping[str, Any]) -> SnapshotAnchor:
+    def _parse_anchor(
+        raw: Mapping[str, Any],
+        *,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> SnapshotAnchor:
+        safe_raw = validate_state_recursion_guard(
+            raw,
+            max_depth=max_state_depth,
+            context="snapshot_anchor",
+        )
+        serialized_self_ref: dict[str, Any] | None = None
+        if "self_reference" in safe_raw and safe_raw["self_reference"] is not None:
+            parsed_env = deserialize_self_reference_envelope(
+                safe_raw["self_reference"],
+                max_depth=max_self_reference_depth,
+                max_state_depth=max_state_depth,
+            )
+            serialized_self_ref = serialize_self_reference_envelope(
+                parsed_env,
+                max_depth=max_self_reference_depth,
+            )
         try:
             anchor = SnapshotAnchor(
-                snapshot_id=str(raw["snapshot_id"]),
-                session_id=str(raw["session_id"]),
-                anchor_seq=int(raw["anchor_seq"]),
-                wal_seq=int(raw["wal_seq"]),
-                mmr_leaf_count=int(raw["mmr_leaf_count"]),
-                mmr_root=_normalize_hex32(str(raw["mmr_root"])),
-                log_head_hash=_normalize_hex32(str(raw["log_head_hash"])),
-                state_root=_normalize_hex32(str(raw["state_root"])),
-                policy_epoch=int(raw["policy_epoch"]),
-                safety_plane_epoch=int(raw["safety_plane_epoch"]),
-                prev_anchor_hash=_normalize_hex32(str(raw["prev_anchor_hash"])),
-                anchor_hash=_normalize_hex32(str(raw["anchor_hash"])),
-                created_at_unix=int(raw["created_at_unix"]),
+                snapshot_id=str(safe_raw["snapshot_id"]),
+                session_id=str(safe_raw["session_id"]),
+                anchor_seq=int(safe_raw["anchor_seq"]),
+                wal_seq=int(safe_raw["wal_seq"]),
+                mmr_leaf_count=int(safe_raw["mmr_leaf_count"]),
+                mmr_root=_normalize_hex32(str(safe_raw["mmr_root"])),
+                log_head_hash=_normalize_hex32(str(safe_raw["log_head_hash"])),
+                state_root=_normalize_hex32(str(safe_raw["state_root"])),
+                policy_epoch=int(safe_raw["policy_epoch"]),
+                safety_plane_epoch=int(safe_raw["safety_plane_epoch"]),
+                prev_anchor_hash=_normalize_hex32(str(safe_raw["prev_anchor_hash"])),
+                anchor_hash=_normalize_hex32(str(safe_raw["anchor_hash"])),
+                created_at_unix=int(safe_raw["created_at_unix"]),
+                self_reference=serialized_self_ref,
             )
         except (KeyError, TypeError, ValueError, EpisodicMemoryVerificationError) as exc:
             raise PersistenceContinuityError(
@@ -2491,8 +2781,10 @@ class EpisodicMemoryWormGraphAdapter:
         session_id: str | None = None,
         timestamp_unix: int | None = None,
         simulate_crash_stage: CrashSimulationStage | None = None,
+        self_reference: SelfReferenceEnvelope | None = None,
+        working_memory: WorkingMemoryAsmEngine | None = None,
     ) -> SnapshotAnchor:
-        """Persiste snapshot transacional atômico com WAL e linearização única (`SS-I9..SS-I12`)."""
+        """Persiste snapshot transacional atômico com WAL, guarda `SelfReferenceEnvelope` e linearização única (`SS-I9..SS-I12`)."""
         with self._exclusive_storage_lock():
             active_session = self.session_id if session_id is None else str(session_id)
             if not active_session.strip():
@@ -2500,6 +2792,32 @@ class EpisodicMemoryWormGraphAdapter:
             created_at = int(time.time()) if timestamp_unix is None else int(timestamp_unix)
             if created_at <= 0:
                 raise PersistenceContinuityError("FAIL_CLOSED:INVALID_TIMESTAMP")
+
+            validated_envelope: SelfReferenceEnvelope | None = None
+            serialized_self_ref: dict[str, Any] | None = None
+            exported_wm_snapshot: WorkingMemorySnapshot | None = None
+            if working_memory is not None:
+                exported_wm_snapshot = working_memory.export_snapshot(
+                    instance_id=active_session,
+                    self_reference=self_reference,
+                    max_state_depth=self._max_state_depth,
+                    max_self_reference_depth=self._max_self_reference_depth,
+                )
+                validated_envelope = exported_wm_snapshot.self_reference
+                serialized_self_ref = serialize_self_reference_envelope(
+                    validated_envelope,
+                    max_depth=self._max_self_reference_depth,
+                )
+            elif self_reference is not None:
+                validated_envelope = deserialize_self_reference_envelope(
+                    self_reference,
+                    max_depth=self._max_self_reference_depth,
+                    max_state_depth=self._max_state_depth,
+                )
+                serialized_self_ref = serialize_self_reference_envelope(
+                    validated_envelope,
+                    max_depth=self._max_self_reference_depth,
+                )
 
             leaves = self.leaf_hashes()
             mmr_root = compute_mmr_root(leaves)
@@ -2538,10 +2856,12 @@ class EpisodicMemoryWormGraphAdapter:
                 "prev_anchor_hash": prev_anchor_hash,
                 "created_at_unix": created_at,
             }
+            if serialized_self_ref is not None:
+                anchor_fields["self_reference"] = serialized_self_ref
             anchor_hash = self._compute_anchor_hash(anchor_fields)
             anchor = SnapshotAnchor(**anchor_fields, anchor_hash=anchor_hash)
 
-            wal_payload = {
+            wal_payload: dict[str, Any] = {
                 "anchor_seq": next_anchor_seq,
                 "session_id": active_session,
                 "mmr_leaf_count": len(leaves),
@@ -2555,6 +2875,8 @@ class EpisodicMemoryWormGraphAdapter:
                 "shredded_subjects": dict(sorted(self._shredded_subjects.items())),
                 "created_at_unix": created_at,
             }
+            if serialized_self_ref is not None:
+                wal_payload["self_reference"] = serialized_self_ref
             wal_frame_body = {
                 "wal_seq": next_wal_seq,
                 "prev_frame_hash": self._last_wal_frame_hash,
@@ -2596,8 +2918,13 @@ class EpisodicMemoryWormGraphAdapter:
                 self._persist_replayed_tokens()
 
                 # Etapa 2: escreve commit.anchor.tmp + fsync (TM-05, TM-13).
+                anchor_dict = {
+                    k: v
+                    for k, v in asdict(anchor).items()
+                    if not (k == "self_reference" and v is None)
+                }
                 anchor_bytes = json.dumps(
-                    asdict(anchor), sort_keys=True, separators=(",", ":")
+                    anchor_dict, sort_keys=True, separators=(",", ":")
                 ).encode("utf-8")
                 with tmp_anchor_path.open("wb") as tmp_handle:
                     tmp_handle.write(anchor_bytes)
@@ -2624,6 +2951,9 @@ class EpisodicMemoryWormGraphAdapter:
                 )
 
             self._last_anchor = anchor
+            self._last_self_reference = validated_envelope
+            if exported_wm_snapshot is not None:
+                self._working_memory_snapshot = exported_wm_snapshot
             self._wal_seq = next_wal_seq
             self._last_wal_frame_hash = frame_sha256
             return anchor
@@ -2634,183 +2964,258 @@ class EpisodicMemoryWormGraphAdapter:
             if self.storage_dir is None:
                 return self._last_anchor
 
-            self._ensure_safe_storage_dir()
-            wal_path = self._safe_storage_path(self._WAL_FILE)
-            anchor_path = self._safe_storage_path(self._ANCHOR_FILE)
-            tmp_anchor_path = self._safe_storage_path(self._ANCHOR_TMP_FILE)
-            history_path = self._safe_storage_path(self._ANCHOR_HISTORY_FILE)
-
-            # Nunca promove commit.anchor.tmp órfão (TM-13); descarta antes da validação.
-            if tmp_anchor_path.exists():
-                tmp_anchor_path.unlink()
-                self._fsync_dir(tmp_anchor_path.parent)
-
-            # Carrega e valida anchor_history.log para detectar rollback (TM-01).
-            history: list[SnapshotAnchor] = []
-            if history_path.exists():
-                raw_lines = [
-                    line
-                    for line in history_path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-                prev_hash = ZERO_BYTES32_HEX
-                for idx, line in enumerate(raw_lines, start=1):
-                    try:
-                        parsed = self._parse_anchor(json.loads(line))
-                    except json.JSONDecodeError as exc:
-                        raise PersistenceContinuityError(
-                            f"FAIL_CLOSED:HISTORY_CORRUPTION:{exc}"
-                        ) from exc
-                    if parsed.anchor_seq != idx or parsed.prev_anchor_hash != prev_hash:
-                        raise PersistenceContinuityError(
-                            "FAIL_CLOSED:HISTORY_CORRUPTION:CHAIN_BROKEN"
-                        )
-                    prev_hash = parsed.anchor_hash
-                    history.append(parsed)
-
-            if not anchor_path.exists():
-                if history:
-                    raise PersistenceContinuityError("FAIL_CLOSED:ROLLBACK:MISSING_COMMIT_ANCHOR")
-                if wal_path.exists():
-                    wal_path.write_bytes(b"")
-                    self._fsync_dir(wal_path.parent)
-                self._last_anchor = None
-                self._wal_seq = 0
-                self._last_wal_frame_hash = ZERO_BYTES32_HEX
-                return None
+            prev_tombstones = list(self._tombstones)
+            prev_retracted = set(self._retracted_targets)
+            prev_pii = {k: dict(v) for k, v in self._pii_envelopes.items()}
+            prev_keys = {k: bytearray(v) for k, v in self._subject_keys.items()}
+            prev_shredded = {k: dict(v) for k, v in self._shredded_subjects.items()}
+            prev_tokens = set(self._used_replay_tokens)
+            prev_anchor = self._last_anchor
+            prev_self_ref = self._last_self_reference
+            prev_wal_seq = self._wal_seq
+            prev_wal_hash = self._last_wal_frame_hash
 
             try:
-                anchor = self._parse_anchor(json.loads(anchor_path.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise PersistenceContinuityError(
-                    f"FAIL_CLOSED:POISONED_SNAPSHOT:INVALID_JSON:{exc}"
-                ) from exc
+                self._ensure_safe_storage_dir()
+                wal_path = self._safe_storage_path(self._WAL_FILE)
+                anchor_path = self._safe_storage_path(self._ANCHOR_FILE)
+                tmp_anchor_path = self._safe_storage_path(self._ANCHOR_TMP_FILE)
+                history_path = self._safe_storage_path(self._ANCHOR_HISTORY_FILE)
 
-            if history:
-                latest_hist = history[-1]
-                if anchor.anchor_seq < latest_hist.anchor_seq:
-                    raise PersistenceContinuityError(
-                        f"FAIL_CLOSED:ROLLBACK:anchor_seq={anchor.anchor_seq}<"
-                        f"history={latest_hist.anchor_seq}"
-                    )
-                if (
-                    anchor.anchor_seq == latest_hist.anchor_seq
-                    and anchor.anchor_hash != latest_hist.anchor_hash
-                ):
-                    raise PersistenceContinuityError(
-                        "FAIL_CLOSED:POISONED_SNAPSHOT:HISTORY_HASH_MISMATCH"
-                    )
+                # Nunca promove commit.anchor.tmp órfão (TM-13); descarta antes da validação.
+                if tmp_anchor_path.exists():
+                    tmp_anchor_path.unlink()
+                    self._fsync_dir(tmp_anchor_path.parent)
 
-            # Valida WAL sequencialmente (1..=anchor.wal_seq) e trunca apenas cauda não comprometida.
-            if not wal_path.exists():
-                raise PersistenceContinuityError("FAIL_CLOSED:WAL_CORRUPTION:MISSING_WAL")
+                # Carrega e valida anchor_history.log para detectar rollback (TM-01).
+                history: list[SnapshotAnchor] = []
+                if history_path.exists():
+                    raw_lines = [
+                        line
+                        for line in history_path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    prev_hash = ZERO_BYTES32_HEX
+                    for idx, line in enumerate(raw_lines, start=1):
+                        try:
+                            raw_hist = _loads_json_bounded(
+                                line,
+                                max_depth=self._max_state_depth,
+                                context="anchor_history",
+                            )
+                            parsed = self._parse_anchor(
+                                raw_hist,
+                                max_state_depth=self._max_state_depth,
+                                max_self_reference_depth=self._max_self_reference_depth,
+                            )
+                        except SelfReferenceContinuityError:
+                            raise
+                        except json.JSONDecodeError as exc:
+                            raise PersistenceContinuityError(
+                                f"FAIL_CLOSED:HISTORY_CORRUPTION:{exc}"
+                            ) from exc
+                        if parsed.anchor_seq != idx or parsed.prev_anchor_hash != prev_hash:
+                            raise PersistenceContinuityError(
+                                "FAIL_CLOSED:HISTORY_CORRUPTION:CHAIN_BROKEN"
+                            )
+                        prev_hash = parsed.anchor_hash
+                        history.append(parsed)
 
-            raw_wal_lines = wal_path.read_bytes().splitlines()
-            committed_lines: list[bytes] = []
-            committed_frame: dict[str, Any] | None = None
-            expected_wal_seq = 1
-            expected_prev_hash = ZERO_BYTES32_HEX
-            needs_truncation = False
+                if not anchor_path.exists():
+                    if history:
+                        raise PersistenceContinuityError(
+                            "FAIL_CLOSED:ROLLBACK:MISSING_COMMIT_ANCHOR"
+                        )
+                    if wal_path.exists():
+                        wal_path.write_bytes(b"")
+                        self._fsync_dir(wal_path.parent)
+                    self._last_anchor = None
+                    self._last_self_reference = None
+                    self._wal_seq = 0
+                    self._last_wal_frame_hash = ZERO_BYTES32_HEX
+                    return None
 
-            for raw_line in raw_wal_lines:
-                if not raw_line.strip():
-                    needs_truncation = True
-                    continue
-                if expected_wal_seq > anchor.wal_seq:
-                    # Cauda não comprometida após crash (after_wal_before_anchor ou torn_wal_frame).
-                    needs_truncation = True
-                    break
                 try:
-                    frame = json.loads(raw_line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raw_anchor = _loads_json_bounded(
+                        anchor_path.read_text(encoding="utf-8"),
+                        max_depth=self._max_state_depth,
+                        context="commit_anchor",
+                    )
+                    anchor = self._parse_anchor(
+                        raw_anchor,
+                        max_state_depth=self._max_state_depth,
+                        max_self_reference_depth=self._max_self_reference_depth,
+                    )
+                except SelfReferenceContinuityError:
+                    raise
+                except (OSError, json.JSONDecodeError) as exc:
                     raise PersistenceContinuityError(
-                        f"FAIL_CLOSED:WAL_CORRUPTION:COMMITTED_FRAME_TORN:{exc}"
+                        f"FAIL_CLOSED:POISONED_SNAPSHOT:INVALID_JSON:{exc}"
                     ) from exc
 
-                frame_seq = int(frame.get("wal_seq", -1))
-                prev_frame_hash = str(frame.get("prev_frame_hash", ""))
-                claimed_sha = str(frame.get("frame_sha256", ""))
-                computed_sha = "0x" + _canonical_sha256(
-                    {
-                        "wal_seq": frame_seq,
-                        "prev_frame_hash": prev_frame_hash,
-                        "payload": frame.get("payload"),
-                    }
-                )
+                if history:
+                    latest_hist = history[-1]
+                    if anchor.anchor_seq < latest_hist.anchor_seq:
+                        raise PersistenceContinuityError(
+                            f"FAIL_CLOSED:ROLLBACK:anchor_seq={anchor.anchor_seq}<"
+                            f"history={latest_hist.anchor_seq}"
+                        )
+                    if (
+                        anchor.anchor_seq == latest_hist.anchor_seq
+                        and anchor.anchor_hash != latest_hist.anchor_hash
+                    ):
+                        raise PersistenceContinuityError(
+                            "FAIL_CLOSED:POISONED_SNAPSHOT:HISTORY_HASH_MISMATCH"
+                        )
+
+                # Valida WAL sequencialmente (1..=anchor.wal_seq) e trunca apenas cauda não comprometida.
+                if not wal_path.exists():
+                    raise PersistenceContinuityError("FAIL_CLOSED:WAL_CORRUPTION:MISSING_WAL")
+
+                raw_wal_lines = wal_path.read_bytes().splitlines()
+                committed_lines: list[bytes] = []
+                committed_frame: dict[str, Any] | None = None
+                expected_wal_seq = 1
+                expected_prev_hash = ZERO_BYTES32_HEX
+                needs_truncation = False
+
+                for raw_line in raw_wal_lines:
+                    if not raw_line.strip():
+                        needs_truncation = True
+                        continue
+                    if expected_wal_seq > anchor.wal_seq:
+                        # Cauda não comprometida após crash (after_wal_before_anchor ou torn_wal_frame).
+                        needs_truncation = True
+                        break
+                    try:
+                        frame = _loads_json_bounded(
+                            raw_line.decode("utf-8"),
+                            max_depth=self._max_state_depth,
+                            context="wal_frame",
+                        )
+                    except SelfReferenceContinuityError:
+                        raise
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise PersistenceContinuityError(
+                            f"FAIL_CLOSED:WAL_CORRUPTION:COMMITTED_FRAME_TORN:{exc}"
+                        ) from exc
+
+                    frame_seq = int(frame.get("wal_seq", -1))
+                    prev_frame_hash = str(frame.get("prev_frame_hash", ""))
+                    claimed_sha = str(frame.get("frame_sha256", ""))
+                    computed_sha = "0x" + _canonical_sha256(
+                        {
+                            "wal_seq": frame_seq,
+                            "prev_frame_hash": prev_frame_hash,
+                            "payload": frame.get("payload"),
+                        }
+                    )
+                    if (
+                        frame_seq != expected_wal_seq
+                        or prev_frame_hash != expected_prev_hash
+                        or not hmac.compare_digest(claimed_sha, computed_sha)
+                    ):
+                        raise PersistenceContinuityError(
+                            f"FAIL_CLOSED:WAL_CORRUPTION:INVALID_COMMITTED_FRAME_SEQ_{expected_wal_seq}"
+                        )
+                    committed_lines.append(raw_line)
+                    expected_prev_hash = claimed_sha
+                    if frame_seq == anchor.wal_seq:
+                        committed_frame = frame
+                    expected_wal_seq += 1
+
+                if committed_frame is None:
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED:WAL_CORRUPTION:MISSING_ANCHOR_WAL_SEQ_{anchor.wal_seq}"
+                    )
+
+                if needs_truncation:
+                    tmp_wal = self._safe_storage_path(f"{self._WAL_FILE}.tmp")
+                    with tmp_wal.open("wb") as handle:
+                        for line in committed_lines:
+                            handle.write(line + b"\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_wal, wal_path)
+                    self._fsync_dir(wal_path.parent)
+
+                payload = committed_frame["payload"]
                 if (
-                    frame_seq != expected_wal_seq
-                    or prev_frame_hash != expected_prev_hash
-                    or not hmac.compare_digest(claimed_sha, computed_sha)
+                    str(payload.get("mmr_root")) != anchor.mmr_root
+                    or str(payload.get("log_head_hash")) != anchor.log_head_hash
+                    or str(payload.get("state_root")) != anchor.state_root
+                    or int(payload.get("policy_epoch", -1)) != anchor.policy_epoch
+                    or int(payload.get("safety_plane_epoch", -1)) != anchor.safety_plane_epoch
                 ):
                     raise PersistenceContinuityError(
-                        f"FAIL_CLOSED:WAL_CORRUPTION:INVALID_COMMITTED_FRAME_SEQ_{expected_wal_seq}"
+                        "FAIL_CLOSED:POISONED_SNAPSHOT:WAL_ANCHOR_DIVERGENCE"
                     )
-                committed_lines.append(raw_line)
-                expected_prev_hash = claimed_sha
-                if frame_seq == anchor.wal_seq:
-                    committed_frame = frame
-                expected_wal_seq += 1
 
-            if committed_frame is None:
-                raise PersistenceContinuityError(
-                    f"FAIL_CLOSED:WAL_CORRUPTION:MISSING_ANCHOR_WAL_SEQ_{anchor.wal_seq}"
+                wal_self_ref = payload.get("self_reference")
+                if wal_self_ref is not None or anchor.self_reference is not None:
+                    if wal_self_ref != anchor.self_reference:
+                        raise SelfReferenceContinuityError(
+                            "FAIL_CLOSED:SELF_REFERENCE_WAL_ANCHOR_DIVERGENCE"
+                        )
+                    recovered_env: SelfReferenceEnvelope | None = (
+                        deserialize_self_reference_envelope(
+                            anchor.self_reference,
+                            max_depth=self._max_self_reference_depth,
+                            max_state_depth=self._max_state_depth,
+                        )
+                    )
+                else:
+                    recovered_env = None
+
+                restored_tombstones = [
+                    self._parse_tombstone(item) for item in (payload.get("tombstones") or [])
+                ]
+                self._tombstones = restored_tombstones
+                self._retracted_targets = {t.target_record_hash for t in restored_tombstones}
+                self._load_vault_and_keys()
+
+                # Reconcilia estado vivo contra a âncora comprometida (TM-09).
+                live_leaves = self.leaf_hashes()
+                live_mmr_root = compute_mmr_root(live_leaves)
+                live_log_head = live_leaves[-1] if live_leaves else ZERO_BYTES32_HEX
+                live_commitments = {
+                    k: str(v["pii_commitment"]) for k, v in sorted(self._pii_envelopes.items())
+                }
+                live_state_root = self._compute_state_root(
+                    leaves=live_leaves,
+                    mmr_root=live_mmr_root,
+                    tombstones=self._tombstones,
+                    pii_commitments=live_commitments,
+                    shredded_subjects=self._shredded_subjects,
                 )
+                if (
+                    len(live_leaves) != anchor.mmr_leaf_count
+                    or live_mmr_root != anchor.mmr_root
+                    or live_log_head != anchor.log_head_hash
+                    or live_state_root != anchor.state_root
+                ):
+                    raise PersistenceContinuityError(
+                        "FAIL_CLOSED:POISONED_SNAPSHOT:INTEGRITY_MISMATCH"
+                    )
 
-            if needs_truncation:
-                tmp_wal = self._safe_storage_path(f"{self._WAL_FILE}.tmp")
-                with tmp_wal.open("wb") as handle:
-                    for line in committed_lines:
-                        handle.write(line + b"\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_wal, wal_path)
-                self._fsync_dir(wal_path.parent)
-
-            payload = committed_frame["payload"]
-            if (
-                str(payload.get("mmr_root")) != anchor.mmr_root
-                or str(payload.get("log_head_hash")) != anchor.log_head_hash
-                or str(payload.get("state_root")) != anchor.state_root
-                or int(payload.get("policy_epoch", -1)) != anchor.policy_epoch
-                or int(payload.get("safety_plane_epoch", -1)) != anchor.safety_plane_epoch
-            ):
-                raise PersistenceContinuityError(
-                    "FAIL_CLOSED:POISONED_SNAPSHOT:WAL_ANCHOR_DIVERGENCE"
-                )
-
-            restored_tombstones = [
-                self._parse_tombstone(item) for item in (payload.get("tombstones") or [])
-            ]
-            self._tombstones = restored_tombstones
-            self._retracted_targets = {t.target_record_hash for t in restored_tombstones}
-            self._load_vault_and_keys()
-
-            # Reconcilia estado vivo contra a âncora comprometida (TM-09).
-            live_leaves = self.leaf_hashes()
-            live_mmr_root = compute_mmr_root(live_leaves)
-            live_log_head = live_leaves[-1] if live_leaves else ZERO_BYTES32_HEX
-            live_commitments = {
-                k: str(v["pii_commitment"]) for k, v in sorted(self._pii_envelopes.items())
-            }
-            live_state_root = self._compute_state_root(
-                leaves=live_leaves,
-                mmr_root=live_mmr_root,
-                tombstones=self._tombstones,
-                pii_commitments=live_commitments,
-                shredded_subjects=self._shredded_subjects,
-            )
-            if (
-                len(live_leaves) != anchor.mmr_leaf_count
-                or live_mmr_root != anchor.mmr_root
-                or live_log_head != anchor.log_head_hash
-                or live_state_root != anchor.state_root
-            ):
-                raise PersistenceContinuityError("FAIL_CLOSED:POISONED_SNAPSHOT:INTEGRITY_MISMATCH")
-
-            self._last_anchor = anchor
-            self._wal_seq = anchor.wal_seq
-            self._last_wal_frame_hash = expected_prev_hash
-            return anchor
+                self._last_anchor = anchor
+                self._last_self_reference = recovered_env
+                self._wal_seq = anchor.wal_seq
+                self._last_wal_frame_hash = expected_prev_hash
+                return anchor
+            except Exception:
+                # Rollback determinístico do estado em memória em caso de falha na recuperação.
+                self._tombstones = prev_tombstones
+                self._retracted_targets = prev_retracted
+                self._pii_envelopes = prev_pii
+                self._subject_keys = prev_keys
+                self._shredded_subjects = prev_shredded
+                self._used_replay_tokens = prev_tokens
+                self._last_anchor = prev_anchor
+                self._last_self_reference = prev_self_ref
+                self._wal_seq = prev_wal_seq
+                self._last_wal_frame_hash = prev_wal_hash
+                raise
 
     def issue_continuity_replay_token(
         self,
@@ -2818,8 +3223,9 @@ class EpisodicMemoryWormGraphAdapter:
         target_session_id: str,
         now_unix: int,
         ttl_secs: int = 300,
+        self_reference: SelfReferenceEnvelope | None = None,
     ) -> ContinuityReplayToken:
-        """Emite `ContinuityReplayToken` autenticado para continuidade entre sessões (`M5`)."""
+        """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`)."""
         if self._last_anchor is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_COMMITTED_SNAPSHOT")
         target_clean = str(target_session_id).strip()
@@ -2829,6 +3235,44 @@ class EpisodicMemoryWormGraphAdapter:
             raise PersistenceContinuityError("FAIL_CLOSED:INVALID_TOKEN_TTL_OR_TIME")
 
         anchor = self._last_anchor
+        serialized_self_ref: dict[str, Any] | None = None
+        if self_reference is not None:
+            validated_env = deserialize_self_reference_envelope(
+                self_reference,
+                max_depth=self._max_self_reference_depth,
+                max_state_depth=self._max_state_depth,
+            )
+            serialized_self_ref = serialize_self_reference_envelope(
+                validated_env,
+                max_depth=self._max_self_reference_depth,
+            )
+        elif anchor.self_reference is not None:
+            (
+                _max_ref_depth,
+                envelope_cls,
+                _ref_err,
+                _max_state_depth,
+                _cyclic_err,
+                _depth_err,
+                _recursion_err,
+                _thaw_value,
+                _outcome_cls,
+            ) = _load_self_reference_primitives()
+            prev_env = deserialize_self_reference_envelope(
+                anchor.self_reference,
+                max_depth=self._max_self_reference_depth,
+                max_state_depth=self._max_state_depth,
+            )
+            advanced_env = envelope_cls(
+                recursion_depth=prev_env.recursion_depth + 1,
+                lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
+                non_predatory_verdict=prev_env.non_predatory_verdict,
+            )
+            serialized_self_ref = serialize_self_reference_envelope(
+                advanced_env,
+                max_depth=self._max_self_reference_depth,
+            )
+
         token_fields: dict[str, Any] = {
             "token_id": f"crt-{secrets.token_hex(16)}",
             "source_session_id": self.session_id,
@@ -2842,6 +3286,8 @@ class EpisodicMemoryWormGraphAdapter:
             "issued_at_unix": int(now_unix),
             "expires_at_unix": int(now_unix) + int(ttl_secs),
         }
+        if serialized_self_ref is not None:
+            token_fields["self_reference"] = serialized_self_ref
         token_mac = self._compute_replay_token_mac(token_fields)
         return ContinuityReplayToken(**token_fields, token_mac=token_mac)
 
@@ -2851,8 +3297,9 @@ class EpisodicMemoryWormGraphAdapter:
         *,
         session_id: str,
         now_unix: int,
+        self_reference: SelfReferenceEnvelope | None = None,
     ) -> SnapshotAnchor:
-        """Valida `ContinuityReplayToken` (single-use, TTL, MAC, epochs) e retoma sessão (`M5`)."""
+        """Valida `ContinuityReplayToken` e `SelfReferenceEnvelope` (single-use, TTL, MAC, ciclos) e retoma sessão (`M5`)."""
         expected_mac = self._compute_replay_token_mac(asdict(token))
         if not hmac.compare_digest(token.token_mac, expected_mac):
             raise PersistenceContinuityError("FAIL_CLOSED:REPLAY_TOKEN_MAC_INVALID")
@@ -2865,6 +3312,50 @@ class EpisodicMemoryWormGraphAdapter:
             or int(self.adapter.safety_plane_epoch) != token.safety_plane_epoch
         ):
             raise PersistenceContinuityError("FAIL_CLOSED:REPLAY_TOKEN_EPOCH_DRIFT")
+
+        token_env: SelfReferenceEnvelope | None = None
+        if token.self_reference is not None:
+            token_env = deserialize_self_reference_envelope(
+                token.self_reference,
+                max_depth=self._max_self_reference_depth,
+                max_state_depth=self._max_state_depth,
+            )
+
+        caller_env: SelfReferenceEnvelope | None = None
+        if self_reference is not None:
+            caller_env = deserialize_self_reference_envelope(
+                self_reference,
+                max_depth=self._max_self_reference_depth,
+                max_state_depth=self._max_state_depth,
+            )
+
+        if token_env is not None and caller_env is not None:
+            if caller_env.recursion_depth < token_env.recursion_depth:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION:"
+                    f"caller={caller_env.recursion_depth}<token={token_env.recursion_depth}"
+                )
+            shared_overlap = set(token_env.lineage_hashes) & set(caller_env.lineage_hashes)
+            if (
+                shared_overlap
+                and caller_env.lineage_hashes[: len(token_env.lineage_hashes)]
+                != token_env.lineage_hashes
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:lineage_divergence_or_cycle"
+                )
+
+        effective_env = caller_env if caller_env is not None else token_env
+        if effective_env is not None and self._last_self_reference is not None:
+            prior_lineage = self._last_self_reference.lineage_hashes
+            if (
+                token.anchor_hash in prior_lineage
+                or effective_env.lineage_hashes[-1] in prior_lineage
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"anchor_or_lineage_already_visited:{token.anchor_hash}"
+                )
 
         recovered = self.recover_from_crash()
         if recovered is None:
@@ -2884,6 +3375,8 @@ class EpisodicMemoryWormGraphAdapter:
         self._used_replay_tokens.add(token.token_id)
         self._persist_replayed_tokens()
         self.session_id = str(session_id)
+        if effective_env is not None:
+            self._last_self_reference = effective_env
         return recovered
 
     def store_subject_pii_payload(
@@ -2898,6 +3391,13 @@ class EpisodicMemoryWormGraphAdapter:
         key_hash = _normalize_hex32(receipt_hash)
         if int(timestamp_unix) <= 0:
             raise PersistenceContinuityError("FAIL_CLOSED:INVALID_TIMESTAMP")
+        safe_payload = validate_state_recursion_guard(
+            pii_payload,
+            max_depth=self._max_state_depth,
+            context="pii_payload",
+        )
+        if not isinstance(safe_payload, Mapping):
+            raise PersistenceContinuityError("FAIL_CLOSED:INVALID_PII_PAYLOAD:expected_mapping")
         if key_hash not in self.leaf_hashes():
             raise PersistenceContinuityError(f"FAIL_CLOSED:TARGET_NOT_FOUND:{key_hash}")
         subject_id_hash = self._hash_subject_id(subject_id)
@@ -2913,7 +3413,7 @@ class EpisodicMemoryWormGraphAdapter:
 
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
         nonce = secrets.token_bytes(12)
-        plaintext = json.dumps(dict(pii_payload), sort_keys=True, separators=(",", ":")).encode(
+        plaintext = json.dumps(dict(safe_payload), sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
         aad = f"{key_hash}|{subject_id_hash}".encode()
@@ -3130,10 +3630,6 @@ class EpisodicMemoryWormGraphAdapter:
 # =============================================================================
 
 
-class AsmStateError(ValueError):
-    """Falha fechada em transições de working memory ASM (NaN, deleção destrutiva ou contrato inválido)."""
-
-
 class AsmLifecycleState(str, Enum):
     """Estados explícitos do ciclo de vida de um slot de working memory ASM (`ASM-G1`)."""
 
@@ -3309,6 +3805,90 @@ class AsmPolicyProtocol(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class WorkingMemorySnapshot:
+    """Contrato imutável de snapshot/handoff cross-instância da working memory ASM.
+
+    Vincula o estado serializado dos slots/atos ao contrato `SelfReferenceEnvelope`
+    de `arkhe_runtime.metacognition`, permitindo validação fail-closed contra
+    profundidade excessiva (`> MAX_STATE_DEPTH`), ciclos e envelopes corrompidos.
+    """
+
+    instance_id: str
+    snapshot_digest: str
+    max_active_slots: int
+    uncertainty_retention_threshold: float
+    backprop_decay: float
+    act_seq: int
+    cycle_seq: int
+    insertion_order: tuple[str, ...]
+    slots: tuple[dict[str, Any], ...]
+    candidate_acts: tuple[dict[str, Any], ...]
+    self_reference: SelfReferenceEnvelope
+    metadata: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION
+
+    def to_dict(
+        self,
+        *,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> dict[str, Any]:
+        """Serializa snapshot validado em dicionário JSON-safe canônico."""
+        safe_metadata = validate_state_recursion_guard(
+            self.metadata,
+            max_depth=max_state_depth,
+            context="working_memory_snapshot_metadata",
+        )
+        return {
+            "schema_version": self.schema_version,
+            "instance_id": self.instance_id,
+            "snapshot_digest": self.snapshot_digest,
+            "max_active_slots": int(self.max_active_slots),
+            "uncertainty_retention_threshold": float(self.uncertainty_retention_threshold),
+            "backprop_decay": float(self.backprop_decay),
+            "act_seq": int(self.act_seq),
+            "cycle_seq": int(self.cycle_seq),
+            "insertion_order": list(self.insertion_order),
+            "slots": [dict(item) for item in self.slots],
+            "candidate_acts": [dict(item) for item in self.candidate_acts],
+            "self_reference": serialize_self_reference_envelope(
+                self.self_reference,
+                max_depth=max_self_reference_depth,
+            ),
+            "metadata": dict(safe_metadata) if isinstance(safe_metadata, Mapping) else {},
+        }
+
+
+@runtime_checkable
+class CrossInstanceContinuityProtocol(Protocol):
+    """Protocolo de persistência e handoff cross-instância sob `SelfReferenceEnvelope`."""
+
+    def export_snapshot(
+        self,
+        *,
+        instance_id: str,
+        self_reference: SelfReferenceEnvelope | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`."""
+        ...
+
+    def restore_snapshot(
+        self,
+        snapshot: WorkingMemorySnapshot | Mapping[str, Any],
+        *,
+        target_instance_id: str,
+        expected_lineage_prefix: Sequence[str] = (),
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
+        ...
+
+
 # =============================================================================
 # Autonomous State Management (ASM) — Implementação WorkingMemoryAsmEngine
 # =============================================================================
@@ -3328,6 +3908,8 @@ class WorkingMemoryAsmEngine:
         max_active_slots: int = 8,
         uncertainty_retention_threshold: float = 0.55,
         backprop_decay: float = 0.5,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
     ) -> None:
         if isinstance(max_active_slots, bool) or int(max_active_slots) < 1:
             raise AsmStateError("FAIL_CLOSED:ASM_INVALID_MAX_ACTIVE_SLOTS")
@@ -3340,24 +3922,612 @@ class WorkingMemoryAsmEngine:
             backprop_decay,
             field_name="backprop_decay",
         )
+        self._max_state_depth = max_state_depth
+        self._max_self_reference_depth = max_self_reference_depth
         self._slots: dict[str, AsmSlot] = {}
         self._insertion_order: list[str] = []
         self._candidate_acts: list[AsmCandidateAct] = []
         self._act_seq: int = 0
         self._cycle_seq: int = 0
+        self._last_self_reference: SelfReferenceEnvelope | None = None
 
     def _clone(self) -> WorkingMemoryAsmEngine:
         cloned = WorkingMemoryAsmEngine(
             max_active_slots=self.max_active_slots,
             uncertainty_retention_threshold=self.uncertainty_retention_threshold,
             backprop_decay=self.backprop_decay,
+            max_state_depth=self._max_state_depth,
+            max_self_reference_depth=self._max_self_reference_depth,
         )
         cloned._slots = dict(self._slots)
         cloned._insertion_order = list(self._insertion_order)
         cloned._candidate_acts = list(self._candidate_acts)
         cloned._act_seq = self._act_seq
         cloned._cycle_seq = self._cycle_seq
+        cloned._last_self_reference = self._last_self_reference
         return cloned
+
+    @staticmethod
+    def _validate_causal_graph(
+        slots: Mapping[str, AsmSlot],
+        *,
+        max_depth: int,
+    ) -> None:
+        """Bloqueia ciclos ou cadeias causais acima de `MAX_STATE_DEPTH` em slots ASM."""
+        visiting: set[str] = set()
+        memo_depth: dict[str, int] = {}
+
+        def _visit(slot_id: str) -> int:
+            if slot_id in memo_depth:
+                return memo_depth[slot_id]
+            if slot_id in visiting:
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_CAUSAL_CYCLE:{slot_id}"
+                )
+            slot = slots.get(slot_id)
+            if slot is None:
+                return 0
+            visiting.add(slot_id)
+            try:
+                depth = 0
+                for parent_id in slot.causal_parents:
+                    if parent_id == slot_id:
+                        raise SelfReferenceContinuityError(
+                            f"FAIL_CLOSED:SELF_REFERENCE_CAUSAL_CYCLE:{slot_id}"
+                        )
+                    parent_depth = _visit(parent_id) + 1
+                    if parent_depth > max_depth:
+                        raise SelfReferenceContinuityError(
+                            "FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:"
+                            f"causal_parents:depth={parent_depth}>max_depth={max_depth}"
+                        )
+                    if parent_depth > depth:
+                        depth = parent_depth
+                memo_depth[slot_id] = depth
+                return depth
+            finally:
+                visiting.discard(slot_id)
+
+        for sid in slots:
+            _visit(sid)
+
+    @staticmethod
+    def _serialize_slot(slot: AsmSlot) -> dict[str, Any]:
+        return {
+            "slot_id": slot.slot_id,
+            "content": slot.content,
+            "relevance": float(slot.relevance),
+            "uncertainty": float(slot.uncertainty),
+            "state": slot.state.value,
+            "step_index": int(slot.step_index),
+            "provenance_hash": slot.provenance_hash,
+            "causal_parents": list(slot.causal_parents),
+            "source_slot_ids": list(slot.source_slot_ids),
+            "retired_reason": slot.retired_reason,
+            "tainted": bool(slot.tainted),
+        }
+
+    @staticmethod
+    def _deserialize_slot(raw: Mapping[str, Any]) -> AsmSlot:
+        try:
+            return AsmSlot(
+                slot_id=str(raw["slot_id"]),
+                content=str(raw["content"]),
+                relevance=float(raw["relevance"]),
+                uncertainty=float(raw["uncertainty"]),
+                state=AsmLifecycleState(str(raw["state"])),
+                step_index=int(raw["step_index"]),
+                provenance_hash=str(raw["provenance_hash"]),
+                causal_parents=tuple(str(p) for p in (raw.get("causal_parents") or ())),
+                source_slot_ids=tuple(str(s) for s in (raw.get("source_slot_ids") or ())),
+                retired_reason=(
+                    None if raw.get("retired_reason") is None else str(raw["retired_reason"])
+                ),
+                tainted=bool(raw.get("tainted", False)),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SelfReferenceContinuityError(
+                f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SLOT:{exc}"
+            ) from exc
+
+    @staticmethod
+    def _serialize_candidate_act(act: AsmCandidateAct) -> dict[str, Any]:
+        return {
+            "act_id": act.act_id,
+            "transition": act.transition.value,
+            "target_slot_ids": list(act.target_slot_ids),
+            "resulting_slot_id": act.resulting_slot_id,
+            "from_states": [st.value for st in act.from_states],
+            "to_state": act.to_state.value,
+            "reason": act.reason,
+            "relevance": float(act.relevance),
+            "uncertainty": float(act.uncertainty),
+            "provenance_hash": act.provenance_hash,
+            "receipt_hash": act.receipt_hash,
+            "non_destructive": bool(act.non_destructive),
+        }
+
+    @staticmethod
+    def _deserialize_candidate_act(raw: Mapping[str, Any]) -> AsmCandidateAct:
+        try:
+            return AsmCandidateAct(
+                act_id=str(raw["act_id"]),
+                transition=AsmTransitionKind(str(raw["transition"])),
+                target_slot_ids=tuple(str(sid) for sid in (raw.get("target_slot_ids") or ())),
+                resulting_slot_id=(
+                    None if raw.get("resulting_slot_id") is None else str(raw["resulting_slot_id"])
+                ),
+                from_states=tuple(
+                    AsmLifecycleState(str(st)) for st in (raw.get("from_states") or ())
+                ),
+                to_state=AsmLifecycleState(str(raw["to_state"])),
+                reason=str(raw["reason"]),
+                relevance=float(raw["relevance"]),
+                uncertainty=float(raw["uncertainty"]),
+                provenance_hash=str(raw["provenance_hash"]),
+                receipt_hash=str(raw["receipt_hash"]),
+                non_destructive=bool(raw.get("non_destructive", True)),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SelfReferenceContinuityError(
+                f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_CANDIDATE_ACT:{exc}"
+            ) from exc
+
+    @staticmethod
+    def _compute_snapshot_digest(
+        *,
+        schema_version: str,
+        instance_id: str,
+        max_active_slots: int,
+        uncertainty_retention_threshold: float,
+        backprop_decay: float,
+        act_seq: int,
+        cycle_seq: int,
+        insertion_order: Sequence[str],
+        slots: Sequence[Mapping[str, Any]],
+        candidate_acts: Sequence[Mapping[str, Any]],
+        self_reference_serialized: Mapping[str, Any],
+        metadata: Mapping[str, Any],
+    ) -> str:
+        return "0x" + _canonical_sha256(
+            {
+                "schema_version": schema_version,
+                "instance_id": instance_id,
+                "max_active_slots": int(max_active_slots),
+                "uncertainty_retention_threshold": round(float(uncertainty_retention_threshold), 6),
+                "backprop_decay": round(float(backprop_decay), 6),
+                "act_seq": int(act_seq),
+                "cycle_seq": int(cycle_seq),
+                "insertion_order": list(insertion_order),
+                "slots": list(slots),
+                "candidate_acts": list(candidate_acts),
+                "self_reference": dict(self_reference_serialized),
+                "metadata": dict(metadata),
+            }
+        )
+
+    def export_snapshot(
+        self,
+        *,
+        instance_id: str,
+        self_reference: SelfReferenceEnvelope | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`."""
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise SelfReferenceContinuityError(
+                "FAIL_CLOSED:SELF_REFERENCE_INVALID_INSTANCE_ID:empty"
+            )
+        clean_instance = instance_id.strip()
+
+        (
+            default_max_ref_depth,
+            envelope_cls,
+            _ref_err,
+            default_max_state_depth,
+            _cyclic_err,
+            _depth_err,
+            _recursion_err,
+            _thaw_value,
+            outcome_cls,
+        ) = _load_self_reference_primitives()
+
+        eff_state_depth = (
+            default_max_state_depth
+            if max_state_depth is None and self._max_state_depth is None
+            else (self._max_state_depth if max_state_depth is None else max_state_depth)
+        )
+        eff_ref_depth = (
+            default_max_ref_depth
+            if max_self_reference_depth is None and self._max_self_reference_depth is None
+            else (
+                self._max_self_reference_depth
+                if max_self_reference_depth is None
+                else max_self_reference_depth
+            )
+        )
+        if (
+            isinstance(eff_state_depth, bool)
+            or not isinstance(eff_state_depth, int)
+            or eff_state_depth < 0
+        ):
+            raise SelfReferenceContinuityError(
+                f"FAIL_CLOSED:SELF_REFERENCE_INVALID_MAX_STATE_DEPTH:{eff_state_depth!r}"
+            )
+
+        self._validate_causal_graph(self._slots, max_depth=eff_state_depth)
+
+        safe_metadata: dict[str, Any] = {}
+        if metadata is not None:
+            if not isinstance(metadata, Mapping):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_METADATA:expected_mapping"
+                )
+            thawed_meta = validate_state_recursion_guard(
+                metadata,
+                max_depth=eff_state_depth,
+                context="working_memory_metadata",
+            )
+            safe_metadata = dict(thawed_meta)
+
+        serialized_slots = tuple(
+            self._serialize_slot(self._slots[sid]) for sid in self._insertion_order
+        )
+        serialized_acts = tuple(self._serialize_candidate_act(act) for act in self._candidate_acts)
+        state_fingerprint = "0x" + _canonical_sha256(
+            {
+                "instance_id": clean_instance,
+                "insertion_order": list(self._insertion_order),
+                "slots": list(serialized_slots),
+                "candidate_acts": list(serialized_acts),
+                "metadata": safe_metadata,
+            }
+        )
+        lineage_entry = f"{clean_instance}:{state_fingerprint}"
+
+        if self_reference is not None:
+            validated_env = deserialize_self_reference_envelope(
+                self_reference,
+                max_depth=eff_ref_depth,
+                max_state_depth=eff_state_depth,
+            )
+        elif self._last_self_reference is not None:
+            prev_env = self._last_self_reference
+            candidate_env = envelope_cls(
+                recursion_depth=prev_env.recursion_depth + 1,
+                lineage_hashes=(*prev_env.lineage_hashes, lineage_entry),
+                non_predatory_verdict=prev_env.non_predatory_verdict,
+            )
+            validated_env = deserialize_self_reference_envelope(
+                candidate_env,
+                max_depth=eff_ref_depth,
+                max_state_depth=eff_state_depth,
+            )
+        else:
+            root_env = envelope_cls(
+                recursion_depth=0,
+                lineage_hashes=(lineage_entry,),
+                non_predatory_verdict=outcome_cls.PASS,
+            )
+            validated_env = deserialize_self_reference_envelope(
+                root_env,
+                max_depth=eff_ref_depth,
+                max_state_depth=eff_state_depth,
+            )
+
+        serialized_env = serialize_self_reference_envelope(
+            validated_env,
+            max_depth=eff_ref_depth,
+        )
+        snapshot_digest = self._compute_snapshot_digest(
+            schema_version=WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
+            instance_id=clean_instance,
+            max_active_slots=self.max_active_slots,
+            uncertainty_retention_threshold=self.uncertainty_retention_threshold,
+            backprop_decay=self.backprop_decay,
+            act_seq=self._act_seq,
+            cycle_seq=self._cycle_seq,
+            insertion_order=self._insertion_order,
+            slots=serialized_slots,
+            candidate_acts=serialized_acts,
+            self_reference_serialized=serialized_env,
+            metadata=safe_metadata,
+        )
+        self._last_self_reference = validated_env
+        return WorkingMemorySnapshot(
+            instance_id=clean_instance,
+            snapshot_digest=snapshot_digest,
+            max_active_slots=self.max_active_slots,
+            uncertainty_retention_threshold=self.uncertainty_retention_threshold,
+            backprop_decay=self.backprop_decay,
+            act_seq=self._act_seq,
+            cycle_seq=self._cycle_seq,
+            insertion_order=tuple(self._insertion_order),
+            slots=serialized_slots,
+            candidate_acts=serialized_acts,
+            self_reference=validated_env,
+            metadata=safe_metadata,
+            schema_version=WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
+        )
+
+    def restore_snapshot(
+        self,
+        snapshot: WorkingMemorySnapshot | Mapping[str, Any],
+        *,
+        target_instance_id: str,
+        expected_lineage_prefix: Sequence[str] = (),
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
+        backup = self._clone()
+        try:
+            if not isinstance(target_instance_id, str) or not target_instance_id.strip():
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_INSTANCE_ID:empty"
+                )
+            clean_target = target_instance_id.strip()
+
+            (
+                default_max_ref_depth,
+                _envelope_cls,
+                _ref_err,
+                default_max_state_depth,
+                _cyclic_err,
+                _depth_err,
+                _recursion_err,
+                _thaw_value,
+                _outcome_cls,
+            ) = _load_self_reference_primitives()
+
+            eff_state_depth = (
+                default_max_state_depth
+                if max_state_depth is None and self._max_state_depth is None
+                else (self._max_state_depth if max_state_depth is None else max_state_depth)
+            )
+            eff_ref_depth = (
+                default_max_ref_depth
+                if max_self_reference_depth is None and self._max_self_reference_depth is None
+                else (
+                    self._max_self_reference_depth
+                    if max_self_reference_depth is None
+                    else max_self_reference_depth
+                )
+            )
+            if (
+                isinstance(eff_state_depth, bool)
+                or not isinstance(eff_state_depth, int)
+                or eff_state_depth < 0
+            ):
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_INVALID_MAX_STATE_DEPTH:{eff_state_depth!r}"
+                )
+
+            if isinstance(snapshot, WorkingMemorySnapshot):
+                raw_schema = snapshot.schema_version
+                source_instance = snapshot.instance_id
+                claimed_digest = snapshot.snapshot_digest
+                raw_max_active = snapshot.max_active_slots
+                raw_unc_thresh = snapshot.uncertainty_retention_threshold
+                raw_decay = snapshot.backprop_decay
+                raw_act_seq = snapshot.act_seq
+                raw_cycle_seq = snapshot.cycle_seq
+                raw_order = validate_state_recursion_guard(
+                    snapshot.insertion_order,
+                    max_depth=eff_state_depth,
+                    context="working_memory_insertion_order",
+                )
+                raw_slots = validate_state_recursion_guard(
+                    snapshot.slots,
+                    max_depth=eff_state_depth,
+                    context="working_memory_slots",
+                )
+                raw_acts = validate_state_recursion_guard(
+                    snapshot.candidate_acts,
+                    max_depth=eff_state_depth,
+                    context="working_memory_candidate_acts",
+                )
+                raw_meta = validate_state_recursion_guard(
+                    snapshot.metadata,
+                    max_depth=eff_state_depth,
+                    context="working_memory_metadata",
+                )
+                validated_env = deserialize_self_reference_envelope(
+                    snapshot.self_reference,
+                    max_depth=eff_ref_depth,
+                    max_state_depth=eff_state_depth,
+                )
+            elif isinstance(snapshot, Mapping):
+                safe_raw = validate_state_recursion_guard(
+                    snapshot,
+                    max_depth=eff_state_depth,
+                    context="working_memory_snapshot",
+                )
+                try:
+                    raw_schema = str(safe_raw["schema_version"])
+                    source_instance = str(safe_raw["instance_id"])
+                    claimed_digest = str(safe_raw["snapshot_digest"])
+                    raw_max_active = safe_raw["max_active_slots"]
+                    raw_unc_thresh = safe_raw["uncertainty_retention_threshold"]
+                    raw_decay = safe_raw["backprop_decay"]
+                    raw_act_seq = safe_raw["act_seq"]
+                    raw_cycle_seq = safe_raw["cycle_seq"]
+                    raw_order = safe_raw["insertion_order"]
+                    raw_slots = safe_raw["slots"]
+                    raw_acts = safe_raw["candidate_acts"]
+                    raw_meta = safe_raw.get("metadata", {})
+                    raw_self_ref = safe_raw["self_reference"]
+                except KeyError as exc:
+                    raise SelfReferenceContinuityError(
+                        f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:missing_key={exc}"
+                    ) from exc
+                validated_env = deserialize_self_reference_envelope(
+                    raw_self_ref,
+                    max_depth=eff_ref_depth,
+                    max_state_depth=eff_state_depth,
+                )
+            else:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:"
+                    f"esperado WorkingMemorySnapshot ou Mapping, obtido {type(snapshot).__name__}"
+                )
+
+            if raw_schema != WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION:
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_UNSUPPORTED_SCHEMA:{raw_schema!r}"
+                )
+            if not isinstance(source_instance, str) or not source_instance.strip():
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_INSTANCE_ID:source_empty"
+                )
+            if not isinstance(raw_meta, Mapping):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_METADATA:expected_mapping"
+                )
+            if not isinstance(raw_order, (list, tuple)) or not isinstance(raw_slots, (list, tuple)):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:invalid_slot_collection"
+                )
+            if not isinstance(raw_acts, (list, tuple)):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:invalid_acts_collection"
+                )
+
+            # Verifica prefixo de linhagem esperado (quando fornecido) e bloqueia ciclos cross-instância.
+            if expected_lineage_prefix:
+                prefix_tuple = tuple(str(item) for item in expected_lineage_prefix)
+                if validated_env.lineage_hashes[: len(prefix_tuple)] != prefix_tuple:
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_PREFIX_MISMATCH"
+                    )
+
+            if self._last_self_reference is not None:
+                prior_lineage = set(self._last_self_reference.lineage_hashes)
+                if (
+                    validated_env.lineage_hashes
+                    and validated_env.lineage_hashes[-1] in prior_lineage
+                ):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                        f"target={clean_target}:reentered_lineage={validated_env.lineage_hashes[-1]}"
+                    )
+                if any(
+                    entry.startswith(f"{clean_target}:") for entry in validated_env.lineage_hashes
+                ):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                        f"instance_already_in_lineage:{clean_target}"
+                    )
+
+            serialized_env = serialize_self_reference_envelope(
+                validated_env,
+                max_depth=eff_ref_depth,
+            )
+            expected_digest = self._compute_snapshot_digest(
+                schema_version=raw_schema,
+                instance_id=source_instance.strip(),
+                max_active_slots=int(raw_max_active),
+                uncertainty_retention_threshold=float(raw_unc_thresh),
+                backprop_decay=float(raw_decay),
+                act_seq=int(raw_act_seq),
+                cycle_seq=int(raw_cycle_seq),
+                insertion_order=[str(sid) for sid in raw_order],
+                slots=raw_slots,
+                candidate_acts=raw_acts,
+                self_reference_serialized=serialized_env,
+                metadata=raw_meta,
+            )
+            if not isinstance(claimed_digest, str) or not hmac.compare_digest(
+                claimed_digest, expected_digest
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_SNAPSHOT_DIGEST_MISMATCH"
+                )
+
+            if isinstance(raw_max_active, bool) or int(raw_max_active) < 1:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:invalid_max_active_slots"
+                )
+            valid_unc = _validate_unit_float(
+                raw_unc_thresh,
+                field_name="uncertainty_retention_threshold",
+            )
+            valid_decay = _validate_unit_float(
+                raw_decay,
+                field_name="backprop_decay",
+            )
+
+            restored_slots: dict[str, AsmSlot] = {}
+            for item in raw_slots:
+                if not isinstance(item, Mapping):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SLOT:expected_mapping"
+                    )
+                slot = self._deserialize_slot(item)
+                if slot.slot_id in restored_slots:
+                    raise SelfReferenceContinuityError(
+                        f"FAIL_CLOSED:SELF_REFERENCE_DUPLICATE_SLOT:{slot.slot_id}"
+                    )
+                restored_slots[slot.slot_id] = slot
+
+            restored_order = [str(sid) for sid in raw_order]
+            if len(restored_order) != len(restored_slots) or set(restored_order) != set(
+                restored_slots
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:insertion_order_mismatch"
+                )
+
+            self._validate_causal_graph(restored_slots, max_depth=eff_state_depth)
+
+            restored_acts: list[AsmCandidateAct] = []
+            for item in raw_acts:
+                if not isinstance(item, Mapping):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_CANDIDATE_ACT:expected_mapping"
+                    )
+                restored_acts.append(self._deserialize_candidate_act(item))
+
+            # Commit atômico no motor vivo somente após 100% das validações fail-closed.
+            self.max_active_slots = int(raw_max_active)
+            self.uncertainty_retention_threshold = valid_unc
+            self.backprop_decay = valid_decay
+            self._slots = restored_slots
+            self._insertion_order = restored_order
+            self._candidate_acts = restored_acts
+            self._act_seq = int(raw_act_seq)
+            self._cycle_seq = int(raw_cycle_seq)
+            self._last_self_reference = validated_env
+
+            return WorkingMemorySnapshot(
+                instance_id=source_instance.strip(),
+                snapshot_digest=expected_digest,
+                max_active_slots=self.max_active_slots,
+                uncertainty_retention_threshold=self.uncertainty_retention_threshold,
+                backprop_decay=self.backprop_decay,
+                act_seq=self._act_seq,
+                cycle_seq=self._cycle_seq,
+                insertion_order=tuple(self._insertion_order),
+                slots=tuple(dict(item) for item in raw_slots),
+                candidate_acts=tuple(dict(item) for item in raw_acts),
+                self_reference=validated_env,
+                metadata=dict(raw_meta),
+                schema_version=raw_schema,
+            )
+        except Exception:
+            # Rollback determinístico: restaura o estado vivo anterior sem mutação parcial.
+            self.max_active_slots = backup.max_active_slots
+            self.uncertainty_retention_threshold = backup.uncertainty_retention_threshold
+            self.backprop_decay = backup.backprop_decay
+            self._slots = backup._slots
+            self._insertion_order = backup._insertion_order
+            self._candidate_acts = backup._candidate_acts
+            self._act_seq = backup._act_seq
+            self._cycle_seq = backup._cycle_seq
+            self._last_self_reference = backup._last_self_reference
+            raise
 
     @staticmethod
     def _is_active_state(state: AsmLifecycleState) -> bool:
@@ -3724,6 +4894,12 @@ class WorkingMemoryAsmEngine:
         mutate: bool = False,
     ) -> AsmEvaluationResult:
         engine = self if mutate else self._clone()
+        if isinstance(telemetry, Mapping):
+            validate_state_recursion_guard(
+                telemetry,
+                max_depth=self._max_state_depth,
+                context="asm_telemetry",
+            )
         engine._cycle_seq += 1
         slot_id = f"wm:{anchor}:step-{int(step_index)}:seq-{engine._cycle_seq:04d}"
 

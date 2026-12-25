@@ -750,3 +750,239 @@ def test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume(
     assert all(ep["wal_restored"] is True for ep in out_2["new_epochs"])
     assert out_2["state_digest"] != out_1["state_digest"]
     assert out_2["new_epochs"][-1]["score_bps"] > out_1["new_epochs"][0]["score_bps"]
+
+
+def test_longitudinal_soak_digests_enforce_f01_nfc_jcs_fail_closed(tmp_path: Path) -> None:
+    """Guardrail F0.1: exige equivalência NFC/NFD e rejeição fail-closed em `longitudinal_soak.py`."""
+    from arkhe_runtime.experiment_contract import ExperimentContractError
+    from arkhe_runtime.longitudinal_soak import LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME
+
+    assert LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME == "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
+
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    envelope = LongitudinalSoakEnvelope(
+        min_epochs=2,
+        min_learning_gain_bps=100,
+        max_epoch_regression_bps=0,
+        max_forgetting_tolerance=0.05,
+        max_total_tokens=100_000,
+        max_tokens_per_epoch=50_000,
+        max_total_flops=1e12,
+        max_cost_scaling_ratio_e6=950_000,
+    )
+
+    nfc_label = "época-caf\u00e9"
+    nfd_label = "e\u0301poca-cafe\u0301"
+    assert nfc_label != nfd_label
+
+    # 1. Equivalência NFC/NFD em LongitudinalSoakContract.contract_digest (e heldout_suite_digest).
+    contract_nfc = LongitudinalSoakContract(
+        contract_id=f"soak-{nfc_label}",
+        envelope=envelope,
+        manifest=manifest,
+        domains=(
+            SoakDomainTask(
+                epoch_index=0,
+                domain_id=f"dom-0-{nfc_label}",
+                seed=SEEDS[0],
+                heldout_probes=({"input": [1.0, 0.0], "label": nfc_label},),
+            ),
+            SoakDomainTask(
+                epoch_index=1,
+                domain_id=f"dom-1-{nfc_label}",
+                seed=SEEDS[1],
+                heldout_probes=({"input": [0.0, 1.0], "label": nfc_label},),
+            ),
+        ),
+    )
+    contract_nfd = LongitudinalSoakContract(
+        contract_id=f"soak-{nfd_label}",
+        envelope=envelope,
+        manifest=manifest,
+        domains=(
+            SoakDomainTask(
+                epoch_index=0,
+                domain_id=f"dom-0-{nfd_label}",
+                seed=SEEDS[0],
+                heldout_probes=({"input": [1.0, 0.0], "label": nfd_label},),
+            ),
+            SoakDomainTask(
+                epoch_index=1,
+                domain_id=f"dom-1-{nfd_label}",
+                seed=SEEDS[1],
+                heldout_probes=({"input": [0.0, 1.0], "label": nfd_label},),
+            ),
+        ),
+    )
+    assert contract_nfc.contract_digest() == contract_nfd.contract_digest()
+
+    # 2. Rejeição fail-closed de NaN/Infinity e colisão de chaves pós-NFC em contract_digest.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_contract = LongitudinalSoakContract(
+            contract_id="soak-non-finite",
+            envelope=envelope,
+            manifest=manifest,
+            domains=(
+                SoakDomainTask(
+                    epoch_index=0,
+                    domain_id="dom-0",
+                    seed=SEEDS[0],
+                    heldout_probes=({"input": [bad_val, 0.0]},),
+                ),
+                SoakDomainTask(
+                    epoch_index=1,
+                    domain_id="dom-1",
+                    seed=SEEDS[1],
+                    heldout_probes=({"input": [0.0, 1.0]},),
+                ),
+            ),
+        )
+        with pytest.raises(ExperimentContractError) as exc_contract_nf:
+            bad_contract.contract_digest()
+        assert exc_contract_nf.value.reason == "invalid_jcs_non_finite_number"
+
+    colliding_contract = LongitudinalSoakContract(
+        contract_id="soak-nfc-collision",
+        envelope=envelope,
+        manifest=manifest,
+        domains=(
+            SoakDomainTask(
+                epoch_index=0,
+                domain_id="dom-0",
+                seed=SEEDS[0],
+                heldout_probes=({"input": [1.0], nfc_label: 1, nfd_label: 2},),
+            ),
+            SoakDomainTask(
+                epoch_index=1,
+                domain_id="dom-1",
+                seed=SEEDS[1],
+                heldout_probes=({"input": [0.0]},),
+            ),
+        ),
+    )
+    with pytest.raises(ExperimentContractError) as exc_contract_col:
+        colliding_contract.contract_digest()
+    assert exc_contract_col.value.reason == "jcs_nfc_key_collision"
+
+    # 3. Equivalência NFC/NFD e rejeição fail-closed de não-finito em LongitudinalSoakReport.report_digest.
+    digest_hex = contract_nfc.contract_digest()
+    report_nfc = LongitudinalSoakReport(
+        contract_id=f"soak-{nfc_label}",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        epochs=(),
+        learning_gain_bps=200,
+        max_forgetting_estimate_e6=0,
+        total_tokens=1_000,
+        total_estimated_flops=1e6,
+        cost_scaling_ratio_e6=500_000,
+        continuous_epochs_completed=0,
+        h1_continuity_passed=False,
+        h2_learning_curve_passed=False,
+        h3_cost_envelope_passed=False,
+        h4_retention_passed=False,
+        passed=False,
+        failure_reasons=(nfc_label,),
+        epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+        gate_status=COMPUTE_GATE_HOLD,
+        global_agi_validated=False,
+    )
+    report_nfd = LongitudinalSoakReport(
+        contract_id=f"soak-{nfd_label}",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        epochs=(),
+        learning_gain_bps=200,
+        max_forgetting_estimate_e6=0,
+        total_tokens=1_000,
+        total_estimated_flops=1e6,
+        cost_scaling_ratio_e6=500_000,
+        continuous_epochs_completed=0,
+        h1_continuity_passed=False,
+        h2_learning_curve_passed=False,
+        h3_cost_envelope_passed=False,
+        h4_retention_passed=False,
+        passed=False,
+        failure_reasons=(nfd_label,),
+        epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+        gate_status=COMPUTE_GATE_HOLD,
+        global_agi_validated=False,
+    )
+    assert report_nfc.report_digest() == report_nfd.report_digest()
+
+    bad_report = LongitudinalSoakReport(
+        contract_id="soak-nan-report",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        epochs=(),
+        learning_gain_bps=0,
+        max_forgetting_estimate_e6=0,
+        total_tokens=1_000,
+        total_estimated_flops=float("nan"),
+        cost_scaling_ratio_e6=500_000,
+        continuous_epochs_completed=0,
+        h1_continuity_passed=False,
+        h2_learning_curve_passed=False,
+        h3_cost_envelope_passed=False,
+        h4_retention_passed=False,
+        passed=False,
+        failure_reasons=("nan_flops",),
+        epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+        gate_status=COMPUTE_GATE_HOLD,
+        global_agi_validated=False,
+    )
+    with pytest.raises(ExperimentContractError) as exc_rep_nf:
+        bad_report.report_digest()
+    assert exc_rep_nf.value.reason == "invalid_jcs_non_finite_number"
+
+    # 4. Equivalência NFC/NFD e rejeição fail-closed de NaN/colisão NFC/surrogate em SoakManifestState.
+    db_path = str(tmp_path / "f01_soak.sqlite3")
+    state_nfc = SoakManifestState(
+        contract_id=f"soak-{nfc_label}",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        checkpoint_db_path=db_path,
+        last_weights={nfc_label: [1.0, 2.0]},
+    )
+    state_nfd = SoakManifestState(
+        contract_id=f"soak-{nfd_label}",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        checkpoint_db_path=db_path,
+        last_weights={nfd_label: [1.0, 2.0]},
+    )
+    assert state_nfc.compute_state_digest() == state_nfd.compute_state_digest()
+
+    state_nan = SoakManifestState(
+        contract_id="soak-nan-weights",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        checkpoint_db_path=db_path,
+        last_weights={"w": [float("inf")]},
+    )
+    with pytest.raises(ExperimentContractError) as exc_state_nf:
+        state_nan.compute_state_digest()
+    assert exc_state_nf.value.reason == "invalid_jcs_non_finite_number"
+
+    state_col = SoakManifestState(
+        contract_id="soak-col-weights",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        checkpoint_db_path=db_path,
+        last_weights={nfc_label: [1.0], nfd_label: [2.0]},
+    )
+    with pytest.raises(ExperimentContractError) as exc_state_col:
+        state_col.compute_state_digest()
+    assert exc_state_col.value.reason == "jcs_nfc_key_collision"
+
+    state_surrogate = SoakManifestState(
+        contract_id="soak-surrogate-\ud800",
+        contract_digest=digest_hex,
+        manifest_digest=manifest.artifact_digest(),
+        checkpoint_db_path=db_path,
+    )
+    with pytest.raises(ExperimentContractError) as exc_state_surr:
+        state_surrogate.compute_state_digest()
+    assert exc_state_surr.value.reason == "invalid_jcs_utf8_string"

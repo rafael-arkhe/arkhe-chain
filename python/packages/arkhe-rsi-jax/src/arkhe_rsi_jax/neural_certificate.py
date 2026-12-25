@@ -352,7 +352,10 @@ def write_neural_certificate(checkpoint_path: str | Path, cert: Mapping[str, Any
     ckpt = Path(checkpoint_path)
     cert_path = ckpt.with_name(f"{ckpt.stem}_neural_cert.json")
     cert_path.parent.mkdir(parents=True, exist_ok=True)
-    cert_path.write_text(json.dumps(cert, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    cert_path.write_text(
+        json.dumps(cert, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     return cert_path
 
 

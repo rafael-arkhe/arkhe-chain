@@ -21,6 +21,7 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     acal_monitor::AcalMonitorService,
     http_auth::{FencingEpochGuard, JtiReplayCache},
+    http_error::PROBLEM_JSON_CONTENT_TYPE,
     http_routes::instrument_with_metrics,
     policy::RuntimePolicyResolver,
     readiness_barrier::{PostCrashReconciliationBarrier, RuntimeReadinessGate},
@@ -35,7 +36,7 @@ use arkhe_runtime::{
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
 use axum::{
     body::{to_bytes, Body},
-    http::{Request, StatusCode},
+    http::{header, Request, StatusCode},
     routing::get,
     Router,
 };
@@ -281,13 +282,31 @@ async fn emits_structured_breach_event_and_degrades_on_slo_budget_exhaustion() {
     assert_eq!(
         held_resp
             .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(PROBLEM_JSON_CONTENT_TYPE)
+    );
+    assert_eq!(
+        held_resp
+            .headers()
             .get(HEADER_SLO_STATE)
             .and_then(|v| v.to_str().ok()),
         Some(SloEnvelopeState::Hold.as_str())
     );
     let held_body = to_bytes(held_resp.into_body(), 64 * 1024).await.unwrap();
     let held_json: Value = serde_json::from_slice(&held_body).unwrap();
+    assert_eq!(held_json["type"], "urn:arkhe:problem:slo-envelope-hold");
+    assert_eq!(held_json["title"], "Service Unavailable");
+    assert_eq!(held_json["status"], 503);
+    assert_eq!(held_json["code"], "SLO_ENVELOPE_HOLD");
+    assert!(
+        held_json["detail"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty() && d.contains("HOLD")),
+        "detail RFC 9457 deve descrever o bloqueio HOLD, obtido: {held_json}"
+    );
     assert_eq!(held_json["error_code"], "SLO_ENVELOPE_HOLD");
+    assert_eq!(held_json["slo_state"], SloEnvelopeState::Hold.as_str());
 
     // Sondas /healthz e /metrics permanecem acessíveis mesmo em estado Hold.
     let healthz_resp = runtime_app
@@ -667,4 +686,96 @@ async fn readyz_returns_503_when_slo_envelope_enters_hold_and_config_loads_from_
         wired_hold_body["components"][SLO_ENVELOPE_HEALTH_COMPONENT], "unavailable",
         "build_router deve refletir SloEnvelopeState::Hold como unavailable no /readyz"
     );
+}
+
+#[tokio::test]
+async fn slo_envelope_hold_blocks_work_and_keeps_probes_available() {
+    let state = build_test_live_state();
+    let health_registry = Arc::new(
+        HealthRegistry::new("arkhe-runtime")
+            .with_check(SyncHealthCheck::new("evidence_store", || true)),
+    );
+    let readiness_gate = Arc::new(RuntimeReadinessGate::new(
+        health_registry,
+        Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline()),
+    ));
+    let slo_guard = Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig {
+        window_size: 4,
+        min_samples: 2,
+        latency_p99_budget_ms: 5_000.0,
+        latency_p99_hold_ms: 10_000.0,
+        error_rate_budget: 0.20,
+        error_rate_hold: 0.60,
+        enforce_hold_fail_closed: true,
+    }));
+    let runtime_app =
+        build_router_with_readiness_and_slo_guard(state, readiness_gate, Arc::clone(&slo_guard));
+
+    // Força transição para Hold via 2 amostras 5xx consecutivas (taxa 1.0 > 0.60).
+    for _ in 0..2 {
+        let _ = slo_guard.record_sample(1.0, true);
+    }
+    assert_eq!(slo_guard.state(), SloEnvelopeState::Hold);
+
+    // Requisição de trabalho é bloqueada fail-closed em 503 com envelope RFC 9457.
+    let held_resp = runtime_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/acal/snapshot")
+                .header("authorization", format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        held_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(PROBLEM_JSON_CONTENT_TYPE),
+        "bloqueio SLO_ENVELOPE_HOLD deve emitir Content-Type: application/problem+json"
+    );
+    assert_eq!(
+        held_resp
+            .headers()
+            .get(HEADER_SLO_STATE)
+            .and_then(|v| v.to_str().ok()),
+        Some(SloEnvelopeState::Hold.as_str())
+    );
+
+    let held_body = to_bytes(held_resp.into_body(), 64 * 1024).await.unwrap();
+    let held_json: Value = serde_json::from_slice(&held_body).unwrap();
+    assert_eq!(held_json["type"], "urn:arkhe:problem:slo-envelope-hold");
+    assert_eq!(held_json["title"], "Service Unavailable");
+    assert_eq!(held_json["status"], 503);
+    assert_eq!(held_json["code"], "SLO_ENVELOPE_HOLD");
+    assert!(
+        held_json["detail"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty() && d.contains("HOLD")),
+        "detail RFC 9457 ausente ou inesperado: {held_json}"
+    );
+    assert_eq!(held_json["error_code"], "SLO_ENVELOPE_HOLD");
+    assert_eq!(held_json["slo_state"], SloEnvelopeState::Hold.as_str());
+    assert_eq!(held_json["error"], held_json["detail"]);
+    assert_eq!(held_json["message"], held_json["detail"]);
+
+    // Sondas /healthz e /metrics permanecem disponíveis em 200 OK durante Hold.
+    let healthz_resp = runtime_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(healthz_resp.status(), StatusCode::OK);
+    let _metrics_body = scrape_metrics(&runtime_app).await;
 }

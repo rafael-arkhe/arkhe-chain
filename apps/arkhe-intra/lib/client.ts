@@ -1,3 +1,5 @@
+import type { ArkheRecoveryShortcut } from '@arkhe/ui';
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -208,6 +210,26 @@ export function resolveCredentialsTab(param: string | null | undefined): Credent
   if (normalized === 'api-keys') return 'api-keys';
   if (normalized === 'tokens') return 'tokens';
   return 'human';
+}
+
+export type TotpSectionState = 'loading' | 'error' | 'enabled' | 'disabled';
+
+export interface TotpSectionStateInput {
+  isPending: boolean;
+  error?: unknown;
+  enabled?: boolean | null;
+}
+
+export function resolveTotpSectionState({
+  isPending,
+  error,
+  enabled,
+}: TotpSectionStateInput): TotpSectionState {
+  if (isPending) return 'loading';
+  if (error) return 'error';
+  if (enabled === true) return 'enabled';
+  if (enabled === false) return 'disabled';
+  return 'error';
 }
 
 export function buildInviteRegistrationLink(origin: string, token: string): string {
@@ -681,4 +703,157 @@ export async function copyTextToClipboard(
     return { ok: false, error: CLIPBOARD_WRITE_ERROR };
   }
 }
+
+export type AggregatableQueryLike = {
+  isPending: boolean;
+  isFetching: boolean;
+  isError?: boolean;
+  error: unknown;
+  refetch: () => unknown;
+};
+
+export type AggregatedQueryPanelState = {
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  retryDisabled: boolean;
+  onRetry: () => void;
+};
+
+function isQueryInError(query: AggregatableQueryLike): boolean {
+  return Boolean(query.error) || query.isError === true;
+}
+
+function extractQueryErrorMessage(cause: unknown): string | null {
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return null;
+}
+
+export function aggregateQueryPanelStates(
+  queries: ReadonlyArray<AggregatableQueryLike>,
+): AggregatedQueryPanelState {
+  const failedQueries = queries.filter(isQueryInError);
+  const isError = failedQueries.length > 0;
+  const isPending = !isError && queries.some(query => query.isPending);
+
+  let error: unknown = null;
+  if (isError) {
+    const distinctMessages: string[] = [];
+    for (const query of failedQueries) {
+      const message = extractQueryErrorMessage(query.error);
+      if (message && !distinctMessages.includes(message)) {
+        distinctMessages.push(message);
+      }
+    }
+    if (distinctMessages.length > 1) {
+      error = new Error(distinctMessages.join(' · '));
+    } else {
+      error = failedQueries.find(query => query.error != null)?.error ?? null;
+    }
+  }
+
+  const retryDisabled = isError
+    ? failedQueries.some(query => query.isFetching)
+    : queries.some(query => query.isFetching);
+
+  const onRetry = () => {
+    for (const query of failedQueries) {
+      void Promise.resolve(query.refetch()).catch(() => undefined);
+    }
+  };
+
+  return {
+    isPending,
+    isError,
+    error,
+    retryDisabled,
+    onRetry,
+  };
+}
+
+export const INTRA_RECOVERY_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
+  {
+    href: '/',
+    title: 'Início',
+    description: 'Retornar ao painel principal do ambiente',
+  },
+  {
+    href: '/documentos',
+    title: 'Biblioteca',
+    description: 'Abrir documentos, revisões e fluxos ativos',
+  },
+  {
+    href: '/verificar',
+    title: 'Verificador',
+    description: 'Validar certificados e evidências criptográficas',
+  },
+];
+
+export type ShellStatusBannerVerdict = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+
+export type ShellStatusBannerState =
+  | {
+      readonly kind: 'ready';
+      readonly verdict: 'PASS' | 'FAIL';
+      readonly summaryText: string;
+      readonly liveMessage: string;
+    }
+  | {
+      readonly kind: 'error';
+      readonly verdict: 'INCONCLUSIVE';
+      readonly summaryText: 'Falha ao consultar trilha local';
+      readonly liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local';
+    }
+  | {
+      readonly kind: 'loading';
+      readonly verdict: 'INCONCLUSIVE';
+      readonly summaryText: 'Consultando…';
+      readonly liveMessage: 'Integridade da trilha local: Consultando…';
+    };
+
+export interface ShellStatusBannerInput {
+  readonly data?: {
+    readonly auditIntegrity: boolean;
+    readonly counts: { readonly events: number };
+  } | null;
+  readonly isError: boolean;
+}
+
+export function resolveShellStatusBannerState({
+  data,
+  isError,
+}: ShellStatusBannerInput): ShellStatusBannerState {
+  if (data) {
+    const verdict = data.auditIntegrity ? 'PASS' : 'FAIL';
+    const statusLabel = data.auditIntegrity ? 'Aprovado' : 'Reprovado';
+    const summaryText = `${data.counts.events} eventos registrados`;
+    return {
+      kind: 'ready',
+      verdict,
+      summaryText,
+      liveMessage: `Integridade da trilha local: ${statusLabel} · ${summaryText}`,
+    };
+  }
+  if (isError) {
+    return {
+      kind: 'error',
+      verdict: 'INCONCLUSIVE',
+      summaryText: 'Falha ao consultar trilha local',
+      liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+    };
+  }
+  return {
+    kind: 'loading',
+    verdict: 'INCONCLUSIVE',
+    summaryText: 'Consultando…',
+    liveMessage: 'Integridade da trilha local: Consultando…',
+  };
+}
+
+
 

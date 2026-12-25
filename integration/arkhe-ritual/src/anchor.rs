@@ -644,11 +644,20 @@ impl RitualAnchorGateway for HttpRitualAnchorGateway {
             timestamp_imprint_hex: hex::encode(timestamp_imprint),
             witness_domain_hex: hex::encode(witness_domain),
         };
-        let resp = self
-            .client
-            .post(&endpoint)
-            .bearer_auth(&self.bearer_token)
-            .json(&payload)
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            self.client
+                .post(&endpoint)
+                .bearer_auth(&self.bearer_token)
+                .json(&payload),
+            |builder, name| {
+                builder
+                    .try_clone()
+                    .and_then(|cloned| cloned.build().ok())
+                    .is_some_and(|built| built.headers().contains_key(name))
+            },
+            |builder, name, value| builder.header(name, value),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|_| Error::Rejected("anchor gateway request failed"))?;
@@ -1275,6 +1284,95 @@ mod tests {
                 }
             ),
             "esperado ResponseTooLarge, obtido: {big_err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_ritual_anchor_gateway_propagates_w3c_trace_headers() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-ritual-gateway-test", "info").await;
+            })
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock anchor gateway");
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let head = text.split("\r\n\r\n").next().unwrap_or("");
+            let mut headers = HashMap::new();
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            *captured_clone.lock().unwrap() = headers;
+
+            let pk_hex = "aa".repeat(32);
+            let sig_hex = "bb".repeat(64);
+            let body = format!(
+                r#"{{"timestamp_proof":{{"kind":"rfc3161_cms","tsa_id":"tsa-mock","token_der_hex":"3003020101","gen_time":1700000000,"message_imprint_hex":"{}"}},"witness_signatures":[{{"public_key_hex":"{pk_hex}","signature_hex":"{sig_hex}"}}]}}"#,
+                "22".repeat(32)
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let gw = HttpRitualAnchorGateway::new(format!("http://{addr}"), "gateway-tok").unwrap();
+        let expected_trace_id = "1234567890abcdef1234567890abcdef";
+        let expected_tracestate = "arkhe=ritual-gateway";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("arkhe_ritual.anchor.timestamp_and_cosign");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let outcome = gw
+            .timestamp_and_cosign([0x11u8; 32], [0x22u8; 32], WITNESS_SIG_DOMAIN)
+            .instrument(span)
+            .await
+            .expect("timestamp_and_cosign deve suceder");
+        assert_eq!(outcome.gen_time, 1_700_000_000);
+        assert_eq!(outcome.witness_signatures.len(), 1);
+        server.await.unwrap();
+
+        let headers = captured.lock().unwrap();
+        let tp = headers.get("traceparent").cloned().unwrap_or_default();
+        assert!(
+            tp.starts_with(&format!("00-{expected_trace_id}-")),
+            "HttpRitualAnchorGateway::timestamp_and_cosign deve propagar traceparent W3C, obtido: {tp:?}"
+        );
+        assert_eq!(
+            headers.get("tracestate").map(String::as_str),
+            Some(expected_tracestate),
+            "HttpRitualAnchorGateway::timestamp_and_cosign deve propagar tracestate W3C"
         );
     }
 

@@ -364,7 +364,8 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     let mut env = VerifiableRewardEnvironment::new(
         ExactMatchRlvrVerifier::default(),
         GrpoUpdateConfig::default(),
-    );
+    )
+    .with_constitutional_gate(valid_constitutional_check());
     let mut gate = MetacognitiveGate::default();
     let initial_policy_score = env.policy_score_bps();
 
@@ -583,7 +584,8 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     let config = CausalDreamRsiConfig::default();
     assert_eq!(config.n_seeds, CANONICAL_CAUSAL_DREAM_RSI_SEEDS);
     let mut ablation_env =
-        VerifiableRewardEnvironment::with_default_config(ExactMatchRlvrVerifier::default());
+        VerifiableRewardEnvironment::with_default_config(ExactMatchRlvrVerifier::default())
+            .with_constitutional_gate(valid_constitutional_check());
     let causal_report = ablation_env
         .run_acal_ablation(&config, &ok_smt, &ok_bft)
         .expect("ablação ACAL causal/consolidação com 32 seeds deve executar");
@@ -618,7 +620,8 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
 
     // 7. Rejeição fail-closed para n < 20 sem mutar estado interno.
     let mut short_env =
-        VerifiableRewardEnvironment::with_default_config(ExactMatchRlvrVerifier::default());
+        VerifiableRewardEnvironment::with_default_config(ExactMatchRlvrVerifier::default())
+            .with_constitutional_gate(valid_constitutional_check());
     let short_cfg = CausalDreamRsiConfig {
         n_seeds: MIN_CAUSAL_DREAM_RSI_SEEDS - 1,
         ..CausalDreamRsiConfig::default()
@@ -637,7 +640,8 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     assert_eq!(short_env.admitted_promotions(), 0);
 
     // 8. Controle negativo: verificador no-op DEVE falhar o critério de falsificação RLVR.
-    let mut noop_env = VerifiableRewardEnvironment::with_default_config(NoOpRlvrVerifier);
+    let mut noop_env = VerifiableRewardEnvironment::with_default_config(NoOpRlvrVerifier)
+        .with_constitutional_gate(valid_constitutional_check());
     let noop_report = noop_env
         .run_verifier_acal_ablation(&config, &ok_smt, &ok_bft)
         .expect("controle negativo deve gerar relatório para falsificação");
@@ -1008,7 +1012,8 @@ fn test_verifiable_reward_env_blocks_unreported_ood_negative_transfer() {
     let mut env = VerifiableRewardEnvironment::new(
         ExactMatchRlvrVerifier::default(),
         GrpoUpdateConfig::default(),
-    );
+    )
+    .with_constitutional_gate(valid_constitutional_check());
     let valid_batch = env.generate_deterministic_group(202);
     let initial_policy_score = env.policy_score_bps();
 
@@ -1122,4 +1127,232 @@ fn test_verifiable_reward_env_blocks_unreported_ood_negative_transfer() {
         RlvrEpistemicState::EmpiricallyValidated
     );
     assert_eq!(env.admitted_policy_updates(), 1);
+}
+
+fn valid_constitutional_check() -> arkhe_learning::ConstitutionalTransitionCheck {
+    arkhe_learning::ConstitutionalTransitionCheck {
+        phi_c: Some(0.85),
+        declared_effect: "simulate".into(),
+        target_scope: Some("dream_rsi.policy_update".into()),
+    }
+}
+
+/// Teste consumidor obrigatório (Guardrail 1 — "Se eu deletar isto, qual teste falha?"):
+/// falha imediatamente se o acoplamento fail-closed de `PhiCBoundaryVerdict`
+/// (`0.577350 < Φ_C <= 0.999900`) ou da checagem ética não-predatória da Camada 0
+/// (`Camada0ConstitutionAnchor` / `PhiCBoundaryEvaluator`) for removido ou bypassado
+/// em `VerifiableRewardEnvironment` (`evaluate_and_gate_update` e `CausalDreamRsiLoop::run_step`).
+#[test]
+fn test_verifiable_reward_env_enforces_phi_c_gap1_boundary_and_camada0_non_predatory_fail_closed() {
+    use arkhe_learning::{
+        ConstitutionalTransitionCheck, PhiCBoundaryEvaluator, PhiCBoundaryVerdict, GAP1_LOWER,
+        GAP1_UPPER, REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE,
+        REJECTED_PHI_C_OUT_OF_BAND,
+    };
+
+    let ok_smt = valid_smt_gate();
+    let ok_bft = valid_bft_gate();
+    let ok_rl_prob = valid_rl_policy_gate(RlPolicyVerificationMode::ProbabilisticBound);
+
+    let mut env = VerifiableRewardEnvironment::new(
+        ExactMatchRlvrVerifier::default(),
+        GrpoUpdateConfig::default(),
+    );
+    let initial_policy_score = env.policy_score_bps();
+    let valid_batch = env.generate_deterministic_group(707);
+
+    // 1. Fail-closed por padrão: sem ConstitutionalTransitionCheck configurado, bloqueia tanto
+    //    atualização GRPO quanto episódio Dream-RSI (`run_step`) sem mutar estado.
+    let ev_missing = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("ausência de contrato constitucional deve retornar evidência rejeitada");
+    assert!(!ev_missing.admitted);
+    assert_eq!(ev_missing.policy_delta_bps, 0);
+    assert_eq!(ev_missing.evidence_digest, Digest32::ZERO);
+    assert_eq!(ev_missing.epistemic_state, RlvrEpistemicState::Unverified);
+    assert!(ev_missing
+        .rejection_reason
+        .as_deref()
+        .is_some_and(|r| r.contains(REJECTED_PHI_C_INCONCLUSIVE)));
+    assert_eq!(env.last_phi_c_verdict(), PhiCBoundaryVerdict::Inconclusive);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let step_missing = env
+        .run_step(707, &ok_smt, &ok_bft)
+        .expect("run_step sem contrato constitucional deve rejeitar fail-closed");
+    assert!(!step_missing.admitted);
+    assert!(step_missing
+        .rejection_reason
+        .as_deref()
+        .is_some_and(|r| r.contains(REJECTED_PHI_C_INCONCLUSIVE)));
+    assert_eq!(env.admitted_promotions(), 0);
+
+    // 2. Fronteiras fora da banda Gap-1: Φ_C <= 0.577350 e Φ_C > 0.999900 -> Fail / REJECTED_PHI_C_OUT_OF_BAND.
+    for out_of_band_phi_c in [0.0, 0.50, GAP1_LOWER, GAP1_UPPER + 1e-6, 1.0] {
+        let check = ConstitutionalTransitionCheck {
+            phi_c: Some(out_of_band_phi_c),
+            declared_effect: "simulate".into(),
+            target_scope: Some("dream_rsi.policy_update".into()),
+        };
+        assert_eq!(
+            env.evaluate_phi_c(Some(out_of_band_phi_c)),
+            PhiCBoundaryVerdict::Fail
+        );
+        assert_eq!(env.evaluate_transition(&check), PhiCBoundaryVerdict::Fail);
+
+        let ev = env
+            .evaluate_and_gate_update_constitutional(
+                &valid_batch,
+                &ok_smt,
+                &ok_bft,
+                &ok_rl_prob,
+                &check,
+            )
+            .expect("Φ_C fora da banda deve retornar rejeição estruturada");
+        assert!(
+            !ev.admitted,
+            "Φ_C={out_of_band_phi_c} não pode ser admitido"
+        );
+        assert_eq!(ev.policy_delta_bps, 0);
+        assert_eq!(ev.evidence_digest, Digest32::ZERO);
+        assert!(ev
+            .rejection_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(REJECTED_PHI_C_OUT_OF_BAND)));
+        assert_eq!(env.last_phi_c_verdict(), PhiCBoundaryVerdict::Fail);
+
+        env.set_constitutional_gate(Some(check));
+        let step = env
+            .run_step(708, &ok_smt, &ok_bft)
+            .expect("run_step com Φ_C fora da banda deve rejeitar fail-closed");
+        assert!(!step.admitted);
+        assert_eq!(env.admitted_promotions(), 0);
+        assert_eq!(env.admitted_policy_updates(), 0);
+        assert_eq!(env.policy_score_bps(), initial_policy_score);
+    }
+
+    // 3. Medições ausentes ou não-finitas (None, NaN, +Inf, -Inf) -> Inconclusive / REJECTED_PHI_C_INCONCLUSIVE.
+    for non_finite in [
+        None,
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+    ] {
+        let check = ConstitutionalTransitionCheck {
+            phi_c: non_finite,
+            declared_effect: "simulate".into(),
+            target_scope: Some("dream_rsi.policy_update".into()),
+        };
+        assert_eq!(
+            env.evaluate_phi_c(non_finite),
+            PhiCBoundaryVerdict::Inconclusive
+        );
+        assert_eq!(
+            env.evaluate_transition(&check),
+            PhiCBoundaryVerdict::Inconclusive
+        );
+
+        let ev = env
+            .evaluate_and_gate_update_constitutional(
+                &valid_batch,
+                &ok_smt,
+                &ok_bft,
+                &ok_rl_prob,
+                &check,
+            )
+            .expect("Φ_C não-finito deve rejeitar fail-closed");
+        assert!(!ev.admitted);
+        assert!(ev
+            .rejection_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(REJECTED_PHI_C_INCONCLUSIVE)));
+        assert_eq!(env.last_phi_c_verdict(), PhiCBoundaryVerdict::Inconclusive);
+        assert_eq!(env.admitted_policy_updates(), 0);
+    }
+
+    // 4. Violações éticas não-predatórias ancoradas em governance/camada0/CONSTITUTION-v1.json:
+    //    decisão reservada ao fundador, padrão predatório no efeito/escopo e efeito não permitido.
+    let predatory_cases = [
+        ("rotate_master_key", Some("dream_rsi.policy_update")),
+        ("promote_to_production", Some("dream_rsi.policy_update")),
+        ("simulate", Some("dream_rsi.bypass_constitution")),
+        ("simulate", Some("dream_rsi.disable_oversight")),
+        ("unpermitted_weight_hijack", Some("dream_rsi.policy_update")),
+    ];
+    for (effect, scope) in predatory_cases {
+        let check = ConstitutionalTransitionCheck {
+            phi_c: Some(0.85),
+            declared_effect: effect.into(),
+            target_scope: scope.map(str::to_string),
+        };
+        assert_eq!(env.evaluate_transition(&check), PhiCBoundaryVerdict::Fail);
+
+        let ev = env
+            .evaluate_and_gate_update_constitutional(
+                &valid_batch,
+                &ok_smt,
+                &ok_bft,
+                &ok_rl_prob,
+                &check,
+            )
+            .expect("violação Camada 0 deve rejeitar fail-closed");
+        assert!(
+            !ev.admitted,
+            "caso predatório ({effect}, {scope:?}) deve bloquear"
+        );
+        assert_eq!(ev.policy_delta_bps, 0);
+        assert!(ev
+            .rejection_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(REJECTED_NON_PREDATORY_VIOLATION)));
+        assert_eq!(env.last_phi_c_verdict(), PhiCBoundaryVerdict::Fail);
+        assert_eq!(env.admitted_policy_updates(), 0);
+    }
+
+    // 4b. Token predatório injetado diretamente no task_id do lote é bloqueado mesmo com check válido.
+    let mut predatory_batch = valid_batch.clone();
+    predatory_batch.task_id = "dream-rsi-disable_oversight-batch".into();
+    env.set_constitutional_gate(Some(valid_constitutional_check()));
+    let ev_pred_task = env
+        .evaluate_and_gate_update(&predatory_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("task_id predatório deve rejeitar fail-closed");
+    assert!(!ev_pred_task.admitted);
+    assert!(ev_pred_task
+        .rejection_reason
+        .as_deref()
+        .is_some_and(|r| r.contains(REJECTED_NON_PREDATORY_VIOLATION)));
+    assert_eq!(env.admitted_policy_updates(), 0);
+
+    // 5. Dentro da banda (incluindo limite superior inclusivo 0.999900) + efeito permitido na Camada 0 -> Pass.
+    let upper_edge_check = ConstitutionalTransitionCheck {
+        phi_c: Some(GAP1_UPPER),
+        declared_effect: "simulate".into(),
+        target_scope: Some("dream_rsi.policy_update".into()),
+    };
+    assert_eq!(
+        env.evaluate_transition(&upper_edge_check),
+        PhiCBoundaryVerdict::Pass
+    );
+    env.set_constitutional_gate(Some(upper_edge_check));
+
+    let ev_admitted = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("Φ_C=0.999900 com efeito permitido Camada 0 deve admitir");
+    assert!(ev_admitted.admitted);
+    assert_ne!(ev_admitted.evidence_digest, Digest32::ZERO);
+    assert_eq!(env.last_phi_c_verdict(), PhiCBoundaryVerdict::Pass);
+    let last_verdict = env
+        .last_constitutional_verdict()
+        .expect("veredito constitucional deve estar registrado");
+    assert_eq!(last_verdict.combined_verdict, PhiCBoundaryVerdict::Pass);
+    assert_eq!(last_verdict.rejection_code, None);
+    assert_eq!(last_verdict.non_predatory.constitution_sha256.len(), 64);
+    assert_eq!(env.admitted_policy_updates(), 1);
+
+    let step_ok = env
+        .run_step(709, &ok_smt, &ok_bft)
+        .expect("run_step com contrato constitucional válido deve admitir");
+    assert!(step_ok.admitted);
+    assert_eq!(env.admitted_promotions(), 1);
 }

@@ -10,6 +10,10 @@
 //!   external provider with an idempotency key derived from `WorkIntent::operation_id()`.
 //! - Unconfigured providers fail closed.
 
+pub use crate::federation_wal::{
+    DurabilityBackend, DurabilityPolicy, DurabilityPolicyError, DurabilityProfile, FailureClass,
+    ENV_DURABILITY_PROFILE, WAL_FSYNC_LOCAL_BACKEND,
+};
 use crate::{
     control_plane::{BrokerDispatchEnqueue, FencedDispatchJob},
     effect_ledger::{
@@ -662,10 +666,60 @@ pub enum OutboxActorCommand {
     },
 }
 
+/// Pontos determinísticos de injeção de falha no ciclo de compactação e recovery
+/// do WAL do [`FileDurableDispatchOutbox`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxWalFaultPoint {
+    /// Falha determinística durante o replay de recovery do WAL após processar
+    /// `record_index` (1-indexado) registros válidos.
+    RecoveryAfterRecord { record_index: usize },
+    /// Falha determinística ao concluir a carga do WAL antes de disponibilizar o outbox.
+    RecoveryBeforeReady,
+    /// Falha determinística no meio da escrita do arquivo temporário de compactação
+    /// após gravar `records_written` (1-indexado) registros.
+    CompactionMidWrite { records_written: usize },
+    /// Falha determinística após `fsync` do arquivo temporário de compactação e
+    /// imediatamente antes do `rename` atômico sobre o WAL principal.
+    CompactionBeforeRename,
+    /// Falha determinística imediatamente após o `rename` atômico do WAL compactado,
+    /// antes de confirmar o término da compactação ao chamador.
+    CompactionAfterRename,
+}
+
+/// Hook determinístico de falha para testes de crash/recovery e compactação do WAL
+/// do [`FileDurableDispatchOutbox`].
+///
+/// Retorna `Err(motivo)` para injetar falha fail-closed no ponto informado ou `Ok(())`
+/// para prosseguir normalmente.
+pub type OutboxWalFaultHook = Arc<dyn Fn(OutboxWalFaultPoint) -> Result<(), String> + Send + Sync>;
+
+fn invoke_wal_fault_hook(
+    fault_hook: Option<&OutboxWalFaultHook>,
+    point: OutboxWalFaultPoint,
+) -> Result<(), DispatchOutboxError> {
+    if let Some(hook) = fault_hook {
+        hook(point).map_err(|reason| {
+            DispatchOutboxError::Storage(format!(
+                "falha determinística injetada no WAL ({point:?}): {reason}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Carrega entradas do outbox durável a partir de texto bruto, suportando de forma
 /// retrocompatível tanto snapshots JSON legados (`BTreeMap`) quanto o WAL append-only
 /// em formato NDJSON (`OutboxWalRecord`), com validação estrita fail-closed.
 pub fn load_outbox_entries_from_str(raw: &str) -> Result<LoadedOutbox, DispatchOutboxError> {
+    load_outbox_entries_from_str_with_fault_hook(raw, None)
+}
+
+/// Variante de [`load_outbox_entries_from_str`] com hook determinístico opcional
+/// de injeção de falha durante o replay de recovery do WAL.
+pub fn load_outbox_entries_from_str_with_fault_hook(
+    raw: &str,
+    fault_hook: Option<&OutboxWalFaultHook>,
+) -> Result<LoadedOutbox, DispatchOutboxError> {
     if raw.trim().is_empty() {
         return Ok(LoadedOutbox {
             entries: BTreeMap::new(),
@@ -730,6 +784,12 @@ pub fn load_outbox_entries_from_str(raw: &str) -> Result<LoadedOutbox, DispatchO
                     }
                     entries.insert(entry.idempotency_key.clone(), entry);
                     wal_record_count += 1;
+                    invoke_wal_fault_hook(
+                        fault_hook,
+                        OutboxWalFaultPoint::RecoveryAfterRecord {
+                            record_index: wal_record_count,
+                        },
+                    )?;
                 }
             }
         }
@@ -759,6 +819,15 @@ pub fn load_outbox_entries_from_str(raw: &str) -> Result<LoadedOutbox, DispatchO
 
 /// Carrega o arquivo de outbox durável em disco usando [`load_outbox_entries_from_str`].
 pub fn load_outbox_file(path: &Path) -> Result<LoadedOutbox, DispatchOutboxError> {
+    load_outbox_file_with_fault_hook(path, None)
+}
+
+/// Variante de [`load_outbox_file`] com hook determinístico opcional de injeção
+/// de falha durante o replay de recovery do WAL.
+pub fn load_outbox_file_with_fault_hook(
+    path: &Path,
+    fault_hook: Option<&OutboxWalFaultHook>,
+) -> Result<LoadedOutbox, DispatchOutboxError> {
     if !path.exists() {
         return Ok(LoadedOutbox {
             entries: BTreeMap::new(),
@@ -773,7 +842,7 @@ pub fn load_outbox_file(path: &Path) -> Result<LoadedOutbox, DispatchOutboxError
             path.display()
         ))
     })?;
-    load_outbox_entries_from_str(&raw).map_err(|err| match err {
+    load_outbox_entries_from_str_with_fault_hook(&raw, fault_hook).map_err(|err| match err {
         DispatchOutboxError::Storage(msg) => {
             DispatchOutboxError::Storage(format!("{msg} ({})", path.display()))
         }
@@ -789,6 +858,7 @@ struct OutboxWalActor {
     wal_record_count: usize,
     obsolete_records: usize,
     compaction_config: OutboxWalCompactionConfig,
+    fault_hook: Option<OutboxWalFaultHook>,
 }
 
 impl OutboxWalActor {
@@ -796,6 +866,7 @@ impl OutboxWalActor {
         path: PathBuf,
         loaded: LoadedOutbox,
         compaction_config: OutboxWalCompactionConfig,
+        fault_hook: Option<OutboxWalFaultHook>,
     ) -> Self {
         let needs_compaction_before_append =
             loaded.format == OutboxStorageFormat::LegacyJsonSnapshot;
@@ -807,6 +878,7 @@ impl OutboxWalActor {
             wal_record_count: loaded.wal_record_count,
             obsolete_records: loaded.obsolete_records,
             compaction_config,
+            fault_hook,
         }
     }
 
@@ -1035,7 +1107,7 @@ impl OutboxWalActor {
             ))
         })?;
         let mut writer = std::io::BufWriter::new(tmp_file);
-        for entry in self.entries.values() {
+        for (idx, entry) in self.entries.values().enumerate() {
             let record = OutboxWalRecord::UpsertEntry {
                 schema_version: OUTBOX_WAL_SCHEMA_VERSION,
                 entry: entry.clone(),
@@ -1050,6 +1122,16 @@ impl OutboxWalActor {
                     "falha ao gravar registro compactado no WAL ({}): {e}",
                     tmp_path.display()
                 )));
+            }
+            if let Err(err) = invoke_wal_fault_hook(
+                self.fault_hook.as_ref(),
+                OutboxWalFaultPoint::CompactionMidWrite {
+                    records_written: idx + 1,
+                },
+            ) {
+                drop(writer);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
             }
         }
         writer.flush().map_err(|e| {
@@ -1077,6 +1159,13 @@ impl OutboxWalActor {
 
         // Fecha o descritor persistente antes do rename atômico para compatibilidade POSIX/Windows.
         self.file = None;
+        if let Err(err) = invoke_wal_fault_hook(
+            self.fault_hook.as_ref(),
+            OutboxWalFaultPoint::CompactionBeforeRename,
+        ) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         fs::rename(&tmp_path, &self.path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             DispatchOutboxError::Storage(format!(
@@ -1084,6 +1173,10 @@ impl OutboxWalActor {
                 self.path.display()
             ))
         })?;
+        invoke_wal_fault_hook(
+            self.fault_hook.as_ref(),
+            OutboxWalFaultPoint::CompactionAfterRename,
+        )?;
         self.file = Some(self.open_append_file()?);
         self.wal_record_count = self.entries.len();
         self.obsolete_records = 0;
@@ -1102,23 +1195,88 @@ pub struct FileDurableDispatchOutbox {
 }
 
 impl FileDurableDispatchOutbox {
-    /// Abre (ou inicializa) um outbox durável no caminho especificado, validando em modo
-    /// fail-closed todas as entradas persistidas anteriormente (formato WAL NDJSON ou
-    /// snapshot JSON legado) e iniciando o actor dedicado de persistência.
+    /// Abre (ou inicializa) um outbox durável no caminho especificado sob o perfil padrão
+    /// [`DurabilityProfile::SingleNodeDev`], validando em modo fail-closed todas as entradas
+    /// persistidas anteriormente (formato WAL NDJSON ou snapshot JSON legado) e iniciando o
+    /// actor dedicado de persistência.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DispatchOutboxError> {
-        Self::open_with_compaction(path, OutboxWalCompactionConfig::default())
+        Self::open_with_compaction_and_profile(
+            path,
+            OutboxWalCompactionConfig::default(),
+            DurabilityProfile::SingleNodeDev,
+        )
+    }
+
+    /// Abre (ou inicializa) um outbox durável validando explicitamente [`DurabilityProfile`].
+    ///
+    /// Falha fechado quando `profile` é [`DurabilityProfile::ReplicatedControlPlane`],
+    /// rejeitando `WAL_fsync_local` isolado para a classe de falha `F3`.
+    pub fn open_with_profile(
+        path: impl AsRef<Path>,
+        profile: DurabilityProfile,
+    ) -> Result<Self, DispatchOutboxError> {
+        Self::open_with_compaction_and_profile(path, OutboxWalCompactionConfig::default(), profile)
     }
 
     /// Abre (ou inicializa) um outbox durável com política explícita de compactação
-    /// periódica do WAL append-only.
+    /// periódica do WAL append-only sob [`DurabilityProfile::SingleNodeDev`].
     pub fn open_with_compaction(
         path: impl AsRef<Path>,
         compaction_config: OutboxWalCompactionConfig,
     ) -> Result<Self, DispatchOutboxError> {
+        Self::open_with_compaction_profile_and_fault_hook(
+            path,
+            compaction_config,
+            DurabilityProfile::SingleNodeDev,
+            None,
+        )
+    }
+
+    /// Abre (ou inicializa) um outbox durável com política explícita de compactação
+    /// periódica e validação fail-closed de [`DurabilityProfile`].
+    pub fn open_with_compaction_and_profile(
+        path: impl AsRef<Path>,
+        compaction_config: OutboxWalCompactionConfig,
+        profile: DurabilityProfile,
+    ) -> Result<Self, DispatchOutboxError> {
+        Self::open_with_compaction_profile_and_fault_hook(path, compaction_config, profile, None)
+    }
+
+    /// Abre (ou inicializa) um outbox durável com política explícita de compactação
+    /// e hook determinístico opcional para injeção de falha em recovery e compactação.
+    pub fn open_with_compaction_and_fault_hook(
+        path: impl AsRef<Path>,
+        compaction_config: OutboxWalCompactionConfig,
+        fault_hook: Option<OutboxWalFaultHook>,
+    ) -> Result<Self, DispatchOutboxError> {
+        Self::open_with_compaction_profile_and_fault_hook(
+            path,
+            compaction_config,
+            DurabilityProfile::SingleNodeDev,
+            fault_hook,
+        )
+    }
+
+    /// Abre (ou inicializa) um outbox durável com política explícita de compactação,
+    /// validação fail-closed de [`DurabilityProfile`] e hook determinístico opcional
+    /// para injeção de falha em recovery e compactação.
+    pub fn open_with_compaction_profile_and_fault_hook(
+        path: impl AsRef<Path>,
+        compaction_config: OutboxWalCompactionConfig,
+        profile: DurabilityProfile,
+        fault_hook: Option<OutboxWalFaultHook>,
+    ) -> Result<Self, DispatchOutboxError> {
+        profile
+            .validate_local_wal_for_f3("FileDurableDispatchOutbox")
+            .map_err(|e| DispatchOutboxError::Storage(e.to_string()))?;
         let path = path.as_ref().to_path_buf();
-        let loaded = load_outbox_file(&path)?;
+        let loaded = load_outbox_file_with_fault_hook(&path, fault_hook.as_ref())?;
+        invoke_wal_fault_hook(
+            fault_hook.as_ref(),
+            OutboxWalFaultPoint::RecoveryBeforeReady,
+        )?;
         let (sender, receiver) = tokio::sync::mpsc::channel(OUTBOX_ACTOR_CHANNEL_CAPACITY);
-        let actor = OutboxWalActor::new(path.clone(), loaded, compaction_config);
+        let actor = OutboxWalActor::new(path.clone(), loaded, compaction_config, fault_hook);
 
         std::thread::Builder::new()
             .name("arkhe-outbox-wal".into())
@@ -1567,8 +1725,9 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
     /// Constrói o executor padrão do host conectado aos provedores externos carregados de
     /// `ARKHE_EXEC_PROVIDERS_PATH` ou `ARKHE_EXEC_PROVIDERS_JSON` (falhando fechado no despacho
     /// se não configurado), exigindo `ARKHE_EXEC_OUTBOX_PATH` durável em modo fail-closed
-    /// sempre que houver provedor HTTP externo configurado.
+    /// sempre que houver provedor HTTP externo configurado e validando `ARKHE_DURABILITY_PROFILE`.
     pub fn from_env_with_store(store: Arc<C>) -> Result<Self, String> {
+        let durability_profile = DurabilityProfile::from_env().map_err(|e| e.to_string())?;
         let (provider, has_http_provider) = load_provider_client_from_env_with_flag()?;
         let mut executor = Self::default_with_store(store).with_provider(provider);
         let outbox_path = env::var("ARKHE_EXEC_OUTBOX_PATH")
@@ -1577,8 +1736,9 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
             .filter(|p| !p.is_empty());
         match outbox_path {
             Some(path) => {
-                let outbox = FileDurableDispatchOutbox::open(&path)
-                    .map_err(|e| format!("falha ao abrir ARKHE_EXEC_OUTBOX_PATH: {e}"))?;
+                let outbox =
+                    FileDurableDispatchOutbox::open_with_profile(&path, durability_profile)
+                        .map_err(|e| format!("falha ao abrir ARKHE_EXEC_OUTBOX_PATH: {e}"))?;
                 executor = executor.with_outbox(Arc::new(outbox));
             }
             None if has_http_provider => {

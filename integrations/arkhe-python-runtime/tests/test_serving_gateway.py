@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import hashlib
@@ -4929,3 +4930,287 @@ def test_job_etag_and_redis_queue_enforce_nfc_jcs_and_reject_non_finite() -> Non
         assert isinstance(exc_info.value.__cause__, ValueError)
 
     asyncio.run(_run())
+
+
+def test_upstream_vllm_ollama_vision_and_observability_enforce_f01_strict_json_and_closed_regions() -> (
+    None
+):
+    """Teste consumidor F0.1/F0.2: JSON estrito em vLLM/Ollama/vision, chaves fechadas e log_event allow_nan=False."""
+    from arkhe_serving_gateway import log_event
+    from arkhe_serving_gateway.gateway import (
+        _ALLOWED_VISION_REGION_KEYS,
+        _ALLOWED_VISION_ROOT_KEYS,
+        _loads_strict_json,
+    )
+
+    assert _ALLOWED_VISION_ROOT_KEYS == frozenset({"regions", "extracted_text", "text"})
+    assert _ALLOWED_VISION_REGION_KEYS == frozenset(
+        {"region_id", "label", "text", "bbox", "confidence"}
+    )
+    assert _loads_strict_json('{"ok": 1.5}') == {"ok": 1.5}
+    for non_finite in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _loads_strict_json(non_finite)
+
+    image_sha256 = "a" * 64
+
+    class _FakeLineResponse:
+        def __init__(self, lines: list[str]) -> None:
+            self._lines = lines
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            for line in self._lines:
+                yield line
+
+    async def _run() -> None:
+        # 1. _iter_vllm_tokens rejeita NaN, Infinity e chunks não-objeto com UpstreamServingError("vllm_malformed_chunk").
+        for bad_sse in (
+            'data: {"choices": [{"delta": {"content": "ok"}, "logprobs": NaN}]}',
+            'data: {"choices": [{"delta": {"content": "ok"}, "score": Infinity}]}',
+        ):
+            resp = _FakeLineResponse([bad_sse])
+            with pytest.raises(UpstreamServingError) as vllm_exc:
+                async for _ in UpstreamInferenceProxy._iter_vllm_tokens(resp):  # type: ignore[arg-type]
+                    pass
+            assert vllm_exc.value.error_code == "vllm_malformed_chunk"
+            assert isinstance(vllm_exc.value.__cause__, ValueError)
+
+        vllm_list_resp = _FakeLineResponse(["data: [1, 2, 3]"])
+        with pytest.raises(UpstreamServingError) as vllm_list_exc:
+            async for _ in UpstreamInferenceProxy._iter_vllm_tokens(vllm_list_resp):  # type: ignore[arg-type]
+                pass
+        assert vllm_list_exc.value.error_code == "vllm_malformed_chunk"
+
+        # 2. _iter_ollama_tokens rejeita NaN, -Infinity e chunks não-objeto com UpstreamServingError("ollama_malformed_chunk").
+        for bad_ndjson in (
+            '{"message": {"content": "ok"}, "eval_duration": NaN, "done": false}',
+            '{"message": {"content": "ok"}, "score": -Infinity, "done": false}',
+        ):
+            resp = _FakeLineResponse([bad_ndjson])
+            with pytest.raises(UpstreamServingError) as ollama_exc:
+                async for _ in UpstreamInferenceProxy._iter_ollama_tokens(resp):  # type: ignore[arg-type]
+                    pass
+            assert ollama_exc.value.error_code == "ollama_malformed_chunk"
+            assert isinstance(ollama_exc.value.__cause__, ValueError)
+
+        ollama_str_resp = _FakeLineResponse(['"nao-e-objeto"'])
+        with pytest.raises(UpstreamServingError) as ollama_str_exc:
+            async for _ in UpstreamInferenceProxy._iter_ollama_tokens(ollama_str_resp):  # type: ignore[arg-type]
+                pass
+        assert ollama_str_exc.value.error_code == "ollama_malformed_chunk"
+
+        # 3. _parse_grounded_regions rejeita NaN/Infinity em bbox/confidence e JSON malformado (sem cair em fallback_region).
+        for bad_vision_json in (
+            '{"extracted_text": "doc", "regions": [{"region_id": "r1", "label": "text", "text": "doc", "bbox": [0.0, 0.0, NaN, 1.0], "confidence": 0.9}]}',
+            '{"extracted_text": "doc", "regions": [{"region_id": "r1", "label": "text", "text": "doc", "bbox": [0.0, 0.0, 1.0, 1.0], "confidence": Infinity}]}',
+            '{"extracted_text": "doc", "regions": [{"region_id": "r1", "label": "text", "text": "doc", "bbox": [0.0, 0.0, "NaN", 1.0], "confidence": 0.9}]}',
+            '{"extracted_text": "doc", "regions": [{"region_id": "r1", "label": "text", "text": "doc", "bbox": [0.0, 0.0, 1.0, 1.0], "confidence": "Infinity"}]}',
+            '{"regions": [broken_json',
+        ):
+            with pytest.raises(UpstreamServingError) as vision_nan_exc:
+                UpstreamInferenceProxy._parse_grounded_regions(
+                    bad_vision_json,
+                    image_sha256=image_sha256,
+                )
+            assert vision_nan_exc.value.error_code == "vision_malformed_response"
+
+        with pytest.raises(UpstreamServingError) as missing_regions_exc:
+            UpstreamInferenceProxy._parse_grounded_regions(
+                '{"extracted_text": "texto sem regioes"}',
+                image_sha256=image_sha256,
+            )
+        assert missing_regions_exc.value.error_code == "vision_ungrounded_response"
+
+        # 4. _parse_grounded_regions rejeita chaves fora de _ALLOWED_VISION_ROOT_KEYS e _ALLOWED_VISION_REGION_KEYS.
+        extra_root_json = json.dumps(
+            {
+                "extracted_text": "doc",
+                "unexpected_root": True,
+                "regions": [
+                    {
+                        "region_id": "r1",
+                        "label": "text",
+                        "text": "doc",
+                        "bbox": [0.0, 0.0, 1.0, 1.0],
+                        "confidence": 0.95,
+                    }
+                ],
+            }
+        )
+        with pytest.raises(UpstreamServingError) as root_key_exc:
+            UpstreamInferenceProxy._parse_grounded_regions(
+                extra_root_json,
+                image_sha256=image_sha256,
+            )
+        assert root_key_exc.value.error_code == "vision_malformed_response"
+
+        for extra_region_key in ("image_sha256", "injected_key"):
+            extra_region_json = json.dumps(
+                {
+                    "extracted_text": "doc",
+                    "regions": [
+                        {
+                            "region_id": "r1",
+                            "label": "text",
+                            "text": "doc",
+                            "bbox": [0.0, 0.0, 1.0, 1.0],
+                            "confidence": 0.95,
+                            extra_region_key: "evil",
+                        }
+                    ],
+                }
+            )
+            with pytest.raises(UpstreamServingError) as region_key_exc:
+                UpstreamInferenceProxy._parse_grounded_regions(
+                    extra_region_json,
+                    image_sha256=image_sha256,
+                )
+            assert region_key_exc.value.error_code == "vision_malformed_response"
+
+        # Payload vision válido com chaves permitidas continua aceito.
+        valid_vision_json = json.dumps(
+            {
+                "extracted_text": "Documento válido",
+                "regions": [
+                    {
+                        "region_id": "r1",
+                        "label": "text",
+                        "text": "Documento válido",
+                        "bbox": [0.1, 0.1, 0.9, 0.9],
+                        "confidence": 0.99,
+                    }
+                ],
+            }
+        )
+        extracted_text, regions = UpstreamInferenceProxy._parse_grounded_regions(
+            valid_vision_json,
+            image_sha256=image_sha256,
+        )
+        assert extracted_text == "Documento válido"
+        assert len(regions) == 1
+        assert regions[0].region_id == "r1"
+
+        # 5. Envelope HTTP de extract_vision contendo constante não finita (NaN).
+        def _nan_vision_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=b'{"choices":[{"message":{"content":"ok"}}],"usage":NaN}',
+                headers={"content-type": "application/json"},
+            )
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_nan_vision_handler))
+        try:
+            proxy = UpstreamInferenceProxy(
+                vllm_base_url="http://vllm.local",
+                ollama_base_url="http://ollama.local",
+                client=mock_client,
+            )
+            vision_req = VisionExtractRequest(
+                tenant_id="tenant-f01",
+                model="qwen2.5-vl",
+                backend=ServingBackend.VLLM,
+                mime_type="image/png",
+                image_base64=base64.b64encode(b"fake-image-bytes").decode("ascii"),
+            )
+            with pytest.raises(UpstreamServingError) as vision_env_exc:
+                await proxy.extract_vision(
+                    vision_req,
+                    image_base64=vision_req.image_base64,
+                    image_sha256=image_sha256,
+                )
+            assert vision_env_exc.value.error_code == "vllm_vision_malformed_response"
+        finally:
+            await mock_client.aclose()
+
+        # 6. log_event em observability.py rejeita NaN/Infinity com allow_nan=False (topo e aninhado).
+        for bad_metric in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError):
+                log_event("f01_strict_log_check", latency_ms=bad_metric)
+            with pytest.raises(ValueError):
+                log_event("f01_strict_log_check_nested", detail={"score": bad_metric})
+
+        ok_log = log_event("f01_strict_log_check", latency_ms=12.5)
+        assert _loads_strict_json(ok_log)["latency_ms"] == 12.5
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
+    """Guarda AST estática: proíbe `json.loads` sem `parse_constant` e `json.dumps` sem `allow_nan=False`."""
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_serving_gateway"
+    py_files = sorted(pkg_dir.rglob("*.py"))
+    assert py_files, f"Nenhum arquivo Python encontrado em {pkg_dir}"
+
+    violations: list[str] = []
+    loads_checked = 0
+    dumps_checked = 0
+
+    for py_file in py_files:
+        source = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(py_file))
+
+        json_module_aliases: set[str] = {"json"}
+        loads_aliases: set[str] = set()
+        dumps_aliases: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name == "loads":
+                        loads_aliases.add(bound)
+                    elif alias.name == "dumps":
+                        dumps_aliases.add(bound)
+
+        rel_path = py_file.relative_to(pkg_dir.parent.parent).as_posix()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+
+            is_loads = False
+            is_dumps = False
+            func = node.func
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                if func.value.id in json_module_aliases:
+                    if func.attr == "loads":
+                        is_loads = True
+                    elif func.attr == "dumps":
+                        is_dumps = True
+            elif isinstance(func, ast.Name):
+                if func.id in loads_aliases:
+                    is_loads = True
+                elif func.id in dumps_aliases:
+                    is_dumps = True
+
+            if is_loads:
+                loads_checked += 1
+                parse_const_kw = next(
+                    (kw for kw in node.keywords if kw.arg == "parse_constant"), None
+                )
+                if parse_const_kw is None or (
+                    isinstance(parse_const_kw.value, ast.Constant)
+                    and parse_const_kw.value.value is None
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: json.loads sem parse_constant fail-closed"
+                    )
+            elif is_dumps:
+                dumps_checked += 1
+                allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
+                if (
+                    allow_nan_kw is None
+                    or not isinstance(allow_nan_kw.value, ast.Constant)
+                    or allow_nan_kw.value.value is not False
+                ):
+                    violations.append(f"{rel_path}:{node.lineno}: json.dumps sem allow_nan=False")
+
+    assert loads_checked > 0, "Anti-vacuidade: nenhuma chamada json.loads encontrada no pacote."
+    assert dumps_checked > 0, "Anti-vacuidade: nenhuma chamada json.dumps encontrada no pacote."
+    assert not violations, (
+        "Chamadas JSON permissivas proibidas (F0.1) em arkhe_serving_gateway:\n"
+        + "\n".join(violations)
+    )
