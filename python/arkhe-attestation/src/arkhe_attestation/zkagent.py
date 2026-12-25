@@ -57,6 +57,79 @@ REJECTED_INVALID_SNARK_PROOF = "REJECTED_INVALID_SNARK_PROOF"
 REJECTED_SECRET_LEAKAGE = "REJECTED_SECRET_LEAKAGE"
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_U8_MAX = 0xFF
+_U64_MAX = (1 << 64) - 1
+_WIRE_ENVELOPE_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "version",
+        "metadata",
+        "io_commitments",
+        "afir_mmr",
+        "snark",
+    }
+)
+_METADATA_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "agent_id",
+        "session_id",
+        "sequence_number",
+        "model_weights_cid",
+        "executed_at_unix_secs",
+        "policy_digest",
+        "trace_digest",
+    }
+)
+_IO_COMMITMENTS_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "input_digest",
+        "output_digest",
+        "state_before_digest",
+        "state_after_digest",
+    }
+)
+_AFIR_MMR_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "receipt_id",
+        "afir_receipt",
+        "mmr_root",
+        "mmr_leaf_hash",
+        "mmr_inclusion_proof",
+    }
+)
+_AFIR_RECEIPT_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "version",
+        "session_id",
+        "sequence_number",
+        "timestamp",
+        "nonce",
+        "model_weights_cid",
+        "input_digest",
+        "output_digest",
+        "inference_root",
+        "signer_public_key",
+        "signature",
+    }
+)
+_MMR_INCLUSION_PROOF_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "profile",
+        "leaf_index",
+        "total_leaves",
+        "hashes",
+        "directions",
+    }
+)
+_SNARK_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "scheme",
+        "verifying_key_id",
+        "verifying_key_digest",
+        "public_inputs_digest",
+        "proof_bytes",
+    }
+)
 _ENVELOPE_REQUIRED_FIELDS: frozenset[str] = frozenset(
     {
         "schema",
@@ -72,6 +145,14 @@ _ENVELOPE_REQUIRED_FIELDS: frozenset[str] = frozenset(
         "binding_digest",
     }
 )
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    """Contrato de decodificação JSON estrita (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"FAIL_CLOSED: payload JSON .zkagent inválido: {exc}") from exc
 
 
 class ZkAgentSecretLeakageError(ValueError):
