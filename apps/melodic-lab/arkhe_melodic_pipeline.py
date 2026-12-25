@@ -493,37 +493,140 @@ def resolve_musicbrainz(
     return info
 
 
+def _validate_isrc(isrc: str) -> str:
+    """Valida e normaliza ISRC (ISO 3901) em modo fail-closed."""
+    if not isinstance(isrc, str):
+        raise ValueError("ISRC inválido: esperado texto")
+    raw = isrc.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        raise ValueError("ISRC inválido: vazio ou contém caracteres de controle")
+    if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "@")):
+        raise ValueError("ISRC inválido: caracteres reservados de URL bloqueados")
+    normalized = raw.replace("-", "").upper()
+    if not ISRC_PATTERN.fullmatch(normalized):
+        raise ValueError(f"ISRC fora do padrão ISO 3901: {raw!r}")
+    return normalized
+
+
+def _validate_deezer_base(base_url: str) -> str:
+    """Valida URL base da API Deezer com política anti-SSRF fail-closed."""
+    import ipaddress
+    import urllib.parse
+
+    if not isinstance(base_url, str):
+        raise ValueError("URL base Deezer inválida: esperado texto")
+    raw = base_url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        raise ValueError("URL base Deezer inválida: vazia ou contém caracteres de controle")
+    if "://" not in raw:
+        raise ValueError("URL base Deezer inválida: esquema explícito obrigatório")
+
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("URL base Deezer inválida: credenciais embutidas bloqueadas")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("URL base Deezer inválida: path, query ou fragmento não permitidos")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or "%" in hostname:
+        raise ValueError("URL base Deezer inválida: hostname ausente ou com zone-id")
+    _ = parsed.port
+
+    is_loopback = hostname == "localhost"
+    if not is_loopback:
+        try:
+            ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            if ".." in hostname or hostname.endswith(".local") or hostname.endswith(".internal"):
+                raise ValueError(f"Host Deezer bloqueado por política anti-SSRF: {hostname}")
+        else:
+            mapped = getattr(ip, "ipv4_mapped", None)
+            effective_ip = mapped if mapped is not None else ip
+            is_loopback = effective_ip.is_loopback
+            if not is_loopback:
+                raise ValueError(f"IP bloqueado por política anti-SSRF: {effective_ip}")
+
+    scheme = parsed.scheme.lower()
+    if is_loopback:
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Esquema '{scheme}' bloqueado para host Deezer")
+    else:
+        if scheme != "https" or hostname not in ALLOWED_DEEZER_HOSTS:
+            raise ValueError(f"URL base Deezer fora da allowlist anti-SSRF: {scheme}://{hostname}")
+
+    return f"{scheme}://{parsed.netloc}"
+
+
 def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | None:
-    """Consulta a API do Deezer por ISRC."""
-    if not isrc:
+    """Consulta a API do Deezer por ISRC com validação anti-SSRF, sem redirects e teto de bytes."""
+    if not isrc or requests is None:
         return None
 
-    cache_key = f"deezer:{isrc}"
+    try:
+        normalized_isrc = _validate_isrc(isrc)
+        base_url = _validate_deezer_base(CONFIG.get("deezer_base", ""))
+    except ValueError as e:
+        log.warning("Deezer bloqueado por validação de entrada (%s): %s", isrc, e)
+        return None
+
+    cache_key = f"deezer:{normalized_isrc}"
     if cache:
         cached = cache.get(cache_key)
         if cached:
             return cached
 
-    url = f"{CONFIG['deezer_base']}/track/isrc:{isrc}"
+    url = f"{base_url}/track/isrc:{normalized_isrc}"
+    resp = None
     try:
         resp = LIMITER.retry(
-            lambda: requests.get(url, timeout=CONFIG["http_timeout"]),
+            lambda: requests.get(
+                url,
+                timeout=CONFIG["http_timeout"],
+                allow_redirects=False,
+                stream=True,
+            ),
             "deezer",
         )
-        data = resp.json()
+        status_code = getattr(resp, "status_code", 200)
+        if 300 <= status_code < 400:
+            raise ValueError(
+                f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
+            )
+        if status_code >= 400:
+            raise ValueError(f"Erro HTTP {status_code} ao consultar Deezer")
+
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_DEEZER_RESPONSE_BYTES:
+                raise ValueError(
+                    f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
+                )
+            chunks.append(chunk)
+        data = json.loads(b"".join(chunks).decode("utf-8"))
     except Exception as e:
-        log.warning("Deezer falhou para %s: %s", isrc, e)
+        log.warning("Deezer falhou para %s: %s", normalized_isrc, e)
+        return None
+    finally:
+        if resp is not None and hasattr(resp, "close"):
+            resp.close()
+
+    if not isinstance(data, dict) or "error" in data:
+        log.warning(
+            "Deezer erro: %s", data.get("error") if isinstance(data, dict) else "payload inválido"
+        )
         return None
 
-    if "error" in data:
-        log.warning("Deezer erro: %s", data["error"])
-        return None
-
+    artist = data.get("artist") if isinstance(data.get("artist"), dict) else {}
+    album = data.get("album") if isinstance(data.get("album"), dict) else {}
     result = {
         "deezer_id": data.get("id"),
         "title": data.get("title"),
-        "artist": data.get("artist", {}).get("name"),
-        "album": data.get("album", {}).get("title"),
+        "artist": artist.get("name"),
+        "album": album.get("title"),
         "isrc": data.get("isrc"),
     }
 

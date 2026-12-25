@@ -749,4 +749,3 @@ def test_lookup_deezer_isrc_blocks_ssrf_invalid_isrc_redirects_and_oversized_res
         "isrc": "USRC17607839",
     }
     assert ok_resp.closed is True
-

@@ -1,6 +1,6 @@
 import express from 'express';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -57,13 +57,109 @@ export interface CsrfGuard {
   verifyRequest(req: express.Request): boolean;
 }
 
+const CSRF_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_CSRF_SESSIONS = 1024;
+
+function extractCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      return part.slice(eqIdx + 1).trim();
+    }
+  }
+  return null;
+}
+
+function constantTimeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
 export function createCsrfGuard(): CsrfGuard {
-  const placeholderToken = '0'.repeat(64);
+  const activeTokens = new Map<string, number>();
+
+  function pruneTokens(now: number): void {
+    for (const [token, issuedAt] of activeTokens.entries()) {
+      if (now - issuedAt > CSRF_TOKEN_TTL_MS) {
+        activeTokens.delete(token);
+      }
+    }
+    while (activeTokens.size > MAX_CSRF_SESSIONS) {
+      const oldest = activeTokens.keys().next().value;
+      if (oldest === undefined) break;
+      activeTokens.delete(oldest);
+    }
+  }
+
+  function isTokenActive(token: string | null | undefined): token is string {
+    if (!token || !CSRF_TOKEN_PATTERN.test(token)) return false;
+    const issuedAt = activeTokens.get(token);
+    if (issuedAt === undefined) return false;
+    if (Date.now() - issuedAt > CSRF_TOKEN_TTL_MS) {
+      activeTokens.delete(token);
+      return false;
+    }
+    return true;
+  }
+
+  function issueToken(): string {
+    const now = Date.now();
+    const token = randomBytes(32).toString('hex');
+    activeTokens.set(token, now);
+    pruneTokens(now);
+    return token;
+  }
+
+  function ensureSessionToken(req: express.Request, res: express.Response): string {
+    const existing = extractCookieValue(req.headers.cookie, CSRF_COOKIE_NAME);
+    if (isTokenActive(existing)) {
+      return existing;
+    }
+    const token = issueToken();
+    res.append('Set-Cookie', `${CSRF_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Strict`);
+    return token;
+  }
+
+  function verifyRequest(req: express.Request): boolean {
+    const headerToken = req.get(CSRF_HEADER_NAME)?.trim();
+    const cookieToken = extractCookieValue(req.headers.cookie, CSRF_COOKIE_NAME);
+    if (!headerToken || !cookieToken) return false;
+    if (!CSRF_TOKEN_PATTERN.test(headerToken) || !CSRF_TOKEN_PATTERN.test(cookieToken)) {
+      return false;
+    }
+    if (!constantTimeEqualHex(headerToken, cookieToken)) return false;
+    return isTokenActive(headerToken);
+  }
+
   return {
-    ensureSessionToken: () => placeholderToken,
-    issueToken: () => placeholderToken,
-    verifyRequest: () => false,
+    ensureSessionToken,
+    issueToken,
+    verifyRequest,
   };
+}
+
+export function enforceSameOriginAndCsrf(
+  req: express.Request,
+  res: express.Response,
+  csrfGuard: CsrfGuard,
+): boolean {
+  const origin = req.headers.origin;
+  const host = req.get('host');
+  const expectedOrigin = host ? `${req.protocol}://${host}` : '';
+  if (!origin || !expectedOrigin || origin !== expectedOrigin) {
+    res.status(403).json({ error: 'Origem não permitida.', code: 'FORBIDDEN_ORIGIN' });
+    return false;
+  }
+  if (!csrfGuard.verifyRequest(req)) {
+    res
+      .status(403)
+      .json({ error: 'Token anti-CSRF ausente ou inválido.', code: 'CSRF_TOKEN_INVALID' });
+    return false;
+  }
+  return true;
 }
 
 export interface AnalyzeApiOptions {
@@ -343,6 +439,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
   const demucsTimeoutMs = options.demucsTimeoutMs ?? DEFAULT_DEMUCS_TIMEOUT_MS;
   const basicPitchTimeoutMs = options.basicPitchTimeoutMs ?? DEFAULT_BASIC_PITCH_TIMEOUT_MS;
   const midiTimeoutMs = options.midiTimeoutMs ?? DEFAULT_MIDI_TIMEOUT_MS;
+  const csrfGuard = options.csrfGuard ?? createCsrfGuard();
 
   const jobs = new Map<string, InternalJobState>();
   let activeJobId: string | null = null;
@@ -353,12 +450,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
   });
 
   function checkSameOrigin(req: express.Request, res: express.Response): boolean {
-    const origin = req.headers.origin;
-    if (origin && origin !== `${req.protocol}://${req.get('host')}`) {
-      res.status(403).json({ error: 'Origem não permitida.', code: 'FORBIDDEN_ORIGIN' });
-      return false;
-    }
-    return true;
+    return enforceSameOriginAndCsrf(req, res, csrfGuard);
   }
 
   function pruneOldJobs(): void {
@@ -466,7 +558,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
       };
       const credentials = getCredentialStatus(runtimeEnv);
 
-      const jobId = randomBytes(4).toString('hex');
+      const jobId = randomBytes(16).toString('hex');
       const now = new Date().toISOString();
       const job: InternalJobState = {
         publicState: {
@@ -723,7 +815,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
 
   router.get('/jobs/:id', (req, res) => {
     const id = req.params.id;
-    if (!/^[a-f0-9]{8}$/.test(id)) {
+    if (!JOB_ID_PATTERN.test(id)) {
       res.status(400).json({ error: 'Identificador de job inválido.', code: 'INVALID_JOB_ID' });
       return;
     }
@@ -738,7 +830,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
   router.delete('/jobs/:id', (req, res) => {
     if (!checkSameOrigin(req, res)) return;
     const id = req.params.id;
-    if (!/^[a-f0-9]{8}$/.test(id)) {
+    if (!JOB_ID_PATTERN.test(id)) {
       res.status(400).json({ error: 'Identificador de job inválido.', code: 'INVALID_JOB_ID' });
       return;
     }
