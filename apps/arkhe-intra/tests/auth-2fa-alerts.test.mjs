@@ -404,12 +404,18 @@ test('UI de login e credenciais expõe fluxos 2FA e alertas em pt-BR sem sinks i
     fileURLToPath(new URL('../app/credenciais/page.tsx', import.meta.url)),
     'utf8',
   );
+  const securityPanelSrc = readFileSync(
+    fileURLToPath(new URL('../components/account-security-panel.tsx', import.meta.url)),
+    'utf8',
+  );
   assert.ok(loginFormSrc.includes('Código 2FA (TOTP)'));
   assert.ok(loginFormSrc.includes('TOTP_REQUIRED'));
-  assert.ok(credentialsSrc.includes('Segurança da conta · 2FA (TOTP) e alertas de login'));
-  assert.ok(credentialsSrc.includes('Alertas recentes de login e atividade suspeita'));
+  assert.ok(credentialsSrc.includes('<AccountSecurityPanel'));
+  assert.ok(securityPanelSrc.includes('Segurança da conta · 2FA (TOTP) e alertas de login'));
+  assert.ok(securityPanelSrc.includes('Alertas recentes de login e atividade suspeita'));
   assert.equal(loginFormSrc.includes('dangerouslySetInnerHTML'), false);
   assert.equal(credentialsSrc.includes('dangerouslySetInnerHTML'), false);
+  assert.equal(securityPanelSrc.includes('dangerouslySetInnerHTML'), false);
 });
 
 test('consumer_lgpd_retention_purges_expired_login_history_and_security_alerts_after_real_login_flow', async () => {
