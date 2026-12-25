@@ -1,5 +1,11 @@
 from ..teleology.constraint_engine import VerificationOutcome
-from .gate import GateDecision, MetacognitiveGate
+from .gate import (
+    MAX_SELF_REFERENCE_DEPTH,
+    GateDecision,
+    MetacognitiveGate,
+    SelfReferenceEnvelope,
+    SelfReferenceViolationError,
+)
 from .graduated_response import (
     AUTHORITY_TOKEN_SIGNATURE_DOMAIN,
     DITL_APPROVAL_SIGNATURE_DOMAIN,
@@ -24,24 +30,31 @@ from .interrupt import (
     MetacognitiveProfile,
 )
 from .rollback import (
+    MAX_STATE_DEPTH,
     Checkpoint,
     CheckpointHandle,
     ContainmentStatus,
+    CyclicStateReferenceError,
     KillSwitchEngagedError,
     RollbackManager,
     RollbackVerificationError,
+    StateDepthExceededError,
+    StateRecursionError,
 )
 
 __all__ = [
     "AUTHORITY_TOKEN_SIGNATURE_DOMAIN",
     "DITL_APPROVAL_SIGNATURE_DOMAIN",
     "HALT_RECOVERY_OPERATION_ID",
+    "MAX_SELF_REFERENCE_DEPTH",
+    "MAX_STATE_DEPTH",
     "AuthorityKeyRegistry",
     "AuthorityToken",
     "AuthorityTokenError",
     "Checkpoint",
     "CheckpointHandle",
     "ContainmentStatus",
+    "CyclicStateReferenceError",
     "DitlApprovalEnvelope",
     "DitlReplayRegistry",
     "GateDecision",
@@ -56,8 +69,12 @@ __all__ = [
     "ProvisionalPermissionToken",
     "RollbackManager",
     "RollbackVerificationError",
+    "SelfReferenceEnvelope",
+    "SelfReferenceViolationError",
     "StageJumpError",
     "StageTransition",
+    "StateDepthExceededError",
+    "StateRecursionError",
     "VerificationOutcome",
     "authority_pubkey_hex_from_private_hex",
     "generate_authority_keypair",
