@@ -716,7 +716,7 @@ test('test_api_tokens_panel_wcag22_semantics_and_css_controls', () => {
   }
 
   // 3. WCAG 2.2 SC 1.3.1: Decorative Lucide icons must declare aria-hidden="true".
-  for (const iconName of ['KeyRound', 'EyeOff', 'Eye', 'RefreshCw']) {
+  for (const iconName of ['KeyRound', 'EyeOff', 'Eye']) {
     const iconTags = panelSource.match(new RegExp(`<${iconName}\\b[^>]*>`, 'g')) ?? [];
     assert.ok(iconTags.length > 0, `api-tokens-panel.tsx deve renderizar o ícone <${iconName}>`);
     for (const tag of iconTags) {
@@ -994,24 +994,21 @@ test('test_api_tokens_panel_blocks_mint_form_fail_closed_on_config_error', () =>
   );
 });
 
-test('test_api_tokens_panel_disables_retry_while_fetching', () => {
+test('ApiTokensPanel: unifica loading/erro/retry da lista de tokens em QueryPanelState com retryDisabled', () => {
   const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
 
-  const errorBranchMatch = panelSource.match(
-    /listState\.kind === 'error'\s*\?\s*\(\s*<div className="api-tokens-error-state"[^>]*>([\s\S]*?)<\/div>\s*\)/,
+  // 1. Remoção do bloco manual de erro sem disabled
+  assert.equal(
+    panelSource.includes('className="api-tokens-error-state"'),
+    false,
+    'components/api-tokens-panel.tsx deve remover o bloco manual .api-tokens-error-state sem guarda de retry',
   );
-  assert.ok(
-    errorBranchMatch,
-    'api-tokens-panel.tsx deve manter o ramo listState.kind === "error" com .api-tokens-error-state',
-  );
-  const errorBranch = errorBranchMatch[1];
 
+  // 2. Reutilização de QueryPanelState na lista de tokens com retryDisabled={tokensQuery.isFetching}
   assert.match(
-    errorBranch,
-    /<button\b[^>]*type="button"[^>]*disabled=\{tokensQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*(?:void\s+)?tokensQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
-    'botão "Tentar novamente" do estado de erro em api-tokens-panel.tsx deve declarar disabled={tokensQuery.isFetching} e acionar tokensQuery.refetch()',
+    panelSource,
+    /<QueryPanelState[\s\S]*?isPending=\{listState\.kind === 'loading'\}[\s\S]*?isError=\{listState\.kind === 'error'\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+tokensQuery\.refetch\(\)\}[\s\S]*?retryDisabled=\{tokensQuery\.isFetching\}[\s\S]*?isEmpty=\{listState\.kind === 'empty'\}[\s\S]*?>[\s\S]*?<div\s+className="nonce-table-wrap">[\s\S]*?<\/QueryPanelState>/,
+    'components/api-tokens-panel.tsx deve envolver a lista de tokens em <QueryPanelState> com onRetry e retryDisabled={tokensQuery.isFetching}',
   );
 });
-
-
 

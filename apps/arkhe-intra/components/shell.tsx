@@ -24,7 +24,7 @@ import {
   Users,
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
-import { api, buildLoginRedirectHref } from '@/lib/client';
+import { api, buildLoginRedirectHref, resolveShellStatusBannerState } from '@/lib/client';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
@@ -179,6 +179,26 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   const configuredSurfaceUrls = getConfiguredSurfaceUrls();
   const hasConfiguredSurfaces = Object.keys(configuredSurfaceUrls).length > 0;
+  const bannerState = resolveShellStatusBannerState({
+    data: dashboard.data,
+    isError: dashboard.isError,
+  });
+
+  async function handleLogout() {
+    if (logoutBusy) return;
+    setLogoutBusy(true);
+    setLogoutError('');
+    try {
+      await api('logout', {});
+      queryClient.clear();
+      setMenuOpen(false);
+      router.push('/login');
+    } catch {
+      setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
+    } finally {
+      setLogoutBusy(false);
+    }
+  }
 
   return (
     <>
@@ -267,53 +287,22 @@ export function Shell({ children }: { children: React.ReactNode }) {
           aria-label="Sair da conta"
           disabled={logoutBusy}
           aria-busy={logoutBusy || undefined}
-          onClick={async () => {
-            if (logoutBusy) return;
-            setLogoutBusy(true);
-            setLogoutError('');
-            try {
-              await api('logout', {});
-              queryClient.clear();
-              setMenuOpen(false);
-              router.push('/login');
-            } catch {
-              setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-            } finally {
-              setLogoutBusy(false);
-            }
-          }}
+          onClick={() => void handleLogout()}
         >
           <LogOut size={18} />
         </button>
       </header>
       <div className="status-banner">
-        <LiveStatus
-          message={
-            dashboard.data
-              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'Aprovado' : 'Reprovado'} · ${dashboard.data.counts.events} eventos registrados`
-              : dashboard.isError
-                ? 'Integridade da trilha local: Falha ao consultar o estado da trilha'
-                : 'Integridade da trilha local: Consultando…'
-          }
-        >
-          <Badge
-            verdict={
-              dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
-            }
-          />{' '}
+        <LiveStatus message={bannerState.liveMessage}>
+          <Badge verdict={bannerState.verdict} />{' '}
           <span>
-            <strong>Integridade da trilha local</strong> ·{' '}
-            {dashboard.data
-              ? `${dashboard.data.counts.events} eventos registrados`
-              : dashboard.isError
-                ? 'Falha ao consultar o estado da trilha'
-                : 'Consultando…'}
+            <strong>Integridade da trilha local</strong> · {bannerState.summaryText}
           </span>
         </LiveStatus>
-        {dashboard.isError ? (
+        {bannerState.kind === 'error' ? (
           <button
             type="button"
-            className="button secondary"
+            className="billing-retry-btn"
             disabled={dashboard.isFetching}
             onClick={() => void dashboard.refetch()}
           >
