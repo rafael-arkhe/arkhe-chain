@@ -1673,6 +1673,78 @@ class PretrainingModelRegistry:
 
         return bundle_prov_digest, bundle_card_digest
 
+    def _validate_gpai_data_provenance_for_finetuning(
+        self,
+        *,
+        promotion_bundle: FineTuningPromotionBundle,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1,
+    ) -> tuple[str, str]:
+        """Valida em modo fail-closed DATA-G1..G3 em pós-treino (`TrainingDataProvenanceRecord` + `VersionedDataCard`)."""
+        try:
+            gpai_summary = validate_gpai_training_data_provenance(
+                f1_finetune_dataset_manifest.training_data_provenance,
+                f1_finetune_dataset_manifest.versioned_data_card,
+            )
+        except ExperimentContractError as exc:
+            mapped_reason = exc.reason or REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+            if exc.reason == "missing_training_data_provenance":
+                mapped_reason = REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+            elif exc.reason == "missing_versioned_data_card":
+                mapped_reason = REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+            reasons = tuple(
+                dict.fromkeys((mapped_reason, exc.reason) if exc.reason else (mapped_reason,))
+            )
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09 (DATA-G1..G3): proveniência GPAI / VersionedDataCard inválida no fine-tuning — {exc}",
+                reason=mapped_reason,
+                reasons=reasons,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
+
+        expected_prov_digest = _normalize_digest_hex(
+            gpai_summary["training_data_provenance_digest"]
+        )
+        expected_card_digest = _normalize_digest_hex(gpai_summary["data_card_digest"])
+
+        bundle_prov_digest = _normalize_digest_hex(promotion_bundle.training_data_provenance_digest)
+        bundle_card_digest = _normalize_digest_hex(promotion_bundle.versioned_data_card_digest)
+
+        if bundle_prov_digest is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G1/G2): FineTuningPromotionBundle exige "
+                "training_data_provenance_digest SHA-256 não-nulo.",
+                reason=REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if expected_prov_digest is None or not hmac.compare_digest(
+            bundle_prov_digest, expected_prov_digest
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G1/G2): training_data_provenance_digest do FineTuningPromotionBundle "
+                "diverge do digest canônico de f1_finetune_dataset_manifest.training_data_provenance.",
+                reason=REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        if bundle_card_digest is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G3): FineTuningPromotionBundle exige "
+                "versioned_data_card_digest SHA-256 não-nulo.",
+                reason=REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if expected_card_digest is None or not hmac.compare_digest(
+            bundle_card_digest, expected_card_digest
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G3): versioned_data_card_digest do FineTuningPromotionBundle "
+                "diverge do digest canônico de f1_finetune_dataset_manifest.versioned_data_card.",
+                reason=REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        return bundle_prov_digest, bundle_card_digest
+
     def promote(
         self,
         model_id: str,
@@ -2514,9 +2586,19 @@ class PretrainingModelRegistry:
         try:
             f1_dataset_digest = f1_finetune_dataset_manifest.canonical_digest()
         except ExperimentContractError as exc:
+            mapped_reason = exc.reason
+            if exc.reason == "missing_training_data_provenance":
+                mapped_reason = REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+            elif exc.reason == "missing_versioned_data_card":
+                mapped_reason = REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+            reasons = tuple(
+                dict.fromkeys((mapped_reason, exc.reason) if exc.reason else (mapped_reason,))
+            )
             raise ModelRegistryLifecycleError(
                 f"INV-ARKHE-09: f1_finetune_dataset_manifest rejeitado — {exc}",
-                reason=exc.reason,
+                reason=mapped_reason,
+                reasons=reasons,
+                invariant=MODEL_ARTIFACT_INVARIANT,
             ) from exc
 
         if not isinstance(promotion_bundle, FineTuningPromotionBundle):
@@ -2664,6 +2746,13 @@ class PretrainingModelRegistry:
             now=effective_now,
         )
 
+        verified_prov_digest, verified_card_digest_data = (
+            self._validate_gpai_data_provenance_for_finetuning(
+                promotion_bundle=promotion_bundle,
+                f1_finetune_dataset_manifest=f1_finetune_dataset_manifest,
+            )
+        )
+
         extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
         for reserved in (
             "expected_base_model_digest",
@@ -2675,6 +2764,8 @@ class PretrainingModelRegistry:
             "expected_algorithm_id",
             "expected_derived_epistemic_state",
             "expected_epistemic_derivation_digest",
+            "expected_training_data_provenance_digest",
+            "expected_versioned_data_card_digest",
             "now",
         ):
             extra_kwargs.pop(reserved, None)
@@ -2691,6 +2782,8 @@ class PretrainingModelRegistry:
                 expected_algorithm_id=verified_algorithm_id,
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
+                expected_training_data_provenance_digest=verified_prov_digest,
+                expected_versioned_data_card_digest=verified_card_digest_data,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -2717,6 +2810,8 @@ class PretrainingModelRegistry:
             aibom_digest=verified_aibom_digest,
             algorithm_card_digest=verified_card_digest,
             derived_epistemic_state=verified_epistemic_state,
+            training_data_provenance_digest=verified_prov_digest,
+            versioned_data_card_digest=verified_card_digest_data,
         )
         self._adapter_artifacts[clean_adapter_id] = adapter_artifact
         if adapter_bytes is not None:
@@ -2782,6 +2877,8 @@ class FineTunedAdapterPromotionRecord:
     aibom_digest: str | None = None
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
 
 
 __all__ = [

@@ -25,6 +25,7 @@ import {
   resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
+  resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
   UI_ERROR_FALLBACK,
@@ -4476,4 +4477,95 @@ test('arkhe-intra recovery boundaries use shared @arkhe/ui views with home and w
   assert.equal(loadingSrc.includes('className="panel status-page"'), false, 'app/loading.tsx deve substituir o fallback artesanal .status-page');
 });
 
+test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso com retry', () => {
+  // 1. Contrato executável do helper puro resolveShellStatusBannerState (3 estados mutuamente exclusivos)
+  assert.deepEqual(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: true, counts: { events: 42 } },
+      isError: false,
+    }),
+    {
+      kind: 'ready',
+      verdict: 'PASS',
+      summaryText: '42 eventos registrados',
+      liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
+    },
+    'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
+  );
+  assert.deepEqual(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: false, counts: { events: 7 } },
+      isError: false,
+    }),
+    {
+      kind: 'ready',
+      verdict: 'FAIL',
+      summaryText: '7 eventos registrados',
+      liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
+    },
+    'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
+  );
+  assert.deepEqual(
+    resolveShellStatusBannerState({
+      data: undefined,
+      isError: true,
+    }),
+    {
+      kind: 'error',
+      verdict: 'INCONCLUSIVE',
+      summaryText: 'Falha ao consultar trilha local',
+      liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+    },
+    'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
+  );
+  assert.deepEqual(
+    resolveShellStatusBannerState({
+      data: undefined,
+      isError: false,
+    }),
+    {
+      kind: 'loading',
+      verdict: 'INCONCLUSIVE',
+      summaryText: 'Consultando…',
+      liveMessage: 'Integridade da trilha local: Consultando…',
+    },
+    'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
+  );
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+
+  // 2. Logout fail-closed com guarda explícita logoutBusy
+  assert.match(
+    shellSrc,
+    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState\(\s*false\s*\)/,
+    'components/shell.tsx deve declarar estado booleano explícito logoutBusy',
+  );
+  assert.match(
+    shellSrc,
+    /if\s*\(\s*logoutBusy\s*\)\s*return;[\s\S]*?setLogoutBusy\(\s*true\s*\)[\s\S]*?setLogoutError\(\s*''\s*\)[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\)[\s\S]*?finally\s*\{[\s\S]*?setLogoutBusy\(\s*false\s*\)/,
+    'handler de logout em components/shell.tsx deve guardar reentrância com logoutBusy, limpar logoutError e liberar logoutBusy no finally',
+  );
+  assert.match(
+    shellSrc,
+    /<button[\s\S]*?aria-label="Sair da conta"[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy \|\| undefined\}/,
+    'botão Sair da conta em components/shell.tsx deve aplicar disabled={logoutBusy} e aria-busy={logoutBusy || undefined}',
+  );
+
+  // 3. Banner de status sem ternário binário preso em Consultando… e com retry no ramo de erro
+  assert.equal(
+    shellSrc.includes("dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'"),
+    false,
+    'components/shell.tsx não deve manter o ternário binário dashboard.data ? ... : Consultando…',
+  );
+  assert.match(
+    shellSrc,
+    /resolveShellStatusBannerState\(\{\s*data:\s*dashboard\.data,\s*isError:\s*dashboard\.isError,?\s*\}\)/,
+    'components/shell.tsx deve derivar o estado do banner a partir de dashboard.data e dashboard.isError via resolveShellStatusBannerState',
+  );
+  assert.match(
+    shellSrc,
+    /bannerState\.kind === 'error'[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{dashboard\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'status-banner em components/shell.tsx deve oferecer botão inline type="button" "Tentar novamente" com disabled={dashboard.isFetching} chamando dashboard.refetch()',
+  );
+});
 

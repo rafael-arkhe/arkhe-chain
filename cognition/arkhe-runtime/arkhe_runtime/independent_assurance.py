@@ -8024,6 +8024,8 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Avalia em modo fail-closed um `FineTuningPromotionBundle` (SFT/QLoRA/DPO)."""
@@ -8042,6 +8044,8 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
 
@@ -8061,6 +8065,8 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Exige aprovação fail-closed do `FineTuningPromotionBundle` ou levanta `PretrainingPromotionError`."""
@@ -8078,6 +8084,8 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
         if not decision.eligible:
@@ -8370,6 +8378,8 @@ def verify_finetuning_promotion_eligibility(
     expected_algorithm_id: str | None = None,
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
+    expected_training_data_provenance_digest: str | None = None,
+    expected_versioned_data_card_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção de adaptador SFT/QLoRA/DPO."""
@@ -8472,6 +8482,26 @@ def verify_finetuning_promotion_eligibility(
         )
     )
 
+    # Validação DATA-G1..G3 (EU AI Act Art. 53): proveniência GPAI e VersionedDataCard fail-closed.
+    prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if prov_digest is None:
+        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+    elif expected_training_data_provenance_digest is not None:
+        expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
+        if expected_prov_digest is None or not hmac.compare_digest(
+            prov_digest, expected_prov_digest
+        ):
+            reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+    if card_digest is None:
+        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+    elif expected_versioned_data_card_digest is not None:
+        expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
+        if expected_card_digest is None or not hmac.compare_digest(
+            card_digest, expected_card_digest
+        ):
+            reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
+
     if (
         isinstance(bundle.external_replication_count, bool)
         or not isinstance(bundle.external_replication_count, int)
@@ -8553,9 +8583,14 @@ def verify_finetuning_promotion_eligibility(
             reasons.append("invalid_f1_finetune_dataset_manifest")
         else:
             try:
+                manifest_canonical = f1_finetune_dataset_manifest.to_canonical_dict()
                 manifest_digest = f1_finetune_dataset_manifest.canonical_digest()
             except ExperimentContractError as exc:
                 reasons.append(exc.reason or "invalid_f1_finetune_dataset_manifest")
+                if exc.reason == "missing_training_data_provenance":
+                    reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                elif exc.reason == "missing_versioned_data_card":
+                    reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
             else:
                 if f1_dataset_digest is None or not hmac.compare_digest(
                     manifest_digest, f1_dataset_digest
@@ -8570,6 +8605,24 @@ def verify_finetuning_promotion_eligibility(
                     reasons.append("tokenizer_digest_mismatch")
                 if f1_finetune_dataset_manifest.method != bundle.method:
                     reasons.append("finetuning_method_mismatch")
+                manifest_prov_digest = _normalize_sha256_hex(
+                    manifest_canonical.get("training_data_provenance_digest")
+                )
+                manifest_card_digest = _normalize_sha256_hex(
+                    manifest_canonical.get("versioned_data_card_digest")
+                )
+                if (
+                    prov_digest is not None
+                    and manifest_prov_digest is not None
+                    and not hmac.compare_digest(prov_digest, manifest_prov_digest)
+                ):
+                    reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+                if (
+                    card_digest is not None
+                    and manifest_card_digest is not None
+                    and not hmac.compare_digest(card_digest, manifest_card_digest)
+                ):
+                    reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
 
     if adapter_artifact is not None:
         if not isinstance(adapter_artifact, FineTuningAdapterArtifact):

@@ -794,4 +794,66 @@ export const INTRA_RECOVERY_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
   },
 ];
 
+export type ShellStatusBannerVerdict = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+
+export type ShellStatusBannerState =
+  | {
+      readonly kind: 'ready';
+      readonly verdict: 'PASS' | 'FAIL';
+      readonly summaryText: string;
+      readonly liveMessage: string;
+    }
+  | {
+      readonly kind: 'error';
+      readonly verdict: 'INCONCLUSIVE';
+      readonly summaryText: 'Falha ao consultar trilha local';
+      readonly liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local';
+    }
+  | {
+      readonly kind: 'loading';
+      readonly verdict: 'INCONCLUSIVE';
+      readonly summaryText: 'Consultando…';
+      readonly liveMessage: 'Integridade da trilha local: Consultando…';
+    };
+
+export interface ShellStatusBannerInput {
+  readonly data?: {
+    readonly auditIntegrity: boolean;
+    readonly counts: { readonly events: number };
+  } | null;
+  readonly isError: boolean;
+}
+
+export function resolveShellStatusBannerState({
+  data,
+  isError,
+}: ShellStatusBannerInput): ShellStatusBannerState {
+  if (data) {
+    const verdict = data.auditIntegrity ? 'PASS' : 'FAIL';
+    const statusLabel = data.auditIntegrity ? 'Aprovado' : 'Reprovado';
+    const summaryText = `${data.counts.events} eventos registrados`;
+    return {
+      kind: 'ready',
+      verdict,
+      summaryText,
+      liveMessage: `Integridade da trilha local: ${statusLabel} · ${summaryText}`,
+    };
+  }
+  if (isError) {
+    return {
+      kind: 'error',
+      verdict: 'INCONCLUSIVE',
+      summaryText: 'Falha ao consultar trilha local',
+      liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+    };
+  }
+  return {
+    kind: 'loading',
+    verdict: 'INCONCLUSIVE',
+    summaryText: 'Consultando…',
+    liveMessage: 'Integridade da trilha local: Consultando…',
+  };
+}
+
+
 
