@@ -1622,7 +1622,7 @@ class ArkheAskCitationVerifier:
 
         if response.status_code == 200:
             try:
-                body = response.json()
+                body = response.json(parse_constant=_reject_non_finite_json_constant)
                 proof_raw = body["citation_proof"]
                 if not isinstance(proof_raw, dict):
                     raise TypeError("citation_proof deve ser objeto JSON.")
@@ -1696,7 +1696,7 @@ class ArkheAskCitationVerifier:
 
         if response.status_code == 422:
             try:
-                body = response.json()
+                body = response.json(parse_constant=_reject_non_finite_json_constant)
             except ValueError:
                 body = {}
             error_code = str(body.get("error", "unsupported_claim"))
@@ -2008,6 +2008,11 @@ class UpstreamInferenceProxy:
                     "vllm_malformed_chunk",
                     "Chunk SSE malformado recebido do vLLM.",
                 ) from exc
+            if not isinstance(chunk, dict):
+                raise UpstreamServingError(
+                    "vllm_malformed_chunk",
+                    "Chunk SSE malformado recebido do vLLM.",
+                )
             choices = chunk.get("choices") or []
             if not choices:
                 continue
@@ -2032,6 +2037,11 @@ class UpstreamInferenceProxy:
                     "ollama_malformed_chunk",
                     "Chunk NDJSON malformado recebido do Ollama.",
                 ) from exc
+            if not isinstance(chunk, dict):
+                raise UpstreamServingError(
+                    "ollama_malformed_chunk",
+                    "Chunk NDJSON malformado recebido do Ollama.",
+                )
             message = chunk.get("message") or {}
             text = message.get("content")
             if text is None:
@@ -2111,7 +2121,7 @@ class UpstreamInferenceProxy:
             )
 
         try:
-            body = response.json()
+            body = response.json(parse_constant=_reject_non_finite_json_constant)
         except ValueError as exc:
             raise UpstreamServingError(
                 f"{request.backend.value}_vision_malformed_response",
@@ -2164,31 +2174,31 @@ class UpstreamInferenceProxy:
             if len(lines) >= 3 and lines[-1].strip() == "```":
                 cleaned = "\n".join(lines[1:-1]).strip()
 
-        parsed: Any = None
         if cleaned.startswith("{"):
             try:
                 parsed = _loads_strict_json(cleaned)
             except ValueError as exc:
                 raise UpstreamServingError(
                     "vision_malformed_response",
-                    f"Resposta JSON malformada ou com constante não finita recebida do VLM/OCR: {exc}",
+                    f"FAIL_CLOSED: resposta JSON malformada ou com constante não finita recebida do VLM/OCR: {exc}",
                 ) from exc
-
-        if isinstance(parsed, dict):
+            if not isinstance(parsed, dict):
+                raise UpstreamServingError(
+                    "vision_malformed_response",
+                    "FAIL_CLOSED: payload de regiões do VLM/OCR não é um objeto JSON.",
+                )
             unexpected_root_keys = sorted(set(parsed.keys()) - _ALLOWED_VISION_ROOT_KEYS)
             if unexpected_root_keys:
                 raise UpstreamServingError(
                     "vision_malformed_response",
-                    "Resposta JSON do VLM/OCR contém chaves não permitidas na raiz: "
+                    "FAIL_CLOSED: resposta JSON do VLM/OCR contém chaves não permitidas na raiz: "
                     f"{', '.join(unexpected_root_keys)}.",
                 )
-
-        if isinstance(parsed, dict) and "regions" in parsed:
             raw_regions = parsed.get("regions")
             if not isinstance(raw_regions, list) or not raw_regions:
                 raise UpstreamServingError(
                     "vision_ungrounded_response",
-                    "Backend VLM/OCR retornou 'regions' vazio; resposta sem ancoragem recusada.",
+                    "Backend VLM/OCR retornou 'regions' ausente ou vazio; resposta sem ancoragem recusada.",
                 )
             regions: list[GroundedRegion] = []
             for idx, item in enumerate(raw_regions):
@@ -2201,7 +2211,7 @@ class UpstreamInferenceProxy:
                 if unexpected_region_keys:
                     raise UpstreamServingError(
                         "vision_malformed_response",
-                        f"Região #{idx} retornada pelo VLM/OCR contém chaves não permitidas: "
+                        f"FAIL_CLOSED: região #{idx} retornada pelo VLM/OCR contém chaves não permitidas: "
                         f"{', '.join(unexpected_region_keys)}.",
                     )
                 raw_bbox = item.get("bbox")
@@ -2659,7 +2669,7 @@ class WhisperStreamingSttAdapter:
                         f"Serviço STT Whisper retornou HTTP {resp.status_code}.",
                     )
                 try:
-                    body = resp.json()
+                    body = resp.json(parse_constant=_reject_non_finite_json_constant)
                     text = str(body.get("text", ""))
                 except ValueError as exc:
                     raise UpstreamServingError(
