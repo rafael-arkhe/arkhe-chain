@@ -1281,3 +1281,137 @@ impl CustodyReceiptStore for InMemoryCustodyStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pending_calendar_ops(calendar_uri: &str) -> Vec<u8> {
+        let uri_bytes = calendar_uri.as_bytes();
+        let mut payload = Vec::with_capacity(uri_bytes.len() + 2);
+        payload.push(uri_bytes.len() as u8);
+        payload.extend_from_slice(uri_bytes);
+
+        let mut ops = Vec::with_capacity(1 + 8 + 1 + payload.len());
+        ops.push(0x00); // OP_ATTESTATION
+        ops.extend_from_slice(&[0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9, 0x0c, 0x8e]);
+        ops.push(payload.len() as u8);
+        ops.extend_from_slice(&payload);
+        ops
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_ots_calendar_client_propagates_w3c_trace_headers() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-ask-ots-test", "info").await;
+            })
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock OTS calendar");
+        let addr = listener.local_addr().unwrap();
+        let calendar_url = format!("http://{addr}");
+        let calendar_ops = sample_pending_calendar_ops(&calendar_url);
+        let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let head = text.split("\r\n\r\n").next().unwrap_or("");
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push((request_line.clone(), headers));
+
+                let body: &[u8] = if request_line.starts_with("POST /digest ") {
+                    &calendar_ops
+                } else {
+                    b"upgraded-ots-bytes"
+                };
+                let resp_head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp_head.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            }
+        });
+
+        let client = HttpOtsCalendarClient::new_with_policy(vec![calendar_url.clone()], true)
+            .expect("construir HttpOtsCalendarClient");
+        let expected_trace_id = "0123456789abcdef0123456789abcdef";
+        let expected_tracestate = "arkhe=ots-calendar";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("arkhe_ask.ots.calendar");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let (submission, upgraded) = async {
+            let sub = client
+                .submit_digest(&[0x42; 32])
+                .await
+                .expect("submit_digest deve suceder");
+            let upg = client
+                .upgrade_commitment(&calendar_url, &[0x99; 16])
+                .await
+                .expect("upgrade_commitment deve suceder");
+            (sub, upg)
+        }
+        .instrument(span)
+        .await;
+
+        assert_eq!(submission.calendar_url, calendar_url);
+        assert_eq!(upgraded.as_deref(), Some(b"upgraded-ots-bytes".as_slice()));
+        server.await.unwrap();
+
+        let recorded = captured.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "esperadas 2 requisições OTS (submit + upgrade)"
+        );
+        for (req_line, headers) in recorded.iter() {
+            let tp = headers.get("traceparent").cloned().unwrap_or_default();
+            assert!(
+                tp.starts_with(&format!("00-{expected_trace_id}-")),
+                "HttpOtsCalendarClient ({req_line}) deve propagar traceparent W3C, obtido: {tp:?}"
+            );
+            assert_eq!(
+                headers.get("tracestate").map(String::as_str),
+                Some(expected_tracestate),
+                "HttpOtsCalendarClient ({req_line}) deve propagar tracestate W3C"
+            );
+        }
+    }
+}

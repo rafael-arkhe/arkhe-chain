@@ -260,3 +260,103 @@ impl crate::pipeline::Embedder for AzureOpenAiProvider {
         Ok(embedding)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn azure_openai_provider_propagates_w3c_trace_headers() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-ask-azure-test", "info").await;
+            })
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock Azure OpenAI");
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let head = text.split("\r\n\r\n").next().unwrap_or("");
+            let mut headers = HashMap::new();
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            *captured_clone.lock().unwrap() = headers;
+
+            let body = r#"{"choices":[{"message":{"content":"{\"answer\":\"ok\",\"claims\":[{\"text\":\"fato\",\"evidence_id\":\"c1\"}]}"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let provider = AzureOpenAiProvider::new(
+            &format!("http://{addr}"),
+            "gpt-4o",
+            "2024-10-21",
+            "test-api-key",
+        )
+        .expect("construir AzureOpenAiProvider");
+
+        let expected_trace_id = "abcdef0123456789abcdef0123456789";
+        let expected_tracestate = "arkhe=azure-openai";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("arkhe_ask.azure.post_json");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let chunk = StoredChunk {
+            id: "c1".into(),
+            tenant_id: "tenant-1".into(),
+            text: "fato verificável".into(),
+        };
+        let answer = provider
+            .answer("qual é o fato?", &[chunk])
+            .instrument(span)
+            .await
+            .expect("AzureOpenAiProvider::answer deve suceder");
+        assert_eq!(answer.answer, "ok");
+        server.await.unwrap();
+
+        let headers = captured.lock().unwrap();
+        let tp = headers.get("traceparent").cloned().unwrap_or_default();
+        assert!(
+            tp.starts_with(&format!("00-{expected_trace_id}-")),
+            "AzureOpenAiProvider::post_json deve propagar traceparent W3C, obtido: {tp:?}"
+        );
+        assert_eq!(
+            headers.get("tracestate").map(String::as_str),
+            Some(expected_tracestate),
+            "AzureOpenAiProvider::post_json deve propagar tracestate W3C"
+        );
+    }
+}

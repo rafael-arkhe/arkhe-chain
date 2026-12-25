@@ -1971,6 +1971,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
@@ -1985,6 +1986,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -2073,6 +2075,7 @@ name = "arkhe-runtime-client"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-telemetry",
  "axum 0.8.9",
  "base64 0.22.1",
  "chrono",
@@ -2085,6 +2088,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
