@@ -112,6 +112,9 @@ from arkhe_runtime.arch_expressivity_bench import (
     EXPRESSIVITY_CLASS_TC0 as EXPRESSIVITY_CLASS_TC0,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_TC0_SSM_LINEAR as EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+)
+from arkhe_runtime.arch_expressivity_bench import (
     PERMUTATION_STATUS_IN_CLASS as PERMUTATION_STATUS_IN_CLASS,
 )
 from arkhe_runtime.arch_expressivity_bench import (
@@ -131,6 +134,9 @@ from arkhe_runtime.arch_expressivity_bench import (
 )
 from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
     ArchExpressivityBenchError,
@@ -7105,7 +7111,7 @@ def _validate_arch_g2_bundle_fields(
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
-        clean_expressivity == EXPRESSIVITY_CLASS_TC0
+        clean_expressivity in TC0_EXPRESSIVITY_CLASSES
         and clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
@@ -7139,7 +7145,7 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
             else:
                 if (
-                    clean_expressivity == EXPRESSIVITY_CLASS_TC0
+                    clean_expressivity in TC0_EXPRESSIVITY_CLASSES
                     or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)

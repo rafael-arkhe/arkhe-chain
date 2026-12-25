@@ -5992,6 +5992,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         ARCH_G2_REQUIRED_LENGTHS,
         EXPRESSIVITY_CLASS_NC1,
         EXPRESSIVITY_CLASS_TC0,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
         PERMUTATION_STATUS_IN_CLASS,
         PERMUTATION_STATUS_OUT_OF_CLASS,
         REASON_ARCH_G2_DIGEST_MISMATCH,
@@ -6336,6 +6337,48 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         now=NOW,
     )
     assert dec_nc1_ok.eligible is True
+
+    # 7b. Paridade TC0_SSM_LINEAR em ARCH-G2: aprovado como OUT_OF_CLASS e bloqueado se alegar IN_CLASS
+    ssm_ok_bundle = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+    )
+    dec_ssm_ok = gate.enforce(
+        ssm_ok_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_ssm_ok.eligible is True
+
+    ssm_in_class_bundle = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+    )
+    dec_ssm_bad = gate.evaluate(
+        ssm_in_class_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_ssm_bad.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_ssm_bad.reasons
 
     # 8. Consumidor real PretrainingModelRegistry.promote(): bloqueia falha S5 como NC1 e aprova com OUT_OF_CLASS
     priv_hex, pub_hex = generate_evaluator_keypair()

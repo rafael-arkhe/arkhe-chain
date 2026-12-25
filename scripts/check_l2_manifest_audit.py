@@ -2,7 +2,7 @@
 """Contrato de esquema e tipos da auditoria de manifestos L2 em CI (`ARCH-G1..G2`).
 
 Define a interface canônica de manifestos de modelos L2 (classes de expressividade
-`TC0`, `NC1`, `HYBRID_EXPLICIT_STATE`, veredito `OUT_OF_CLASS` para composição de
+`TC0`, `TC0_SSM_LINEAR`, `NC1`, `HYBRID_EXPLICIT_STATE`, veredito `OUT_OF_CLASS` para composição de
 permutação e registros de benchmark negativo), preservando `ModelRegistry` passivo
 em runtime.
 
@@ -51,6 +51,7 @@ class ExpressivityClass(str, Enum):
     """Classes teóricas canônicas de expressividade arquitetural (`ARCH-G1`)."""
 
     TC0 = "TC0"
+    TC0_SSM_LINEAR = "TC0_SSM_LINEAR"
     NC1 = "NC1"
     HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
 
@@ -70,6 +71,12 @@ class NegativeBenchmarkVerdict(str, Enum):
 
 
 ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(item.value for item in ExpressivityClass)
+TC0_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
+    {
+        ExpressivityClass.TC0.value,
+        ExpressivityClass.TC0_SSM_LINEAR.value,
+    }
+)
 ALLOWED_PERMUTATION_VERDICTS: frozenset[str] = frozenset(item.value for item in PermutationVerdict)
 ALLOWED_NEGATIVE_VERDICTS: frozenset[str] = frozenset(
     item.value for item in NegativeBenchmarkVerdict
@@ -319,7 +326,10 @@ def validate_schema_contract(root: Path = ROOT) -> list[L2ManifestAuditViolation
             L2ManifestAuditViolation(
                 ERR_SCHEMA_INVALID,
                 source,
-                "Schema L2 deve restringir `expressivity_class` a TC0, NC1 e HYBRID_EXPLICIT_STATE.",
+                (
+                    "Schema L2 deve restringir `expressivity_class` a "
+                    f"{sorted(ALLOWED_EXPRESSIVITY_CLASSES)}."
+                ),
             )
         )
 
@@ -591,14 +601,14 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                 )
             )
 
-        # Regra teórica ARCH-G1 + ARCH-G2: TC0 não pode alegar resolver composição de permutação S_n (n>=5)
-        if expressivity_class == ExpressivityClass.TC0.value and claims_solves is True:
+        # Regra teórica ARCH-G1 + ARCH-G2: TC0 / TC0_SSM_LINEAR não podem alegar resolver composição de permutação S_n (n>=5)
+        if expressivity_class in TC0_EXPRESSIVITY_CLASSES and claims_solves is True:
             violations.append(
                 L2ManifestAuditViolation(
                     ERR_TC0_PERMUTATION_CLAIM,
                     source,
                     (
-                        "ARCH-G2 [OUT_OF_CLASS]: modelo declarado como `TC0` não pode alegar "
+                        f"ARCH-G2 [OUT_OF_CLASS]: modelo declarado como `{expressivity_class}` não pode alegar "
                         "resolver composição de permutação em grupo não-solúvel (NC1-completo)."
                     ),
                     verdict=PermutationVerdict.OUT_OF_CLASS.value,
@@ -1027,6 +1037,7 @@ __all__ = [
     "PermutationVerdict",
     "ROOT",
     "SHA256_HEX_RE",
+    "TC0_EXPRESSIVITY_CLASSES",
     "audit_l2_manifest_dict",
     "audit_l2_manifest_file",
     "compose_permutations",
