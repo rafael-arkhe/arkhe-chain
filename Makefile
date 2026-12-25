@@ -1,8 +1,9 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance agi-preflight up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke
 BASE_REF ?= origin/main
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
 PR_QUEUE_ARGS ?=
+AGI_PREFLIGHT_ARGS ?=
 CARGO_COMPILE_CMD ?= cargo build --workspace --locked
 CARGO_PACKAGE_ARGS ?= --workspace --list --allow-dirty
 DEPLOY_CONFIRM ?= 0
@@ -103,6 +104,10 @@ fmt:
 cognition-conformance:
 	PYTHONPATH=cognition/arkhe-runtime:python/arkhe-attestation/src python3 -m arkhe_runtime.patchwork_audit --check
 	python3 scripts/cognition_conformance.py
+
+# Preflight unificado cross-repo fail-closed para validação local da AGI.
+agi-preflight:
+	python3 scripts/cognition_ci.py agi-preflight $(AGI_PREFLIGHT_ARGS)
 
 verify-kernel:
 	cargo check --workspace --locked
