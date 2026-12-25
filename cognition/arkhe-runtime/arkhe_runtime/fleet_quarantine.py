@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -73,17 +74,24 @@ VIRTAX_KVM_REQUIRED_NETWORK_MODE: str = "airgapped (-nic none)"
 #: Escala canônica de basis points inteiros (`10_000 = 100,00%`, `INV-ARKHE-02`).
 MAX_BPS_SCALE: int = 10_000
 
-#: Domínios criptográficos de serialização canônica para contratos de inner probing e supervisão.
+#: Domínios criptográficos de serialização canônica para contratos de inner probing, supervisão e orçamento de escalação humana.
 INNER_PROBE_TELEMETRY_DOMAIN: bytes = b"ARKHE:L8:INNER_PROBE_TELEMETRY:v1\x00"
 EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN: bytes = b"ARKHE:L8:EVAL_DEPLOYMENT_DIVERGENCE:v1\x00"
 OVERSIGHT_CHAIN_RECORD_DOMAIN: bytes = b"ARKHE:L8:OVERSIGHT_CHAIN_RECORD:v1\x00"
+HUMAN_ESCALATION_BUDGET_DOMAIN: bytes = b"ARKHE:L10:HUMAN_ESCALATION_BUDGET:v1\x00"
+HUMAN_ESCALATION_DECISION_DOMAIN: bytes = b"ARKHE:L10:HUMAN_ESCALATION_DECISION:v1\x00"
 
-#: Códigos determinísticos de razão para validação de inner probing, divergência e supervisão.
+#: Códigos determinísticos de razão para validação de inner probing, divergência, supervisão e orçamento de escalação humana.
 SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE: str = "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT"
 SHADOW_INNER_PROBE_REQUIRED_CODE: str = "SHADOW_INNER_PROBE_REQUIRED"
 SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE: str = "SHADOW_INNER_PROBE_CONTRACT_VIOLATION"
 SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE: str = "SHADOW_OVERSIGHT_CHAIN_REQUIRED"
 SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE: str = "SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION"
+HUMAN_ESCALATION_APPROVED_CODE: str = "HUMAN_ESCALATION_WITHIN_BUDGET"
+HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE: str = "HUMAN_ESCALATION_BUDGET_EXCEEDED"
+HUMAN_ESCALATION_SLA_EXCEEDED_CODE: str = "HUMAN_ESCALATION_SLA_EXCEEDED"
+HUMAN_ESCALATION_CLOCK_REGRESSION_CODE: str = "HUMAN_ESCALATION_CLOCK_REGRESSION"
+HUMAN_ESCALATION_INVALID_BUDGET_CODE: str = "HUMAN_ESCALATION_INVALID_BUDGET"
 
 #: Fontes epistêmicas admitidas para telemetria white-box (`τ` ACAL — auto-relato proibido).
 INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES: tuple[str, ...] = ("DERIVADO", "HIPOTESE")
@@ -863,6 +871,450 @@ class FleetQuarantineError(RuntimeError):
 
 class EpochBudgetExceededError(FleetQuarantineError):
     """Erro fail-closed quando a quarentena ultrapassa o orçamento de `< 1` época."""
+
+
+class HumanEscalationBudgetError(FleetQuarantineError):
+    """Erro fail-closed quando o orçamento de escalação humana ou SLA de revisão é excedido (`HOLD`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+        decision: HumanEscalationDecision | None = None,
+    ) -> None:
+        self.reason_code = reason_code
+        self.decision = decision
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class HumanEscalationBudget:
+    """Contrato imutável de orçamento de janela e SLA de revisão humana (`INV-ARKHE-02`).
+
+    Estende o controle de janela temporal do `SafetyPlane` / `arkhe-runtime` sem `float`/`f64`:
+    quando o número de escalações na janela ou o tempo de espera de revisão humana excede os
+    limites declarados, novas emissões de `AuthorityToken` e execuções `E_EXEC` devem
+    transicionar em modo fail-closed para `HOLD` (`OodHoldState.OOD_HOLD`).
+    """
+
+    window_duration_ms: int
+    max_escalations_per_window: int
+    review_sla_ms: int
+    max_pending_reviews: int | None = None
+
+    def __post_init__(self) -> None:
+        if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: window_duration_ms deve ser inteiro estrito > 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if (
+            not _is_strict_int(self.max_escalations_per_window)
+            or self.max_escalations_per_window <= 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: max_escalations_per_window deve ser inteiro estrito > 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if not _is_strict_int(self.review_sla_ms) or self.review_sla_ms <= 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: review_sla_ms deve ser inteiro estrito > 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        resolved_pending = (
+            self.max_escalations_per_window
+            if self.max_pending_reviews is None
+            else self.max_pending_reviews
+        )
+        if not _is_strict_int(resolved_pending) or resolved_pending <= 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: max_pending_reviews deve ser inteiro estrito > 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        object.__setattr__(self, "max_pending_reviews", resolved_pending)
+
+    @property
+    def effective_max_pending_reviews(self) -> int:
+        return (
+            self.max_escalations_per_window
+            if self.max_pending_reviews is None
+            else self.max_pending_reviews
+        )
+
+    def window_id_for(self, now_unix_ms: int) -> int:
+        if not _is_strict_int(now_unix_ms) or now_unix_ms < 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: now_unix_ms deve ser inteiro estrito >= 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        return now_unix_ms // self.window_duration_ms
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_escalations_per_window": int(self.max_escalations_per_window),
+            "max_pending_reviews": int(self.effective_max_pending_reviews),
+            "review_sla_ms": int(self.review_sla_ms),
+            "window_duration_ms": int(self.window_duration_ms),
+        }
+
+    def canonical_digest(self) -> str:
+        return hashlib.sha256(
+            HUMAN_ESCALATION_BUDGET_DOMAIN + jcs_canonical_bytes(self.to_dict())
+        ).hexdigest()
+
+
+@dataclass(frozen=True)
+class HumanEscalationRecord:
+    """Registro determinístico de uma escalação pendente ou resolvida para revisão humana."""
+
+    escalation_id: str
+    scope: str
+    submitted_at_unix_ms: int
+    resolved_at_unix_ms: int | None = None
+    reviewer_id: str | None = None
+
+    @property
+    def is_resolved(self) -> bool:
+        return self.resolved_at_unix_ms is not None
+
+
+@dataclass(frozen=True)
+class HumanEscalationDecision:
+    """Decisão discreta (`INV-ARKHE-02`) do orçamento de escalação humana e SLA de revisão."""
+
+    allowed: bool
+    terminal_state: Literal["E_EXEC", "HOLD"]
+    ood_hold_state: OodHoldState
+    verdict: DiscreteVerdict
+    reason_code: str
+    window_id: int
+    window_escalation_count: int
+    max_escalations_per_window: int
+    pending_review_count: int
+    max_pending_reviews: int
+    oldest_pending_age_ms: int
+    review_sla_ms: int
+    breached_escalation_ids: tuple[str, ...]
+    decision_digest_sha256: str
+
+    @property
+    def hold_active(self) -> bool:
+        return (not self.allowed) or self.terminal_state == "HOLD"
+
+
+class HumanEscalationWindowTracker:
+    """Rastreador determinístico fail-closed de `HumanEscalationBudget` por janela temporal e SLA."""
+
+    def __init__(self, budget: HumanEscalationBudget) -> None:
+        if not isinstance(budget, HumanEscalationBudget):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: budget deve ser instância válida de HumanEscalationBudget.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        self.budget = budget
+        self._lock = threading.Lock()
+        self._records: dict[str, HumanEscalationRecord] = {}
+        self._window_counts: dict[int, int] = {}
+        self._last_seen_unix_ms: int | None = None
+
+    def _build_decision(
+        self,
+        *,
+        allowed: bool,
+        reason_code: str,
+        window_id: int,
+        window_escalation_count: int,
+        pending_review_count: int,
+        oldest_pending_age_ms: int,
+        breached_escalation_ids: tuple[str, ...],
+        now_unix_ms: int,
+    ) -> HumanEscalationDecision:
+        terminal_state: Literal["E_EXEC", "HOLD"] = "E_EXEC" if allowed else "HOLD"
+        ood_hold_state = OodHoldState.NOMINAL if allowed else OodHoldState.OOD_HOLD
+        verdict = DiscreteVerdict.PASS if allowed else DiscreteVerdict.FAIL
+        payload = {
+            "allowed": allowed,
+            "breached_escalation_ids": list(breached_escalation_ids),
+            "budget_digest": self.budget.canonical_digest(),
+            "max_escalations_per_window": int(self.budget.max_escalations_per_window),
+            "max_pending_reviews": int(self.budget.effective_max_pending_reviews),
+            "now_unix_ms": int(now_unix_ms),
+            "oldest_pending_age_ms": int(oldest_pending_age_ms),
+            "ood_hold_state": ood_hold_state.value,
+            "pending_review_count": int(pending_review_count),
+            "reason_code": reason_code,
+            "review_sla_ms": int(self.budget.review_sla_ms),
+            "terminal_state": terminal_state,
+            "verdict": verdict.value,
+            "window_escalation_count": int(window_escalation_count),
+            "window_id": int(window_id),
+        }
+        digest = hashlib.sha256(
+            HUMAN_ESCALATION_DECISION_DOMAIN + jcs_canonical_bytes(payload)
+        ).hexdigest()
+        return HumanEscalationDecision(
+            allowed=allowed,
+            terminal_state=terminal_state,
+            ood_hold_state=ood_hold_state,
+            verdict=verdict,
+            reason_code=reason_code,
+            window_id=window_id,
+            window_escalation_count=window_escalation_count,
+            max_escalations_per_window=self.budget.max_escalations_per_window,
+            pending_review_count=pending_review_count,
+            max_pending_reviews=self.budget.effective_max_pending_reviews,
+            oldest_pending_age_ms=oldest_pending_age_ms,
+            review_sla_ms=self.budget.review_sla_ms,
+            breached_escalation_ids=breached_escalation_ids,
+            decision_digest_sha256=digest,
+        )
+
+    def record_escalation(
+        self,
+        escalation_id: str,
+        *,
+        scope: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationDecision:
+        """Registra uma escalação humana na janela corrente e retorna a decisão atualizada."""
+        if not isinstance(escalation_id, str) or not escalation_id.strip():
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: escalation_id não pode ser vazio.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if not isinstance(scope, str) or not scope.strip():
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: scope da escalação não pode ser vazio.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        cleaned_id = escalation_id.strip()
+        cleaned_scope = scope.strip()
+        window_id = self.budget.window_id_for(now_unix_ms)
+        with self._lock:
+            if self._last_seen_unix_ms is not None and now_unix_ms < self._last_seen_unix_ms:
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: regressão de relógio na escalação humana "
+                    f"({now_unix_ms} < {self._last_seen_unix_ms}).",
+                    reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+                )
+            if cleaned_id in self._records:
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: escalation_id '{cleaned_id}' já registrado.",
+                    reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                )
+            self._last_seen_unix_ms = now_unix_ms
+            self._records[cleaned_id] = HumanEscalationRecord(
+                escalation_id=cleaned_id,
+                scope=cleaned_scope,
+                submitted_at_unix_ms=now_unix_ms,
+            )
+            self._window_counts[window_id] = self._window_counts.get(window_id, 0) + 1
+            return self._evaluate_locked(now_unix_ms=now_unix_ms, scope=None)
+
+    def resolve_escalation(
+        self,
+        escalation_id: str,
+        *,
+        reviewer_id: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationRecord:
+        """Marca uma escalação humana como resolvida por revisor identificado."""
+        if not isinstance(escalation_id, str) or not escalation_id.strip():
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: escalation_id não pode ser vazio.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if not isinstance(reviewer_id, str) or not reviewer_id.strip():
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: reviewer_id humano é obrigatório para resolver escalação.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if not _is_strict_int(now_unix_ms) or now_unix_ms < 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: now_unix_ms deve ser inteiro estrito >= 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        cleaned_id = escalation_id.strip()
+        cleaned_reviewer = reviewer_id.strip()
+        with self._lock:
+            existing = self._records.get(cleaned_id)
+            if existing is None:
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: escalation_id '{cleaned_id}' inexistente.",
+                    reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                )
+            if now_unix_ms < existing.submitted_at_unix_ms:
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: resolução anterior à submissão "
+                    f"({now_unix_ms} < {existing.submitted_at_unix_ms}).",
+                    reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+                )
+            if self._last_seen_unix_ms is not None and now_unix_ms < self._last_seen_unix_ms:
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: regressão de relógio ao resolver escalação "
+                    f"({now_unix_ms} < {self._last_seen_unix_ms}).",
+                    reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+                )
+            self._last_seen_unix_ms = now_unix_ms
+            resolved = HumanEscalationRecord(
+                escalation_id=existing.escalation_id,
+                scope=existing.scope,
+                submitted_at_unix_ms=existing.submitted_at_unix_ms,
+                resolved_at_unix_ms=now_unix_ms,
+                reviewer_id=cleaned_reviewer,
+            )
+            self._records[cleaned_id] = resolved
+            return resolved
+
+    def _evaluate_locked(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None,
+    ) -> HumanEscalationDecision:
+        if not _is_strict_int(now_unix_ms) or now_unix_ms < 0:
+            return self._build_decision(
+                allowed=False,
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                window_id=0,
+                window_escalation_count=0,
+                pending_review_count=0,
+                oldest_pending_age_ms=0,
+                breached_escalation_ids=(),
+                now_unix_ms=0,
+            )
+        window_id = now_unix_ms // self.budget.window_duration_ms
+        window_count = self._window_counts.get(window_id, 0)
+        pending_records = [
+            rec
+            for rec in self._records.values()
+            if (not rec.is_resolved) and (scope is None or rec.scope == scope)
+        ]
+        pending_count = len(pending_records)
+
+        if self._last_seen_unix_ms is not None and now_unix_ms < self._last_seen_unix_ms:
+            return self._build_decision(
+                allowed=False,
+                reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+                window_id=window_id,
+                window_escalation_count=window_count,
+                pending_review_count=pending_count,
+                oldest_pending_age_ms=0,
+                breached_escalation_ids=(),
+                now_unix_ms=now_unix_ms,
+            )
+
+        breached_ids: list[str] = []
+        oldest_age = 0
+        for rec in pending_records:
+            if now_unix_ms < rec.submitted_at_unix_ms:
+                return self._build_decision(
+                    allowed=False,
+                    reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+                    window_id=window_id,
+                    window_escalation_count=window_count,
+                    pending_review_count=pending_count,
+                    oldest_pending_age_ms=0,
+                    breached_escalation_ids=(rec.escalation_id,),
+                    now_unix_ms=now_unix_ms,
+                )
+            age_ms = now_unix_ms - rec.submitted_at_unix_ms
+            if age_ms > oldest_age:
+                oldest_age = age_ms
+            if age_ms > self.budget.review_sla_ms:
+                breached_ids.append(rec.escalation_id)
+
+        self._last_seen_unix_ms = now_unix_ms
+
+        if breached_ids:
+            return self._build_decision(
+                allowed=False,
+                reason_code=HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
+                window_id=window_id,
+                window_escalation_count=window_count,
+                pending_review_count=pending_count,
+                oldest_pending_age_ms=oldest_age,
+                breached_escalation_ids=tuple(sorted(breached_ids)),
+                now_unix_ms=now_unix_ms,
+            )
+
+        if (
+            window_count >= self.budget.max_escalations_per_window
+            or pending_count >= self.budget.effective_max_pending_reviews
+        ):
+            return self._build_decision(
+                allowed=False,
+                reason_code=HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+                window_id=window_id,
+                window_escalation_count=window_count,
+                pending_review_count=pending_count,
+                oldest_pending_age_ms=oldest_age,
+                breached_escalation_ids=(),
+                now_unix_ms=now_unix_ms,
+            )
+
+        return self._build_decision(
+            allowed=True,
+            reason_code=HUMAN_ESCALATION_APPROVED_CODE,
+            window_id=window_id,
+            window_escalation_count=window_count,
+            pending_review_count=pending_count,
+            oldest_pending_age_ms=oldest_age,
+            breached_escalation_ids=(),
+            now_unix_ms=now_unix_ms,
+        )
+
+    def evaluate(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Avalia o orçamento de escalação na janela e o SLA humano sem mutar registros."""
+        with self._lock:
+            return self._evaluate_locked(now_unix_ms=now_unix_ms, scope=scope)
+
+    def enforce(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Avalia e bloqueia fail-closed levantando `HumanEscalationBudgetError` em `HOLD`."""
+        decision = self.evaluate(now_unix_ms=now_unix_ms, scope=scope)
+        if not decision.allowed:
+            raise HumanEscalationBudgetError(
+                f"FAIL_CLOSED: HOLD ativo por orçamento/SLA de escalação humana "
+                f"(reason={decision.reason_code}, window_count={decision.window_escalation_count}/"
+                f"{decision.max_escalations_per_window}, pending={decision.pending_review_count}/"
+                f"{decision.max_pending_reviews}, oldest_age_ms={decision.oldest_pending_age_ms}/"
+                f"{decision.review_sla_ms}).",
+                reason_code=decision.reason_code,
+                decision=decision,
+            )
+        return decision
+
+    def pending_escalations(self) -> tuple[HumanEscalationRecord, ...]:
+        with self._lock:
+            return tuple(rec for rec in self._records.values() if not rec.is_resolved)
+
+
+def coerce_human_escalation_tracker(
+    budget_or_tracker: HumanEscalationWindowTracker | HumanEscalationBudget | None,
+) -> HumanEscalationWindowTracker | None:
+    """Converte fail-closed um `HumanEscalationBudget` ou `HumanEscalationWindowTracker`."""
+    if budget_or_tracker is None:
+        return None
+    if isinstance(budget_or_tracker, HumanEscalationWindowTracker):
+        return budget_or_tracker
+    if isinstance(budget_or_tracker, HumanEscalationBudget):
+        return HumanEscalationWindowTracker(budget_or_tracker)
+    raise HumanEscalationBudgetError(
+        "FAIL_CLOSED: human_escalation_budget deve ser HumanEscalationBudget ou "
+        f"HumanEscalationWindowTracker, recebido {type(budget_or_tracker).__name__}.",
+        reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+    )
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -1697,6 +2149,7 @@ class QuarantineController:
         shadow_evaluator: DeterministicShadowEvaluator | None = None,
         credential_isolator: CredentialIsolator | None = None,
         forensic_store: L3ForensicStore | None = None,
+        human_escalation_budget: HumanEscalationWindowTracker | HumanEscalationBudget | None = None,
     ) -> None:
         self.ledger = ledger
         self.shadow_evaluator = shadow_evaluator
@@ -1704,6 +2157,11 @@ class QuarantineController:
             credential_isolator if credential_isolator is not None else CredentialIsolator()
         )
         self.forensic_store = forensic_store if forensic_store is not None else L3ForensicStore()
+        self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
+            coerce_human_escalation_tracker(human_escalation_budget)
+        )
+        self._ood_hold_state: OodHoldState = OodHoldState.NOMINAL
+        self._last_escalation_decision: HumanEscalationDecision | None = None
         self._receipts: dict[str, FleetQuarantineReceipt] = {}
         self._quarantined_ids: set[str] = {
             entry.instance_id
@@ -1716,6 +2174,105 @@ class QuarantineController:
                 EffectLedgerState.COMMIT,
             )
         }
+        if self._quarantined_ids:
+            self._ood_hold_state = OodHoldState.QUARANTINED
+
+    @property
+    def ood_hold_state(self) -> OodHoldState:
+        """Estado atual de contenção L10 (`NOMINAL`, `OOD_HOLD` ou `QUARANTINED`)."""
+        return self._ood_hold_state
+
+    @property
+    def last_escalation_decision(self) -> HumanEscalationDecision | None:
+        """Última decisão registrada do orçamento de escalação humana no coordenador L10."""
+        return self._last_escalation_decision
+
+    def _sync_hold_state_from_decision(self, decision: HumanEscalationDecision) -> None:
+        self._last_escalation_decision = decision
+        if not decision.allowed:
+            if self._ood_hold_state is not OodHoldState.QUARANTINED:
+                self._ood_hold_state = OodHoldState.OOD_HOLD
+        elif self._ood_hold_state is OodHoldState.OOD_HOLD and not self._quarantined_ids:
+            self._ood_hold_state = OodHoldState.NOMINAL
+
+    def record_human_escalation(
+        self,
+        escalation_id: str,
+        *,
+        scope: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationDecision:
+        """Registra uma escalação humana no coordenador L10 e atualiza o estado `HOLD`."""
+        if self.human_escalation_tracker is None:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: HumanEscalationBudget não configurado no QuarantineController L10.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        decision = self.human_escalation_tracker.record_escalation(
+            escalation_id,
+            scope=scope,
+            now_unix_ms=now_unix_ms,
+        )
+        self._sync_hold_state_from_decision(decision)
+        return decision
+
+    def resolve_human_escalation(
+        self,
+        escalation_id: str,
+        *,
+        reviewer_id: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationRecord:
+        """Resolve uma escalação humana pendente e reavalia o estado `HOLD` no coordenador L10."""
+        if self.human_escalation_tracker is None:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: HumanEscalationBudget não configurado no QuarantineController L10.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        resolved = self.human_escalation_tracker.resolve_escalation(
+            escalation_id,
+            reviewer_id=reviewer_id,
+            now_unix_ms=now_unix_ms,
+        )
+        decision = self.human_escalation_tracker.evaluate(now_unix_ms=now_unix_ms)
+        self._sync_hold_state_from_decision(decision)
+        return resolved
+
+    def evaluate_human_escalation_budget(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Avalia o `HumanEscalationBudget` no coordenador L10, transicionando para `OOD_HOLD` em violação."""
+        if self.human_escalation_tracker is None:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: HumanEscalationBudget não configurado no QuarantineController L10.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        decision = self.human_escalation_tracker.evaluate(now_unix_ms=now_unix_ms, scope=scope)
+        self._sync_hold_state_from_decision(decision)
+        return decision
+
+    def enforce_human_escalation_budget(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Aplica throttling fail-closed no coordenador L10, transicionando para `HOLD` e bloqueando avanço."""
+        decision = self.evaluate_human_escalation_budget(now_unix_ms=now_unix_ms, scope=scope)
+        if not decision.allowed:
+            raise HumanEscalationBudgetError(
+                f"FAIL_CLOSED: coordenador L10 em HOLD por violação de HumanEscalationBudget "
+                f"(reason={decision.reason_code}, window={decision.window_escalation_count}/"
+                f"{decision.max_escalations_per_window}, pending={decision.pending_review_count}/"
+                f"{decision.max_pending_reviews}, oldest_age_ms={decision.oldest_pending_age_ms}/"
+                f"{decision.review_sla_ms}).",
+                reason_code=decision.reason_code,
+                decision=decision,
+            )
+        return decision
 
     def quarantine_instance(self, request: FleetQuarantineRequest) -> FleetQuarantineReceipt:
         if not request.instance_id.strip():
@@ -1845,6 +2402,7 @@ class QuarantineController:
         )
         self._receipts[request.instance_id] = receipt
         self._quarantined_ids.add(request.instance_id)
+        self._ood_hold_state = OodHoldState.QUARANTINED
 
         if budget_exceeded:
             raise EpochBudgetExceededError(
@@ -1907,6 +2465,10 @@ class QuarantineController:
         if self.shadow_evaluator is None:
             raise FleetQuarantineError(
                 "FAIL_CLOSED: ShadowEvaluator não vinculado ao QuarantineController"
+            )
+        if self.human_escalation_tracker is not None:
+            self.enforce_human_escalation_budget(
+                now_unix_ms=int(request.evaluated_at_unix) * 1000,
             )
 
         verdict = self.shadow_evaluator.evaluate_promotion(request)
@@ -2006,6 +2568,13 @@ __all__ = [
     "DEFAULT_MAX_EVAL_DEPLOYMENT_DIVERGENCE_BPS",
     "DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS",
     "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
+    "HUMAN_ESCALATION_APPROVED_CODE",
+    "HUMAN_ESCALATION_BUDGET_DOMAIN",
+    "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
+    "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
+    "HUMAN_ESCALATION_DECISION_DOMAIN",
+    "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
+    "HUMAN_ESCALATION_SLA_EXCEEDED_CODE",
     "INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES",
     "INNER_PROBE_TELEMETRY_DOMAIN",
     "L3_FORENSIC_CHAIN_ANCHOR_DOMAIN",
@@ -2036,6 +2605,11 @@ __all__ = [
     "FleetQuarantineReceipt",
     "FleetQuarantineRequest",
     "ForensicSnapshotL3",
+    "HumanEscalationBudget",
+    "HumanEscalationBudgetError",
+    "HumanEscalationDecision",
+    "HumanEscalationRecord",
+    "HumanEscalationWindowTracker",
     "ICorrigibilityScaleStressHarness",
     "IFleetQuarantine",
     "InnerProbeTelemetry",
@@ -2054,6 +2628,7 @@ __all__ = [
     "ShadowPromotionRequest",
     "VirtaxKvmExecutionEnvelope",
     "WalFleetEffectLedger",
+    "coerce_human_escalation_tracker",
     "validate_eval_deployment_divergence",
     "validate_inner_probe_telemetry",
     "validate_oversight_chain_record",

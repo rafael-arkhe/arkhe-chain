@@ -516,7 +516,7 @@ pub struct Ring6Attestation {
 
 /// Decisão final do portão `G0` ao término da cadeia.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "decision", rename_all = "snake_case")]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
 pub enum G0GateDecision {
     Allow { receipt_digest_sha256: String },
     Deny { code: String, reason: String },

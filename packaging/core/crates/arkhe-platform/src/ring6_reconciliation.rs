@@ -38,6 +38,7 @@ pub enum ChurnReason {
 
 /// Estado da máquina de dunning de um tenant (`M-S24`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DunningState {
     /// Assinatura adimplente, sem ciclo de dunning ativo.
     Active,
@@ -61,6 +62,7 @@ pub enum DunningState {
 
 /// Resumo agregado da separação de churn voluntário e involuntário (`M-S24`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChurnSplitSummary {
     pub voluntary: usize,
     pub involuntary: usize,
@@ -68,6 +70,7 @@ pub struct ChurnSplitSummary {
 
 /// Decisão de gate (`Candidate Act`) que autoriza uma tentativa de cobrança Stripe com chave `SINGLE_USE` (`M-S23`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CandidateActDecision {
     pub act_id: String,
     pub gate_approved: bool,
@@ -77,6 +80,7 @@ pub struct CandidateActDecision {
 
 /// Registro ativo de tentativa Stripe vinculado a uma fatura e à sua janela de 24h (`M-S23`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StripeAttemptRecord {
     pub invoice_id: String,
     pub tenant_id: String,
@@ -88,6 +92,7 @@ pub struct StripeAttemptRecord {
 
 /// Resultado da avaliação de retry Stripe frente à janela de 24h (`M-S23`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum StripeRetryDecision {
     /// Retry dentro da janela de 24h: reutiliza a mesma chave `SINGLE_USE` e o `Candidate Act` original.
     ReuseExistingKey {
@@ -106,6 +111,7 @@ pub enum StripeRetryDecision {
 
 /// Evento de conciliação do trilho Pix Automático ou devolução MED 2.0 (`M-S22`, `M-S24`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PixReconciliationEvent {
     /// Liquidação ou não liquidação de cobrança do Pix Automático sujeita à janela obrigatória pós-21h BRT.
     AutomaticoSettlement {
@@ -128,6 +134,7 @@ pub enum PixReconciliationEvent {
 
 /// Resultado da avaliação de um evento Pix no Ring 6 (`M-S22`, `M-S24`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PixReconciliationOutcome {
     /// Conciliação automática adiada porque o horário atual ainda não ultrapassou 21h00 BRT.
     DeferredUntilAfter21h {
@@ -160,6 +167,7 @@ pub enum PixReconciliationOutcome {
 
 /// Alocação individual de destino (sink) em um split financeiro multi-sink (`M-S25`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SinkAllocation {
     pub sink_id: String,
     pub amount_minor: i64,
@@ -167,6 +175,7 @@ pub struct SinkAllocation {
 
 /// Política de validação de soma líquida para split multi-sink antes da finalização (`M-S25`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MultiSinkSplitPolicy {
     /// Exige ao menos um sink de destino na distribuição líquida.
     pub require_non_empty_sinks: bool,
@@ -188,6 +197,7 @@ impl Default for MultiSinkSplitPolicy {
 
 /// Recibo de split multi-sink validado e finalizado (`M-S25`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FinalizedMultiSinkSplit {
     pub settlement_id: String,
     pub tenant_id: String,

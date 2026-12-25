@@ -128,6 +128,7 @@ fn watchdog_window_rejects_non_monotonic_delta_and_forbids_wall_clock() {
         external_heartbeat_fresh: true,
         external_heartbeat_ttl_remaining_secs: None,
         command_evaluation: None,
+        active_stop_telemetry: None,
         capability_decision: None,
         receipt: None,
         ethercat_ring: None,

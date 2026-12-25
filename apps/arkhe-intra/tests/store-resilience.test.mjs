@@ -124,3 +124,103 @@ test('runSchemaInitOnce executes once per (connection, key), handles nested keys
     connB.close();
   }
 });
+test('evaluation_cycles and evaluation_history queries use study_id indexes and skip redundant DDL', async () => {
+  const {
+    evaluationTables,
+    EVALUATION_ARTIFACTS_SCHEMA_KEY,
+    EVALUATION_REQUIRED_INDEXES,
+    AUXILIARY_SCHEMA_KEYS,
+  } = await import('../lib/evaluation-artifacts.mjs');
+  const { ENTERPRISE_REPRESENTATION_SCHEMA_KEY, representationChallenge } = await import('../lib/enterprise-representation.mjs');
+  const { NATIVE_DRAFTS_SCHEMA_KEY, nativeDraftRecords } = await import('../lib/native-drafts.mjs');
+  const { DEVELOPMENT_SCHEMA_KEY, getRun } = await import('../lib/development.mjs');
+  const { PREVIEW_SCHEMA_KEY } = await import('../lib/preview.mjs');
+
+  assert.equal(EVALUATION_ARTIFACTS_SCHEMA_KEY, 'evaluation-artifacts-v1');
+  assert.deepEqual(EVALUATION_REQUIRED_INDEXES, {
+    cyclesByStudy: 'evaluation_cycles_study_id',
+    historyByStudySeq: 'evaluation_history_study_id_seq',
+  });
+  assert.deepEqual(AUXILIARY_SCHEMA_KEYS, {
+    enterpriseRepresentation: ENTERPRISE_REPRESENTATION_SCHEMA_KEY,
+    nativeDrafts: NATIVE_DRAFTS_SCHEMA_KEY,
+    development: DEVELOPMENT_SCHEMA_KEY,
+    preview: PREVIEW_SCHEMA_KEY,
+  });
+
+  // 1. Inicializa schema na conexão principal e valida índices + planos sem SCAN
+  evaluationTables();
+  const indexes = db()
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name IN (?, ?)")
+    .all(EVALUATION_REQUIRED_INDEXES.cyclesByStudy, EVALUATION_REQUIRED_INDEXES.historyByStudySeq)
+    .map(row => row.name);
+  assert.ok(indexes.includes('evaluation_cycles_study_id'), `índice ausente: ${indexes.join(', ')}`);
+  assert.ok(indexes.includes('evaluation_history_study_id_seq'), `índice ausente: ${indexes.join(', ')}`);
+
+  for (const [sql, expectedIndex, forbiddenScan] of [
+    ['SELECT value FROM evaluation_cycles WHERE study_id=? ORDER BY rowid', 'evaluation_cycles_study_id', 'SCAN evaluation_cycles'],
+    ['SELECT COUNT(*) AS count FROM evaluation_cycles WHERE study_id=?', 'evaluation_cycles_study_id', 'SCAN evaluation_cycles'],
+    ['SELECT * FROM evaluation_history WHERE study_id=? ORDER BY seq', 'evaluation_history_study_id_seq', 'SCAN evaluation_history'],
+  ]) {
+    const plan = db().prepare('EXPLAIN QUERY PLAN ' + sql).all('study-probe').map(r => r.detail).join('\n');
+    assert.ok(!plan.includes(forbiddenScan), `plano degradou para SCAN:\n${plan}`);
+    assert.ok(plan.includes(expectedIndex), `plano não utilizou índice ${expectedIndex}:\n${plan}`);
+  }
+
+  // 2. Chamadas repetidas a evaluationTables() na mesma conexão não reexecutam DDL
+  const mainConn = db();
+  const originalExec = mainConn.exec.bind(mainConn);
+  let redundantMainDdl = 0;
+  mainConn.exec = (sql) => {
+    redundantMainDdl++;
+    return originalExec(sql);
+  };
+  try {
+    evaluationTables();
+    evaluationTables();
+    assert.equal(redundantMainDdl, 0, 'evaluationTables() não deve reexecutar DDL na mesma conexão');
+  } finally {
+    mainConn.exec = originalExec;
+  }
+
+  // 3. Conexão isolada: executa DDL uma única vez e permanece segura sob ROLLBACK
+  const isolated = new DatabaseSync(':memory:');
+  try {
+    const rawExec = isolated.exec.bind(isolated);
+    let ddlCalls = 0;
+    isolated.exec = (sql) => {
+      if (/CREATE\s+(TABLE|INDEX|TRIGGER)/i.test(sql)) ddlCalls++;
+      return rawExec(sql);
+    };
+    rawExec('BEGIN IMMEDIATE');
+    evaluationTables(isolated);
+    assert.equal(ddlCalls, 1);
+    rawExec('ROLLBACK');
+    evaluationTables(isolated);
+    assert.equal(ddlCalls, 2);
+    evaluationTables(isolated);
+    evaluationTables(isolated);
+    assert.equal(ddlCalls, 2, 'chamadas repetidas a evaluationTables(conn) não devem reexecutar DDL');
+  } finally {
+    isolated.close();
+  }
+
+  // 4. Módulos auxiliares migrados para runSchemaInitOnce não reexecutam DDL após inicialização
+  nativeDraftRecords('probe-doc');
+  assert.throws(() => getRun('missing-run-id'), /Execução não encontrada/);
+  assert.throws(() => representationChallenge({ id: 'u1', role: 'author' }, { previewHash: 'h' }), /governança/);
+
+  let auxiliaryRedundantDdl = 0;
+  mainConn.exec = (sql) => {
+    if (/CREATE\s+(TABLE|INDEX|TRIGGER)/i.test(sql)) auxiliaryRedundantDdl++;
+    return originalExec(sql);
+  };
+  try {
+    nativeDraftRecords('probe-doc');
+    assert.throws(() => getRun('missing-run-id'), /Execução não encontrada/);
+    assert.throws(() => representationChallenge({ id: 'u1', role: 'author' }, { previewHash: 'h' }), /governança/);
+    assert.equal(auxiliaryRedundantDdl, 0, 'módulos auxiliares não devem reexecutar DDL na mesma conexão');
+  } finally {
+    mainConn.exec = originalExec;
+  }
+});

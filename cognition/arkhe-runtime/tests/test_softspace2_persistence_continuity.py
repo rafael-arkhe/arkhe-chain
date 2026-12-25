@@ -52,7 +52,7 @@ def _seed_anchored_receipts(
             goal="CONTINUITY_TEST",
             anchor="NOMINAL_ACTIVE",
             telemetry=nominal_telemetry,
-            step_index=idx,
+            step_index=idx - 1,
         )
         assert receipt.approved
         memory.record_local_metadata(
@@ -555,3 +555,28 @@ def test_episodic_canonical_digest_and_replay_mac_enforce_nfc_jcs_fail_closed(
     # 6. Rejeição fail-closed de objetos não-JSON (sem fallback implícito `default=str`)
     with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:"):
         _canonical_sha256({"unsupported": object()})
+
+
+def test_missing_step_zero_trajectory_state_fails_closed() -> None:
+    """Teste negativo: omitir o passo 0 (`step_index=1`) falha fechado com `missing_trajectory_state`."""
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(executor=sim.execute)
+    assert client.enforce_trajectory_safety is True
+
+    receipt = client.execute_action(
+        action="ACTION_1",
+        goal="CONTINUITY_TEST",
+        anchor="NOMINAL_ACTIVE",
+        telemetry={
+            "cpu_usage": 35.0,
+            "network_latency": 25.0,
+            "active_connections": 150.0,
+            "memory_usage": 45.0,
+        },
+        step_index=1,
+    )
+
+    assert receipt.approved is False
+    assert receipt.trajectory_verdict == "HOLD"
+    assert receipt.trajectory_triggered_rule == "missing_trajectory_state"
+    assert receipt.trajectory_offending_step_index == 1

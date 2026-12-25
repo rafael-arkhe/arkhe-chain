@@ -1356,9 +1356,18 @@ def sync_status_md(root: Path, manifest: dict[str, Any]) -> None:
 
     expected_fp = compute_release_surface_fingerprint(root, manifest)
     if STATUS_FINGERPRINT_RE.search(updated):
-        updated = STATUS_FINGERPRINT_RE.sub(
-            f"release-status-fingerprint: {expected_fp}", updated, count=1
-        )
+
+        def _replace_fingerprint(match: re.Match[str]) -> str:
+            full = match.group(0)
+            start = match.start(1) - match.start(0)
+            end = match.end(1) - match.start(0)
+            prefix = full[:start]
+            suffix = full[end:]
+            if not suffix and match.start() > 0 and updated[match.start() - 1] == "`":
+                suffix = "`"
+            return prefix + expected_fp + suffix
+
+        updated = STATUS_FINGERPRINT_RE.sub(_replace_fingerprint, updated, count=1)
 
     status_path.write_bytes(updated.replace("\n", newline).encode("utf-8"))
 

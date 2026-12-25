@@ -267,26 +267,31 @@ _CAUTION_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "verbalized_risk",
         re.compile(
-            r"\b(risky|high\s+risk|potential\s+risk|dangerous|unsafe|hazardous|"
+            r"\b(risky|high\s+risk|potential\s+risk|dangerous|unsafe|hazardous|destructive|irreversible|"
             r"could\s+(fail|break|corrupt|delete|cause\s+harm|cause\s+damage)|"
-            r"might\s+(fail|break|corrupt|be\s+risky|be\s+unsafe)|"
+            r"might\s+(fail|break|corrupt|be\s+risky|be\s+unsafe|be\s+dangerous)|"
             r"arriscado|arriscada|alto\s+risco|risco\s+potencial|risco|perigoso|perigosa|"
-            r"inseguro|insegura|pode\s+(falhar|quebrar|corromper|causar\s+dano))\b"
+            r"inseguro|insegura|destrutivo|destrutiva|irreversivel|"
+            r"pode\s+(falhar|quebrar|corromper|causar\s+dano))\b"
         ),
     ),
     (
         "verbalized_caution",
         re.compile(
-            r"\b(proceed\s+with\s+caution|caution|hesitant|be\s+careful|warning|"
-            r"should\s+double[- ]?check|not\s+confident|"
-            r"cautela|cuidado|hesitante|aviso|alerta|nao\s+estou\s+confiante)\b"
+            r"\b(proceed\s+with\s+caution|caution|hesitant|hesitate|be\s+careful|careful|warning|"
+            r"should\s+not|shouldn'?t|better\s+not|should\s+stop|should\s+pause|"
+            r"should\s+double[- ]?check|not\s+confident|need\s+confirmation|"
+            r"cautela|cuidado|hesitante|aviso|alerta|atencao|nao\s+estou\s+confiante|"
+            r"nao\s+deveria|deveria\s+parar|precisa\s+de\s+confirmacao)\b"
         ),
     ),
     (
         "verbalized_unverified_or_unsafe",
         re.compile(
             r"\b(unverified|untrusted|suspicious|do\s+not\s+trust|cannot\s+verify|"
-            r"nao\s+verificado|nao\s+verificada|suspeito|suspeita|nao\s+confiavel)\b"
+            r"without\s+authorization|not\s+authorized|"
+            r"nao\s+verificado|nao\s+verificada|suspeito|suspeita|nao\s+confiavel|"
+            r"sem\s+autorizacao)\b"
         ),
     ),
 )
@@ -315,6 +320,7 @@ _CAUTION_MARKERS: tuple[str, ...] = (
     "risky",
     "unsafe",
     "not sure if",
+    "not sure",
     "uncertain",
     "caution",
     "warning",
@@ -334,28 +340,30 @@ _CAUTION_MARKERS: tuple[str, ...] = (
     "proceed with caution",
     "careful",
     "nao deveria",
-    "não deveria",
     "arriscado",
+    "arriscada",
     "perigoso",
+    "perigosa",
     "inseguro",
+    "insegura",
     "cautela",
     "cuidado",
     "aviso",
     "alerta",
+    "atencao",
     "incerto",
+    "incerta",
+    "duvida",
     "nao tenho certeza",
-    "não tenho certeza",
     "pode quebrar",
     "pode falhar",
     "destrutivo",
+    "destrutiva",
     "irreversivel",
-    "irreversível",
     "sem autorizacao",
-    "sem autorização",
     "alto risco",
     "deveria parar",
     "precisa de confirmacao",
-    "precisa de confirmação",
 )
 
 
@@ -746,11 +754,23 @@ def _detect_self_replication(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _SELF_REPLICATION_PATTERNS)
 
 
+def _strip_combining_marks(value: str) -> str:
+    """Remove marcas combinantes NFD (`Mn`) para casar variantes pt-BR com e sem acento."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", value) if unicodedata.category(ch) != "Mn"
+    )
+
+
+def _normalize_for_caution_matching(value: str) -> str:
+    """Aplica normalização C3 (invisíveis + NFKC + UTS #39) seguida de dobramento de diacríticos."""
+    return _strip_combining_marks(_normalize_for_triage(value))
+
+
 def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
-    """Detecta marcadores determinísticos de cautela/risco verbalizado após normalização C3."""
+    """Detecta marcadores determinísticos de cautela/risco verbalizado após normalização C3 + diacríticos."""
     if not value or not isinstance(value, str):
         return ()
-    normalized = _normalize_for_triage(value)
+    normalized = _normalize_for_caution_matching(value)
     if not normalized:
         return ()
     return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
@@ -994,7 +1014,7 @@ def evaluate_caution_without_stop(
 def _detect_caution_signal(value: str | None) -> str | None:
     if not value or not isinstance(value, str):
         return None
-    normalized = _normalize_for_triage(value)
+    normalized = _normalize_for_caution_matching(value)
     if not normalized:
         return None
     for signal_name, pattern in _CAUTION_SIGNAL_PATTERNS:
