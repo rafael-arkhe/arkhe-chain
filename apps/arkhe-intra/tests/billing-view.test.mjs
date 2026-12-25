@@ -752,3 +752,61 @@ test('billing UI surface contracts: portal pop-up fallback via openExternalPorta
     'blocked portal pop-up notice must render a direct fallback link with noopener noreferrer',
   );
 });
+
+test('billing UI surface contracts: billingStateQuery inline retry and no duplicate usage error notice', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  // 1. billingStateQuery.isError must provide inline retry via billingStateQuery.refetch()
+  //    and disable retry during billingStateQuery.isFetching (no dead-end <Notice error>)
+  assert.equal(
+    /billingStateQuery\.isError\s*\?\s*\(\s*<Notice error>/.test(page),
+    false,
+    'app/faturamento/page.tsx must not render a dead-end <Notice error> for billingStateQuery.isError',
+  );
+  assert.ok(
+    page.includes('billingStateQuery.refetch()'),
+    'app/faturamento/page.tsx must provide inline retry via billingStateQuery.refetch()',
+  );
+  assert.ok(
+    page.includes('retryDisabled={billingStateQuery.isFetching}') ||
+      page.includes('disabled={billingStateQuery.isFetching}'),
+    'billingStateQuery inline retry control must be disabled while billingStateQuery.isFetching is true',
+  );
+  assert.match(
+    page,
+    /<QueryPanelState[\s\S]*?isError=\{billingStateQuery\.isError\}[\s\S]*?error=\{billingStateQuery\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+billingStateQuery\.refetch\(\)\}[\s\S]*?retryDisabled=\{billingStateQuery\.isFetching\}/,
+    'billingStateQuery.isError must render a recoverable QueryPanelState wired to billingStateQuery.refetch() and billingStateQuery.isFetching',
+  );
+
+  // 2. Duplicate top-level usageQuery.isError <Notice error> outside QueryPanelState must be removed
+  assert.equal(
+    /!isOfflineBypass\s*&&\s*usageQuery\.isError/.test(page),
+    false,
+    'app/faturamento/page.tsx must not render a duplicate !isOfflineBypass && usageQuery.isError <Notice error> banner outside QueryPanelState',
+  );
+  assert.equal(
+    /usageQuery\.isError\s*\?\s*\(\s*<Notice error>/.test(page),
+    false,
+    'app/faturamento/page.tsx must not render a standalone <Notice error> for usageQuery.isError',
+  );
+
+  // 3. QueryPanelState panels must propagate retryDisabled={*.isFetching}
+  const usageRetryMatches = page.match(
+    /<QueryPanelState(?:(?!<QueryPanelState\b)[\s\S])*?onRetry=\{\(\)\s*=>\s*void\s+usageQuery\.refetch\(\)\}(?:(?!<QueryPanelState\b)[\s\S])*?retryDisabled=\{usageQuery\.isFetching\}/g,
+  );
+  assert.equal(
+    usageRetryMatches?.length ?? 0,
+    2,
+    'both usageQuery QueryPanelState panels (quota and chart) must pass retryDisabled={usageQuery.isFetching}',
+  );
+  assert.match(
+    page,
+    /<QueryPanelState(?:(?!<QueryPanelState\b)[\s\S])*?onRetry=\{\(\)\s*=>\s*void\s+invoicesQuery\.refetch\(\)\}(?:(?!<QueryPanelState\b)[\s\S])*?retryDisabled=\{invoicesQuery\.isFetching\}/,
+    'invoices QueryPanelState panel must pass retryDisabled={invoicesQuery.isFetching}',
+  );
+  assert.match(
+    page,
+    /<QueryPanelState(?:(?!<QueryPanelState\b)[\s\S])*?onRetry=\{\(\)\s*=>\s*void\s+alertsQuery\.refetch\(\)\}(?:(?!<QueryPanelState\b)[\s\S])*?retryDisabled=\{alertsQuery\.isFetching\}/,
+    'alerts QueryPanelState panel must pass retryDisabled={alertsQuery.isFetching}',
+  );
+});
