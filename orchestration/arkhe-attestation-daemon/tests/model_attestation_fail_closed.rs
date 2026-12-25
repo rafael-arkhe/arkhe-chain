@@ -1131,7 +1131,15 @@ async fn ipc_attest_rejects_missing_or_invalid_compute_metering_receipt_and_surf
     .await
     .expect("resposta IPC com alerta WINDOW_CLOSING");
     assert!(alert_resp.ok, "erro inesperado: {:?}", alert_resp.error);
-    assert!(alert_resp.attestation.is_some());
+    let signed_att = alert_resp
+        .attestation
+        .as_ref()
+        .expect("atestação assinada deve estar presente na resposta IPC");
+    assert_eq!(
+        signed_att.payload.compute_receipt_digest,
+        Some(Digest32(valid_receipt.digest().to_array())),
+        "payload assinado Ed25519 deve vincular o digest canônico do recibo MTACE"
+    );
     assert!(alert_resp.persistence_proof.is_some());
     let alert = alert_resp
         .window_closing_alert
@@ -1381,6 +1389,9 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
 
     wait_for_socket(&socket_path).await;
 
+    let mismatched_receipt = valid_compute_metering_receipt(model_a);
+    let matching_receipt = valid_compute_metering_receipt(model_b);
+
     // (a) ModelAttestation(M_B) + ComputeMeteringReceipt(M_A) com --expected-model-digest M_B
     //     -> rejeição fail-closed (ComputeAttestationRejected), sem recibo nem consumo de replay.
     let mut mismatch_req = build_request_with_model(
@@ -1389,7 +1400,7 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
         1_010,
         Some(valid_model_attestation(model_b, &signer)),
     );
-    mismatch_req.compute_metering_receipt = Some(valid_compute_metering_receipt(model_a));
+    mismatch_req.compute_metering_receipt = Some(mismatched_receipt.clone());
     let mismatch_header = build_valid_third_party_header(&mismatch_req);
     let mismatch_policy = mismatch_req.policy.policy_digest;
     let mismatch_resp = send_ipc_command(
@@ -1425,7 +1436,7 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
     // (b) --expected-model-digest M_B sem ModelAttestation mas com ComputeMeteringReceipt(M_A)
     //     -> rejeição fail-closed sem emissão de atestação nem prova de persistência.
     let mut no_model_att_req = build_request_with_model(b"ipc-cross-binding-b", 1_000, 1_010, None);
-    no_model_att_req.compute_metering_receipt = Some(valid_compute_metering_receipt(model_a));
+    no_model_att_req.compute_metering_receipt = Some(mismatched_receipt.clone());
     let no_model_att_header = build_valid_third_party_header(&no_model_att_req);
     let no_model_att_policy = no_model_att_req.policy.policy_digest;
     let no_model_att_resp = send_ipc_command(
@@ -1462,15 +1473,16 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
         .contains("FAIL_CLOSED"));
 
     // (c) Controle positivo: M_B == M_B (reutilizando a identidade de (a) para comprovar que a
-    //     rejeição anterior não consumiu replay) -> atestação emitida.
+    //     rejeição anterior não consumiu replay) -> atestação emitida e `compute_receipt_digest`
+    //     assinado no payload Ed25519 para auditoria offline.
     let mut ok_req = mismatch_req;
-    ok_req.compute_metering_receipt = Some(valid_compute_metering_receipt(model_b));
+    ok_req.compute_metering_receipt = Some(matching_receipt.clone());
     let ok_header = build_valid_third_party_header(&ok_req);
     let ok_policy = ok_req.policy.policy_digest;
     let ok_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
-            request: Box::new(ok_req),
+            request: Box::new(ok_req.clone()),
             third_party_header: Some(ok_header),
             policy_version_digest: ok_policy,
         },
@@ -1482,8 +1494,47 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
         "controle positivo M_B == M_B deve ser aceito; erro: {:?}",
         ok_resp.error
     );
-    assert!(ok_resp.attestation.is_some());
     assert!(ok_resp.persistence_proof.is_some());
+
+    let signed = ok_resp
+        .attestation
+        .expect("SignedConstitutionalAttestation deve ser retornado via IPC");
+    let expected_receipt_digest = Digest32(matching_receipt.digest().to_array());
+    assert_eq!(
+        signed.payload.compute_receipt_digest,
+        Some(expected_receipt_digest),
+        "compute_receipt_digest no payload assinado deve coincidir com o digest canônico do recibo MTACE"
+    );
+
+    // Auditoria offline: assinatura Ed25519 valida o payload incluindo compute_receipt_digest.
+    signed
+        .verify(
+            &service.verifying_key(),
+            &ok_req.intent,
+            &ok_req.worker,
+            &ok_req.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+        )
+        .expect("verificação offline Ed25519 deve aprovar atestação com compute_receipt_digest");
+
+    // Adulterar compute_receipt_digest no payload deve invalidar a assinatura Ed25519.
+    let mut tampered = signed.clone();
+    tampered.payload.compute_receipt_digest =
+        Some(Digest32(mismatched_receipt.digest().to_array()));
+    assert!(
+        tampered
+            .verify(
+                &service.verifying_key(),
+                &ok_req.intent,
+                &ok_req.worker,
+                &ok_req.policy,
+                1_010,
+                DEFAULT_WINDOW_SECS,
+            )
+            .is_err(),
+        "adulteração de compute_receipt_digest deve invalidar assinatura Ed25519 offline"
+    );
 
     let _ = shutdown_tx.send(());
     server
@@ -1522,7 +1573,7 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
         1_010,
         Some(valid_model_attestation(model_b, &signer)),
     );
-    att_mismatch_req.compute_metering_receipt = Some(valid_compute_metering_receipt(model_a));
+    att_mismatch_req.compute_metering_receipt = Some(mismatched_receipt);
     let att_mismatch_header = build_valid_third_party_header(&att_mismatch_req);
     let att_mismatch_policy = att_mismatch_req.policy.policy_digest;
     let att_mismatch_resp = send_ipc_command(
