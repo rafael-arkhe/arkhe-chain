@@ -85,6 +85,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [isMobileViewport, setIsMobileViewport] = useState(false),
+    [logoutBusy, setLogoutBusy] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
@@ -264,7 +265,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
           type="button"
           className="icon-button"
           aria-label="Sair da conta"
+          disabled={logoutBusy}
+          aria-busy={logoutBusy || undefined}
           onClick={async () => {
+            if (logoutBusy) return;
+            setLogoutBusy(true);
+            setLogoutError('');
             try {
               await api('logout', {});
               queryClient.clear();
@@ -272,6 +278,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
               router.push('/login');
             } catch {
               setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
+            } finally {
+              setLogoutBusy(false);
             }
           }}
         >
@@ -283,7 +291,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
           message={
             dashboard.data
               ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'Aprovado' : 'Reprovado'} · ${dashboard.data.counts.events} eventos registrados`
-              : 'Integridade da trilha local: Consultando…'
+              : dashboard.isError
+                ? 'Integridade da trilha local: Falha ao consultar o estado da trilha'
+                : 'Integridade da trilha local: Consultando…'
           }
         >
           <Badge
@@ -293,9 +303,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
           />{' '}
           <span>
             <strong>Integridade da trilha local</strong> ·{' '}
-            {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
+            {dashboard.data
+              ? `${dashboard.data.counts.events} eventos registrados`
+              : dashboard.isError
+                ? 'Falha ao consultar o estado da trilha'
+                : 'Consultando…'}
           </span>
         </LiveStatus>
+        {dashboard.isError ? (
+          <button
+            type="button"
+            className="button secondary"
+            disabled={dashboard.isFetching}
+            onClick={() => void dashboard.refetch()}
+          >
+            Tentar novamente
+          </button>
+        ) : null}
         <span className="banner-secondary">
           Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
           atestação de tenant
