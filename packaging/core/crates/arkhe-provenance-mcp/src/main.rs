@@ -1,9 +1,9 @@
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
-    connect_if_configured, judge, runtime_client_from_env, serve_stdio_async, try_router_with,
-    verify_zkagent_bundle, AppState, TenantRosters, VerifyRequest, ZkAgentBundle,
-    ZkAgentVerifyRequest,
+    connect_if_configured, judge, parse_zkagent_bundle_bytes, runtime_client_from_env,
+    serve_stdio_async, try_router_with, verify_zkagent_bundle, AppState, TenantRosters,
+    VerifyRequest, ZkAgentBundle, ZkAgentVerifyRequest,
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use clap::{Parser, Subcommand};
@@ -287,7 +287,9 @@ async fn main() -> anyhow::Result<()> {
                 expect_invariant_version,
                 workload_identity,
             } = *args;
-            let bundle: ZkAgentBundle = read_json(&bundle)?;
+            let bundle_bytes = std::fs::read(&bundle)?;
+            let bundle: ZkAgentBundle =
+                parse_zkagent_bundle_bytes(&bundle_bytes).map_err(anyhow::Error::msg)?;
             let trust: Trust = read_json(&trust)?;
             let external_mmr_proof = match mmr_proof {
                 Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),
