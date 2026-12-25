@@ -244,3 +244,199 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 		t.Fatal("escopo operacional violado: scientific_gate_approval_allowed deve ser false")
 	}
 }
+
+// --- Suíte Unitária e de Integração (Commit 2) ---
+
+func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
+	handler, priv, _ := helperNewTestAPI(t, PostgresRLSMigrationSQL)
+
+	incomingTraceID := "4bf92f3577b34da6a3ce929d0e0e4736"
+	incomingTraceparent := "00-" + incomingTraceID + "-00f067aa0ba902b7-01"
+
+	// 1. GET /readyz deve retornar 200 OK com status=ready e traceparent correlacionado.
+	reqReady := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	reqReady.Header.Set(HeaderTraceparent, incomingTraceparent)
+	recReady := httptest.NewRecorder()
+	handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("esperado 200 em /readyz, obtido %d: %s", recReady.Code, recReady.Body.String())
+	}
+	if gotTP := recReady.Header().Get(HeaderTraceparent); !strings.Contains(gotTP, incomingTraceID) {
+		t.Fatalf("esperado traceparent propagando trace_id=%s, obtido %q", incomingTraceID, gotTP)
+	}
+
+	// 2. POST /v1/evidences com payload não ordenado e espaços (JCS canonicaliza).
+	rawPayload := `{ "z" : -0.0 , "a" : [ 1 , true , "x<y&z" ] }`
+	env := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-pos-1", rawPayload)
+	bodyBytes, _ := json.Marshal(env)
+
+	reqPost := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+	reqPost.Header.Set("Content-Type", "application/json")
+	reqPost.Header.Set(HeaderTenantID, "tenant-alpha")
+	reqPost.Header.Set(HeaderIdempotencyKey, "idem-pos-1")
+	reqPost.Header.Set(HeaderTraceparent, incomingTraceparent)
+	recPost := httptest.NewRecorder()
+	handler.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusCreated {
+		t.Fatalf("esperado 201 em POST /v1/evidences, obtido %d: %s", recPost.Code, recPost.Body.String())
+	}
+	var created EvidenceRecord
+	if err := json.Unmarshal(recPost.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar EvidenceRecord: %v", err)
+	}
+	expectedJCS := `{"a":[1,true,"x<y&z"],"z":0}`
+	if created.CanonicalPayloadJCS != expectedJCS {
+		t.Fatalf("JCS inesperado: esperado %s, obtido %s", expectedJCS, created.CanonicalPayloadJCS)
+	}
+	if !strings.Contains(created.Traceparent, incomingTraceID) {
+		t.Fatalf("traceparent não correlacionado no registro: %q", created.Traceparent)
+	}
+
+	// 3. GET /v1/evidences/{id} pelo mesmo tenant -> 200 OK com dados idênticos.
+	reqGet := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+created.ID, nil)
+	reqGet.Header.Set(HeaderTenantID, "tenant-alpha")
+	reqGet.Header.Set(HeaderTraceparent, incomingTraceparent)
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("esperado 200 em GET /v1/evidences/%s, obtido %d: %s", created.ID, recGet.Code, recGet.Body.String())
+	}
+	var fetched EvidenceRecord
+	if err := json.Unmarshal(recGet.Body.Bytes(), &fetched); err != nil {
+		t.Fatalf("falha ao decodificar GET: %v", err)
+	}
+	if fetched.ID != created.ID || fetched.PayloadSHA256 != created.PayloadSHA256 {
+		t.Fatalf("registro recuperado diverge do criado: %+v vs %+v", fetched, created)
+	}
+
+	// 4. GET /metrics -> Prometheus exposition + correlação de traceparent W3C.
+	reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	recMetrics := httptest.NewRecorder()
+	handler.ServeHTTP(recMetrics, reqMetrics)
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("esperado 200 em /metrics, obtido %d", recMetrics.Code)
+	}
+	metricsBody := recMetrics.Body.String()
+	for _, needle := range []string{
+		`aaca_evidence_requests_total{method="POST",route="/v1/evidences",status="201"} 1`,
+		`aaca_evidence_requests_total{method="GET",route="/v1/evidences/{id}",status="200"} 1`,
+		`aaca_evidence_traceparent_propagated_total{valid="true"}`,
+		`aaca_evidence_last_trace_id_info{trace_id="` + incomingTraceID + `"} 1`,
+		`aaca_evidence_readyz_status 1`,
+	} {
+		if !strings.Contains(metricsBody, needle) {
+			t.Fatalf("métrica Prometheus esperada ausente: %q\nSaída:\n%s", needle, metricsBody)
+		}
+	}
+}
+
+func TestNegativeTenantRLSViolationAndCrossTenantDenied(t *testing.T) {
+	handler, priv, _ := helperNewTestAPI(t, PostgresRLSMigrationSQL)
+
+	env := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rls-1", `{"secret":"alpha-only"}`)
+	bodyBytes, _ := json.Marshal(env)
+
+	// Submissão por tenant-alpha -> 201 Created.
+	req := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+	req.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperado 201, obtido %d", rec.Code)
+	}
+	var created EvidenceRecord
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	// Leitura cruzada por tenant-beta DEVE ser negada com 403 Forbidden (RLS violation) sem vazamento.
+	reqCross := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+created.ID, nil)
+	reqCross.Header.Set(HeaderTenantID, "tenant-beta")
+	recCross := httptest.NewRecorder()
+	handler.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("esperado 403 para leitura cross-tenant, obtido %d: %s", recCross.Code, recCross.Body.String())
+	}
+	if strings.Contains(recCross.Body.String(), "alpha-only") {
+		t.Fatal("vazamento de dados cross-tenant detectado na resposta de erro")
+	}
+
+	// Leitura sem X-Arkhe-Tenant-ID DEVE ser negada com 403 Forbidden.
+	reqNoTenant := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+created.ID, nil)
+	recNoTenant := httptest.NewRecorder()
+	handler.ServeHTTP(recNoTenant, reqNoTenant)
+	if recNoTenant.Code != http.StatusForbidden {
+		t.Fatalf("esperado 403 sem X-Arkhe-Tenant-ID, obtido %d", recNoTenant.Code)
+	}
+
+	// Submissão com divergência entre header X-Arkhe-Tenant-ID e envelope.tenant_id DEVE falhar com 403.
+	reqMismatch := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+	reqMismatch.Header.Set(HeaderTenantID, "tenant-beta")
+	recMismatch := httptest.NewRecorder()
+	handler.ServeHTTP(recMismatch, reqMismatch)
+	if recMismatch.Code != http.StatusForbidden {
+		t.Fatalf("esperado 403 para divergência de tenant no POST, obtido %d", recMismatch.Code)
+	}
+}
+
+func TestNegativeReadyzDependencyFailureFailClosed(t *testing.T) {
+	handler, priv, store := helperNewTestAPI(t, PostgresRLSMigrationSQL)
+
+	// Simula falha de dependência do banco de dados.
+	store.SetReady(false)
+
+	reqReady := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	recReady := httptest.NewRecorder()
+	handler.ServeHTTP(recReady, reqReady)
+	if recReady.Code != http.StatusServiceUnavailable {
+		t.Fatalf("esperado 503 em /readyz quando store falha, obtido %d: %s", recReady.Code, recReady.Body.String())
+	}
+
+	// POST /v1/evidences também DEVE falhar fechado (503) enquanto dependência estiver indisponível.
+	env := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-down-1", `{"ok":true}`)
+	bodyBytes, _ := json.Marshal(env)
+	reqPost := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+	reqPost.Header.Set(HeaderTenantID, "tenant-alpha")
+	recPost := httptest.NewRecorder()
+	handler.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusServiceUnavailable {
+		t.Fatalf("esperado 503 fail-closed no POST com dependência indisponível, obtido %d", recPost.Code)
+	}
+}
+
+func TestNegativeJCSDuplicateKeysHashTamperingAndScopeIsolation(t *testing.T) {
+	// Chaves duplicadas em JSON DEVEM ser rejeitadas em modo fail-closed.
+	if _, err := CanonicalizeJCS([]byte(`{"a":1,"a":2}`)); err == nil {
+		t.Fatal("esperado erro para chave duplicada em CanonicalizeJCS")
+	}
+	// Bytes remanescentes após valor JSON raiz DEVEM ser rejeitados.
+	if _, err := CanonicalizeJCS([]byte(`{"a":1} trailing`)); err == nil {
+		t.Fatal("esperado erro para bytes remanescentes em CanonicalizeJCS")
+	}
+	// UTF-8 inválido DEVE ser rejeitado.
+	if _, err := CanonicalizeJCS([]byte{'"', 0xff, 0xfe, '"'}); err == nil {
+		t.Fatal("esperado erro para UTF-8 inválido em CanonicalizeJCS")
+	}
+
+	handler, priv, _ := helperNewTestAPI(t, PostgresRLSMigrationSQL)
+
+	// Hash adulterado (mesmo com assinatura válida sobre o payload) DEVE falhar com 422.
+	env := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-bad-hash", `{"a":1}`)
+	env.PayloadSHA256 = strings.Repeat("0", 64)
+	bodyBytes, _ := json.Marshal(env)
+	req := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+	req.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("esperado 422 para hash adulterado, obtido %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Diretiva não permitida (ex.: tentar aprovar gate científico) DEVE ser rejeitada (400).
+	forbiddenPayload := `{"envelope_version":"aaca.evidence.v1","tenant_id":"tenant-alpha","idempotency_key":"idem-scope","evidence_type":"audit","payload":{"a":1},"payload_sha256":"` + strings.Repeat("a", 64) + `","signature":{"algorithm":"ED25519","key_id":"key-aaca-1","value":"AAAA"},"approve_scientific_gate":"A-G2"}`
+	reqScope := httptest.NewRequest(http.MethodPost, "/v1/evidences", strings.NewReader(forbiddenPayload))
+	reqScope.Header.Set(HeaderTenantID, "tenant-alpha")
+	recScope := httptest.NewRecorder()
+	handler.ServeHTTP(recScope, reqScope)
+	if recScope.Code != http.StatusBadRequest {
+		t.Fatalf("esperado 400 para campo fora do escopo operacional (approve_scientific_gate), obtido %d", recScope.Code)
+	}
+}
