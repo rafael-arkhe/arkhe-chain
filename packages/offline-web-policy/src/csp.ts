@@ -1,9 +1,20 @@
 export type CspTarget = "http" | "meta";
 
 export interface TrustedTypesEnforcementOptions {
-  /** Habilita `require-trusted-types-for 'script'` e `trusted-types <políticas>` no cabeçalho Enforce. */
-  readonly enforce: boolean;
-  /** Lista explícita de nomes de políticas Trusted Types permitidas. Padrão: ["angular", "angular#bundler", "arkhe-worker"]. */
+  /**
+   * Emite `require-trusted-types-for 'script'` e `trusted-types <políticas>` diretamente
+   * no cabeçalho `Content-Security-Policy` (Enforce). Proíbe `'allow-duplicates'`,
+   * `'trusted-types-eval'`, `*` e `'none'`. Padrão: false.
+   */
+  readonly enforceTrustedTypes?: boolean;
+  /**
+   * Lista explícita de políticas Trusted Types nomeadas permitidas quando
+   * `enforceTrustedTypes` é `true`. Padrão: `DEFAULT_TRUSTED_TYPES_POLICIES`.
+   */
+  readonly trustedTypesPolicies?: readonly string[];
+  /** Habilita `require-trusted-types-for 'script'` e `trusted-types <políticas>` no cabeçalho Enforce (alias estruturado). */
+  readonly enforce?: boolean;
+  /** Lista explícita de nomes de políticas Trusted Types permitidas (alias estruturado). */
   readonly policies?: readonly string[];
   /** URI opcional para envio de relatórios de violação (`report-uri`). */
   readonly reportUri?: string;
@@ -11,7 +22,7 @@ export interface TrustedTypesEnforcementOptions {
   readonly reportTo?: string;
 }
 
-export interface CspOptions {
+export interface CspOptions extends TrustedTypesEnforcementOptions {
   /** Permite 'wasm-unsafe-eval' em script-src para execução WASM local (ex.: blake3-wasm-rs). Padrão: false. */
   readonly allowWasm?: boolean;
   /** Nonce criptográfico hexadecimal de 32 caracteres por requisição adicionado como 'nonce-<hex>' em script-src. */
@@ -115,6 +126,10 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     workerSrc = ["blob:"],
     target = "http",
     trustedTypes,
+    enforceTrustedTypes = false,
+    trustedTypesPolicies,
+    reportUri,
+    reportTo,
   } = options;
 
   const scriptTokens = ["'self'"];
@@ -168,14 +183,33 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     "form-action 'self'",
   );
 
-  if (trustedTypes?.enforce) {
+  const shouldEnforceTrustedTypes =
+    enforceTrustedTypes === true ||
+    trustedTypes?.enforce === true ||
+    trustedTypes?.enforceTrustedTypes === true;
+
+  if (shouldEnforceTrustedTypes) {
     if (target === "meta") {
       throw new Error(
-        "Trusted Types em modo Enforce exige cabeçalho HTTP Content-Security-Policy (target: 'http').",
+        "FAIL_CLOSED: Trusted Types em modo Enforce exige cabeçalho HTTP Content-Security-Policy (target: 'http').",
       );
     }
+    const effectivePolicies =
+      trustedTypes?.policies ??
+      trustedTypes?.trustedTypesPolicies ??
+      trustedTypesPolicies ??
+      DEFAULT_TRUSTED_TYPES_POLICIES;
+    const effectiveReportUri = trustedTypes?.reportUri ?? reportUri;
+    const effectiveReportTo = trustedTypes?.reportTo ?? reportTo;
     directives.push(
-      ...buildTrustedTypesDirectives(trustedTypes, "buildOfflineCsp"),
+      ...buildTrustedTypesDirectives(
+        {
+          policies: effectivePolicies,
+          reportUri: effectiveReportUri,
+          reportTo: effectiveReportTo,
+        },
+        "buildOfflineCsp",
+      ),
     );
   }
 

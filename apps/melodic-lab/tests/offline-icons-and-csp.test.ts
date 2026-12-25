@@ -678,3 +678,160 @@ test('bypassSecurityTrustHtml is restricted to static literal SVGs in melodic-la
     }
   }
 });
+
+test('security-headers.ts suporta ARKHE_TRUSTED_TYPES_PHASE=enforce mantendo report-only como padrão seguro', async () => {
+  const {buildRequestCsp, resolveTrustedTypesPhase, securityHeadersMiddleware} = await import(
+    '../src/security-headers.ts'
+  );
+  const {buildOfflineCsp} = await import('@arkhe/offline-web-policy');
+
+  assert.equal(resolveTrustedTypesPhase({}), 'report-only');
+  assert.equal(resolveTrustedTypesPhase({ARKHE_TRUSTED_TYPES_PHASE: 'report-only'}), 'report-only');
+  assert.equal(resolveTrustedTypesPhase({ARKHE_TRUSTED_TYPES_PHASE: 'invalid'}), 'report-only');
+  assert.equal(resolveTrustedTypesPhase({ARKHE_TRUSTED_TYPES_PHASE: 'enforce'}), 'enforce');
+
+  const sampleNonce = '0123456789abcdef0123456789abcdef';
+  const enforcedCsp = buildRequestCsp(sampleNonce, {enforceTrustedTypes: true});
+  const directives = parseCspDirectives(enforcedCsp);
+  assert.deepEqual(directives.get('require-trusted-types-for'), ["'script'"]);
+  assert.deepEqual(directives.get('trusted-types'), [
+    'angular',
+    'angular#bundler',
+    'arkhe-worker',
+    'angular#components',
+  ]);
+
+  // Bloqueio fail-closed de allow-duplicates e trusted-types-eval em modo enforce
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        scriptNonce: sampleNonce,
+        enforceTrustedTypes: true,
+        trustedTypesPolicies: ['angular', "'allow-duplicates'"],
+      }),
+    /proibido/i,
+  );
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        scriptNonce: sampleNonce,
+        enforceTrustedTypes: true,
+        trustedTypesPolicies: ['angular', "'trusted-types-eval'"],
+      }),
+    /proibido/i,
+  );
+
+  const prevPhase = process.env['ARKHE_TRUSTED_TYPES_PHASE'];
+  try {
+    process.env['ARKHE_TRUSTED_TYPES_PHASE'] = 'enforce';
+    const headers = new Map<string, string>();
+    securityHeadersMiddleware(
+      {} as never,
+      {
+        locals: {},
+        setHeader(name: string, value: string) {
+          headers.set(name.toLowerCase(), value);
+        },
+      } as never,
+      () => undefined,
+    );
+    const enforceHeader = headers.get('content-security-policy') ?? '';
+    const enforceDirectives = parseCspDirectives(enforceHeader);
+    assert.deepEqual(enforceDirectives.get('require-trusted-types-for'), ["'script'"]);
+    assert.deepEqual(enforceDirectives.get('trusted-types'), [
+      'angular',
+      'angular#bundler',
+      'arkhe-worker',
+      'angular#components',
+    ]);
+    assert.equal(headers.has('content-security-policy-report-only'), false);
+  } finally {
+    if (prevPhase === undefined) {
+      delete process.env['ARKHE_TRUSTED_TYPES_PHASE'];
+    } else {
+      process.env['ARKHE_TRUSTED_TYPES_PHASE'] = prevPhase;
+    }
+  }
+});
+
+test('rejects promotion when e2e_playwright source is missing or hydration_violations > 0', async () => {
+  const {evaluateTrustedTypesPromotion3Sources} = await import('@arkhe/offline-web-policy');
+
+  const staticScan = {
+    schema: 'melodic-lab/trusted-types-static-scan/v1' as const,
+    app_scope: 'melodic-lab',
+    passed: true,
+    direct_worker_violations: 0,
+    unsafe_sink_violations: 0,
+    forbidden_policy_tokens: 0,
+  };
+  const validE2e = {
+    schema: 'melodic-lab/trusted-types-e2e/v1' as const,
+    app_scope: 'melodic-lab',
+    browser: 'chromium' as const,
+    routes_checked: ['/'],
+    hydration_violations: 0,
+    isolated_worlds: {
+      iframe_about_blank_probed: true,
+      inner_html_blocked: true,
+      script_text_blocked: true,
+      worker_plain_string_blocked: true,
+      without_tt: 0,
+    },
+    csp_header_enforced: true,
+    policies_named: ['angular', 'angular#bundler', 'arkhe-worker'],
+    allow_duplicates: false as const,
+    trusted_types_eval: false as const,
+    importmap_count: 0,
+  };
+  const validCsp7d = {
+    schema: 'melodic-lab/trusted-types-telemetry-7d/v1' as const,
+    app_scope: 'melodic-lab',
+    window_days: 7,
+    violations_legitimate: 0,
+    sources_independent: ['csp_report_sqlite'],
+    eligible_for_enforce: true,
+  };
+
+  // 1) Ausência de e2e_playwright bloqueia promoção (fail-closed)
+  const withoutE2e = evaluateTrustedTypesPromotion3Sources({
+    appScope: 'melodic-lab',
+    staticScan,
+    e2ePlaywright: null,
+    cspReport7d: validCsp7d,
+  });
+  assert.equal(withoutE2e.decision.eligible_for_enforce, false);
+  assert.ok(withoutE2e.decision.blocking_reasons.includes('e2e_playwright:missing'));
+
+  // 2) hydration_violations > 0 bloqueia promoção (fail-closed)
+  const withHydrationViolation = evaluateTrustedTypesPromotion3Sources({
+    appScope: 'melodic-lab',
+    staticScan,
+    e2ePlaywright: {...validE2e, hydration_violations: 1},
+    cspReport7d: validCsp7d,
+  });
+  assert.equal(withHydrationViolation.decision.eligible_for_enforce, false);
+  assert.ok(
+    withHydrationViolation.decision.blocking_reasons.includes(
+      'e2e_playwright:hydration_violations',
+    ),
+  );
+
+  // 3) Com as 3 fontes independentes íntegras, aprova em JCS canônico
+  const promoted = evaluateTrustedTypesPromotion3Sources({
+    appScope: 'melodic-lab',
+    staticScan,
+    e2ePlaywright: validE2e,
+    cspReport7d: validCsp7d,
+  });
+  assert.equal(promoted.decision.eligible_for_enforce, true);
+  assert.deepEqual(promoted.decision.sources_independent, [
+    'static_scan',
+    'e2e_playwright',
+    'csp_report_7d',
+  ]);
+  assert.equal(
+    promoted.canonicalJson,
+    '{"app_scope":"melodic-lab","blocking_reasons":[],"eligible_for_enforce":true,"schema":"melodic-lab/trusted-types-promotion-decision/v1","sources_independent":["static_scan","e2e_playwright","csp_report_7d"]}',
+  );
+});

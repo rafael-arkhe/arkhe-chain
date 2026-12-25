@@ -11,11 +11,13 @@ import base64
 import hashlib
 import hmac
 import importlib.util
+import ipaddress
 import json
 import logging
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -146,6 +149,81 @@ CONFIG = {
 
 # Incrementar quando extract_skyline/smith_waterman mudarem: invalida o cache "sw:".
 MELODIC_ALGO_VERSION = "2"
+
+ISRC_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
+MAX_DEEZER_RESPONSE_BYTES = 1 * 1024 * 1024
+ALLOWED_DEEZER_HOSTS = frozenset({"api.deezer.com"})
+
+
+def _validate_deezer_base(base_url: str) -> str:
+    """Valida e normaliza a URL base do Deezer com política anti-SSRF fail-closed."""
+    if not isinstance(base_url, str):
+        raise ValueError("URL base do Deezer inválida: esperado texto")
+
+    raw = base_url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError("URL base do Deezer inválida: vazia ou contém caracteres de controle")
+    if "://" not in raw:
+        raise ValueError("URL base do Deezer inválida: esquema explícito obrigatório")
+
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("URL base do Deezer inválida: credenciais embutidas bloqueadas")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("URL base do Deezer inválida: path, query ou fragmento não permitidos")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or "%" in hostname:
+        raise ValueError("URL base do Deezer inválida: hostname ausente ou com zone-id")
+
+    _ = parsed.port
+
+    is_loopback = hostname == "localhost"
+    if not is_loopback:
+        try:
+            ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            if ".." in hostname or hostname.endswith(".local") or hostname.endswith(".internal"):
+                raise ValueError(f"Host Deezer bloqueado por política anti-SSRF: {hostname}")
+        else:
+            mapped = getattr(ip, "ipv4_mapped", None)
+            effective_ip = mapped if mapped is not None else ip
+            is_loopback = effective_ip.is_loopback
+            if not is_loopback:
+                raise ValueError(f"IP bloqueado por política anti-SSRF: {effective_ip}")
+
+    scheme = parsed.scheme.lower()
+    if is_loopback:
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Esquema '{scheme}' bloqueado para URL base do Deezer")
+    else:
+        if scheme != "https" or hostname not in ALLOWED_DEEZER_HOSTS:
+            raise ValueError(
+                f"URL base do Deezer fora da allowlist anti-SSRF: {scheme}://{hostname}"
+            )
+
+    return f"{scheme}://{parsed.netloc}"
+
+
+def _validate_isrc(isrc: str) -> str:
+    """Normaliza (uppercase/strip de hífens) e valida ISRC contra ISO 3901 estrito."""
+    if not isinstance(isrc, str):
+        raise ValueError("ISRC inválido: esperado texto")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in isrc):
+        raise ValueError("ISRC inválido: contém caracteres de controle")
+    raw = isrc.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError("ISRC inválido: vazio ou contém espaços internos")
+    if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "@")):
+        raise ValueError("ISRC inválido: caracteres reservados de URL bloqueados")
+    normalized = raw.replace("-", "").upper()
+    if not ISRC_PATTERN.fullmatch(normalized):
+        raise ValueError(f"ISRC fora do padrão ISO 3901: {isrc!r}")
+    return normalized
+
+
+_normalize_and_validate_isrc = _validate_isrc
+
 
 ALLOWED_CALIBRATION_PAIR_KEYS = frozenset(
     {"label", "midi_a", "midi_b", "audio_a", "audio_b", "name_a", "name_b"}
@@ -490,36 +568,79 @@ def resolve_musicbrainz(
 
 
 def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | None:
-    """Consulta a API do Deezer por ISRC."""
+    """Consulta a API do Deezer por ISRC com validação anti-SSRF, ISO 3901 e teto de resposta."""
     if not isrc:
         return None
 
-    cache_key = f"deezer:{isrc}"
+    try:
+        normalized_isrc = _validate_isrc(isrc)
+        base_url = _validate_deezer_base(CONFIG.get("deezer_base", ""))
+    except ValueError as e:
+        log.warning("Deezer rejeitado por validação fail-closed (%s): %s", isrc, e)
+        return None
+
+    cache_key = f"deezer:{normalized_isrc}"
     if cache:
         cached = cache.get(cache_key)
         if cached:
             return cached
 
-    url = f"{CONFIG['deezer_base']}/track/isrc:{isrc}"
+    if requests is None:
+        log.warning("Deezer indisponível: biblioteca requests não instalada")
+        return None
+
+    url = f"{base_url}/track/isrc:{normalized_isrc}"
     try:
         resp = LIMITER.retry(
-            lambda: requests.get(url, timeout=CONFIG["http_timeout"]),
+            lambda: requests.get(
+                url,
+                timeout=CONFIG["http_timeout"],
+                allow_redirects=False,
+                stream=True,
+            ),
             "deezer",
         )
-        data = resp.json()
+        try:
+            status_code = getattr(resp, "status_code", 200)
+            if 300 <= status_code < 400:
+                raise ValueError(
+                    f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
+                )
+            if status_code < 200 or status_code >= 400:
+                raise ValueError(f"Status HTTP inválido do Deezer: {status_code}")
+
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_DEEZER_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
+                    )
+                chunks.append(chunk)
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        finally:
+            if hasattr(resp, "close"):
+                resp.close()
     except Exception as e:
-        log.warning("Deezer falhou para %s: %s", isrc, e)
+        log.warning("Deezer falhou para %s: %s", normalized_isrc, e)
         return None
 
-    if "error" in data:
-        log.warning("Deezer erro: %s", data["error"])
+    if not isinstance(data, dict) or "error" in data:
+        log.warning(
+            "Deezer erro: %s", data.get("error") if isinstance(data, dict) else "payload inválido"
+        )
         return None
 
+    artist = data.get("artist") if isinstance(data.get("artist"), dict) else {}
+    album = data.get("album") if isinstance(data.get("album"), dict) else {}
     result = {
         "deezer_id": data.get("id"),
         "title": data.get("title"),
-        "artist": data.get("artist", {}).get("name"),
-        "album": data.get("album", {}).get("title"),
+        "artist": artist.get("name"),
+        "album": album.get("title"),
         "isrc": data.get("isrc"),
     }
 

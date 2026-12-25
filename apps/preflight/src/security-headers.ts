@@ -34,33 +34,45 @@ export const REPORTING_ENDPOINTS_HEADER = buildReportingEndpointsHeader(
   REPORT_URI,
 );
 
+export const ENFORCE_TRUSTED_TYPES_POLICIES: readonly string[] = [
+  ...DEFAULT_TRUSTED_TYPES_POLICIES,
+  'angular#components',
+];
+
+export type TrustedTypesPhase = 'report-only' | 'enforce';
+
+export function resolveTrustedTypesPhase(env: NodeJS.ProcessEnv = process.env): TrustedTypesPhase {
+  const raw = env['ARKHE_TRUSTED_TYPES_PHASE']?.trim().toLowerCase();
+  return raw === 'enforce' ? 'enforce' : 'report-only';
+}
+
 export function generateCspNonce(): string {
   return randomBytes(16).toString('hex');
 }
 
 export function buildRequestCsp(nonce: string, options: RequestCspOptions = {}): string {
+  const enforce = options.enforceTrustedTypes === true;
   return buildOfflineCsp({
     scriptNonce: nonce,
     allowInlineStyle: true,
     allowLocalhostConnect: true,
-    trustedTypes: options.enforceTrustedTypes
-      ? {
-          enforce: true,
-          policies: TRUSTED_TYPES_POLICIES,
-          reportUri: REPORT_URI,
-          reportTo: REPORTING_ENDPOINT_GROUP,
-        }
-      : undefined,
+    enforceTrustedTypes: enforce,
+    trustedTypesPolicies: ENFORCE_TRUSTED_TYPES_POLICIES,
+    reportUri: enforce ? REPORT_URI : undefined,
+    reportTo: enforce ? REPORTING_ENDPOINT_GROUP : undefined,
   });
 }
 
 export function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
   const nonce = generateCspNonce();
+  const enforceTrustedTypes = resolveTrustedTypesPhase() === 'enforce';
   if (res.locals && typeof res.locals === 'object') {
     res.locals['cspNonce'] = nonce;
   }
-  res.setHeader('Content-Security-Policy', buildRequestCsp(nonce));
-  res.setHeader('Content-Security-Policy-Report-Only', TRUSTED_TYPES_REPORT_ONLY_CSP);
+  res.setHeader('Content-Security-Policy', buildRequestCsp(nonce, { enforceTrustedTypes }));
+  if (!enforceTrustedTypes) {
+    res.setHeader('Content-Security-Policy-Report-Only', TRUSTED_TYPES_REPORT_ONLY_CSP);
+  }
   res.setHeader('Reporting-Endpoints', REPORTING_ENDPOINTS_HEADER);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');

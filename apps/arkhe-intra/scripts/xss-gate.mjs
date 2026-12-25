@@ -299,7 +299,11 @@ function readRecentPlaywrightEvidence(profile, appRoot) {
         path: rel(evidencePath, appRoot),
       };
     }
-    if (typeof raw?.app === 'string' && raw.app.trim() && raw.app.trim() !== profile.appScope) {
+    const declaredScope =
+      (typeof raw?.app_scope === 'string' && raw.app_scope.trim()) ||
+      (typeof raw?.app === 'string' && raw.app.trim()) ||
+      '';
+    if (declaredScope && declaredScope !== profile.appScope) {
       return {
         present: true,
         fresh: false,
@@ -310,7 +314,16 @@ function readRecentPlaywrightEvidence(profile, appRoot) {
         path: rel(evidencePath, appRoot),
       };
     }
-    const ts = Date.parse(String(raw.timestamp || ''));
+    const hasExplicitTimestamp = typeof raw?.timestamp === 'string' && raw.timestamp.trim().length > 0;
+    const isDeterministicJcsV1 =
+      !hasExplicitTimestamp &&
+      typeof raw?.app_scope === 'string' &&
+      raw.app_scope.trim() === profile.appScope;
+    const ts = hasExplicitTimestamp
+      ? Date.parse(String(raw.timestamp))
+      : isDeterministicJcsV1
+        ? fs.statSync(evidencePath).mtimeMs
+        : NaN;
     const ageMs = Number.isFinite(ts) ? Date.now() - ts : Infinity;
     const fresh = ageMs >= -60_000 && ageMs <= maxAgeMs;
     const iw = raw.isolated_worlds || {};

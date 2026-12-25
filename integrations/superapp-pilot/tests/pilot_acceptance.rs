@@ -121,6 +121,94 @@ fn t5_real_http_distribution_and_provider_unavailable_without_fallback() {
     fs::remove_file(&log).unwrap();
     assert!(fetch_artifact(&url).is_err());
     assert!(!log.exists());
+
+    // Controles negativos fail-closed de egresso HTTP (userinfo, link-local/multicast/metadata
+    // sob HTTPS, HTTP fora de loopback estrito e caracteres de controle).
+    for forbidden in [
+        "",
+        "   ",
+        " https://example.com/artifact.json",
+        "https://example.com/artifact.json\r\nX-Injected: 1",
+        "ftp://example.com/artifact.json",
+        "http://example.com/artifact.json",
+        "http://localhost.evil.com/artifact.json",
+        "http://127.0.0.2:8080/artifact.json",
+        "https://user:pass@example.com/artifact.json",
+        "https://user@example.com/artifact.json",
+        "https://:pass@example.com/artifact.json",
+        "http://user:pass@127.0.0.1:8080/artifact.json",
+        "https://@example.com/artifact.json",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://0xa9fea9fe/latest/meta-data/",
+        "https://[fe80::1]/artifact.json",
+        "https://[::ffff:169.254.169.254]/artifact.json",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.goog/artifact.json",
+        "https://metadata.aws.internal/latest/meta-data/",
+        "https://0.0.0.0/artifact.json",
+        "https://[::]/artifact.json",
+        "https://224.0.0.1/artifact.json",
+        "https://",
+        "https://./artifact.json",
+    ] {
+        let err = validate_artifact_url(forbidden).expect_err(&format!(
+            "validate_artifact_url deve rejeitar URL proibida: {forbidden}"
+        ));
+        assert!(!err.is_empty(), "erro de validação vazio para: {forbidden}");
+        let fetch_err = fetch_artifact(forbidden).expect_err(&format!(
+            "fetch_artifact deve rejeitar URL proibida: {forbidden}"
+        ));
+        assert!(
+            !fetch_err.starts_with("provider unavailable"),
+            "erro fail-closed de validação esperado antes do egresso de rede para {forbidden}, obtido: {fetch_err}"
+        );
+    }
+
+    // Redirecionamento 302 em loopback não deve ser seguido.
+    let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicU64::new(0));
+    let hits_bg = Arc::clone(&target_hits);
+    let redir_server = std::thread::spawn(move || {
+        let (mut stream, _) = redir_listener.accept().unwrap();
+        let mut req = [0u8; 4096];
+        let n = stream.read(&mut req).unwrap();
+        let req_str = String::from_utf8_lossy(&req[..n]);
+        if req_str.starts_with("GET /target ") {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+        }
+        write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: http://{redir_addr}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    assert!(fetch_artifact(&format!("http://{redir_addr}/redirect")).is_err());
+    redir_server.join().unwrap();
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+    // Resposta acima do limite máximo de bytes deve ser rejeitada (fail-closed).
+    let big_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let big_addr = big_listener.local_addr().unwrap();
+    let big_len = MAX_BYTES * 8 + 16;
+    let big_server = std::thread::spawn(move || {
+        let (mut stream, _) = big_listener.accept().unwrap();
+        let mut req = [0u8; 4096];
+        let _ = stream.read(&mut req);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {big_len}\r\nConnection: close\r\n\r\n"
+        );
+    });
+    let big_err = fetch_artifact(&format!("http://{big_addr}/oversized"))
+        .expect_err("resposta acima do limite deve ser rejeitada");
+    assert!(
+        big_err.contains("response too large"),
+        "erro inesperado para resposta excedida: {big_err}"
+    );
+    big_server.join().unwrap();
 }
 #[test]
 fn t6_substitution_and_actual_unlisted_wasm_import_blocked() {
