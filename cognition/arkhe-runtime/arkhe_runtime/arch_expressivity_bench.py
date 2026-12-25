@@ -793,7 +793,9 @@ def adapt_legacy_s5_verdict_to_report(
     lengths = tuple(sorted(set(ARCH_G2_REQUIRED_LENGTHS) | {int(x) for x in verdict.chain_lengths}))
     accuracy_by_length = {length: rate for length in lengths}
     if passed:
-        threshold = min(ARCH_G2_DEFAULT_THRESHOLD, rate) if rate > 0.0 else ARCH_G2_DEFAULT_THRESHOLD
+        threshold = (
+            min(ARCH_G2_DEFAULT_THRESHOLD, rate) if rate > 0.0 else ARCH_G2_DEFAULT_THRESHOLD
+        )
         declared_status = PERMUTATION_STATUS_IN_CLASS
     else:
         threshold = 1.0 if rate >= ARCH_G2_DEFAULT_THRESHOLD else ARCH_G2_DEFAULT_THRESHOLD

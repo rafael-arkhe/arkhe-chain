@@ -1713,9 +1713,6 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         AssuranceGateStatus,
         PretrainingPromotionBundle,
         PretrainingPromotionGate,
-        build_negative_boundary_case,
-        compose_s5_sequence,
-        evaluate_s5_permutation_composition,
     )
     from arkhe_runtime.isoflop_proxy_runner import (
         IsoFlopProxyRunConfig,
@@ -1796,23 +1793,6 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("1"),
-        s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
-            seed=20260401,
-            chain_lengths=(4, 8),
-            cases_per_length=2,
-            out_of_class_declared=False,
-        ),
-        out_of_class_declared=False,
-        negative_boundary_cases=(
-            build_negative_boundary_case(
-                case_id="neg-boundary-isoflop-v1",
-                task_family="parity_length_extrapolation",
-                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                observed_accuracy=0.51,
-                expected_upper_bound=0.55,
-            ),
-        ),
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("2"),

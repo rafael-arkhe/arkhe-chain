@@ -1255,9 +1255,6 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -1546,9 +1543,6 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             algorithm_id="A21",
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=_hex64("b"),
-            s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-            out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-            negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
             expressivity_class="TC0",
             permutation_composition_status="OUT_OF_CLASS",
             permutation_composition_digest=_hex64("c"),
@@ -2095,9 +2089,6 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -3158,9 +3149,6 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -4097,9 +4085,6 @@ def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=derivation_digest,
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -4892,17 +4877,20 @@ def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
 
 
 def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_class_and_missing_negative_boundary_arch_g2():
-    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e divergência com BatteryVerdict F2."""
-    from arkhe_runtime.independent_assurance import (
-        REASON_ARCH_G2_F2_VERDICT_MISMATCH,
-        REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY,
-        REASON_ARCH_G2_MISSING_S5_VERDICT,
-        REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH,
-        REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT,
-        REASON_ARCH_G2_S5_DIGEST_MISMATCH,
-        REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS,
-        S5PermutationStatus,
+    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e valida o adaptador F2 depreciado."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_DIGEST_MISMATCH,
+        REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        ArchExpressivityBenchError,
+        adapt_f2_battery_verdict_to_arch_g2,
     )
+    from arkhe_runtime.independent_assurance import S5PermutationStatus
 
     # 1. Propriedades algébricas reais do grupo não-abeliano S5 e determinismo por seed
     p_a = (1, 0, 2, 3, 4)  # transposição (0 1)
@@ -5001,6 +4989,9 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         out_of_class_declared=False,
         negative_boundary_cases=neg_boundary_cases,
     )
+    canonical_passed = adapt_f2_battery_verdict_to_arch_g2(f2_passed, emit_warning=False)
+    assert canonical_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
+
     base_bundle = PretrainingPromotionBundle(
         f1_experiment_hash=fx["manifest"].artifact_digest(),
         isoflop_forecast_id=f4_forecast.forecast_id,
@@ -5017,126 +5008,87 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=s5_passed,
-        out_of_class_declared=False,
-        negative_boundary_cases=neg_boundary_cases,
-        expressivity_class="TC0",
-        permutation_composition_status="OUT_OF_CLASS",
-        permutation_composition_digest=_hex64("c"),
-        negative_boundary_digest=_hex64("d"),
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=canonical_passed.permutation_composition_status,
+        permutation_composition_digest=canonical_passed.permutation_composition_digest,
+        negative_boundary_digest=canonical_passed.negative_boundary_digest,
         generalization_hypothesis_digest=_hex64("a"),
         generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
-    # 2. Falha S5 sem declaração OUT_OF_CLASS -> bloqueado fail-closed em evaluate() e assert_eligible()
+    # 2. Falha S5 sem declaração OUT_OF_CLASS no adaptador F2 -> bloqueado fail-closed
     f2_failed = replace(
         f2_passed,
         s5_permutation_verdict=s5_failed,
         out_of_class_declared=False,
     )
-    bundle_s5_failed = replace(
-        base_bundle,
-        s5_permutation_verdict=s5_failed,
-        out_of_class_declared=False,
-    )
-    dec_s5_fail = gate.evaluate(
-        bundle_s5_failed,
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=f2_failed,
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_s5_fail.eligible is False
-    assert REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS in dec_s5_fail.reasons
-    with pytest.raises(PretrainingPromotionError) as exc_s5_fail:
-        gate.assert_eligible(
-            bundle_s5_failed,
-            expected_weights_sha256=weights_sha256,
-            f1_manifest=fx["manifest"],
-            f2_verdict=f2_failed,
-            f4_forecast=f4_forecast,
-            f6_decision=f6_decision,
-            now=NOW,
-        )
-    assert REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS in exc_s5_fail.value.reasons
+    with pytest.raises(ArchExpressivityBenchError) as exc_s5_fail:
+        adapt_f2_battery_verdict_to_arch_g2(f2_failed, emit_warning=False)
+    assert exc_s5_fail.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
-    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed
+    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed no adaptador F2 e no gate
     f2_no_boundary = replace(f2_passed, negative_boundary_cases=())
-    bundle_no_boundary = replace(base_bundle, negative_boundary_cases=())
+    with pytest.raises(ArchExpressivityBenchError) as exc_no_boundary:
+        adapt_f2_battery_verdict_to_arch_g2(f2_no_boundary, emit_warning=False)
+    assert exc_no_boundary.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
+
     dec_no_boundary = gate.evaluate(
-        bundle_no_boundary,
+        replace(base_bundle, negative_boundary_digest=None),
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx["manifest"],
-        f2_verdict=f2_no_boundary,
+        f2_verdict=f2_passed,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         now=NOW,
     )
     assert dec_no_boundary.eligible is False
-    assert REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY in dec_no_boundary.reasons
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_boundary.reasons
 
-    # 4. Ausência de s5_permutation_verdict -> bloqueado fail-closed
+    # 4. Ausência de s5_permutation_verdict / permutation_composition_digest -> bloqueado fail-closed
     f2_no_s5 = replace(f2_passed, s5_permutation_verdict=None)
-    bundle_no_s5 = replace(base_bundle, s5_permutation_verdict=None)
+    with pytest.raises(ArchExpressivityBenchError) as exc_no_s5:
+        adapt_f2_battery_verdict_to_arch_g2(f2_no_s5, emit_warning=False)
+    assert exc_no_s5.value.reason == REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE
+
     dec_no_s5 = gate.evaluate(
-        bundle_no_s5,
+        replace(base_bundle, permutation_composition_digest=None),
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx["manifest"],
-        f2_verdict=f2_no_s5,
+        f2_verdict=f2_passed,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         now=NOW,
     )
     assert dec_no_s5.eligible is False
-    assert REASON_ARCH_G2_MISSING_S5_VERDICT in dec_no_s5.reasons
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_s5.reasons
 
     # 5. Adulteração de evidence_digest em S5 e em NegativeBoundaryCase -> bloqueado fail-closed
     tampered_s5 = replace(s5_passed, evidence_digest=_hex64("f"))
-    dec_tampered_s5 = gate.evaluate(
-        replace(base_bundle, s5_permutation_verdict=tampered_s5),
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=replace(f2_passed, s5_permutation_verdict=tampered_s5),
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_tampered_s5.eligible is False
-    assert REASON_ARCH_G2_S5_DIGEST_MISMATCH in dec_tampered_s5.reasons
+    with pytest.raises(ArchExpressivityBenchError) as exc_tampered_s5:
+        adapt_f2_battery_verdict_to_arch_g2(
+            replace(f2_passed, s5_permutation_verdict=tampered_s5),
+            emit_warning=False,
+        )
+    assert exc_tampered_s5.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
     tampered_case = replace(neg_boundary_cases[0], evidence_digest=_hex64("e"))
-    dec_tampered_case = gate.evaluate(
-        replace(base_bundle, negative_boundary_cases=(tampered_case,)),
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=replace(f2_passed, negative_boundary_cases=(tampered_case,)),
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_tampered_case.eligible is False
-    assert REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH in dec_tampered_case.reasons
+    with pytest.raises(ArchExpressivityBenchError) as exc_tampered_case:
+        adapt_f2_battery_verdict_to_arch_g2(
+            replace(f2_passed, negative_boundary_cases=(tampered_case,)),
+            emit_warning=False,
+        )
+    assert exc_tampered_case.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
-    # 6. Declaração out_of_class_declared inconsistente ou divergência bundle vs BatteryVerdict F2 -> bloqueado
-    dec_inconsistent_ooc = gate.evaluate(
-        replace(base_bundle, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=False),
-        expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
-        f2_verdict=replace(
-            f2_passed, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=True
-        ),
-        f4_forecast=f4_forecast,
-        f6_decision=f6_decision,
-        now=NOW,
-    )
-    assert dec_inconsistent_ooc.eligible is False
-    assert REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT in dec_inconsistent_ooc.reasons
-    assert REASON_ARCH_G2_F2_VERDICT_MISMATCH in dec_inconsistent_ooc.reasons
+    # 6. Declaração out_of_class_declared inconsistente -> bloqueado fail-closed
+    with pytest.raises(ArchExpressivityBenchError) as exc_inconsistent_ooc:
+        adapt_f2_battery_verdict_to_arch_g2(
+            replace(f2_passed, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=False),
+            emit_warning=False,
+        )
+    assert exc_inconsistent_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
-    # 7. Controles positivos: (a) S5 PASSED + fronteira negativa e (b) S5 OUT_OF_CLASS declarado + fronteira negativa
+    # 7. Controles positivos: (a) S5 IN_CLASS (NC1) + fronteira negativa e (b) S5 OUT_OF_CLASS (TC0) + fronteira negativa
     dec_ok_passed = gate.assert_eligible(
         base_bundle,
         expected_weights_sha256=weights_sha256,
@@ -5144,6 +5096,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         f2_verdict=f2_passed,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
+        permutation_composition_report=canonical_passed.permutation_composition_report,
+        negative_boundary_report=canonical_passed.negative_boundary_report,
         now=NOW,
     )
     assert dec_ok_passed.eligible is True
@@ -5154,10 +5108,14 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         s5_permutation_verdict=s5_out_of_class,
         out_of_class_declared=True,
     )
+    canonical_ooc = adapt_f2_battery_verdict_to_arch_g2(f2_ooc, emit_warning=False)
+    assert canonical_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
     bundle_ooc = replace(
         base_bundle,
-        s5_permutation_verdict=s5_out_of_class,
-        out_of_class_declared=True,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0,
+        permutation_composition_status=canonical_ooc.permutation_composition_status,
+        permutation_composition_digest=canonical_ooc.permutation_composition_digest,
+        negative_boundary_digest=canonical_ooc.negative_boundary_digest,
     )
     dec_ok_ooc = gate.assert_eligible(
         bundle_ooc,
@@ -5166,6 +5124,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         f2_verdict=f2_ooc,
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
+        permutation_composition_report=canonical_ooc.permutation_composition_report,
+        negative_boundary_report=canonical_ooc.negative_boundary_report,
         now=NOW,
     )
     assert dec_ok_ooc.eligible is True
@@ -5330,9 +5290,6 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         algorithm_id="A21",
         derived_epistemic_state=derivation.epistemic_state.value,
         epistemic_derivation_digest=derivation.derivation_digest,
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class=ExpressivityClass.TC0,
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -5840,23 +5797,6 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
         algorithm_id="A21",
         derived_epistemic_state=derived.epistemic_state.value,
         epistemic_derivation_digest=derived.derivation_digest,
-        s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
-            seed=20260401,
-            chain_lengths=(4, 8),
-            cases_per_length=2,
-            out_of_class_declared=False,
-        ),
-        out_of_class_declared=False,
-        negative_boundary_cases=(
-            build_negative_boundary_case(
-                case_id="neg-boundary-arch-g1-digest-v1",
-                task_family="parity_length_extrapolation",
-                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                observed_accuracy=0.51,
-                expected_upper_bound=0.55,
-            ),
-        ),
         expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
         uses_external_tools=True,
         uses_external_memory=False,
@@ -6153,9 +6093,6 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class=EXPRESSIVITY_CLASS_TC0,
         permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
         permutation_composition_digest=s5_fail_report.report_digest,
@@ -6715,9 +6652,6 @@ def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -6985,9 +6919,6 @@ def test_foundry_p8_vector_v_and_passport_in_pretraining_promotion_gate() -> Non
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
@@ -7629,9 +7560,6 @@ def test_foundry_p2_growth_certificate_and_contract_in_pretraining_promotion_gat
             algorithm_id="A21",
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=_hex64("b"),
-            s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
-            out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
-            negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
             expressivity_class="TC0",
             permutation_composition_status="OUT_OF_CLASS",
             permutation_composition_digest=_hex64("c"),
@@ -8167,11 +8095,13 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
         ArchExpressivityBenchError,
         ArchG2CanonicalEvidence,
-        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
         PermutationCompositionSuite,
         adapt_f2_battery_verdict_to_arch_g2,
         build_negative_boundary_report,
         verify_single_arch_g2_bundle_contract,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
     )
 
     # 1. PretrainingPromotionBundle deve expor apenas uma fonte de verdade ARCH-G2 (sem campos legados duplicados)
@@ -8244,4 +8174,3 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
     with pytest.raises(ArchExpressivityBenchError) as exc_empty:
         adapt_f2_battery_verdict_to_arch_g2(f2_empty_neg, emit_warning=False)
     assert exc_empty.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
-

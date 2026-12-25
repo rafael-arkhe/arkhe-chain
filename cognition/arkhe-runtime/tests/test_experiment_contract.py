@@ -1732,9 +1732,6 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
         PretrainingPromotionBundle,
         PretrainingPromotionDecision,
         PretrainingPromotionGate,
-        build_negative_boundary_case,
-        compose_s5_sequence,
-        evaluate_s5_permutation_composition,
     )
     from arkhe_runtime.pretraining_arch_contract import (
         ArchitectureSpec,
@@ -1984,23 +1981,6 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             algorithm_id="A21",
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=HEX_B,
-            s5_permutation_verdict=evaluate_s5_permutation_composition(
-                compose_s5_sequence,
-                seed=20260401,
-                chain_lengths=(4, 8),
-                cases_per_length=2,
-                out_of_class_declared=False,
-            ),
-            out_of_class_declared=False,
-            negative_boundary_cases=(
-                build_negative_boundary_case(
-                    case_id="neg-boundary-bpe-fertility-v1",
-                    task_family="parity_length_extrapolation",
-                    failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                    observed_accuracy=0.51,
-                    expected_upper_bound=0.55,
-                ),
-            ),
             expressivity_class="TC0",
             arch_g1_digest=measured_arch_contract.architecture.arch_g1_digest(),
             permutation_composition_status="OUT_OF_CLASS",
@@ -2380,9 +2360,6 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         PretrainingPromotionBundle,
         PretrainingPromotionError,
         PretrainingPromotionGate,
-        build_negative_boundary_case,
-        compose_s5_sequence,
-        evaluate_s5_permutation_composition,
     )
     from arkhe_runtime.model_artifact_manifest import (
         ModelArtifactManifestError,
@@ -2515,23 +2492,6 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=HEX_B,
-        s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
-            seed=20260401,
-            chain_lengths=(4, 8),
-            cases_per_length=2,
-            out_of_class_declared=False,
-        ),
-        out_of_class_declared=False,
-        negative_boundary_cases=(
-            build_negative_boundary_case(
-                case_id="neg-boundary-arch-g1-contract-v1",
-                task_family="parity_length_extrapolation",
-                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                observed_accuracy=0.51,
-                expected_upper_bound=0.55,
-            ),
-        ),
         expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
         uses_external_tools=True,
         uses_external_memory=False,
