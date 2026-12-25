@@ -3824,3 +3824,53 @@ test('WCAG 2.2 SC 1.4.10: fluxo 2FA (TOTP) em /credenciais quebra URI otpauth://
     'app/credenciais/page.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
   );
 });
+
+test('test_login_form_offers_reload_action_on_turnstile_error_and_resets_totp', () => {
+  const loginFormSrc = readFileSync(join(root, 'app/login/login-form.tsx'), 'utf8');
+
+  // 1. Falha ao carregar script Turnstile marca turnstileScriptError=true e mantém submit fail-closed
+  assert.match(
+    loginFormSrc,
+    /onError=\{\(\)\s*=>\s*\{[\s\S]*?setTurnstileToken\(''\)[\s\S]*?setTurnstileScriptError\(true\)/,
+    'app/login/login-form.tsx deve marcar turnstileScriptError=true e limpar turnstileToken em onError do Script Turnstile',
+  );
+  assert.match(
+    loginFormSrc,
+    /disabled=\{busy \|\| turnstileMisconfigured \|\| turnstileScriptError \|\| \(turnstileEnabled && !turnstileToken\)\}/,
+    'app/login/login-form.tsx deve manter o botão de envio bloqueado (fail-closed) quando turnstileScriptError for true',
+  );
+
+  // 2. Dentro do bloco .turnstile-block, turnstileScriptError renderiza <Notice error> com botão inline Recarregar página
+  const turnstileBlockMatch = loginFormSrc.match(
+    /<div className="turnstile-block"[^>]*>([\s\S]*?)<\/div>\s*\)\s*:\s*null\}/,
+  );
+  assert.ok(
+    turnstileBlockMatch,
+    'app/login/login-form.tsx deve conter o bloco .turnstile-block condicional a turnstileEnabled',
+  );
+  const turnstileBlock = turnstileBlockMatch[1];
+  assert.match(
+    turnstileBlock,
+    /turnstileScriptError\s*\?\s*\(\s*<Notice error>[\s\S]*?<button\b[^>]*type="button"[^>]*onClick=\{\(\)\s*=>\s*window\.location\.reload\(\)\}[^>]*>\s*Recarregar página\s*<\/button>[\s\S]*?<\/Notice>\s*\)/,
+    'bloco .turnstile-block deve renderizar <Notice error> com botão type="button" "Recarregar página" chamando window.location.reload() quando turnstileScriptError for true',
+  );
+  assert.match(
+    turnstileBlock,
+    /<div\s+ref=\{turnstileContainerRef\}[\s\S]*?className="turnstile-widget"[\s\S]*?role="group"[\s\S]*?aria-label="Verificação de segurança Turnstile"/,
+    'bloco .turnstile-block deve preservar o contêiner .turnstile-widget acessível quando não houver erro de script ou configuração',
+  );
+
+  // 3. Editar o campo email deve resetar totpRequired e totpCode para evitar estado 2FA obsoleto de outra conta
+  const emailInputMatch = loginFormSrc.match(/<input\b[^>]*name="email"[\s\S]*?\/>/);
+  assert.ok(
+    emailInputMatch,
+    'app/login/login-form.tsx deve declarar <input name="email" ... />',
+  );
+  const emailInputTag = emailInputMatch[0];
+  assert.match(
+    emailInputTag,
+    /onChange=\{[\s\S]*?setTotpRequired\(false\)[\s\S]*?setTotpCode\(''\)/,
+    'input de e-mail em app/login/login-form.tsx deve resetar totpRequired (false) e totpCode ("") em onChange',
+  );
+});
+
