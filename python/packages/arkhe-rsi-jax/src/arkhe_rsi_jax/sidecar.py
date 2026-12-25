@@ -32,7 +32,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes, strict_json_loads
 
 try:
     import resource
@@ -171,11 +171,6 @@ def current_rss_bytes() -> int:
 def _fallback_hex64(domain: bytes, payload: bytes) -> str:
     """Hash determinístico de 64 chars hex usado apenas quando o módulo ``blake3`` está ausente."""
     return hashlib.blake2b(domain + payload, digest_size=32).hexdigest()
-
-
-def _reject_json_constant(constant: str) -> Any:
-    """Rejeita constantes JSON não padrão (NaN/Infinity/-Infinity) em modo fail-closed."""
-    raise ValueError(f"Constante JSON não finita proibida no protocolo sidecar: {constant!r}")
 
 
 def _validate_finite_metric(name: str, value: Any) -> float:
@@ -449,7 +444,7 @@ class JaxSidecarServer:
                     if not raw:
                         continue
                     try:
-                        payload = json.loads(raw, parse_constant=_reject_json_constant)
+                        payload = strict_json_loads(raw)
                         if not isinstance(payload, dict):
                             raise ValueError("requisição deve ser um objeto JSON")
                         response = self.handle_message(payload)
@@ -527,7 +522,7 @@ def query_sidecar(
     raw = bytes(buf).decode("utf-8").strip()
     if not raw:
         raise RuntimeError("sidecar retornou resposta vazia")
-    return json.loads(raw, parse_constant=_reject_json_constant)
+    return strict_json_loads(raw)
 
 
 class SidecarSupervisor:

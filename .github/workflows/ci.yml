@@ -295,6 +295,7 @@ jobs:
       - run: python scripts/record_gate.py site-install --cwd site -- npm ci
       - run: python scripts/record_gate.py site-lint --cwd site -- npm run lint
       - run: python scripts/record_gate.py seo-metadata -- pnpm test:seo
+      - run: python scripts/record_gate.py e2e-determinism -- pnpm test:e2e:lint
       - run: python scripts/record_gate.py load-budgets -- pnpm test:load:budgets
       - run: python scripts/record_gate.py lhci -- pnpm check:lhci
       - run: python scripts/record_gate.py paybox-install --cwd plugins/paybox -- pnpm install --frozen-lockfile

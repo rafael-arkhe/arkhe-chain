@@ -6387,3 +6387,241 @@ async fn test_production_coordinator_wires_attested_workload_identity_and_truste
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_cascade_revocation_sla_percentiles_f01_export_and_fail_closed_thresholds() {
+    use arkhe_lease_distributor::{
+        DistributorError, OnChainAuthorityGrant, OnChainOperationalContext,
+        OnChainOperationalEnvelope, SeamS7AuthorityPublisher,
+    };
+    use arkhe_runtime::federation::{
+        CascadeRevocationLatencySnapshot, PublishedSeamS7Authority,
+        CASCADE_REVOCATION_SLA_EVIDENCE_SOURCE, CASCADE_REVOCATION_SLA_PROFILE_FEDERATED,
+        CASCADE_REVOCATION_SLA_PROFILE_PHYSICAL, CASCADE_REVOCATION_SLA_SCHEMA_VERSION,
+        DEFAULT_CASCADE_REVOCATION_SLA_MS, PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+    };
+
+    struct FixedDelayRevocationPublisher {
+        delay: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SeamS7AuthorityPublisher for FixedDelayRevocationPublisher {
+        async fn register_authority_token_with_envelope(
+            &self,
+            _grant: &OnChainAuthorityGrant,
+            _envelope: &OnChainOperationalEnvelope,
+        ) -> Result<String, DistributorError> {
+            Ok("0xregister".into())
+        }
+
+        async fn enforce_seam_s7_with_envelope(
+            &self,
+            _proposal_hash: [u8; 32],
+            _model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+            _context: &OnChainOperationalContext,
+        ) -> Result<String, DistributorError> {
+            Ok("0xenforce".into())
+        }
+
+        async fn revoke_authority_token(
+            &self,
+            _proposal_hash: [u8; 32],
+            _model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::time::sleep(self.delay).await;
+            Ok(format!("0x{:064x}", idx))
+        }
+    }
+
+    fn seed_authority(seed: u8) -> PublishedSeamS7Authority {
+        PublishedSeamS7Authority {
+            token_id: format!("tok-p99-{seed}"),
+            proposal_hash: [seed; 32],
+            model_id: [seed.wrapping_add(1); 32],
+            message_hash: [seed.wrapping_add(2); 32],
+            signer_key: [seed.wrapping_add(3); 32],
+            commit_certificate_digest: [seed.wrapping_add(4); 32],
+            expires_at: 1_900_000_000,
+            prereg_refutation_hash: [0xAB; 32],
+            envelope: OnChainOperationalEnvelope {
+                chain_id: 421_614,
+                max_latency_ms: 250,
+                hardware_profile_hash: [0xCD; 32],
+                model_id: [seed.wrapping_add(1); 32],
+            },
+            tx_hash: format!("0xpub{seed:02x}"),
+        }
+    }
+
+    let (base_cfg, _gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+
+    // 1. Coordenador sem amostras falha fechado no snapshot (sample_count=0, within_sla=false).
+    let coord_fed = FederationCoordinator::try_new(base_cfg.clone())
+        .unwrap()
+        .with_seam_s7_publisher(Arc::new(FixedDelayRevocationPublisher {
+            delay: Duration::from_millis(15),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_strict_seam_s7_publishing(true);
+
+    let empty_snapshot = coord_fed.cascade_revocation_latency_snapshot();
+    assert_eq!(empty_snapshot.sample_count, 0);
+    assert_eq!(empty_snapshot.p50_ms, 0);
+    assert_eq!(empty_snapshot.p95_ms, 0);
+    assert_eq!(empty_snapshot.p99_ms, 0);
+    assert!(!empty_snapshot.within_sla);
+    assert_eq!(
+        empty_snapshot.sla_budget_ms,
+        DEFAULT_CASCADE_REVOCATION_SLA_MS
+    );
+    assert_eq!(
+        empty_snapshot.profile,
+        CASCADE_REVOCATION_SLA_PROFILE_FEDERATED
+    );
+
+    // 2. Executa 3 revogações dentro do SLA federado (500 ms) e verifica exportação F0.1 canônica.
+    for seed in 1u8..=3 {
+        coord_fed
+            .seam_s7_authority_store()
+            .record_published(seed_authority(seed))
+            .unwrap();
+        let revoked = coord_fed
+            .cascade_revoke_seam_s7_authorities(
+                &format!("corr-fed-ok-{seed}"),
+                [seed; 32],
+                "federated_sla_percentile_ok",
+            )
+            .await
+            .expect("revogação federada dentro de 500 ms deve aprovar");
+        assert_eq!(revoked.len(), 1);
+    }
+
+    let fed_snapshot = coord_fed.cascade_revocation_latency_snapshot();
+    assert_eq!(fed_snapshot.sample_count, 3);
+    assert!(fed_snapshot.p50_ms <= fed_snapshot.p95_ms);
+    assert!(fed_snapshot.p95_ms <= fed_snapshot.p99_ms);
+    assert!(fed_snapshot.p99_ms <= DEFAULT_CASCADE_REVOCATION_SLA_MS);
+    assert!(fed_snapshot.within_sla);
+    assert_eq!(
+        fed_snapshot.evidence_source,
+        CASCADE_REVOCATION_SLA_EVIDENCE_SOURCE
+    );
+    assert_eq!(
+        fed_snapshot.schema_version,
+        CASCADE_REVOCATION_SLA_SCHEMA_VERSION
+    );
+
+    let fed_json = coord_fed
+        .export_cascade_revocation_sla_evidence_json()
+        .expect("exportação JSON canônico F0.1 deve suceder");
+    let expected_json = format!(
+        "{{\"evidence_source\":\"{}\",\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"profile\":\"{}\",\"sample_count\":{},\"schema_version\":\"{}\",\"sla_budget_ms\":{},\"within_sla\":true}}",
+        fed_snapshot.evidence_source,
+        fed_snapshot.p50_ms,
+        fed_snapshot.p95_ms,
+        fed_snapshot.p99_ms,
+        fed_snapshot.profile,
+        fed_snapshot.sample_count,
+        fed_snapshot.schema_version,
+        fed_snapshot.sla_budget_ms,
+    );
+    assert_eq!(
+        fed_json, expected_json,
+        "JSON F0.1 deve preservar chaves em ordem lexicográfica estrita"
+    );
+    let parsed: CascadeRevocationLatencySnapshot = serde_json::from_str(&fed_json).unwrap();
+    assert_eq!(parsed, fed_snapshot);
+    let digest = fed_snapshot.canonical_digest_sha256().unwrap();
+    assert_eq!(digest.len(), 64);
+
+    // 3. Recusa fail-closed acima de 100 ms (perfil físico) e exportação com within_sla=false.
+    let coord_phys_breach = FederationCoordinator::try_new(base_cfg.clone())
+        .unwrap()
+        .with_seam_s7_publisher(Arc::new(FixedDelayRevocationPublisher {
+            delay: Duration::from_millis(160),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_strict_seam_s7_publishing(true)
+        .with_cascade_revocation_sla_ms(PHYSICAL_CASCADE_REVOCATION_SLA_MS);
+
+    coord_phys_breach
+        .seam_s7_authority_store()
+        .record_published(seed_authority(10))
+        .unwrap();
+    let phys_err = coord_phys_breach
+        .cascade_revoke_seam_s7_authorities("corr-phys-breach", [0x10; 32], "physical_sla_exceeded")
+        .await
+        .expect_err("revogação acima de 100 ms deve falhar fechado");
+    assert_eq!(phys_err.error_code(), "SEAM_S7_REVOCATION_SLA_EXCEEDED");
+
+    let phys_snapshot = coord_phys_breach.cascade_revocation_latency_snapshot();
+    assert_eq!(phys_snapshot.sample_count, 1);
+    assert_eq!(
+        phys_snapshot.profile,
+        CASCADE_REVOCATION_SLA_PROFILE_PHYSICAL
+    );
+    assert_eq!(
+        phys_snapshot.sla_budget_ms,
+        PHYSICAL_CASCADE_REVOCATION_SLA_MS
+    );
+    assert!(
+        phys_snapshot.p99_ms > PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        "p99 físico deve refletir estouro acima de 100 ms, obtido {}",
+        phys_snapshot.p99_ms
+    );
+    assert!(!phys_snapshot.within_sla);
+    let phys_json = coord_phys_breach
+        .export_cascade_revocation_sla_evidence_json()
+        .unwrap();
+    assert!(phys_json.contains("\"profile\":\"physical\""));
+    assert!(phys_json.contains("\"within_sla\":false"));
+
+    // 4. Recusa fail-closed acima de 500 ms (perfil federado) e exportação com within_sla=false.
+    let coord_fed_breach = FederationCoordinator::try_new(base_cfg)
+        .unwrap()
+        .with_seam_s7_publisher(Arc::new(FixedDelayRevocationPublisher {
+            delay: Duration::from_millis(580),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_strict_seam_s7_publishing(true)
+        .with_cascade_revocation_sla_ms(DEFAULT_CASCADE_REVOCATION_SLA_MS);
+
+    coord_fed_breach
+        .seam_s7_authority_store()
+        .record_published(seed_authority(20))
+        .unwrap();
+    let fed_err = coord_fed_breach
+        .cascade_revoke_seam_s7_authorities("corr-fed-breach", [0x20; 32], "federated_sla_exceeded")
+        .await
+        .expect_err("revogação acima de 500 ms deve falhar fechado");
+    assert_eq!(fed_err.error_code(), "SEAM_S7_REVOCATION_SLA_EXCEEDED");
+
+    let fed_breach_snapshot = coord_fed_breach.cascade_revocation_latency_snapshot();
+    assert_eq!(fed_breach_snapshot.sample_count, 1);
+    assert_eq!(
+        fed_breach_snapshot.profile,
+        CASCADE_REVOCATION_SLA_PROFILE_FEDERATED
+    );
+    assert_eq!(
+        fed_breach_snapshot.sla_budget_ms,
+        DEFAULT_CASCADE_REVOCATION_SLA_MS
+    );
+    assert!(
+        fed_breach_snapshot.p99_ms > DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        "p99 federado deve refletir estouro acima de 500 ms, obtido {}",
+        fed_breach_snapshot.p99_ms
+    );
+    assert!(!fed_breach_snapshot.within_sla);
+    let fed_breach_json = coord_fed_breach
+        .export_cascade_revocation_sla_evidence_json()
+        .unwrap();
+    assert!(fed_breach_json.contains("\"profile\":\"federated\""));
+    assert!(fed_breach_json.contains("\"within_sla\":false"));
+}

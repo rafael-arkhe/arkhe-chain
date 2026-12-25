@@ -1289,3 +1289,38 @@ test('slop-gate.mjs ignora arquivos de teste (e2e/, tests/, __tests__/, *.spec.*
     rmSync(fixtureDir, { recursive: true, force: true });
   }
 });
+
+test('apps/arkhe-intra cumpre Shape Lock (<= 3 escalas de raio) e tell_score_raw <= 25 no slop-gate --strict', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+  const res = spawnSync(
+    process.execPath,
+    [slopGateScript, '--strict', '--skip-build', '--target=apps/arkhe-intra'],
+    { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+  );
+
+  assert.equal(
+    res.status,
+    0,
+    `apps/arkhe-intra deve passar no slop-gate --strict; stdout=${res.stdout} stderr=${res.stderr}`,
+  );
+  assert.match(
+    res.stdout,
+    /verdict:\s*"PASS"/,
+    'apps/arkhe-intra deve atingir verdict: "PASS" no slop-gate --strict',
+  );
+
+  const radiusMatch = res.stdout.match(/radius_scales_max:\s*(\d+)/);
+  assert.ok(radiusMatch, 'Saída do slop-gate deve emitir radius_scales_max');
+  assert.ok(
+    Number(radiusMatch[1]) <= 3,
+    `apps/arkhe-intra deve cumprir Shape Lock (radius_scales_max <= 3, obtido: ${radiusMatch[1]})`,
+  );
+
+  const scoreMatch = res.stdout.match(/tell_score_raw:\s*(\d+)/);
+  assert.ok(scoreMatch, 'Saída do slop-gate deve emitir tell_score_raw');
+  assert.ok(
+    Number(scoreMatch[1]) <= 25,
+    `apps/arkhe-intra deve manter tell_score_raw <= 25 (obtido: ${scoreMatch[1]})`,
+  );
+});

@@ -13,7 +13,7 @@ use crate::{
     effect_ledger::{validate_effect_transition, EffectLedgerState},
     federation::FederationCoordinator,
     http_auth::{auth_middleware, AuthenticatedActor, EvidenceWriteScope, HttpAuthConfig},
-    http_error::{resolve_locale, HttpApiError},
+    http_error::{resolve_locale, HttpApiError, ProblemDetails},
     http_routes,
     lean_bridge::{
         AgiStateMetrics, CommittedFormalState, FormalKernelVerifier, FormalVerdictRecord,
@@ -65,7 +65,7 @@ use axum::{
         HeaderMap, StatusCode,
     },
     middleware::{from_fn_with_state, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -522,20 +522,21 @@ pub async fn slo_envelope_middleware(
     }
 
     if guard.config().enforce_hold_fail_closed && guard.state() == SloEnvelopeState::Hold {
-        let mut resp = (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error_code": "SLO_ENVELOPE_HOLD",
-                "slo_state": SloEnvelopeState::Hold.as_str(),
-                "message": "Envelope de SLO em estado HOLD (fail-closed): orçamento de latência ou erro esgotado.",
-            })),
-        )
-            .into_response();
-        resp.headers_mut().insert(
+        let detail =
+            "Envelope de SLO em estado HOLD (fail-closed): orçamento de latência ou erro esgotado.";
+        let slo_header = (
             HeaderName::from_static(HEADER_SLO_STATE),
             HeaderValue::from_static(SloEnvelopeState::Hold.as_str()),
         );
-        return resp;
+        return ProblemDetails::new(StatusCode::SERVICE_UNAVAILABLE, "SLO_ENVELOPE_HOLD", detail)
+            .with_extension("error_code", Value::String("SLO_ENVELOPE_HOLD".into()))
+            .with_extension(
+                "slo_state",
+                Value::String(SloEnvelopeState::Hold.as_str().into()),
+            )
+            .with_extension("error", Value::String(detail.into()))
+            .with_extension("message", Value::String(detail.into()))
+            .into_response_with_headers(&[slo_header]);
     }
 
     let start = Instant::now();

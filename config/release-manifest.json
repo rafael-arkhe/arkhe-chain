@@ -250,8 +250,8 @@
           "id": "runtime-openapi",
           "path": "orchestration/arkhe-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "c8d15d29ab924abd26240e24dbcbe6e4ada90c9364e7d787f0f976febd5cb30e",
-          "size_bytes": 31687
+          "sha256": "14e6a67f1aa9557f782734f2b4babceb08ad5d5de7ae068102f503ec7d460df9",
+          "size_bytes": 33365
         },
         {
           "id": "arkhe-ask-openapi",

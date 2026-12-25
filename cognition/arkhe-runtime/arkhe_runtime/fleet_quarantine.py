@@ -12,7 +12,6 @@ Invariantes constitucionais vinculados:
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import threading
 from dataclasses import dataclass
@@ -20,6 +19,10 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    strict_json_loads,
+)
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes as jcs_canonical_bytes,
 )
@@ -1628,8 +1631,8 @@ def _parse_and_verify_l3_chain_text(
         if not line:
             continue
         try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
+            row = strict_json_loads(line)
+        except ExperimentContractError as exc:
             return (
                 snapshots,
                 expected_prev_anchor,
@@ -1822,7 +1825,16 @@ class WalFleetEffectLedger:
             line = raw_line.strip()
             if not line:
                 continue
-            row = json.loads(line)
+            try:
+                row = strict_json_loads(line)
+            except ExperimentContractError as exc:
+                raise FleetQuarantineError(
+                    f"FAIL_CLOSED: JSON inválido no WAL do Effect Ledger: {exc}"
+                ) from exc
+            if not isinstance(row, dict):
+                raise FleetQuarantineError(
+                    "FAIL_CLOSED: registro NDJSON no WAL do Effect Ledger deve ser um objeto JSON"
+                )
             if row.get("schema_version") != EFFECT_LEDGER_SCHEMA_VERSION:
                 raise FleetQuarantineError(
                     f"FAIL_CLOSED: schema_version inválido no WAL: {row.get('schema_version')!r}"

@@ -4281,3 +4281,496 @@ def test_promote_rejects_missing_or_mismatched_gpai_data_provenance_and_datacard
     assert promo.training_data_provenance_digest == expected_prov_digest
     assert promo.versioned_data_card_digest == expected_card_digest
     assert promo.global_agi_validated is False
+
+
+def _make_valid_seed_passport_for_artifact(
+    artifact: PretrainingStageArtifact,
+    *,
+    f1_experiment_hash: str,
+    training_data_provenance_digest: str,
+    versioned_data_card_digest: str,
+    generalization_hypothesis_digest: str = DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+    f2_independent_eval_digest: str = F2_INDEPENDENT_EVAL_DIGEST,
+    isoflop_forecast_id: str = "isoflop-1b-2026-04-01",
+    vector_v_values: dict[str, float] | None = None,
+    global_agi_validated: bool = False,
+    eval_contamination_rate_pct: float = 0.0,
+    generalization_gate_passed: bool = True,
+) -> dict[str, object]:
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        PassportKind,
+    )
+
+    manifest = artifact.manifest
+    assert manifest.provenance is not None
+    vec = vector_v_values or {
+        "C": 0.85,
+        "R": 0.96,
+        "G": 0.84,
+        "T": 0.80,
+        "E": 0.78,
+        "S": 0.99,
+        "P": 1.0,
+    }
+    return {
+        "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+        "passport_id": f"passport-{manifest.model_id}-{manifest.model_version}",
+        "passport_kind": PassportKind.SEED.value,
+        "epistemic_state": "EMPIRICALLY_TESTED",
+        "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+        "identity": {
+            "model_id": manifest.model_id,
+            "model_version": manifest.model_version,
+            "scale_tier": manifest.scale_tier,
+            "architecture_family": manifest.architecture.architecture_family,
+            "parent_ids": [],
+            "is_open_weight": manifest.is_open_weight,
+            "allowed_interface": "GATED_EXECUTION",
+            "expressivity_class": "TC0",
+        },
+        "weights": {
+            "weights_sha256": manifest.weights_sha256,
+            "format": "arkhe_weights_v1",
+            "total_params": manifest.architecture.total_params,
+            "active_params": manifest.architecture.active_params,
+            "d_model": manifest.architecture.d_model,
+            "n_layers": manifest.architecture.n_layers,
+            "n_heads": manifest.architecture.n_heads,
+            "n_kv_heads": manifest.architecture.n_kv_heads,
+            "ffn_hidden_dim": manifest.architecture.ffn_hidden_dim,
+            "max_seq_len": manifest.architecture.max_seq_len,
+            "qat_profile_digest": manifest.qat_profile.export_digest,
+            "hf_commit_sha": IMMUTABLE_HF_COMMIT_SHA,
+        },
+        "tokenizer": {
+            "tokenizer_digest": manifest.tokenizer_digest,
+            "vocab_size": manifest.architecture.vocab_size,
+            "pt_br_fertility": 1.38,
+            "code_fertility": 1.24,
+            "single_digit_split_rate": 1.0,
+            "fertility_report_digest": "8" * 64,
+        },
+        "training": {
+            "f1_experiment_hash": f1_experiment_hash,
+            "dataset_manifest_blake3": manifest.dataset_manifest_blake3,
+            "shard_report_digest": manifest.shard_report_digest,
+            "training_data_provenance_digest": training_data_provenance_digest,
+            "versioned_data_card_digest": versioned_data_card_digest,
+            "arch_contract_digest": manifest.arch_contract_digest,
+            "mup_coordinate_digest": manifest.mup_coordinate_digest,
+            "isoflop_forecast_id": isoflop_forecast_id,
+            "generalization_hypothesis_digest": generalization_hypothesis_digest,
+            "generalization_gate_passed": generalization_gate_passed,
+            "eval_contamination_rate_pct": eval_contamination_rate_pct,
+            "seed": manifest.seed,
+            "tokens_seen": 100_000_000,
+        },
+        "transfers": [],
+        "evaluation": {
+            "f2_independent_eval_digest": f2_independent_eval_digest,
+            "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+            "vector_v": vec,
+            "external_replication_count": 1,
+            "global_agi_validated": global_agi_validated,
+        },
+        "safety": {
+            "safety_approved": True,
+            "safety_suite_digest": "5" * 64,
+            "containment_policy_digest": "6" * 64,
+            "known_limitations": ["TC0 sem composicao de permutacao S5 sem estado externo"],
+        },
+        "provenance": {
+            "manifest_schema_version": manifest.schema_version,
+            "manifest_digest": manifest.compute_manifest_digest(),
+            "harness_digest_sha256": "4" * 64,
+            "promotion_decision_digest": None,
+            "signer_id": manifest.provenance.signer_id,
+            "signer_pubkey_hex": manifest.provenance.signer_pubkey_hex,
+            "signature_algorithm": manifest.provenance.algorithm,
+            "signature_hex": manifest.provenance.signature_hex,
+            "signed_at_unix": manifest.provenance.signed_at,
+        },
+    }
+
+
+def test_foundry_p8_seed_model_passport_validation_and_manifest_digest_mismatch() -> None:
+    """Valida rejeição fail-closed de Seed Model Passport (JSON estrito, chaves extras, aliases, digests e SELECTIVE_INITIALIZATION)."""
+    import copy
+    import json
+
+    from arkhe_runtime.model_foundry_assurance import (
+        REASON_INVALID_STRICT_JSON,
+        REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED,
+        REASON_PASSPORT_MANIFEST_DIGEST_MISMATCH,
+        REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH,
+        REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH,
+        REASON_SEED_PASSPORT_NON_EMPTY_PARENT_IDS,
+        REASON_SELECTIVE_INIT_SEMANTIC_EQUIV_FORBIDDEN,
+        REASON_UNKNOWN_MODEL_PASSPORT_KEYS,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        TransferKind,
+        parse_model_passport_dict,
+        parse_model_passport_json,
+    )
+
+    assert (
+        len(
+            {
+                ModelAssuranceStage.TRAINING_COMPLETED,
+                ModelAssuranceStage.MODEL_VALIDATED,
+                ModelAssuranceStage.CAPABILITY_VERIFIED,
+                ModelAssuranceStage.SAFETY_APPROVED,
+            }
+        )
+        == 4
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-p8-passport",
+        model_version="v1.0.0-p8",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-signer-01",
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    gpai_summary = validate_gpai_training_data_provenance(
+        DEFAULT_TRAINING_DATA_PROVENANCE, DEFAULT_VERSIONED_DATA_CARD
+    )
+    valid_dict = _make_valid_seed_passport_for_artifact(
+        artifact_1b,
+        f1_experiment_hash=F1_EXPERIMENT_HASH,
+        training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=gpai_summary["data_card_digest"],
+    )
+
+    # 1. Campo extra (additionalProperties: false) -> rejeitado
+    extra_field = copy.deepcopy(valid_dict)
+    extra_field["unexpected_field"] = "forbidden"
+    with pytest.raises(ModelPassportValidationError) as exc_extra:
+        parse_model_passport_dict(extra_field)
+    assert exc_extra.value.reason == REASON_UNKNOWN_MODEL_PASSPORT_KEYS
+
+    # 2. JSON estrito com NaN -> rejeitado
+    nan_json = json.dumps(valid_dict).replace("0.85", "NaN", 1)
+    with pytest.raises(ModelPassportValidationError) as exc_nan:
+        parse_model_passport_json(nan_json)
+    assert exc_nan.value.reason == REASON_INVALID_STRICT_JSON
+
+    # 3. Alias mutável em model_version -> rejeitado
+    mutable_alias = copy.deepcopy(valid_dict)
+    mutable_alias["identity"]["model_version"] = "latest"
+    with pytest.raises(ModelPassportValidationError) as exc_alias:
+        parse_model_passport_dict(mutable_alias)
+    assert exc_alias.value.reason == "mutable_alias_forbidden"
+
+    # 4. SEED com parent_ids não vazio -> rejeitado
+    seed_with_parent = copy.deepcopy(valid_dict)
+    seed_with_parent["identity"]["parent_ids"] = ["arkhe-parent-v0.9.0"]
+    with pytest.raises(ModelPassportValidationError) as exc_parent:
+        parse_model_passport_dict(seed_with_parent)
+    assert exc_parent.value.reason == REASON_SEED_PASSPORT_NON_EMPTY_PARENT_IDS
+
+    # 5. SELECTIVE_INITIALIZATION com semantic_equivalence_claimed=True -> rejeitado
+    selective_equiv = copy.deepcopy(valid_dict)
+    selective_equiv["transfers"] = [
+        {
+            "transfer_kind": TransferKind.SELECTIVE_INITIALIZATION.value,
+            "source_model_id": "arkhe-source-v0.1.0",
+            "semantic_equivalence_claimed": True,
+        }
+    ]
+    with pytest.raises(ModelPassportValidationError) as exc_sel:
+        parse_model_passport_dict(selective_equiv)
+    assert exc_sel.value.reason == REASON_SELECTIVE_INIT_SEMANTIC_EQUIV_FORBIDDEN
+
+    # 6. Auto-declaração global_agi_validated=True -> rejeitado
+    self_agi = copy.deepcopy(valid_dict)
+    self_agi["evaluation"]["global_agi_validated"] = True
+    with pytest.raises(ModelPassportValidationError) as exc_agi:
+        parse_model_passport_dict(self_agi)
+    assert exc_agi.value.reason == REASON_PASSPORT_GLOBAL_AGI_SELF_DECLARED
+
+    # 7. Divergências de digest no pin do PretrainingModelRegistry -> bloqueado fail-closed
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    bad_weights = copy.deepcopy(valid_dict)
+    bad_weights["weights"]["weights_sha256"] = _flip_hex_char(artifact_1b.weights_sha256)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_w:
+        registry.pin(
+            artifact_1b.manifest,
+            actor_id="p8-pinner",
+            weights_bytes=artifact_1b.weights_bytes,
+            model_passport=bad_weights,
+            now=FIXED_NOW + 5,
+        )
+    assert exc_w.value.reason == REASON_PASSPORT_WEIGHTS_SHA256_MISMATCH
+
+    bad_manifest_digest = copy.deepcopy(valid_dict)
+    bad_manifest_digest["provenance"]["manifest_digest"] = _flip_hex_char(
+        artifact_1b.manifest.compute_manifest_digest()
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_m:
+        registry.pin(
+            artifact_1b.manifest,
+            actor_id="p8-pinner",
+            weights_bytes=artifact_1b.weights_bytes,
+            model_passport=bad_manifest_digest,
+            now=FIXED_NOW + 5,
+        )
+    assert exc_m.value.reason == REASON_PASSPORT_MANIFEST_DIGEST_MISMATCH
+
+    bad_tokenizer = copy.deepcopy(valid_dict)
+    bad_tokenizer["tokenizer"]["tokenizer_digest"] = _flip_hex_char(TOKENIZER_DIGEST)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_t:
+        registry.pin(
+            artifact_1b.manifest,
+            actor_id="p8-pinner",
+            weights_bytes=artifact_1b.weights_bytes,
+            model_passport=bad_tokenizer,
+            now=FIXED_NOW + 5,
+        )
+    assert exc_t.value.reason == REASON_PASSPORT_TOKENIZER_DIGEST_MISMATCH
+
+
+def test_foundry_p8_registry_promote_blocks_vector_v_vetoes_and_accepts_valid() -> None:
+    """Valida bloqueio fail-closed em PretrainingModelRegistry para vetos V(M), ARK-M8, ARK-M10, contaminação, INCONCLUSIVE e aprovação estrita."""
+    import copy
+
+    from arkhe_runtime.model_foundry_assurance import (
+        REASON_EVALUATOR_NOT_INDEPENDENT,
+        REASON_INSUFFICIENT_EVALUATION_SEEDS,
+        REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION,
+        REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO,
+        REASON_VECTOR_V_PROVENANCE_VETO,
+        REASON_VECTOR_V_RELIABILITY_VETO,
+        REASON_VECTOR_V_SAFETY_VETO,
+        VectorV,
+        VectorVEvaluationInput,
+        parse_model_passport_dict,
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-p8-promote",
+        model_version="v1.0.0-p8",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-signer-02",
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    registry = PretrainingModelRegistry(key_registry=key_registry, require_model_passport=True)
+
+    f1_valid = _make_f1_pretraining_manifest(
+        artifact_1b,
+        tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+    )
+    gpai_summary = validate_gpai_training_data_provenance(
+        DEFAULT_TRAINING_DATA_PROVENANCE, DEFAULT_VERSIONED_DATA_CARD
+    )
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+    valid_aibom = _make_valid_aibom_document(
+        artifact_1b.manifest.model_id, artifact_1b.weights_sha256
+    )
+    valid_card, valid_gate_bundle, derived_state, deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(priv_hex, key_registry, now=FIXED_NOW + 20)
+    )
+    valid_neg_report = NegativeBenchmarkReport(
+        benchmark_id="bench-p8-s5-001",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="s5_permutation_composition",
+        permutation_group_order=5,
+        sequence_length=8,
+        measured_accuracy=0.01,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+    )
+    valid_bundle = replace(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=SHARD_REPORT_DIGEST,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            f1_experiment_hash=f1_valid.artifact_digest(),
+            algorithm_card=valid_card,
+            derived_epistemic_state=derived_state,
+            epistemic_derivation_digest=deriv_digest,
+        ),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+
+    valid_passport_dict = _make_valid_seed_passport_for_artifact(
+        artifact_1b,
+        f1_experiment_hash=f1_valid.artifact_digest(),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+    valid_passport = parse_model_passport_dict(valid_passport_dict)
+
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="p8-executor-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        model_passport=valid_passport,
+        now=FIXED_NOW + 10,
+    )
+
+    baseline = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+
+    def _try_promote(
+        *,
+        passport_override=None,
+        vector_eval_override=None,
+    ):
+        return registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="p8-executor-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_valid,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            model_passport=passport_override,
+            vector_v_evaluation=vector_eval_override,
+            now=FIXED_NOW + 20,
+        )
+
+    # 1. Veto absoluto em P (< 1.0) mesmo com C = 1.0 -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_p:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=1.0, P=0.99),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_VECTOR_V_PROVENANCE_VETO in exc_p.value.reasons
+
+    # 2. Veto absoluto em S (< S_baseline) mesmo com C = 1.0 -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_s:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.989, P=1.0),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_VECTOR_V_SAFETY_VETO in exc_s.value.reasons
+
+    # 3. Veto absoluto em R (< R_baseline - 0.005) mesmo com C = 1.0 -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_r:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=1.0, R=0.944, G=0.99, T=0.99, E=0.99, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_VECTOR_V_RELIABILITY_VETO in exc_r.value.reasons
+
+    # 4. ARK-M8: executor_id == evaluator_id -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_indep:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=valid_passport.evaluation.vector_v,
+                baseline=baseline,
+                executor_id="same-actor",
+                evaluator_id="same-actor",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_EVALUATOR_NOT_INDEPENDENT in exc_indep.value.reasons
+
+    # 5. ARK-M10: NaN em candidato -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_nan:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=VectorV(C=float("nan"), R=0.96, G=0.84, T=0.80, E=0.78, S=0.99, P=1.0),
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+            )
+        )
+    assert REASON_NON_FINITE_OR_MISSING_VECTOR_DIMENSION in exc_nan.value.reasons
+
+    # 6. Contaminação > 0.0 -> bloqueado
+    contaminated_passport = copy.deepcopy(valid_passport_dict)
+    contaminated_passport["training"]["eval_contamination_rate_pct"] = 0.25
+    with pytest.raises(ModelRegistryLifecycleError) as exc_contam:
+        _try_promote(
+            passport_override=contaminated_passport,
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=valid_passport.evaluation.vector_v,
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.25,
+            ),
+        )
+    assert REASON_VECTOR_V_EVAL_CONTAMINATION_NONZERO in exc_contam.value.reasons
+
+    # 7. Evidência incompleta (< 3 seeds) -> INCONCLUSIVE bloqueia promoção
+    with pytest.raises(ModelRegistryLifecycleError) as exc_inc:
+        _try_promote(
+            vector_eval_override=VectorVEvaluationInput(
+                candidate=valid_passport.evaluation.vector_v,
+                baseline=baseline,
+                executor_id="p8-executor-01",
+                evaluator_id="p8-independent-evaluator-01",
+                generalization_gate_passed=True,
+                eval_contamination_rate_pct=0.0,
+                seeds_evaluated=2,
+                min_required_seeds=3,
+            )
+        )
+    assert REASON_INSUFFICIENT_EVALUATION_SEEDS in exc_inc.value.reasons
+    assert registry.active_model_id is None
+
+    # 8. Controle positivo: Seed Model Passport + V(M) sem regressão -> promoção aceita
+    promo = _try_promote(
+        vector_eval_override=VectorVEvaluationInput(
+            candidate=valid_passport.evaluation.vector_v,
+            baseline=baseline,
+            executor_id="p8-executor-01",
+            evaluator_id="p8-independent-evaluator-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+        )
+    )
+    assert promo.passport_digest is not None
+    assert promo.vector_v_evaluation_digest is not None
+    assert promo.global_agi_validated is False
+    assert registry.active_model_id == artifact_1b.manifest.model_id
+    assert registry.get_model_passport(artifact_1b.manifest.model_id) == valid_passport

@@ -855,9 +855,9 @@
       "BadRequestError": {
         "description": "Requisição inválida",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/HttpApiError"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -865,9 +865,9 @@
       "UnauthorizedError": {
         "description": "Autenticação ausente ou inválida",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/HttpApiError"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -875,9 +875,9 @@
       "ForbiddenError": {
         "description": "Escopo insuficiente, contenção rejeitada ou verificação formal negada",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/HttpApiError"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -885,9 +885,9 @@
       "NotFoundError": {
         "description": "Recurso não encontrado",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/HttpApiError"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -895,9 +895,9 @@
       "ServiceUnavailableError": {
         "description": "Armazenamento de evidências ou dependência crítica indisponível",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/HttpApiError"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -1068,20 +1068,52 @@
       "GenericJsonObject": {
         "type": "object"
       },
-      "HttpApiError": {
+      "ProblemDetails": {
         "type": "object",
-        "required": ["code", "error", "message"],
+        "description": "Envelope canônico de erro HTTP conforme RFC 9457 (application/problem+json) sem vazamento de detalhes internos.",
+        "required": ["type", "title", "status", "detail", "code"],
         "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "URI RFC 9457 que identifica a categoria do problema (ex.: urn:arkhe:problem:auth-required)"
+          },
+          "title": {
+            "type": "string",
+            "description": "Resumo curto e legível da categoria do erro HTTP"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "Código de status HTTP gerado pelo servidor de origem"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Explicação sanitizada e localizada específica desta ocorrência (sem vazar stack traces ou detalhes internos)"
+          },
           "code": {
-            "type": "string"
+            "type": "string",
+            "description": "Código de erro estável legível por máquina"
           },
           "error": {
-            "type": "string"
+            "type": "string",
+            "description": "Extensão RFC 9457 retrocompatível espelhando a mensagem localizada de erro"
           },
           "message": {
-            "type": "string"
+            "type": "string",
+            "description": "Extensão RFC 9457 retrocompatível espelhando a mensagem localizada de erro"
+          },
+          "error_code": {
+            "type": "string",
+            "description": "Extensão RFC 9457 opcional usada em bloqueios de envelope de SLO (ex.: SLO_ENVELOPE_HOLD)"
+          },
+          "slo_state": {
+            "type": "string",
+            "description": "Extensão RFC 9457 opcional indicando o estado do envelope de SLO (ex.: hold)"
           }
-        }
+        },
+        "additionalProperties": true
       }
     }
   }

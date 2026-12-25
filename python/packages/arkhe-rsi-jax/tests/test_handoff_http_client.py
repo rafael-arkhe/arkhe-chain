@@ -359,5 +359,33 @@ class TestHandoffHttpClient(unittest.TestCase):
             server.server_close()
 
 
+def test_load_worker_execution_record_rejects_duplicate_keys_nan_and_unknown_fields() -> None:
+    """load_and_validate_worker_execution_record rejeita duplicatas, colisão NFC, NaN e campos extras."""
+    valid_record = _sample_record()
+    valid_json = json.dumps(valid_record, sort_keys=True)
+    assert valid_json.startswith("{") and valid_json.endswith("}")
+    inner = valid_json[1:-1]
+
+    bad_cases = (
+        ("duplicate_key", f'{{"module_id":"tampered",{inner}}}'),
+        ("nfc_collision", f'{{"caf\\u00e9":1,"cafe\\u0301":2,{inner}}}'),
+        ("nan_constant", f'{{"confidence_bps":NaN,{inner}}}'),
+        ("infinity_constant", f'{{"confidence_bps":Infinity,{inner}}}'),
+        ("unknown_field", f'{{"unexpected_extra_field":"forged",{inner}}}'),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-handoff-strict-") as tmpdir:
+        for case_name, raw_json in bad_cases:
+            bad_path = Path(tmpdir) / f"{case_name}.json"
+            bad_path.write_text(raw_json, encoding="utf-8")
+            try:
+                arkhe_chain_handoff.load_and_validate_worker_execution_record(bad_path)
+            except arkhe_chain_handoff.HandoffValidationError:
+                continue
+            raise AssertionError(
+                f"load_and_validate_worker_execution_record deveria rejeitar caso {case_name!r}"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,32 +49,35 @@ def _is_strict_non_neg_int(value: Any) -> bool:
 
 
 def _require_transition_binding_digest(value: Any, field_name: str, *, token_id: str) -> str:
-    """Valida fail-closed um digest SHA-256 (64 hex minúsculos) de vínculo de decisão."""
+    """Valida fail-closed um digest SHA-256 (64 hex minúsculos não-nulo) de vínculo de decisão."""
     if value is None:
         raise AuthorityTokenError(
             f"authority_token_missing_transition_binding: {field_name} ausente em "
             f"token não-shadow '{token_id}'."
         )
-    if not isinstance(value, str) or not _is_hex_len(value, 64):
+    if not isinstance(value, str) or not _is_hex_len(value, 64) or value == "0" * 64:
         raise AuthorityTokenError(
             f"authority_token_invalid_transition_binding: {field_name} deve ser digest "
-            f"SHA-256 hex (64 chars minúsculos) em token '{token_id}'."
+            f"SHA-256 hex não-nulo (64 chars minúsculos) em token '{token_id}'."
         )
     return value
 
 
+EXPECTED_PHI_C_VERDICT_PASS = "Pass"
+
+
 def _require_phi_c_verdict_pass(value: Any, *, token_id: str) -> str:
-    """Valida fail-closed o veredito discreto `PhiCBoundaryVerdict` (`'Pass'`) em token não-shadow."""
+    """Valida fail-closed o veredito discreto `PhiCBoundaryVerdict.PASS` (`'Pass'`) em token não-shadow."""
     if value is None:
         raise AuthorityTokenError(
             f"authority_token_missing_transition_binding: phi_c_verdict ausente em "
             f"token não-shadow '{token_id}'."
         )
     raw = value.value if isinstance(value, Enum) else value
-    if isinstance(raw, bool) or not isinstance(raw, str) or raw != "Pass":
+    if isinstance(raw, bool) or not isinstance(raw, str) or raw != EXPECTED_PHI_C_VERDICT_PASS:
         raise AuthorityTokenError(
-            f"authority_token_invalid_transition_binding: phi_c_verdict deve ser 'Pass' "
-            f"em token não-shadow '{token_id}' (recebido {value!r})."
+            f"authority_token_invalid_transition_binding: phi_c_verdict deve ser "
+            f"'{EXPECTED_PHI_C_VERDICT_PASS}' em token não-shadow '{token_id}', obtido {value!r}."
         )
     return raw
 
@@ -511,7 +514,7 @@ class AuthorityToken:
       `AgiToAsiTransitionGate`, da evidência `AACA` (Seam S4/S5) e da fronteira
       constitucional Camada 0 / Gap-1 (`INV-ARKHE-02`, `INV-ARKHE-17`):
       `transition_preconditions_digest`, `go_no_go_snapshot_digest`,
-      `aaca_receipt_ref_digest`, `constitution_sha256` e `phi_c_verdict`,
+      `aaca_receipt_ref_digest`, `constitution_sha256` e `phi_c_verdict` (`'Pass'`),
       verificados em modo fail-closed por `verify(require_non_shadow=True)`.
     """
 
@@ -586,6 +589,44 @@ class AuthorityToken:
             raise AuthorityTokenError(
                 "authority_token_invalid: shadow_only deve ser booleano estrito."
             )
+        needs_transition_gate = (
+            not shadow_only or autonomy_stage is not None or requested_c2_level != 0
+        )
+        resolved_stage: Any | None = None
+        if needs_transition_gate:
+            from arkhe_runtime.operational_governance import (
+                AgiToAsiTransitionError,
+                AgiToAsiTransitionGate,
+                AutonomyStage,
+            )
+
+            try:
+                resolved_stage = (
+                    AutonomyStage.ASI_0
+                    if autonomy_stage is None
+                    else AutonomyStage.parse(autonomy_stage)
+                )
+            except AgiToAsiTransitionError as exc:
+                raise AuthorityTokenError(
+                    f"authority_token_transition_gate_blocked:{exc.reason}: {exc}"
+                ) from exc
+            c2_requires_budget = (
+                isinstance(requested_c2_level, int)
+                and not isinstance(requested_c2_level, bool)
+                and requested_c2_level >= 2
+            )
+            if (
+                not shadow_only
+                and (resolved_stage.level >= AutonomyStage.ASI_2.level or c2_requires_budget)
+                and human_escalation_budget is None
+            ):
+                from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+                raise AuthorityTokenError(
+                    f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                    f"HumanEscalationBudget obrigatório para emissão não-shadow em estágio "
+                    f"{resolved_stage.value} (C2={requested_c2_level})."
+                )
         if human_escalation_budget is not None:
             from arkhe_runtime.fleet_quarantine import (
                 HUMAN_ESCALATION_INVALID_BUDGET_CODE,
@@ -633,19 +674,11 @@ class AuthorityToken:
         aaca_receipt_ref_digest: str | None = None
         constitution_sha256: str | None = None
         phi_c_verdict: str | None = None
-        if not shadow_only or autonomy_stage is not None or requested_c2_level != 0:
-            from arkhe_runtime.operational_governance import (
-                AgiToAsiTransitionError,
-                AgiToAsiTransitionGate,
-                AutonomyStage,
-            )
-
+        if needs_transition_gate:
             try:
                 transition_decision = AgiToAsiTransitionGate().evaluate_authority_token_emission(
                     shadow_only=shadow_only,
-                    autonomy_stage=(
-                        AutonomyStage.ASI_0 if autonomy_stage is None else autonomy_stage
-                    ),
+                    autonomy_stage=resolved_stage,
                     requested_c2_level=requested_c2_level,
                     preconditions=transition_gate_preconditions,
                 )

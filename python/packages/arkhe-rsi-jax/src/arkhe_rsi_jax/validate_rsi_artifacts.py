@@ -39,6 +39,7 @@ from arkhe_rsi_jax import (
     rsi_evidence,
     rsi_provenance,
 )
+from arkhe_rsi_jax._canonical_jcs import CanonicalJcsError, strict_json_loads
 
 EXPECTED_NPZ_KEYS = frozenset({"B", "W1", "b1", "W2", "b2", "Lambda", "I", "J", "dim"})
 MATRIX_KEYS = ("B", "W1", "W2")
@@ -356,7 +357,7 @@ class RsiReplicationManifest:
         return dict(sorted(payload.items()))
 
     def to_canonical_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
+        return json.dumps(self.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
 def validate_replication_manifest(
@@ -611,8 +612,8 @@ def validate_checkpoint_and_sidecar(
         raise ArtifactValidationError(f"{npz_path}: sidecar obrigatorio ausente: {meta_path}")
 
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        meta = strict_json_loads(meta_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
         raise ArtifactValidationError(f"{meta_path}: JSON invalido: {exc}") from exc
 
     if not isinstance(meta, dict):
@@ -631,8 +632,8 @@ def validate_checkpoint_and_sidecar(
     cert_result: dict[str, Any] | None = None
     if cert_path.exists():
         try:
-            cert_data = json.loads(cert_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+            cert_data = strict_json_loads(cert_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, CanonicalJcsError) as exc:
             raise ArtifactValidationError(f"{cert_path}: JSON invalido: {exc}") from exc
         try:
             cert_result = neural_certificate.verify_neural_certificate(
@@ -674,7 +675,10 @@ def emit_split_ablation_reports(
     order_trend_text_out: Path,
 ) -> None:
     """Gera stress_results.txt e order_trend.txt a partir de ablation_all.json."""
-    report = json.loads(ablation_json_path.read_text(encoding="utf-8"))
+    try:
+        report = strict_json_loads(ablation_json_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
+        raise ArtifactValidationError(f"{ablation_json_path}: JSON invalido: {exc}") from exc
     suites = report.get("suites", {})
     hp = report.get("hyperparams", {})
     seeds = report.get("seeds", [])
@@ -746,8 +750,8 @@ def validate_ablation_outputs(
             )
 
     try:
-        report = json.loads(json_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        report = strict_json_loads(json_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
         raise ArtifactValidationError(f"{json_path}: JSON invalido: {exc}") from exc
 
     if report.get("status") != "ok":
@@ -1867,8 +1871,8 @@ def _resolve_bundle_replication_fields(
                     f"Manifesto de replicacao informado ausente: {replication_manifest}"
                 )
             try:
-                loaded = json.loads(replication_manifest.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
+                loaded = strict_json_loads(replication_manifest.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, CanonicalJcsError) as exc:
                 raise ArtifactValidationError(
                     f"{replication_manifest}: JSON invalido: {exc}"
                 ) from exc
@@ -1891,8 +1895,8 @@ def _resolve_bundle_replication_fields(
         candidate_path = artifact_dir / candidate_name
         if candidate_path.is_file():
             try:
-                loaded = json.loads(candidate_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
+                loaded = strict_json_loads(candidate_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, CanonicalJcsError) as exc:
                 raise ArtifactValidationError(f"{candidate_path}: JSON invalido: {exc}") from exc
             if not isinstance(loaded, Mapping):
                 raise ArtifactValidationError(
@@ -2127,7 +2131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         args.compliance_out.parent.mkdir(parents=True, exist_ok=True)
         args.compliance_out.write_text(
-            json.dumps(compliance_payload, indent=2, sort_keys=True) + "\n",
+            json.dumps(compliance_payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
         )
         print(f"Resumo de conformidade AGI gravado em {args.compliance_out}")
