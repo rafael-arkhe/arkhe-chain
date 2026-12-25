@@ -1043,13 +1043,17 @@ def test_default_repos_covers_architecture_registry_repositories() -> None:
 
 
 def test_default_repos_includes_connected_qvac_repository() -> None:
-    """Garante que DEFAULT_REPOS inclui o repositório conectado rafael-arkhe/qvac."""
+    """Garante que DEFAULT_REPOS e analyze_queue_snapshot incluem rafael-arkhe/qvac."""
     target_repo = "rafael-arkhe/qvac"
 
     assert target_repo in auditor.DEFAULT_REPOS
     assert len(auditor.DEFAULT_REPOS) == len(set(auditor.DEFAULT_REPOS))
 
     now = datetime(2026, 12, 25, 4, 42, tzinfo=UTC)
+    empty_report = auditor.analyze_queue_snapshot([], now=now)
+    empty_summarized_repos = {summary.repo for summary in empty_report.repo_summaries}
+    assert target_repo in empty_summarized_repos
+
     report = auditor.analyze_queue_snapshot(
         [
             {
