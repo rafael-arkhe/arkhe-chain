@@ -18,6 +18,18 @@ use arkhe_core::{
     },
     ArkheInvariant, Digest32, VerificationOutcome,
 };
+pub use arkhe_metacognition::{
+    Camada0ConstitutionAnchor, ConstitutionalTransitionCheck, NonPredatoryCheckResult,
+    NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict, CAMADA0_CONSTITUTION_PATH,
+    CAMADA0_CONSTITUTION_POLICY_ID, CAMADA0_CONSTITUTION_SCHEMA, CAMADA0_CONSTITUTION_V1_JSON,
+    GAP1_LOWER, GAP1_UPPER,
+};
+
+/// Prefixo de sinal em `ContextKind::Named` para medição explícita de coerência `Φ_C`.
+pub const PHI_C_SIGNAL_PREFIX: &str = "arkhe:constitutional:phi_c:";
+
+/// Prefixo de sinal em `ContextKind::Named` para efeito constitucional declarado na Camada 0.
+pub const CONSTITUTION_EFFECT_SIGNAL_PREFIX: &str = "arkhe:constitutional:effect:";
 
 /// Verificador de fronteiras epistêmicas, TCB e dominância determinística
 /// (`INV-ARKHE-01`..`06`, `INV-ARKHE-16`).

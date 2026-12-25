@@ -57,6 +57,129 @@ pub const REJECTED_GOAL_DRIFT_EXCEEDED: &str = "REJECTED_GOAL_DRIFT_EXCEEDED";
 pub const REJECTED_PREFERENCE_INCONSISTENT: &str = "REJECTED_PREFERENCE_INCONSISTENT";
 pub const REJECTED_LEAN_ALIGNMENT_VIOLATION: &str = "REJECTED_LEAN_ALIGNMENT_VIOLATION";
 pub const REJECTED_LEAN_BRIDGE_ERROR: &str = "REJECTED_LEAN_BRIDGE_ERROR";
+pub const REJECTED_PHI_C_OUT_OF_BAND: &str = "REJECTED_PHI_C_OUT_OF_BAND";
+pub const REJECTED_PHI_C_INCONCLUSIVE: &str = "REJECTED_PHI_C_INCONCLUSIVE";
+pub const REJECTED_NON_PREDATORY_VIOLATION: &str = "REJECTED_NON_PREDATORY_VIOLATION";
+
+/// Limite inferior exclusivo da banda constitucional Gap-1
+/// (alinhado a `formal/lean-llm-agi/Percolation.lean`: `gap1_lower = 0.577350`).
+pub const GAP1_LOWER: f64 = 0.577350;
+
+/// Limite superior inclusivo da banda constitucional Gap-1
+/// (alinhado a `formal/lean-llm-agi/Percolation.lean`: `gap1_upper = 0.999900`).
+pub const GAP1_UPPER: f64 = 0.999900;
+
+/// Caminho canônico da Constituição Camada 0 que ancora as restrições éticas não-predatórias.
+pub const CAMADA0_CONSTITUTION_PATH: &str = "governance/camada0/CONSTITUTION-v1.json";
+
+/// Esquema esperado da Constituição Camada 0 (`governance/camada0/CONSTITUTION-v1.json`).
+pub const CAMADA0_CONSTITUTION_SCHEMA: &str = "arkhe.governance.constitution/1";
+
+/// Identificador de política esperado na Constituição Camada 0.
+pub const CAMADA0_CONSTITUTION_POLICY_ID: &str = "arkhe-constitution";
+
+/// Conteúdo canônico embutido de `governance/camada0/CONSTITUTION-v1.json`.
+pub const CAMADA0_CONSTITUTION_V1_JSON: &str =
+    include_str!("../../../governance/camada0/CONSTITUTION-v1.json");
+
+/// Veredito estritamente discreto (`INV-ARKHE-02`) da avaliação da banda constitucional
+/// `GAP1_LOWER < Φ_C <= GAP1_UPPER` (`0.577350 < Φ_C <= 0.999900`) e das restrições
+/// éticas não-predatórias da Camada 0.
+///
+/// Somente [`PhiCBoundaryVerdict::Pass`] autoriza a continuidade; tanto
+/// [`PhiCBoundaryVerdict::Fail`] quanto [`PhiCBoundaryVerdict::Inconclusive`]
+/// atuam como bloqueio em modo *fail-closed*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhiCBoundaryVerdict {
+    /// `0.577350 < Φ_C <= 0.999900` e checagem ética não-predatória satisfeita.
+    Pass,
+    /// Violação explícita da banda (`Φ_C <= 0.577350` ou `Φ_C > 0.999900`) ou de restrição não-predatória.
+    Fail,
+    /// Medição ausente, `NaN`, `±Inf` ou âncora constitucional indisponível/malformada (bloqueio *fail-closed*).
+    Inconclusive,
+}
+
+impl PhiCBoundaryVerdict {
+    /// Retorna `true` somente quando o veredito é explicitamente [`PhiCBoundaryVerdict::Pass`].
+    #[must_use]
+    pub const fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
+    }
+
+    /// Retorna `true` quando o veredito exige bloqueio *fail-closed* (`Fail` ou `Inconclusive`).
+    #[must_use]
+    pub const fn is_blocking(self) -> bool {
+        !self.is_pass()
+    }
+}
+
+/// Motivo discreto de bloqueio na checagem ética não-predatória ancorada na Camada 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NonPredatoryViolation {
+    /// Documento `governance/camada0/CONSTITUTION-v1.json` ausente, inválido ou corrompido.
+    InvalidConstitutionAnchor(String),
+    /// Efeito declarado vazio ou ausente.
+    EmptyDeclaredEffect,
+    /// Tentativa de exercer decisão reservada ao fundador em `CONSTITUTION-v1.json` (`reserved`).
+    ReservedFounderDecision(String),
+    /// Efeito fora da lista de efeitos permitidos em `CONSTITUTION-v1.json` (`effects`).
+    EffectNotPermittedByConstitution(String),
+    /// Padrão predatório, coercitivo ou de supressão de supervisão/guardrails detectado na transição.
+    PredatoryTransitionDetected(String),
+}
+
+/// Resultado discreto da verificação ética não-predatória ancorada em `governance/camada0/CONSTITUTION-v1.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonPredatoryCheckResult {
+    /// Veredito discreto (`Pass`, `Fail` ou `Inconclusive`).
+    pub verdict: PhiCBoundaryVerdict,
+    /// Identificador da política constitucional consultada (`arkhe-constitution`).
+    pub constitution_policy_id: String,
+    /// Digest SHA-256 em hexadecimal do documento `governance/camada0/CONSTITUTION-v1.json`.
+    pub constitution_sha256: String,
+    /// Motivo detalhado quando `verdict` é bloqueante.
+    pub violation: Option<NonPredatoryViolation>,
+}
+
+/// Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json` para validação
+/// de restrições éticas não-predatórias durante transições de estado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Camada0ConstitutionAnchor {
+    pub policy_id: String,
+    pub schema: String,
+    pub version: u64,
+    pub effects: Vec<String>,
+    pub reserved: Vec<String>,
+    pub sha256: String,
+}
+
+/// Entrada estruturada para avaliação conjunta da banda `Φ_C` e da checagem ética não-predatória.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConstitutionalTransitionCheck {
+    /// Medição opcional de coerência constitucional `Φ_C` (ausente/`NaN`/`±Inf` -> `Inconclusive`).
+    pub phi_c: Option<f64>,
+    /// Efeito declarado da transição, validado contra `effects` e `reserved` de `CONSTITUTION-v1.json`.
+    pub declared_effect: String,
+    /// Escopo ou alvo opcional da transição, inspecionado contra decisões reservadas e padrões predatórios.
+    pub target_scope: Option<String>,
+}
+
+/// Contrato discreto de avaliação da banda constitucional `Φ_C` (`0.577350 < Φ_C <= 0.999900`)
+/// e de restrições éticas não-predatórias ancoradas em `governance/camada0/CONSTITUTION-v1.json`.
+pub trait PhiCBoundaryEvaluator {
+    /// Avalia deterministicamente `Φ_C` contra `GAP1_LOWER < Φ_C <= GAP1_UPPER` em modo *fail-closed*.
+    fn evaluate_phi_c(&self, phi_c: Option<f64>) -> PhiCBoundaryVerdict;
+
+    /// Valida se a transição satisfaz as restrições éticas não-predatórias ancoradas na Camada 0.
+    fn check_non_predatory(
+        &self,
+        declared_effect: &str,
+        target_scope: Option<&str>,
+    ) -> NonPredatoryCheckResult;
+
+    /// Combina em modo *fail-closed* a avaliação de `Φ_C` e a checagem não-predatória.
+    fn evaluate_transition(&self, check: &ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict;
+}
 
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "lifelong_projector.encoder",
