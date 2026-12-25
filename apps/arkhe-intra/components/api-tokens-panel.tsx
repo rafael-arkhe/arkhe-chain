@@ -421,6 +421,7 @@ export function ApiTokensPanel() {
                 <button
                   type="button"
                   className="button secondary"
+                  disabled={tokensQuery.isFetching}
                   onClick={() => void tokensQuery.refetch()}
                 >
                   <RefreshCw size={15} aria-hidden="true" />
