@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Auditor automático de gargalos da fila de PRs nos 6 repositórios Arkhe.
+"""Auditor automático de gargalos da fila de PRs nos 7 repositórios Arkhe.
 
 Detecta e classifica gargalos operacionais de entrega:
 - CONFLICTING: PR com conflito de merge (`dirty` / `CONFLICTING` / `mergeable=False`).
@@ -63,13 +63,14 @@ SLA_ALERT_CONFLICT_GT_24H: str = "CONFLICT_GT_24H"
 SLA_ALERT_STALE_REVIEW_REQUIRED: str = "STALE_REVIEW_REQUIRED"
 SLA_ALERT_CONFLICT_RATIO_EXCEEDED: str = "CONFLICT_RATIO_EXCEEDED"
 
-# Os 6 repositórios do ecossistema Arkhe
+# Os 7 repositórios do ecossistema Arkhe
 DEFAULT_REPOS: tuple[str, ...] = (
     "rafael-arkhe/arkhe",
     "rafael-arkhe/arkhe-chain",
     "rafael-arkhe/arkhe-os",
     "rafael-arkhe/arkhe-solana",
     "rafael-arkhe/quadratic-agi",
+    "rafael-arkhe/qvac",
     "rafael-arkhe/rbb-arkhe",
 )
 
@@ -1134,13 +1135,13 @@ def _load_snapshot_file(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Auditor automático de gargalos da fila de PRs nos 6 repositórios Arkhe."
+        description="Auditor automático de gargalos da fila de PRs nos 7 repositórios Arkhe."
     )
     parser.add_argument(
         "--repos",
         nargs="+",
         default=None,
-        help="Lista de repositórios no formato owner/repo (padrão: os 6 repositórios Arkhe).",
+        help="Lista de repositórios no formato owner/repo (padrão: os 7 repositórios Arkhe).",
     )
     parser.add_argument(
         "--input-json",

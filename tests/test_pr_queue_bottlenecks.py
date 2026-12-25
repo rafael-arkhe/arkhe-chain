@@ -1040,3 +1040,40 @@ def test_default_repos_covers_architecture_registry_repositories() -> None:
     summarized_repos = {summary.repo for summary in report.repo_summaries}
     assert "rafael-arkhe/arkhe-solana" in summarized_repos
     assert registered_repos.issubset(summarized_repos)
+
+
+def test_default_repos_includes_connected_qvac_repository() -> None:
+    """Garante que DEFAULT_REPOS inclui o repositório conectado rafael-arkhe/qvac."""
+    target_repo = "rafael-arkhe/qvac"
+
+    assert target_repo in auditor.DEFAULT_REPOS
+    assert len(auditor.DEFAULT_REPOS) == len(set(auditor.DEFAULT_REPOS))
+
+    now = datetime(2026, 12, 25, 4, 42, tzinfo=UTC)
+    report = auditor.analyze_queue_snapshot(
+        [
+            {
+                "repo": target_repo,
+                "number": 14,
+                "title": "fix(registry-server): harden downloader",
+                "url": f"https://github.com/{target_repo}/pull/14",
+                "author": "rafael-arkhe",
+                "created_at": "2026-12-24T20:00:00Z",
+                "updated_at": "2026-12-24T21:00:00Z",
+                "mergeable_state": "dirty",
+                "labels": [],
+                "jobs": [],
+            }
+        ],
+        now=now,
+    )
+    summaries_by_repo = {summary.repo: summary for summary in report.repo_summaries}
+    assert target_repo in summaries_by_repo
+    assert summaries_by_repo[target_repo].open_prs == 1
+    assert summaries_by_repo[target_repo].conflicting_prs == 1
+    assert any(
+        entry.repo == target_repo
+        and entry.number == 14
+        and auditor.BOTTLENECK_CONFLICTING in entry.bottlenecks
+        for entry in report.ranked_bottlenecks
+    )
