@@ -8,12 +8,14 @@ or from this directory:
 
 from __future__ import annotations
 
+import unicodedata
 import unittest
 
 import numpy as np
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.ethics import EthicsModule
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.gate import (
     GateDecision,
     MetacognitiveGate,
@@ -592,6 +594,36 @@ class CycleTests(unittest.TestCase):
         mind.restore_state(snapshot_trained)
         self.assertEqual(mind.signal_codebook.canonical_hash(), trained_hash)
         self.assertEqual(mind.signal_codebook.encode_signal("OFFER_CAPACITY"), "01")
+
+    def test_compute_task_schema_digest_enforces_f01_nfc_and_jcs(self):
+        """Valida que compute_task_schema_digest aplica normalização Unicode NFC e RFC 8785 JCS."""
+        domain_nfc = unicodedata.normalize("NFC", "saúde-clínica")
+        domain_nfd = unicodedata.normalize("NFD", "saúde-clínica")
+        feature_nfc = unicodedata.normalize("NFC", "pressão")
+        feature_nfd = unicodedata.normalize("NFD", "pressão")
+        version_nfc = unicodedata.normalize("NFC", "versão-1")
+        version_nfd = unicodedata.normalize("NFD", "versão-1")
+
+        self.assertNotEqual(domain_nfc, domain_nfd)
+        self.assertNotEqual(feature_nfc, feature_nfd)
+
+        digest_nfc = compute_task_schema_digest(domain_nfc, [feature_nfc])
+        digest_nfd = compute_task_schema_digest(domain_nfd, [feature_nfd])
+        self.assertEqual(digest_nfc, digest_nfd)
+
+        expected_payload = {
+            "domain_id": domain_nfc,
+            "feature_names": [feature_nfc],
+            "input_dim": 1,
+            "version": "v1",
+        }
+        self.assertEqual(digest_nfc, f"sha256:{sha256_jcs_canonical(expected_payload)}")
+
+        # Normalização NFC também se aplica ao campo version.
+        self.assertEqual(
+            compute_task_schema_digest(domain_nfc, [feature_nfc], version=version_nfc),
+            compute_task_schema_digest(domain_nfd, [feature_nfd], version=version_nfd),
+        )
 
 
 if __name__ == "__main__":

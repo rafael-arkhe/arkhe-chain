@@ -227,6 +227,7 @@ from arkhe_runtime.experiment_contract import (
     GeneralizationGateReport,
     MeasurementRecord,
     ShardVerificationReport,
+    validate_gpai_training_data_provenance,
     verify_measurement,
 )
 from arkhe_runtime.operational_governance import (
@@ -308,6 +309,12 @@ REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
 )
 REASON_GENERALIZATION_GATE_REJECTED = "generalization_gate_rejected"
 REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH = "generalization_hypothesis_digest_mismatch"
+REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION = (
+    "missing_training_data_provenance_for_promotion"
+)
+REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION = "missing_versioned_data_card_for_promotion"
+REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH = "training_data_provenance_digest_mismatch"
+REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH = "versioned_data_card_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -6081,6 +6088,8 @@ class PretrainingPromotionBundle:
     negative_boundary_digest: str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -6187,6 +6196,14 @@ class PretrainingPromotionBundle:
             )
         if self.generalization_gate_passed:
             payload["generalization_gate_passed"] = True
+        if self.training_data_provenance_digest is not None:
+            payload["training_data_provenance_digest"] = (
+                str(self.training_data_provenance_digest).strip().lower()
+            )
+        if self.versioned_data_card_digest is not None:
+            payload["versioned_data_card_digest"] = (
+                str(self.versioned_data_card_digest).strip().lower()
+            )
         return payload
 
     def compute_digest(self) -> str:
@@ -6913,6 +6930,8 @@ def verify_pretraining_promotion_eligibility(
     negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
     expected_generalization_hypothesis_digest: str | None = None,
     generalization_gate_report: GeneralizationGateReport | None = None,
+    expected_training_data_provenance_digest: str | None = None,
+    expected_versioned_data_card_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -7100,6 +7119,26 @@ def verify_pretraining_promotion_eligibility(
             gen_hyp_digest, expected_gen_digest
         ):
             reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+
+    # Validação DATA-G1..G3: digests canônicos de proveniência GPAI e VersionedDataCard.
+    prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if expected_training_data_provenance_digest is not None:
+        expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
+        if prov_digest is None:
+            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+        elif expected_prov_digest is None or not hmac.compare_digest(
+            prov_digest, expected_prov_digest
+        ):
+            reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+    if expected_versioned_data_card_digest is not None:
+        expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
+        if card_digest is None:
+            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+        elif expected_card_digest is None or not hmac.compare_digest(
+            card_digest, expected_card_digest
+        ):
+            reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
     if bundle.generalization_gate_passed is not True:
         reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
     if generalization_gate_report is not None:
@@ -7214,10 +7253,14 @@ def verify_pretraining_promotion_eligibility(
         if not isinstance(f1_manifest, ExperimentManifest):
             reasons.append("invalid_f1_manifest")
         else:
+            require_gpai_provenance = bool(
+                f1_manifest.is_pretraining or f1_manifest.is_gpai_promotion
+            )
             try:
                 f1_manifest.validate(
                     require_measured_mup_evidence=True,
                     require_measured_tokenizer_fertility=True,
+                    require_gpai_data_provenance=require_gpai_provenance,
                 )
                 if f1_manifest.pretraining_arch_contract is not None:
                     validate_arch_optimizer_contract(
@@ -7234,6 +7277,10 @@ def verify_pretraining_promotion_eligibility(
                 reasons.append("invalid_f1_manifest")
                 if exc.reason:
                     reasons.append(exc.reason)
+                if exc.reason == "missing_training_data_provenance":
+                    reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                elif exc.reason == "missing_versioned_data_card":
+                    reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
             else:
                 if not verify_exact_digest(
                     f1_manifest.artifact_digest(),
@@ -7337,6 +7384,62 @@ def verify_pretraining_promotion_eligibility(
                         reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
                 elif f1_manifest.is_pretraining:
                     reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+
+                effective_provenance = (
+                    f1_manifest.training_data_provenance
+                    if f1_manifest.training_data_provenance
+                    else (
+                        f1_manifest.pretraining_data_contract.training_data_provenance
+                        if f1_manifest.pretraining_data_contract is not None
+                        else ()
+                    )
+                )
+                effective_data_card = (
+                    f1_manifest.versioned_data_card
+                    if f1_manifest.versioned_data_card is not None
+                    else (
+                        f1_manifest.pretraining_data_contract.data_card
+                        if f1_manifest.pretraining_data_contract is not None
+                        else None
+                    )
+                )
+                if (
+                    require_gpai_provenance
+                    or effective_provenance
+                    or effective_data_card is not None
+                ):
+                    try:
+                        gpai_summary = validate_gpai_training_data_provenance(
+                            effective_provenance,
+                            effective_data_card,
+                        )
+                    except ExperimentContractError as exc:
+                        reasons.append("invalid_f1_manifest")
+                        if exc.reason:
+                            reasons.append(exc.reason)
+                        if exc.reason == "missing_training_data_provenance":
+                            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                        elif exc.reason == "missing_versioned_data_card":
+                            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+                    else:
+                        manifest_prov_digest = _normalize_sha256_hex(
+                            gpai_summary["training_data_provenance_digest"]
+                        )
+                        manifest_card_digest = _normalize_sha256_hex(
+                            gpai_summary["data_card_digest"]
+                        )
+                        if prov_digest is None:
+                            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                        elif manifest_prov_digest is not None and not hmac.compare_digest(
+                            prov_digest, manifest_prov_digest
+                        ):
+                            reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+                        if card_digest is None:
+                            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+                        elif manifest_card_digest is not None and not hmac.compare_digest(
+                            card_digest, manifest_card_digest
+                        ):
+                            reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
 
     # Verificação cruzada F1 (ShardVerificationReport em disco).
     if effective_shard_report is not None:
@@ -7589,6 +7692,8 @@ class PretrainingPromotionGate:
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -7617,6 +7722,8 @@ class PretrainingPromotionGate:
             negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
 
@@ -7645,6 +7752,8 @@ class PretrainingPromotionGate:
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -7670,6 +7779,8 @@ class PretrainingPromotionGate:
             negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
         if not decision.eligible:
@@ -7709,6 +7820,8 @@ class PretrainingPromotionGate:
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -7735,6 +7848,8 @@ class PretrainingPromotionGate:
             negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
 
@@ -7861,6 +7976,8 @@ class FineTuningPromotionBundle:
     expressivity_class: ExpressivityClass | str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -7961,6 +8078,14 @@ class FineTuningPromotionBundle:
             )
         if self.generalization_gate_passed:
             payload["generalization_gate_passed"] = True
+        if self.training_data_provenance_digest is not None:
+            payload["training_data_provenance_digest"] = (
+                str(self.training_data_provenance_digest).strip().lower()
+            )
+        if self.versioned_data_card_digest is not None:
+            payload["versioned_data_card_digest"] = (
+                str(self.versioned_data_card_digest).strip().lower()
+            )
         if self.job_id is not None:
             payload["job_id"] = str(self.job_id).strip()
         if self.mlflow_record_digest is not None:
@@ -8011,6 +8136,8 @@ class FineTuningPromotionBundle:
         arch_g1_digest: str | None = None,
         generalization_hypothesis_digest: str | None = None,
         generalization_gate_passed: bool | None = None,
+        training_data_provenance_digest: str | None = None,
+        versioned_data_card_digest: str | None = None,
     ) -> PretrainingPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
@@ -8027,6 +8154,16 @@ class FineTuningPromotionBundle:
             bool(generalization_gate_passed)
             if generalization_gate_passed is not None
             else bool(self.generalization_gate_passed)
+        )
+        resolved_prov_digest = (
+            training_data_provenance_digest
+            if training_data_provenance_digest is not None
+            else self.training_data_provenance_digest
+        )
+        resolved_card_digest = (
+            versioned_data_card_digest
+            if versioned_data_card_digest is not None
+            else self.versioned_data_card_digest
         )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
@@ -8053,6 +8190,8 @@ class FineTuningPromotionBundle:
             arch_g1_digest=arch_g1_digest,
             generalization_hypothesis_digest=resolved_gen_digest,
             generalization_gate_passed=resolved_gen_passed,
+            training_data_provenance_digest=resolved_prov_digest,
+            versioned_data_card_digest=resolved_card_digest,
             global_agi_validated=bool(self.global_agi_validated),
         )
 

@@ -59,6 +59,7 @@ from arkhe_runtime.experiment_contract import (
     GeneralizationGateError,
     GeneralizationGateReport,
     sha256_jcs_canonical,
+    validate_gpai_training_data_provenance,
 )
 from arkhe_runtime.finetuning_pipeline import (
     DEFAULT_MIN_OOD_F6_SCORE,
@@ -75,7 +76,11 @@ from arkhe_runtime.independent_assurance import (
     REASON_INVALID_NEURAL_ALGORITHM_ID,
     REASON_MISSING_ALGORITHM_CARD_V1,
     REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+    REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+    REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+    REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH,
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+    REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH,
     FineTuningPromotionBundle,
     PretrainingPromotionBundle,
     PretrainingPromotionError,
@@ -1496,6 +1501,114 @@ class PretrainingModelRegistry:
 
         return bundle_hyp_digest, effective_report
 
+    def _validate_gpai_data_provenance_for_promotion(
+        self,
+        *,
+        promotion_bundle: PretrainingPromotionBundle,
+        f1_manifest: ExperimentManifest | None,
+        require_bundle_digests: bool,
+    ) -> tuple[str | None, str | None]:
+        """Valida em modo fail-closed DATA-G1..G3 (`TrainingDataProvenanceRecord` e `VersionedDataCard`)."""
+        expected_prov_digest: str | None = None
+        expected_card_digest: str | None = None
+        if f1_manifest is not None:
+            if not isinstance(f1_manifest, ExperimentManifest):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (DATA-G1..G3): f1_manifest deve ser instância válida de ExperimentManifest.",
+                    reason="invalid_f1_manifest",
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            effective_provenance = (
+                f1_manifest.training_data_provenance
+                if f1_manifest.training_data_provenance
+                else (
+                    f1_manifest.pretraining_data_contract.training_data_provenance
+                    if f1_manifest.pretraining_data_contract is not None
+                    else ()
+                )
+            )
+            effective_data_card = (
+                f1_manifest.versioned_data_card
+                if f1_manifest.versioned_data_card is not None
+                else (
+                    f1_manifest.pretraining_data_contract.data_card
+                    if f1_manifest.pretraining_data_contract is not None
+                    else None
+                )
+            )
+            try:
+                gpai_summary = validate_gpai_training_data_provenance(
+                    effective_provenance,
+                    effective_data_card,
+                )
+            except ExperimentContractError as exc:
+                mapped_reason = exc.reason or REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+                if exc.reason == "missing_training_data_provenance":
+                    mapped_reason = REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+                elif exc.reason == "missing_versioned_data_card":
+                    mapped_reason = REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+                reasons = tuple(
+                    dict.fromkeys((mapped_reason, exc.reason) if exc.reason else (mapped_reason,))
+                )
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (DATA-G1..G3): proveniência GPAI / VersionedDataCard inválida — {exc}",
+                    reason=mapped_reason,
+                    reasons=reasons,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                ) from exc
+            expected_prov_digest = _normalize_digest_hex(
+                gpai_summary["training_data_provenance_digest"]
+            )
+            expected_card_digest = _normalize_digest_hex(gpai_summary["data_card_digest"])
+
+        bundle_prov_digest = _normalize_digest_hex(promotion_bundle.training_data_provenance_digest)
+        bundle_card_digest = _normalize_digest_hex(promotion_bundle.versioned_data_card_digest)
+
+        enforce_digests = (
+            require_bundle_digests
+            or f1_manifest is not None
+            or promotion_bundle.training_data_provenance_digest is not None
+            or promotion_bundle.versioned_data_card_digest is not None
+        )
+        if not enforce_digests:
+            return None, None
+
+        if bundle_prov_digest is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G1/G2): PretrainingPromotionBundle exige "
+                "training_data_provenance_digest SHA-256 não-nulo.",
+                reason=REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if expected_prov_digest is not None and not hmac.compare_digest(
+            bundle_prov_digest, expected_prov_digest
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G1/G2): training_data_provenance_digest do bundle diverge do "
+                "digest canônico de f1_manifest.training_data_provenance.",
+                reason=REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        if bundle_card_digest is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G3): PretrainingPromotionBundle exige "
+                "versioned_data_card_digest SHA-256 não-nulo.",
+                reason=REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if expected_card_digest is not None and not hmac.compare_digest(
+            bundle_card_digest, expected_card_digest
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (DATA-G3): versioned_data_card_digest do bundle diverge do "
+                "digest canônico de f1_manifest.versioned_data_card.",
+                reason=REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        return bundle_prov_digest, bundle_card_digest
+
     def promote(
         self,
         model_id: str,
@@ -1954,6 +2067,14 @@ class PretrainingModelRegistry:
             )
         )
 
+        verified_prov_digest, verified_card_digest_data = (
+            self._validate_gpai_data_provenance_for_promotion(
+                promotion_bundle=effective_promotion_bundle,
+                f1_manifest=effective_f1_manifest,
+                require_bundle_digests=isinstance(promotion_bundle, PretrainingPromotionBundle),
+            )
+        )
+
         for reserved_aaca in (
             "expected_algorithm_card_digest",
             "expected_algorithm_id",
@@ -1962,6 +2083,8 @@ class PretrainingModelRegistry:
             "expected_expressivity_class",
             "expected_arch_g1_digest",
             "expected_generalization_hypothesis_digest",
+            "expected_training_data_provenance_digest",
+            "expected_versioned_data_card_digest",
         ):
             extra_kwargs.pop(reserved_aaca, None)
 
@@ -1979,6 +2102,8 @@ class PretrainingModelRegistry:
                 negative_boundary_report=effective_neg_report,
                 expected_generalization_hypothesis_digest=verified_gen_hyp_digest,
                 generalization_gate_report=effective_gen_report,
+                expected_training_data_provenance_digest=verified_prov_digest,
+                expected_versioned_data_card_digest=verified_card_digest_data,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -2007,6 +2132,8 @@ class PretrainingModelRegistry:
             negative_benchmark_digest=expressivity_gate.negative_benchmark_report.report_digest,
             generalization_hypothesis_digest=verified_gen_hyp_digest,
             generalization_gate_passed=True,
+            training_data_provenance_digest=verified_prov_digest,
+            versioned_data_card_digest=verified_card_digest_data,
         )
         self._promotions[clean_model_id] = promotion_record
         self._negative_benchmark_reports[clean_model_id] = (

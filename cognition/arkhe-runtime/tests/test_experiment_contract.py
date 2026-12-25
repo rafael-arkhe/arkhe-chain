@@ -1903,7 +1903,12 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             ),
             tokenizer=tok_spec,
         )
-        from arkhe_runtime.experiment_contract import GeneralizationHypothesis
+        from arkhe_runtime.experiment_contract import (
+            GeneralizationHypothesis,
+            TrainingDataProvenanceRecord,
+            VersionedDataCard,
+            validate_gpai_training_data_provenance,
+        )
 
         gen_hyp = GeneralizationHypothesis(
             hypothesis_id="hyp-bpe-bench-001",
@@ -1917,12 +1922,30 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             max_ood_degradation=0.10,
             preregistered_at=1_760_000_000,
         )
+        gpai_prov = (
+            TrainingDataProvenanceRecord(
+                source="brwac-ptbr-curated-v2",
+                license="CC-BY-4.0",
+                consent_status="OPEN_LICENSE_VERIFIED",
+                copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+                contamination_flags=(),
+                benchmark_overlap_impact="NONE",
+            ),
+        )
+        gpai_card = VersionedDataCard(
+            version="1.0.0",
+            hash=HEX_D,
+            changelog=("v1.0.0: corpus pré-treino deduplicado e auditado contra F2/F6",),
+        )
+        gpai_summary = validate_gpai_training_data_provenance(gpai_prov, gpai_card)
         manifest = replace(
             base_manifest,
             is_pretraining=True,
             pretraining_data_contract=data_contract,
             pretraining_arch_contract=measured_arch_contract,
             generalization_hypothesis=gen_hyp,
+            training_data_provenance=gpai_prov,
+            versioned_data_card=gpai_card,
         )
         try:
             contract_digest = data_contract.canonical_digest()
@@ -1985,6 +2008,8 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             negative_boundary_digest=HEX_D,
             generalization_hypothesis_digest=gen_hyp.canonical_digest(),
             generalization_gate_passed=True,
+            training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+            versioned_data_card_digest=gpai_summary["data_card_digest"],
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)

@@ -4,13 +4,17 @@ import { isAbsolute, join } from 'node:path';
 import { local } from './paths.mjs';
 import { contentBytes } from './crypto.mjs';
 import { demand, readDocument } from './documents.mjs';
-import { db, transaction, appendEvent } from './store.mjs';
+import { db, transaction, appendEvent, runSchemaInitOnce } from './store.mjs';
 
-function table() {
-  db().exec(`CREATE TABLE IF NOT EXISTS native_document_drafts(
+export const NATIVE_DRAFTS_SCHEMA_KEY = 'native-drafts-v1';
+
+function table(connection = db()) {
+  runSchemaInitOnce(connection, NATIVE_DRAFTS_SCHEMA_KEY, (conn) => {
+    conn.exec(`CREATE TABLE IF NOT EXISTS native_document_drafts(
     document_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
     endpoint TEXT NOT NULL, actor TEXT NOT NULL, prepared TEXT NOT NULL,
     receipt TEXT, PRIMARY KEY(document_id,revision));`);
+  });
 }
 function row(id, revision) {
   table();

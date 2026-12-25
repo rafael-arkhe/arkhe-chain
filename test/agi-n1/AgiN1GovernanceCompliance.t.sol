@@ -786,6 +786,30 @@ contract AgiN1GovernanceComplianceTest is Test {
         uint64 promptTokens,
         uint64 completionTokens
     ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
+        return _buildBitLlmReceiptWithAttestation(
+            bitLlmValidator,
+            proposalHash,
+            modelId,
+            weightsClaim,
+            responseBytes,
+            promptTokens,
+            completionTokens,
+            keccak256("bitllm-tee-quote-v1"),
+            keccak256("bitllm-microkernel-policy-allow-v1")
+        );
+    }
+
+    function _buildBitLlmReceiptWithAttestation(
+        BitLlmReceiptValidator bitLlmValidator,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 weightsClaim,
+        bytes memory responseBytes,
+        uint64 promptTokens,
+        uint64 completionTokens,
+        bytes32 teeQuoteHash,
+        bytes32 microkernelPolicyHash
+    ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
         uint256 clientPk = 0xC11E17;
         uint256 serverPk = 0x5E20E2;
         address clientSigner = vm.addr(clientPk);
@@ -801,7 +825,9 @@ contract AgiN1GovernanceComplianceTest is Test {
             completionTokens,
             accountedTokens,
             clientSigner,
-            serverSigner
+            serverSigner,
+            teeQuoteHash,
+            microkernelPolicyHash
         );
         (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
         (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
@@ -816,12 +842,14 @@ contract AgiN1GovernanceComplianceTest is Test {
             clientSigner: clientSigner,
             serverSigner: serverSigner,
             clientSig: abi.encodePacked(cr, cs, cv),
-            serverSig: abi.encodePacked(sr, ss, sv)
+            serverSig: abi.encodePacked(sr, ss, sv),
+            teeQuoteHash: teeQuoteHash,
+            microkernelPolicyHash: microkernelPolicyHash
         });
     }
 
     /// 13. BitLLM Fase 0 E2E: recibo válido passa por G4 e ancora no WormGraphN1Anchor + HumanDecision;
-    ///     recibo inválido ou `weights` divergente do ModelRegistry rejeita fail-closed sem ancorar.
+    ///     recibo inválido, `weights` divergente ou atestação TEE / política de microkernel ausente rejeita fail-closed sem ancorar.
     function test_bitllm_phase0_g4_receipt_anchors_in_wormgraph_n1_and_blocks_invalid_or_weights_mismatch() public {
         BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
         bytes32 canonicalWeights = sha256("bitllm-agi-n1-v1.1.0-weights");
@@ -889,5 +917,63 @@ contract AgiN1GovernanceComplianceTest is Test {
         assertEq(seqMismatch, 0);
         assertEq(baseAnchor.sequence(), 2);
         assertFalse(n1Anchor.getAnchoredProposal(dMismatch.receipt.receiptHash).anchored);
+
+        // D. Recibo BitLLM sem `teeQuoteHash` (bytes32(0)) rejeita fail-closed com REJECTED_MISSING_TEE_ATTESTATION.
+        {
+            AgiN1GateFacade.Proposal memory pMissingTee = _baseProposal(keccak256("bitllm-n1-prop-missing-tee"));
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory missingTeeReceipt = _buildBitLlmReceiptWithAttestation(
+                bitLlmValidator,
+                pMissingTee.proposalHash,
+                modelV1Id,
+                canonicalWeights,
+                bytes("inferencia sem quote tee"),
+                64,
+                18,
+                bytes32(0),
+                keccak256("bitllm-microkernel-policy-allow-v1")
+            );
+            (AgiN1GateFacade.FacadeDecision memory dMissingTee, uint64 seqMissingTee,,) = gate.evaluateWithBitLlmReceipt(
+                pMissingTee,
+                ctx,
+                _signProposal(pMissingTee, ctx),
+                missingTeeReceipt,
+                true,
+                keccak256("bitllm-chat-seed-4")
+            );
+            assertFalse(dMissingTee.approved);
+            assertEq(dMissingTee.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+            assertEq(seqMissingTee, 0);
+            assertEq(baseAnchor.sequence(), 2);
+            assertFalse(n1Anchor.getAnchoredProposal(dMissingTee.receipt.receiptHash).anchored);
+        }
+
+        // E. Recibo BitLLM sem `microkernelPolicyHash` (bytes32(0)) rejeita fail-closed com REJECTED_POLICY_VIOLATION.
+        {
+            AgiN1GateFacade.Proposal memory pMissingPolicy = _baseProposal(keccak256("bitllm-n1-prop-missing-policy"));
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory missingPolicyReceipt = _buildBitLlmReceiptWithAttestation(
+                bitLlmValidator,
+                pMissingPolicy.proposalHash,
+                modelV1Id,
+                canonicalWeights,
+                bytes("inferencia sem politica microkernel"),
+                64,
+                18,
+                keccak256("bitllm-tee-quote-v1"),
+                bytes32(0)
+            );
+            (AgiN1GateFacade.FacadeDecision memory dMissingPolicy, uint64 seqMissingPolicy,,) = gate.evaluateWithBitLlmReceipt(
+                pMissingPolicy,
+                ctx,
+                _signProposal(pMissingPolicy, ctx),
+                missingPolicyReceipt,
+                true,
+                keccak256("bitllm-chat-seed-5")
+            );
+            assertFalse(dMissingPolicy.approved);
+            assertEq(dMissingPolicy.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
+            assertEq(seqMissingPolicy, 0);
+            assertEq(baseAnchor.sequence(), 2);
+            assertFalse(n1Anchor.getAnchoredProposal(dMissingPolicy.receipt.receiptHash).anchored);
+        }
     }
 }

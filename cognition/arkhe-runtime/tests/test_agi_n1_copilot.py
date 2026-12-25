@@ -450,6 +450,74 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
                 canonical_events["AgiN1ReceiptSealed"],
             )
 
+    def test_agi_n1_shared_abis_match_canonical_agievm_manifest(self) -> None:
+        """Falha se ABIs compartilhados em `contracts/agi-n1/abi/` divergirem de `contracts/agievm/abi/manifest.json`."""
+        repo_root = Path(__file__).resolve().parents[3]
+        agi_n1_abi_dir = repo_root / "contracts" / "agi-n1" / "abi"
+        agievm_abi_dir = repo_root / "contracts" / "agievm" / "abi"
+
+        agi_n1_manifest_path = agi_n1_abi_dir / "manifest.json"
+        agievm_manifest_path = agievm_abi_dir / "manifest.json"
+        self.assertTrue(
+            agi_n1_manifest_path.is_file(),
+            f"Manifesto AGI-N1 ausente: {agi_n1_manifest_path}",
+        )
+        self.assertTrue(
+            agievm_manifest_path.is_file(),
+            f"Manifesto AGIEVM canônico ausente: {agievm_manifest_path}",
+        )
+
+        agi_n1_manifest = json.loads(agi_n1_manifest_path.read_text(encoding="utf-8"))
+        agievm_manifest = json.loads(agievm_manifest_path.read_text(encoding="utf-8"))
+        agi_n1_contracts = agi_n1_manifest["contracts"]
+        agievm_contracts = agievm_manifest["contracts"]
+
+        for contract_name in ("AgiN1GateFacade", "ModelRegistry", "SafetyPlane"):
+            with self.subTest(contract=contract_name):
+                self.assertIn(contract_name, agi_n1_contracts)
+                self.assertIn(contract_name, agievm_contracts)
+
+                n1_entry = agi_n1_contracts[contract_name]
+                evm_entry = agievm_contracts[contract_name]
+                self.assertEqual(
+                    n1_entry["abi_sha256"],
+                    evm_entry["abi_sha256"],
+                    f"Drift de abi_sha256 entre agi-n1 e agievm para {contract_name}",
+                )
+
+                for label, base_dir, entry in (
+                    ("agi-n1", agi_n1_abi_dir, n1_entry),
+                    ("agievm", agievm_abi_dir, evm_entry),
+                ):
+                    abi_path = base_dir / entry["file"]
+                    self.assertTrue(
+                        abi_path.is_file(),
+                        f"Arquivo ABI ({label}) ausente: {abi_path}",
+                    )
+                    raw_bytes = abi_path.read_bytes()
+                    payload = json.loads(raw_bytes.decode("utf-8"))
+                    canonical_abi = json.dumps(
+                        payload["abi"], separators=(",", ":"), sort_keys=True
+                    ).encode("utf-8")
+                    computed_abi_sha256 = hashlib.sha256(canonical_abi).hexdigest()
+                    computed_file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+                    self.assertEqual(
+                        payload["abi_sha256"],
+                        computed_abi_sha256,
+                        f"abi_sha256 interno divergente em {abi_path}",
+                    )
+                    self.assertEqual(
+                        entry["abi_sha256"],
+                        computed_abi_sha256,
+                        f"abi_sha256 do manifesto ({label}) divergente de {abi_path}",
+                    )
+                    self.assertEqual(
+                        entry["file_sha256"],
+                        computed_file_sha256,
+                        f"file_sha256 do manifesto ({label}) divergente de {abi_path}",
+                    )
+
     def test_deprecation_warning_on_reload_and_client_instantiation(self) -> None:
         """Shim emite DeprecationWarning claro apontando para `agi_core.copilot`."""
         with warnings.catch_warnings(record=True) as caught_reload:

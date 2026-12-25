@@ -7,8 +7,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import {
   ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,
+  CSP_PURGE_RECEIPT_SCHEMA_SUFFIX,
   CSP_REPORT_ACCEPTED_CONTENT_TYPES,
   CSP_REPORT_COLLECTOR_CONTRACT,
   CSP_TELEMETRY_SCHEMA_SUFFIX,
@@ -35,6 +37,8 @@ import {
   exportCspTelemetry7d,
   extractCspViolations,
   parseCsp,
+  redactCspSample,
+  sanitizeCspUri,
   validateCspTelemetry7dArtifact,
   verifyOfflinePolicy,
 } from "../dist/index.js";
@@ -946,6 +950,255 @@ test("rejeição fail-closed de cross-app scope spoofing em POST /api/csp-report
       () => canonicalizeJcs({ ["caf\u00e9"]: 1, ["cafe\u0301"]: 2 }),
       /colisão de chaves pós-NFC/i,
     );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("sanitização LGPD redige query, fragment, credenciais e PII/tokens em URIs e script_sample antes de logar ou persistir em csp_report_events", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "arkhe-csp-lgpd-"));
+  const dbPath = join(tempDir, "csp-lgpd.sqlite");
+  const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+  const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+
+  try {
+    // Testes diretos de sanitizeCspUri e redactCspSample
+    assert.equal(
+      sanitizeCspUri(
+        "https://operador:segredo123@app.arkhe.local:3001/painel?email=ana@corp.br&cpf=123.456.789-01&token=abc123456#secao",
+      ),
+      "https://app.arkhe.local:3001/painel",
+    );
+    assert.equal(
+      sanitizeCspUri(
+        `data:text/html,<script>const u="ana@corp.br";const c="123.456.789-01";</script>?q=1#h`,
+      ),
+      `data:text/html,<script>const u="[REDACTED_EMAIL]";const c="[REDACTED_CPF]";</script>`,
+    );
+    assert.equal(
+      sanitizeCspUri(
+        "blob:https://user:pass@app.arkhe.local/uuid-1234?secret=xyz#frag",
+      ),
+      "blob:https://app.arkhe.local/uuid-1234",
+    );
+    assert.equal(
+      sanitizeCspUri("chrome-extension://ext-id/content.js?token=abc#hash"),
+      "chrome-extension://ext-id/content.js",
+    );
+
+    const redactedSample = redactCspSample(
+      `const e="maria@empresa.com.br"; cpf="123.456.789-01"; cnpj="12.345.678/0001-99"; tel="(11) 98765-4321"; auth="Bearer secret_token_99"; jwt="${jwt}";`,
+    );
+    assert.doesNotMatch(redactedSample, /maria@empresa\.com\.br/);
+    assert.doesNotMatch(redactedSample, /123\.456\.789-01/);
+    assert.doesNotMatch(redactedSample, /12\.345\.678\/0001-99/);
+    assert.doesNotMatch(redactedSample, /98765-4321/);
+    assert.doesNotMatch(redactedSample, /secret_token_99/);
+    assert.doesNotMatch(redactedSample, /eyJhbGci/);
+    assert.match(redactedSample, /\[REDACTED_EMAIL\]/);
+    assert.match(redactedSample, /\[REDACTED_CPF\]/);
+    assert.match(redactedSample, /\[REDACTED_CNPJ\]/);
+    assert.match(redactedSample, /\[REDACTED_PHONE\]/);
+    assert.match(redactedSample, /Bearer \[REDACTED_TOKEN\]/);
+    assert.match(redactedSample, /\[REDACTED_JWT\]/);
+
+    // Integração HTTP + SQLite: verifica onReport e tabela csp_report_events
+    const logged = [];
+    const handler = createCspReportHandler({
+      appScope: "melodic-lab",
+      storePath: dbPath,
+      now: () => nowMs,
+      onReport: (record) => logged.push(record),
+    });
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${server.address().port}${REPORT_URI}`;
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/csp-report" },
+        body: JSON.stringify({
+          "csp-report": {
+            "document-uri":
+              "https://alice:senha@app.arkhe.local/conta?email=alice@corp.br&cpf=123.456.789-01&token=secret999#detalhes",
+            "violated-directive": "require-trusted-types-for 'script'",
+            "blocked-uri":
+              "https://cdn.evil.test/script.js?api_key=chave123456#top",
+            "source-file":
+              "https://alice:senha@app.arkhe.local/app.js?session=xyz#L10",
+            "script-sample": `send("alice@corp.br", "123.456.789-01", "12.345.678/0001-99", "+55 11 98765-4321", "Bearer ${jwt}")`,
+          },
+        }),
+      });
+      assert.equal(res.status, 204);
+      assert.equal(logged.length, 1);
+      assert.equal(logged[0].violation.documentUri, "https://app.arkhe.local/conta");
+      assert.equal(logged[0].violation.blockedUri, "https://cdn.evil.test/script.js");
+      assert.equal(logged[0].violation.sourceFile, "https://app.arkhe.local/app.js");
+      assert.doesNotMatch(logged[0].violation.scriptSample, /alice@corp\.br|123\.456\.789-01|12\.345\.678\/0001-99|98765-4321|eyJhbGci/);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      handler.close();
+    }
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      const rows = db
+        .prepare(
+          `SELECT document_uri, blocked_uri, source_file, script_sample
+           FROM csp_report_events WHERE app_scope = ?`,
+        )
+        .all("melodic-lab");
+      assert.equal(rows.length, 1);
+      const row = rows[0];
+      assert.equal(row["document_uri"], "https://app.arkhe.local/conta");
+      assert.equal(row["blocked_uri"], "https://cdn.evil.test/script.js");
+      assert.equal(row["source_file"], "https://app.arkhe.local/app.js");
+      const persisted = JSON.stringify(row);
+      assert.doesNotMatch(persisted, /alice:senha|email=|cpf=|token=|api_key=|session=|#detalhes|#top|#L10/);
+      assert.doesNotMatch(persisted, /alice@corp\.br|123\.456\.789-01|12\.345\.678\/0001-99|98765-4321|eyJhbGci/);
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("rejeição fail-closed de valores não finitos (NaN, ±Infinity, <= 0) e expurgo determinístico purgeExpired(nowMs)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "arkhe-csp-purge-"));
+  const dbPath = join(tempDir, "csp-purge.sqlite");
+  const baseNow = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const retentionMs = 10_000;
+  const invalidNumbers = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -1];
+
+  try {
+    // Rejeição fail-closed em createSqliteCspReportStore (maxDedupEntries e retentionMs)
+    for (const invalid of invalidNumbers) {
+      assert.throws(
+        () => createSqliteCspReportStore("melodic-lab", dbPath, { maxDedupEntries: invalid }),
+        /FAIL_CLOSED: maxDedupEntries/i,
+      );
+      assert.throws(
+        () => createSqliteCspReportStore("melodic-lab", dbPath, { retentionMs: invalid }),
+        /FAIL_CLOSED: retentionMs/i,
+      );
+      assert.throws(
+        () => createCspReportHandler({ appScope: "melodic-lab", maxDedupEntries: invalid }),
+        /FAIL_CLOSED: maxDedupEntries/i,
+      );
+      assert.throws(
+        () => createCspReportHandler({ appScope: "melodic-lab", dedupWindowMs: invalid }),
+        /FAIL_CLOSED: dedupWindowMs/i,
+      );
+    }
+
+    const melodicStore = createSqliteCspReportStore("melodic-lab", dbPath, {
+      maxDedupEntries: 128,
+      retentionMs,
+    });
+    const preflightStore = createSqliteCspReportStore("preflight", dbPath, {
+      maxDedupEntries: 128,
+      retentionMs,
+    });
+
+    try {
+      const makeRecord = (appScope, suffix, ts) => ({
+        appScope,
+        fingerprint: `fp-${appScope}-${suffix}`,
+        category: "legitimate",
+        receivedAt: new Date(ts).toISOString(),
+        violation: {
+          documentUri: `https://app.arkhe.local/${suffix}`,
+          violatedDirective: "require-trusted-types-for 'script'",
+          blockedUri: "trusted-types-sink",
+          scriptSample: "el.innerHTML = x",
+          sourceFile: "",
+          disposition: "report",
+        },
+      });
+
+      // Rejeição fail-closed em recordIfNotDuplicate e purgeExpired para nowMs / dedupWindowMs inválidos
+      for (const invalid of invalidNumbers) {
+        assert.throws(
+          () => melodicStore.recordIfNotDuplicate(makeRecord("melodic-lab", "bad-ts", baseNow), invalid, DEDUP_WINDOW_MS),
+          /FAIL_CLOSED: nowMs/i,
+        );
+        assert.throws(
+          () => melodicStore.recordIfNotDuplicate(makeRecord("melodic-lab", "bad-win", baseNow), baseNow, invalid),
+          /FAIL_CLOSED: dedupWindowMs/i,
+        );
+        assert.throws(
+          () => melodicStore.purgeExpired(invalid),
+          /FAIL_CLOSED: nowMs/i,
+        );
+      }
+
+      // Insere 2 eventos antigos e 1 recente em melodic-lab, além de 1 antigo em preflight (isolamento por app_scope)
+      assert.equal(
+        melodicStore.recordIfNotDuplicate(makeRecord("melodic-lab", "old-1", baseNow), baseNow, DEDUP_WINDOW_MS),
+        true,
+      );
+      assert.equal(
+        melodicStore.recordIfNotDuplicate(makeRecord("melodic-lab", "old-2", baseNow + 1_000), baseNow + 1_000, DEDUP_WINDOW_MS),
+        true,
+      );
+      assert.equal(
+        melodicStore.recordIfNotDuplicate(makeRecord("melodic-lab", "fresh", baseNow + 9_000), baseNow + 9_000, DEDUP_WINDOW_MS),
+        true,
+      );
+      assert.equal(
+        preflightStore.recordIfNotDuplicate(makeRecord("preflight", "other-app", baseNow), baseNow, DEDUP_WINDOW_MS),
+        true,
+      );
+
+      // Expurga melodic-lab em baseNow + 15_000 (cutoff = baseNow + 5_000 -> remove old-1 e old-2, preserva fresh e preflight)
+      const purgeAt = baseNow + 15_000;
+      const receipt = melodicStore.purgeExpired(purgeAt);
+      assert.deepEqual(Object.keys(receipt), [
+        "app_scope",
+        "cutoff_ms",
+        "deleted_dedup",
+        "deleted_events",
+        "purged_at_ms",
+        "retention_ms",
+        "schema",
+      ]);
+      assert.equal(receipt.schema, `melodic-lab/${CSP_PURGE_RECEIPT_SCHEMA_SUFFIX}`);
+      assert.equal(receipt.app_scope, "melodic-lab");
+      assert.equal(receipt.purged_at_ms, purgeAt);
+      assert.equal(receipt.retention_ms, retentionMs);
+      assert.equal(receipt.cutoff_ms, purgeAt - retentionMs);
+      assert.equal(receipt.deleted_events, 2);
+      assert.equal(receipt.deleted_dedup, 2);
+      assert.equal(JSON.stringify(receipt), canonicalizeJcs(receipt));
+
+      // Verifica estado restante no SQLite
+      const db = new DatabaseSync(dbPath);
+      try {
+        const melodicEvents = db
+          .prepare(`SELECT fingerprint FROM csp_report_events WHERE app_scope = ?`)
+          .all("melodic-lab");
+        const melodicDedup = db
+          .prepare(`SELECT fingerprint FROM csp_report_dedup WHERE app_scope = ?`)
+          .all("melodic-lab");
+        const preflightEvents = db
+          .prepare(`SELECT fingerprint FROM csp_report_events WHERE app_scope = ?`)
+          .all("preflight");
+        assert.deepEqual(melodicEvents.map((r) => r["fingerprint"]), ["fp-melodic-lab-fresh"]);
+        assert.deepEqual(melodicDedup.map((r) => r["fingerprint"]), ["fp-melodic-lab-fresh"]);
+        assert.deepEqual(preflightEvents.map((r) => r["fingerprint"]), ["fp-preflight-other-app"]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      melodicStore.close();
+      preflightStore.close();
+    }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

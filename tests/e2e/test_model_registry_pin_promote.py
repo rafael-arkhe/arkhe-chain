@@ -55,7 +55,10 @@ from arkhe_runtime.experiment_contract import (
     PromptConfigIdentity,
     ShardManifestEntry,
     TokenizerFertilityReport,
+    TrainingDataProvenanceRecord,
+    VersionedDataCard,
     validate_generalization_promotion,
+    validate_gpai_training_data_provenance,
 )
 from arkhe_runtime.independent_assurance import (
     REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
@@ -64,7 +67,11 @@ from arkhe_runtime.independent_assurance import (
     REASON_INVALID_NEURAL_ALGORITHM_ID,
     REASON_MISSING_ALGORITHM_CARD_V1,
     REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+    REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+    REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+    REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH,
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+    REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH,
     AssuranceGateStatus,
     PretrainingPromotionBundle,
     PretrainingPromotionGate,
@@ -238,6 +245,29 @@ def _make_valid_generalization_hypothesis(
 
 DEFAULT_GENERALIZATION_HYPOTHESIS = _make_valid_generalization_hypothesis()
 DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST = DEFAULT_GENERALIZATION_HYPOTHESIS.canonical_digest()
+DEFAULT_TRAINING_DATA_PROVENANCE = (
+    TrainingDataProvenanceRecord(
+        source="brwac-ptbr-curated-v2",
+        license="CC-BY-4.0",
+        consent_status="OPEN_LICENSE_VERIFIED",
+        copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+        contamination_flags=(),
+        benchmark_overlap_impact="NONE",
+    ),
+)
+DEFAULT_VERSIONED_DATA_CARD = VersionedDataCard(
+    version="1.0.0",
+    hash="6" * 64,
+    changelog=("v1.0.0: corpus pré-treino deduplicado MinHash LSH e auditado contra F2/F6",),
+)
+_DEFAULT_GPAI_PROVENANCE_SUMMARY = validate_gpai_training_data_provenance(
+    DEFAULT_TRAINING_DATA_PROVENANCE,
+    DEFAULT_VERSIONED_DATA_CARD,
+)
+DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST = _DEFAULT_GPAI_PROVENANCE_SUMMARY[
+    "training_data_provenance_digest"
+]
+DEFAULT_VERSIONED_DATA_CARD_DIGEST = _DEFAULT_GPAI_PROVENANCE_SUMMARY["data_card_digest"]
 
 
 def _make_valid_promotion_bundle(
@@ -255,6 +285,8 @@ def _make_valid_promotion_bundle(
     uses_external_memory: bool = False,
     generalization_hypothesis_digest: str | None = DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
     generalization_gate_passed: bool = True,
+    training_data_provenance_digest: str | None = DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+    versioned_data_card_digest: str | None = DEFAULT_VERSIONED_DATA_CARD_DIGEST,
 ) -> PretrainingPromotionBundle:
     card = (
         algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
@@ -305,6 +337,8 @@ def _make_valid_promotion_bundle(
         negative_boundary_digest="b" * 64,
         generalization_hypothesis_digest=generalization_hypothesis_digest,
         generalization_gate_passed=generalization_gate_passed,
+        training_data_provenance_digest=training_data_provenance_digest,
+        versioned_data_card_digest=versioned_data_card_digest,
         global_agi_validated=False,
     )
 
@@ -314,6 +348,10 @@ def _make_f1_pretraining_manifest(
     *,
     tokenizer_frozen_sha256: str,
     generalization_hypothesis: GeneralizationHypothesis | None = DEFAULT_GENERALIZATION_HYPOTHESIS,
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = (
+        DEFAULT_TRAINING_DATA_PROVENANCE
+    ),
+    versioned_data_card: VersionedDataCard | None = DEFAULT_VERSIONED_DATA_CARD,
 ) -> ExperimentManifest:
     fertility_draft = TokenizerFertilityReport(
         corpus_sha256="f" * 64,
@@ -353,6 +391,8 @@ def _make_f1_pretraining_manifest(
             supported_domains=("pt-BR", "code", "en"),
             max_pt_br_fertility=2.0,
         ),
+        training_data_provenance=training_data_provenance,
+        data_card=versioned_data_card,
     )
     return ExperimentManifest(
         experiment_id="exp-f1-w3-1b-tokenizer",
@@ -421,6 +461,8 @@ def _make_f1_pretraining_manifest(
         is_pretraining=True,
         pretraining_arch_contract=artifact_1b.arch_contract,
         generalization_hypothesis=generalization_hypothesis,
+        training_data_provenance=training_data_provenance,
+        versioned_data_card=versioned_data_card,
         pin_id=artifact_1b.manifest.model_id,
     )
 
@@ -847,6 +889,8 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         expressivity_class=ExpressivityClass.TC0,
         generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
         generalization_gate_passed=True,
+        training_data_provenance_digest=DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+        versioned_data_card_digest=DEFAULT_VERSIONED_DATA_CARD_DIGEST,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -1389,6 +1433,8 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         negative_boundary_digest="b" * 64,
         generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
         generalization_gate_passed=True,
+        training_data_provenance_digest=DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+        versioned_data_card_digest=DEFAULT_VERSIONED_DATA_CARD_DIGEST,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -3952,4 +3998,286 @@ def test_promote_rejects_missing_generalization_hypothesis_or_failed_gen_gates()
     )
     assert promo.generalization_hypothesis_digest == hypothesis_digest
     assert promo.generalization_gate_passed is True
+    assert promo.global_agi_validated is False
+
+
+def test_promote_rejects_missing_or_mismatched_gpai_data_provenance_and_datacard() -> None:
+    """Teste consumidor obrigatório (DATA-G1..G3): promote exige proveniência GPAI e VersionedDataCard fail-closed."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-data-g1",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-release-signer-data-g1",
+        seed=20260502,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.stages[-1]
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="data-g1-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 10,
+    )
+
+    valid_aibom = _make_valid_aibom_document(
+        artifact_1b.manifest.model_id,
+        artifact_1b.weights_sha256,
+    )
+    valid_card, valid_gate_bundle, derived_state, deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex,
+            key_registry,
+            algorithm_id="A21",
+            now=FIXED_NOW + 20,
+        )
+    )
+    valid_neg_report = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-data-g1-s5-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.0083,
+        chance_baseline=0.0083,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+    )
+
+    valid_provenance = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    valid_data_card = VersionedDataCard(
+        version="1.2.0",
+        hash="7" * 64,
+        changelog=("v1.2.0: remoção de duplicatas MinHash e filtro anti-contaminação F2/F6",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(valid_provenance, valid_data_card)
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+
+    base_f1 = _make_f1_pretraining_manifest(
+        artifact_1b,
+        tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+    )
+    f1_missing_provenance = replace(
+        base_f1,
+        is_gpai_promotion=False,
+        training_data_provenance=(),
+        versioned_data_card=valid_data_card,
+        pretraining_data_contract=replace(
+            base_f1.pretraining_data_contract,
+            training_data_provenance=(),
+            data_card=valid_data_card,
+        ),
+    )
+    f1_missing_datacard = replace(
+        base_f1,
+        is_gpai_promotion=False,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=None,
+        pretraining_data_contract=replace(
+            base_f1.pretraining_data_contract,
+            training_data_provenance=valid_provenance,
+            data_card=None,
+        ),
+    )
+    f1_contaminated = replace(
+        base_f1,
+        is_gpai_promotion=False,
+        training_data_provenance=(
+            TrainingDataProvenanceRecord(
+                source="brwac-ptbr-curated-v2",
+                license="CC-BY-4.0",
+                consent_status="OPEN_LICENSE_VERIFIED",
+                copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+                contamination_flags=("mmlu_overlap_detected",),
+                benchmark_overlap_impact="NONE",
+            ),
+        ),
+        versioned_data_card=valid_data_card,
+    )
+    f1_valid = replace(
+        base_f1,
+        is_gpai_promotion=False,
+        training_data_provenance=valid_provenance,
+        versioned_data_card=valid_data_card,
+        pretraining_data_contract=replace(
+            base_f1.pretraining_data_contract,
+            training_data_provenance=valid_provenance,
+            data_card=valid_data_card,
+        ),
+    )
+
+    valid_bundle = replace(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=SHARD_REPORT_DIGEST,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            f1_experiment_hash=f1_valid.artifact_digest(),
+            algorithm_card=valid_card,
+            derived_epistemic_state=derived_state,
+            epistemic_derivation_digest=deriv_digest,
+        ),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+
+    # 1. Ausência de TrainingDataProvenanceRecord no f1_manifest (mesmo com is_gpai_promotion=False) -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_prov:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(
+                valid_bundle,
+                f1_experiment_hash=f1_missing_provenance.artifact_digest(),
+            ),
+            actor_id="data-g1-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_missing_provenance,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_missing_prov.value.reason == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+    assert registry.active_model_id is None
+
+    # 2. Ausência de VersionedDataCard no f1_manifest -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_card:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(
+                valid_bundle,
+                f1_experiment_hash=f1_missing_datacard.artifact_digest(),
+            ),
+            actor_id="data-g1-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_missing_datacard,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_missing_card.value.reason == REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+
+    # 3. Contaminação sinalizada em TrainingDataProvenanceRecord -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_contaminated:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="data-g1-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_contaminated,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_contaminated.value.reason == "gpai_training_data_contamination_flagged"
+
+    # 4. Ausência de training_data_provenance_digest no bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_bundle_prov:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(valid_bundle, training_data_provenance_digest=None),
+            actor_id="data-g1-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_valid,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert (
+        exc_missing_bundle_prov.value.reason
+        == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+    )
+
+    # 5. Divergência de training_data_provenance_digest no bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_mismatch_prov:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(
+                valid_bundle,
+                training_data_provenance_digest=_flip_hex_char(expected_prov_digest),
+            ),
+            actor_id="data-g1-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_valid,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_mismatch_prov.value.reason == REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH
+
+    # 6. Ausência de versioned_data_card_digest no bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_bundle_card:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(valid_bundle, versioned_data_card_digest=None),
+            actor_id="data-g1-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_valid,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_missing_bundle_card.value.reason == REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+
+    # 7. Divergência de versioned_data_card_digest no bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_mismatch_card:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(
+                valid_bundle,
+                versioned_data_card_digest=_flip_hex_char(expected_card_digest),
+            ),
+            actor_id="data-g1-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_valid,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_mismatch_card.value.reason == REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH
+
+    # 8. Controle positivo: proveniência + VersionedDataCard válidos e digests íntegros -> aprovado
+    promo = registry.promote(
+        artifact_1b.manifest.model_id,
+        promotion_bundle=valid_bundle,
+        actor_id="data-g1-promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        f1_manifest=f1_valid,
+        aibom_document=valid_aibom,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        negative_benchmark_report=valid_neg_report,
+        now=FIXED_NOW + 20,
+    )
+    assert promo.training_data_provenance_digest == expected_prov_digest
+    assert promo.versioned_data_card_digest == expected_card_digest
     assert promo.global_agi_validated is False

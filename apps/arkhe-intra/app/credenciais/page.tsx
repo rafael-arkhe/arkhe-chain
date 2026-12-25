@@ -428,7 +428,7 @@ function CredentialsContent() {
                       : 'credential-status neutral'
                   }
                 >
-                  <ShieldCheck size={13} />
+                  <ShieldCheck size={13} aria-hidden="true" />
                   {totpStatus.data?.enabled ? '2FA ativo' : '2FA inativo'}
                 </span>
               </div>
@@ -441,7 +441,7 @@ function CredentialsContent() {
             {securitySuccess ? <Notice>{securitySuccess}</Notice> : null}
 
             {totpStatus.data?.enabled ? (
-              <form onSubmit={handleDisableTotp} className="stack">
+              <form onSubmit={handleDisableTotp} className="totp-stack">
                 <p>
                   2FA (TOTP) ativo · algoritmo <strong>{totpStatus.data.algorithm}</strong> ·{' '}
                   {totpStatus.data.digits} dígitos · intervalo de {totpStatus.data.period}s.
@@ -469,7 +469,7 @@ function CredentialsContent() {
                 </div>
               </form>
             ) : (
-              <div className="stack">
+              <div className="totp-stack">
                 {!totpSetup ? (
                   <div>
                     <button
@@ -478,18 +478,18 @@ function CredentialsContent() {
                       disabled={securityBusy}
                       onClick={startTotpSetup}
                     >
-                      <ShieldCheck size={16} />
+                      <ShieldCheck size={16} aria-hidden="true" />
                       {securityBusy ? 'Gerando segredo…' : 'Configurar 2FA (TOTP)'}
                     </button>
                   </div>
                 ) : (
-                  <form onSubmit={enableTotp} className="stack">
+                  <form onSubmit={enableTotp} className="totp-stack">
                     <div>
                       <p>
                         <strong>Chave secreta Base32 (exibida apenas uma vez):</strong>
                       </p>
-                      <div className="row">
-                        <code>{totpSetup.secret}</code>
+                      <div className="totp-code-row">
+                        <code className="totp-secret-code">{totpSetup.secret}</code>
                         <CopyButton value={totpSetup.secret} label="Copiar segredo Base32" />
                       </div>
                     </div>
@@ -497,8 +497,8 @@ function CredentialsContent() {
                       <p>
                         <strong>URI otpauth:// para aplicativo autenticador:</strong>
                       </p>
-                      <div className="row">
-                        <code>{totpSetup.otpauthUri}</code>
+                      <div className="totp-code-row">
+                        <code className="totp-secret-code">{totpSetup.otpauthUri}</code>
                         <CopyButton value={totpSetup.otpauthUri} label="Copiar URI otpauth" />
                       </div>
                     </div>
@@ -518,7 +518,7 @@ function CredentialsContent() {
                         placeholder="000000"
                       />
                     </label>
-                    <div className="row">
+                    <div className="totp-actions-row">
                       <button type="submit" className="button" disabled={securityBusy}>
                         {securityBusy ? 'Validando…' : 'Confirmar e ativar 2FA'}
                       </button>
@@ -539,7 +539,7 @@ function CredentialsContent() {
               </div>
             )}
 
-            <div className="stack">
+            <div className="totp-stack">
               <h3>Alertas recentes de login e atividade suspeita</h3>
               {securityAlerts.isPending ? (
                 <LoadingCards />

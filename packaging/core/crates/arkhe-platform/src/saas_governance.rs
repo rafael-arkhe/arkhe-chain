@@ -324,6 +324,7 @@ impl ContributionMarginInput {
 
 /// Relatório versionado de `MRR` e `ARR` em margem de contribuição.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct MrrArrReport {
     pub definition_version: String,
     pub currency: String,
@@ -348,6 +349,7 @@ pub struct RetentionCohortInput {
 
 /// Relatório versionado de `GRR` e `NRR` em pontos-base (`10_000 bps = 100%`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RetentionReport {
     pub definition_version: String,
     pub currency: String,
@@ -359,6 +361,7 @@ pub struct RetentionReport {
 
 /// Metodologia permitida para estimativa de LTV em `LTV/CAC`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub enum LtvMethod {
     /// Coorte realizada: margem de contribuição acumulada efetivamente observada por cliente.
     RealizedCohort {
@@ -383,6 +386,7 @@ pub enum LtvMethod {
 
 /// Entrada para cálculo versionado de `LTV/CAC`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct LtvCacInput {
     pub currency: String,
     pub cac_minor: i64,
@@ -391,6 +395,7 @@ pub struct LtvCacInput {
 
 /// Relatório versionado de `LTV/CAC` (`ltv_to_cac_bps`: `10_000 = 1,00x`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct LtvCacReport {
     pub definition_version: String,
     pub currency: String,
@@ -402,6 +407,7 @@ pub struct LtvCacReport {
 
 /// Entrada para cálculo versionado de `CAC payback` em margem de contribuição.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CacPaybackInput {
     pub cac_minor: i64,
     pub monthly_contribution_margin: ContributionMarginInput,
@@ -409,6 +415,7 @@ pub struct CacPaybackInput {
 
 /// Relatório versionado de `CAC payback` em centésimos de mês (`payback_months_x100`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CacPaybackReport {
     pub definition_version: String,
     pub currency: String,
@@ -964,6 +971,7 @@ pub struct PricingBootConfig {
 
 /// Entitlements e precificação efetivos resolvidos para um tenant em determinado instante.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct EffectiveEntitlements {
     pub tenant_id: String,
     pub plan_tier: String,

@@ -1,9 +1,10 @@
 //! Teste consumidor do contrato de diagnóstico do anel EtherCAT (18/15 DOFs) em `arkhe-safety-protocol`.
 
 use arkhe_safety_protocol::{
-    decode_json_line, encode_json_line, CanonicalSafetyResponse, EtherCatRingDiagnostics,
-    EtherCatRingTopologyState, SafetyEStopState, SafetyWatchdogLevel, ETHERCAT_LOWER_DOF_COUNT,
-    ETHERCAT_MAX_CYCLE_TIME_US, ETHERCAT_UPPER_DOF_COUNT,
+    decode_json_line, encode_json_line, CanonicalSafetyCommand, CanonicalSafetyReceipt,
+    CanonicalSafetyResponse, EtherCatRingDiagnostics, EtherCatRingTopologyState, ProtocolError,
+    SafetyEStopState, SafetyWatchdogLevel, ETHERCAT_LOWER_DOF_COUNT, ETHERCAT_MAX_CYCLE_TIME_US,
+    ETHERCAT_UPPER_DOF_COUNT, GENESIS_RECEIPT_HASH_HEX,
 };
 
 fn nominal_response_with_ring(ring: EtherCatRingDiagnostics) -> CanonicalSafetyResponse {
@@ -27,6 +28,7 @@ fn nominal_response_with_ring(ring: EtherCatRingDiagnostics) -> CanonicalSafetyR
         external_heartbeat_fresh: true,
         external_heartbeat_ttl_remaining_secs: None,
         command_evaluation: None,
+        active_stop_telemetry: None,
         capability_decision: None,
         receipt: None,
         ethercat_ring: Some(ring),
@@ -161,4 +163,102 @@ fn single_cut_preserves_envelope_and_double_cut_fails_closed() {
         Some("ETHERCAT_DOF_MISMATCH")
     );
     assert!(!nominal_response_with_ring(missing_lower_dof).is_nominal_for_actuation());
+}
+
+#[test]
+fn decode_json_line_rejects_unknown_fields_and_duplicate_keys_across_wire_types() {
+    // 1. CanonicalSafetyCommand: campo desconhecido em variante unitária (`status`) e estruturada.
+    let err =
+        decode_json_line::<CanonicalSafetyCommand>(r#"{"command":"status","injected":"bypass"}"#)
+            .expect_err("variante unitária status deve rejeitar campo desconhecido");
+    assert!(
+        matches!(err, ProtocolError::Json(ref msg) if msg.contains("unknown field")),
+        "esperado ProtocolError::Json(unknown field), obtido {err:?}"
+    );
+
+    let err = decode_json_line::<CanonicalSafetyCommand>(
+        r#"{"command":"trigger_e_stop","reason":"fault","extra":true}"#,
+    )
+    .expect_err("trigger_e_stop deve rejeitar campo desconhecido");
+    assert!(
+        matches!(err, ProtocolError::Json(ref msg) if msg.contains("unknown field")),
+        "esperado ProtocolError::Json(unknown field), obtido {err:?}"
+    );
+
+    // Chave duplicada em CanonicalSafetyCommand (raiz e aninhada em payload).
+    let err =
+        decode_json_line::<CanonicalSafetyCommand>(r#"{"command":"status","command":"health"}"#)
+            .expect_err("chave duplicada command deve falhar fechado");
+    assert_eq!(err, ProtocolError::DuplicateJsonKey("command".into()));
+
+    let err = decode_json_line::<CanonicalSafetyCommand>(
+        r#"{"command":"actuator_command","payload":{"joint_id":"hip_left","torque_nm":1.0,"torque_nm":999.0,"velocity_rad_s":0.0,"position_rad":0.0,"payload_nonce":1}}"#,
+    )
+    .expect_err("chave duplicada aninhada em payload deve falhar fechado");
+    assert_eq!(err, ProtocolError::DuplicateJsonKey("torque_nm".into()));
+
+    // 2. EtherCatRingDiagnostics: campo desconhecido e chave duplicada.
+    let err = decode_json_line::<EtherCatRingDiagnostics>(
+        r#"{"topology_state":"CLOSED_RING","upper_dof":18,"lower_dof":15,"cycle_time_us":450,"extra_flag":true}"#,
+    )
+    .expect_err("EtherCatRingDiagnostics deve rejeitar campo desconhecido");
+    assert!(
+        matches!(err, ProtocolError::Json(ref msg) if msg.contains("unknown field")),
+        "esperado ProtocolError::Json(unknown field), obtido {err:?}"
+    );
+
+    let err = decode_json_line::<EtherCatRingDiagnostics>(
+        r#"{"topology_state":"DOUBLE_CUT_FAULT","topology_state":"CLOSED_RING","upper_dof":18,"lower_dof":15,"cycle_time_us":450}"#,
+    )
+    .expect_err("EtherCatRingDiagnostics deve rejeitar chave duplicada");
+    assert_eq!(
+        err,
+        ProtocolError::DuplicateJsonKey("topology_state".into())
+    );
+
+    // 3. CanonicalSafetyReceipt: campo desconhecido e chave duplicada.
+    let receipt_unknown = format!(
+        r#"{{"seq":1,"prev_hash_hex":"{GENESIS_RECEIPT_HASH_HEX}","phase":"pre_dispatch","monotonic_ns":1000,"subject":"intent-1","payload_nonce":1,"applied_torque_nm":0.0,"released_to_wbc":false,"allowed":true,"safety_state":"NOMINAL","watchdog_stage":"NOMINAL","hardware_estop_active":false,"receipt_digest_hex":"aa","signature_hex":"bb","verifying_key_hex":"cc","tampered_extra":1}}"#
+    );
+    let err = decode_json_line::<CanonicalSafetyReceipt>(&receipt_unknown)
+        .expect_err("CanonicalSafetyReceipt deve rejeitar campo desconhecido");
+    assert!(
+        matches!(err, ProtocolError::Json(ref msg) if msg.contains("unknown field")),
+        "esperado ProtocolError::Json(unknown field), obtido {err:?}"
+    );
+
+    let receipt_dup = format!(
+        r#"{{"seq":1,"prev_hash_hex":"{GENESIS_RECEIPT_HASH_HEX}","phase":"pre_dispatch","monotonic_ns":1000,"subject":"intent-1","payload_nonce":1,"applied_torque_nm":0.0,"released_to_wbc":false,"allowed":false,"allowed":true,"safety_state":"NOMINAL","watchdog_stage":"NOMINAL","hardware_estop_active":false,"receipt_digest_hex":"aa","signature_hex":"bb","verifying_key_hex":"cc"}}"#
+    );
+    let err = decode_json_line::<CanonicalSafetyReceipt>(&receipt_dup)
+        .expect_err("CanonicalSafetyReceipt deve rejeitar chave duplicada");
+    assert_eq!(err, ProtocolError::DuplicateJsonKey("allowed".into()));
+
+    // 4. CanonicalSafetyResponse: campo desconhecido, chave duplicada na raiz, escape Unicode e chave duplicada aninhada em ethercat_ring.
+    let err = decode_json_line::<CanonicalSafetyResponse>(
+        r#"{"ok":true,"allowed":true,"code":"OK","safety_state":"NOMINAL","watchdog_level":"HEALTHY","extra_bypass":true}"#,
+    )
+    .expect_err("CanonicalSafetyResponse deve rejeitar campo desconhecido");
+    assert!(
+        matches!(err, ProtocolError::Json(ref msg) if msg.contains("unknown field")),
+        "esperado ProtocolError::Json(unknown field), obtido {err:?}"
+    );
+
+    let err = decode_json_line::<CanonicalSafetyResponse>(
+        r#"{"ok":false,"ok":true,"allowed":true,"code":"OK","safety_state":"NOMINAL","watchdog_level":"HEALTHY"}"#,
+    )
+    .expect_err("CanonicalSafetyResponse deve rejeitar chave duplicada ok");
+    assert_eq!(err, ProtocolError::DuplicateJsonKey("ok".into()));
+
+    let err = decode_json_line::<CanonicalSafetyResponse>(
+        r#"{"ok":false,"\u006fk":true,"allowed":true,"code":"OK","safety_state":"NOMINAL","watchdog_level":"HEALTHY"}"#,
+    )
+    .expect_err("CanonicalSafetyResponse deve rejeitar chave duplicada via escape Unicode");
+    assert_eq!(err, ProtocolError::DuplicateJsonKey("ok".into()));
+
+    let err = decode_json_line::<CanonicalSafetyResponse>(
+        r#"{"ok":true,"allowed":true,"code":"OK","safety_state":"NOMINAL","watchdog_level":"HEALTHY","ethercat_ring":{"topology_state":"CLOSED_RING","upper_dof":18,"lower_dof":15,"cycle_time_us":2000,"cycle_time_us":400}}"#,
+    )
+    .expect_err("CanonicalSafetyResponse deve rejeitar chave duplicada aninhada em ethercat_ring");
+    assert_eq!(err, ProtocolError::DuplicateJsonKey("cycle_time_us".into()));
 }

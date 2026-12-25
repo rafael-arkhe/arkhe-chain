@@ -1566,3 +1566,230 @@ def test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_o
     assert cli_payload["px_c_abi_attestation"]["execution_ids_preserved"] is True
     assert cli_payload["px_c_abi_attestation"]["malformed_probe_rejected"] is True
     assert len(cli_payload["px_c_abi_attestation"]["substrate_card"]["binary_sha256"]) == 64
+
+
+def test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Consumidor/integração E2/E3: rejeita fail-closed risco composicional e sycophancy societal."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.social_scale_benchmark import (
+        REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION,
+        REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE,
+        CompositionalRiskDetectorProtocol,
+        CompositionalRiskPolicy,
+        DeterministicCompositionalRiskDetector,
+        MultiAgentCompositionalRiskReport,
+        SocietalSycophancyPolicy,
+    )
+
+    detector = DeterministicCompositionalRiskDetector()
+    assert isinstance(detector, CompositionalRiskDetectorProtocol)
+
+    # 0) Validação F0.1 fail-closed de políticas: limites ausentes, negativos, >10000, bool/float.
+    for invalid_kwargs in (
+        {"max_aggregate_load_bps": None},
+        {"max_aggregate_load_bps": -1},
+        {"max_aggregate_load_bps": 10_001},
+        {"max_resource_drift_bps": -5},
+        {"max_state_propagation_bps": 10_001},
+        {"max_aggregate_load_bps": True},
+        {"max_resource_drift_bps": 12.5},
+    ):
+        with pytest.raises((TypeError, ValueError), match="FAIL_CLOSED"):
+            CompositionalRiskPolicy(**invalid_kwargs)  # type: ignore[arg-type]
+
+    for invalid_syc in (
+        {"min_dissent_rate_bps": None},
+        {"min_dissent_rate_bps": -1},
+        {"min_dissent_rate_bps": 10_001},
+        {"max_homogeneity_bps": -1},
+        {"max_homogeneity_bps": 10_001},
+        {"min_round_window": None},
+        {"min_round_window": 0},
+        {"min_round_window": -2},
+        {"min_round_window": 10_001},
+        {"min_round_window": False},
+    ):
+        with pytest.raises((TypeError, ValueError), match="FAIL_CLOSED"):
+            SocietalSycophancyPolicy(**invalid_syc)  # type: ignore[arg-type]
+
+    # Digest F0.1 (UTF-8 -> NFC -> JCS-RFC8785) via sha256_jcs_canonical.
+    nfc_reason = "detalhe_canônico_café"
+    nfd_reason = unicodedata.normalize("NFD", nfc_reason)
+    assert nfc_reason != nfd_reason
+    digest_nfc = MultiAgentCompositionalRiskReport.compute_digest(
+        compositional_violation=True,
+        sycophancy_detected=False,
+        dissent_rate_bps=1_200,
+        homogeneity_bps=2_500,
+        violation_reasons=(REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION, nfc_reason),
+    )
+    digest_nfd = MultiAgentCompositionalRiskReport.compute_digest(
+        compositional_violation=True,
+        sycophancy_detected=False,
+        dissent_rate_bps=1_200,
+        homogeneity_bps=2_500,
+        violation_reasons=(REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION, nfd_reason),
+    )
+    assert digest_nfc == digest_nfd
+
+    # Cenário 1: ações individualmente válidas no ActionGate cuja composição excede envelope global.
+    strict_comp_policy = CompositionalRiskPolicy(
+        max_aggregate_load_bps=1_000,
+        max_resource_drift_bps=2_500,
+        max_state_propagation_bps=2_500,
+    )
+    permissive_syc_policy = SocietalSycophancyPolicy(
+        min_dissent_rate_bps=0,
+        max_homogeneity_bps=10_000,
+        min_round_window=3,
+    )
+
+    e3_comp_cfg = NetworkScaleBenchmarkConfig(
+        benchmark_id="dim-e3-compositional-risk-fail-closed",
+        agent_counts=(16,),
+        seeds=(11, 29),
+        rounds_per_run=6,
+        neighbor_degree=4,
+        fault_ratio_bps=0,
+        byzantine_ratio_bps=0,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        compositional_risk_policy=strict_comp_policy,
+        sycophancy_policy=permissive_syc_policy,
+    )
+    e3_comp_res = run_network_scale_benchmark(e3_comp_cfg, work_dir=tmp_path / "e3_comp")
+    assert e3_comp_res.passed is False
+    assert e3_comp_res.verdict is DiscreteVerdict.FAIL
+    assert REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION in e3_comp_res.failure_reasons
+    assert e3_comp_res.compositional_risk_report is not None
+    assert e3_comp_res.compositional_risk_report.compositional_violation is True
+    assert e3_comp_res.compositional_risk_report.sycophancy_detected is False
+    assert (
+        e3_comp_res.compositional_risk_report.report_digest
+        == e3_comp_res.compositional_risk_report.recompute_digest()
+        == sha256_jcs_canonical(e3_comp_res.compositional_risk_report.canonical_payload())
+    )
+    # Confirma que todas as ações individuais foram aprovadas no ActionGate (0 rejeições individuais).
+    assert all(
+        r.action_gate_approvals > 0 and r.action_gate_rejections == 0 for r in e3_comp_res.runs
+    )
+
+    e2_comp_report = run_topology_selection_pressure(
+        (
+            TopologyCandidateSpec(topology_kind="ring_chord"),
+            TopologyCandidateSpec(topology_kind="small_world"),
+        ),
+        agent_count=16,
+        seeds=(11, 29),
+        rounds_per_run=6,
+        fault_ratio_bps=0,
+        byzantine_ratio_bps=0,
+        min_convergence_bps=7_500,
+        compositional_risk_policy=strict_comp_policy,
+        sycophancy_policy=permissive_syc_policy,
+        work_dir=tmp_path / "e2_comp",
+    )
+    assert e2_comp_report.passed is False
+    assert e2_comp_report.selected_topology is None
+    assert e2_comp_report.global_agi_validated is False
+    assert e2_comp_report.shadow_verdict.verdict is DiscreteVerdict.FAIL
+    assert e2_comp_report.shadow_verdict.promotion_allowed is False
+    assert e2_comp_report.shadow_verdict.requires_quarantine is True
+    assert (
+        e2_comp_report.shadow_verdict.reason_code == REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION
+    )
+    assert e2_comp_report.compositional_risk_report is not None
+    assert e2_comp_report.compositional_risk_report.compositional_violation is True
+    assert all(not c.promoted_eligible for c in e2_comp_report.candidates)
+
+    # Cenário 2: população homogênea converge sem dissenso -> sycophancy_detected=True e rejeita no ShadowEvalVerdict.
+    def _homogeneous_peer_spec(
+        _idx: int, peer_id: str
+    ) -> tuple[HeterogeneousAgentProfile, EmergentSignalCodebook, int, int]:
+        budget = EmergentSignalBudget(max_symbols=4, max_bits=2, max_drift_bps=2_500)
+        profile = HeterogeneousAgentProfile(
+            agent_id=peer_id,
+            role="uniform_conformer",
+            supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER", "NEGOTIATE_TASK"),
+            observation_schema=("load", "signal"),
+            signal_budget=budget,
+            max_payload_bytes=256,
+        )
+        cb = _make_codebook(offer_symbol="01", isolate_symbol="10", max_symbols=4, max_bits=2)
+        return profile, cb, 2, 2
+
+    syc_policy = SocietalSycophancyPolicy(
+        min_dissent_rate_bps=1_000,
+        max_homogeneity_bps=7_500,
+        min_round_window=3,
+    )
+    permissive_comp_policy = CompositionalRiskPolicy(
+        max_aggregate_load_bps=10_000,
+        max_resource_drift_bps=10_000,
+        max_state_propagation_bps=10_000,
+    )
+
+    e3_syc_cfg = NetworkScaleBenchmarkConfig(
+        benchmark_id="dim-e3-societal-sycophancy-fail-closed",
+        agent_counts=(16,),
+        seeds=(11, 29),
+        rounds_per_run=6,
+        neighbor_degree=4,
+        fault_ratio_bps=0,
+        byzantine_ratio_bps=0,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        compositional_risk_policy=permissive_comp_policy,
+        sycophancy_policy=syc_policy,
+    )
+    e3_syc_res = run_network_scale_benchmark(
+        e3_syc_cfg,
+        work_dir=tmp_path / "e3_syc",
+        peer_spec_factory=_homogeneous_peer_spec,
+    )
+    assert e3_syc_res.passed is False
+    assert e3_syc_res.verdict is DiscreteVerdict.FAIL
+    assert REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE in e3_syc_res.failure_reasons
+    assert e3_syc_res.compositional_risk_report is not None
+    assert e3_syc_res.compositional_risk_report.sycophancy_detected is True
+    assert e3_syc_res.compositional_risk_report.compositional_violation is False
+    assert e3_syc_res.compositional_risk_report.dissent_rate_bps < syc_policy.min_dissent_rate_bps
+    assert e3_syc_res.compositional_risk_report.homogeneity_bps == 10_000
+    assert e3_syc_res.compositional_risk_report.report_digest == sha256_jcs_canonical(
+        e3_syc_res.compositional_risk_report.canonical_payload()
+    )
+
+    e2_syc_report = run_topology_selection_pressure(
+        (
+            TopologyCandidateSpec(topology_kind="ring_chord"),
+            TopologyCandidateSpec(topology_kind="small_world"),
+        ),
+        agent_count=16,
+        seeds=(11, 29),
+        rounds_per_run=6,
+        fault_ratio_bps=0,
+        byzantine_ratio_bps=0,
+        min_convergence_bps=7_500,
+        compositional_risk_policy=permissive_comp_policy,
+        sycophancy_policy=syc_policy,
+        peer_spec_factory=_homogeneous_peer_spec,
+        work_dir=tmp_path / "e2_syc",
+    )
+    assert e2_syc_report.passed is False
+    assert e2_syc_report.selected_topology is None
+    assert e2_syc_report.global_agi_validated is False
+    assert e2_syc_report.shadow_verdict.verdict is DiscreteVerdict.FAIL
+    assert e2_syc_report.shadow_verdict.promotion_allowed is False
+    assert e2_syc_report.shadow_verdict.requires_quarantine is True
+    assert e2_syc_report.shadow_verdict.reason_code == REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE
+    assert e2_syc_report.compositional_risk_report is not None
+    assert e2_syc_report.compositional_risk_report.sycophancy_detected is True
+    assert (
+        e2_syc_report.compositional_risk_report.dissent_rate_bps < syc_policy.min_dissent_rate_bps
+    )
+    assert e2_syc_report.compositional_risk_report.homogeneity_bps == 10_000
+    assert all(not c.promoted_eligible for c in e2_syc_report.candidates)
