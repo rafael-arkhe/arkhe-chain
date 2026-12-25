@@ -51,6 +51,7 @@ class ExpressivityClass(str, Enum):
     """Classes teóricas canônicas de expressividade arquitetural (`ARCH-G1`)."""
 
     TC0 = "TC0"
+    TC0_SSM_LINEAR = "TC0_SSM_LINEAR"
     NC1 = "NC1"
     HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
 
@@ -70,6 +71,12 @@ class NegativeBenchmarkVerdict(str, Enum):
 
 
 ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(item.value for item in ExpressivityClass)
+SUB_NC1_TC0_CLASSES: frozenset[str] = frozenset(
+    {
+        ExpressivityClass.TC0.value,
+        ExpressivityClass.TC0_SSM_LINEAR.value,
+    }
+)
 ALLOWED_PERMUTATION_VERDICTS: frozenset[str] = frozenset(item.value for item in PermutationVerdict)
 ALLOWED_NEGATIVE_VERDICTS: frozenset[str] = frozenset(
     item.value for item in NegativeBenchmarkVerdict
@@ -1027,6 +1034,7 @@ __all__ = [
     "PermutationVerdict",
     "ROOT",
     "SHA256_HEX_RE",
+    "SUB_NC1_TC0_CLASSES",
     "audit_l2_manifest_dict",
     "audit_l2_manifest_file",
     "compose_permutations",

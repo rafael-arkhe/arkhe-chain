@@ -171,6 +171,49 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
         assert rep.permutation_result is not None
         self.assertEqual(rep.permutation_result.verdict, l2a.PermutationVerdict.OUT_OF_CLASS)
 
+    def test_l2_manifest_audit_accepts_tc0_ssm_linear_out_of_class_and_blocks_s5_claim(
+        self,
+    ) -> None:
+        honest_ssm = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.TC0_SSM_LINEAR.value,
+            claims_solves=False,
+            verdict=l2a.PermutationVerdict.OUT_OF_CLASS.value,
+            claimed_accuracy=0.0,
+            correct_cases=False,
+            negative_benchmarks=[
+                {
+                    "benchmark_id": "s5-permutation-composition-ssm-len2",
+                    "task_family": "permutation_composition_s5",
+                    "expected_failure_mode": (
+                        "TC0_SSM_LINEAR (SSM/Mamba linear) não resolve composição em S5 (NC1-completo)"
+                    ),
+                    "measured_accuracy": 0.0,
+                    "max_claimed_accuracy": 0.1,
+                    "verdict": l2a.NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                }
+            ],
+        )
+        rep_ok = l2a.audit_l2_manifest_dict(honest_ssm, source="tc0-ssm-linear-honest.json")
+        self.assertTrue(rep_ok.passed, msg=rep_ok.violations)
+        assert rep_ok.permutation_result is not None
+        self.assertEqual(rep_ok.permutation_result.verdict, l2a.PermutationVerdict.OUT_OF_CLASS)
+
+        ssm_claim = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.TC0_SSM_LINEAR.value,
+            claims_solves=True,
+            verdict=l2a.PermutationVerdict.IN_CLASS.value,
+            correct_cases=True,
+        )
+        rep_bad = l2a.audit_l2_manifest_dict(ssm_claim, source="tc0-ssm-linear-claim.json")
+        self.assertFalse(rep_bad.passed)
+        self.assertTrue(
+            any(
+                v.code == l2a.ERR_TC0_PERMUTATION_CLAIM
+                and v.verdict == l2a.PermutationVerdict.OUT_OF_CLASS.value
+                for v in rep_bad.violations
+            )
+        )
+
     def test_rejects_nc1_failing_permutation_benchmark_with_out_of_class(self) -> None:
         failing_nc1 = _make_manifest(
             expressivity_class=l2a.ExpressivityClass.NC1.value,
