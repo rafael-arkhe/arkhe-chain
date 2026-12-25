@@ -3753,14 +3753,14 @@ test('WCAG 2.2 SC 4.1.2 / ARIA 1.2: zero <div>/<span> com aria-label/aria-labell
     'app/login/login-form.tsx deve marcar ícone decorativo ArrowRight com aria-hidden="true"',
   );
 
-  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  const securityPanelSrc = readFileSync(join(root, 'components/account-security-panel.tsx'), 'utf8');
   assert.ok(
-    credenciaisSrc.includes('<ShieldCheck size={13} aria-hidden="true" />'),
-    'app/credenciais/page.tsx deve marcar ícone decorativo ShieldCheck (status 2FA) com aria-hidden="true"',
+    securityPanelSrc.includes('<ShieldCheck size={13} aria-hidden="true" />'),
+    'components/account-security-panel.tsx deve marcar ícone decorativo ShieldCheck (status 2FA) com aria-hidden="true"',
   );
   assert.ok(
-    credenciaisSrc.includes('<ShieldCheck size={16} aria-hidden="true" />'),
-    'app/credenciais/page.tsx deve marcar ícone decorativo ShieldCheck (botão Configurar 2FA) com aria-hidden="true"',
+    securityPanelSrc.includes('<ShieldCheck size={16} aria-hidden="true" />'),
+    'components/account-security-panel.tsx deve marcar ícone decorativo ShieldCheck (botão Configurar 2FA) com aria-hidden="true"',
   );
 });
 
@@ -3788,39 +3788,167 @@ test('WCAG 2.2 SC 1.4.10: fluxo 2FA (TOTP) em /credenciais quebra URI otpauth://
   );
 
   const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  const securityPanelSrc = readFileSync(join(root, 'components/account-security-panel.tsx'), 'utf8');
   assert.equal(
     /className="(?:stack|row)"/.test(credenciaisSrc),
     false,
     'app/credenciais/page.tsx não deve usar classes órfãs .stack ou .row sem definição CSS',
   );
   assert.equal(
-    credenciaisSrc.includes('<code>{totpSetup.secret}</code>'),
+    /className="(?:stack|row)"/.test(securityPanelSrc),
     false,
-    'app/credenciais/page.tsx não deve renderizar <code>{totpSetup.secret}</code> sem classe de reflow .totp-secret-code',
+    'components/account-security-panel.tsx não deve usar classes órfãs .stack ou .row sem definição CSS',
   );
   assert.equal(
-    credenciaisSrc.includes('<code>{totpSetup.otpauthUri}</code>'),
+    securityPanelSrc.includes('<code>{totpSetup.secret}</code>'),
     false,
-    'app/credenciais/page.tsx não deve renderizar <code>{totpSetup.otpauthUri}</code> sem classe de reflow .totp-secret-code',
+    'components/account-security-panel.tsx não deve renderizar <code>{totpSetup.secret}</code> sem classe de reflow .totp-secret-code',
+  );
+  assert.equal(
+    securityPanelSrc.includes('<code>{totpSetup.otpauthUri}</code>'),
+    false,
+    'components/account-security-panel.tsx não deve renderizar <code>{totpSetup.otpauthUri}</code> sem classe de reflow .totp-secret-code',
   );
   assert.ok(
-    credenciaisSrc.includes('<code className="totp-secret-code">{totpSetup.secret}</code>'),
-    'app/credenciais/page.tsx deve aplicar .totp-secret-code ao segredo Base32',
+    securityPanelSrc.includes('<code className="totp-secret-code">{totpSetup.secret}</code>'),
+    'components/account-security-panel.tsx deve aplicar .totp-secret-code ao segredo Base32',
   );
   assert.ok(
-    credenciaisSrc.includes('<code className="totp-secret-code">{totpSetup.otpauthUri}</code>'),
-    'app/credenciais/page.tsx deve aplicar .totp-secret-code à URI otpauth://',
+    securityPanelSrc.includes('<code className="totp-secret-code">{totpSetup.otpauthUri}</code>'),
+    'components/account-security-panel.tsx deve aplicar .totp-secret-code à URI otpauth://',
   );
   assert.ok(
-    credenciaisSrc.includes('className="totp-code-row"'),
-    'app/credenciais/page.tsx deve usar .totp-code-row para segredo Base32 e URI otpauth://',
+    securityPanelSrc.includes('className="totp-code-row"'),
+    'components/account-security-panel.tsx deve usar .totp-code-row para segredo Base32 e URI otpauth://',
   );
   assert.ok(
-    credenciaisSrc.includes('className="totp-actions-row"'),
-    'app/credenciais/page.tsx deve usar .totp-actions-row para os botões de confirmação/cancelamento do 2FA',
+    securityPanelSrc.includes('className="totp-actions-row"'),
+    'components/account-security-panel.tsx deve usar .totp-actions-row para os botões de confirmação/cancelamento do 2FA',
   );
   assert.ok(
-    credenciaisSrc.includes('className="totp-stack"'),
-    'app/credenciais/page.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
+    securityPanelSrc.includes('className="totp-stack"'),
+    'components/account-security-panel.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
+  );
+});
+
+test('test_account_security_panel_fail_closed_totp_status_and_alerts_retry', () => {
+  const panelPath = join(root, 'components/account-security-panel.tsx');
+  assert.equal(
+    existsSync(panelPath),
+    true,
+    'apps/arkhe-intra/components/account-security-panel.tsx deve existir como componente isolado',
+  );
+
+  const panelSrc = readFileSync(panelPath, 'utf8');
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+
+  // 1. Contrato de interface e resolução fail-closed do selo 2FA
+  assert.match(
+    panelSrc,
+    /export\s+interface\s+AccountSecurityPanelProps\b/,
+    'AccountSecurityPanel deve exportar a interface AccountSecurityPanelProps',
+  );
+  const fnMatch = panelSrc.match(
+    /export\s+function\s+resolveTotpBadgeState\s*\(\s*query:\s*TotpQueryStateSnapshot\s*\)\s*:\s*TotpBadgeState\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(
+    fnMatch,
+    'components/account-security-panel.tsx deve exportar resolveTotpBadgeState(query: TotpQueryStateSnapshot): TotpBadgeState',
+  );
+
+  const resolveTotpBadgeState = new Function('query', fnMatch[1]);
+
+  const loadingState = resolveTotpBadgeState({ isPending: true, isError: false, data: undefined });
+  assert.equal(loadingState.status, 'loading');
+  assert.notEqual(loadingState.label, '2FA inativo', 'estado pendente nunca pode renderizar 2FA inativo');
+  assert.notEqual(loadingState.label, '2FA ativo', 'estado pendente nunca pode renderizar 2FA ativo');
+
+  const errorState = resolveTotpBadgeState({ isPending: false, isError: true, data: undefined });
+  assert.equal(errorState.status, 'error');
+  assert.notEqual(errorState.label, '2FA inativo', 'erro em totpStatus nunca pode degradar para 2FA inativo');
+  assert.notEqual(errorState.label, '2FA ativo', 'erro em totpStatus nunca pode declarar 2FA ativo');
+
+  const missingDataState = resolveTotpBadgeState({ isPending: false, isError: false, data: null });
+  assert.equal(missingDataState.status, 'error', 'ausência de dados em totpStatus deve falhar fechado');
+  assert.notEqual(missingDataState.label, '2FA inativo');
+
+  const enabledState = resolveTotpBadgeState({ isPending: false, isError: false, data: { enabled: true } });
+  assert.equal(enabledState.status, 'enabled');
+  assert.equal(enabledState.label, '2FA ativo');
+
+  const disabledState = resolveTotpBadgeState({ isPending: false, isError: false, data: { enabled: false } });
+  assert.equal(disabledState.status, 'disabled');
+  assert.equal(disabledState.label, '2FA inativo');
+
+  // 2. QueryPanelState fail-closed para totpStatus e retry inline para securityAlerts
+  assert.equal(
+    panelSrc.includes("totpStatus.data?.enabled ? '2FA ativo' : '2FA inativo'"),
+    false,
+    'AccountSecurityPanel não pode usar ternário fail-open totpStatus.data?.enabled para o selo de 2FA',
+  );
+  assert.equal(
+    panelSrc.includes('<Notice error>{securityAlerts.error.message}</Notice>'),
+    false,
+    'AccountSecurityPanel não pode renderizar Notice de erro órfão sem QueryPanelState para securityAlerts',
+  );
+  assert.match(
+    panelSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{totpStatus\.isPending\}[\s\S]*?isError=\{Boolean\(totpStatus\.error\)\s*\|\|\s*!totpStatus\.data\}[\s\S]*?error=\{totpStatus\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+totpStatus\.refetch\(\)\}[\s\S]*?retryDisabled=\{totpStatus\.isFetching\}/,
+    'AccountSecurityPanel deve envolver o controle 2FA em QueryPanelState fail-closed com retry inline em totpStatus.refetch()',
+  );
+  assert.match(
+    panelSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{securityAlerts\.isPending\}[\s\S]*?isError=\{Boolean\(securityAlerts\.error\)\}[\s\S]*?error=\{securityAlerts\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+securityAlerts\.refetch\(\)\}[\s\S]*?retryDisabled=\{securityAlerts\.isFetching\}/,
+    'AccountSecurityPanel deve envolver alertas de segurança em QueryPanelState com retry inline em securityAlerts.refetch()',
+  );
+
+  // 3. CopyButton repassa onCopyError para setSecurityError em segredo Base32 e URI otpauth://
+  assert.match(
+    panelSrc,
+    /<CopyButton[\s\S]*?value=\{totpSetup\.secret\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
+    'CopyButton do segredo Base32 deve encaminhar onCopyError para setSecurityError',
+  );
+  assert.match(
+    panelSrc,
+    /<CopyButton[\s\S]*?value=\{totpSetup\.otpauthUri\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
+    'CopyButton da URI otpauth:// deve encaminhar onCopyError para setSecurityError',
+  );
+  assert.equal(
+    panelSrc.includes('as Error).message'),
+    false,
+    'AccountSecurityPanel não deve usar cast inseguro as Error).message',
+  );
+  assert.match(
+    panelSrc,
+    /\bformatUiError\s*\(/,
+    'AccountSecurityPanel deve usar formatUiError(...) nos handlers de erro',
+  );
+
+  // 4. Integração no consumidor /credenciais e remoção do bloco monolítico
+  assert.ok(
+    credenciaisSrc.includes("from '@/components/account-security-panel'"),
+    'app/credenciais/page.tsx deve importar AccountSecurityPanel',
+  );
+  assert.ok(
+    credenciaisSrc.includes('<AccountSecurityPanel'),
+    'app/credenciais/page.tsx deve montar <AccountSecurityPanel />',
+  );
+  for (const legacySymbol of [
+    'const totpStatus = useQuery',
+    'const securityAlerts = useQuery',
+    'startTotpSetup',
+    'handleDisableTotp',
+    'ALERT_KIND_LABELS',
+    'security-2fa-heading',
+  ]) {
+    assert.equal(
+      credenciaisSrc.includes(legacySymbol),
+      false,
+      `app/credenciais/page.tsx não deve reter o símbolo monolítico extraído (${legacySymbol})`,
+    );
+  }
+  assert.ok(
+    credenciaisSrc.split('\n').length < 1000,
+    'extração de AccountSecurityPanel deve reduzir app/credenciais/page.tsx abaixo de 1000 linhas',
   );
 });
