@@ -32,7 +32,6 @@ from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
-NON_SHADOW_REQUIRED_PHI_C_VERDICT = "Pass"
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
@@ -64,18 +63,20 @@ def _require_transition_binding_digest(value: Any, field_name: str, *, token_id:
     return value
 
 
-def _require_phi_c_pass_verdict(value: Any, *, token_id: str) -> str:
-    """Valida fail-closed o veredito constitucional discreto `PhiCBoundaryVerdict.PASS` (`'Pass'`)."""
+EXPECTED_PHI_C_VERDICT_PASS = "Pass"
+
+
+def _require_phi_c_verdict_pass(value: Any, *, token_id: str) -> str:
+    """Valida fail-closed o veredito discreto `PhiCBoundaryVerdict.PASS` (`Pass`) em token não-shadow."""
     if value is None:
         raise AuthorityTokenError(
             f"authority_token_missing_transition_binding: phi_c_verdict ausente em "
             f"token não-shadow '{token_id}'."
         )
-    if not isinstance(value, str) or value != NON_SHADOW_REQUIRED_PHI_C_VERDICT:
+    if not isinstance(value, str) or value != EXPECTED_PHI_C_VERDICT_PASS:
         raise AuthorityTokenError(
             f"authority_token_invalid_transition_binding: phi_c_verdict deve ser "
-            f"'{NON_SHADOW_REQUIRED_PHI_C_VERDICT}' em token não-shadow '{token_id}', "
-            f"recebido {value!r}."
+            f"'{EXPECTED_PHI_C_VERDICT_PASS}' em token não-shadow '{token_id}', obtido {value!r}."
         )
     return value
 
@@ -592,7 +593,6 @@ class AuthorityToken:
                 AgiToAsiTransitionError,
                 AgiToAsiTransitionGate,
                 AutonomyStage,
-                PhiCBoundaryVerdict,
             )
 
             try:
@@ -710,11 +710,13 @@ class AuthorityToken:
                     "constitution_sha256",
                     token_id=token_id,
                 )
-                raw_phi_c_verdict = transition_decision.phi_c_verdict
-                phi_c_verdict = _require_phi_c_pass_verdict(
-                    raw_phi_c_verdict.value
-                    if isinstance(raw_phi_c_verdict, PhiCBoundaryVerdict)
-                    else raw_phi_c_verdict,
+                raw_phi_c_verdict = (
+                    transition_decision.phi_c_verdict.value
+                    if isinstance(transition_decision.phi_c_verdict, Enum)
+                    else transition_decision.phi_c_verdict
+                )
+                phi_c_verdict = _require_phi_c_verdict_pass(
+                    raw_phi_c_verdict,
                     token_id=token_id,
                 )
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
@@ -886,7 +888,7 @@ class AuthorityToken:
                 "constitution_sha256",
                 token_id=self.token_id,
             )
-            _require_phi_c_pass_verdict(
+            _require_phi_c_verdict_pass(
                 self.phi_c_verdict,
                 token_id=self.token_id,
             )
