@@ -29,6 +29,10 @@ import {
   runScreen,
   unimplementedLayers,
 } from '@/lib/bench.mjs';
+import {
+  formatPemLoadError,
+  resolveDevelopmentViewState,
+} from '@/lib/development-view-state.mjs';
 
 type NativeChallenge = {
   signing_payload_hex: string;
@@ -75,7 +79,7 @@ function DevelopmentWorkbench() {
   const urlLayer = searchParams.get('layer') || '';
 
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
-  const owner = user.data?.role === 'owner';
+  const owner = !user.isPending && !user.error && user.data?.role === 'owner';
   const overview = useQuery({
     queryKey: ['development'],
     queryFn: () => api<Overview>('development'),
@@ -152,8 +156,8 @@ function DevelopmentWorkbench() {
         .includes(catalogFilter.toLocaleLowerCase('pt-BR')),
   );
 
-  const selectedSummary = runs.find(row => row.id === effectiveSelected) ?? null;
-  const activeRun = detail.data ?? selectedSummary;
+  const viewState = resolveDevelopmentViewState({ user, overview, detail, effectiveSelected });
+  const activeRun = viewState.useDetailData ? (detail.data ?? null) : null;
   const activeRunTau = activeRun
     ? resolveRunTau(activeRun, Boolean(overview.data?.policy.sandboxConfigured))
     : null;
@@ -183,9 +187,9 @@ function DevelopmentWorkbench() {
       const pem = await readValidatedPemFile(event.target.files?.[0]);
       onLoaded(pem);
       setError('');
-    } catch {
+    } catch (caughtError) {
       onLoaded('');
-      setError('Selecione uma chave PEM de até 2 KiB.');
+      setError(formatPemLoadError(caughtError));
     } finally {
       event.target.value = '';
     }
@@ -223,7 +227,20 @@ function DevelopmentWorkbench() {
         executados. As alterações não são aplicadas ao aplicativo em execução.
       </Notice>
       {error && <Notice error>{error}</Notice>}
-      {!owner ? (
+      {viewState.kind === 'loading-session' ? (
+        <div className="query-panel-loading" data-loading-state="loading" aria-busy="true">
+          <LoadingCards />
+        </div>
+      ) : viewState.kind === 'session-error' ? (
+        <QueryPanelState
+          isPending={false}
+          isError
+          error={user.error}
+          errorMessage="Não foi possível verificar a sessão de governança."
+          onRetry={() => void user.refetch()}
+          retryDisabled={user.isFetching}
+        />
+      ) : viewState.kind === 'forbidden' ? (
         <Notice>Esta bancada exige uma credencial de governança.</Notice>
       ) : (
         <QueryPanelState
@@ -383,8 +400,17 @@ function DevelopmentWorkbench() {
           >
             <div className="development-workbench-grid">
               <div className="development-proposal-col">
-                {activeRun ? (
-                  <>
+                {effectiveSelected ? (
+                  <QueryPanelState
+                    isPending={viewState.isDetailPending}
+                    isError={viewState.isDetailError}
+                    error={detail.error}
+                    errorMessage="Não foi possível carregar os detalhes da execução selecionada."
+                    onRetry={() => void detail.refetch()}
+                    retryDisabled={detail.isFetching}
+                  >
+                    {activeRun ? (
+                      <>
                     <div className="development-proposal-head">
                       <h2>
                         {activeRun.moduleId} · {labels[activeRun.state] || activeRun.state}{' '}
@@ -504,7 +530,9 @@ function DevelopmentWorkbench() {
                         Exportar evidências
                       </a>
                     </div>
-                  </>
+                      </>
+                    ) : null}
+                  </QueryPanelState>
                 ) : (
                   <div className="development-empty-run">
                     <h2>Nenhuma execução selecionada</h2>
