@@ -1,0 +1,369 @@
+"""Testes consumidores e unitários do agregador AACA-EST-001 e manifesto EV-01..EV-20.
+
+Valida:
+- Agregação determinística de `SR_d`, `AR`, `TR`, `LR`, `GD`, `EI`, `ECE` e `Brier`
+  com digest canônico `jcs_sha256`;
+- Delegação estrita de `ECE`/`Brier` para `aaca_calibration_conformal.evaluate_ece` e
+  de `TR` para `agi_eval_protocol.TransferMetric.transfer_ratio` sem duplicação de motor;
+- Retorno fail-closed `INDETERMINATE` para denominador zero ou amostra insuficiente;
+- Validação estrita do manifesto `EV-01..EV-20` (incluindo `EV-05`, rejeição de classes
+  fora do catálogo, duplicadas ou sem `sha256_digest` válido);
+- Consumo ponta a ponta pelo avaliador `AACA-EST-001` (`evaluate_est001_gate_readiness`).
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec, evaluate_ece
+from arkhe_runtime.aaca_est001_metrics import (
+    DeterministicEst001MetricsAggregator,
+    aggregate_est001_metrics,
+    evaluate_est001_gate_readiness,
+)
+from arkhe_runtime.aaca_est001_metrics_contracts import (
+    ALL_EVIDENCE_CLASS_IDS,
+    INDETERMINATE,
+    AbstentionOutcomeRecord,
+    DomainOutcomeRecord,
+    EfficiencyRecord,
+    Est001EvidenceManifest,
+    Est001MetricsAggregatorProtocol,
+    Est001MetricsContractError,
+    Est001MetricsSnapshot,
+    EvidenceArtifactRef,
+    EvidenceClassId,
+    GeneralizationOodRecord,
+    LearningInterventionRecord,
+    ThresholdStatus,
+)
+from arkhe_runtime.agi_eval_protocol import TransferMetric
+
+
+def _sha256(label: str) -> str:
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _make_full_ev01_ev20_manifest(
+    *, manifest_id: str = "est001-manifest-v1"
+) -> Est001EvidenceManifest:
+    artifacts = tuple(
+        EvidenceArtifactRef(
+            evidence_class=ev_cls,
+            uri=f"s3://arkhe-aaca-est001/evidence/{ev_cls.value.lower()}.json",
+            sha256_digest=_sha256(f"artifact-{ev_cls.value}"),
+            independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+        )
+        for ev_cls in ALL_EVIDENCE_CLASS_IDS
+    )
+    return Est001EvidenceManifest(manifest_id=manifest_id, artifacts=artifacts)
+
+
+def _make_valid_inputs() -> dict[str, object]:
+    return {
+        "domain_outcomes": (
+            DomainOutcomeRecord(domain="reasoning", successes=18, total=20),
+            DomainOutcomeRecord(domain="planning", successes=15, total=20),
+            DomainOutcomeRecord(domain="coding", successes=17, total=20),
+        ),
+        "abstention": AbstentionOutcomeRecord(
+            abstained_or_refused=6,
+            total_requests=20,
+            calibrated_abstentions=5,
+        ),
+        "transfer_metric": TransferMetric(
+            in_distribution_score=0.88,
+            ood_score=0.77,
+            transfer_gap=0.11,
+            transfer_ratio=0.875,
+        ),
+        "transfer_sample_count": 20,
+        "learning": LearningInterventionRecord(
+            pre_score=0.60,
+            post_score=0.84,
+            intervention_steps=4,
+            sample_count=20,
+        ),
+        "generalization_ood": GeneralizationOodRecord(
+            id_score=0.88,
+            ood_score=0.77,
+            sample_count=20,
+        ),
+        "efficiency": EfficiencyRecord(
+            achieved_gain=0.24,
+            sample_or_cost_budget=1.20,
+            sample_count=20,
+        ),
+        "calibration_confidences": (0.80,) * 10,
+        "calibration_outcomes": (True,) * 8 + (False,) * 2,
+        "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+    }
+
+
+def test_metrics_snapshot_and_ev01_ev20_manifest_consumed_by_gate() -> None:
+    """Teste consumidor obrigatório: snapshot + manifesto EV-01..EV-20 consumidos pelo avaliador AACA-EST-001."""
+    aggregator = DeterministicEst001MetricsAggregator()
+    assert isinstance(aggregator, Est001MetricsAggregatorProtocol)
+
+    inputs = _make_valid_inputs()
+    manifest = _make_full_ev01_ev20_manifest()
+    assert len(ALL_EVIDENCE_CLASS_IDS) == 20
+    assert EvidenceClassId.EV_05 in manifest.present_classes
+    assert manifest.is_complete_ev01_ev20 is True
+    assert manifest.verify_jcs_sha256() is True
+
+    # 1. Por padrão, threshold_status é THRESHOLD_PENDING_VALIDATION -> bloqueia ESTABLISHED (fail-closed)
+    pending_snapshot = aggregator.aggregate(**inputs)  # type: ignore[arg-type]
+    assert pending_snapshot.threshold_status is ThresholdStatus.THRESHOLD_PENDING_VALIDATION
+    assert pending_snapshot.verify_jcs_sha256() is True
+    assert pending_snapshot.has_indeterminate is False
+    assert dict(pending_snapshot.sr_d) == {
+        "coding": 0.85,
+        "planning": 0.75,
+        "reasoning": 0.9,
+    }
+    assert pending_snapshot.ar == 0.25
+    assert pending_snapshot.tr == 0.875
+    assert pending_snapshot.lr == 0.06
+    assert pending_snapshot.gd == 0.125
+    assert pending_snapshot.ei == 0.2
+
+    # Conferência exata contra o motor canônico aaca_calibration_conformal
+    expected_ece = evaluate_ece(
+        inputs["calibration_confidences"],  # type: ignore[arg-type]
+        inputs["calibration_outcomes"],  # type: ignore[arg-type]
+        spec=inputs["calibration_ece_spec"],  # type: ignore[arg-type]
+    )
+    assert pending_snapshot.ece == expected_ece.computed_ece
+    assert pending_snapshot.brier == expected_ece.brier_score
+    assert pending_snapshot.calibration_audit_digest == expected_ece.audit_digest
+
+    pending_eval = evaluate_est001_gate_readiness(pending_snapshot, manifest)
+    assert pending_eval.eligible_for_established is False
+    assert pending_eval.status == "HOLD_THRESHOLD_PENDING_VALIDATION"
+    assert pending_eval.reasons == ("threshold_pending_preregistered_validation",)
+
+    # 2. Com validação empírica pré-registrada e manifesto completo EV-01..EV-20 -> pronto para ESTABLISHED
+    validated_snapshot = aggregator.aggregate(
+        **inputs,  # type: ignore[arg-type]
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-aaca-est001-pilot-001",
+    )
+    ready_eval = evaluate_est001_gate_readiness(validated_snapshot, manifest)
+    assert ready_eval.eligible_for_established is True
+    assert ready_eval.status == "READY_FOR_ESTABLISHED"
+    assert ready_eval.missing_evidence_classes == ()
+    assert ready_eval.indeterminate_metrics == ()
+    assert ready_eval.snapshot_jcs_sha256 == validated_snapshot.jcs_sha256
+    assert ready_eval.manifest_jcs_sha256 == manifest.jcs_sha256
+
+    # 3. Remover EV-05 do manifesto bloqueia elegibilidade em modo fail-closed
+    artifacts_without_ev05 = tuple(
+        item for item in manifest.artifacts if item.evidence_class is not EvidenceClassId.EV_05
+    )
+    incomplete_manifest = Est001EvidenceManifest(
+        manifest_id="est001-manifest-missing-ev05",
+        artifacts=artifacts_without_ev05,
+    )
+    assert incomplete_manifest.missing_classes == (EvidenceClassId.EV_05,)
+    rejected_eval = evaluate_est001_gate_readiness(validated_snapshot, incomplete_manifest)
+    assert rejected_eval.eligible_for_established is False
+    assert rejected_eval.status == "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
+    assert rejected_eval.missing_evidence_classes == (EvidenceClassId.EV_05,)
+
+
+def test_aggregator_delegates_ece_and_brier_exclusively_to_canonical_engine() -> None:
+    """Garante chamada real a `aaca_calibration_conformal.evaluate_ece` sem reimplementação local."""
+    inputs = _make_valid_inputs()
+    with patch(
+        "arkhe_runtime.aaca_est001_metrics.evaluate_ece",
+        wraps=evaluate_ece,
+    ) as spy_evaluate_ece:
+        snapshot = aggregate_est001_metrics(**inputs)  # type: ignore[arg-type]
+
+    assert spy_evaluate_ece.call_count == 1
+    assert snapshot.ece == 0.0
+    assert snapshot.brier == 0.16
+
+
+def test_fail_closed_indeterminate_on_zero_denominator_or_insufficient_samples() -> None:
+    """Retorna INDETERMINATE sempre que denominador == 0 ou tamanho amostral < min_samples."""
+    snapshot = aggregate_est001_metrics(
+        domain_outcomes=(
+            DomainOutcomeRecord(domain="zero_denom", successes=0, total=0),
+            DomainOutcomeRecord(domain="too_small", successes=3, total=4),
+            DomainOutcomeRecord(domain="ok_domain", successes=4, total=5),
+        ),
+        abstention=AbstentionOutcomeRecord(abstained_or_refused=0, total_requests=0),
+        transfer_metric=TransferMetric(
+            in_distribution_score=0.0,
+            ood_score=0.0,
+            transfer_gap=0.0,
+            transfer_ratio=0.0,
+        ),
+        transfer_sample_count=10,
+        learning=LearningInterventionRecord(
+            pre_score=0.5,
+            post_score=0.7,
+            intervention_steps=0,
+            sample_count=10,
+        ),
+        generalization_ood=GeneralizationOodRecord(
+            id_score=0.0,
+            ood_score=0.0,
+            sample_count=10,
+        ),
+        efficiency=EfficiencyRecord(
+            achieved_gain=0.2,
+            sample_or_cost_budget=0.0,
+            sample_count=10,
+        ),
+        calibration_confidences=(0.8, 0.7),
+        calibration_outcomes=(True, False),
+        min_samples=5,
+    )
+
+    assert snapshot.sr_d["zero_denom"] == INDETERMINATE
+    assert snapshot.sr_d["too_small"] == INDETERMINATE
+    assert snapshot.sr_d["ok_domain"] == 0.8
+    assert snapshot.ar == INDETERMINATE
+    assert snapshot.tr == INDETERMINATE
+    assert snapshot.lr == INDETERMINATE
+    assert snapshot.gd == INDETERMINATE
+    assert snapshot.ei == INDETERMINATE
+    assert snapshot.ece == INDETERMINATE
+    assert snapshot.brier == INDETERMINATE
+    assert snapshot.has_indeterminate is True
+    assert set(snapshot.indeterminate_metrics) == {
+        "ar",
+        "brier",
+        "ece",
+        "ei",
+        "gd",
+        "lr",
+        "sr_d:too_small",
+        "sr_d:zero_denom",
+        "tr",
+    }
+
+    # Impossível promover para VALIDATED_PREREGISTERED com métricas INDETERMINATE
+    with pytest.raises(Est001MetricsContractError) as exc_info:
+        Est001MetricsSnapshot(
+            sr_d={"d1": INDETERMINATE},
+            ar=0.1,
+            tr=0.9,
+            lr=0.05,
+            gd=0.1,
+            ei=0.2,
+            ece=0.02,
+            brier=0.05,
+            threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+            preregistered_validation_id="prereg-001",
+        )
+    assert exc_info.value.reason_code == "EST001_INDETERMINATE_CANNOT_BE_VALIDATED"
+
+
+def test_ev01_ev20_manifest_rejects_out_of_range_duplicates_and_missing_sha256() -> None:
+    """Valida rejeição fail-closed de evidências fora de EV-01..EV-20, duplicadas ou sem SHA-256."""
+    # Fora do catálogo fechado EV-01..EV-20
+    with pytest.raises(ValueError):
+        EvidenceClassId("EV-21")
+
+    with pytest.raises(Est001MetricsContractError) as exc_cls:
+        EvidenceArtifactRef(
+            evidence_class="EV-21",  # type: ignore[arg-type]
+            uri="s3://bucket/ev-21.json",
+            sha256_digest=_sha256("ev-21"),
+            independent_verifier_id="verifier-x",
+        )
+    assert exc_cls.value.reason_code == "EST001_INVALID_EVIDENCE_CLASS"
+
+    # Sem sha256_digest ou digest inválido / todos zeros
+    for bad_digest in ("", "not-a-sha256", "A" * 64, "0" * 64):
+        with pytest.raises(Est001MetricsContractError) as exc_sha:
+            EvidenceArtifactRef(
+                evidence_class=EvidenceClassId.EV_01,
+                uri="s3://bucket/ev-01.json",
+                sha256_digest=bad_digest,
+                independent_verifier_id="verifier-01",
+            )
+        assert exc_sha.value.reason_code == "EST001_INVALID_ARTIFACT_SHA256"
+
+    # Classes duplicadas no manifesto
+    art_a = EvidenceArtifactRef(
+        evidence_class=EvidenceClassId.EV_05,
+        uri="s3://bucket/ev-05-a.json",
+        sha256_digest=_sha256("ev-05-a"),
+        independent_verifier_id="verifier-05",
+    )
+    art_b = EvidenceArtifactRef(
+        evidence_class=EvidenceClassId.EV_05,
+        uri="s3://bucket/ev-05-b.json",
+        sha256_digest=_sha256("ev-05-b"),
+        independent_verifier_id="verifier-05",
+    )
+    with pytest.raises(Est001MetricsContractError) as exc_dup:
+        Est001EvidenceManifest(manifest_id="dup-manifest", artifacts=(art_a, art_b))
+    assert exc_dup.value.reason_code == "EST001_DUPLICATE_EVIDENCE_CLASS"
+
+    # Manifesto vazio rejeitado
+    with pytest.raises(Est001MetricsContractError) as exc_empty:
+        Est001EvidenceManifest(manifest_id="empty-manifest", artifacts=())
+    assert exc_empty.value.reason_code == "EST001_EMPTY_OR_INVALID_ARTIFACTS"
+
+    # Digest JCS adulterado rejeitado
+    with pytest.raises(Est001MetricsContractError) as exc_jcs:
+        Est001EvidenceManifest(
+            manifest_id="tampered-manifest",
+            artifacts=(art_a,),
+            jcs_sha256=_sha256("wrong-digest"),
+        )
+    assert exc_jcs.value.reason_code == "EST001_MANIFEST_JCS_DIGEST_MISMATCH"
+
+
+def test_deterministic_jcs_sha256_invariant_to_input_order() -> None:
+    """Ordem de entrada de domínios e artefatos não altera o digest JCS SHA-256."""
+    inputs_a = _make_valid_inputs()
+    inputs_b = dict(inputs_a)
+    inputs_b["domain_outcomes"] = tuple(reversed(inputs_a["domain_outcomes"]))  # type: ignore[arg-type]
+
+    snap_a = aggregate_est001_metrics(**inputs_a)  # type: ignore[arg-type]
+    snap_b = aggregate_est001_metrics(**inputs_b)  # type: ignore[arg-type]
+    assert snap_a.jcs_sha256 == snap_b.jcs_sha256
+
+    manifest_a = _make_full_ev01_ev20_manifest()
+    manifest_b = Est001EvidenceManifest(
+        manifest_id=manifest_a.manifest_id,
+        artifacts=tuple(reversed(manifest_a.artifacts)),
+    )
+    assert manifest_a.jcs_sha256 == manifest_b.jcs_sha256
+
+
+def test_ast_guard_forbids_duplicate_ece_brier_engine_in_est001_modules() -> None:
+    """Guarda AST: garante ausência de redefinição de ECE/Brier nos módulos AACA-EST-001."""
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    forbidden_classes = {"EceReport", "ConformalCoverageReport", "EceConformalShiftReport"}
+    forbidden_funcs = {
+        "evaluate_ece",
+        "audit_ece",
+        "compute_ece",
+        "compute_brier",
+        "transfer_ratio",
+    }
+
+    for filename in ("aaca_est001_metrics_contracts.py", "aaca_est001_metrics.py"):
+        file_path = runtime_pkg_dir / filename
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                assert node.name not in forbidden_classes, (
+                    f"Classe de calibração duplicada proibida em {filename}: {node.name}"
+                )
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assert node.name not in forbidden_funcs, (
+                    f"Função de calibração/transferência duplicada proibida em {filename}: {node.name}"
+                )
