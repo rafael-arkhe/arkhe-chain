@@ -6,10 +6,11 @@ use arkhe_platform::{
     resolve_effective_entitlements, revenue_gate_descriptor, validate_discovery_icp,
     validate_gtm_motion, validate_instrumentation_evolution, validate_mvp_kill_criteria,
     validate_pricing_boot_config, validate_versioned_instrumentation, CacPaybackInput,
-    CohortPricingPolicy, ContributionMarginInput, DiscoveryIcpSpec, ExpiringGrant, GtmMotionKind,
-    GtmMotionSpec, InstrumentationEvolutionSpec, LtvCacInput, LtvMethod, MetricDefinitionVersion,
-    MvpKillCriteriaSpec, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
-    RetentionCohortInput, RevenueGateId, SaasGovernanceError, SaasMetricsRegistry,
+    CacPaybackReport, CohortPricingPolicy, ContributionMarginInput, DiscoveryIcpSpec,
+    EffectiveEntitlements, ExpiringGrant, G0GateDecision, GtmMotionKind, GtmMotionSpec,
+    InstrumentationEvolutionSpec, LtvCacInput, LtvCacReport, LtvMethod, MetricDefinitionVersion,
+    MrrArrReport, MvpKillCriteriaSpec, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
+    RetentionCohortInput, RetentionReport, RevenueGateId, SaasGovernanceError, SaasMetricsRegistry,
     VersionedInstrumentationSpec, REVENUE_GATE_CATALOG,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -585,4 +586,193 @@ fn test_revenue_gates_sg1_sg15_and_ms5_ms10_fail_closed() {
         breaking_change_approved: false,
     })
     .expect("evolução aditiva com bump de versão passa");
+}
+
+#[test]
+fn saas_metrics_entitlements_and_g0_reject_unknown_fields() {
+    fn assert_object_rejects_unknown_field<T>(valid: &T, label: &str)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        let mut value = serde_json::to_value(valid).expect("serialização válida");
+        serde_json::from_value::<T>(value.clone())
+            .unwrap_or_else(|err| panic!("{label}: payload válido deveria deserializar: {err}"));
+        value
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{label}: esperado objeto JSON"))
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<T>(value)
+            .expect_err(&format!("{label}: campo desconhecido deve ser rejeitado"));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: esperado erro 'unknown field', obtido: {err}"
+        );
+    }
+
+    fn assert_externally_tagged_variant_rejects_unknown_field<T>(
+        valid: &T,
+        variant_key: &str,
+        label: &str,
+    ) where
+        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        let mut value = serde_json::to_value(valid).expect("serialização válida");
+        serde_json::from_value::<T>(value.clone())
+            .unwrap_or_else(|err| panic!("{label}: payload válido deveria deserializar: {err}"));
+        value
+            .as_object_mut()
+            .and_then(|root| root.get_mut(variant_key))
+            .and_then(|inner| inner.as_object_mut())
+            .unwrap_or_else(|| panic!("{label}: esperada variante estrutural '{variant_key}'"))
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<T>(value)
+            .expect_err(&format!("{label}: campo desconhecido deve ser rejeitado"));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: esperado erro 'unknown field', obtido: {err}"
+        );
+    }
+
+    let sample_margin = ContributionMarginInput {
+        currency: "BRL".to_string(),
+        gross_recurring_revenue_minor: 100_000,
+        psp_fees_minor: 3_500,
+        taxes_minor: 8_500,
+        ai_inference_cost_minor: 12_000,
+        deductions_accounted: true,
+    };
+
+    // 1. MrrArrReport
+    assert_object_rejects_unknown_field(
+        &MrrArrReport {
+            definition_version: "saas-v1".to_string(),
+            currency: "BRL".to_string(),
+            gross_mrr_minor: 100_000,
+            total_psp_fees_minor: 3_500,
+            total_taxes_minor: 8_500,
+            total_ai_inference_cost_minor: 12_000,
+            contribution_mrr_minor: 76_000,
+            contribution_arr_minor: 912_000,
+        },
+        "MrrArrReport",
+    );
+
+    // 2. RetentionReport
+    assert_object_rejects_unknown_field(
+        &RetentionReport {
+            definition_version: "saas-v1".to_string(),
+            currency: "BRL".to_string(),
+            starting_contribution_mrr_minor: 100_000,
+            ending_contribution_mrr_minor: 108_000,
+            grr_bps: 9_500,
+            nrr_bps: 10_800,
+        },
+        "RetentionReport",
+    );
+
+    // 3. LtvMethod (todas as variantes estruturais)
+    let realized = LtvMethod::RealizedCohort {
+        cohort_id: "cohort-2025-q1".to_string(),
+        cohort_age_months: 12,
+        observed_cumulative_contribution_margin_minor: 900_000,
+    };
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &realized,
+        "RealizedCohort",
+        "LtvMethod::RealizedCohort",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &LtvMethod::SurvivalMedian {
+            cohort_id: "cohort-2025-q2".to_string(),
+            cohort_age_months: 18,
+            monthly_contribution_margin: sample_margin.clone(),
+            median_survival_months_x100: 1_850,
+        },
+        "SurvivalMedian",
+        "LtvMethod::SurvivalMedian",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &LtvMethod::NaiveInverseChurn {
+            cohort_age_months: 6,
+            monthly_churn_bps: 300,
+        },
+        "NaiveInverseChurn",
+        "LtvMethod::NaiveInverseChurn",
+    );
+
+    // 4. LtvCacInput
+    assert_object_rejects_unknown_field(
+        &LtvCacInput {
+            currency: "BRL".to_string(),
+            cac_minor: 200_000,
+            method: realized,
+        },
+        "LtvCacInput",
+    );
+
+    // 5. LtvCacReport
+    assert_object_rejects_unknown_field(
+        &LtvCacReport {
+            definition_version: "saas-v1".to_string(),
+            currency: "BRL".to_string(),
+            methodology: "realized_cohort".to_string(),
+            ltv_minor: 900_000,
+            cac_minor: 200_000,
+            ltv_to_cac_bps: 45_000,
+        },
+        "LtvCacReport",
+    );
+
+    // 6. CacPaybackInput
+    assert_object_rejects_unknown_field(
+        &CacPaybackInput {
+            cac_minor: 200_000,
+            monthly_contribution_margin: sample_margin,
+        },
+        "CacPaybackInput",
+    );
+
+    // 7. CacPaybackReport
+    assert_object_rejects_unknown_field(
+        &CacPaybackReport {
+            definition_version: "saas-v1".to_string(),
+            currency: "BRL".to_string(),
+            cac_minor: 200_000,
+            monthly_contribution_margin_minor: 76_000,
+            payback_months_x100: 264,
+        },
+        "CacPaybackReport",
+    );
+
+    // 8. EffectiveEntitlements
+    assert_object_rejects_unknown_field(
+        &EffectiveEntitlements {
+            tenant_id: "tenant-alpha".to_string(),
+            plan_tier: "starter".to_string(),
+            cohort_id: "cohort-2025-founders".to_string(),
+            price_book_version: "pb-2025-q4".to_string(),
+            currency: "BRL".to_string(),
+            monthly_base_minor: 3_900,
+            unit_price_minor: 18,
+            effective_features: BTreeSet::from(["verify_mldsa65".to_string()]),
+            active_grant_ids: BTreeSet::from(["grant-01".to_string()]),
+            expired_grant_ids: BTreeSet::new(),
+        },
+        "EffectiveEntitlements",
+    );
+
+    // 9. G0GateDecision (charge_skeleton.rs — tag interna `decision`)
+    assert_object_rejects_unknown_field(
+        &G0GateDecision::Allow {
+            receipt_digest_sha256: "a".repeat(64),
+        },
+        "G0GateDecision::Allow",
+    );
+    assert_object_rejects_unknown_field(
+        &G0GateDecision::Deny {
+            code: "G0_DENY".to_string(),
+            reason: "política violada".to_string(),
+        },
+        "G0GateDecision::Deny",
+    );
 }

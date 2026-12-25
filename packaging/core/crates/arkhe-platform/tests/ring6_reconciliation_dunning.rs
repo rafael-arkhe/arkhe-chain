@@ -2,9 +2,9 @@
 //! de dunning (`M-S22` a `M-S25`).
 
 use arkhe_platform::{
-    CandidateActDecision, ChurnReason, ChurnSplitSummary, DunningState, GateReentryTarget,
-    MultiSinkSplitPolicy, PixReconciliationEvent, PixReconciliationOutcome, Ring6Error,
-    Ring6Reconciler, SinkAllocation, StripeRetryDecision,
+    CandidateActDecision, ChurnReason, ChurnSplitSummary, DunningState, FinalizedMultiSinkSplit,
+    GateReentryTarget, MultiSinkSplitPolicy, PixReconciliationEvent, PixReconciliationOutcome,
+    Ring6Error, Ring6Reconciler, SinkAllocation, StripeAttemptRecord, StripeRetryDecision,
 };
 use chrono::{Duration, TimeZone, Utc};
 
@@ -469,4 +469,225 @@ fn test_multi_sink_split_net_sum_invariant() {
         duplicate_settlement,
         Err(Ring6Error::DuplicateSettlementFinalization { .. })
     ));
+}
+
+#[test]
+fn ring6_wire_contracts_reject_unknown_fields() {
+    fn assert_struct_rejects_unknown_field<T>(valid: &T, label: &str)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        let mut value = serde_json::to_value(valid).expect("serialização válida");
+        serde_json::from_value::<T>(value.clone())
+            .unwrap_or_else(|err| panic!("{label}: payload válido deveria deserializar: {err}"));
+        value
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{label}: esperado objeto JSON"))
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<T>(value)
+            .expect_err(&format!("{label}: campo desconhecido deve ser rejeitado"));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: esperado erro 'unknown field', obtido: {err}"
+        );
+    }
+
+    fn assert_externally_tagged_variant_rejects_unknown_field<T>(
+        valid: &T,
+        variant_key: &str,
+        label: &str,
+    ) where
+        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        let mut value = serde_json::to_value(valid).expect("serialização válida");
+        serde_json::from_value::<T>(value.clone())
+            .unwrap_or_else(|err| panic!("{label}: payload válido deveria deserializar: {err}"));
+        value
+            .as_object_mut()
+            .and_then(|root| root.get_mut(variant_key))
+            .and_then(|inner| inner.as_object_mut())
+            .unwrap_or_else(|| panic!("{label}: esperada variante estrutural '{variant_key}'"))
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<T>(value)
+            .expect_err(&format!("{label}: campo desconhecido deve ser rejeitado"));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: esperado erro 'unknown field', obtido: {err}"
+        );
+    }
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 23, 21, 5, 0).unwrap();
+
+    // 1. DunningState
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &DunningState::BlockedPendingRing6 {
+            pending_reconciliation_ids: vec!["r6-01".to_string()],
+        },
+        "BlockedPendingRing6",
+        "DunningState::BlockedPendingRing6",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &DunningState::InProgress {
+            attempt: 1,
+            last_failure_at: t0,
+        },
+        "InProgress",
+        "DunningState::InProgress",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &DunningState::GracePeriod { expires_at: t0 },
+        "GracePeriod",
+        "DunningState::GracePeriod",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &DunningState::Churned {
+            reason: ChurnReason::Involuntary,
+            churned_at: t0,
+        },
+        "Churned",
+        "DunningState::Churned",
+    );
+
+    // 2. ChurnSplitSummary
+    assert_struct_rejects_unknown_field(
+        &ChurnSplitSummary {
+            voluntary: 2,
+            involuntary: 1,
+        },
+        "ChurnSplitSummary",
+    );
+
+    // 3. CandidateActDecision
+    assert_struct_rejects_unknown_field(
+        &CandidateActDecision {
+            act_id: "act-001".to_string(),
+            gate_approved: true,
+            single_use_key: "su-001".to_string(),
+            issued_at: t0,
+        },
+        "CandidateActDecision",
+    );
+
+    // 4. StripeAttemptRecord
+    assert_struct_rejects_unknown_field(
+        &StripeAttemptRecord {
+            invoice_id: "in_001".to_string(),
+            tenant_id: "tenant-acme".to_string(),
+            act_id: "act-001".to_string(),
+            single_use_key: "su-001".to_string(),
+            first_attempted_at: t0,
+            attempt_count: 1,
+        },
+        "StripeAttemptRecord",
+    );
+
+    // 5. StripeRetryDecision
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &StripeRetryDecision::ReuseExistingKey {
+            single_use_key: "su-001".to_string(),
+            act_id: "act-001".to_string(),
+            attempt_number: 2,
+        },
+        "ReuseExistingKey",
+        "StripeRetryDecision::ReuseExistingKey",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &StripeRetryDecision::AuthorizedWithNewKey {
+            single_use_key: "su-002".to_string(),
+            act_id: "act-002".to_string(),
+            superseded_key: "su-001".to_string(),
+            attempt_number: 3,
+        },
+        "AuthorizedWithNewKey",
+        "StripeRetryDecision::AuthorizedWithNewKey",
+    );
+
+    // 6. PixReconciliationEvent
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &PixReconciliationEvent::AutomaticoSettlement {
+            reconciliation_id: "rec-001".to_string(),
+            tenant_id: "tenant-acme".to_string(),
+            end_to_end_id: "E000000001234567890ABCDEF1234567".to_string(),
+            amount_minor: 100,
+            settled: true,
+        },
+        "AutomaticoSettlement",
+        "PixReconciliationEvent::AutomaticoSettlement",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &PixReconciliationEvent::Med2Return {
+            reconciliation_id: "rec-002".to_string(),
+            tenant_id: "tenant-acme".to_string(),
+            end_to_end_id: "E000000001234567890ABCDEF1234567".to_string(),
+            med_protocol_id: "med2-001".to_string(),
+            amount_minor: 100,
+            reason: "devolucao_med2".to_string(),
+        },
+        "Med2Return",
+        "PixReconciliationEvent::Med2Return",
+    );
+
+    // 7. PixReconciliationOutcome
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &PixReconciliationOutcome::DeferredUntilAfter21h {
+            reconciliation_id: "rec-001".to_string(),
+            evaluated_at: t0,
+        },
+        "DeferredUntilAfter21h",
+        "PixReconciliationOutcome::DeferredUntilAfter21h",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &PixReconciliationOutcome::Reconciled {
+            reconciliation_id: "rec-001".to_string(),
+            end_to_end_id: "E000000001234567890ABCDEF1234567".to_string(),
+            amount_minor: 100,
+            reconciled_at: t0,
+        },
+        "Reconciled",
+        "PixReconciliationOutcome::Reconciled",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &PixReconciliationOutcome::UnsettledAfterCutoff {
+            reconciliation_id: "rec-001".to_string(),
+            end_to_end_id: "E000000001234567890ABCDEF1234567".to_string(),
+            reconciled_at: t0,
+        },
+        "UnsettledAfterCutoff",
+        "PixReconciliationOutcome::UnsettledAfterCutoff",
+    );
+    assert_externally_tagged_variant_rejects_unknown_field(
+        &PixReconciliationOutcome::RoutedToG0 {
+            reconciliation_id: "rec-002".to_string(),
+            med_protocol_id: "med2-001".to_string(),
+            end_to_end_id: "E000000001234567890ABCDEF1234567".to_string(),
+            target_gate: GateReentryTarget::G0,
+            is_chargeback: false,
+            routed_at: t0,
+        },
+        "RoutedToG0",
+        "PixReconciliationOutcome::RoutedToG0",
+    );
+
+    // 8. SinkAllocation
+    let sink_alloc = SinkAllocation {
+        sink_id: "sink-merchant".to_string(),
+        amount_minor: 9_650,
+    };
+    assert_struct_rejects_unknown_field(&sink_alloc, "SinkAllocation");
+
+    // 9. MultiSinkSplitPolicy
+    assert_struct_rejects_unknown_field(&MultiSinkSplitPolicy::default(), "MultiSinkSplitPolicy");
+
+    // 10. FinalizedMultiSinkSplit
+    assert_struct_rejects_unknown_field(
+        &FinalizedMultiSinkSplit {
+            settlement_id: "settle-001".to_string(),
+            tenant_id: "tenant-split".to_string(),
+            gross_amount_minor: 10_000,
+            fees_minor: 350,
+            net_amount_minor: 9_650,
+            allocations: vec![sink_alloc],
+        },
+        "FinalizedMultiSinkSplit",
+    );
 }
