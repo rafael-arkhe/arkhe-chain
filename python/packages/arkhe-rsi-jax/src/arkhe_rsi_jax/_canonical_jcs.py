@@ -137,8 +137,24 @@ def canonical_jcs_bytes(payload: Any) -> bytes:
     return _jcs_encode_value(payload).encode("utf-8")
 
 
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Decodifica JSON em modo fail-closed (RFC 8259 / RFC 8785 / ``F0-I03``).
+
+    Contrato normativo:
+    - Aceita ``str``, ``bytes`` ou ``bytearray`` (decodificando UTF-8 estrito);
+    - Rejeita constantes numéricas não finitas (``NaN``, ``Infinity``, ``-Infinity``)
+      com ``CanonicalJcsError(reason="invalid_jcs_non_finite_number")``;
+    - Rejeita chaves duplicadas literais com
+      ``CanonicalJcsError(reason="json_duplicate_key")``;
+    - Rejeita colisões de chaves após normalização Unicode NFC com
+      ``CanonicalJcsError(reason="jcs_nfc_key_collision")``.
+    """
+    raise NotImplementedError("strict_json_loads contract pending implementation")
+
+
 __all__ = [
     "JCS_MAX_SAFE_INT",
     "CanonicalJcsError",
     "canonical_jcs_bytes",
+    "strict_json_loads",
 ]

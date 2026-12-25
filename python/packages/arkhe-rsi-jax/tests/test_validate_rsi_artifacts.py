@@ -523,3 +523,60 @@ def test_validate_ablation_outputs_enforces_f01_nfc_jcs_and_closed_neural_stabil
                 min_seeds=10,
                 require_neural_stability=True,
             )
+
+
+@pytest.mark.fast
+def test_validate_ablation_outputs_rejects_duplicate_keys_nfc_collisions_and_nan(
+    tmp_path: Path,
+) -> None:
+    """validate_ablation_outputs deve rejeitar chaves duplicadas, colisões pós-NFC e NaN/Infinity."""
+    base_stress = (
+        '[{"id":"R0","task":"mul","paired":{"n_seeds":10,"alpha":0.05,'
+        '"alpha_adjusted":0.025,"n_comparisons":2,"n_tests":2,"family_scope":"per_suite",'
+        '"ci_95_low":0.01,"ci_95_high":0.04,"ci_adjusted_low":0.005,'
+        '"ci_adjusted_high":0.045,"ci_adjusted_level":0.975}},'
+        '{"id":"R1","task":"add","paired":{"n_seeds":10,"alpha":0.05,'
+        '"alpha_adjusted":0.025,"n_comparisons":2,"n_tests":2,"family_scope":"per_suite",'
+        '"ci_95_low":0.01,"ci_95_high":0.04,"ci_adjusted_low":0.005,'
+        '"ci_adjusted_high":0.045,"ci_adjusted_level":0.975}}]'
+    )
+    base_order = (
+        '[{"id":"2-way","task":"mul","paired":{"n_seeds":10,"alpha":0.05,'
+        '"alpha_adjusted":0.05,"n_comparisons":1,"n_tests":1,"family_scope":"per_suite",'
+        '"ci_95_low":0.01,"ci_95_high":0.04,"ci_adjusted_low":0.005,'
+        '"ci_adjusted_high":0.045,"ci_adjusted_level":0.95}}]'
+    )
+    seeds_json = "[0,1,2,3,4,5,6,7,8,9]"
+
+    bad_payloads = {
+        "duplicate_key": (
+            '{"status":"failed","status":"ok","non_finite_count":0,'
+            f'"seeds":{seeds_json},"suites":{{"stress":{base_stress},"order-trend":{base_order}}}}}'
+        ),
+        "nfc_collision": (
+            '{"status":"ok","non_finite_count":0,'
+            '"caf\\u00e9":1,"cafe\\u0301":2,'
+            f'"seeds":{seeds_json},"suites":{{"stress":{base_stress},"order-trend":{base_order}}}}}'
+        ),
+        "nan_constant": (
+            '{"status":"ok","non_finite_count":0,"extra_metric":NaN,'
+            f'"seeds":{seeds_json},"suites":{{"stress":{base_stress},"order-trend":{base_order}}}}}'
+        ),
+        "infinity_constant": (
+            '{"status":"ok","non_finite_count":0,"extra_metric":Infinity,'
+            f'"seeds":{seeds_json},"suites":{{"stress":{base_stress},"order-trend":{base_order}}}}}'
+        ),
+        "neg_infinity_constant": (
+            '{"status":"ok","non_finite_count":0,"extra_metric":-Infinity,'
+            f'"seeds":{seeds_json},"suites":{{"stress":{base_stress},"order-trend":{base_order}}}}}'
+        ),
+    }
+
+    for case_name, raw_json in bad_payloads.items():
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "stress_results.txt").write_text("dummy\n", encoding="utf-8")
+        (case_dir / "order_trend.txt").write_text("dummy\n", encoding="utf-8")
+        (case_dir / "ablation_all.json").write_text(raw_json, encoding="utf-8")
+        with pytest.raises(validator.ArtifactValidationError, match="JSON invalido"):
+            validator.validate_ablation_outputs(case_dir, min_seeds=10)
