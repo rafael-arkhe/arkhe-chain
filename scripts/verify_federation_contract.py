@@ -6,13 +6,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Mapping
+import unicodedata
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, NoReturn
 
 CANONICAL_CHAIN_REPO_URL = "https://github.com/rafael-arkhe/arkhe-chain"
 CANONICAL_PROTO_CRATE_RELPATH = "integration/arkhe-federation-proto"
@@ -44,6 +47,16 @@ FEDERATED_VECTOR_MIRRORS: tuple[tuple[str, str, str], ...] = (
         "tests/vectors/aaca_conformance_v1.json",
         "tests/vectors/aaca_conformance_v1.json",
     ),
+    (
+        "akg_federated_conformance",
+        "tests/vectors/akg_federated_conformance_v1.json",
+        "tests/vectors/akg_federated_conformance_v1.json",
+    ),
+    (
+        "akg_unified",
+        "tests/vectors/akg_unified_v1.json",
+        "tests/vectors/akg_unified_v1.json",
+    ),
 )
 HARNESS_CONTRACT_SCHEMA_VERSION = "arkhe.f3.unified-ood-harness.v1"
 HARNESS_CONTRACT_PROTOCOL_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
@@ -73,6 +86,114 @@ HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(
+    raw_text: str,
+    *,
+    parse_float: Callable[[str], Any] | None = None,
+) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita constantes não-finitas (`NaN`, `Infinity`, `-Infinity`) e chaves
+    duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_float=parse_float,
+    )
+
+
+def loads_strict_json_object(
+    raw_text: str,
+    *,
+    context: str = "JSON",
+    parse_float: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita `NaN`/`Infinity`, chaves duplicadas (inclusive colisões pós-NFC) e
+    payloads cuja raiz não seja um objeto JSON (`dict`).
+    """
+    parsed = loads_strict_json(raw_text, parse_float=parse_float)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+    return parsed
+
+
+def canonicalize_nfc_jcs(value: Any) -> str:
+    """Serializa valor JSON em forma canônica `UTF-8 -> NFC -> RFC 8785 (JCS)` (stdlib-only)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"FAIL_CLOSED: float não-finito proibido em JSON canônico AACA/F0.1: {value!r}"
+            )
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(canonicalize_nfc_jcs(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"Chave de objeto JCS deve ser str, obtido {type(k).__name__}")
+            nk = unicodedata.normalize("NFC", k)
+            if nk in normalized:
+                raise ValueError(f"FAIL_CLOSED: chave JSON duplicada após normalização NFC: {nk!r}")
+            normalized[nk] = v
+        sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_nfc_jcs(normalized[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise TypeError(f"Tipo não suportado em serialização NFC/JCS: {type(value).__name__}")
+
+
+def canonicalize_nfc_jcs_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos `UTF-8 -> NFC -> RFC 8785 (JCS)`."""
+    return canonicalize_nfc_jcs(payload).encode("utf-8")
+
+
+def sha256_nfc_jcs_json(payload: Any, *, prefix_0x: bool = False) -> str:
+    """Calcula SHA-256 hexadecimal do JSON canônico AACA/F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
+    digest = hashlib.sha256(canonicalize_nfc_jcs_bytes(payload)).hexdigest()
+    return f"0x{digest}" if prefix_0x else digest
 
 
 def _canonical_json_bytes(payload: object) -> bytes:
