@@ -43,7 +43,6 @@ REQUIRED_PHASE0_DECISIONS = 25
 SOFTSPACE2_MANIFEST_SCOPE = "softspace2"
 SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
 SOFTSPACE2_SCOPED_FILES: tuple[str, ...] = (
-    "architecture-registry.toml",
     "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
     "cognition/arkhe-runtime/arkhe_runtime/softspace2_governance.py",
     "cognition/arkhe-runtime/arkhe_runtime/softspace2_kv_lifecycle.py",

@@ -729,7 +729,6 @@ class SourceManifestMetadataTests(unittest.TestCase):
         import source_manifest as sm
 
         expected_files = (
-            "architecture-registry.toml",
             "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
             "cognition/arkhe-runtime/arkhe_runtime/softspace2_governance.py",
             "cognition/arkhe-runtime/arkhe_runtime/softspace2_kv_lifecycle.py",
@@ -742,6 +741,8 @@ class SourceManifestMetadataTests(unittest.TestCase):
             "scripts/verify_softspace2_contract.py",
         )
         self.assertEqual(sm.SOFTSPACE2_SCOPED_FILES, expected_files)
+        self.assertEqual(len(sm.SOFTSPACE2_SCOPED_FILES), 10)
+        self.assertNotIn("architecture-registry.toml", sm.SOFTSPACE2_SCOPED_FILES)
         self.assertEqual(
             sm.SOFTSPACE2_MANIFEST_REL_PATH, "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
         )
@@ -1196,6 +1197,184 @@ def test_verify_softspace2_contract_fails_closed_on_tampered_manifest() -> None:
             assert m7_block["demoted"] is True
             assert m7_block["artifacts"] == {}
             assert "source_manifest_identity_failed" in m7_block["gate_decision"]["reasons"]
+
+
+def test_verify_softspace2_contract_registry_section_tamper_vs_unrelated_edit() -> None:
+    """Teste adversarial fail-closed (`SS-I18` / `SS-I19`): adulterar seções Softspace² em
+    `architecture-registry.toml` deve falhar fechado (`SPECIFIED` / `EXIT=1`), enquanto editar
+    uma seção não relacionada (`[single_harness]`) não deve derrubar o gate Softspace².
+    """
+    import shutil
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    vsc = _load_module("_test_verify_softspace2_contract_registry", script_path)
+    assert "architecture-registry.toml" not in vsc.SOFTSPACE2_SCOPED_FILES
+    assert len(vsc.SOFTSPACE2_SCOPED_FILES) == 10
+
+    registry_src = (ROOT / "architecture-registry.toml").read_text(encoding="utf-8")
+    contract_src = ROOT / "docs" / "contracts" / "SOFTSPACE2-CORE-CONTRACT.md"
+    contract_sha256 = _sha256_file(contract_src)
+
+    # Verifica que o repositório real passa na validação estrutural das seções Softspace².
+    live_result = vsc._verify_architecture_registry_softspace2_sections(ROOT)
+    assert live_result["verified"] is True, live_result
+    assert live_result["reserved_modules_valid"] is True
+    assert live_result["normative_contract_valid"] is True
+    assert live_result["declared_contract_sha256"] == contract_sha256
+    assert live_result["actual_contract_sha256"] == contract_sha256
+    assert live_result["reasons"] == []
+
+    # Helpers sintéticos válidos para isolar o efeito do gate de registro no M7GovernanceGate.
+    vsc._ensure_repo_import_paths(ROOT)
+    valid_phase0 = vsc._collect_phase0(ROOT, contract_src)
+    valid_formal = vsc._collect_formal_artifacts(ROOT)
+    valid_test_suite = {
+        "command": "pytest -q cognition/arkhe-runtime/tests/test_softspace2_*.py",
+        "files": ["cognition/arkhe-runtime/tests/test_softspace2_phase0_freeze.py"],
+        "returncode": 0,
+        "passed": True,
+        "passed_count": 28,
+        "failed_count": 0,
+        "skipped_count": 0,
+        "errors_count": 0,
+    }
+    base_sm_section = {
+        "command": "python3 scripts/source_manifest.py --scope softspace2 --emit-metadata",
+        "manifest_root": ".",
+        "manifest_path": "docs/contracts/SOFTSPACE2-MANIFEST.sha256",
+        "manifest_identity_verified": True,
+        "cli_returncode": 0,
+        "cli_error": None,
+        "metadata": {
+            "algorithm": "ed25519",
+            "claimed_pqc": False,
+            "manifest_digest_sha256": "aa" * 32,
+            "signature_label": "CLASSICAL_ED25519",
+        },
+        "signature_label_valid": True,
+        "is_pqc": False,
+        "label_reasons": [],
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_repo = Path(td) / "repo"
+        (tmp_repo / "docs" / "contracts").mkdir(parents=True)
+        shutil.copy2(contract_src, tmp_repo / "docs" / "contracts" / "SOFTSPACE2-CORE-CONTRACT.md")
+
+        # 1. Editar seção não relacionada ([single_harness]) NÃO derruba o gate Softspace².
+        unrelated_registry = registry_src.replace(
+            '[single_harness]\nowner_repo = "rafael-arkhe/arkhe-chain"',
+            '[single_harness]\n# comentario de outro dominio / loop\nowner_repo = "rafael-arkhe/arkhe-chain"',
+            1,
+        )
+        assert unrelated_registry != registry_src
+        (tmp_repo / "architecture-registry.toml").write_text(unrelated_registry, encoding="utf-8")
+
+        unrelated_check = vsc._verify_architecture_registry_softspace2_sections(tmp_repo)
+        assert unrelated_check["verified"] is True, unrelated_check
+        assert unrelated_check["reasons"] == []
+
+        sm_ok = {**base_sm_section, "architecture_registry": unrelated_check}
+        m7_ok, _ = vsc._build_m7_governance(
+            phase0=valid_phase0,
+            source_manifest_section=sm_ok,
+            formal_artifacts=valid_formal,
+            test_suite=valid_test_suite,
+            independent_run_path=None,
+        )
+        assert m7_ok["effective_state"] == "VERIFIED"
+        assert m7_ok["allowed"] is True
+        assert m7_ok["demoted"] is False
+        bundle_ok = {
+            "phase0": valid_phase0,
+            "source_manifest": sm_ok,
+            "formal_artifacts": valid_formal,
+            "test_suite": valid_test_suite,
+            "m7_governance": m7_ok,
+        }
+        assert vsc._evaluate_exit_code(bundle_ok, strict=True, independent_run_requested=False) == 0
+
+        # 2. Adulterar [normative_contracts.SOFTSPACE2-CORE-CONTRACT].sha256 deve falhar fechado.
+        tampered_normative = registry_src.replace(
+            f'sha256 = "{contract_sha256}"',
+            f'sha256 = "{"0" * 64}"',
+            1,
+        )
+        assert tampered_normative != registry_src
+        (tmp_repo / "architecture-registry.toml").write_text(tampered_normative, encoding="utf-8")
+
+        normative_check = vsc._verify_architecture_registry_softspace2_sections(tmp_repo)
+        assert normative_check["verified"] is False
+        assert normative_check["normative_contract_valid"] is False
+        assert any("sha256" in r for r in normative_check["reasons"]), normative_check["reasons"]
+
+        sm_bad_normative = {**base_sm_section, "architecture_registry": normative_check}
+        m7_bad_normative, _ = vsc._build_m7_governance(
+            phase0=valid_phase0,
+            source_manifest_section=sm_bad_normative,
+            formal_artifacts=valid_formal,
+            test_suite=valid_test_suite,
+            independent_run_path=None,
+        )
+        assert m7_bad_normative["claimed_state"] == "SPECIFIED"
+        assert m7_bad_normative["effective_state"] == "SPECIFIED"
+        assert m7_bad_normative["allowed"] is False
+        assert m7_bad_normative["demoted"] is True
+        assert (
+            "architecture_registry_softspace2_validation_failed"
+            in m7_bad_normative["gate_decision"]["reasons"]
+        )
+        bundle_bad_normative = {
+            "phase0": valid_phase0,
+            "source_manifest": sm_bad_normative,
+            "formal_artifacts": valid_formal,
+            "test_suite": valid_test_suite,
+            "m7_governance": m7_bad_normative,
+        }
+        assert (
+            vsc._evaluate_exit_code(
+                bundle_bad_normative, strict=True, independent_run_requested=False
+            )
+            == 1
+        )
+
+        # 3. Adulterar [reserved_python_modules.softspace2_core_contract] deve falhar fechado.
+        tampered_modules = registry_src.replace('    "softspace2_governance.py",\n', "", 1)
+        assert tampered_modules != registry_src
+        (tmp_repo / "architecture-registry.toml").write_text(tampered_modules, encoding="utf-8")
+
+        modules_check = vsc._verify_architecture_registry_softspace2_sections(tmp_repo)
+        assert modules_check["verified"] is False
+        assert modules_check["reserved_modules_valid"] is False
+        assert any("softspace2_governance.py" in r for r in modules_check["reasons"]), (
+            modules_check["reasons"]
+        )
+
+        sm_bad_modules = {**base_sm_section, "architecture_registry": modules_check}
+        m7_bad_modules, _ = vsc._build_m7_governance(
+            phase0=valid_phase0,
+            source_manifest_section=sm_bad_modules,
+            formal_artifacts=valid_formal,
+            test_suite=valid_test_suite,
+            independent_run_path=None,
+        )
+        assert m7_bad_modules["claimed_state"] == "SPECIFIED"
+        assert m7_bad_modules["effective_state"] == "SPECIFIED"
+        assert m7_bad_modules["allowed"] is False
+        assert m7_bad_modules["demoted"] is True
+        bundle_bad_modules = {
+            "phase0": valid_phase0,
+            "source_manifest": sm_bad_modules,
+            "formal_artifacts": valid_formal,
+            "test_suite": valid_test_suite,
+            "m7_governance": m7_bad_modules,
+        }
+        assert (
+            vsc._evaluate_exit_code(
+                bundle_bad_modules, strict=True, independent_run_requested=False
+            )
+            == 1
+        )
 
 
 if __name__ == "__main__":
