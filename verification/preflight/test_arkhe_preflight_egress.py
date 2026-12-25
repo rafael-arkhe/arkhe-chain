@@ -1,19 +1,51 @@
-"""Testes de endurecimento de egress HTTP contra SSRF em arkhe_preflight.py."""
+"""Testes consumidores e negativos de egresso HTTP fail-closed para `arkhe_preflight.py`.
+
+Estes testes devem falhar imediatamente caso a guarda compartilhada
+`verification/http_egress_guard.py` seja removida ou enfraquecida em
+`arkhe_preflight.fetch_transaction`.
+"""
 
 from __future__ import annotations
 
 import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+VERIFICATION_DIR = Path(__file__).resolve().parent.parent
 PREFLIGHT_DIR = Path(__file__).resolve().parent
-if str(PREFLIGHT_DIR) not in sys.path:
-    sys.path.insert(0, str(PREFLIGHT_DIR))
+for _p in (str(VERIFICATION_DIR), str(PREFLIGHT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import arkhe_preflight  # noqa: E402
+import http_egress_guard as egress  # noqa: E402
+
+
+class _RecordingServer:
+    """Servidor HTTP local em 127.0.0.1 para validar redirecionamento, corpo excedido e sucesso."""
+
+    def __init__(self, handler_cls: type[BaseHTTPRequestHandler]) -> None:
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.host, self.port = self._server.server_address
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def __enter__(self) -> _RecordingServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=3)
 
 
 class _FakeResponse:
@@ -29,12 +61,6 @@ class _FakeResponse:
         self.headers = headers or {}
         self.closed = False
 
-    def __enter__(self) -> _FakeResponse:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
     def close(self) -> None:
         self.closed = True
 
@@ -45,125 +71,299 @@ class _FakeResponse:
     def iter_content(self, chunk_size: int = 65536):
         yield from self._chunks
 
-    def json(self):
-        return json.loads(b"".join(self._chunks).decode("utf-8"))
+
+@pytest.mark.parametrize(
+    "forbidden_url",
+    [
+        "",
+        "   ",
+        " https://api.devnet.solana.com",
+        "https://api.devnet.solana.com\r\nX-Injected: 1",
+        "ftp://api.devnet.solana.com/rpc",
+        "file:///etc/passwd",
+        "http://api.devnet.solana.com",
+        "http://rpc.externo:8899/",
+        "http://localhost.evil.com/rpc",
+        "http://127.0.0.1:8899",
+        "https://user:pass@api.devnet.solana.com",
+        "https://user@api.devnet.solana.com",
+        "https://:pass@rpc.example.com",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://0xa9fea9fe/latest/meta-data/",
+        "https://2852039166/latest/meta-data/",
+        "https://[fe80::1]/rpc",
+        "https://[::ffff:169.254.169.254]/rpc",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.google.internal./computeMetadata/v1/",
+        "https://metadata.goog",
+        "https://metadata.aws.internal/latest/meta-data/",
+        "https://10.0.0.1/rpc",
+        "https://172.16.0.1/rpc",
+        "https://192.168.1.10/rpc",
+        "https://100.64.0.1/rpc",
+        "https://224.0.0.1/rpc",
+        "https://0.0.0.0/rpc",
+        "https://[::]/rpc",
+        "https://",
+        "https://./rpc",
+    ],
+)
+def test_fetch_transaction_rejects_ssrf_userinfo_and_insecure_urls(
+    forbidden_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_transaction e validate_rpc_url devem rejeitar URLs proibidas antes de qualquer envio na rede."""
+    network_called = False
+
+    def _forbid_network(*_args: object, **_kwargs: object) -> object:
+        nonlocal network_called
+        network_called = True
+        raise AssertionError(f"rede não deve ser acionada para URL proibida: {forbidden_url}")
+
+    monkeypatch.setattr(arkhe_preflight.requests, "post", _forbid_network)
+    monkeypatch.setattr(arkhe_preflight.requests, "request", _forbid_network)
+
+    with pytest.raises(egress.EgressBlockedError):
+        arkhe_preflight.validate_rpc_url(forbidden_url)
+
+    with pytest.raises(egress.EgressBlockedError):
+        arkhe_preflight.fetch_transaction(forbidden_url, "sig-test")
+
+    assert not network_called
+
+
+def test_env_allowlist_restricts_hosts_and_never_bypasses_ssrf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ARKHE_VERIFICATION_EGRESS_ALLOWLIST restringe hosts válidos sem relaxar SSRF."""
+    monkeypatch.setenv(
+        egress.EGRESS_ALLOWLIST_ENV,
+        "api.devnet.solana.com, rpc.allowed.example:8443",
+    )
+
+    assert egress.validate_egress_url("https://api.devnet.solana.com") == (
+        "https://api.devnet.solana.com"
+    )
+    assert egress.validate_egress_url("https://rpc.allowed.example:8443/v1") == (
+        "https://rpc.allowed.example:8443/v1"
+    )
+
+    with pytest.raises(egress.EgressBlockedError):
+        egress.validate_egress_url("https://api.mainnet-beta.solana.com")
+
+    with pytest.raises(egress.EgressBlockedError):
+        egress.validate_egress_url("https://rpc.allowed.example:9443/v1")
+
+    # Mesmo se alguém tentar listar um destino de metadados na allowlist, o controle continua fail-closed.
+    monkeypatch.setenv(
+        egress.EGRESS_ALLOWLIST_ENV,
+        "169.254.169.254,metadata.google.internal",
+    )
+    with pytest.raises(egress.EgressBlockedError):
+        egress.validate_egress_url("https://169.254.169.254/latest/meta-data/")
+    with pytest.raises(egress.EgressBlockedError):
+        egress.validate_egress_url("https://metadata.google.internal/computeMetadata/v1/")
+
+
+def test_fetch_transaction_blocks_redirects_without_following_and_enforces_size_limit() -> None:
+    """Teste consumidor real sobre loopback: bloqueia 302, limita bytes e aceita JSON-RPC válido."""
+    redirect_target_hits = 0
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal redirect_target_hits
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+
+            if self.path == "/ok":
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"slot": 42}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if self.path == "/target":
+                redirect_target_hits += 1
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"leaked": True}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/oversized":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"' + (b"x" * 4096) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/oversized-stream":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"' + (b"y" * 4096) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            nonlocal redirect_target_hits
+            if self.path == "/target":
+                redirect_target_hits += 1
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    with _RecordingServer(_Handler) as srv:
+        # Por padrão, loopback HTTP é bloqueado; exige allow_loopback_http=True explícito.
+        with pytest.raises(egress.EgressBlockedError):
+            arkhe_preflight.fetch_transaction(f"{srv.base_url}/ok", "sig-ok")
+
+        # Sucesso com loopback explicitamente habilitado e dentro do limite de bytes.
+        tx = arkhe_preflight.fetch_transaction(
+            f"{srv.base_url}/ok",
+            "sig-ok",
+            allow_loopback_http=True,
+            max_response_bytes=1024,
+        )
+        assert tx == {"slot": 42}
+
+        # Redirecionamento 302 deve ser bloqueado sem acionar /target.
+        with pytest.raises(egress.EgressBlockedError):
+            arkhe_preflight.fetch_transaction(
+                f"{srv.base_url}/redirect",
+                "sig-redir",
+                allow_loopback_http=True,
+                max_response_bytes=1024,
+            )
+        assert redirect_target_hits == 0
+
+        # Resposta acima do limite com Content-Length deve falhar fechado.
+        with pytest.raises(egress.EgressBlockedError):
+            arkhe_preflight.fetch_transaction(
+                f"{srv.base_url}/oversized",
+                "sig-big",
+                allow_loopback_http=True,
+                max_response_bytes=512,
+            )
+
+        # Resposta acima do limite sem Content-Length (stream) também deve falhar fechado.
+        with pytest.raises(egress.EgressBlockedError):
+            arkhe_preflight.fetch_transaction(
+                f"{srv.base_url}/oversized-stream",
+                "sig-big-stream",
+                allow_loopback_http=True,
+                max_response_bytes=512,
+            )
 
 
 @pytest.mark.parametrize(
-    "blocked_url",
+    ("allowed_url", "allow_loopback_http"),
     [
-        "http://rpc.externo",
-        "http://rpc.externo:8899/",
-        "https://169.254.169.254",
-        "https://169.254.169.254/latest/meta-data/",
-        "https://user:pass@rpc.example.com",
-        "https://user@rpc.example.com",
-        "https://:pass@rpc.example.com",
-        "https://metadata.google.internal",
-        "https://metadata.google.internal./computeMetadata/v1/",
-        "https://metadata.goog",
-        "https://0.0.0.0",
-        "https://[::]",
-        "https://[fe80::1]",
-        "https://[::ffff:169.254.169.254]",
-        "https://224.0.0.1",
-        "ftp://rpc.example.com",
-        "",
+        ("https://api.mainnet-beta.solana.com", False),
+        ("http://127.0.0.1:8899", True),
+        ("http://localhost:8899", True),
+        ("http://[::1]:8899", True),
     ],
 )
-def test_fetch_transaction_rejects_blocked_rpc_urls_before_egress(monkeypatch, blocked_url):
-    called = False
-
-    def _forbid_post(*args, **kwargs):
-        nonlocal called
-        called = True
-        raise AssertionError("requests.post não deveria ser chamado para URL bloqueada")
-
-    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(post=_forbid_post))
-
-    with pytest.raises(ValueError):
-        arkhe_preflight.validate_rpc_url(blocked_url)
-
-    with pytest.raises(ValueError):
-        arkhe_preflight.fetch_transaction(blocked_url, "sig-teste")
-
-    assert not called
-
-
-def test_fetch_transaction_rejects_http_302_redirect(monkeypatch):
+def test_fetch_transaction_allows_valid_rpc_url_with_hardened_options(
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_url: str,
+    allow_loopback_http: bool,
+) -> None:
+    """fetch_transaction aplica timeout explícito (5, 15), allow_redirects=False e stream=True."""
     captured: dict[str, object] = {}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"slot": 42}}).encode("utf-8")
 
-    def _fake_post(url, **kwargs):
+    def _fake_request(method: str, url: str, **kwargs: object) -> _FakeResponse:
+        captured["method"] = method
         captured["url"] = url
         captured["kwargs"] = kwargs
-        return _FakeResponse(
-            status_code=302,
-            headers={"Location": "http://169.254.169.254/latest/meta-data/"},
-            chunks=[b""],
-        )
+        return _FakeResponse(status_code=200, chunks=[body])
 
-    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(post=_fake_post))
+    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(request=_fake_request))
 
-    with pytest.raises(ValueError, match="redirecionamento|redirect|302"):
-        arkhe_preflight.fetch_transaction("https://api.mainnet-beta.solana.com", "sig-teste")
-
+    result = arkhe_preflight.fetch_transaction(
+        allowed_url,
+        "sig-ok",
+        allow_loopback_http=allow_loopback_http,
+    )
+    assert result == {"slot": 42}
+    assert captured["method"] == "POST"
+    assert captured["url"] == allowed_url
     kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["timeout"] == (5.0, 15.0)
     assert kwargs["allow_redirects"] is False
-    assert kwargs["timeout"] == (5, 15)
     assert kwargs["stream"] is True
 
 
-def test_fetch_transaction_rejects_response_exceeding_4_mib(monkeypatch):
-    oversized_chunk = b"a" * (1024 * 1024)
-    chunks = [oversized_chunk] * 5  # 5 MiB > 4 MiB
+def test_fetch_transaction_rejects_default_max_rpc_response_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_transaction rejeita resposta acima de MAX_RPC_RESPONSE_BYTES (header e stream)."""
 
-    def _fake_post(url, **kwargs):
-        return _FakeResponse(status_code=200, chunks=chunks)
-
-    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(post=_fake_post))
-
-    with pytest.raises(ValueError, match="4 MiB|tamanho|excede|limite"):
-        arkhe_preflight.fetch_transaction("https://api.mainnet-beta.solana.com", "sig-teste")
-
-
-def test_fetch_transaction_rejects_content_length_exceeding_4_mib(monkeypatch):
-    def _fake_post(url, **kwargs):
+    def _fake_request_header(method: str, url: str, **kwargs: object) -> _FakeResponse:
         return _FakeResponse(
             status_code=200,
             headers={"Content-Length": str(arkhe_preflight.MAX_RPC_RESPONSE_BYTES + 1)},
             chunks=[b"{}"],
         )
 
-    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(post=_fake_post))
+    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(request=_fake_request_header))
+    with pytest.raises(egress.EgressBlockedError, match="limite"):
+        arkhe_preflight.fetch_transaction("https://api.mainnet-beta.solana.com", "sig-teste")
 
-    with pytest.raises(ValueError, match="4 MiB|tamanho|excede|limite"):
+    oversized_chunk = b"a" * (1024 * 1024)
+    chunks = [oversized_chunk] * ((arkhe_preflight.MAX_RPC_RESPONSE_BYTES // (1024 * 1024)) + 1)
+
+    def _fake_request_stream(method: str, url: str, **kwargs: object) -> _FakeResponse:
+        return _FakeResponse(status_code=200, chunks=chunks)
+
+    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(request=_fake_request_stream))
+    with pytest.raises(egress.EgressBlockedError, match="limite"):
         arkhe_preflight.fetch_transaction("https://api.mainnet-beta.solana.com", "sig-teste")
 
 
-@pytest.mark.parametrize(
-    "allowed_url",
-    [
-        "https://api.mainnet-beta.solana.com",
-        "http://127.0.0.1:8899",
-        "http://localhost:8899",
-        "http://[::1]:8899",
-    ],
-)
-def test_fetch_transaction_allows_valid_rpc_url_with_hardened_options(monkeypatch, allowed_url):
-    captured: dict[str, object] = {}
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"slot": 42}}).encode("utf-8")
+def test_check_solana_anchor_marks_i5_fail_on_blocked_ssrf_url() -> None:
+    """check_solana_anchor deve registrar falha I5 quando fetch_transaction bloqueia SSRF."""
+    result = arkhe_preflight.PreflightResult()
+    result.tx_signature = "5" * 88
+    ledger = SimpleNamespace(
+        anchor=SimpleNamespace(tx_signature=result.tx_signature, mmr_root=None),
+        generated_at=None,
+    )
 
-    def _fake_post(url, **kwargs):
-        captured["url"] = url
-        captured["kwargs"] = kwargs
-        return _FakeResponse(status_code=200, chunks=[body])
+    arkhe_preflight.check_solana_anchor(
+        result,
+        ledger,
+        "https://169.254.169.254/latest/meta-data/",
+        online=True,
+    )
 
-    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(post=_fake_post))
-
-    result = arkhe_preflight.fetch_transaction(allowed_url, "sig-ok")
-    assert result == {"slot": 42}
-    assert captured["url"] == allowed_url
-    kwargs = captured["kwargs"]
-    assert kwargs["timeout"] == (5, 15)
-    assert kwargs["allow_redirects"] is False
-    assert kwargs["stream"] is True
+    i5_checks = [c for c in result.checks if c.id == "I5"]
+    assert len(i5_checks) == 1
+    assert i5_checks[0].result == arkhe_preflight.FAIL
+    assert "FAIL_CLOSED" in i5_checks[0].detail
