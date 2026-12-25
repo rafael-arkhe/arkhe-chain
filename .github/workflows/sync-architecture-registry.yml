@@ -7,6 +7,7 @@ on:
     paths:
       - "architecture-registry.toml"
       - "scripts/check_architecture_registry.py"
+      - ".github/workflows/sync-architecture-registry.yml"
   workflow_dispatch:
 
 permissions:

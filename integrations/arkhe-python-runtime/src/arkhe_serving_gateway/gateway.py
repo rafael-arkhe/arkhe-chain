@@ -115,22 +115,6 @@ _ALLOWED_ASK_PROOF_KEYS: frozenset[str] = frozenset(
         "algorithm_card_digest",
     }
 )
-_ALLOWED_VISION_PAYLOAD_KEYS: frozenset[str] = frozenset(
-    {
-        "regions",
-        "extracted_text",
-        "text",
-    }
-)
-_ALLOWED_VISION_REGION_KEYS: frozenset[str] = frozenset(
-    {
-        "region_id",
-        "label",
-        "text",
-        "bbox",
-        "confidence",
-    }
-)
 
 
 _JCS_MAX_SAFE_INT = 9_007_199_254_740_991
@@ -233,11 +217,20 @@ _VARY_JOB_STATUS = "Authorization, X-Tenant-Id"
 _TERMINAL_JOB_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.REJECTED})
 
 
+_ALLOWED_VISION_ROOT_KEYS = frozenset({"regions", "extracted_text", "text"})
+_ALLOWED_VISION_REGION_KEYS = frozenset({"region_id", "label", "text", "bbox", "confidence"})
+
+
 def _reject_non_finite_json_constant(constant: str) -> Any:
     """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`) em fail-closed."""
     raise ValueError(
         f"FAIL_CLOSED: constante JSON não finita proibida em payload do gateway: {constant!r}"
     )
+
+
+def _loads_strict_json(raw: str) -> Any:
+    """Desserializa JSON estrito em modo fail-closed, rejeitando `NaN`/`Infinity`/`-Infinity`."""
+    return json.loads(raw, parse_constant=_reject_non_finite_json_constant)
 
 
 def _compute_strong_etag(payload_bytes: bytes) -> str:
@@ -2009,7 +2002,7 @@ class UpstreamInferenceProxy:
             if data_str == "[DONE]":
                 break
             try:
-                chunk = json.loads(data_str, parse_constant=_reject_non_finite_json_constant)
+                chunk = _loads_strict_json(data_str)
             except ValueError as exc:
                 raise UpstreamServingError(
                     "vllm_malformed_chunk",
@@ -2038,7 +2031,7 @@ class UpstreamInferenceProxy:
             if not line:
                 continue
             try:
-                chunk = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+                chunk = _loads_strict_json(line)
             except ValueError as exc:
                 raise UpstreamServingError(
                     "ollama_malformed_chunk",
@@ -2183,25 +2176,23 @@ class UpstreamInferenceProxy:
 
         if cleaned.startswith("{"):
             try:
-                parsed = json.loads(cleaned, parse_constant=_reject_non_finite_json_constant)
+                parsed = _loads_strict_json(cleaned)
             except ValueError as exc:
                 raise UpstreamServingError(
                     "vision_malformed_response",
-                    f"FAIL_CLOSED: payload JSON de regiões malformado ou com constante não finita retornado pelo VLM/OCR: {exc}",
+                    f"FAIL_CLOSED: resposta JSON malformada ou com constante não finita recebida do VLM/OCR: {exc}",
                 ) from exc
             if not isinstance(parsed, dict):
                 raise UpstreamServingError(
                     "vision_malformed_response",
                     "FAIL_CLOSED: payload de regiões do VLM/OCR não é um objeto JSON.",
                 )
-            if not (set(parsed.keys()) <= _ALLOWED_VISION_PAYLOAD_KEYS):
-                unknown_keys = sorted(
-                    str(k) for k in set(parsed.keys()) - _ALLOWED_VISION_PAYLOAD_KEYS
-                )
+            unexpected_root_keys = sorted(set(parsed.keys()) - _ALLOWED_VISION_ROOT_KEYS)
+            if unexpected_root_keys:
                 raise UpstreamServingError(
-                    "vision_malformed_region",
-                    "FAIL_CLOSED: chaves desconhecidas no payload de regiões do VLM/OCR: "
-                    f"{', '.join(unknown_keys)}.",
+                    "vision_malformed_response",
+                    "FAIL_CLOSED: resposta JSON do VLM/OCR contém chaves não permitidas na raiz: "
+                    f"{', '.join(unexpected_root_keys)}.",
                 )
             raw_regions = parsed.get("regions")
             if not isinstance(raw_regions, list) or not raw_regions:
@@ -2216,14 +2207,12 @@ class UpstreamInferenceProxy:
                         "vision_malformed_region",
                         f"Região #{idx} retornada pelo VLM/OCR não é um objeto válido.",
                     )
-                if not (set(item.keys()) <= _ALLOWED_VISION_REGION_KEYS):
-                    unknown_region_keys = sorted(
-                        str(k) for k in set(item.keys()) - _ALLOWED_VISION_REGION_KEYS
-                    )
+                unexpected_region_keys = sorted(set(item.keys()) - _ALLOWED_VISION_REGION_KEYS)
+                if unexpected_region_keys:
                     raise UpstreamServingError(
-                        "vision_malformed_region",
-                        f"FAIL_CLOSED: chaves desconhecidas na região #{idx} retornada pelo VLM/OCR: "
-                        f"{', '.join(unknown_region_keys)}.",
+                        "vision_malformed_response",
+                        f"FAIL_CLOSED: região #{idx} retornada pelo VLM/OCR contém chaves não permitidas: "
+                        f"{', '.join(unexpected_region_keys)}.",
                     )
                 raw_bbox = item.get("bbox")
                 if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
@@ -2238,12 +2227,26 @@ class UpstreamInferenceProxy:
                         float(raw_bbox[2]),
                         float(raw_bbox[3]),
                     )
+                    confidence = float(item.get("confidence", 1.0))
+                except (TypeError, ValueError) as exc:
+                    raise UpstreamServingError(
+                        "vision_malformed_region",
+                        f"Região #{idx} inválida retornada pelo VLM/OCR: {exc}",
+                    ) from exc
+                if not all(math.isfinite(coord) for coord in bbox_tuple) or not math.isfinite(
+                    confidence
+                ):
+                    raise UpstreamServingError(
+                        "vision_malformed_response",
+                        f"Região #{idx} retornada pelo VLM/OCR contém valor não finito em bbox/confidence.",
+                    )
+                try:
                     region = GroundedRegion(
                         region_id=str(item.get("region_id") or f"region-{idx}"),
                         label=str(item.get("label") or "text"),
                         text=str(item.get("text") or "").strip(),
                         bbox=bbox_tuple,
-                        confidence=float(item.get("confidence", 1.0)),
+                        confidence=confidence,
                         image_sha256=image_sha256,
                     )
                 except (TypeError, ValueError, ValidationError) as exc:

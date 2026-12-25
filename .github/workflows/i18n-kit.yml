@@ -17,9 +17,11 @@ on:
       - main
     paths:
       - "packages/i18n-kit/**"
+      - ".github/workflows/i18n-kit.yml"
       - "package.json"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
+      - ".github/workflows/i18n-kit.yml"
   release:
     types: [published]
 
