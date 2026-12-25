@@ -1066,6 +1066,9 @@ contract ActionGate {
         if (modelRegistry.isModelRefuted(req.modelId)) {
             return _shortCircuitGFail(ReasonCodes.REJECTED_MODEL_REFUTED, req.proposalHash);
         }
+        if (modelRegistry.isOpenWeightAdvisoryOnly(req.modelId)) {
+            return _shortCircuitGFail(ReasonCodes.REJECTED_OPEN_WEIGHT_ADVISORY_ONLY, req.proposalHash);
+        }
 
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
         digests.hasDualFactor = isV2 && ((req.capabilityFlags & CAP_DUAL_FACTOR_BN254_TEE) != 0);
