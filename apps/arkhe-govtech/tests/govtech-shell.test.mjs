@@ -1764,3 +1764,39 @@ test('test_govtech_new_case_persists_draft_guards_unload_and_supports_save_short
     'changeTab não deve apagar o rascunho local ao trocar de aba',
   );
 });
+
+test('GovtechShell: logout fail-closed via useLogoutAction e retry travado com isFetching', () => {
+  const shellSrc = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\buseLogoutAction\b[^}]*\}\s*from\s*['"]@arkhe\/ui['"]/,
+    'components/govtech-shell.tsx deve importar useLogoutAction de @arkhe/ui',
+  );
+  assert.doesNotMatch(
+    shellSrc,
+    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState/,
+    'components/govtech-shell.tsx não deve duplicar estado local logoutBusy',
+  );
+  assert.doesNotMatch(
+    shellSrc,
+    /\[\s*logoutError\s*,\s*setLogoutError\s*\]\s*=\s*useState/,
+    'components/govtech-shell.tsx não deve duplicar estado local logoutError',
+  );
+  assert.match(
+    shellSrc,
+    /const\s*\{[^}]*\blogoutBusy\b[^}]*\blogoutError\b[^}]*\bhandleLogout\b[^}]*\}\s*=\s*useLogoutAction\(\s*\{[\s\S]*?onLogout:\s*async\s*\(\)\s*=>\s*\{[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\)[\s\S]*?queryClient\.clear\(\)[\s\S]*?window\.location\.assign\(/,
+    'components/govtech-shell.tsx deve delegar logout fail-closed para useLogoutAction de @arkhe/ui',
+  );
+  assert.match(
+    shellSrc,
+    /<button[\s\S]*?type="button"[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+handleLogout\(\)\}[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy \|\| undefined\}[\s\S]*?aria-label="Sair da conta"/,
+    'botão Sair da conta em components/govtech-shell.tsx deve expor type="button", disabled={logoutBusy}, aria-busy={logoutBusy || undefined} e chamar handleLogout()',
+  );
+  assert.match(
+    appSrc,
+    /if\s*\(\s*!data\s*\)\s*return\s*<div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">[\s\S]*?<button\s+type="button"\s+disabled=\{q\.isFetching\}\s+onClick=\{\(\)\s*=>\s*void\s+q\.refetch\(\)\}>Tentar novamente<\/button>/,
+    'botão Tentar novamente no erro de carregamento de components/govtech-app.tsx deve declarar type="button" e disabled={q.isFetching}',
+  );
+});

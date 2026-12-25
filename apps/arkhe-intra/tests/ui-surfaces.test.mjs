@@ -4534,21 +4534,37 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
 
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
 
-  // 2. Logout fail-closed com guarda explícita logoutBusy
+  // 2. Logout fail-closed via hook compartilhado useLogoutAction de @arkhe/ui (sem estado duplicado)
+  const uiIndex = readFromUiTarball('package/dist/index.js');
   assert.match(
-    shellSrc,
-    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState\(\s*false\s*\)/,
-    'components/shell.tsx deve declarar estado booleano explícito logoutBusy',
+    uiIndex,
+    /\buseLogoutAction\b/,
+    '@arkhe/ui deve exportar o contrato compartilhado useLogoutAction',
   );
   assert.match(
     shellSrc,
-    /if\s*\(\s*logoutBusy\s*\)\s*return;[\s\S]*?setLogoutBusy\(\s*true\s*\)[\s\S]*?setLogoutError\(\s*''\s*\)[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\)[\s\S]*?finally\s*\{[\s\S]*?setLogoutBusy\(\s*false\s*\)/,
-    'handler de logout em components/shell.tsx deve guardar reentrância com logoutBusy, limpar logoutError e liberar logoutBusy no finally',
+    /import\s*\{[^}]*\buseLogoutAction\b[^}]*\}\s*from\s*['"]@arkhe\/ui['"]/,
+    'components/shell.tsx deve importar useLogoutAction de @arkhe/ui',
+  );
+  assert.doesNotMatch(
+    shellSrc,
+    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState/,
+    'components/shell.tsx não deve duplicar estado local logoutBusy fora de useLogoutAction',
+  );
+  assert.doesNotMatch(
+    shellSrc,
+    /\[\s*logoutError\s*,\s*setLogoutError\s*\]\s*=\s*useState/,
+    'components/shell.tsx não deve duplicar estado local logoutError fora de useLogoutAction',
   );
   assert.match(
     shellSrc,
-    /<button[\s\S]*?aria-label="Sair da conta"[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy \|\| undefined\}/,
-    'botão Sair da conta em components/shell.tsx deve aplicar disabled={logoutBusy} e aria-busy={logoutBusy || undefined}',
+    /const\s*\{[^}]*\blogoutBusy\b[^}]*\blogoutError\b[^}]*\bhandleLogout\b[^}]*\}\s*=\s*useLogoutAction\(\s*\{[\s\S]*?onLogout:\s*async\s*\(\)\s*=>\s*\{[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\)[\s\S]*?queryClient\.clear\(\)[\s\S]*?setMenuOpen\(\s*false\s*\)[\s\S]*?router\.push\(\s*'\/login'\s*\)/,
+    'components/shell.tsx deve delegar logout fail-closed para useLogoutAction de @arkhe/ui',
+  );
+  assert.match(
+    shellSrc,
+    /<button[\s\S]*?aria-label="Sair da conta"[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy \|\| undefined\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+handleLogout\(\)\}/,
+    'botão Sair da conta em components/shell.tsx deve aplicar disabled={logoutBusy}, aria-busy={logoutBusy || undefined} e chamar handleLogout()',
   );
 
   // 3. Banner de status sem ternário binário preso em Consultando… e com retry no ramo de erro
