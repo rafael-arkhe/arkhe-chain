@@ -8,7 +8,12 @@
 //! assinadas de heartbeat on-chain ([`SignedHeartbeatUpdate`]).
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{
+    de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize,
+};
+use std::collections::HashSet;
+use std::fmt;
 use thiserror::Error;
 
 /// Versão canônica do protocolo de segurança IPC.
@@ -261,6 +266,7 @@ pub enum EtherCatRingTopologyState {
 
 /// Contrato unificado de diagnóstico de topologia e latência do anel EtherCAT (18/15 DOFs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EtherCatRingDiagnostics {
     pub topology_state: EtherCatRingTopologyState,
     pub upper_dof: u8,
@@ -319,7 +325,7 @@ impl EtherCatRingDiagnostics {
 /// Decisão serializável de verificação de capacidade (`check_capability`).
 #[must_use = "decisões de capacidade não devem ser descartadas silenciosamente"]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapabilityCheckDecision {
     Allow { action: String },
     Deny { reason: String },
@@ -327,6 +333,7 @@ pub enum CapabilityCheckDecision {
 
 /// Carga útil de comando de atuador submetida para clamping determinístico pré-token (`CG-2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActuatorCommandPayload {
     pub joint_id: String,
     pub torque_nm: f64,
@@ -339,6 +346,7 @@ pub struct ActuatorCommandPayload {
 
 /// Atualização assinada de TTL de heartbeat proveniente do `arkhe-heartbeat-bridge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedHeartbeatUpdate {
     pub juno_height: u64,
     pub juno_timestamp: u64,
@@ -429,7 +437,7 @@ impl SignedHeartbeatUpdate {
 }
 
 /// Comandos unificados do protocolo canônico `arkhe-safety-protocol`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum CanonicalSafetyCommand {
     Status,
@@ -479,6 +487,132 @@ pub enum CanonicalSafetyCommand {
     },
 }
 
+/// Representação wire estrita de [`CanonicalSafetyCommand`] com `deny_unknown_fields`.
+///
+/// Usa variantes struct vazias para `Status {}` e `Health {}` para contornar a
+/// limitação do `serde` em variantes unitárias de enums com tag interna
+/// (`#[serde(tag = "command")]`), preservando a API pública de [`CanonicalSafetyCommand`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum CanonicalSafetyCommandWire {
+    Status {},
+    Health {},
+    Heartbeat {
+        seq: u64,
+        #[serde(default)]
+        onchain_update: Option<SignedHeartbeatUpdate>,
+    },
+    PreDispatch {
+        intent_digest: String,
+        action: String,
+        principal: String,
+        #[serde(default)]
+        policy_digest: Option<String>,
+        #[serde(default)]
+        semantic_payload: Option<serde_json::Value>,
+    },
+    PostExecution {
+        intent_digest: String,
+        authorization_ref: String,
+        outcome: String,
+    },
+    ActuatorCommand {
+        payload: ActuatorCommandPayload,
+    },
+    CheckCapability {
+        principal: String,
+        action: String,
+        scope: String,
+        now: u64,
+    },
+    #[serde(alias = "trigger_estop")]
+    TriggerEStop {
+        reason: String,
+    },
+    OperatorReset {
+        reason: String,
+    },
+    DisableSafety {
+        reason: String,
+    },
+    ModifyLimits {
+        #[serde(default)]
+        joint_id: Option<String>,
+        max_torque_nm: f64,
+    },
+}
+
+impl From<CanonicalSafetyCommandWire> for CanonicalSafetyCommand {
+    fn from(wire: CanonicalSafetyCommandWire) -> Self {
+        match wire {
+            CanonicalSafetyCommandWire::Status {} => Self::Status,
+            CanonicalSafetyCommandWire::Health {} => Self::Health,
+            CanonicalSafetyCommandWire::Heartbeat {
+                seq,
+                onchain_update,
+            } => Self::Heartbeat {
+                seq,
+                onchain_update,
+            },
+            CanonicalSafetyCommandWire::PreDispatch {
+                intent_digest,
+                action,
+                principal,
+                policy_digest,
+                semantic_payload,
+            } => Self::PreDispatch {
+                intent_digest,
+                action,
+                principal,
+                policy_digest,
+                semantic_payload,
+            },
+            CanonicalSafetyCommandWire::PostExecution {
+                intent_digest,
+                authorization_ref,
+                outcome,
+            } => Self::PostExecution {
+                intent_digest,
+                authorization_ref,
+                outcome,
+            },
+            CanonicalSafetyCommandWire::ActuatorCommand { payload } => {
+                Self::ActuatorCommand { payload }
+            }
+            CanonicalSafetyCommandWire::CheckCapability {
+                principal,
+                action,
+                scope,
+                now,
+            } => Self::CheckCapability {
+                principal,
+                action,
+                scope,
+                now,
+            },
+            CanonicalSafetyCommandWire::TriggerEStop { reason } => Self::TriggerEStop { reason },
+            CanonicalSafetyCommandWire::OperatorReset { reason } => Self::OperatorReset { reason },
+            CanonicalSafetyCommandWire::DisableSafety { reason } => Self::DisableSafety { reason },
+            CanonicalSafetyCommandWire::ModifyLimits {
+                joint_id,
+                max_torque_nm,
+            } => Self::ModifyLimits {
+                joint_id,
+                max_torque_nm,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CanonicalSafetyCommand {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        CanonicalSafetyCommandWire::deserialize(deserializer).map(Into::into)
+    }
+}
+
 /// Parâmetros nomeados para emissão e selagem criptográfica de um [`CanonicalSafetyReceipt`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafetyReceiptInput {
@@ -498,6 +632,7 @@ pub struct SafetyReceiptInput {
 
 /// Recibo canônico assinado em Ed25519 e encadeado em BLAKE3 emitido por `arkhe-safety-daemon`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonicalSafetyReceipt {
     #[serde(default)]
     pub seq: u64,
@@ -679,14 +814,24 @@ impl CanonicalSafetyReceipt {
 
 /// Resumo de avaliação de comando de atuador na resposta canônica.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonicalCommandEvaluation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamped: Option<serde_json::Value>,
     pub pre_token_clamp_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_verdict: Option<String>,
     pub released_to_wbc: bool,
     pub applied_torque_nm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_state: Option<SafetyEStopState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_closed_triggered: Option<bool>,
 }
 
 /// Envelope de resposta canônico retornado por `arkhe-safety-daemon`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonicalSafetyResponse {
     pub ok: bool,
     #[serde(default)]
@@ -722,6 +867,8 @@ pub struct CanonicalSafetyResponse {
     pub external_heartbeat_ttl_remaining_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_evaluation: Option<CanonicalCommandEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_stop_telemetry: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_decision: Option<CapabilityCheckDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -766,6 +913,7 @@ impl CanonicalSafetyResponse {
     ///     external_heartbeat_fresh: true,
     ///     external_heartbeat_ttl_remaining_secs: None,
     ///     command_evaluation: None,
+    ///     active_stop_telemetry: None,
     ///     capability_decision: None,
     ///     receipt: None,
     ///     ethercat_ring: None,
@@ -812,7 +960,105 @@ pub fn encode_json_line<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolErro
     Ok(bytes)
 }
 
-/// Desserializa uma linha JSON canônica aplicando limites de tamanho fail-closed.
+struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if seen.contains(&key) {
+                *self.0 = Some(key);
+                return Err(de::Error::custom("chave JSON duplicada"));
+            }
+            seen.insert(key);
+            map.next_value_seed(DuplicateKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+fn reject_duplicate_json_keys(trimmed: &str) -> Result<(), ProtocolError> {
+    let mut duplicate_key = None;
+    let mut deserializer = serde_json::Deserializer::from_str(trimmed);
+    let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
+    if let Some(key) = duplicate_key {
+        return Err(ProtocolError::DuplicateJsonKey(key));
+    }
+    scan.map_err(|e| ProtocolError::Json(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| ProtocolError::Json(e.to_string()))
+}
+
+/// Desserializa uma linha JSON canônica aplicando limites de tamanho e rejeição
+/// fail-closed de chaves JSON duplicadas em qualquer nível de aninhamento.
 pub fn decode_json_line<T: DeserializeOwned>(line: &str) -> Result<T, ProtocolError> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -824,6 +1070,7 @@ pub fn decode_json_line<T: DeserializeOwned>(line: &str) -> Result<T, ProtocolEr
             max: MAX_CANONICAL_LINE_BYTES,
         });
     }
+    reject_duplicate_json_keys(trimmed)?;
     serde_json::from_str(trimmed).map_err(|e| ProtocolError::Json(e.to_string()))
 }
 

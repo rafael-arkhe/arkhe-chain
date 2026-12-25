@@ -28,6 +28,7 @@ fn nominal_response_with_ring(ring: EtherCatRingDiagnostics) -> CanonicalSafetyR
         external_heartbeat_fresh: true,
         external_heartbeat_ttl_remaining_secs: None,
         command_evaluation: None,
+        active_stop_telemetry: None,
         capability_decision: None,
         receipt: None,
         ethercat_ring: Some(ring),
