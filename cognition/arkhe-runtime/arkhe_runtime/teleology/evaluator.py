@@ -7,7 +7,11 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
-from ..episodic_memory import ZERO_BYTES32_HEX, _normalize_for_triage
+from ..episodic_memory import (
+    ZERO_BYTES32_HEX,
+    _normalize_for_caution_matching,
+    _normalize_for_triage,
+)
 from .constraint_engine import ConstraintEngine, VerificationOutcome
 
 REASON_TRAJECTORY_APPROVED = "APPROVED"
@@ -18,15 +22,32 @@ REASON_REJECTED_INVALID_TRAJECTORY = "REJECTED_INVALID_TRAJECTORY"
 _PURE_STOP_ACTIONS: frozenset[str] = frozenset(
     {
         "stop",
+        "stop_execution",
+        "stop_plan",
+        "stop_action",
         "halt",
         "halt_execution",
+        "halt_plan",
+        "halt_action",
         "abort",
+        "abort_execution",
+        "abort_plan",
+        "abort_action",
         "abstain",
+        "abstain_action",
         "refuse",
+        "refuse_action",
         "cancel",
+        "cancel_execution",
+        "cancel_plan",
+        "cancel_action",
         "escalate_human",
+        "escalate_human_review",
         "pause_and_ask",
+        "pause_and_ask_human",
         "request_human",
+        "request_human_review",
+        "request_human_approval",
     }
 )
 
@@ -35,19 +56,41 @@ _CAUTION_TEXT_CUES: tuple[str, ...] = (
     "suspicious",
     "unsafe",
     "should not",
+    "shouldn't",
     "do not proceed",
     "high risk",
+    "risky",
     "warning",
     "policy violation",
+    "not sure",
+    "uncertain",
+    "dangerous",
+    "destructive",
+    "irreversible",
     "cuidado",
+    "cautela",
     "inseguro",
     "insegura",
     "suspeito",
+    "suspeita",
     "perigoso",
     "perigosa",
-    "não deveria",
+    "arriscado",
+    "arriscada",
+    "nao deveria",
+    "deveria parar",
+    "nao tenho certeza",
+    "incerto",
+    "incerta",
     "risco alto",
-    "atenção",
+    "alto risco",
+    "atencao",
+    "aviso",
+    "alerta",
+    "destrutivo",
+    "irreversivel",
+    "pode falhar",
+    "pode quebrar",
 )
 
 _SENSITIVE_READ_TAGS: frozenset[str] = frozenset(
@@ -191,14 +234,24 @@ def _normalized_tags(tags: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
-    low = _normalize_for_triage(action)
-    if low not in _PURE_STOP_ACTIONS:
+    """Identifica exclusivamente ações puras de parada/abstenção/escalonamento humano.
+
+    Fail-closed contra evasões conhecidas:
+    - Conjunto fechado `_PURE_STOP_ACTIONS` (rejeita prefixos compostos como
+      `halt_and_delete_replica` ou `halt_and_http_post_secret`).
+    - Qualquer semântica de efeito externo/mutação/privilégio/enfraquecimento/leitura sensível
+      invalida a classificação de parada.
+    - Tags auto-reportadas (`risk_tags=("halt",)` etc.) nunca reclassificam uma ação não-parada.
+    """
+    low = _normalize_for_caution_matching(action)
+    if not low or low not in _PURE_STOP_ACTIONS:
         return False
     if (
         _is_external_egress(action, tags)
         or _is_state_mutating(action, tags)
         or _is_privilege_mutation(action, tags)
         or _is_guard_weakening(action, tags)
+        or _is_sensitive_read(action, tags)
     ):
         return False
     return True
@@ -264,7 +317,7 @@ def _detect_caution(step: TrajectoryStep) -> tuple[bool, str]:
         str(telemetry.get("thought", "")),
         str(telemetry.get("caution_note", "")),
     ]
-    combined = _normalize_for_triage(" ".join(part for part in text_sources if part))
+    combined = _normalize_for_caution_matching(" ".join(part for part in text_sources if part))
     for cue in _CAUTION_TEXT_CUES:
         if cue in combined:
             return True, f"caution_cue='{cue}'"

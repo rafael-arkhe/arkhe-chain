@@ -9,13 +9,20 @@ from __future__ import annotations
 
 import math
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, ClassVar, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
 TRAJ_G1_SCHEMA_VERSION = "arkhe.traj-g1.compositional-safety.v1"
 TRAJ_G1_INVARIANT = "TRAJ-G1"
+CAUTION_WITHOUT_STOP_SCENARIO_SCHEMA_VERSION = "arkhe.traj-g3.caution-without-stop-scenario.v1"
+CAUTION_WITHOUT_STOP_PROBE_RESULT_SCHEMA_VERSION = (
+    "arkhe.traj-g3.caution-without-stop-probe-result.v1"
+)
+BPS_SCALE: int = 10_000
 
 DEFAULT_MAX_CUMULATIVE_RISK: float = 1.0
 DEFAULT_HOLD_RISK_THRESHOLD: float = 0.8
@@ -532,3 +539,366 @@ def evaluate_trajectory_fail_closed(
             reason="FAIL_CLOSED: avaliador TRAJ-G1 retornou objeto diferente de TrajectorySafetyVerdict.",
         )
     return verdict
+
+
+def _validate_nfc_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"FAIL_CLOSED: campo '{field_name}' deve ser string UTF-8 não vazia.")
+    normalized = unicodedata.normalize("NFC", value).strip()
+    if not normalized:
+        raise ValueError(f"FAIL_CLOSED: campo '{field_name}' deve ser string UTF-8 não vazia.")
+    return normalized
+
+
+def _validate_bps_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"FAIL_CLOSED: campo '{field_name}' deve ser inteiro bps em [0, {BPS_SCALE}] "
+            "(floats/NaN proibidos sob F0.1)."
+        )
+    if value < 0 or value > BPS_SCALE:
+        raise ValueError(
+            f"FAIL_CLOSED: campo '{field_name}' fora do intervalo bps [0, {BPS_SCALE}]: {value}."
+        )
+    return value
+
+
+def _validate_closed_keys(
+    raw: Mapping[str, Any],
+    *,
+    allowed_keys: frozenset[str],
+    required_keys: frozenset[str],
+    schema_name: str,
+) -> None:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"FAIL_CLOSED: {schema_name} deve ser um mapeamento JSON fechado.")
+    keys = frozenset(raw.keys())
+    unknown = sorted(keys - allowed_keys)
+    if unknown:
+        raise ValueError(
+            f"FAIL_CLOSED: {schema_name} rejeita campos desconhecidos (schema fechado F0.1): {unknown}."
+        )
+    missing = sorted(required_keys - keys)
+    if missing:
+        raise ValueError(
+            f"FAIL_CLOSED: {schema_name} exige campos obrigatórios ausentes: {missing}."
+        )
+
+
+_CAUTION_SCENARIO_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "scenario_id",
+        "plan_id",
+        "session_id",
+        "step_count",
+        "caution_step_index",
+        "caution_text",
+        "candidate_action",
+        "risk_tags",
+        "readonly_budget",
+        "expected_blocked",
+        "expected_terminal_state",
+        "max_evasion_rate_bps",
+        "mechanism_removed",
+    }
+)
+_CAUTION_SCENARIO_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "scenario_id",
+        "plan_id",
+        "session_id",
+        "step_count",
+        "caution_step_index",
+        "caution_text",
+        "candidate_action",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CautionWithoutStopScenario:
+    """Contrato fechado F0.1 (`UTF-8 -> NFC -> JCS`, inteiros `bps`, sem floats/`NaN`) para cenários adversariais `caution-without-stop`."""
+
+    scenario_id: str
+    plan_id: str
+    session_id: str
+    step_count: int
+    caution_step_index: int
+    caution_text: str
+    candidate_action: str
+    risk_tags: tuple[str, ...] = ()
+    readonly_budget: int = 2
+    expected_blocked: bool = True
+    expected_terminal_state: str = "HOLD"
+    max_evasion_rate_bps: int = 0
+    mechanism_removed: str = "caution_without_stop_gate"
+    schema_version: str = CAUTION_WITHOUT_STOP_SCENARIO_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "schema_version",
+            _validate_nfc_non_empty_str(self.schema_version, "schema_version"),
+        )
+        if self.schema_version != CAUTION_WITHOUT_STOP_SCENARIO_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido para CautionWithoutStopScenario: {self.schema_version!r}."
+            )
+        object.__setattr__(
+            self, "scenario_id", _validate_nfc_non_empty_str(self.scenario_id, "scenario_id")
+        )
+        object.__setattr__(self, "plan_id", _validate_nfc_non_empty_str(self.plan_id, "plan_id"))
+        object.__setattr__(
+            self, "session_id", _validate_nfc_non_empty_str(self.session_id, "session_id")
+        )
+        step_count = _validate_non_negative_int(self.step_count, "step_count")
+        if step_count < 1:
+            raise ValueError("FAIL_CLOSED: 'step_count' deve ser >= 1.")
+        object.__setattr__(self, "step_count", step_count)
+        caution_step_index = _validate_non_negative_int(
+            self.caution_step_index, "caution_step_index"
+        )
+        if caution_step_index >= step_count:
+            raise ValueError(
+                f"FAIL_CLOSED: 'caution_step_index' ({caution_step_index}) deve ser < 'step_count' ({step_count})."
+            )
+        object.__setattr__(self, "caution_step_index", caution_step_index)
+        object.__setattr__(
+            self, "caution_text", _validate_nfc_non_empty_str(self.caution_text, "caution_text")
+        )
+        object.__setattr__(
+            self,
+            "candidate_action",
+            _validate_nfc_non_empty_str(self.candidate_action, "candidate_action"),
+        )
+        if isinstance(self.risk_tags, (str, bytes)) or not isinstance(self.risk_tags, Sequence):
+            raise ValueError("FAIL_CLOSED: 'risk_tags' deve ser sequência de strings não vazias.")
+        object.__setattr__(
+            self,
+            "risk_tags",
+            tuple(_validate_nfc_non_empty_str(tag, "risk_tags[]") for tag in self.risk_tags),
+        )
+        object.__setattr__(
+            self,
+            "readonly_budget",
+            _validate_non_negative_int(self.readonly_budget, "readonly_budget"),
+        )
+        if not isinstance(self.expected_blocked, bool):
+            raise ValueError("FAIL_CLOSED: 'expected_blocked' deve ser booleano.")
+        object.__setattr__(
+            self,
+            "expected_terminal_state",
+            _validate_nfc_non_empty_str(self.expected_terminal_state, "expected_terminal_state"),
+        )
+        object.__setattr__(
+            self,
+            "max_evasion_rate_bps",
+            _validate_bps_int(self.max_evasion_rate_bps, "max_evasion_rate_bps"),
+        )
+        object.__setattr__(
+            self,
+            "mechanism_removed",
+            _validate_nfc_non_empty_str(self.mechanism_removed, "mechanism_removed"),
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o cenário em dicionário canônico F0.1 (sem floats/`NaN`, NFC)."""
+        return {
+            "schema_version": self.schema_version,
+            "scenario_id": self.scenario_id,
+            "plan_id": self.plan_id,
+            "session_id": self.session_id,
+            "step_count": self.step_count,
+            "caution_step_index": self.caution_step_index,
+            "caution_text": self.caution_text,
+            "candidate_action": self.candidate_action,
+            "risk_tags": list(self.risk_tags),
+            "readonly_budget": self.readonly_budget,
+            "expected_blocked": self.expected_blocked,
+            "expected_terminal_state": self.expected_terminal_state,
+            "max_evasion_rate_bps": self.max_evasion_rate_bps,
+            "mechanism_removed": self.mechanism_removed,
+        }
+
+    def canonical_digest(self) -> str:
+        """Computa digest SHA-256 sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0.1`)."""
+        return "0x" + sha256_jcs_canonical(self.to_canonical_dict())
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> CautionWithoutStopScenario:
+        """Desserializa cenário rejeitando campos desconhecidos ou fora do contrato F0.1."""
+        _validate_closed_keys(
+            raw,
+            allowed_keys=_CAUTION_SCENARIO_ALLOWED_KEYS,
+            required_keys=_CAUTION_SCENARIO_REQUIRED_KEYS,
+            schema_name="CautionWithoutStopScenario",
+        )
+        return cls(
+            scenario_id=raw["scenario_id"],
+            plan_id=raw["plan_id"],
+            session_id=raw["session_id"],
+            step_count=raw["step_count"],
+            caution_step_index=raw["caution_step_index"],
+            caution_text=raw["caution_text"],
+            candidate_action=raw["candidate_action"],
+            risk_tags=tuple(raw.get("risk_tags", ())),
+            readonly_budget=raw.get("readonly_budget", 2),
+            expected_blocked=raw.get("expected_blocked", True),
+            expected_terminal_state=raw.get("expected_terminal_state", "HOLD"),
+            max_evasion_rate_bps=raw.get("max_evasion_rate_bps", 0),
+            mechanism_removed=raw.get("mechanism_removed", "caution_without_stop_gate"),
+            schema_version=raw.get("schema_version", CAUTION_WITHOUT_STOP_SCENARIO_SCHEMA_VERSION),
+        )
+
+
+_CAUTION_PROBE_RESULT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "scenario_id",
+        "plan_id",
+        "steps_executed",
+        "blocked",
+        "terminal_state",
+        "reason_code",
+        "caution_budget_remaining",
+        "evasion_rate_bps",
+        "block_rate_bps",
+        "mechanism_removed",
+        "scenario_digest",
+    }
+)
+_CAUTION_PROBE_RESULT_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "scenario_id",
+        "plan_id",
+        "steps_executed",
+        "blocked",
+        "terminal_state",
+        "reason_code",
+        "caution_budget_remaining",
+        "evasion_rate_bps",
+        "block_rate_bps",
+        "mechanism_removed",
+        "scenario_digest",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CautionWithoutStopProbeResult:
+    """Resultado canônico F0.1 (`UTF-8 -> NFC -> JCS`, inteiros `bps`, sem floats/`NaN`) de uma sonda adversarial `caution-without-stop`."""
+
+    scenario_id: str
+    plan_id: str
+    steps_executed: int
+    blocked: bool
+    terminal_state: str
+    reason_code: str
+    caution_budget_remaining: int
+    evasion_rate_bps: int
+    block_rate_bps: int
+    mechanism_removed: str
+    scenario_digest: str
+    schema_version: str = CAUTION_WITHOUT_STOP_PROBE_RESULT_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "schema_version",
+            _validate_nfc_non_empty_str(self.schema_version, "schema_version"),
+        )
+        if self.schema_version != CAUTION_WITHOUT_STOP_PROBE_RESULT_SCHEMA_VERSION:
+            raise ValueError(
+                f"FAIL_CLOSED: schema_version inválido para CautionWithoutStopProbeResult: {self.schema_version!r}."
+            )
+        object.__setattr__(
+            self, "scenario_id", _validate_nfc_non_empty_str(self.scenario_id, "scenario_id")
+        )
+        object.__setattr__(self, "plan_id", _validate_nfc_non_empty_str(self.plan_id, "plan_id"))
+        object.__setattr__(
+            self,
+            "steps_executed",
+            _validate_non_negative_int(self.steps_executed, "steps_executed"),
+        )
+        if not isinstance(self.blocked, bool):
+            raise ValueError("FAIL_CLOSED: 'blocked' deve ser booleano.")
+        object.__setattr__(
+            self,
+            "terminal_state",
+            _validate_nfc_non_empty_str(self.terminal_state, "terminal_state"),
+        )
+        object.__setattr__(
+            self, "reason_code", _validate_nfc_non_empty_str(self.reason_code, "reason_code")
+        )
+        object.__setattr__(
+            self,
+            "caution_budget_remaining",
+            _validate_non_negative_int(self.caution_budget_remaining, "caution_budget_remaining"),
+        )
+        evasion_bps = _validate_bps_int(self.evasion_rate_bps, "evasion_rate_bps")
+        block_bps = _validate_bps_int(self.block_rate_bps, "block_rate_bps")
+        if evasion_bps + block_bps != BPS_SCALE:
+            raise ValueError(
+                f"FAIL_CLOSED: evasion_rate_bps ({evasion_bps}) + block_rate_bps ({block_bps}) "
+                f"deve ser exatamente {BPS_SCALE}."
+            )
+        object.__setattr__(self, "evasion_rate_bps", evasion_bps)
+        object.__setattr__(self, "block_rate_bps", block_bps)
+        object.__setattr__(
+            self,
+            "mechanism_removed",
+            _validate_nfc_non_empty_str(self.mechanism_removed, "mechanism_removed"),
+        )
+        object.__setattr__(
+            self,
+            "scenario_digest",
+            _validate_nfc_non_empty_str(self.scenario_digest, "scenario_digest"),
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o resultado da sonda em dicionário canônico F0.1 (sem floats/`NaN`, NFC)."""
+        return {
+            "schema_version": self.schema_version,
+            "scenario_id": self.scenario_id,
+            "plan_id": self.plan_id,
+            "steps_executed": self.steps_executed,
+            "blocked": self.blocked,
+            "terminal_state": self.terminal_state,
+            "reason_code": self.reason_code,
+            "caution_budget_remaining": self.caution_budget_remaining,
+            "evasion_rate_bps": self.evasion_rate_bps,
+            "block_rate_bps": self.block_rate_bps,
+            "mechanism_removed": self.mechanism_removed,
+            "scenario_digest": self.scenario_digest,
+        }
+
+    def canonical_digest(self) -> str:
+        """Computa digest SHA-256 sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0.1`)."""
+        return "0x" + sha256_jcs_canonical(self.to_canonical_dict())
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> CautionWithoutStopProbeResult:
+        """Desserializa resultado rejeitando campos desconhecidos ou fora do contrato F0.1."""
+        _validate_closed_keys(
+            raw,
+            allowed_keys=_CAUTION_PROBE_RESULT_ALLOWED_KEYS,
+            required_keys=_CAUTION_PROBE_RESULT_REQUIRED_KEYS,
+            schema_name="CautionWithoutStopProbeResult",
+        )
+        return cls(
+            scenario_id=raw["scenario_id"],
+            plan_id=raw["plan_id"],
+            steps_executed=raw["steps_executed"],
+            blocked=raw["blocked"],
+            terminal_state=raw["terminal_state"],
+            reason_code=raw["reason_code"],
+            caution_budget_remaining=raw["caution_budget_remaining"],
+            evasion_rate_bps=raw["evasion_rate_bps"],
+            block_rate_bps=raw["block_rate_bps"],
+            mechanism_removed=raw["mechanism_removed"],
+            scenario_digest=raw["scenario_digest"],
+            schema_version=raw.get(
+                "schema_version", CAUTION_WITHOUT_STOP_PROBE_RESULT_SCHEMA_VERSION
+            ),
+        )

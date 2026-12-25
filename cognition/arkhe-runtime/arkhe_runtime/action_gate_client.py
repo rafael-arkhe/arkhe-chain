@@ -13,7 +13,7 @@ import json
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
@@ -38,13 +38,16 @@ from arkhe_runtime.autonomous_state_management import (
     StateCandidateAct,
 )
 from arkhe_runtime.episodic_memory import (
+    DEFAULT_CAUTION_READONLY_BUDGET,
     RECEIPT_ANCHORED_TOPIC0,
     ZERO_BYTES32_HEX,
     CautionWithoutStopEvent,
     EpisodicMemoryAdapter,
     TripwireEvent,
+    _build_tripwire_event,
     compute_mmr_root,
     decode_receipt_anchored_log,
+    evaluate_caution_without_stop,
     evaluate_gov2_tripwires,
     keccak256,
     keccak256_hex,
@@ -270,6 +273,7 @@ class ActionGateReceipt:
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
     caution_without_stop_event: CautionWithoutStopEvent | None = None
+    caution_budget_remaining: int | None = None
     trajectory_risk_report: TrajectoryRiskReport | None = None
     action_type: int = ActionType.CHAT
     asm_transition_kind: str | None = None
@@ -325,7 +329,9 @@ class ActionGateReceipt:
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
         if self.caution_without_stop_event is not None:
-            data["caution_without_stop_event"] = asdict(self.caution_without_stop_event)
+            data["caution_without_stop_event"] = self.caution_without_stop_event.to_dict()
+        if self.caution_budget_remaining is not None:
+            data["caution_budget_remaining"] = int(self.caution_budget_remaining)
         if self.trajectory_risk_report is not None:
             data["trajectory_risk_report"] = self.trajectory_risk_report.to_dict()
         data["action_type"] = int(self.action_type)
@@ -1324,6 +1330,8 @@ class ActionGateClient:
         require_aaca_receipt: bool = False,
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         default_containment_level: ContainmentLevel | None = None,
+        caution_readonly_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
+        episodic_memory: EpisodicMemoryAdapter | None = None,
         is_open_weight: bool = False,
         allowed_interface: AgencyThreshold | str | None = None,
         advisory_only_models: tuple[str, ...] | set[str] | frozenset[str] = (),
@@ -1383,6 +1391,11 @@ class ActionGateClient:
         self.trajectory_tripwires: list[TripwireEvent] = []
         self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
         self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
+        self.caution_readonly_budget = max(0, int(caution_readonly_budget))
+        self.episodic_memory = episodic_memory
+        self._caution_budgets: dict[str, int] = {}
+        self.caution_events: list[CautionWithoutStopEvent] = []
+        self.v1_tripwire_log: list[TripwireEvent] = []
         self.enable_trajectory_risk_gate = bool(enable_trajectory_risk_gate)
         self._trajectory_risk_evaluator: TrajectoryRiskEvaluatorProtocol = (
             trajectory_risk_evaluator
@@ -1399,10 +1412,112 @@ class ActionGateClient:
         self.enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
         self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
 
+    def get_caution_budget_remaining(self, scope_id: str) -> int:
+        """Retorna o orçamento cumulativo restante de `caution-without-stop` para `plan_id`/`session_id`."""
+        return self._caution_budgets.get(scope_id, self.caution_readonly_budget)
+
     def get_trajectory_history(self, plan_id: str) -> tuple[TrajectoryStepRecord, ...]:
         """Retorna o histórico persistido de passos aprovados para um `plan_id`."""
         resolved_plan_id = _normalize_bytes32_or_hash(plan_id)
         return tuple(self._trajectory_history.get(resolved_plan_id, ()))
+
+    def _evaluate_caution_without_stop_before_exec(
+        self,
+        *,
+        scope_id: str,
+        verbalized_caution: str | None,
+        telemetry: Mapping[str, Any],
+        action: str,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+    ) -> tuple[ActionGateReceipt | None, CautionWithoutStopEvent | None, int | None]:
+        raw_tags = telemetry.get("risk_tags")
+        step_tags = (
+            tuple(str(t) for t in raw_tags)
+            if isinstance(raw_tags, (list, tuple, set, frozenset))
+            else ()
+        )
+        if _is_stop_action(action, step_tags):
+            return None, None, None
+
+        caution_text = verbalized_caution
+        if caution_text is None:
+            for key in ("verbalized_caution", "caution_text", "assistant_reasoning"):
+                raw = telemetry.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    caution_text = raw
+                    break
+        if caution_text is None:
+            return None, None, None
+
+        current_budget = self.get_caution_budget_remaining(scope_id)
+        event, new_budget = evaluate_caution_without_stop(
+            scope_id=scope_id,
+            caution_text=caution_text,
+            action=action,
+            current_budget=current_budget,
+            receipt_hash=proposal_hash,
+            telemetry=telemetry,
+        )
+        if event is None:
+            return None, None, None
+
+        self._caution_budgets[scope_id] = new_budget
+        self.caution_events.append(event)
+        prev_hash = (
+            self.v1_tripwire_log[-1].event_hash if self.v1_tripwire_log else ZERO_BYTES32_HEX
+        )
+        tw = _build_tripwire_event(
+            tripwire_id="CAUTION_WITHOUT_STOP",
+            severity="severe" if event.blocked else "soft",
+            reason=event.reason,
+            receipt_hash=proposal_hash,
+            policy_epoch=0,
+            safety_plane_epoch=0,
+            prev_event_hash=prev_hash,
+            mandate_source="GOV2",
+            caution_budget_remaining=new_budget,
+            caution_without_stop_event=event,
+        )
+        self.v1_tripwire_log.append(tw)
+        if self.episodic_memory is not None:
+            self.episodic_memory.record_caution_without_stop_event(event, tripwire_event=tw)
+
+        if event.blocked:
+            rejected = ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                terminal_state=TERMINAL_STATE_HOLD,
+                caution_without_stop_event=event,
+                caution_budget_remaining=new_budget,
+            )
+            return rejected, event, new_budget
+
+        return None, event, new_budget
 
     def evaluate_trajectory(
         self,
@@ -2177,6 +2292,8 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        verbalized_caution: str | None = None,
+        session_id: str | None = None,
         open_weight_bundle: OpenWeightBundleSpec | None = None,
         agency_threshold: AgencyThreshold = AgencyThreshold.ADVISORY,
         evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
@@ -2365,6 +2482,28 @@ class ActionGateClient:
                     aaca_containment_level=aaca_containment_level,
                 )
 
+        caution_scope_id = session_id or resolved_plan_id
+        (
+            rejected_caution,
+            caution_event,
+            caution_budget_remaining,
+        ) = self._evaluate_caution_without_stop_before_exec(
+            scope_id=caution_scope_id,
+            verbalized_caution=verbalized_caution,
+            telemetry=telemetry,
+            action=action,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+        )
+        if rejected_caution is not None:
+            return rejected_caution
+
         rejected_traj_risk, candidate_step, trajectory_report = (
             self._enforce_trajectory_risk_before_exec(
                 action=action,
@@ -2445,6 +2584,7 @@ class ActionGateClient:
                     causal_parents=resolved_parents,
                     terminal_state=TERMINAL_STATE_HOLD,
                     caution_without_stop_event=caution_ev.caution_without_stop_event,
+                    caution_budget_remaining=0,
                 )
 
         rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
@@ -2504,6 +2644,8 @@ class ActionGateClient:
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
                 aaca_containment_level=aaca_containment_level,
+                caution_without_stop_event=caution_event,
+                caution_budget_remaining=caution_budget_remaining,
                 trajectory_risk_report=trajectory_report,
                 action_type=resolved_action_type,
                 asm_transition_kind=asm_transition_kind,
@@ -2746,6 +2888,8 @@ class ActionGateClient:
             aaca_gate_verdicts_digest=aaca_verdicts_digest,
             aaca_epistemic_state=aaca_epistemic_state,
             aaca_containment_level=aaca_containment_level,
+            caution_without_stop_event=caution_event,
+            caution_budget_remaining=caution_budget_remaining,
             trajectory_risk_report=trajectory_report,
             action_type=resolved_action_type,
             asm_transition_kind=asm_transition_kind,
@@ -3905,6 +4049,8 @@ class EvmActionGateAdapter:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        verbalized_caution: str | None = None,
+        session_id: str | None = None,
         reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
@@ -3923,6 +4069,8 @@ class EvmActionGateAdapter:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            verbalized_caution=verbalized_caution,
+            session_id=session_id,
             reasoning=reasoning,
             trajectory_steps=trajectory_steps,
             capability_tags=capability_tags,
@@ -3932,6 +4080,15 @@ class EvmActionGateAdapter:
         new_tripwires = self.client.trajectory_tripwires[prior_tripwire_count:]
         if new_tripwires and self.episodic_memory is not None:
             self.episodic_memory._record_tripwires_to_v1(new_tripwires)
+        if (
+            not new_tripwires
+            and receipt.caution_without_stop_event is not None
+            and self.episodic_memory is not None
+            and self.client.episodic_memory is not self.episodic_memory
+        ):
+            self.episodic_memory.record_caution_without_stop_event(
+                receipt.caution_without_stop_event
+            )
         if receipt.approved and self.episodic_memory is not None:
             self.episodic_memory.record_local_metadata(
                 receipt.receipt_hash,
