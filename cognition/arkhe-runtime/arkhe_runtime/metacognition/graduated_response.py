@@ -67,18 +67,19 @@ EXPECTED_PHI_C_VERDICT_PASS = "Pass"
 
 
 def _require_phi_c_verdict_pass(value: Any, *, token_id: str) -> str:
-    """Valida fail-closed o veredito discreto `PhiCBoundaryVerdict.PASS` (`Pass`) em token não-shadow."""
+    """Valida fail-closed o veredito discreto `PhiCBoundaryVerdict.PASS` (`'Pass'`) em token não-shadow."""
     if value is None:
         raise AuthorityTokenError(
             f"authority_token_missing_transition_binding: phi_c_verdict ausente em "
             f"token não-shadow '{token_id}'."
         )
-    if not isinstance(value, str) or value != EXPECTED_PHI_C_VERDICT_PASS:
+    raw = value.value if isinstance(value, Enum) else value
+    if isinstance(raw, bool) or not isinstance(raw, str) or raw != EXPECTED_PHI_C_VERDICT_PASS:
         raise AuthorityTokenError(
             f"authority_token_invalid_transition_binding: phi_c_verdict deve ser "
             f"'{EXPECTED_PHI_C_VERDICT_PASS}' em token não-shadow '{token_id}', obtido {value!r}."
         )
-    return value
+    return raw
 
 
 def generate_authority_keypair() -> tuple[str, str]:
@@ -510,11 +511,11 @@ class AuthorityToken:
       garantindo invariância `NFC == NFD` em chaves e strings do payload;
     - Tokens não-shadow (`shadow_only=False`) devem vincular criptograficamente no
       payload assinado os digests SHA-256 canônicos da decisão aprovada do
-      `AgiToAsiTransitionGate`, da evidência `AACA` (Seam S4/S5) e da âncora
-      constitucional Camada 0 / Gap-1: `transition_preconditions_digest`,
-      `go_no_go_snapshot_digest`, `aaca_receipt_ref_digest`, `constitution_sha256`
-      e `phi_c_verdict` (`'Pass'`), verificados em modo fail-closed por
-      `verify(require_non_shadow=True)`.
+      `AgiToAsiTransitionGate`, da evidência `AACA` (Seam S4/S5) e da fronteira
+      constitucional Camada 0 / Gap-1 (`INV-ARKHE-02`, `INV-ARKHE-17`):
+      `transition_preconditions_digest`, `go_no_go_snapshot_digest`,
+      `aaca_receipt_ref_digest`, `constitution_sha256` e `phi_c_verdict` (`'Pass'`),
+      verificados em modo fail-closed por `verify(require_non_shadow=True)`.
     """
 
     token_id: str
@@ -555,7 +556,11 @@ class AuthorityToken:
         if self.constitution_sha256 is not None:
             payload["constitution_sha256"] = self.constitution_sha256
         if self.phi_c_verdict is not None:
-            payload["phi_c_verdict"] = self.phi_c_verdict
+            payload["phi_c_verdict"] = (
+                self.phi_c_verdict.value
+                if isinstance(self.phi_c_verdict, Enum)
+                else self.phi_c_verdict
+            )
         return payload
 
     def signing_bytes(self) -> bytes:
@@ -710,13 +715,8 @@ class AuthorityToken:
                     "constitution_sha256",
                     token_id=token_id,
                 )
-                raw_phi_c_verdict = (
-                    transition_decision.phi_c_verdict.value
-                    if isinstance(transition_decision.phi_c_verdict, Enum)
-                    else transition_decision.phi_c_verdict
-                )
                 phi_c_verdict = _require_phi_c_verdict_pass(
-                    raw_phi_c_verdict,
+                    transition_decision.phi_c_verdict,
                     token_id=token_id,
                 )
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
