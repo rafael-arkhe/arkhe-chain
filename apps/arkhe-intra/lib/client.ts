@@ -1,3 +1,5 @@
+import type { ArkheRecoveryShortcut } from '@arkhe/ui';
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -773,4 +775,23 @@ export function aggregateQueryPanelStates(
     onRetry,
   };
 }
+
+export const INTRA_RECOVERY_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
+  {
+    href: '/',
+    title: 'Início',
+    description: 'Retornar ao painel principal do ambiente',
+  },
+  {
+    href: '/documentos',
+    title: 'Biblioteca',
+    description: 'Abrir documentos, revisões e fluxos ativos',
+  },
+  {
+    href: '/verificar',
+    title: 'Verificador',
+    description: 'Validar certificados e evidências criptográficas',
+  },
+];
+
 

@@ -15,6 +15,7 @@ import {
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
   formatUiError,
+  INTRA_RECOVERY_SHORTCUTS,
   isAbortError,
   MAX_GOVERNANCE_PEM_BYTES,
   parseApiResponsePayload,
@@ -4417,4 +4418,62 @@ test('test_login_form_offers_reload_action_on_turnstile_error_and_resets_totp', 
     'input de e-mail em app/login/login-form.tsx deve resetar totpRequired e totpCode via resolveTotpStateOnEmailChange em onChange',
   );
 });
+
+test('arkhe-intra recovery boundaries use shared @arkhe/ui views with home and workflow shortcuts', () => {
+  assert.ok(
+    Array.isArray(INTRA_RECOVERY_SHORTCUTS) && INTRA_RECOVERY_SHORTCUTS.length >= 3,
+    'INTRA_RECOVERY_SHORTCUTS deve exportar ao menos 3 atalhos tipados de recuperação',
+  );
+  const shortcutHrefs = INTRA_RECOVERY_SHORTCUTS.map((item) => item.href);
+  for (const expectedHref of ['/', '/documentos', '/verificar']) {
+    assert.ok(
+      shortcutHrefs.includes(expectedHref),
+      `INTRA_RECOVERY_SHORTCUTS deve incluir atalho para ${expectedHref}`,
+    );
+  }
+  for (const shortcut of INTRA_RECOVERY_SHORTCUTS) {
+    assert.equal(typeof shortcut.href, 'string');
+    assert.ok(shortcut.href.startsWith('/'), `atalho inválido: ${shortcut.href}`);
+    assert.ok(typeof shortcut.title === 'string' && shortcut.title.trim().length > 0);
+    assert.ok(typeof shortcut.description === 'string' && shortcut.description.trim().length > 0);
+  }
+
+  const errorSrc = readFileSync(join(root, 'app/error.tsx'), 'utf8');
+  const notFoundSrc = readFileSync(join(root, 'app/not-found.tsx'), 'utf8');
+  const loadingSrc = readFileSync(join(root, 'app/loading.tsx'), 'utf8');
+
+  // error.tsx: cliente com ArkheErrorView, retry, home, atalhos e sem diagnóstico enganoso ou inline style
+  assert.match(errorSrc, /^'use client';/);
+  assert.ok(errorSrc.includes("from '@arkhe/ui'"), 'app/error.tsx deve importar ArkheErrorView de @arkhe/ui');
+  assert.ok(errorSrc.includes('<ArkheErrorView'), 'app/error.tsx deve renderizar <ArkheErrorView>');
+  assert.ok(errorSrc.includes('onRetry={reset}'), 'app/error.tsx deve conectar onRetry={reset}');
+  assert.ok(errorSrc.includes('homeHref="/"'), 'app/error.tsx deve expor retorno à raiz (homeHref="/")');
+  assert.ok(errorSrc.includes('shortcuts={INTRA_RECOVERY_SHORTCUTS}'), 'app/error.tsx deve passar shortcuts={INTRA_RECOVERY_SHORTCUTS}');
+  assert.equal(
+    errorSrc.includes('CONEXÃO INTERROMPIDA'),
+    false,
+    'app/error.tsx não deve usar o falso diagnóstico "CONEXÃO INTERROMPIDA"',
+  );
+  assert.doesNotMatch(errorSrc, /style=\{\{/, 'app/error.tsx não deve usar inline styles');
+  assert.doesNotMatch(errorSrc, /error\.(message|stack|digest)/, 'app/error.tsx não deve vazar detalhes internos de erro');
+  assert.equal(errorSrc.includes('className="panel status-page"'), false, 'app/error.tsx deve substituir o fallback artesanal .status-page');
+
+  // not-found.tsx: ArkheNotFoundView com homeHref="/" e atalhos tipados
+  assert.ok(notFoundSrc.includes("from '@arkhe/ui'"), 'app/not-found.tsx deve importar ArkheNotFoundView de @arkhe/ui');
+  assert.ok(notFoundSrc.includes('<ArkheNotFoundView'), 'app/not-found.tsx deve renderizar <ArkheNotFoundView>');
+  assert.ok(notFoundSrc.includes('homeHref="/"'), 'app/not-found.tsx deve expor retorno à raiz (homeHref="/")');
+  assert.ok(notFoundSrc.includes('shortcuts={INTRA_RECOVERY_SHORTCUTS}'), 'app/not-found.tsx deve passar shortcuts={INTRA_RECOVERY_SHORTCUTS}');
+  assert.doesNotMatch(notFoundSrc, /style=\{\{/, 'app/not-found.tsx não deve usar inline styles');
+  assert.equal(notFoundSrc.includes('className="panel status-page"'), false, 'app/not-found.tsx deve substituir o fallback artesanal .status-page');
+
+  // loading.tsx: ArkheLoadingSkeleton em pt-BR sem inline style
+  assert.ok(loadingSrc.includes("from '@arkhe/ui'"), 'app/loading.tsx deve importar ArkheLoadingSkeleton de @arkhe/ui');
+  assert.ok(loadingSrc.includes('<ArkheLoadingSkeleton'), 'app/loading.tsx deve renderizar <ArkheLoadingSkeleton>');
+  assert.ok(loadingSrc.includes('eyebrow='), 'app/loading.tsx deve definir eyebrow em ArkheLoadingSkeleton');
+  assert.ok(loadingSrc.includes('title='), 'app/loading.tsx deve definir title em ArkheLoadingSkeleton');
+  assert.ok(loadingSrc.includes('description='), 'app/loading.tsx deve definir description em ArkheLoadingSkeleton');
+  assert.doesNotMatch(loadingSrc, /style=\{\{/, 'app/loading.tsx não deve usar inline styles');
+  assert.equal(loadingSrc.includes('className="panel status-page"'), false, 'app/loading.tsx deve substituir o fallback artesanal .status-page');
+});
+
 
