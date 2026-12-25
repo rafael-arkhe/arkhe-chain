@@ -249,6 +249,31 @@ fn zkagent_end_to_end_afir_mmr_and_snark_binding_fail_closed() {
         package.snark.public_inputs_digest
     );
 
+    // 1b. Vetor wire golden compartilhado com `python/arkhe-attestation/tests/test_zkagent.py`:
+    // confirma que o payload JSON canônico gerado/validado em Python decodifica sem erro em Rust.
+    let golden_json =
+        include_str!("../../../../python/arkhe-attestation/tests/fixtures/zkagent_wire_v1.json")
+            .trim();
+    let mut golden_wire = ZKAGENT_MAGIC.to_vec();
+    golden_wire.extend_from_slice(golden_json.as_bytes());
+    let golden_pkg = decode_zkagent_bytes(&golden_wire).expect(
+        "payload wire golden compartilhado Python<->Rust deve decodificar em ZkAgentPackage",
+    );
+    assert_eq!(golden_pkg.schema, ZKAGENT_ENVELOPE_SCHEMA);
+    assert_eq!(golden_pkg.version, ZKAGENT_FORMAT_VERSION);
+    assert_eq!(golden_pkg.metadata.agent_id, "agent-fiduciario-01");
+    assert_eq!(golden_pkg.metadata.session_id, "sess-cross-lang-001");
+    assert_eq!(golden_pkg.snark.scheme, PROOF_SCHEME_BN254_GROTH16);
+    assert_eq!(
+        hex::encode(golden_pkg.snark.public_inputs_digest),
+        "c19d0f128f465d7ddd93a712da49aff9edea90dfdfbc999132693a02e52af64d"
+    );
+    let golden_reencoded = encode_zkagent_bytes(&golden_pkg).expect("re-codificação golden");
+    assert_eq!(
+        decode_zkagent_bytes(&golden_reencoded).expect("round-trip golden"),
+        golden_pkg
+    );
+
     // 2. Desalinhamento da raiz MMR esperada pela política deve falhar fechado.
     let mut wrong_root_policy = policy.clone();
     wrong_root_policy.expected_mmr_root = Some([0xFF; 32]);

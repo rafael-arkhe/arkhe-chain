@@ -566,7 +566,9 @@ def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
 
     # 6. Constantes não finitas JSON (NaN, Infinity, -Infinity) devem falhar fechado (F0.1).
     for non_finite in ("NaN", "Infinity", "-Infinity"):
-        nan_text = canonical_text.replace('"sequence_number":7', f'"sequence_number":{non_finite}', 1)
+        nan_text = canonical_text.replace(
+            '"sequence_number":7', f'"sequence_number":{non_finite}', 1
+        )
         assert nan_text != canonical_text
         with pytest.raises(ValueError, match="FAIL_CLOSED:"):
             decode_zkagent_bytes(ZKAGENT_MAGIC + nan_text.encode("utf-8"))
