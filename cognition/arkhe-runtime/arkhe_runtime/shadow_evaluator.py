@@ -8,7 +8,6 @@ ou falha de backend.
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import os
 import subprocess
@@ -30,6 +29,7 @@ from arkhe_runtime.aaca_operational_seams import (
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.fleet_quarantine import (
     DEFAULT_MAX_EVAL_DEPLOYMENT_DIVERGENCE_BPS,
@@ -2870,7 +2870,7 @@ class KvmVirtaxShadowBackend:
                 )
 
             try:
-                raw_result = json.loads(result_path.read_text(encoding="utf-8"))
+                raw_result = strict_json_loads(result_path.read_text(encoding="utf-8"))
             except Exception as exc:
                 raise ShadowBackendError(
                     f"FAIL_CLOSED: falha ao ler snapshot JSON da VM sombra: {exc}"

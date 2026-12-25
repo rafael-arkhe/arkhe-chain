@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import math
 import re
 import time
@@ -95,6 +94,7 @@ from arkhe_runtime.experiment_contract import (
     ForecastRecord,
     ScopeAuthorityViolationError,
     VerdictRecord,
+    strict_json_loads,
 )
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes as jcs_canonical_bytes,
@@ -1856,8 +1856,8 @@ class Camada0ConstitutionAnchor:
     def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
         """Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico."""
         try:
-            parsed = json.loads(raw_json)
-        except json.JSONDecodeError as exc:
+            parsed = strict_json_loads(raw_json)
+        except ExperimentContractError as exc:
             raise ValueError(f"falha ao desserializar CONSTITUTION-v1.json: {exc}") from exc
         if not isinstance(parsed, Mapping):
             raise ValueError("CONSTITUTION-v1.json deve ser um objeto JSON")
@@ -2207,8 +2207,8 @@ class CascadeRevocationLatencySnapshot:
                 invariant="F0-I03",
             )
         try:
-            parsed = json.loads(raw_json)
-        except json.JSONDecodeError as exc:
+            parsed = strict_json_loads(raw_json)
+        except ExperimentContractError as exc:
             raise AgiToAsiTransitionError(
                 f"JSON F0.1 inválido em CascadeRevocationSlaEvidence: {exc}.",
                 reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,

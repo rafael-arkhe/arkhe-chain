@@ -4989,6 +4989,178 @@ def test_issue_capability_token_l9_l10_enforces_cascade_revocation_sla_and_const
     assert exc_bad_const.value.reason == REASON_REJECTED_PHI_C_OUT_OF_BAND
 
 
+def test_l7_l10_json_ingestion_rejects_duplicate_keys_nfc_collisions_and_non_finite_constants_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor F0.1: os 4 pontos de ingestão JSON em L7/L8/L10 devem falhar fechado.
+
+    Se qualquer um dos 4 consumidores voltar para `json.loads` cru, este teste falha imediatamente:
+    1. `KvmVirtaxShadowBackend.simulate` (`shadow_evaluator.py`)
+    2. `_parse_and_verify_l3_chain_text` (`fleet_quarantine.py`)
+    3. `WalFleetEffectLedger._load_existing` (`fleet_quarantine.py`)
+    4. `Camada0ConstitutionAnchor.from_json` (`operational_governance.py`)
+    """
+    import sys
+    import unicodedata
+
+    from arkhe_runtime.fleet_quarantine import (
+        EFFECT_LEDGER_SCHEMA_VERSION,
+        L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+        FleetQuarantineError,
+        WalFleetEffectLedger,
+        _compute_l3_anchor_digest,
+        _parse_and_verify_l3_chain_text,
+    )
+    from arkhe_runtime.shadow_evaluator import (
+        KvmVirtaxConfig,
+        KvmVirtaxShadowBackend,
+        ShadowActionRequest,
+        ShadowBackendError,
+        ShadowEffectSnapshot,
+    )
+
+    nfc_key = unicodedata.normalize("NFC", "métrica_café")
+    nfd_key = unicodedata.normalize("NFD", "métrica_café")
+    assert nfc_key != nfd_key
+
+    # 1. KvmVirtaxShadowBackend.simulate (`shadow_evaluator.py`):
+    #    rejeita snapshot KVM com chave duplicada, colisão NFC ou NaN/Infinity levantando ShadowBackendError.
+    base_disk = tmp_path / "base.qcow2"
+    base_disk.write_bytes(b"qcow2-stub")
+    payload_file = tmp_path / "injected_snapshot.json"
+    vm_boot_script = tmp_path / "vm_boot_stub.py"
+    vm_boot_script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "result_path = Path(args[args.index('--result-json') + 1])\n"
+        f"result_path.write_text(Path({str(payload_file)!r}).read_text(encoding='utf-8'), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    backend = KvmVirtaxShadowBackend(
+        KvmVirtaxConfig(
+            vm_boot_script=vm_boot_script,
+            base_disk=base_disk,
+            python_bin=sys.executable,
+            timeout_secs=10.0,
+        )
+    )
+    shadow_req = ShadowActionRequest(
+        action="promote_policy",
+        goal="validate-shadow-snapshot",
+        anchor=_hex64("1"),
+        step_index=0,
+        telemetry={"epoch": 1},
+        expected_effect=ShadowEffectSnapshot(
+            action="promote_policy",
+            digest=_hex64("2"),
+            modified_targets=("body.telemetry",),
+            safety_invariants_ok=True,
+        ),
+    )
+
+    # Controle positivo: snapshot JSON válido passa normalmente
+    payload_file.write_text(
+        '{"network_mode": "airgapped (-nic none)", "action": "promote_policy", '
+        f'"digest": "{_hex64("2")}", "modified_targets": ["body.telemetry"], '
+        '"safety_invariants_ok": true, "violated_invariants": [], "metrics": {"drift": 0.01}}',
+        encoding="utf-8",
+    )
+    ok_snap = backend.simulate(shadow_req)
+    assert ok_snap.action == "promote_policy"
+    assert ok_snap.safety_invariants_ok is True
+
+    # Negativos fail-closed: chave duplicada, NaN e colisão NFC
+    bad_kvm_snapshots = (
+        '{"network_mode": "airgapped (-nic none)", "action": "promote_policy", '
+        '"safety_invariants_ok": false, "safety_invariants_ok": true}',
+        '{"network_mode": "airgapped (-nic none)", "action": "promote_policy", '
+        '"safety_invariants_ok": true, "metrics": {"drift": NaN}}',
+        '{"network_mode": "airgapped (-nic none)", "action": "promote_policy", '
+        f'"safety_invariants_ok": true, "metadata": {{"{nfc_key}": 1, "{nfd_key}": 2}}}}',
+    )
+    for bad_snapshot in bad_kvm_snapshots:
+        payload_file.write_text(bad_snapshot, encoding="utf-8")
+        with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+            backend.simulate(shadow_req)
+
+    # 2. _parse_and_verify_l3_chain_text (`fleet_quarantine.py`):
+    #    rejeita linha JSONL com chave duplicada, colisão NFC ou NaN retornando erro FAIL_CLOSED.
+    valid_l3_anchor = _compute_l3_anchor_digest(
+        snapshot_id="snap-1",
+        instance_id="inst-1",
+        epoch_id=1,
+        state_digest_sha256=_hex64("a"),
+        preserved_at_epoch_fraction_e6=100000,
+        captured_at_unix=NOW,
+        prev_anchor_digest_sha256=L3_FORENSIC_CHAIN_GENESIS_DIGEST,
+    )
+    base_l3_fields = (
+        f'"captured_at_unix": {NOW}, "epoch_id": 1, "instance_id": "inst-1", '
+        f'"l3_anchor_digest_sha256": "{valid_l3_anchor}", '
+        '"preserved_at_epoch_fraction_e6": 100000, '
+        f'"prev_anchor_digest_sha256": "{L3_FORENSIC_CHAIN_GENESIS_DIGEST}", '
+        f'"snapshot_id": "snap-1", "state_digest_sha256": "{_hex64("a")}"'
+    )
+    # Controle positivo: linha JSONL válida é aceita
+    ok_l3_snaps, ok_tip, ok_err_line, ok_err_msg = _parse_and_verify_l3_chain_text(
+        "{" + base_l3_fields + "}\n"
+    )
+    assert len(ok_l3_snaps) == 1
+    assert ok_tip == valid_l3_anchor
+    assert ok_err_line is None
+    assert ok_err_msg is None
+
+    bad_l3_lines = (
+        '{"epoch_id": 2, ' + base_l3_fields + "}",
+        "{" + base_l3_fields + f', "{nfc_key}": 1, "{nfd_key}": 2}}',
+        "{" + base_l3_fields + ', "drift": NaN}',
+    )
+    for bad_l3_line in bad_l3_lines:
+        snaps, _tip, err_line, err_msg = _parse_and_verify_l3_chain_text(bad_l3_line)
+        assert snaps == []
+        assert err_line == 1
+        assert err_msg is not None
+        assert "FAIL_CLOSED: JSON inválido" in err_msg
+
+    # 3. WalFleetEffectLedger._load_existing (`fleet_quarantine.py`):
+    #    rejeita linha NDJSON com "state" duplicado, colisão NFC ou NaN levantando FleetQuarantineError.
+    base_wal_fields = (
+        '"acked_planes": [], "fence": 1, "instance_id": "inst-1", '
+        '"operation_id": "op-1", "order_id": "ord-1", "pending_planes": ["p2p"], '
+        '"reason": "quarantine", "receipt_digest": null, '
+        f'"schema_version": "{EFFECT_LEDGER_SCHEMA_VERSION}", '
+        f'"state": "Prepare", "updated_at_unix": {NOW}'
+    )
+    bad_wal_lines = (
+        "{" + base_wal_fields + ', "state": "Commit"}',
+        "{" + base_wal_fields + f', "{nfc_key}": 1, "{nfd_key}": 2}}',
+        "{" + base_wal_fields + ', "drift": NaN}',
+    )
+    for idx, bad_wal_line in enumerate(bad_wal_lines):
+        wal_path = tmp_path / f"bad_wal_{idx}.ndjson"
+        wal_path.write_text(bad_wal_line + "\n", encoding="utf-8")
+        with pytest.raises(FleetQuarantineError, match="FAIL_CLOSED"):
+            WalFleetEffectLedger(wal_path)
+
+    # 4. Camada0ConstitutionAnchor.from_json (`operational_governance.py`):
+    #    rejeita JSON constitucional com "effects" duplicado, colisão NFC ou NaN levantando ValueError.
+    valid_const_prefix = (
+        '{"payload": {"policy_id": "arkhe-constitution", "statements": {'
+        '"schema": "arkhe.governance.constitution/1", '
+        '"effects": ["simulate", "prepare_release"], '
+        '"reserved": ["sign_constitution"]'
+    )
+    bad_constitution_payloads = (
+        valid_const_prefix + ', "effects": ["simulate"]}}, "version": 1}',
+        valid_const_prefix + f', "{nfc_key}": 1, "{nfd_key}": 2}}}}, "version": 1}}',
+        valid_const_prefix + ', "drift": NaN}}, "version": 1}',
+    )
+    for bad_const_json in bad_constitution_payloads:
+        with pytest.raises(ValueError, match="falha ao desserializar CONSTITUTION-v1.json"):
+            Camada0ConstitutionAnchor.from_json(bad_const_json)
+
+
 def test_agi_to_asi_transition_gate_enforces_cascade_revocation_sla_percentiles_fail_closed() -> (
     None
 ):

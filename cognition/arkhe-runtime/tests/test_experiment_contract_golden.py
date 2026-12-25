@@ -203,6 +203,62 @@ def test_prereg_jcs_nfc_canonicalization_and_closed_semantics_fail_closed() -> N
         assert exc_untyped.value.reason == "unsupported_jcs_value_type"
 
 
+def test_strict_json_loads_f01_contract_fail_closed() -> None:
+    """Valida o contrato canônico F0.1 de `strict_json_loads` (UTF-8 -> NFC -> JCS)."""
+    nfc_key = unicodedata.normalize("NFC", "calibração_café")
+    nfd_key = unicodedata.normalize("NFD", "calibração_café")
+    assert nfc_key != nfd_key
+
+    # 1. JSON válido (incluindo chaves NFD normalizadas para NFC) deve desserializar normalmente
+    parsed = ec.strict_json_loads(f'{{"{nfd_key}": [1, 2.5, true, null, "ok"]}}')
+    assert parsed == {nfc_key: [1, 2.5, True, None, "ok"]}
+    assert ec.strict_json_loads("[1, 2, 3]") == [1, 2, 3]
+
+    # 2. Constantes não finitas (NaN, Infinity, -Infinity) devem falhar fechado
+    for bad_const in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(ExperimentContractError) as exc_nf:
+            ec.strict_json_loads(f'{{"drift": {bad_const}}}')
+        assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
+        assert exc_nf.value.invariant == "F0-I03"
+
+    # 3. Chaves duplicadas exatas (topo e aninhadas) devem falhar fechado
+    for dup_payload in (
+        '{"safety_invariants_ok": false, "safety_invariants_ok": true}',
+        '{"nested": {"state": "Prepare", "state": "Commit"}}',
+    ):
+        with pytest.raises(ExperimentContractError) as exc_dup:
+            ec.strict_json_loads(dup_payload)
+        assert exc_dup.value.reason == "jcs_duplicate_key"
+        assert exc_dup.value.invariant == "F0-I03"
+
+    # 4. Colisões de chave após normalização NFC devem falhar fechado
+    collision_payload = f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'
+    with pytest.raises(ExperimentContractError) as exc_nfc:
+        ec.strict_json_loads(collision_payload)
+    assert exc_nfc.value.reason == "jcs_nfc_key_collision"
+    assert exc_nfc.value.invariant == "F0-I03"
+
+    # 5. UTF-8 inválido (surrogate isolado literal ou escapado em JSON) deve falhar fechado
+    for bad_utf8 in (
+        '{"texto": "\ud800"}',
+        '{"texto": "\\ud800"}',
+        '{"\\ud800": "valor"}',
+    ):
+        with pytest.raises(ExperimentContractError) as exc_utf8:
+            ec.strict_json_loads(bad_utf8)
+        assert exc_utf8.value.reason == "invalid_jcs_utf8_string"
+        assert exc_utf8.value.invariant == "F0-I03"
+
+    # 6. Sintaxe JSON inválida e tipo de entrada inválido devem falhar fechado
+    with pytest.raises(ExperimentContractError) as exc_syntax:
+        ec.strict_json_loads('{"incompleto": ')
+    assert exc_syntax.value.reason == "invalid_json_syntax"
+
+    with pytest.raises(ExperimentContractError) as exc_type:
+        ec.strict_json_loads(b'{"a": 1}')  # type: ignore[arg-type]
+    assert exc_type.value.reason == "invalid_strict_json_input"
+
+
 def test_rvf_rvqs_golden_vectors_cross_language_fail_closed() -> None:
     """Valida em Python os vetores dourados binários `.rvqs` (64B) e `.rvf` compartilhados com Rust."""
     import hashlib
