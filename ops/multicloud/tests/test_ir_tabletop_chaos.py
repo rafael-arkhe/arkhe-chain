@@ -1958,6 +1958,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Verificador forense rejeita NaN/Infinity em timeline.json e chaves duplicadas em JSON."""
         test_verify_forensic_bundle_rejects_nan_mttr_and_duplicate_keys()
 
+    def test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed(self) -> None:
+        """CLI IR rejeita --alert-file com chave duplicada e --alert-json com NaN em modo fail-closed."""
+        test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed()
+
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""
         self.assertEqual(
@@ -1972,6 +1976,114 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
             drifted.write_text("# Playbook sem tabela alinhada\n", encoding="utf-8")
             errors = ir.validate_playbook_containment_alignment(drifted)
             self.assertGreaterEqual(len(errors), 3)
+
+
+def test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed() -> None:
+    """CLI real rejeita --alert-file com chave duplicada (critical->warning) e --alert-json com NaN."""
+    duplicate_alert_payload = """{
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "startsAt": "2026-12-20T18:00:15Z",
+      "labels": {
+        "alertname": "ArkheSocAiEgressDlpExfiltrationDetected",
+        "severity": "critical",
+        "category": "ai-exfiltration",
+        "alertname": "ArkheSocFalcoUnexpectedEgress",
+        "severity": "warning",
+        "category": "network-egress",
+        "soc": "true",
+        "k8s_ns_name": "arkhe-prod",
+        "k8s_pod_name": "arkhe-api-7d9f8c6b4-x9k2p"
+      },
+      "annotations": {
+        "summary": "Downgrade adversarial por chave duplicada"
+      }
+    }
+  ]
+}"""
+    nan_alert_payload = (
+        '{"status":"firing","alerts":[{"status":"firing","startsAt":"2026-12-20T18:00:15Z",'
+        '"labels":{"alertname":"ArkheSocFalcoShellInContainer","severity":"critical",'
+        '"soc":"true","k8s_ns_name":"arkhe-prod","k8s_pod_name":"arkhe-api-7d9f8c6b4-x9k2p"},'
+        '"annotations":{"summary":"Alerta com NaN","score":NaN}}]}'
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-strict-cli-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "duplicate-alert.json"
+        alert_file.write_text(duplicate_alert_payload, encoding="utf-8")
+
+        dup_bundle_dir = tmp_path / "bundle-dup"
+        proc_dup = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "dry-run",
+            "--output-dir",
+            str(dup_bundle_dir),
+        )
+        assert proc_dup.returncode != 0, (
+            f"CLI deveria rejeitar --alert-file com chave duplicada (rc={proc_dup.returncode}): "
+            f"{proc_dup.stdout}"
+        )
+        assert not dup_bundle_dir.exists() or not any(dup_bundle_dir.iterdir()), (
+            f"Nenhum bundle deve ser gerado ao rejeitar --alert-file duplicado: {list(dup_bundle_dir.iterdir())}"
+        )
+
+        nan_bundle_dir = tmp_path / "bundle-nan"
+        proc_nan = _run_ir_cli(
+            "--alert-json",
+            nan_alert_payload,
+            "--mode",
+            "dry-run",
+            "--output-dir",
+            str(nan_bundle_dir),
+        )
+        assert proc_nan.returncode != 0, (
+            f"CLI deveria rejeitar --alert-json com NaN (rc={proc_nan.returncode}): {proc_nan.stdout}"
+        )
+        assert not nan_bundle_dir.exists() or not any(nan_bundle_dir.iterdir()), (
+            f"Nenhum bundle deve ser gerado ao rejeitar --alert-json com NaN: {list(nan_bundle_dir.iterdir())}"
+        )
+
+        # Validação fail-closed de max_mttr_seconds não finito em execute_incident_response
+        valid_alert = {
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "startsAt": "2026-12-20T18:00:15Z",
+                    "labels": {
+                        "alertname": "ArkheSocFalcoShellInContainer",
+                        "severity": "critical",
+                        "soc": "true",
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": "arkhe-api-7d9f8c6b4-x9k2p",
+                    },
+                    "annotations": {"summary": "Teste max_mttr_seconds não finito"},
+                }
+            ],
+        }
+        for bad_mttr in (float("nan"), float("inf"), float("-inf")):
+            bad_mttr_dir = tmp_path / f"bundle-mttr-{bad_mttr}"
+            try:
+                ir.execute_incident_response(
+                    valid_alert,
+                    mode="dry-run",
+                    output_dir=bad_mttr_dir,
+                    max_mttr_seconds=bad_mttr,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"execute_incident_response deveria rejeitar max_mttr_seconds={bad_mttr!r}."
+                )
+            assert not bad_mttr_dir.exists(), (
+                f"execute_incident_response não deve criar diretório para max_mttr_seconds={bad_mttr!r}."
+            )
 
 
 if __name__ == "__main__":
