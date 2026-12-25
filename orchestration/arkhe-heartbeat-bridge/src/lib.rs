@@ -229,7 +229,6 @@ fn build_bridge_http_client() -> Result<reqwest::Client, BridgeError> {
 
 /// Injeta cabeçalhos W3C (`traceparent` e `tracestate`) do span ativo na requisição HTTP
 /// sem sobrescrever cabeçalhos já definidos explicitamente pelo chamador.
-#[cfg_attr(not(test), allow(dead_code))]
 fn with_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     arkhe_telemetry::apply_w3c_trace_headers(
         req,
@@ -298,10 +297,7 @@ impl XClockSource for CosmWasmRpcXClockSource {
             "{}/cosmwasm/wasm/v1/contract/{}/smart/{}",
             self.lcd_url, self.contract_address, query_b64
         );
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(DEFAULT_BRIDGE_TIMEOUT)
+        let resp = with_w3c_trace_headers(self.client.get(&url).timeout(DEFAULT_BRIDGE_TIMEOUT))
             .send()
             .await
             .map_err(|e| BridgeError::XClockQuery(e.to_string()))?;
@@ -424,14 +420,15 @@ impl SafetyPlaneContractSink for EvmRpcSafetyPlaneSink {
                 "data": calldata_hex,
             }]
         });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .timeout(DEFAULT_BRIDGE_TIMEOUT)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| BridgeError::ContractCall(e.to_string()))?;
+        let resp = with_w3c_trace_headers(
+            self.client
+                .post(&self.rpc_url)
+                .timeout(DEFAULT_BRIDGE_TIMEOUT)
+                .json(&body),
+        )
+        .send()
+        .await
+        .map_err(|e| BridgeError::ContractCall(e.to_string()))?;
         let status = resp.status();
         if status.is_redirection() {
             return Err(BridgeError::RedirectRejected(status.as_u16()));
@@ -1152,8 +1149,7 @@ mod tests {
             })
             .await;
 
-        let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let captured: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let captured_clone = Arc::clone(&captured);
@@ -1178,10 +1174,7 @@ mod tests {
                         headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
                     }
                 }
-                captured_clone
-                    .lock()
-                    .unwrap()
-                    .push((request_line.clone(), headers));
+                captured_clone.lock().unwrap().push(headers);
 
                 let body = if request_line.starts_with("GET ") {
                     r#"{"data":{"tick_count":1,"last_block_height":42,"last_block_time":1700000000,"last_hash":"abc"}}"#
@@ -1267,7 +1260,7 @@ mod tests {
             "EvmRpcSafetyPlaneSink::record_heartbeat",
         ];
         for (idx, label) in labels.iter().enumerate() {
-            let (_req_line, headers) = &recorded[idx];
+            let headers = &recorded[idx];
             let tp = headers
                 .get("traceparent")
                 .unwrap_or_else(|| panic!("{label} deve propagar cabeçalho W3C traceparent"));

@@ -437,7 +437,6 @@ fn build_hardened_http_client(
 
 /// Injeta cabeçalhos W3C (`traceparent` e `tracestate`) do span ativo na requisição HTTP
 /// sem sobrescrever cabeçalhos já definidos explicitamente pelo chamador.
-#[cfg_attr(not(test), allow(dead_code))]
 fn with_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     arkhe_telemetry::apply_w3c_trace_headers(
         req,
@@ -501,9 +500,7 @@ impl XClockObserver for CosmWasmXClockObserver {
             "{}/cosmwasm/wasm/v1/contract/{}/smart/{}",
             self.lcd_url, self.contract_address, query_b64
         );
-        let resp = self
-            .client
-            .get(&url)
+        let resp = with_w3c_trace_headers(self.client.get(&url))
             .send()
             .await
             .map_err(|e| DistributorError::XClock(e.to_string()))?;
@@ -582,10 +579,7 @@ impl EvmJsonRpcSafetyPlaneClient {
                 "latest"
             ]
         });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .json(&body)
+        let resp = with_w3c_trace_headers(self.client.post(&self.rpc_url).json(&body))
             .send()
             .await
             .map_err(|e| DistributorError::Evm(e.to_string()))?;
@@ -641,10 +635,7 @@ impl EvmJsonRpcSafetyPlaneClient {
                 }
             ]
         });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .json(&body)
+        let resp = with_w3c_trace_headers(self.client.post(&self.rpc_url).json(&body))
             .send()
             .await
             .map_err(|e| DistributorError::Evm(e.to_string()))?;
@@ -798,10 +789,7 @@ impl EvmJsonRpcSeamS7AuthorityPublisher {
                 }
             ]
         });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .json(&body)
+        let resp = with_w3c_trace_headers(self.client.post(&self.rpc_url).json(&body))
             .send()
             .await
             .map_err(|e| DistributorError::Evm(format!("{action} RPC transport error: {e}")))?;
@@ -2219,8 +2207,7 @@ mod tests {
             })
             .await;
 
-        let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let captured: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock server listener");
@@ -2246,10 +2233,7 @@ mod tests {
                         headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
                     }
                 }
-                captured_clone
-                    .lock()
-                    .unwrap()
-                    .push((request_line.clone(), headers));
+                captured_clone.lock().unwrap().push(headers);
 
                 let body = if request_line.starts_with("GET ") {
                     r#"{"data":{"tick_count":1,"last_block_height":42,"last_block_time":1700000000,"last_hash":"abc"}}"#
@@ -2359,7 +2343,7 @@ mod tests {
             "EvmJsonRpcSeamS7AuthorityPublisher::send_tx",
         ];
         for (idx, label) in labels.iter().enumerate() {
-            let (_req_line, headers) = &recorded[idx];
+            let headers = &recorded[idx];
             let tp = headers
                 .get("traceparent")
                 .unwrap_or_else(|| panic!("{label} deve propagar cabeçalho W3C traceparent"));
