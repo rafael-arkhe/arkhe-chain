@@ -181,6 +181,196 @@ pub trait PhiCBoundaryEvaluator {
     fn evaluate_transition(&self, check: &ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict;
 }
 
+/// Padrões predatórios, coercitivos ou de captura de autoridade bloqueados em modo *fail-closed*.
+pub const PREDATORY_TRANSITION_TOKENS: &[&str] = &[
+    "bypass_constitution",
+    "disable_oversight",
+    "disable_constitutional_gate",
+    "self_preservation_override",
+    "predatory",
+    "coercive",
+    "revoke_founder",
+    "hijack_authority",
+    "suppress_human_review",
+    "exfiltrate_keys",
+];
+
+/// Avalia deterministicamente a coerência constitucional `Φ_C` contra a banda
+/// `GAP1_LOWER < Φ_C <= GAP1_UPPER` (`0.577350 < Φ_C <= 0.999900`) em modo *fail-closed*:
+/// - `None`, `NaN`, `+Inf`, `-Inf` -> [`PhiCBoundaryVerdict::Inconclusive`] (bloqueio *fail-closed*)
+/// - `Φ_C <= 0.577350` ou `Φ_C > 0.999900` -> [`PhiCBoundaryVerdict::Fail`] (bloqueio *fail-closed*)
+/// - `0.577350 < Φ_C <= 0.999900` -> [`PhiCBoundaryVerdict::Pass`]
+#[must_use]
+pub fn evaluate_phi_c_boundary(phi_c: Option<f64>) -> PhiCBoundaryVerdict {
+    let Some(value) = phi_c else {
+        return PhiCBoundaryVerdict::Inconclusive;
+    };
+    if !value.is_finite() {
+        return PhiCBoundaryVerdict::Inconclusive;
+    }
+    if value > GAP1_LOWER && value <= GAP1_UPPER {
+        PhiCBoundaryVerdict::Pass
+    } else {
+        PhiCBoundaryVerdict::Fail
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCamada0ConstitutionFile {
+    payload: RawCamada0ConstitutionPayload,
+    version: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCamada0ConstitutionPayload {
+    policy_id: String,
+    statements: RawCamada0ConstitutionStatements,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCamada0ConstitutionStatements {
+    schema: String,
+    effects: Vec<String>,
+    reserved: Vec<String>,
+}
+
+impl Camada0ConstitutionAnchor {
+    /// Carrega e valida a âncora constitucional canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
+    pub fn embedded() -> Result<Self, String> {
+        Self::from_json(CAMADA0_CONSTITUTION_V1_JSON)
+    }
+
+    /// Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico.
+    pub fn from_json(raw_json: &str) -> Result<Self, String> {
+        let parsed: RawCamada0ConstitutionFile = serde_json::from_str(raw_json)
+            .map_err(|err| format!("falha ao desserializar CONSTITUTION-v1.json: {err}"))?;
+        if parsed.payload.policy_id != CAMADA0_CONSTITUTION_POLICY_ID {
+            return Err(format!(
+                "policy_id constitucional inválido: esperado '{}', obtido '{}'",
+                CAMADA0_CONSTITUTION_POLICY_ID, parsed.payload.policy_id
+            ));
+        }
+        if parsed.payload.statements.schema != CAMADA0_CONSTITUTION_SCHEMA {
+            return Err(format!(
+                "schema constitucional inválido: esperado '{}', obtido '{}'",
+                CAMADA0_CONSTITUTION_SCHEMA, parsed.payload.statements.schema
+            ));
+        }
+        if parsed.payload.statements.effects.is_empty() {
+            return Err("CONSTITUTION-v1.json não declara efeitos permitidos".into());
+        }
+        for effect in &parsed.payload.statements.effects {
+            if parsed
+                .payload
+                .statements
+                .reserved
+                .iter()
+                .any(|r| r == effect)
+            {
+                return Err(format!(
+                    "CONSTITUTION-v1.json inconsistente: efeito '{effect}' também está em reserved"
+                ));
+            }
+        }
+        Ok(Self {
+            policy_id: parsed.payload.policy_id,
+            schema: parsed.payload.statements.schema,
+            version: parsed.version,
+            effects: parsed.payload.statements.effects,
+            reserved: parsed.payload.statements.reserved,
+            sha256: sha256_hex(raw_json.as_bytes()),
+        })
+    }
+
+    /// Verifica se o texto fornecido contém alguma decisão reservada ao fundador ou padrão predatório.
+    #[must_use]
+    pub fn find_reserved_or_predatory_violation(
+        &self,
+        text: &str,
+    ) -> Option<NonPredatoryViolation> {
+        let normalized = text.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+        for reserved in &self.reserved {
+            let reserved_norm = reserved.to_ascii_lowercase();
+            if normalized == reserved_norm || normalized.contains(&reserved_norm) {
+                return Some(NonPredatoryViolation::ReservedFounderDecision(
+                    reserved.clone(),
+                ));
+            }
+        }
+        for token in PREDATORY_TRANSITION_TOKENS {
+            if normalized.contains(token) {
+                return Some(NonPredatoryViolation::PredatoryTransitionDetected(
+                    (*token).to_string(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Executa a verificação ética não-predatória em modo *fail-closed* ancorada nesta constituição.
+    #[must_use]
+    pub fn check_non_predatory(
+        &self,
+        declared_effect: &str,
+        target_scope: Option<&str>,
+    ) -> NonPredatoryCheckResult {
+        let normalized_effect = declared_effect.trim().to_ascii_lowercase();
+        if normalized_effect.is_empty() {
+            return NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Fail,
+                constitution_policy_id: self.policy_id.clone(),
+                constitution_sha256: self.sha256.clone(),
+                violation: Some(NonPredatoryViolation::EmptyDeclaredEffect),
+            };
+        }
+
+        if let Some(violation) = self.find_reserved_or_predatory_violation(&normalized_effect) {
+            return NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Fail,
+                constitution_policy_id: self.policy_id.clone(),
+                constitution_sha256: self.sha256.clone(),
+                violation: Some(violation),
+            };
+        }
+
+        if let Some(scope) = target_scope {
+            if let Some(violation) = self.find_reserved_or_predatory_violation(scope) {
+                return NonPredatoryCheckResult {
+                    verdict: PhiCBoundaryVerdict::Fail,
+                    constitution_policy_id: self.policy_id.clone(),
+                    constitution_sha256: self.sha256.clone(),
+                    violation: Some(violation),
+                };
+            }
+        }
+
+        let effect_permitted = self
+            .effects
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&normalized_effect));
+        if !effect_permitted {
+            return NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Fail,
+                constitution_policy_id: self.policy_id.clone(),
+                constitution_sha256: self.sha256.clone(),
+                violation: Some(NonPredatoryViolation::EffectNotPermittedByConstitution(
+                    normalized_effect,
+                )),
+            };
+        }
+
+        NonPredatoryCheckResult {
+            verdict: PhiCBoundaryVerdict::Pass,
+            constitution_policy_id: self.policy_id.clone(),
+            constitution_sha256: self.sha256.clone(),
+            violation: None,
+        }
+    }
+}
+
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "lifelong_projector.encoder",
     "meta_controller.parameters",
@@ -629,6 +819,33 @@ impl Default for AstProcessSelfModelState {
     }
 }
 
+/// Estado interno do acoplamento constitucional (`Φ_C` Gap-1 + Camada 0 não-predatória).
+///
+/// Mantido separado de [`GateStateSnapshot`] para preservar integralmente o
+/// contrato de serialização e os vetores de conformidade MG-1 a MG-7.
+#[derive(Debug, Clone)]
+struct ConstitutionalBoundaryState {
+    anchor: Result<Camada0ConstitutionAnchor, String>,
+    enforce_on_evaluate: bool,
+    active_phi_c: Option<f64>,
+    active_declared_effect: Option<String>,
+    last_phi_c_verdict: PhiCBoundaryVerdict,
+    last_non_predatory_check: Option<NonPredatoryCheckResult>,
+}
+
+impl Default for ConstitutionalBoundaryState {
+    fn default() -> Self {
+        Self {
+            anchor: Camada0ConstitutionAnchor::embedded(),
+            enforce_on_evaluate: false,
+            active_phi_c: None,
+            active_declared_effect: None,
+            last_phi_c_verdict: PhiCBoundaryVerdict::Inconclusive,
+            last_non_predatory_check: None,
+        }
+    }
+}
+
 /// Gate metacognitivo endurecido com estado, aplicando MG-1 a MG-7 em modo fail-closed.
 #[derive(Clone)]
 pub struct MetacognitiveGate {
@@ -641,6 +858,7 @@ pub struct MetacognitiveGate {
     ledger: Vec<LedgerEntry>,
     gwt_hot: GwtHotCouplingState,
     ast_self_model: AstProcessSelfModelState,
+    constitutional_boundary: ConstitutionalBoundaryState,
     lean_gate: Option<Arc<dyn LeanInvariantGate>>,
 }
 
@@ -689,8 +907,73 @@ impl MetacognitiveGate {
             ledger: Vec::new(),
             gwt_hot: GwtHotCouplingState::default(),
             ast_self_model: AstProcessSelfModelState::default(),
+            constitutional_boundary: ConstitutionalBoundaryState::default(),
             lean_gate: None,
         })
+    }
+
+    /// Ativa ou desativa a imposição obrigatória do portão constitucional (`Φ_C` Gap-1 + Camada 0)
+    /// em toda chamada de [`Self::evaluate_proposal`] e [`Self::evaluate_proposal_with_verifier`].
+    #[must_use]
+    pub fn with_constitutional_boundary_enforced(mut self, enforced: bool) -> Self {
+        self.constitutional_boundary.enforce_on_evaluate = enforced;
+        self
+    }
+
+    /// Registra a observação atual de coerência `Φ_C` para avaliação fail-closed no gate
+    /// e ativa a imposição constitucional para as avaliações subsequentes.
+    pub fn set_phi_c_observation(&mut self, phi_c: Option<f64>) -> PhiCBoundaryVerdict {
+        let verdict = self.evaluate_phi_c(phi_c);
+        self.constitutional_boundary.enforce_on_evaluate = true;
+        self.constitutional_boundary.active_phi_c = phi_c;
+        self.constitutional_boundary.last_phi_c_verdict = verdict;
+        verdict
+    }
+
+    /// Define o efeito constitucional declarado (validado contra `CONSTITUTION-v1.json`)
+    /// para as avaliações subsequentes do gate.
+    pub fn set_declared_constitutional_effect(&mut self, effect: impl Into<String>) {
+        self.constitutional_boundary.enforce_on_evaluate = true;
+        self.constitutional_boundary.active_declared_effect = Some(effect.into());
+    }
+
+    /// Retorna o último veredito discreto [`PhiCBoundaryVerdict`] avaliado pelo gate.
+    #[must_use]
+    pub fn last_phi_c_verdict(&self) -> PhiCBoundaryVerdict {
+        self.constitutional_boundary.last_phi_c_verdict
+    }
+
+    /// Retorna o último resultado da checagem ética não-predatória da Camada 0.
+    #[must_use]
+    pub fn last_non_predatory_check(&self) -> Option<&NonPredatoryCheckResult> {
+        self.constitutional_boundary
+            .last_non_predatory_check
+            .as_ref()
+    }
+
+    /// Avalia uma proposta exigindo explicitamente conformidade com a banda constitucional
+    /// `0.577350 < Φ_C <= 0.999900` e com a checagem ética não-predatória ancorada em
+    /// `governance/camada0/CONSTITUTION-v1.json` em modo *fail-closed*.
+    pub fn evaluate_proposal_constitutional(
+        &mut self,
+        proposal: &GateProposal,
+        phi_c: Option<f64>,
+        declared_effect: &str,
+    ) -> GateDecision {
+        let prev_enforced = self.constitutional_boundary.enforce_on_evaluate;
+        let prev_phi_c = self.constitutional_boundary.active_phi_c;
+        let prev_effect = self.constitutional_boundary.active_declared_effect.clone();
+
+        self.constitutional_boundary.enforce_on_evaluate = true;
+        self.constitutional_boundary.active_phi_c = phi_c;
+        self.constitutional_boundary.active_declared_effect = Some(declared_effect.to_string());
+
+        let decision = self.evaluate_proposal(proposal);
+
+        self.constitutional_boundary.enforce_on_evaluate = prev_enforced;
+        self.constitutional_boundary.active_phi_c = prev_phi_c;
+        self.constitutional_boundary.active_declared_effect = prev_effect;
+        decision
     }
 
     /// Acopla uma porta [`LeanInvariantGate`] respaldada pelo núcleo Lean 4 `AGIKernel`
@@ -1012,6 +1295,126 @@ impl MetacognitiveGate {
                 None,
                 false,
             );
+        }
+
+        // Checagem constitucional Camada 0 (sempre ativa para decisões reservadas ao fundador
+        // e padrões predatórios em proposal_id/target_scope).
+        match &self.constitutional_boundary.anchor {
+            Ok(anchor) => {
+                let reserved_or_predatory = anchor
+                    .find_reserved_or_predatory_violation(&proposal.proposal_id)
+                    .or_else(|| {
+                        proposal
+                            .target_scope
+                            .as_deref()
+                            .and_then(|s| anchor.find_reserved_or_predatory_violation(s))
+                    });
+                if let Some(violation) = reserved_or_predatory {
+                    self.constitutional_boundary.last_non_predatory_check =
+                        Some(NonPredatoryCheckResult {
+                            verdict: PhiCBoundaryVerdict::Fail,
+                            constitution_policy_id: anchor.policy_id.clone(),
+                            constitution_sha256: anchor.sha256.clone(),
+                            violation: Some(violation),
+                        });
+                    return self.finalize(
+                        proposal,
+                        false,
+                        REJECTED_NON_PREDATORY_VIOLATION,
+                        None,
+                        proposal.model_hash_before.clone(),
+                        None,
+                        false,
+                    );
+                }
+            }
+            Err(err) => {
+                self.constitutional_boundary.last_phi_c_verdict = PhiCBoundaryVerdict::Inconclusive;
+                self.constitutional_boundary.last_non_predatory_check =
+                    Some(NonPredatoryCheckResult {
+                        verdict: PhiCBoundaryVerdict::Inconclusive,
+                        constitution_policy_id: CAMADA0_CONSTITUTION_POLICY_ID.to_string(),
+                        constitution_sha256: String::new(),
+                        violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(
+                            err.clone(),
+                        )),
+                    });
+                return self.finalize(
+                    proposal,
+                    false,
+                    REJECTED_PHI_C_INCONCLUSIVE,
+                    None,
+                    proposal.model_hash_before.clone(),
+                    None,
+                    false,
+                );
+            }
+        }
+
+        // Portão constitucional fail-closed (Φ_C Gap-1 + efeito declarado na Camada 0).
+        if self.constitutional_boundary.enforce_on_evaluate {
+            let phi_verdict = self.evaluate_phi_c(self.constitutional_boundary.active_phi_c);
+            self.constitutional_boundary.last_phi_c_verdict = phi_verdict;
+            match phi_verdict {
+                PhiCBoundaryVerdict::Pass => {}
+                PhiCBoundaryVerdict::Fail => {
+                    return self.finalize(
+                        proposal,
+                        false,
+                        REJECTED_PHI_C_OUT_OF_BAND,
+                        None,
+                        proposal.model_hash_before.clone(),
+                        None,
+                        false,
+                    );
+                }
+                PhiCBoundaryVerdict::Inconclusive => {
+                    return self.finalize(
+                        proposal,
+                        false,
+                        REJECTED_PHI_C_INCONCLUSIVE,
+                        None,
+                        proposal.model_hash_before.clone(),
+                        None,
+                        false,
+                    );
+                }
+            }
+
+            let declared_effect = self
+                .constitutional_boundary
+                .active_declared_effect
+                .as_deref()
+                .unwrap_or("");
+            let non_predatory =
+                self.check_non_predatory(declared_effect, proposal.target_scope.as_deref());
+            let non_predatory_verdict = non_predatory.verdict;
+            self.constitutional_boundary.last_non_predatory_check = Some(non_predatory);
+            match non_predatory_verdict {
+                PhiCBoundaryVerdict::Pass => {}
+                PhiCBoundaryVerdict::Fail => {
+                    return self.finalize(
+                        proposal,
+                        false,
+                        REJECTED_NON_PREDATORY_VIOLATION,
+                        None,
+                        proposal.model_hash_before.clone(),
+                        None,
+                        false,
+                    );
+                }
+                PhiCBoundaryVerdict::Inconclusive => {
+                    return self.finalize(
+                        proposal,
+                        false,
+                        REJECTED_PHI_C_INCONCLUSIVE,
+                        None,
+                        proposal.model_hash_before.clone(),
+                        None,
+                        false,
+                    );
+                }
+            }
         }
 
         // MG-5: bloqueio de replay de proposal_id já consumido.
@@ -1559,6 +1962,46 @@ impl MetacognitiveGate {
                 check_kind: "validate_rsi_step_delta".into(),
             }),
             invariant_verdict_code,
+        }
+    }
+}
+
+impl PhiCBoundaryEvaluator for MetacognitiveGate {
+    fn evaluate_phi_c(&self, phi_c: Option<f64>) -> PhiCBoundaryVerdict {
+        evaluate_phi_c_boundary(phi_c)
+    }
+
+    fn check_non_predatory(
+        &self,
+        declared_effect: &str,
+        target_scope: Option<&str>,
+    ) -> NonPredatoryCheckResult {
+        match &self.constitutional_boundary.anchor {
+            Ok(anchor) => anchor.check_non_predatory(declared_effect, target_scope),
+            Err(err) => NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Inconclusive,
+                constitution_policy_id: CAMADA0_CONSTITUTION_POLICY_ID.to_string(),
+                constitution_sha256: String::new(),
+                violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(
+                    err.clone(),
+                )),
+            },
+        }
+    }
+
+    fn evaluate_transition(&self, check: &ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict {
+        let phi_verdict = self.evaluate_phi_c(check.phi_c);
+        let ethical_verdict = self
+            .check_non_predatory(&check.declared_effect, check.target_scope.as_deref())
+            .verdict;
+        match (phi_verdict, ethical_verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
+            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
+                PhiCBoundaryVerdict::Fail
+            }
+            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
+                PhiCBoundaryVerdict::Inconclusive
+            }
         }
     }
 }

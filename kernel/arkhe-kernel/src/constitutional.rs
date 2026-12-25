@@ -16,13 +16,15 @@ use arkhe_core::{
         AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalVerifier,
         EpistemicClass, OperationClass,
     },
+    work::ContextKind,
     ArkheInvariant, Digest32, VerificationOutcome,
 };
+use arkhe_governance::mandate::Constitution;
 pub use arkhe_metacognition::{
-    Camada0ConstitutionAnchor, ConstitutionalTransitionCheck, NonPredatoryCheckResult,
-    NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict, CAMADA0_CONSTITUTION_PATH,
-    CAMADA0_CONSTITUTION_POLICY_ID, CAMADA0_CONSTITUTION_SCHEMA, CAMADA0_CONSTITUTION_V1_JSON,
-    GAP1_LOWER, GAP1_UPPER,
+    evaluate_phi_c_boundary, Camada0ConstitutionAnchor, ConstitutionalTransitionCheck,
+    NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
+    CAMADA0_CONSTITUTION_PATH, CAMADA0_CONSTITUTION_POLICY_ID, CAMADA0_CONSTITUTION_SCHEMA,
+    CAMADA0_CONSTITUTION_V1_JSON, GAP1_LOWER, GAP1_UPPER, PREDATORY_TRANSITION_TOKENS,
 };
 
 /// Prefixo de sinal em `ContextKind::Named` para medição explícita de coerência `Φ_C`.
@@ -30,6 +32,51 @@ pub const PHI_C_SIGNAL_PREFIX: &str = "arkhe:constitutional:phi_c:";
 
 /// Prefixo de sinal em `ContextKind::Named` para efeito constitucional declarado na Camada 0.
 pub const CONSTITUTION_EFFECT_SIGNAL_PREFIX: &str = "arkhe:constitutional:effect:";
+
+/// Converte deterministicamente [`PhiCBoundaryVerdict`] para [`VerificationOutcome`]
+/// preservando a semântica discreta *fail-closed* (`Pass` / `Fail` / `Inconclusive`).
+#[must_use]
+pub const fn phi_c_verdict_to_outcome(verdict: PhiCBoundaryVerdict) -> VerificationOutcome {
+    match verdict {
+        PhiCBoundaryVerdict::Pass => VerificationOutcome::Pass,
+        PhiCBoundaryVerdict::Fail => VerificationOutcome::Fail,
+        PhiCBoundaryVerdict::Inconclusive => VerificationOutcome::Inconclusive,
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Camada0Envelope {
+    payload: Camada0Payload,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Camada0Payload {
+    statements: Constitution,
+}
+
+fn load_validated_camada0_anchor() -> Result<Camada0ConstitutionAnchor, String> {
+    let anchor = Camada0ConstitutionAnchor::embedded()?;
+    let envelope: Camada0Envelope = serde_json::from_str(CAMADA0_CONSTITUTION_V1_JSON)
+        .map_err(|err| format!("falha ao validar Constitution Camada 0: {err}"))?;
+    envelope
+        .payload
+        .statements
+        .validate()
+        .map_err(|err| format!("Constitution Camada 0 inválida: {err:?}"))?;
+    Ok(anchor)
+}
+
+fn parse_phi_c_signal(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("missing")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("null")
+    {
+        return None;
+    }
+    trimmed.parse::<f64>().ok()
+}
 
 /// Verificador de fronteiras epistêmicas, TCB e dominância determinística
 /// (`INV-ARKHE-01`..`06`, `INV-ARKHE-16`).
@@ -349,6 +396,60 @@ impl GovernanceGateVerifier {
         ArkheInvariant::InvArkhe15,
         ArkheInvariant::InvArkhe17,
     ];
+
+    /// Carrega e valida a âncora canônica `governance/camada0/CONSTITUTION-v1.json`
+    /// verificando integridade estrutural via [`arkhe_governance::Constitution::validate`].
+    pub fn constitution_anchor() -> Result<Camada0ConstitutionAnchor, String> {
+        load_validated_camada0_anchor()
+    }
+
+    /// Avalia uma transição constitucional explícita (banda `Φ_C` Gap-1 + restrição ética
+    /// não-predatória ancorada na Camada 0) retornando [`VerificationOutcome`] *fail-closed*.
+    #[must_use]
+    pub fn verify_phi_c_transition(
+        &self,
+        check: &ConstitutionalTransitionCheck,
+    ) -> VerificationOutcome {
+        phi_c_verdict_to_outcome(self.evaluate_transition(check))
+    }
+}
+
+impl PhiCBoundaryEvaluator for GovernanceGateVerifier {
+    fn evaluate_phi_c(&self, phi_c: Option<f64>) -> PhiCBoundaryVerdict {
+        evaluate_phi_c_boundary(phi_c)
+    }
+
+    fn check_non_predatory(
+        &self,
+        declared_effect: &str,
+        target_scope: Option<&str>,
+    ) -> NonPredatoryCheckResult {
+        match load_validated_camada0_anchor() {
+            Ok(anchor) => anchor.check_non_predatory(declared_effect, target_scope),
+            Err(err) => NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Inconclusive,
+                constitution_policy_id: CAMADA0_CONSTITUTION_POLICY_ID.to_string(),
+                constitution_sha256: String::new(),
+                violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(err)),
+            },
+        }
+    }
+
+    fn evaluate_transition(&self, check: &ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict {
+        let phi_verdict = self.evaluate_phi_c(check.phi_c);
+        let ethical_verdict = self
+            .check_non_predatory(&check.declared_effect, check.target_scope.as_deref())
+            .verdict;
+        match (phi_verdict, ethical_verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
+            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
+                PhiCBoundaryVerdict::Fail
+            }
+            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
+                PhiCBoundaryVerdict::Inconclusive
+            }
+        }
+    }
 }
 
 impl ConstitutionalVerifier for GovernanceGateVerifier {
@@ -382,13 +483,39 @@ impl ConstitutionalVerifier for GovernanceGateVerifier {
                     VerificationOutcome::Fail
                 }
             }
-            // INV-ARKHE-17: autoridade adaptativa delimitada ao envelope constitucional.
+            // INV-ARKHE-17: autoridade adaptativa delimitada ao envelope constitucional,
+            // banda Φ_C Gap-1 (0.577350 < Φ_C <= 0.999900) e restrições éticas não-predatórias
+            // ancoradas em governance/camada0/CONSTITUTION-v1.json.
             ArkheInvariant::InvArkhe17 => {
-                if ctx.signals.within_constitutional_envelope {
-                    VerificationOutcome::Pass
-                } else {
-                    VerificationOutcome::Fail
+                let Ok(anchor) = load_validated_camada0_anchor() else {
+                    return VerificationOutcome::Inconclusive;
+                };
+                if !ctx.signals.within_constitutional_envelope {
+                    return VerificationOutcome::Fail;
                 }
+
+                for entry in &ctx.intent.context {
+                    let ContextKind::Named(ref name) = entry.kind else {
+                        continue;
+                    };
+                    if let Some(raw_phi_c) = name.strip_prefix(PHI_C_SIGNAL_PREFIX) {
+                        let phi_verdict = self.evaluate_phi_c(parse_phi_c_signal(raw_phi_c));
+                        if phi_verdict.is_blocking() {
+                            return phi_c_verdict_to_outcome(phi_verdict);
+                        }
+                    } else if let Some(raw_effect) =
+                        name.strip_prefix(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+                    {
+                        let check = anchor.check_non_predatory(raw_effect, None);
+                        if check.verdict.is_blocking() {
+                            return phi_c_verdict_to_outcome(check.verdict);
+                        }
+                    } else if anchor.find_reserved_or_predatory_violation(name).is_some() {
+                        return VerificationOutcome::Fail;
+                    }
+                }
+
+                VerificationOutcome::Pass
             }
             _ => VerificationOutcome::Inconclusive,
         }

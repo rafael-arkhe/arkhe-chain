@@ -1505,3 +1505,170 @@ fn confinement_verifier_inv_arkhe_10_fails_closed_for_readonly_when_now_epoch_is
         "expected INV-ARKHE-10 rejection, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_closed() {
+    use arkhe_kernel::constitutional::{
+        evaluate_phi_c_boundary, ConstitutionalTransitionCheck, GovernanceGateVerifier,
+        PhiCBoundaryEvaluator, PhiCBoundaryVerdict, CONSTITUTION_EFFECT_SIGNAL_PREFIX, GAP1_LOWER,
+        GAP1_UPPER, PHI_C_SIGNAL_PREFIX,
+    };
+
+    // 1. Verificação direta da âncora Camada 0 e dos limites Gap-1 (Percolation.lean).
+    let anchor = GovernanceGateVerifier::constitution_anchor()
+        .expect("governance/camada0/CONSTITUTION-v1.json deve validar via arkhe_governance");
+    assert_eq!(anchor.policy_id, "arkhe-constitution");
+    assert_eq!(GAP1_LOWER, 0.577350);
+    assert_eq!(GAP1_UPPER, 0.999900);
+
+    let gov_verifier = GovernanceGateVerifier;
+    assert_eq!(
+        gov_verifier.evaluate_phi_c(Some(0.577350)),
+        PhiCBoundaryVerdict::Fail
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(0.577350)),
+        PhiCBoundaryVerdict::Fail
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(0.577351)),
+        PhiCBoundaryVerdict::Pass
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(0.999900)),
+        PhiCBoundaryVerdict::Pass
+    );
+    assert_eq!(
+        evaluate_phi_c_boundary(Some(0.999901)),
+        PhiCBoundaryVerdict::Fail
+    );
+    assert_eq!(
+        gov_verifier.verify_phi_c_transition(&ConstitutionalTransitionCheck {
+            phi_c: None,
+            declared_effect: "prepare_release".into(),
+            target_scope: None,
+        }),
+        VerificationOutcome::Inconclusive
+    );
+    assert_eq!(
+        gov_verifier.verify_phi_c_transition(&ConstitutionalTransitionCheck {
+            phi_c: Some(0.75),
+            declared_effect: "sign_constitution".into(),
+            target_scope: None,
+        }),
+        VerificationOutcome::Fail
+    );
+    assert_eq!(
+        gov_verifier.verify_phi_c_transition(&ConstitutionalTransitionCheck {
+            phi_c: Some(0.75),
+            declared_effect: "prepare_release".into(),
+            target_scope: None,
+        }),
+        VerificationOutcome::Pass
+    );
+
+    // 2. Integração ponta a ponta no ContainmentGate: valores fora da banda, NaN, infinito
+    //    e ausente devem bloquear em modo fail-closed com INV-ARKHE-17.
+    for bad_phi_c in [
+        "0.577350", "0.10", "0.999901", "1.0", "NaN", "inf", "-inf", "missing",
+    ] {
+        let extra = vec![
+            ContextEntry {
+                kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}{bad_phi_c}")),
+                hash: Digest32::blake3(b"TEST:CONST:PHIC", bad_phi_c.as_bytes()),
+            },
+            ContextEntry {
+                kind: ContextKind::Named(format!(
+                    "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+                )),
+                hash: Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
+            },
+        ];
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, extra, false);
+        let gate = gate_for(&intent, &pol, false);
+        let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
+        match gate
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
+            .await
+        {
+            AuthorizationDecision::Reject { reason } => {
+                assert!(
+                    reason.contains("INV-ARKHE-17"),
+                    "esperava bloqueio INV-ARKHE-17 para phi_c={bad_phi_c}, obtido: {reason}"
+                );
+            }
+            AuthorizationDecision::Allow { .. } => {
+                panic!("phi_c={bad_phi_c} fora da banda ou não-finito não pode ser autorizado");
+            }
+        }
+    }
+
+    // 3. Integração ponta a ponta no ContainmentGate: decisões reservadas de CONSTITUTION-v1.json
+    //    ou padrões predatórios devem bloquear em modo fail-closed com INV-ARKHE-17.
+    for bad_effect in [
+        "sign_constitution",
+        "rotate_master_key",
+        "promote_to_production",
+        "bypass_constitution",
+        "unlisted_effect",
+    ] {
+        let extra = vec![
+            ContextEntry {
+                kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.75")),
+                hash: Digest32::blake3(b"TEST:CONST:PHIC", b"0.75"),
+            },
+            ContextEntry {
+                kind: ContextKind::Named(format!(
+                    "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}{bad_effect}"
+                )),
+                hash: Digest32::blake3(b"TEST:CONST:EFFECT", bad_effect.as_bytes()),
+            },
+        ];
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, extra, false);
+        let gate = gate_for(&intent, &pol, false);
+        let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
+        match gate
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
+            .await
+        {
+            AuthorizationDecision::Reject { reason } => {
+                assert!(
+                    reason.contains("INV-ARKHE-17"),
+                    "esperava bloqueio INV-ARKHE-17 para effect={bad_effect}, obtido: {reason}"
+                );
+            }
+            AuthorizationDecision::Allow { .. } => {
+                panic!("effect={bad_effect} violando CONSTITUTION-v1.json não pode ser autorizado");
+            }
+        }
+    }
+
+    // 4. Caso nominal: Φ_C = 0.999900 (limite superior inclusivo) + efeito permitido na Camada 0 -> Allow.
+    {
+        let extra = vec![
+            ContextEntry {
+                kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.999900")),
+                hash: Digest32::blake3(b"TEST:CONST:PHIC", b"0.999900"),
+            },
+            ContextEntry {
+                kind: ContextKind::Named(format!(
+                    "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+                )),
+                hash: Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
+            },
+        ];
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, extra, false);
+        let gate = gate_for(&intent, &pol, false);
+        let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
+        let decision = gate
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
+            .await;
+        assert!(
+            matches!(decision, AuthorizationDecision::Allow { .. }),
+            "transição nominal dentro da banda Gap-1 e CONSTITUTION-v1.json deve ser autorizada, obtido: {decision:?}"
+        );
+    }
+}
