@@ -1676,7 +1676,7 @@ def run_security_recovery_drill(
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         if not lines:
             raise RuntimeError("security_recovery_drill.py não produziu relatório JSON.")
-        report = json.loads(lines[-1])
+        report = parse_strict_json_object(lines[-1], source=drill_script.name)
         for key in ("sqliteBackupRestore", "integrityCheck", "syntheticCredentialReplacement"):
             if report.get(key) != "PASS":
                 raise RuntimeError(
@@ -1840,6 +1840,16 @@ def execute_incident_response(
     drill_script: Path = DEFAULT_RECOVERY_DRILL_SCRIPT,
 ) -> tuple[dict[str, Any], VerificationResult]:
     """Executa Fase 1 (contenção fail-closed) + Fase 2 (coleta forense + SHA-256)."""
+    if max_mttr_seconds is not None and (
+        isinstance(max_mttr_seconds, bool)
+        or not isinstance(max_mttr_seconds, (int, float))
+        or not math.isfinite(max_mttr_seconds)
+        or max_mttr_seconds < 0
+    ):
+        raise ValueError(
+            "Parâmetro 'max_mttr_seconds' deve ser número finito não negativo "
+            f"(obtido: {max_mttr_seconds!r})."
+        )
     alert = parse_alert_payload(alert_payload, mode=mode)
     alerted_dt = parse_utc_timestamp(alert.starts_at)
     detected_dt = parse_utc_timestamp(detected_at) if detected_at else alerted_dt
@@ -2252,9 +2262,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.alert_file is not None:
-            raw_alert = json.loads(args.alert_file.read_text(encoding="utf-8"))
+            raw_alert = parse_strict_json_object(
+                args.alert_file.read_text(encoding="utf-8"),
+                source=str(args.alert_file),
+            )
         else:
-            raw_alert = json.loads(args.alert_json)
+            raw_alert = parse_strict_json_object(args.alert_json, source="--alert-json")
         summary, verification = execute_incident_response(
             raw_alert,
             mode=args.mode,
