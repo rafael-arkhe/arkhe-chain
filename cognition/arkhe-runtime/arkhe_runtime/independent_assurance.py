@@ -112,6 +112,9 @@ from arkhe_runtime.arch_expressivity_bench import (
     EXPRESSIVITY_CLASS_TC0 as EXPRESSIVITY_CLASS_TC0,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_TC0_SSM_LINEAR as EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+)
+from arkhe_runtime.arch_expressivity_bench import (
     PERMUTATION_STATUS_IN_CLASS as PERMUTATION_STATUS_IN_CLASS,
 )
 from arkhe_runtime.arch_expressivity_bench import (
@@ -131,6 +134,9 @@ from arkhe_runtime.arch_expressivity_bench import (
 )
 from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
     ArchExpressivityBenchError,
@@ -325,6 +331,7 @@ REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY = "arch_g2_missing_negative_boundary_ca
 REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY = "arch_g2_invalid_negative_boundary_case"
 REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH = "arch_g2_negative_boundary_digest_mismatch"
 REASON_ARCH_G2_F2_VERDICT_MISMATCH = "arch_g2_f2_verdict_mismatch"
+REASON_ARCH_G2_CONTRADICTORY_S5_FIELDS = "arch_g2_contradictory_s5_fields"
 REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
     "missing_generalization_hypothesis_for_promotion"
 )
@@ -6861,6 +6868,7 @@ def _validate_arch_g2_fields(
     *,
     bundle: PretrainingPromotionBundle,
     f2_verdict: BatteryVerdict | None = None,
+    permutation_composition_report: PermutationCompositionReport | None = None,
 ) -> list[str]:
     """Valida a sub-bateria obrigatória ARCH-G2 (S5 + benchmark negativo de fronteira) no bundle e em F2."""
     arch_reasons: list[str] = []
@@ -6871,6 +6879,46 @@ def _validate_arch_g2_fields(
         )
     )
     arch_reasons.extend(_validate_negative_boundary_cases(bundle.negative_boundary_cases))
+
+    # Coerência estrita entre Caminho A (s5_permutation_verdict / out_of_class_declared)
+    # e Caminho B (permutation_composition_status / permutation_composition_report).
+    clean_status: str | None = None
+    if (
+        isinstance(bundle.permutation_composition_status, str)
+        and bundle.permutation_composition_status.strip()
+    ):
+        candidate_status = bundle.permutation_composition_status.strip().upper()
+        if candidate_status in ALLOWED_PERMUTATION_DECLARED_STATUSES:
+            clean_status = candidate_status
+
+    contradictory_s5 = False
+    if clean_status is not None:
+        status_is_ooc = clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+        status_is_in_class = clean_status == PERMUTATION_STATUS_IN_CLASS
+        if bool(bundle.out_of_class_declared) != status_is_ooc:
+            contradictory_s5 = True
+        if isinstance(bundle.s5_permutation_verdict, S5PermutationVerdict):
+            verdict_is_ooc = (
+                bundle.s5_permutation_verdict.status is S5PermutationStatus.OUT_OF_CLASS
+            )
+            verdict_is_passed = bundle.s5_permutation_verdict.status is S5PermutationStatus.PASSED
+            if verdict_is_ooc != status_is_ooc or verdict_is_passed != status_is_in_class:
+                contradictory_s5 = True
+
+    if isinstance(permutation_composition_report, PermutationCompositionReport):
+        report_is_ooc = not bool(permutation_composition_report.passed)
+        if bool(bundle.out_of_class_declared) != report_is_ooc:
+            contradictory_s5 = True
+        if isinstance(bundle.s5_permutation_verdict, S5PermutationVerdict):
+            verdict_is_ooc = (
+                bundle.s5_permutation_verdict.status is S5PermutationStatus.OUT_OF_CLASS
+            )
+            verdict_is_passed = bundle.s5_permutation_verdict.status is S5PermutationStatus.PASSED
+            if verdict_is_ooc != report_is_ooc or verdict_is_passed != (not report_is_ooc):
+                contradictory_s5 = True
+
+    if contradictory_s5:
+        arch_reasons.append(REASON_ARCH_G2_CONTRADICTORY_S5_FIELDS)
 
     if isinstance(f2_verdict, BatteryVerdict):
         arch_reasons.extend(
@@ -7105,7 +7153,7 @@ def _validate_arch_g2_bundle_fields(
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
-        clean_expressivity == EXPRESSIVITY_CLASS_TC0
+        clean_expressivity in TC0_EXPRESSIVITY_CLASSES
         and clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
@@ -7139,7 +7187,7 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
             else:
                 if (
-                    clean_expressivity == EXPRESSIVITY_CLASS_TC0
+                    clean_expressivity in TC0_EXPRESSIVITY_CLASSES
                     or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
@@ -7347,6 +7395,7 @@ def verify_pretraining_promotion_eligibility(
         _validate_arch_g2_fields(
             bundle=bundle,
             f2_verdict=f2_verdict if isinstance(f2_verdict, BatteryVerdict) else None,
+            permutation_composition_report=permutation_composition_report,
         )
     )
 
