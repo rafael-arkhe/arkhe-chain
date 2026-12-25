@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-import json
 import re
+import sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-data = json.loads((root / "tests/golden_vectors.json").read_text())
+for _candidate_scripts_dir in (root.parent / "scripts", Path.cwd() / "scripts"):
+    if (_candidate_scripts_dir / "verify_federation_contract.py").is_file():
+        if str(_candidate_scripts_dir) not in sys.path:
+            sys.path.insert(0, str(_candidate_scripts_dir))
+        break
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
+data = loads_strict_json_object(
+    (root / "tests/golden_vectors.json").read_text(encoding="utf-8"),
+    context="tests/golden_vectors.json",
+)
 
 ids = [v["id"] for v in data["vectors"]]
 assert len(ids) == len(set(ids)), "duplicate vector ids"
@@ -62,7 +73,10 @@ for v in data["vectors"]:
             assert cose["negative"]["expected_c2pa_standard_validation"] == "FAILED"
             assert cose["negative"]["expected_authority"] is False
 
-c2pa_file = json.loads((root / "vectors/c2pa/valid-minimal.json").read_text())
+c2pa_file = loads_strict_json_object(
+    (root / "vectors/c2pa/valid-minimal.json").read_text(encoding="utf-8"),
+    context="vectors/c2pa/valid-minimal.json",
+)
 assert c2pa_file["id"] == "C2PA-001" and c2pa_file["status"] == "READY", (
     "valid-minimal.json must be READY"
 )

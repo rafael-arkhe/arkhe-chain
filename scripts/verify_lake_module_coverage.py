@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -33,6 +32,12 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 LAKEFILE_NAMES = ("lakefile.toml", "lakefile.lean")
@@ -344,12 +349,12 @@ def verify_canonical_agi_kernel(
         return []
 
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        data = loads_strict_json_object(
+            manifest_path.read_text(encoding="utf-8"),
+            context=_display_path(manifest_path, root),
+        )
+    except (OSError, ValueError) as exc:
         return [f"FAIL_CLOSED: JSON inválido em {_display_path(manifest_path, root)}: {exc}"]
-
-    if not isinstance(data, dict):
-        return [f"FAIL_CLOSED: raiz inválida em {_display_path(manifest_path, root)}"]
 
     errors: list[str] = []
     manifest_label = _display_path(manifest_path, root)

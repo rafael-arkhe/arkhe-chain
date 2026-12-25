@@ -197,13 +197,8 @@ def sha256_nfc_jcs_json(payload: Any, *, prefix_0x: bool = False) -> str:
 
 
 def _canonical_json_bytes(payload: object) -> bytes:
-    """Serializa payload em JSON canônico UTF-8 determinístico para cálculo de digest SHA-256."""
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    """Serializa payload em JSON canônico `UTF-8 -> NFC -> RFC 8785 (JCS)` para cálculo de digest SHA-256."""
+    return canonicalize_nfc_jcs_bytes(payload)
 
 
 @dataclass(frozen=True)
@@ -441,14 +436,10 @@ class HarnessContractParity:
         if not path.is_file():
             return None, [f"[{label}] manifesto do contrato de harness OOD ausente: {path}"]
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raw = loads_strict_json_object(path.read_text(encoding="utf-8"), context=label)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             return None, [
                 f"[{label}] falha ao ler/decodificar JSON do contrato de harness OOD ({path}): {exc}"
-            ]
-        if not isinstance(raw, dict):
-            return None, [
-                f"[{label}] manifesto do contrato de harness OOD deve ser objeto JSON: {path}"
             ]
         return raw, []
 
@@ -1913,7 +1904,10 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = arkhe_dir / "verification/arkhe-proof-release/source-manifest.json"
     if manifest_path.is_file():
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = loads_strict_json_object(
+                manifest_path.read_text(encoding="utf-8"),
+                context="source-manifest.json",
+            )
             for entry in manifest.get("files", []):
                 if str(entry.get("path", "")).startswith("runtime-reference/"):
                     errors.append(
@@ -1962,7 +1956,7 @@ def main(argv: list[str] | None = None) -> int:
         output_payload["harness_contract_parity"] = harness_report
     if breaking_report is not None:
         output_payload["breaking_check"] = breaking_report
-    print(json.dumps(output_payload))
+    print(json.dumps(output_payload, allow_nan=False))
     return 0
 
 
