@@ -1,5 +1,5 @@
-import { Injectable } from '@angular/core';
-import { NativeDialogRef } from '../shared/accessible-dialog';
+import { ApplicationRef, Injectable } from '@angular/core';
+import { NativeDialogRef, NativeDialogService } from '../shared/accessible-dialog';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
@@ -674,5 +674,128 @@ describe('Custom melody input and MIDI upload', () => {
     expect(liveRegionB?.textContent).toMatch(/removido/i);
     expect(document.activeElement?.id).toBe('custom-midi-b');
     expect(el.querySelectorAll('input').length).toBe(8);
+  });
+
+  it('blocks Escape, backdrop click, header close, and cancel button while audio/MIDI ingestion is busy', async () => {
+    TestBed.resetTestingModule();
+    await TestBed.configureTestingModule({
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useClass: TestableMediaIngestionService },
+      ],
+    }).compileComponents();
+
+    const dialogService = TestBed.inject(NativeDialogService);
+    const appRef = TestBed.inject(ApplicationRef);
+    const ingestion = TestBed.inject(MediaIngestionService) as TestableMediaIngestionService;
+
+    let rejectIngestion: ((err: unknown) => void) | undefined;
+    vi.spyOn(ingestion, 'ingestFile').mockImplementation(
+      (_file, options) =>
+        new Promise((_resolve, reject) => {
+          rejectIngestion = reject;
+          options?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError')),
+            { once: true },
+          );
+        }),
+    );
+
+    const dialogRef = dialogService.open<CustomBenchmarkModal, unknown, void>(CustomBenchmarkModal, {
+      ariaLabelledBy: CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
+      maxWidth: '58rem',
+    });
+    const closedSpy = vi.fn();
+    dialogRef.closed.subscribe(closedSpy);
+
+    try {
+      const dialog = document.querySelector<HTMLDialogElement>('dialog.melodic-dialog');
+      expect(dialog).toBeTruthy();
+
+      const fileInputA = dialog!.querySelector<HTMLInputElement>('#custom-midi-a');
+      expect(fileInputA).toBeTruthy();
+
+      const wavFile = createFileFromBytes(new Uint8Array([1, 2, 3, 4]), 'busy_guard.wav', 'audio/wav');
+      Object.defineProperty(fileInputA!, 'files', {
+        value: [wavFile],
+        configurable: true,
+      });
+      fileInputA!.dispatchEvent(new Event('change'));
+      appRef.tick();
+
+      expect(dialog!.querySelector('[data-testid="ingestion-progress-panel"]')).toBeTruthy();
+
+      const headerCloseBtn = dialog!.querySelector<HTMLButtonElement>(
+        'button[aria-label="Fechar comparador melódico personalizado"]',
+      );
+      const footerCancelBtn = Array.from(dialog!.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) => btn.textContent?.trim() === 'Cancelar' && btn.dataset['testid'] !== 'cancel-ingestion-btn',
+      );
+      expect(headerCloseBtn).toBeTruthy();
+      expect(footerCancelBtn).toBeTruthy();
+      expect(headerCloseBtn?.disabled).toBe(true);
+      expect(footerCancelBtn?.disabled).toBe(true);
+
+      // All dismissal paths must be blocked while ingestion is busy
+      headerCloseBtn?.click();
+      footerCancelBtn?.click();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const cancelEvent = new Event('cancel', { cancelable: true });
+      dialog!.dispatchEvent(cancelEvent);
+      expect(cancelEvent.defaultPrevented).toBe(true);
+      dialog!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      dialogRef.close();
+      appRef.tick();
+
+      expect(closedSpy).not.toHaveBeenCalled();
+      expect(dialog!.isConnected).toBe(true);
+
+      // Cancel in-flight ingestion so isBusy() returns to false
+      const abortBtn = dialog!.querySelector<HTMLButtonElement>('[data-testid="cancel-ingestion-btn"]');
+      expect(abortBtn).toBeTruthy();
+      abortBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      appRef.tick();
+
+      expect(headerCloseBtn?.disabled).toBe(false);
+      expect(footerCancelBtn?.disabled).toBe(false);
+
+      // Escape closes normally once not busy
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(closedSpy).toHaveBeenCalledTimes(1);
+      expect(dialog!.isConnected).toBe(false);
+
+      // Backdrop click, header close, and footer Cancelar also close normally when idle
+      for (const action of ['backdrop', 'header', 'footer'] as const) {
+        const nextRef = dialogService.open<CustomBenchmarkModal, unknown, void>(CustomBenchmarkModal, {
+          ariaLabelledBy: CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
+          maxWidth: '58rem',
+        });
+        const nextClosed = vi.fn();
+        nextRef.closed.subscribe(nextClosed);
+        const nextDialog = document.querySelector<HTMLDialogElement>('dialog.melodic-dialog');
+        expect(nextDialog).toBeTruthy();
+
+        if (action === 'backdrop') {
+          nextDialog!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        } else if (action === 'header') {
+          nextDialog!
+            .querySelector<HTMLButtonElement>('button[aria-label="Fechar comparador melódico personalizado"]')
+            ?.click();
+        } else {
+          Array.from(nextDialog!.querySelectorAll<HTMLButtonElement>('button'))
+            .find((btn) => btn.textContent?.trim() === 'Cancelar')
+            ?.click();
+        }
+
+        expect(nextClosed).toHaveBeenCalledTimes(1);
+        expect(nextDialog!.isConnected).toBe(false);
+      }
+    } finally {
+      rejectIngestion?.(new DOMException('Cleanup', 'AbortError'));
+      dialogService.closeAll({ force: true });
+    }
   });
 });
