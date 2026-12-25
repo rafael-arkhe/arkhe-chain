@@ -322,14 +322,30 @@ function resolveDefaultScriptPath(): string {
 export function checkSameOrigin(
   req: express.Request,
   res: express.Response,
-  _options?: SameOriginCheckOptions,
+  options?: SameOriginCheckOptions,
 ): boolean {
-  const origin = req.headers.origin;
-  if (origin && origin !== `${req.protocol}://${req.get('host')}`) {
-    res.status(403).json({ error: 'Origem não permitida.', code: 'FORBIDDEN_ORIGIN' });
+  const host = req.get('host');
+  if (!host) {
+    res.status(403).json({ error: 'Origem ausente ou não permitida.', code: 'FORBIDDEN_ORIGIN' });
     return false;
   }
-  return true;
+
+  const expectedOrigin = `${req.protocol}://${host}`;
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.length > 0) {
+    if (origin !== expectedOrigin) {
+      res.status(403).json({ error: 'Origem não permitida.', code: 'FORBIDDEN_ORIGIN' });
+      return false;
+    }
+    return true;
+  }
+
+  if (options?.allowSecFetchSiteFallback === true && req.headers['sec-fetch-site'] === 'same-origin') {
+    return true;
+  }
+
+  res.status(403).json({ error: 'Origem ausente ou não permitida.', code: 'FORBIDDEN_ORIGIN' });
+  return false;
 }
 
 export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
@@ -462,7 +478,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
       };
       const credentials = getCredentialStatus(runtimeEnv);
 
-      const jobId = randomBytes(4).toString('hex');
+      const jobId = randomBytes(JOB_ID_BYTES).toString('hex');
       const now = new Date().toISOString();
       const job: InternalJobState = {
         publicState: {
@@ -719,7 +735,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
 
   router.get('/jobs/:id', (req, res) => {
     const id = req.params.id;
-    if (!/^[a-f0-9]{8}$/.test(id)) {
+    if (!JOB_ID_PATTERN.test(id)) {
       res.status(400).json({ error: 'Identificador de job inválido.', code: 'INVALID_JOB_ID' });
       return;
     }
@@ -734,7 +750,7 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
   router.delete('/jobs/:id', (req, res) => {
     if (!enforceSameOrigin(req, res)) return;
     const id = req.params.id;
-    if (!/^[a-f0-9]{8}$/.test(id)) {
+    if (!JOB_ID_PATTERN.test(id)) {
       res.status(400).json({ error: 'Identificador de job inválido.', code: 'INVALID_JOB_ID' });
       return;
     }
