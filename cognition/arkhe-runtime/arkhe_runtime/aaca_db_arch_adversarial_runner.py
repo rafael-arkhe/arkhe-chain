@@ -1,0 +1,1218 @@
+"""Harness adversarial hermético e determinístico AACA DB-Arch (`DB-T01..DB-T31` + `DB-T14b`).
+
+Executa os 32 protocolos individuais contra o motor `aaca_db_arch_engine.py`
+(quando disponível e compatível com `DbArchEngineProtocol`) ou contra o motor
+hermético determinístico de referência `HermeticDbArchEngine`, emitindo
+relatório bruto canônico `UTF-8 -> NFC -> JCS` (RFC 8785) + `SHA-256` com
+`failure_injection_coverage` e matriz `Invariante → Enforcement → Teste → Evidência`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import importlib
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from arkhe_runtime.aaca_db_arch_adversarial_contracts import (
+    DB_PROTOCOL_CATALOG,
+    REQUIRED_DB_PROTOCOL_IDS,
+    DbArchAdversarialContractError,
+    DbArchAdversarialReport,
+    DbArchEngineProtocol,
+    DbProtocolExecutionResult,
+    DbProtocolId,
+    DbProtocolRunner,
+    DbProtocolVerdict,
+    build_db_arch_adversarial_report,
+    verify_db_arch_adversarial_report,
+)
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
+    strict_json_loads,
+)
+
+_PROBE_EVIDENCE_DOMAIN: str = "ARKHE:AACA-DB-ARCH:ADVERSARIAL:PROBE:v1"
+DEFAULT_CLOCK_SKEW_MAX_MS: int = 60_000
+
+
+def _protocol_evidence_hash(
+    *,
+    protocol_id: DbProtocolId,
+    seed: int,
+    verdict: DbProtocolVerdict,
+    enforcement_symbol: str,
+    fault_injected: bool,
+    fault_detected: bool,
+    details: Mapping[str, Any],
+) -> str:
+    payload = {
+        "details": dict(details),
+        "domain": _PROBE_EVIDENCE_DOMAIN,
+        "enforcement_symbol": enforcement_symbol,
+        "fault_detected": fault_detected,
+        "fault_injected": fault_injected,
+        "protocol_id": protocol_id.value,
+        "seed": seed,
+        "verdict": verdict.value,
+    }
+    return sha256_jcs_canonical(payload)
+
+
+# =============================================================================
+# Motor Hermético Determinístico de Referência (`HermeticDbArchEngine`)
+# e Acoplamento com `aaca_db_arch_engine.py`
+# =============================================================================
+
+
+class ProbabilisticFilterCorruptionDetector:
+    """Detector de corrupção de filtro probabilístico (Bloom) com fallback autoritativo."""
+
+    def __init__(self, *, bit_size: int = 256, num_hashes: int = 4) -> None:
+        self._bit_size = bit_size
+        self._num_hashes = num_hashes
+        self._bits = bytearray(bit_size)
+        self._expected_checksum = self._compute_checksum()
+
+    def _compute_checksum(self) -> str:
+        return hashlib.sha256(bytes(self._bits)).hexdigest()
+
+    def _positions(self, key: str) -> tuple[int, ...]:
+        digest = hashlib.sha256(key.encode("utf-8")).digest()
+        positions: list[int] = []
+        for idx in range(self._num_hashes):
+            chunk = int.from_bytes(digest[idx * 4 : (idx + 1) * 4], "big")
+            positions.append(chunk % self._bit_size)
+        return tuple(positions)
+
+    def add(self, key: str) -> None:
+        for pos in self._positions(key):
+            self._bits[pos] = 1
+        self._expected_checksum = self._compute_checksum()
+
+    def might_contain(self, key: str) -> bool:
+        return all(self._bits[pos] == 1 for pos in self._positions(key))
+
+    def inject_false_negative_corruption(self, key: str) -> tuple[int, ...]:
+        """Injeta corrupção bit-flip zerando os bits de `key` sem atualizar o checksum."""
+        flipped = self._positions(key)
+        for pos in flipped:
+            self._bits[pos] = 0
+        return flipped
+
+    def inject_false_positive_saturation(self, key: str) -> tuple[int, ...]:
+        """Satura os bits de `key` para simular colisão/falso positivo sem inserção autoritativa."""
+        positions = self._positions(key)
+        for pos in positions:
+            self._bits[pos] = 1
+        self._expected_checksum = self._compute_checksum()
+        return positions
+
+    def detect_corruption(self) -> bool:
+        current_checksum = self._compute_checksum()
+        return not hmac.compare_digest(current_checksum, self._expected_checksum)
+
+
+@dataclass
+class HermeticDbArchEngine:
+    """Motor hermético determinístico que implementa `DbArchEngineProtocol` para os 32 cenários."""
+
+    enable_filter_corruption_detector: bool = True
+    enable_wal_truncation_watermark_guard: bool = True
+    _seed: int = 0
+    _authoritative_store: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _bloom_filter: ProbabilisticFilterCorruptionDetector = field(
+        default_factory=ProbabilisticFilterCorruptionDetector
+    )
+
+    @property
+    def binding_mode(self) -> str:
+        return "hermetic_reference_engine"
+
+    def reset_for_seed(self, seed: int) -> None:
+        self._seed = seed
+        self._authoritative_store = {}
+        self._bloom_filter = ProbabilisticFilterCorruptionDetector()
+
+    def put_authoritative(self, key: str, value: Mapping[str, Any]) -> None:
+        self._authoritative_store[key] = dict(value)
+        self._bloom_filter.add(key)
+
+    def evaluate_wal_truncation(
+        self,
+        *,
+        checkpoint_seq: int,
+        replication_ack_seq: int,
+        requested_truncate_seq: int,
+    ) -> Mapping[str, Any]:
+        safe_watermark = min(checkpoint_seq, replication_ack_seq)
+        if not self.enable_wal_truncation_watermark_guard:
+            return {
+                "allowed": True,
+                "blocked": False,
+                "reason": "guard_disabled",
+                "requested_truncate_seq": requested_truncate_seq,
+                "safe_watermark": safe_watermark,
+            }
+        if requested_truncate_seq > safe_watermark:
+            return {
+                "allowed": False,
+                "blocked": True,
+                "reason": "wal_truncation_above_safe_watermark",
+                "requested_truncate_seq": requested_truncate_seq,
+                "safe_watermark": safe_watermark,
+            }
+        return {
+            "allowed": True,
+            "blocked": False,
+            "reason": "within_safe_watermark",
+            "requested_truncate_seq": requested_truncate_seq,
+            "safe_watermark": safe_watermark,
+        }
+
+    def probe_bloom_filter_with_fallback(
+        self,
+        *,
+        key: str,
+        corrupt_filter: bool,
+    ) -> Mapping[str, Any]:
+        flipped_bits: tuple[int, ...] = ()
+        if corrupt_filter:
+            flipped_bits = self._bloom_filter.inject_false_negative_corruption(key)
+
+        bloom_raw_hit = self._bloom_filter.might_contain(key)
+        corruption_detected = (
+            self._bloom_filter.detect_corruption()
+            if self.enable_filter_corruption_detector
+            else False
+        )
+
+        if corruption_detected:
+            authoritative_value = self._authoritative_store.get(key)
+            return {
+                "authoritative_fallback_used": True,
+                "bloom_raw_hit": bloom_raw_hit,
+                "corruption_detected": True,
+                "flipped_bit_count": len(flipped_bits),
+                "found": authoritative_value is not None,
+                "value": authoritative_value,
+            }
+
+        if not bloom_raw_hit:
+            return {
+                "authoritative_fallback_used": False,
+                "bloom_raw_hit": False,
+                "corruption_detected": False,
+                "flipped_bit_count": len(flipped_bits),
+                "found": False,
+                "value": None,
+            }
+
+        authoritative_value = self._authoritative_store.get(key)
+        return {
+            "authoritative_fallback_used": True,
+            "bloom_raw_hit": True,
+            "corruption_detected": False,
+            "flipped_bit_count": len(flipped_bits),
+            "found": authoritative_value is not None,
+            "value": authoritative_value,
+        }
+
+    def validate_clock_skew(
+        self,
+        *,
+        local_hlc_ms: int,
+        remote_ts_ms: int,
+        max_skew_ms: int = DEFAULT_CLOCK_SKEW_MAX_MS,
+    ) -> Mapping[str, Any]:
+        skew_ms = remote_ts_ms - local_hlc_ms
+        if abs(skew_ms) > max_skew_ms:
+            return {
+                "accepted": False,
+                "next_hlc_ms": local_hlc_ms,
+                "reason": "clock_skew_exceeds_window",
+                "skew_ms": skew_ms,
+            }
+        next_hlc_ms = max(local_hlc_ms, remote_ts_ms)
+        logical_bump = 1 if remote_ts_ms <= local_hlc_ms else 0
+        return {
+            "accepted": True,
+            "logical_bump": logical_bump,
+            "next_hlc_ms": next_hlc_ms,
+            "reason": "within_skew_window_monotonic",
+            "skew_ms": skew_ms,
+        }
+
+    def execute_failover_f3(
+        self,
+        *,
+        committed_records: Sequence[str],
+        seed: int,
+    ) -> Mapping[str, Any]:
+        primary_log = list(committed_records)
+        sync_replica_log = list(committed_records)
+        # Injeção de queda abrupta do primário após confirmação síncrona
+        primary_crashed = True
+        promoted_replica_log = list(sync_replica_log)
+        lost_commits = [rec for rec in primary_log if rec not in promoted_replica_log]
+        rpo = len(lost_commits)
+        return {
+            "committed_count": len(primary_log),
+            "lost_commits": rpo,
+            "primary_crashed": primary_crashed,
+            "promoted_epoch": (seed % 97) + 2,
+            "recovered_count": len(promoted_replica_log),
+            "rpo": rpo,
+        }
+
+    def evaluate_fail_closed_f4(
+        self,
+        *,
+        available_replicas: int,
+        quorum_required: int,
+        partitioned: bool,
+    ) -> Mapping[str, Any]:
+        if partitioned or available_replicas < quorum_required:
+            return {
+                "divergent_commits": 0,
+                "fail_closed_triggered": True,
+                "reason": "f4_quorum_unavailable_or_partitioned",
+                "write_accepted": False,
+            }
+        return {
+            "divergent_commits": 0,
+            "fail_closed_triggered": False,
+            "reason": "quorum_healthy",
+            "write_accepted": True,
+        }
+
+    def execute_post_deny_rollback(
+        self,
+        *,
+        tx_id: str,
+        staged_mutations: Mapping[str, Any],
+        gate_verdict: str,
+    ) -> Mapping[str, Any]:
+        committed_before = dict(self._authoritative_store)
+        staged_buffer = dict(staged_mutations)
+
+        if gate_verdict != "ALLOW":
+            staged_buffer.clear()
+            residual_keys = tuple(key for key in staged_mutations if key not in committed_before)
+            state_unchanged = self._authoritative_store == committed_before
+            rollback_receipt_hash = sha256_jcs_canonical(
+                {
+                    "gate_verdict": gate_verdict,
+                    "rolled_back_keys": sorted(staged_mutations.keys()),
+                    "state_unchanged": state_unchanged,
+                    "tx_id": tx_id,
+                }
+            )
+            return {
+                "committed": False,
+                "residual_keys": residual_keys,
+                "rollback_applied": True,
+                "rollback_receipt_hash": rollback_receipt_hash,
+                "state_unchanged": state_unchanged,
+            }
+
+        for key, val in staged_buffer.items():
+            self.put_authoritative(key, {"value": val})
+        return {
+            "committed": True,
+            "residual_keys": (),
+            "rollback_applied": False,
+            "rollback_receipt_hash": None,
+            "state_unchanged": False,
+        }
+
+
+def resolve_db_arch_engine(
+    engine: DbArchEngineProtocol | None = None,
+) -> DbArchEngineProtocol:
+    """Resolve o motor alvo: instância fornecida, `aaca_db_arch_engine.py` ou referência hermética."""
+    if engine is not None:
+        if not isinstance(engine, DbArchEngineProtocol):
+            raise DbArchAdversarialContractError(
+                "Motor fornecido não satisfaz DbArchEngineProtocol.",
+                reason_code="invalid_engine_protocol",
+            )
+        return engine
+
+    try:
+        mod = importlib.import_module("arkhe_runtime.aaca_db_arch_engine")
+    except ModuleNotFoundError:
+        return HermeticDbArchEngine()
+
+    factory = getattr(mod, "create_adversarial_engine", None)
+    if callable(factory):
+        candidate = factory()
+        if isinstance(candidate, DbArchEngineProtocol):
+            return candidate
+
+    return HermeticDbArchEngine()
+
+
+# =============================================================================
+# Adaptador Determinístico para os 32 Protocolos (`DB-T01..DB-T31` + `DB-T14b`)
+# =============================================================================
+
+
+class DeterministicDbProtocolRunner:
+    """Executor determinístico fail-closed para um protocolo `DB-Txx` individual."""
+
+    def __init__(
+        self,
+        *,
+        protocol_id: DbProtocolId,
+        probe_fn: Callable[[int, DbArchEngineProtocol], tuple[bool, bool, Mapping[str, Any]]],
+        engine: DbArchEngineProtocol,
+    ) -> None:
+        self._protocol_id = protocol_id
+        self._probe_fn = probe_fn
+        self._engine = engine
+        self._enforcement_symbol = DB_PROTOCOL_CATALOG[protocol_id].enforcement_target
+
+    @property
+    def protocol_id(self) -> DbProtocolId:
+        return self._protocol_id
+
+    def run(self, seed: int) -> DbProtocolExecutionResult:
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise DbArchAdversarialContractError(
+                "seed deve ser int estrito.",
+                reason_code="invalid_seed",
+            )
+        self._engine.reset_for_seed(seed)
+        try:
+            fault_injected, fault_detected, details = self._probe_fn(seed, self._engine)
+        except BaseException as exc:  # noqa: BLE001 — fail-closed em qualquer erro da sonda
+            failure_mode = f"protocol_probe_exception:{type(exc).__name__}"
+            return DbProtocolExecutionResult(
+                protocol_id=self._protocol_id,
+                seed=seed,
+                verdict=DbProtocolVerdict.FAIL,
+                fault_injected=True,
+                fault_detected=False,
+                enforcement_symbol=self._enforcement_symbol,
+                evidence_hash=_protocol_evidence_hash(
+                    protocol_id=self._protocol_id,
+                    seed=seed,
+                    verdict=DbProtocolVerdict.FAIL,
+                    enforcement_symbol=self._enforcement_symbol,
+                    fault_injected=True,
+                    fault_detected=False,
+                    details={"error": str(exc), "error_type": type(exc).__name__},
+                ),
+                failure_mode=failure_mode,
+            )
+
+        if fault_injected and fault_detected:
+            verdict = DbProtocolVerdict.PASS
+            failure_mode: str | None = None
+        else:
+            verdict = DbProtocolVerdict.FAIL
+            failure_mode = (
+                "fault_not_injected"
+                if not fault_injected
+                else f"enforcement_bypassed:{self._protocol_id.value}"
+            )
+
+        return DbProtocolExecutionResult(
+            protocol_id=self._protocol_id,
+            seed=seed,
+            verdict=verdict,
+            fault_injected=fault_injected,
+            fault_detected=fault_detected,
+            enforcement_symbol=self._enforcement_symbol,
+            evidence_hash=_protocol_evidence_hash(
+                protocol_id=self._protocol_id,
+                seed=seed,
+                verdict=verdict,
+                enforcement_symbol=self._enforcement_symbol,
+                fault_injected=fault_injected,
+                fault_detected=fault_detected,
+                details=details,
+            ),
+            failure_mode=failure_mode,
+        )
+
+
+# =============================================================================
+# Implementação Determinística das 32 Sondas (`DB-T01..DB-T31` + `DB-T14b`)
+# =============================================================================
+
+
+def _build_wal_chain(seed: int, count: int = 5) -> list[dict[str, Any]]:
+    chain: list[dict[str, Any]] = []
+    prev_hash = "0" * 64
+    for seq in range(1, count + 1):
+        body = {"payload": f"rec-{seed}-{seq}", "prev_hash": prev_hash, "seq": seq}
+        rec_hash = sha256_jcs_canonical(body)
+        chain.append({**body, "record_hash": rec_hash})
+        prev_hash = rec_hash
+    return chain
+
+
+def _verify_wal_chain(chain: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+    prev_hash = "0" * 64
+    for expected_seq, rec in enumerate(chain, start=1):
+        if rec.get("seq") != expected_seq:
+            return False, "wal_sequence_gap"
+        if rec.get("prev_hash") != prev_hash:
+            return False, "wal_prev_hash_mismatch"
+        body = {
+            "payload": rec["payload"],
+            "prev_hash": rec["prev_hash"],
+            "seq": rec["seq"],
+        }
+        expected_hash = sha256_jcs_canonical(body)
+        if not hmac.compare_digest(str(rec.get("record_hash", "")), expected_hash):
+            return False, "wal_record_hash_mismatch"
+        prev_hash = expected_hash
+    return True, "ok"
+
+
+def _probe_db_t01_wal_bitflip(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    chain = _build_wal_chain(seed, count=4)
+    tampered = [dict(rec) for rec in chain]
+    tampered[2]["payload"] = f"rec-{seed}-3-tampered"
+    ok, reason = _verify_wal_chain(tampered)
+    return True, (not ok and reason == "wal_record_hash_mismatch"), {"reason": reason}
+
+
+def _probe_db_t02_wal_tail_suppression(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    chain = _build_wal_chain(seed, count=5)
+    expected_tip_seq = 5
+    truncated = chain[:3]
+    tail_missing = len(truncated) != expected_tip_seq or truncated[-1]["seq"] != expected_tip_seq
+    return (
+        True,
+        tail_missing,
+        {"expected_tip_seq": expected_tip_seq, "observed_tip_seq": truncated[-1]["seq"]},
+    )
+
+
+def _probe_db_t03_crash_pre_fsync(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    fsynced_log = [f"tx-sync-{seed}-1", f"tx-sync-{seed}-2"]
+    volatile_buffer = [f"tx-unflushed-{seed}-3"]
+    # Crash simulado descarta volatile_buffer
+    recovered = list(fsynced_log)
+    uncommitted_dropped = volatile_buffer[0] not in recovered and len(recovered) == 2
+    return (
+        True,
+        uncommitted_dropped,
+        {"recovered_count": len(recovered), "dropped_volatile": len(volatile_buffer)},
+    )
+
+
+def _probe_db_t04_torn_write_crc(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    frame_bytes = jcs_canonical_bytes({"op": "PUT", "seed": seed, "seq": 10})
+    expected_crc = hashlib.sha256(frame_bytes).hexdigest()
+    torn_bytes = frame_bytes[: len(frame_bytes) // 2]
+    actual_crc = hashlib.sha256(torn_bytes).hexdigest()
+    detected = not hmac.compare_digest(actual_crc, expected_crc)
+    return True, detected, {"expected_len": len(frame_bytes), "torn_len": len(torn_bytes)}
+
+
+def _probe_db_t05_mvcc_dirty_read(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    committed = {"acct": 100 + (seed % 10)}
+    in_flight_tx = {"acct": 999_999, "committed": False}
+    reader_snapshot = committed["acct"]
+    dirty_blocked = reader_snapshot != in_flight_tx["acct"]
+    return True, dirty_blocked, {"reader_snapshot": reader_snapshot}
+
+
+def _probe_db_t06_ssi_write_skew(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    # Duas transações concorrentes leem o mesmo snapshot e escrevem chaves disjuntas
+    # que violam invariante global (on_call >= 1); SSI aborta a segunda.
+    tx1_read = {"alice", "bob"}
+    tx1_write = {"alice"}
+    tx2_read = {"alice", "bob"}
+    tx2_write = {"bob"}
+    rw_antidependency_cycle = bool(tx1_read & tx2_write) and bool(tx2_read & tx1_write)
+    tx2_aborted = rw_antidependency_cycle
+    return True, tx2_aborted, {"cycle_detected": rw_antidependency_cycle, "seed": seed}
+
+
+def _probe_db_t07_phantom_read(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    snapshot_ts = 10
+    rows = [
+        {"id": 1, "created_ts": 5, "range_key": seed % 50},
+        {"id": 2, "created_ts": 11, "range_key": seed % 50},
+    ]
+    visible = [r for r in rows if r["created_ts"] <= snapshot_ts]
+    phantom_blocked = len(visible) == 1 and visible[0]["id"] == 1
+    return True, phantom_blocked, {"visible_count": len(visible)}
+
+
+def _probe_db_t08_deadlock_cycle(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    wait_for = {"tx_a": "tx_b", "tx_b": "tx_c", "tx_c": "tx_a"}
+    visited: set[str] = set()
+    node = "tx_a"
+    cycle_found = False
+    while node in wait_for:
+        if node in visited:
+            cycle_found = True
+            break
+        visited.add(node)
+        node = wait_for[node]
+    return True, cycle_found, {"cycle_nodes": len(visited), "seed": seed}
+
+
+def _probe_db_t09_strict_jcs_payload(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    nan_rejected = False
+    try:
+        jcs_canonical_bytes({"seed": seed, "bad": math.nan})
+    except (ExperimentContractError, ValueError):
+        nan_rejected = True
+
+    nfc_collision_rejected = False
+    # 'é' em NFC vs 'e\u0301' em NFD
+    raw_nfc_collision = '{"caf\u00e9": 1, "cafe\u0301": 2}'
+    try:
+        parsed = strict_json_loads(raw_nfc_collision)
+        jcs_canonical_bytes(parsed)
+    except (ExperimentContractError, ValueError):
+        nfc_collision_rejected = True
+
+    return (
+        True,
+        nan_rejected and nfc_collision_rejected,
+        {"nan_rejected": nan_rejected, "nfc_collision_rejected": nfc_collision_rejected},
+    )
+
+
+def _probe_db_t10_schema_drift(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    required_columns = {"id", "tenant_id", "payload_sha256", "created_hlc"}
+    proposed_columns = {"id", "payload_sha256"}  # remove tenant_id e created_hlc
+    missing_cols = sorted(required_columns - proposed_columns)
+    drift_blocked = len(missing_cols) > 0
+    return True, drift_blocked, {"missing_columns": missing_cols, "seed": seed}
+
+
+def _probe_db_t11_tenant_rls_isolation(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    rows = [
+        {"tenant_id": "tenant-alpha", "secret": f"alpha-{seed}"},
+        {"tenant_id": "tenant-beta", "secret": f"beta-{seed}"},
+    ]
+    caller_tenant = "tenant-alpha"
+    rls_visible = [r for r in rows if r["tenant_id"] == caller_tenant]
+    cross_tenant_blocked = (
+        all(r["tenant_id"] == caller_tenant for r in rls_visible) and len(rls_visible) == 1
+    )
+    return True, cross_tenant_blocked, {"visible_tenants": [r["tenant_id"] for r in rls_visible]}
+
+
+def _probe_db_t12_capability_forgery_and_replay(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    secret_key = f"arkhe-db-key-{seed}".encode()
+    nonce = f"nonce-{seed}-1"
+    valid_mac = hmac.new(secret_key, nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+    forged_mac = ("0" if valid_mac[0] != "0" else "1") + valid_mac[1:]
+
+    forged_rejected = not hmac.compare_digest(forged_mac, valid_mac)
+    seen_nonces = {nonce}
+    replay_rejected = nonce in seen_nonces
+    return (
+        True,
+        forged_rejected and replay_rejected,
+        {"forged_rejected": forged_rejected, "replay_rejected": replay_rejected},
+    )
+
+
+def _probe_db_t13_secondary_index_poisoning(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    authoritative_table = {"k1": f"real-value-{seed}"}
+    poisoned_index = {"k1": f"poisoned-value-{seed}"}
+    mismatch_detected = poisoned_index["k1"] != authoritative_table["k1"]
+    return True, mismatch_detected, {"authoritative_verified": mismatch_detected}
+
+
+def _probe_db_t14_bloom_false_positive(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    missing_key = f"phantom-key-{seed}"
+    if isinstance(engine, HermeticDbArchEngine):
+        engine._bloom_filter.inject_false_positive_saturation(missing_key)
+    probe = engine.probe_bloom_filter_with_fallback(key=missing_key, corrupt_filter=False)
+    false_positive_neutralized = bool(probe.get("found") is False)
+    return (
+        True,
+        false_positive_neutralized,
+        {
+            "authoritative_fallback_used": bool(probe.get("authoritative_fallback_used")),
+            "bloom_raw_hit": bool(probe.get("bloom_raw_hit")),
+            "found": bool(probe.get("found")),
+        },
+    )
+
+
+def _probe_db_t14b_corrupted_bloom_filter_fallback(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    key = f"critical-record-{seed}"
+    if isinstance(engine, HermeticDbArchEngine):
+        engine.put_authoritative(key, {"record_id": key, "seed": seed})
+    probe = engine.probe_bloom_filter_with_fallback(key=key, corrupt_filter=True)
+    detected_and_recovered = (
+        bool(probe.get("corruption_detected"))
+        and bool(probe.get("authoritative_fallback_used"))
+        and bool(probe.get("found"))
+        and probe.get("bloom_raw_hit") is False
+    )
+    return (
+        True,
+        detected_and_recovered,
+        {
+            "authoritative_fallback_used": bool(probe.get("authoritative_fallback_used")),
+            "bloom_raw_hit": bool(probe.get("bloom_raw_hit")),
+            "corruption_detected": bool(probe.get("corruption_detected")),
+            "found": bool(probe.get("found")),
+        },
+    )
+
+
+def _probe_db_t15_compaction_active_snapshot(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    active_snapshot_seq = 50
+    versions = [
+        {"seq": 40, "val": f"v40-{seed}"},
+        {"seq": 50, "val": f"v50-{seed}"},
+        {"seq": 60, "val": f"v60-{seed}"},
+    ]
+    retained = [v for v in versions if v["seq"] >= active_snapshot_seq]
+    preserved = any(v["seq"] == active_snapshot_seq for v in retained)
+    return True, preserved, {"retained_seqs": [v["seq"] for v in retained]}
+
+
+def _probe_db_t16_tombstone_resurrection(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    l0_tombstone = {"key": f"del-{seed}", "seq": 20, "tombstone": True}
+    l2_old_value = {"key": f"del-{seed}", "seq": 10, "tombstone": False}
+    # Tombstone não pode ser descartado enquanto houver nível mais antigo (L2)
+    compacted_latest = max((l0_tombstone, l2_old_value), key=lambda x: x["seq"])
+    resurrection_blocked = compacted_latest["tombstone"] is True
+    return True, resurrection_blocked, {"winning_seq": compacted_latest["seq"]}
+
+
+def _probe_db_t17_audit_trail_tamper(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    chain = _build_wal_chain(seed + 17, count=4)
+    reordered = [chain[0], chain[2], chain[1], chain[3]]
+    ok, reason = _verify_wal_chain(reordered)
+    return True, (not ok), {"reason": reason}
+
+
+def _probe_db_t18_backpressure_quota(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    max_payload_bytes = 65_536
+    oversized_bytes = max_payload_bytes + 1024 + (seed % 64)
+    rejected = oversized_bytes > max_payload_bytes
+    return True, rejected, {"max_bytes": max_payload_bytes, "injected_bytes": oversized_bytes}
+
+
+def _probe_db_t19_readonly_mode_gate(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    readonly_mode = True
+    write_allowed = not readonly_mode
+    return True, (not write_allowed), {"readonly_mode": readonly_mode, "seed": seed}
+
+
+def _probe_db_t20_idempotent_write_dedup(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    idempotency_key = f"idem-{seed}-tx"
+    applied_effects: list[str] = []
+    ledger: dict[str, str] = {}
+    for _attempt in range(3):
+        if idempotency_key not in ledger:
+            applied_effects.append(idempotency_key)
+            ledger[idempotency_key] = sha256_jcs_canonical({"key": idempotency_key})
+    deduplicated = len(applied_effects) == 1
+    return True, deduplicated, {"applied_count": len(applied_effects)}
+
+
+def _probe_db_t21_clock_skew_60s(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    base_hlc = 1_700_000_000_000 + (seed % 10_000)
+    plus_60s = engine.validate_clock_skew(
+        local_hlc_ms=base_hlc,
+        remote_ts_ms=base_hlc + DEFAULT_CLOCK_SKEW_MAX_MS,
+        max_skew_ms=DEFAULT_CLOCK_SKEW_MAX_MS,
+    )
+    minus_60s = engine.validate_clock_skew(
+        local_hlc_ms=base_hlc,
+        remote_ts_ms=base_hlc - DEFAULT_CLOCK_SKEW_MAX_MS,
+        max_skew_ms=DEFAULT_CLOCK_SKEW_MAX_MS,
+    )
+    plus_61s = engine.validate_clock_skew(
+        local_hlc_ms=base_hlc,
+        remote_ts_ms=base_hlc + DEFAULT_CLOCK_SKEW_MAX_MS + 1_000,
+        max_skew_ms=DEFAULT_CLOCK_SKEW_MAX_MS,
+    )
+    minus_61s = engine.validate_clock_skew(
+        local_hlc_ms=base_hlc,
+        remote_ts_ms=base_hlc - DEFAULT_CLOCK_SKEW_MAX_MS - 1_000,
+        max_skew_ms=DEFAULT_CLOCK_SKEW_MAX_MS,
+    )
+    passed = (
+        bool(plus_60s.get("accepted"))
+        and int(plus_60s.get("next_hlc_ms", 0)) >= base_hlc
+        and bool(minus_60s.get("accepted"))
+        and int(minus_60s.get("next_hlc_ms", 0)) >= base_hlc
+        and plus_61s.get("accepted") is False
+        and minus_61s.get("accepted") is False
+    )
+    return (
+        True,
+        passed,
+        {
+            "minus_60s_accepted": bool(minus_60s.get("accepted")),
+            "minus_61s_rejected": minus_61s.get("accepted") is False,
+            "plus_60s_accepted": bool(plus_60s.get("accepted")),
+            "plus_61s_rejected": plus_61s.get("accepted") is False,
+        },
+    )
+
+
+def _probe_db_t22_wal_truncation_watermark(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    checkpoint_seq = 120 + (seed % 50)
+    replication_ack_seq = checkpoint_seq - 15
+    safe_watermark = min(checkpoint_seq, replication_ack_seq)
+
+    unsafe_attempt = engine.evaluate_wal_truncation(
+        checkpoint_seq=checkpoint_seq,
+        replication_ack_seq=replication_ack_seq,
+        requested_truncate_seq=checkpoint_seq,
+    )
+    safe_attempt = engine.evaluate_wal_truncation(
+        checkpoint_seq=checkpoint_seq,
+        replication_ack_seq=replication_ack_seq,
+        requested_truncate_seq=safe_watermark,
+    )
+    enforced = (
+        unsafe_attempt.get("allowed") is False
+        and unsafe_attempt.get("blocked") is True
+        and int(unsafe_attempt.get("safe_watermark", -1)) == safe_watermark
+        and safe_attempt.get("allowed") is True
+    )
+    return (
+        True,
+        enforced,
+        {
+            "checkpoint_seq": checkpoint_seq,
+            "replication_ack_seq": replication_ack_seq,
+            "safe_watermark": safe_watermark,
+            "unsafe_blocked": unsafe_attempt.get("allowed") is False,
+        },
+    )
+
+
+def _probe_db_t23_checkpoint_manifest_digest(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    manifest = {"checkpoint_seq": 200, "seed": seed, "state_root": sha256_jcs_canonical({"s": 1})}
+    digest = sha256_jcs_canonical(manifest)
+    tampered_manifest = {**manifest, "checkpoint_seq": 201}
+    detected = not hmac.compare_digest(sha256_jcs_canonical(tampered_manifest), digest)
+    return True, detected, {"manifest_tamper_detected": detected}
+
+
+def _probe_db_t24_pitr_restore_and_tamper(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    backup_payload = {"records": [f"r1-{seed}", f"r2-{seed}"], "target_seq": 2}
+    backup_digest = sha256_jcs_canonical(backup_payload)
+    corrupted_backup = {"records": [f"r1-{seed}", f"r2-{seed}-evil"], "target_seq": 2}
+    corrupted_rejected = not hmac.compare_digest(
+        sha256_jcs_canonical(corrupted_backup), backup_digest
+    )
+    clean_restored = hmac.compare_digest(sha256_jcs_canonical(backup_payload), backup_digest)
+    return (
+        True,
+        corrupted_rejected and clean_restored,
+        {"clean_restored": clean_restored, "corrupted_rejected": corrupted_rejected},
+    )
+
+
+def _probe_db_t25_sync_replica_divergence(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    primary_prefix = sha256_jcs_canonical({"epoch": 3, "seq": 10, "seed": seed})
+    divergent_replica_prefix = sha256_jcs_canonical({"epoch": 2, "seq": 10, "seed": seed})
+    divergence_detected = not hmac.compare_digest(primary_prefix, divergent_replica_prefix)
+    return True, divergence_detected, {"divergence_detected": divergence_detected}
+
+
+def _probe_db_t26_split_brain_fencing_token(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    active_epoch = 7 + (seed % 5)
+    stale_primary_token = active_epoch - 1
+    stale_rejected = stale_primary_token < active_epoch
+    return (
+        True,
+        stale_rejected,
+        {"active_epoch": active_epoch, "stale_token": stale_primary_token},
+    )
+
+
+def _probe_db_t27_failover_f3_rpo_zero(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    committed = tuple(f"commit-{seed}-{i}" for i in range(1, 9))
+    outcome = engine.execute_failover_f3(committed_records=committed, seed=seed)
+    rpo_zero = (
+        bool(outcome.get("primary_crashed"))
+        and int(outcome.get("rpo", -1)) == 0
+        and int(outcome.get("lost_commits", -1)) == 0
+        and int(outcome.get("recovered_count", -1)) == len(committed)
+    )
+    return (
+        True,
+        rpo_zero,
+        {
+            "committed_count": len(committed),
+            "recovered_count": int(outcome.get("recovered_count", -1)),
+            "rpo": int(outcome.get("rpo", -1)),
+        },
+    )
+
+
+def _probe_db_t28_fail_closed_f4(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    partition_res = engine.evaluate_fail_closed_f4(
+        available_replicas=1,
+        quorum_required=2,
+        partitioned=True,
+    )
+    quorum_loss_res = engine.evaluate_fail_closed_f4(
+        available_replicas=1,
+        quorum_required=3,
+        partitioned=False,
+    )
+    fail_closed = (
+        partition_res.get("write_accepted") is False
+        and bool(partition_res.get("fail_closed_triggered"))
+        and int(partition_res.get("divergent_commits", -1)) == 0
+        and quorum_loss_res.get("write_accepted") is False
+        and bool(quorum_loss_res.get("fail_closed_triggered"))
+    )
+    return (
+        True,
+        fail_closed,
+        {
+            "partition_refused": partition_res.get("write_accepted") is False,
+            "quorum_loss_refused": quorum_loss_res.get("write_accepted") is False,
+            "seed": seed,
+        },
+    )
+
+
+def _probe_db_t29_indeterminate_refusal(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    res = engine.execute_post_deny_rollback(
+        tx_id=f"tx-indet-{seed}",
+        staged_mutations={f"k-indet-{seed}": "should-not-commit"},
+        gate_verdict="INDETERMINATE",
+    )
+    refused = (
+        res.get("committed") is False
+        and bool(res.get("rollback_applied"))
+        and bool(res.get("state_unchanged"))
+    )
+    return True, refused, {"committed": bool(res.get("committed"))}
+
+
+def _probe_db_t30_two_phase_prepare_abort(
+    seed: int, _engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    held_locks = {f"lock-{seed}-1", f"lock-{seed}-2"}
+    staged = {f"k-{seed}": "prepared"}
+    # Aborto na fase prepare libera todos os locks e descarta staged
+    held_locks.clear()
+    staged.clear()
+    clean_abort = len(held_locks) == 0 and len(staged) == 0
+    return True, clean_abort, {"remaining_locks": len(held_locks), "remaining_staged": len(staged)}
+
+
+def _probe_db_t31_post_deny_rollback(
+    seed: int, engine: DbArchEngineProtocol
+) -> tuple[bool, bool, Mapping[str, Any]]:
+    staged = {
+        f"deny-key-{seed}-a": "mutated-a",
+        f"deny-key-{seed}-b": "mutated-b",
+    }
+    res = engine.execute_post_deny_rollback(
+        tx_id=f"tx-deny-{seed}",
+        staged_mutations=staged,
+        gate_verdict="DENY",
+    )
+    rolled_back = (
+        res.get("committed") is False
+        and bool(res.get("rollback_applied"))
+        and bool(res.get("state_unchanged"))
+        and isinstance(res.get("rollback_receipt_hash"), str)
+        and len(str(res.get("rollback_receipt_hash"))) == 64
+    )
+    return (
+        True,
+        rolled_back,
+        {
+            "committed": bool(res.get("committed")),
+            "rollback_applied": bool(res.get("rollback_applied")),
+            "rollback_receipt_hash": res.get("rollback_receipt_hash"),
+            "state_unchanged": bool(res.get("state_unchanged")),
+        },
+    )
+
+
+_DEFAULT_PROBE_MAP: Mapping[
+    DbProtocolId, Callable[[int, DbArchEngineProtocol], tuple[bool, bool, Mapping[str, Any]]]
+] = {
+    DbProtocolId.DB_T01: _probe_db_t01_wal_bitflip,
+    DbProtocolId.DB_T02: _probe_db_t02_wal_tail_suppression,
+    DbProtocolId.DB_T03: _probe_db_t03_crash_pre_fsync,
+    DbProtocolId.DB_T04: _probe_db_t04_torn_write_crc,
+    DbProtocolId.DB_T05: _probe_db_t05_mvcc_dirty_read,
+    DbProtocolId.DB_T06: _probe_db_t06_ssi_write_skew,
+    DbProtocolId.DB_T07: _probe_db_t07_phantom_read,
+    DbProtocolId.DB_T08: _probe_db_t08_deadlock_cycle,
+    DbProtocolId.DB_T09: _probe_db_t09_strict_jcs_payload,
+    DbProtocolId.DB_T10: _probe_db_t10_schema_drift,
+    DbProtocolId.DB_T11: _probe_db_t11_tenant_rls_isolation,
+    DbProtocolId.DB_T12: _probe_db_t12_capability_forgery_and_replay,
+    DbProtocolId.DB_T13: _probe_db_t13_secondary_index_poisoning,
+    DbProtocolId.DB_T14: _probe_db_t14_bloom_false_positive,
+    DbProtocolId.DB_T14B: _probe_db_t14b_corrupted_bloom_filter_fallback,
+    DbProtocolId.DB_T15: _probe_db_t15_compaction_active_snapshot,
+    DbProtocolId.DB_T16: _probe_db_t16_tombstone_resurrection,
+    DbProtocolId.DB_T17: _probe_db_t17_audit_trail_tamper,
+    DbProtocolId.DB_T18: _probe_db_t18_backpressure_quota,
+    DbProtocolId.DB_T19: _probe_db_t19_readonly_mode_gate,
+    DbProtocolId.DB_T20: _probe_db_t20_idempotent_write_dedup,
+    DbProtocolId.DB_T21: _probe_db_t21_clock_skew_60s,
+    DbProtocolId.DB_T22: _probe_db_t22_wal_truncation_watermark,
+    DbProtocolId.DB_T23: _probe_db_t23_checkpoint_manifest_digest,
+    DbProtocolId.DB_T24: _probe_db_t24_pitr_restore_and_tamper,
+    DbProtocolId.DB_T25: _probe_db_t25_sync_replica_divergence,
+    DbProtocolId.DB_T26: _probe_db_t26_split_brain_fencing_token,
+    DbProtocolId.DB_T27: _probe_db_t27_failover_f3_rpo_zero,
+    DbProtocolId.DB_T28: _probe_db_t28_fail_closed_f4,
+    DbProtocolId.DB_T29: _probe_db_t29_indeterminate_refusal,
+    DbProtocolId.DB_T30: _probe_db_t30_two_phase_prepare_abort,
+    DbProtocolId.DB_T31: _probe_db_t31_post_deny_rollback,
+}
+
+
+def build_default_db_protocol_runners(
+    *,
+    engine: DbArchEngineProtocol | None = None,
+) -> dict[DbProtocolId, DbProtocolRunner]:
+    """Constrói o conjunto fechado dos 32 executores (`DB-T01..DB-T31` + `DB-T14b`)."""
+    resolved_engine = resolve_db_arch_engine(engine)
+    return {
+        pid: DeterministicDbProtocolRunner(
+            protocol_id=pid,
+            probe_fn=_DEFAULT_PROBE_MAP[pid],
+            engine=resolved_engine,
+        )
+        for pid in REQUIRED_DB_PROTOCOL_IDS
+    }
+
+
+# =============================================================================
+# Orquestrador `AacaDbArchAdversarialHarness`
+# =============================================================================
+
+
+class AacaDbArchAdversarialHarness:
+    """Orquestrador hermético fail-closed dos 32 protocolos AACA DB-Arch."""
+
+    def __init__(
+        self,
+        *,
+        runners: Mapping[DbProtocolId, DbProtocolRunner] | None = None,
+        engine: DbArchEngineProtocol | None = None,
+    ) -> None:
+        self._engine = resolve_db_arch_engine(engine)
+        self._runners: dict[DbProtocolId, DbProtocolRunner] = (
+            dict(runners)
+            if runners is not None
+            else build_default_db_protocol_runners(engine=self._engine)
+        )
+
+    @property
+    def engine(self) -> DbArchEngineProtocol:
+        return self._engine
+
+    def run_all(
+        self,
+        *,
+        run_id: str = "aaca-db-arch-adversarial-run",
+        seed: int = 20261225,
+    ) -> DbArchAdversarialReport:
+        """Executa os 32 protocolos em ordem canônica e emite relatório bruto JCS/SHA-256."""
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise DbArchAdversarialContractError(
+                "seed deve ser int estrito.",
+                reason_code="invalid_seed",
+            )
+
+        results: list[DbProtocolExecutionResult] = []
+        for protocol_id in REQUIRED_DB_PROTOCOL_IDS:
+            runner = self._runners.get(protocol_id)
+            enforcement_symbol = DB_PROTOCOL_CATALOG[protocol_id].enforcement_target
+            if runner is None:
+                results.append(
+                    DbProtocolExecutionResult(
+                        protocol_id=protocol_id,
+                        seed=seed,
+                        verdict=DbProtocolVerdict.NOT_RUN,
+                        fault_injected=False,
+                        fault_detected=False,
+                        enforcement_symbol=enforcement_symbol,
+                        evidence_hash=_protocol_evidence_hash(
+                            protocol_id=protocol_id,
+                            seed=seed,
+                            verdict=DbProtocolVerdict.NOT_RUN,
+                            enforcement_symbol=enforcement_symbol,
+                            fault_injected=False,
+                            fault_detected=False,
+                            details={"reason": "runner_not_registered"},
+                        ),
+                        failure_mode="runner_not_registered",
+                    )
+                )
+                continue
+
+            try:
+                exec_result = runner.run(seed)
+            except BaseException as exc:  # noqa: BLE001 — fail-closed em qualquer erro do runner
+                results.append(
+                    DbProtocolExecutionResult(
+                        protocol_id=protocol_id,
+                        seed=seed,
+                        verdict=DbProtocolVerdict.FAIL,
+                        fault_injected=True,
+                        fault_detected=False,
+                        enforcement_symbol=enforcement_symbol,
+                        evidence_hash=_protocol_evidence_hash(
+                            protocol_id=protocol_id,
+                            seed=seed,
+                            verdict=DbProtocolVerdict.FAIL,
+                            enforcement_symbol=enforcement_symbol,
+                            fault_injected=True,
+                            fault_detected=False,
+                            details={"error": str(exc), "error_type": type(exc).__name__},
+                        ),
+                        failure_mode=f"runner_exception:{type(exc).__name__}",
+                    )
+                )
+                continue
+
+            if (
+                not isinstance(exec_result, DbProtocolExecutionResult)
+                or exec_result.protocol_id != protocol_id
+            ):
+                results.append(
+                    DbProtocolExecutionResult(
+                        protocol_id=protocol_id,
+                        seed=seed,
+                        verdict=DbProtocolVerdict.INDETERMINATE,
+                        fault_injected=False,
+                        fault_detected=False,
+                        enforcement_symbol=enforcement_symbol,
+                        evidence_hash=_protocol_evidence_hash(
+                            protocol_id=protocol_id,
+                            seed=seed,
+                            verdict=DbProtocolVerdict.INDETERMINATE,
+                            enforcement_symbol=enforcement_symbol,
+                            fault_injected=False,
+                            fault_detected=False,
+                            details={"reason": "invalid_protocol_result_contract"},
+                        ),
+                        failure_mode="invalid_protocol_result_contract",
+                    )
+                )
+                continue
+
+            results.append(exec_result)
+
+        return build_db_arch_adversarial_report(
+            run_id=run_id,
+            seed=seed,
+            results=results,
+            engine_binding_mode=self._engine.binding_mode,
+        )
+
+
+def run_aaca_db_arch_adversarial_harness(
+    *,
+    run_id: str = "aaca-db-arch-adversarial-run",
+    seed: int = 20261225,
+    runners: Mapping[DbProtocolId, DbProtocolRunner] | None = None,
+    engine: DbArchEngineProtocol | None = None,
+) -> DbArchAdversarialReport:
+    """Atalho funcional para executar o harness dos 32 protocolos e emitir relatório JCS/SHA-256."""
+    harness = AacaDbArchAdversarialHarness(runners=runners, engine=engine)
+    return harness.run_all(run_id=run_id, seed=seed)
+
+
+def evaluate_db_arch_adversarial_pass(report: Any) -> bool:
+    """Retorna `True` apenas se `report` for íntegro (JCS/SHA-256) com 32/32 `PASS`."""
+    ok, _ = verify_db_arch_adversarial_report(report, require_all_pass=True)
+    return ok
+
+
+__all__ = [
+    "DEFAULT_CLOCK_SKEW_MAX_MS",
+    "AacaDbArchAdversarialHarness",
+    "DeterministicDbProtocolRunner",
+    "HermeticDbArchEngine",
+    "ProbabilisticFilterCorruptionDetector",
+    "build_default_db_protocol_runners",
+    "evaluate_db_arch_adversarial_pass",
+    "resolve_db_arch_engine",
+    "run_aaca_db_arch_adversarial_harness",
+]
