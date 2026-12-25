@@ -1,5 +1,5 @@
 {
-  "commit": "d96b2f2ac",
+  "commit": "41d2b5c96",
   "target": "apps/arkhe-intra",
   "note": "Frozen ratchet baseline across all 6 web apps. Default `slop:gate` fails on any net-new regression (current > baseline). Baseline may only move down.",
   "metrics": {
@@ -7,44 +7,44 @@
     "dtcg_banned_semantic_refs": 0,
     "dtcg_banned_palette_refs": 2,
     "app_banned_palette_hits": 0,
-    "hardcoded": 398,
-    "distinct_uncontracted_hex": 131,
-    "micro_text": 164,
+    "hardcoded": 337,
+    "distinct_uncontracted_hex": 107,
+    "micro_text": 0,
     "dim_text": 0,
     "gradient_text": 0,
-    "radius_scales_max": 11,
-    "off_scale_spacing": 220,
+    "radius_scales_max": 0,
+    "off_scale_spacing": 0,
     "transition_all": 0,
     "layout_animations": 0,
     "interactive_divs": 0,
     "focus_removed": 0,
     "competing_libs": 0,
     "sparkles": 0,
-    "em_dashes": 11,
-    "arrow_labels": 3
+    "em_dashes": 1,
+    "arrow_labels": 0
   },
   "targets": {
     "apps/arkhe-intra": {
-      "commit": "d96b2f2ac",
+      "commit": "41d2b5c96",
       "metrics": {
         "dtcg_banned_palette_inventory": 0,
         "dtcg_banned_semantic_refs": 0,
         "app_banned_palette_hits": 0,
-        "hardcoded": 398,
-        "distinct_uncontracted_hex": 131,
-        "micro_text": 164,
+        "hardcoded": 337,
+        "distinct_uncontracted_hex": 107,
+        "micro_text": 0,
         "dim_text": 0,
         "gradient_text": 0,
-        "radius_scales_max": 11,
-        "off_scale_spacing": 220,
+        "radius_scales_max": 0,
+        "off_scale_spacing": 0,
         "transition_all": 0,
         "layout_animations": 0,
         "interactive_divs": 0,
         "focus_removed": 0,
         "competing_libs": 0,
         "sparkles": 0,
-        "em_dashes": 11,
-        "arrow_labels": 3
+        "em_dashes": 1,
+        "arrow_labels": 0
       }
     },
     "apps/arkhe-enterprise": {
