@@ -86,7 +86,8 @@ fn parse_workload_identity(raw: Option<String>) -> anyhow::Result<Option<Workloa
 
 #[derive(clap::Args)]
 struct VerifyZkAgentArgs {
-    /// Caminho para o pacote `.zkagent` (`arkhe-zkagent/v1`).
+    /// Caminho para o pacote `.zkagent` (`arkhe-zkagent-bundle/v1`; para
+    /// envelopes canônicos `arkhe-zkagent/v1`, utilize `arkhe-verify-core`).
     #[arg(long, alias = "zkagent")]
     bundle: PathBuf,
     /// Caminho para o catálogo público `trust.json`.
@@ -165,7 +166,9 @@ enum Command {
     /// produced: for one artifact they are the same file, and passing both is
     /// what makes the two claims meet rather than be assumed equal.
     Verify(Box<VerifyArgs>),
-    /// Verifica offline um pacote `.zkagent` contra `trust.json` e provas `AKG-MMR-v2`.
+    /// Verifica offline um pacote `.zkagent` (`arkhe-zkagent-bundle/v1`) contra
+    /// `trust.json` e provas `AKG-MMR-v2`. Para envelopes canônicos
+    /// `arkhe-zkagent/v1`, utilize `arkhe-verify-core`.
     #[command(name = "verify-zkagent")]
     VerifyZkAgent(Box<VerifyZkAgentArgs>),
     /// Serve GET /health and POST /v1/verify.

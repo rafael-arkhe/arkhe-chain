@@ -10,16 +10,23 @@ use arkhe_verify_core::mmr::{
 use arkhe_verify_primitives::ReceiptEnvelope;
 use serde::{Deserialize, Serialize};
 
-/// Schema canônico de um pacote offline `.zkagent` (`arkhe-zkagent/v1`).
-pub const ZKAGENT_BUNDLE_SCHEMA: &str = "arkhe-zkagent/v1";
+/// Schema canônico de um pacote offline `.zkagent` do `arkhe-provenance-mcp`
+/// (`arkhe-zkagent-bundle/v1`).
+///
+/// Distinto do envelope canônico de execução SNARK/AFiR (`arkhe-zkagent/v1`,
+/// enquadrado com prefixo `ARKHE:ZKAGENT:v1`) verificado por `arkhe-verify-core`.
+pub const ZKAGENT_BUNDLE_SCHEMA: &str = "arkhe-zkagent-bundle/v1";
 
-/// Pacote portátil `.zkagent` verificado de forma 100% offline pelo binário
-/// `arkhe-provenance-mcp verify-zkagent`.
+/// Pacote portátil `.zkagent` (`arkhe-zkagent-bundle/v1`) verificado de forma
+/// 100% offline pelo binário `arkhe-provenance-mcp verify-zkagent`.
 ///
 /// Cada pacote transporta o recibo assinado (`arkhe-receipt/v1`), a raiz MMR
 /// reivindicada (`mmr_root_hex`), uma prova de inclusão `AKG-MMR-v2` opcional
 /// (ou fornecida externamente pelo auditor via `--mmr-proof`), além de
 /// `ReceiptEnvelope` PQC/Ed25519 e `WorkloadIdentity` opcionais.
+///
+/// Para envelopes canônicos `arkhe-zkagent/v1` (SNARK + AFiR v2 + `AKG-MMR-v2`),
+/// utilize o verificador `arkhe-verify-core`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZkAgentBundle {
