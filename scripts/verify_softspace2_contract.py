@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,17 @@ SOFTSPACE2_SCOPED_FILES: tuple[str, ...] = (
     "scripts/source_manifest.py",
     "scripts/verify_softspace2_contract.py",
 )
+
+ARCHITECTURE_REGISTRY_REL_PATH = "architecture-registry.toml"
+SOFTSPACE2_CORE_CONTRACT_REL_PATH = "docs/contracts/SOFTSPACE2-CORE-CONTRACT.md"
+SOFTSPACE2_REGISTRY_OWNER_REPO = "rafael-arkhe/arkhe-chain"
+SOFTSPACE2_REGISTRY_CANONICAL_PATH = "cognition/arkhe-runtime/arkhe_runtime"
+SOFTSPACE2_REGISTRY_REQUIRED_MODULES: tuple[str, ...] = (
+    "softspace2_phase0.py",
+    "softspace2_kv_lifecycle.py",
+    "softspace2_governance.py",
+)
+SOFTSPACE2_REGISTRY_EVALUATOR_MODULE = "cognition/arkhe-runtime/arkhe_runtime/softspace2_phase0.py"
 
 FORMAL_TLA_REL_PATH = "formal/spec/Softspace2KvLifecycle.tla"
 FORMAL_CFG_REL_PATH = "formal/spec/Softspace2KvLifecycle.cfg"
@@ -131,6 +143,7 @@ CONTRACT_OUTPUT_SCHEMA: dict[str, Any] = {
             "signature_label_valid",
             "is_pqc",
             "label_reasons",
+            "architecture_registry",
         ],
         "formal_artifacts": [
             "files",
@@ -236,6 +249,123 @@ def _collect_phase0(repo_root: Path, contract_path: Path | None) -> dict[str, An
     }
 
 
+def _verify_architecture_registry_softspace2_sections(repo_root: Path) -> dict[str, Any]:
+    """Valida fail-closed apenas as seções Softspace² em `architecture-registry.toml`.
+
+    Verifica:
+    1. `[reserved_python_modules.softspace2_core_contract]` lista os módulos canônicos
+       Softspace² sob `cognition/arkhe-runtime/arkhe_runtime`;
+    2. `[normative_contracts.SOFTSPACE2-CORE-CONTRACT]` declara o caminho canônico,
+       o avaliador, `open_decisions_count == 25` e o `sha256` exato de
+       `docs/contracts/SOFTSPACE2-CORE-CONTRACT.md`.
+
+    Edições em seções não relacionadas do registro (ex.: `[single_harness]`) não
+    invalidam o contrato Softspace².
+    """
+    import source_manifest as sm
+
+    registry_path = repo_root / ARCHITECTURE_REGISTRY_REL_PATH
+    contract_path = repo_root / SOFTSPACE2_CORE_CONTRACT_REL_PATH
+    reasons: list[str] = []
+    reserved_modules_valid = False
+    normative_contract_valid = False
+    declared_sha256: str | None = None
+    actual_sha256: str | None = sm.digest(contract_path) if contract_path.is_file() else None
+    if actual_sha256 is None:
+        reasons.append(f"missing_normative_contract_file:{SOFTSPACE2_CORE_CONTRACT_REL_PATH}")
+
+    if not registry_path.is_file():
+        reasons.append(f"missing_architecture_registry:{ARCHITECTURE_REGISTRY_REL_PATH}")
+        return {
+            "registry_path": ARCHITECTURE_REGISTRY_REL_PATH,
+            "verified": False,
+            "reserved_modules_valid": False,
+            "normative_contract_valid": False,
+            "declared_contract_sha256": None,
+            "actual_contract_sha256": actual_sha256,
+            "reasons": sorted(reasons),
+        }
+
+    try:
+        parsed = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        reasons.append(f"architecture_registry_parse_error:{exc}")
+        return {
+            "registry_path": ARCHITECTURE_REGISTRY_REL_PATH,
+            "verified": False,
+            "reserved_modules_valid": False,
+            "normative_contract_valid": False,
+            "declared_contract_sha256": None,
+            "actual_contract_sha256": actual_sha256,
+            "reasons": sorted(reasons),
+        }
+
+    # 1. [reserved_python_modules.softspace2_core_contract]
+    reserved_reasons: list[str] = []
+    reserved_table = parsed.get("reserved_python_modules")
+    softspace2_reserved = (
+        reserved_table.get("softspace2_core_contract") if isinstance(reserved_table, dict) else None
+    )
+    if not isinstance(softspace2_reserved, dict):
+        reserved_reasons.append("missing_section:reserved_python_modules.softspace2_core_contract")
+    else:
+        if softspace2_reserved.get("owner_repo") != SOFTSPACE2_REGISTRY_OWNER_REPO:
+            reserved_reasons.append("invalid_reserved_owner_repo")
+        if softspace2_reserved.get("canonical_path") != SOFTSPACE2_REGISTRY_CANONICAL_PATH:
+            reserved_reasons.append("invalid_reserved_canonical_path")
+        modules = softspace2_reserved.get("modules")
+        if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules):
+            reserved_reasons.append("invalid_reserved_modules_list")
+        else:
+            missing_modules = [
+                mod for mod in SOFTSPACE2_REGISTRY_REQUIRED_MODULES if mod not in modules
+            ]
+            for mod in missing_modules:
+                reserved_reasons.append(f"missing_reserved_module:{mod}")
+    reserved_modules_valid = len(reserved_reasons) == 0
+    reasons.extend(reserved_reasons)
+
+    # 2. [normative_contracts.SOFTSPACE2-CORE-CONTRACT]
+    normative_reasons: list[str] = []
+    normative_table = parsed.get("normative_contracts")
+    softspace2_normative = (
+        normative_table.get("SOFTSPACE2-CORE-CONTRACT")
+        if isinstance(normative_table, dict)
+        else None
+    )
+    if not isinstance(softspace2_normative, dict):
+        normative_reasons.append("missing_section:normative_contracts.SOFTSPACE2-CORE-CONTRACT")
+    else:
+        if softspace2_normative.get("owner_repo") != SOFTSPACE2_REGISTRY_OWNER_REPO:
+            normative_reasons.append("invalid_normative_owner_repo")
+        if softspace2_normative.get("canonical_path") != SOFTSPACE2_CORE_CONTRACT_REL_PATH:
+            normative_reasons.append("invalid_normative_canonical_path")
+        if softspace2_normative.get("evaluator_module") != SOFTSPACE2_REGISTRY_EVALUATOR_MODULE:
+            normative_reasons.append("invalid_normative_evaluator_module")
+        od_count = softspace2_normative.get("open_decisions_count")
+        if type(od_count) is not int or od_count != REQUIRED_PHASE0_DECISIONS:
+            normative_reasons.append("invalid_normative_open_decisions_count")
+        raw_sha256 = softspace2_normative.get("sha256")
+        if isinstance(raw_sha256, str) and _SHA256_RE.match(raw_sha256):
+            declared_sha256 = raw_sha256
+        else:
+            normative_reasons.append("invalid_normative_contract_sha256")
+        if actual_sha256 is not None and declared_sha256 != actual_sha256:
+            normative_reasons.append("normative_contract_sha256_mismatch")
+    normative_contract_valid = len(normative_reasons) == 0 and actual_sha256 is not None
+    reasons.extend(normative_reasons)
+
+    return {
+        "registry_path": ARCHITECTURE_REGISTRY_REL_PATH,
+        "verified": len(reasons) == 0,
+        "reserved_modules_valid": reserved_modules_valid,
+        "normative_contract_valid": normative_contract_valid,
+        "declared_contract_sha256": declared_sha256,
+        "actual_contract_sha256": actual_sha256,
+        "reasons": sorted(reasons),
+    }
+
+
 def _collect_source_manifest(repo_root: Path, manifest_root: Path | None) -> dict[str, Any]:
     import source_manifest as sm
     from arkhe_runtime.softspace2_governance import (
@@ -305,6 +435,8 @@ def _collect_source_manifest(repo_root: Path, manifest_root: Path | None) -> dic
     else:
         label_reasons = ["missing_source_manifest_metadata"]
 
+    architecture_registry = _verify_architecture_registry_softspace2_sections(repo_root)
+
     return {
         "command": display_cmd,
         "manifest_root": _rel_posix(target_root, repo_root),
@@ -316,6 +448,7 @@ def _collect_source_manifest(repo_root: Path, manifest_root: Path | None) -> dic
         "signature_label_valid": signature_label_valid,
         "is_pqc": is_pqc,
         "label_reasons": label_reasons,
+        "architecture_registry": architecture_registry,
     }
 
 
@@ -584,10 +717,15 @@ def _build_m7_governance(
         formal_artifacts["files"][rel]["exists"] for rel in FORMAL_ARTIFACT_REL_PATHS
     )
     manifest_identity_verified = source_manifest_section["manifest_identity_verified"] is True
+    arch_registry = source_manifest_section.get("architecture_registry")
+    architecture_registry_verified = (
+        isinstance(arch_registry, Mapping) and arch_registry.get("verified") is True
+    )
     source_checked_ok = (
         phase0["contract_status"] == "FROZEN"
         and phase0["promotion_allowed"] is True
         and manifest_identity_verified
+        and architecture_registry_verified
         and source_manifest_section["signature_label_valid"] is True
         and all_formal_files_exist
     )
@@ -678,14 +816,19 @@ def _build_m7_governance(
         independent_blocked_reason = None
 
     gate = M7GovernanceGate()
-    if not manifest_identity_verified:
+    if not manifest_identity_verified or not architecture_registry_verified:
+        fail_reasons: list[str] = []
+        if not manifest_identity_verified:
+            fail_reasons.append("source_manifest_identity_failed")
+        if not architecture_registry_verified:
+            fail_reasons.append("architecture_registry_softspace2_validation_failed")
         decision = gate._build_decision(
             allowed=False,
             previous_state=EvidenceState.SPECIFIED,
             requested_state=claimed_state,
             effective_state=EvidenceState.SPECIFIED,
             demoted=True,
-            reasons=("source_manifest_identity_failed",),
+            reasons=tuple(fail_reasons),
             invariants=("SS-I18", "SS-I19"),
             mitigations=("TM-18", "TM-19", "TM-20"),
         )
@@ -793,10 +936,16 @@ def _evaluate_exit_code(
     suite = bundle["test_suite"]
     m7 = bundle["m7_governance"]
 
+    arch_registry = sm_section.get("architecture_registry")
+    architecture_registry_verified = (
+        isinstance(arch_registry, Mapping) and arch_registry.get("verified") is True
+    )
+
     core_ok = (
         phase0["contract_status"] == "FROZEN"
         and phase0["promotion_allowed"] is True
         and sm_section["manifest_identity_verified"] is True
+        and architecture_registry_verified
         and sm_section["signature_label_valid"] is True
         and formal["tla_invariants_present"] is True
         and formal["kani_harness_present"] is True
@@ -812,7 +961,7 @@ def _evaluate_exit_code(
         return 1
 
     if strict:
-        if not sm_section["manifest_identity_verified"]:
+        if not sm_section["manifest_identity_verified"] or not architecture_registry_verified:
             return 1
         if m7["effective_state"] not in {"VERIFIED", "INDEPENDENTLY_REPRODUCED"}:
             return 1
