@@ -11,6 +11,8 @@ export const DEFAULT_INTRA_ACCOUNT_ACTION_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_INTRA_RECOVERY_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_INTRA_RECOVERY_REQUEST_RETENTION_DAYS = 7;
 export const DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS = 7;
+export const DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS = 90;
+export const DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS = 90;
 
 export const PII_TOKENS = Object.freeze({
   cpf: '[REDACTED_CPF]',
@@ -26,12 +28,21 @@ export const ALLOWED_RETENTION_POLICY_KEYS = Object.freeze([
   'id',
   'scope',
   'table',
+  'column',
+  'piiFields',
   'policyStatus',
   'strategy',
   'ttlMs',
   'retentionDays',
   'policyVersion',
   'legalBasis',
+]);
+
+/**
+ * Conjunto fechado de chaves aceitas nas opções de `purgeExpiredIntraIdentityRecords()`.
+ */
+export const ALLOWED_INTRA_PURGE_OPTIONS_KEYS = Object.freeze([
+  'retentionDays',
 ]);
 
 /**
@@ -204,6 +215,8 @@ const DEFAULT_SKIP_KEYS = new Set([
  * @property {string} id
  * @property {string} scope
  * @property {string} table
+ * @property {string} [column]
+ * @property {readonly string[]} [piiFields]
  * @property {'enforced' | 'proposed-not-enforced'} policyStatus
  * @property {'delete' | 'crypto-shred-anonymize'} strategy
  * @property {number} ttlMs
@@ -236,6 +249,15 @@ const DEFAULT_SKIP_KEYS = new Set([
  * @property {number} totalAnonymized
  * @property {number} totalShredded
  * @property {string} digest
+ */
+
+/**
+ * @typedef {RetentionPurgeReceipt & { deletedByTable: Readonly<Record<string, number>> }} IntraIdentityPurgeReceipt
+ */
+
+/**
+ * @typedef {Object} IntraIdentityPurgeOptions
+ * @property {number | Record<string, number>} [retentionDays]
  */
 
 /**
@@ -321,6 +343,8 @@ export function normalizeNowMs(nowInput = Date.now()) {
  *   id: string;
  *   scope: string;
  *   table: string;
+ *   column?: string;
+ *   piiFields?: string[];
  *   policyStatus?: 'enforced' | 'proposed-not-enforced';
  *   strategy?: 'delete' | 'crypto-shred-anonymize';
  *   ttlMs?: number;
@@ -337,6 +361,8 @@ export function createRetentionPolicy(spec) {
     id,
     scope,
     table,
+    column,
+    piiFields,
     policyStatus = 'enforced',
     strategy = 'delete',
     policyVersion = RETENTION_POLICY_VERSION,
@@ -349,6 +375,26 @@ export function createRetentionPolicy(spec) {
     throw new TypeError('Nome de tabela inválido na política de retenção.');
   }
   const normalizedTable = table.normalize('NFC');
+  let normalizedColumn;
+  if (Object.hasOwn(spec, 'column') && column !== undefined) {
+    if (typeof column !== 'string' || !SAFE_IDENTIFIER.test(column.normalize('NFC'))) {
+      throw new TypeError('FAIL_CLOSED: Nome de coluna inválido na política de retenção.');
+    }
+    normalizedColumn = column.normalize('NFC');
+  }
+  let normalizedPiiFields;
+  if (Object.hasOwn(spec, 'piiFields') && piiFields !== undefined) {
+    if (!Array.isArray(piiFields) || piiFields.length === 0) {
+      throw new TypeError('FAIL_CLOSED: piiFields deve ser um array não vazio de identificadores de coluna.');
+    }
+    const validatedFields = piiFields.map((field) => {
+      if (typeof field !== 'string' || !SAFE_IDENTIFIER.test(field.normalize('NFC'))) {
+        throw new TypeError(`FAIL_CLOSED: Campo PII inválido na política de retenção: ${String(field)}`);
+      }
+      return field.normalize('NFC');
+    });
+    normalizedPiiFields = Object.freeze(validatedFields);
+  }
   if (!VALID_POLICY_STATUSES.has(policyStatus)) {
     throw new RangeError(`policyStatus inválido: ${policyStatus}`);
   }
@@ -392,6 +438,8 @@ export function createRetentionPolicy(spec) {
     id: normalizedId,
     scope: normalizedScope,
     table: normalizedTable,
+    ...(normalizedColumn !== undefined ? { column: normalizedColumn } : {}),
+    ...(normalizedPiiFields !== undefined ? { piiFields: normalizedPiiFields } : {}),
     policyStatus,
     strategy,
     ttlMs: Math.trunc(ttlMs),
@@ -804,18 +852,41 @@ export const INTRA_IDENTITY_RETENTION_POLICIES = Object.freeze([
     strategy: 'delete',
     retentionDays: DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS,
   }),
+  createRetentionPolicy({
+    id: 'intra-auth-login-history-ttl',
+    scope: 'intra-identity',
+    table: 'auth_login_history',
+    column: 'logged_in_at',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS,
+    legalBasis: 'LGPD art. 15 e art. 16 (eliminação de histórico de login após término da janela de segurança)',
+    piiFields: ['ip', 'user_agent', 'origin'],
+  }),
+  createRetentionPolicy({
+    id: 'intra-security-alerts-ttl',
+    scope: 'intra-identity',
+    table: 'security_alerts',
+    column: 'detected_at',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS,
+    legalBasis: 'LGPD art. 15 e art. 16 (eliminação de alertas de segurança com PII após término da janela de retenção)',
+    piiFields: ['email', 'ip', 'user_agent', 'origin', 'metadata_json'],
+  }),
 ]);
 
 /**
- * Expurga registros expirados das tabelas mutáveis de identidade, recuperação e jobs de
- * exportação de auditoria em `intra.sqlite`, preservando `enrolled_accounts`,
- * `account_lifecycle` e `events`.
+ * Expurga registros expirados das tabelas mutáveis de identidade, histórico de login,
+ * alertas de segurança, recuperação e jobs de exportação de auditoria em `intra.sqlite`,
+ * preservando `enrolled_accounts`, `account_lifecycle` e `events`.
  *
  * @param {import('node:sqlite').DatabaseSync} connection
  * @param {number | string | Date} [nowMs]
- * @returns {Readonly<RetentionPurgeReceipt>}
+ * @param {IntraIdentityPurgeOptions} [options]
+ * @returns {Readonly<IntraIdentityPurgeReceipt>}
  */
-export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now()) {
+export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now(), options = {}) {
   if (!connection || typeof connection.prepare !== 'function') {
     throw new TypeError('Conexão SQLite válida é obrigatória para purgeExpiredIntraIdentityRecords.');
   }

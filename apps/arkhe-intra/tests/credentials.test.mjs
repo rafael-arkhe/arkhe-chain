@@ -673,4 +673,80 @@ test('createRetentionPolicy rejects unknown keys and placeholders fail-closed', 
   });
   assert.equal(policy.id, 'pol-caf\u00e9');
   assert.equal(policy.scope, 'escopo-a\u00e7\u00e3o');
+
+  // Rejeição fail-closed de column e piiFields inválidos
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-invalid-col',
+        scope: 'intra-identity',
+        table: 'auth_login_history',
+        column: 'logged_in_at; DROP TABLE users',
+        retentionDays: 90,
+      }),
+    /FAIL_CLOSED/,
+  );
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-invalid-pii',
+        scope: 'intra-identity',
+        table: 'auth_login_history',
+        column: 'logged_in_at',
+        piiFields: [],
+        retentionDays: 90,
+      }),
+    /FAIL_CLOSED/,
+  );
+});
+
+test('contrato de cobertura PII: toda tabela em store.mjs com email, ip ou user_agent consta em INTRA_IDENTITY_RETENTION_POLICIES ou allowlist de cadastro ativo', async () => {
+  const {
+    INTRA_IDENTITY_RETENTION_POLICIES,
+    DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS,
+    DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS,
+  } = await import('../lib/lgpd-retention.mjs');
+
+  const connection = db();
+  const piiColumns = new Set(['email', 'ip', 'user_agent']);
+  // Allowlist documentada de tabelas de cadastro ativo (sem expiração automática por TTL)
+  const activeAccountAllowlist = new Set(['enrolled_accounts', 'users']);
+  const policyByTable = new Map(INTRA_IDENTITY_RETENTION_POLICIES.map(policy => [policy.table, policy]));
+
+  const tables = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    .all()
+    .map(row => row.name);
+
+  for (const tableName of tables) {
+    const columns = connection
+      .prepare(`PRAGMA table_info(${tableName})`)
+      .all()
+      .map(col => col.name);
+    const matchedPii = columns.filter(col => piiColumns.has(col));
+    if (matchedPii.length > 0) {
+      assert.ok(
+        policyByTable.has(tableName) || activeAccountAllowlist.has(tableName),
+        `Tabela "${tableName}" contém colunas PII (${matchedPii.join(', ')}) sem política em INTRA_IDENTITY_RETENTION_POLICIES nem allowlist de cadastro ativo.`,
+      );
+    }
+  }
+
+  const loginHistoryPolicy = policyByTable.get('auth_login_history');
+  assert.ok(loginHistoryPolicy, 'auth_login_history deve constar em INTRA_IDENTITY_RETENTION_POLICIES');
+  assert.equal(loginHistoryPolicy.column, 'logged_in_at');
+  assert.equal(loginHistoryPolicy.retentionDays, DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS);
+  assert.equal(loginHistoryPolicy.retentionDays, 90);
+  assert.equal(loginHistoryPolicy.policyStatus, 'enforced');
+  assert.deepEqual(loginHistoryPolicy.piiFields, ['ip', 'user_agent', 'origin']);
+  assert.match(loginHistoryPolicy.legalBasis, /LGPD/);
+
+  const securityAlertsPolicy = policyByTable.get('security_alerts');
+  assert.ok(securityAlertsPolicy, 'security_alerts deve constar em INTRA_IDENTITY_RETENTION_POLICIES');
+  assert.equal(securityAlertsPolicy.column, 'detected_at');
+  assert.equal(securityAlertsPolicy.retentionDays, DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS);
+  assert.equal(securityAlertsPolicy.retentionDays, 90);
+  assert.equal(securityAlertsPolicy.policyStatus, 'enforced');
+  assert.deepEqual(securityAlertsPolicy.piiFields, ['email', 'ip', 'user_agent', 'origin', 'metadata_json']);
+  assert.match(securityAlertsPolicy.legalBasis, /LGPD/);
 });
