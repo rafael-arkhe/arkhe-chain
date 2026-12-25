@@ -1008,6 +1008,11 @@ def classify_action_severity(
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
+    Invariante de normalização: `action` (e campos textuais de `telemetry`) devem passar pela
+    normalização adversarial Unicode (`_normalize_for_caution_matching`: remoção de invisíveis,
+    `U+3164`/`U+2800`, NFKC, dobramento de homóglifos UTS #39 e remoção de marcas combinantes
+    `Mn`) antes da comparação de tokens, impedindo downgrade de severidade para `read_only`.
+
     Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
     parts = [str(action or "").lower()]
