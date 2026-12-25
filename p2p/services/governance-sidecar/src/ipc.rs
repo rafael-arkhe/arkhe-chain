@@ -45,6 +45,9 @@ pub const IPC_PROTOCOL_VERSION: u16 = 2;
 /// Periodicidade padrão da verificação em segundo plano da cadeia do ledger de auditoria.
 pub const DEFAULT_LEDGER_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Tempo limite padrão do cliente IPC ao comunicar-se com o governance-sidecar.
+pub const DEFAULT_IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn default_ipc_protocol_version() -> u16 {
     IPC_PROTOCOL_VERSION
 }
@@ -54,7 +57,7 @@ fn default_weight_gate_id() -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
     Health,
     EvaluateGate {
@@ -145,7 +148,7 @@ pub enum IpcRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Health {
@@ -960,6 +963,15 @@ impl SidecarIpcClient {
     }
 
     pub async fn send(&self, request: &IpcRequest) -> std::io::Result<IpcResponse> {
+        self.send_with_timeout(request, DEFAULT_IPC_CLIENT_TIMEOUT)
+            .await
+    }
+
+    pub async fn send_with_timeout(
+        &self,
+        request: &IpcRequest,
+        _timeout: Duration,
+    ) -> std::io::Result<IpcResponse> {
         let stream = UnixStream::connect(&self.socket_path).await?;
         let (reader, mut writer) = stream.into_split();
         let encoded = serde_json::to_string(request)

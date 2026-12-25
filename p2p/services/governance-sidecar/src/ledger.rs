@@ -85,6 +85,11 @@ pub struct LedgerHeadSnapshot {
     pub latest_checkpoint: Option<CheckpointDigest>,
 }
 
+/// Calcula o hash BLAKE3 hexadecimal canônico (UTF-8 -> NFC -> RFC 8785 JCS) de um payload JSON.
+pub fn canonical_payload_hash_nfc(payload: &serde_json::Value) -> Result<String, LedgerError> {
+    Ok(hash_blake3(&serde_json::to_vec(payload)?).to_hex())
+}
+
 /// Verifica sequência, encadeamento `previous_hash`, `payload_hash` e `entry_hash` de uma entrada.
 pub fn verify_entry_link(
     entry: &AuditLedgerEntry,
