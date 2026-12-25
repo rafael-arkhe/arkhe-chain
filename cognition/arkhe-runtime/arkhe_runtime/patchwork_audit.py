@@ -416,7 +416,12 @@ def _index_and_validate_execution_receipts(
 
 
 def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, ...]:
-    """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed."""
+    """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed (F0.1).
+
+    Contrato F0.1: proíbe constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) via
+    `parse_constant=_reject_non_finite_json_constant`, alinhado a
+    `load_patchwork_evidence_manifest_file()`.
+    """
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -434,6 +439,31 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
             reason="invalid_execution_receipt_payload",
         )
     return tuple(ExecutionEvidenceReceipt.from_dict(item) for item in raw_items)
+
+
+EXECUTION_RECEIPT_REQUIRED_TEST_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "E1": (
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_action_gate_veto_blocks_decentralized_negotiation_fail_closed",
+        ),
+        "E3": (
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed",
+        ),
+        "E4": (
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication",
+        ),
+        "H1": (
+            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_bound",
+            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_soak_fails_closed_on_compute_budget_overrun",
+            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume",
+        ),
+    }
+)
 
 
 _EXECUTION_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
