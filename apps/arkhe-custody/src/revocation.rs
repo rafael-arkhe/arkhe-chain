@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -151,6 +152,52 @@ pub fn validate_revocation_url(
         validate_revocation_ip(ip, allow_loopback_for_tests)?;
     }
     Ok(parsed)
+}
+
+/// Resolvedor DNS fail-closed para egresso HTTP de revogação (CRL/OCSP).
+///
+/// Rejeita IPs privados, loopback (quando `allow_loopback_for_tests == false`),
+/// link-local e endereços/hosts de metadata no momento da resolução DNS,
+/// mitigando ataques de SSRF por DNS rebinding.
+#[derive(Debug, Clone)]
+pub struct RevocationEgressResolver {
+    allow_loopback_for_tests: Arc<AtomicBool>,
+}
+
+impl RevocationEgressResolver {
+    /// Cria um resolvedor DNS de egresso seguro para revogação.
+    pub fn new(allow_loopback_for_tests: bool) -> Self {
+        Self::from_shared_flag(Arc::new(AtomicBool::new(allow_loopback_for_tests)))
+    }
+
+    /// Cria um resolvedor DNS compartilhando a flag atômica `allow_loopback_for_tests`.
+    pub fn from_shared_flag(allow_loopback_for_tests: Arc<AtomicBool>) -> Self {
+        Self {
+            allow_loopback_for_tests,
+        }
+    }
+
+    /// Indica se endereços de loopback são permitidos (apenas em testes locais).
+    pub fn allow_loopback_for_tests(&self) -> bool {
+        self.allow_loopback_for_tests.load(Ordering::Acquire)
+    }
+
+    /// Valida todos os `SocketAddr` retornados por resolução DNS (fail-closed).
+    ///
+    /// Rejeita a resposta inteira se a lista estiver vazia ou se qualquer endereço
+    /// violar `validate_revocation_ip`.
+    pub fn validate_addrs(&self, addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, CustodyError> {
+        if addrs.is_empty() {
+            return Err(CustodyError::Revocation(
+                "resolução DNS de revogação não retornou endereços válidos".into(),
+            ));
+        }
+        let allow_loopback = self.allow_loopback_for_tests();
+        for addr in &addrs {
+            validate_revocation_ip(addr.ip(), allow_loopback)?;
+        }
+        Ok(addrs)
+    }
 }
 
 /// Self-contained revocation collateral captured at seal time and persisted in custody bundles.
@@ -636,7 +683,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::Router;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
     use tokio::net::TcpListener;
 
@@ -1460,5 +1507,82 @@ mod tests {
         assert!(fetcher
             .validate_revocation_url("http://attacker.invalid/ca.crl")
             .is_err());
+    }
+
+    #[test]
+    fn revocation_egress_resolver_blocks_dns_rebinding_to_private_and_metadata_ips() {
+        let prod_resolver = RevocationEgressResolver::new(false);
+
+        // Lista vazia deve falhar fechado.
+        let empty_err = prod_resolver
+            .validate_addrs(Vec::new())
+            .expect_err("resolução DNS vazia deve falhar fechado");
+        assert!(matches!(empty_err, CustodyError::Revocation(_)));
+
+        // IPs de metadata, privados RFC1918, loopback, IPv4-mapped e AWS EC2 IPv6 metadata
+        // devem ser bloqueados em produção.
+        let blocked_prod_ips = [
+            "169.254.169.254:80",
+            "10.0.0.1:443",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "[::ffff:169.254.169.254]:80",
+            "[fd00:ec2::254]:80",
+        ];
+        for raw in blocked_prod_ips {
+            let addr: SocketAddr = raw.parse().unwrap();
+            let err = prod_resolver
+                .validate_addrs(vec![addr])
+                .expect_err(&format!(
+                    "DNS resolvendo para {raw} deve ser bloqueado em produção"
+                ));
+            assert!(
+                matches!(err, CustodyError::Revocation(_)),
+                "esperado CustodyError::Revocation para {raw}, obtido: {err:?}"
+            );
+        }
+
+        // Resposta mista (público + privado/metadata) deve falhar fechado na lista inteira.
+        let public_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let metadata_addr: SocketAddr = "169.254.169.254:80".parse().unwrap();
+        assert!(prod_resolver
+            .validate_addrs(vec![public_addr, metadata_addr])
+            .is_err());
+
+        // IP público roteável deve ser aceito em produção.
+        let accepted = prod_resolver
+            .validate_addrs(vec![public_addr])
+            .expect("IP público roteável deve ser permitido");
+        assert_eq!(accepted, vec![public_addr]);
+
+        // Com allow_loopback_for_tests == true, apenas loopback passa a ser permitido;
+        // metadata e IPs privados continuam bloqueados.
+        let flag = Arc::new(AtomicBool::new(false));
+        let shared_resolver = RevocationEgressResolver::from_shared_flag(Arc::clone(&flag));
+        let loopback_v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:8080".parse().unwrap();
+        assert!(shared_resolver.validate_addrs(vec![loopback_v4]).is_err());
+
+        flag.store(true, Ordering::Release);
+        assert!(shared_resolver.allow_loopback_for_tests());
+        assert_eq!(
+            shared_resolver
+                .validate_addrs(vec![loopback_v4, loopback_v6])
+                .expect("loopback deve ser permitido quando allow_loopback_for_tests == true"),
+            vec![loopback_v4, loopback_v6]
+        );
+
+        for raw in [
+            "169.254.169.254:80",
+            "10.0.0.1:443",
+            "[::ffff:169.254.169.254]:80",
+            "[fd00:ec2::254]:80",
+        ] {
+            let addr: SocketAddr = raw.parse().unwrap();
+            assert!(
+                shared_resolver.validate_addrs(vec![addr]).is_err(),
+                "{raw} deve permanecer bloqueado mesmo com allow_loopback_for_tests == true"
+            );
+        }
     }
 }
