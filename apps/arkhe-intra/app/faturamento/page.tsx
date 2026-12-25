@@ -600,7 +600,7 @@ function FaturamentoPageContent() {
     } else if (statusParam === 'canceled') {
       handledBillingReturnRef.current = 'canceled';
       setCheckoutNotice(
-        'Checkout cancelado. Nenhuma cobrança foi realizada — escolha um plano quando desejar ativar a assinatura.',
+        'Checkout cancelado. Nenhuma cobrança foi realizada – escolha um plano quando desejar ativar a assinatura.',
       );
     } else {
       handledBillingReturnRef.current = null;
