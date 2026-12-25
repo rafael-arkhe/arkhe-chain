@@ -4569,3 +4569,29 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
   );
 });
 
+test('DocumentDetail exibe aviso de erro com retry inline quando query native-draft falha', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  // 1. A query native-draft continua condicionada ao carregamento de doc.data
+  assert.match(
+    docDetailSrc,
+    /const\s+native\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['native-draft',\s*id\][\s\S]*?enabled:\s*Boolean\(doc\.data\)[\s\S]*?retry:\s*false/,
+    'DocumentDetail deve manter query native-draft condicionada a Boolean(doc.data) com retry: false',
+  );
+
+  // 2. O ramo native.isError renderiza painel explícito com Notice error e botão inline de retry
+  assert.match(
+    docDetailSrc,
+    /\{native\.isError\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<Notice\s+error>[\s\S]*?native\.error\s+instanceof\s+Error[\s\S]*?Não foi possível consultar o status do registro nativo\.[\s\S]*?<\/Notice>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{native\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?>[\s\S]*?Tentar novamente[\s\S]*?<\/button>[\s\S]*?<\/section>\s*\)\s*:\s*native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\s*\?/,
+    'DocumentDetail deve exibir painel com Notice error e botão inline "Tentar novamente" (disabled={native.isFetching} / native.refetch()) quando native.isError for verdadeiro, diferenciando falha de { configured: false }',
+  );
+
+  // 3. Ambiente não configurado ({ configured: false }) continua resolvendo para null
+  assert.match(
+    docDetailSrc,
+    /native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\s*\?\s*\([\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
+    'DocumentDetail deve preservar fallback null quando native.data?.configured for falso',
+  );
+});
+
+
