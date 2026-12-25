@@ -217,11 +217,20 @@ _VARY_JOB_STATUS = "Authorization, X-Tenant-Id"
 _TERMINAL_JOB_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.REJECTED})
 
 
+_ALLOWED_VISION_ROOT_KEYS = frozenset({"regions", "extracted_text", "text"})
+_ALLOWED_VISION_REGION_KEYS = frozenset({"region_id", "label", "text", "bbox", "confidence"})
+
+
 def _reject_non_finite_json_constant(constant: str) -> Any:
     """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`) em fail-closed."""
     raise ValueError(
         f"FAIL_CLOSED: constante JSON não finita proibida em payload do gateway: {constant!r}"
     )
+
+
+def _loads_strict_json(raw: str) -> Any:
+    """Desserializa JSON estrito em modo fail-closed, rejeitando `NaN`/`Infinity`/`-Infinity`."""
+    return json.loads(raw, parse_constant=_reject_non_finite_json_constant)
 
 
 def _compute_strong_etag(payload_bytes: bytes) -> str:
