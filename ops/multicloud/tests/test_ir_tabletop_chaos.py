@@ -1540,7 +1540,7 @@ def test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed() -> Non
         assert proc_dup.returncode != 0, (
             f"--alert-file com chaves duplicadas deveria falhar fail-closed (rc=0): {proc_dup.stdout}"
         )
-        assert not (dup_bundle / "incident-metadata.json").exists(), (
+        assert not dup_bundle.exists() or not any(dup_bundle.iterdir()), (
             "Bundle forense não deve ser gerado quando --alert-file tem chaves duplicadas."
         )
 
@@ -1580,7 +1580,7 @@ def test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed() -> Non
             assert proc_nan.returncode != 0, (
                 f"--alert-json com {bad_literal} deveria falhar fail-closed (rc=0): {proc_nan.stdout}"
             )
-            assert not (nan_bundle / "incident-metadata.json").exists(), (
+            assert not nan_bundle.exists() or not any(nan_bundle.iterdir()), (
                 f"Bundle forense não deve ser gerado quando --alert-json contém {bad_literal}."
             )
 
@@ -1629,7 +1629,7 @@ def test_cli_alert_ingestion_rejects_duplicate_keys_and_nan_fail_closed() -> Non
                 raise AssertionError(
                     f"execute_incident_response aceitou max_mttr_seconds inválido: {bad_mttr!r}"
                 )
-            assert not (mttr_bundle / "timeline.json").exists(), (
+            assert not mttr_bundle.exists(), (
                 f"execute_incident_response não deve gravar bundle para max_mttr_seconds={bad_mttr!r}."
             )
 
