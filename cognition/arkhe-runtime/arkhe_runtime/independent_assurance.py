@@ -41,6 +41,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from arkhe_runtime.aaca_db_arch_contracts import (
+        DbAsiAssessmentBundle,
+        DbAsiEngineProtocol,
+    )
     from arkhe_runtime.aaca_est001_contracts import (
         ClaimClass,
         EstablishmentEvaluatorProtocol,
@@ -6014,6 +6018,108 @@ class AGIValidationGate:
             reasons=("aaca_est001_protocol_established_global_agi_not_demonstrated",),
             evaluated_at=effective_now,
             metadata=est_metadata,
+        )
+
+    def evaluate_db_asi(
+        self,
+        bundle: DbAsiAssessmentBundle | None,
+        *,
+        engine: DbAsiEngineProtocol | None = None,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Avalia fail-closed um pacote `DB-ASI-I01..I15` acoplado ao `AGIValidationGate`.
+
+        Preserva `global_agi_validated = False` em todos os caminhos e bloqueia
+        qualquer ausência de evidência, erro tipado (`ErrProhibitedLocalFsyncInF3`,
+        `ErrStaleCommitSeq`, `ErrWrongPartition`, `TM-DB-19`) ou invariante
+        `DB-ASI-I01..I15` não verificado.
+        """
+        from arkhe_runtime.aaca_db_arch_contracts import (
+            AacaDbArchError,
+            DbAsiVerdictStatus,
+        )
+        from arkhe_runtime.aaca_db_arch_engine import evaluate_db_asi_architecture
+
+        effective_now = int(time.time()) if now is None else now
+        if bundle is None:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=("missing_db_asi_assessment_bundle",),
+                evaluated_at=effective_now,
+                metadata={
+                    "db_asi_verified": False,
+                    "db_asi_status": DbAsiVerdictStatus.NOT_VERIFIED.value,
+                },
+            )
+
+        try:
+            if engine is not None:
+                verdict = engine.evaluate_bundle(bundle)
+            else:
+                verdict = evaluate_db_asi_architecture(bundle)
+        except AacaDbArchError as exc:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=(exc.reason_code,),
+                evaluated_at=effective_now,
+                metadata={
+                    "db_asi_verified": False,
+                    "db_asi_status": DbAsiVerdictStatus.REJECTED.value,
+                    "db_asi_error": str(exc),
+                },
+            )
+
+        db_asi_metadata: dict[str, Any] = {
+            "declared_scope": self._criteria.declared_scope,
+            "db_asi_profile": verdict.durability_profile.value,
+            "db_asi_status": verdict.status.value,
+            "db_asi_verified": verdict.verified,
+            "db_asi_invariants_satisfied": [inv.value for inv in verdict.invariants_satisfied],
+            "db_asi_invariants_violated": [inv.value for inv in verdict.invariants_violated],
+            "db_asi_reason_codes": list(verdict.reason_codes),
+            "db_asi_canonical_digest": verdict.canonical_digest,
+            "db_asi_bundle_digest": verdict.bundle_digest,
+            "db_asi_verdict": verdict.to_dict(),
+        }
+
+        if not verdict.verified:
+            gate_status = (
+                AssuranceGateStatus.FAILED
+                if verdict.status == DbAsiVerdictStatus.REJECTED
+                else AssuranceGateStatus.NOT_DEMONSTRATED
+            )
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=gate_status,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=verdict.reason_codes or ("aaca_db_asi_invariants_unverified",),
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
+        return self._build_decision(
+            bundle_digest=verdict.bundle_digest,
+            status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            protocol_assurance_passed=True,
+            verified_external_evaluators=(),
+            verified_blind_replications=(),
+            divergence_report=None,
+            reasons=("aaca_db_asi_invariants_verified_global_agi_not_demonstrated",),
+            evaluated_at=effective_now,
+            metadata=db_asi_metadata,
         )
 
 
