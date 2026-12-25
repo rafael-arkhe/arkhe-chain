@@ -552,11 +552,55 @@ class AuthorityToken:
         autonomy_stage: Any | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: Any | None = None,
+        human_escalation_budget: Any | None = None,
+        escalation_now_unix_ms: int | None = None,
     ) -> AuthorityToken:
         if not isinstance(shadow_only, bool):
             raise AuthorityTokenError(
                 "authority_token_invalid: shadow_only deve ser booleano estrito."
             )
+        if human_escalation_budget is not None:
+            from arkhe_runtime.fleet_quarantine import (
+                HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                HumanEscalationBudgetError,
+                coerce_human_escalation_tracker,
+            )
+
+            try:
+                escalation_tracker = coerce_human_escalation_tracker(human_escalation_budget)
+            except HumanEscalationBudgetError as exc:
+                raise AuthorityTokenError(f"authority_token_hold:{exc.reason_code}: {exc}") from exc
+            if escalation_tracker is None:
+                raise AuthorityTokenError(
+                    f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                    "rastreador de HumanEscalationBudget indisponível."
+                )
+            if escalation_now_unix_ms is None:
+                if (
+                    isinstance(issued_at_unix_secs, bool)
+                    or not isinstance(issued_at_unix_secs, (int, float))
+                    or not math.isfinite(float(issued_at_unix_secs))
+                    or float(issued_at_unix_secs) < 0.0
+                ):
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                        "issued_at_unix_secs inválido para avaliação de HumanEscalationBudget."
+                    )
+                resolved_now_ms = round(float(issued_at_unix_secs) * 1000.0)
+            else:
+                resolved_now_ms = escalation_now_unix_ms
+            escalation_decision = escalation_tracker.evaluate(now_unix_ms=resolved_now_ms)
+            if not escalation_decision.allowed:
+                raise AuthorityTokenError(
+                    f"authority_token_hold:{escalation_decision.reason_code}: "
+                    f"emissão de AuthorityToken bloqueada em HOLD "
+                    f"(window={escalation_decision.window_escalation_count}/"
+                    f"{escalation_decision.max_escalations_per_window}, "
+                    f"pending={escalation_decision.pending_review_count}/"
+                    f"{escalation_decision.max_pending_reviews}, "
+                    f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
+                    f"{escalation_decision.review_sla_ms})."
+                )
         transition_preconditions_digest: str | None = None
         go_no_go_snapshot_digest: str | None = None
         aaca_receipt_ref_digest: str | None = None

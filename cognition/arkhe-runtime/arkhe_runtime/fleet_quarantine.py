@@ -2149,6 +2149,7 @@ class QuarantineController:
         shadow_evaluator: DeterministicShadowEvaluator | None = None,
         credential_isolator: CredentialIsolator | None = None,
         forensic_store: L3ForensicStore | None = None,
+        human_escalation_budget: HumanEscalationWindowTracker | HumanEscalationBudget | None = None,
     ) -> None:
         self.ledger = ledger
         self.shadow_evaluator = shadow_evaluator
@@ -2156,6 +2157,11 @@ class QuarantineController:
             credential_isolator if credential_isolator is not None else CredentialIsolator()
         )
         self.forensic_store = forensic_store if forensic_store is not None else L3ForensicStore()
+        self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
+            coerce_human_escalation_tracker(human_escalation_budget)
+        )
+        self._ood_hold_state: OodHoldState = OodHoldState.NOMINAL
+        self._last_escalation_decision: HumanEscalationDecision | None = None
         self._receipts: dict[str, FleetQuarantineReceipt] = {}
         self._quarantined_ids: set[str] = {
             entry.instance_id
@@ -2168,6 +2174,105 @@ class QuarantineController:
                 EffectLedgerState.COMMIT,
             )
         }
+        if self._quarantined_ids:
+            self._ood_hold_state = OodHoldState.QUARANTINED
+
+    @property
+    def ood_hold_state(self) -> OodHoldState:
+        """Estado atual de contenção L10 (`NOMINAL`, `OOD_HOLD` ou `QUARANTINED`)."""
+        return self._ood_hold_state
+
+    @property
+    def last_escalation_decision(self) -> HumanEscalationDecision | None:
+        """Última decisão registrada do orçamento de escalação humana no coordenador L10."""
+        return self._last_escalation_decision
+
+    def _sync_hold_state_from_decision(self, decision: HumanEscalationDecision) -> None:
+        self._last_escalation_decision = decision
+        if not decision.allowed:
+            if self._ood_hold_state is not OodHoldState.QUARANTINED:
+                self._ood_hold_state = OodHoldState.OOD_HOLD
+        elif self._ood_hold_state is OodHoldState.OOD_HOLD and not self._quarantined_ids:
+            self._ood_hold_state = OodHoldState.NOMINAL
+
+    def record_human_escalation(
+        self,
+        escalation_id: str,
+        *,
+        scope: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationDecision:
+        """Registra uma escalação humana no coordenador L10 e atualiza o estado `HOLD`."""
+        if self.human_escalation_tracker is None:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: HumanEscalationBudget não configurado no QuarantineController L10.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        decision = self.human_escalation_tracker.record_escalation(
+            escalation_id,
+            scope=scope,
+            now_unix_ms=now_unix_ms,
+        )
+        self._sync_hold_state_from_decision(decision)
+        return decision
+
+    def resolve_human_escalation(
+        self,
+        escalation_id: str,
+        *,
+        reviewer_id: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationRecord:
+        """Resolve uma escalação humana pendente e reavalia o estado `HOLD` no coordenador L10."""
+        if self.human_escalation_tracker is None:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: HumanEscalationBudget não configurado no QuarantineController L10.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        resolved = self.human_escalation_tracker.resolve_escalation(
+            escalation_id,
+            reviewer_id=reviewer_id,
+            now_unix_ms=now_unix_ms,
+        )
+        decision = self.human_escalation_tracker.evaluate(now_unix_ms=now_unix_ms)
+        self._sync_hold_state_from_decision(decision)
+        return resolved
+
+    def evaluate_human_escalation_budget(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Avalia o `HumanEscalationBudget` no coordenador L10, transicionando para `OOD_HOLD` em violação."""
+        if self.human_escalation_tracker is None:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: HumanEscalationBudget não configurado no QuarantineController L10.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        decision = self.human_escalation_tracker.evaluate(now_unix_ms=now_unix_ms, scope=scope)
+        self._sync_hold_state_from_decision(decision)
+        return decision
+
+    def enforce_human_escalation_budget(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Aplica throttling fail-closed no coordenador L10, transicionando para `HOLD` e bloqueando avanço."""
+        decision = self.evaluate_human_escalation_budget(now_unix_ms=now_unix_ms, scope=scope)
+        if not decision.allowed:
+            raise HumanEscalationBudgetError(
+                f"FAIL_CLOSED: coordenador L10 em HOLD por violação de HumanEscalationBudget "
+                f"(reason={decision.reason_code}, window={decision.window_escalation_count}/"
+                f"{decision.max_escalations_per_window}, pending={decision.pending_review_count}/"
+                f"{decision.max_pending_reviews}, oldest_age_ms={decision.oldest_pending_age_ms}/"
+                f"{decision.review_sla_ms}).",
+                reason_code=decision.reason_code,
+                decision=decision,
+            )
+        return decision
 
     def quarantine_instance(self, request: FleetQuarantineRequest) -> FleetQuarantineReceipt:
         if not request.instance_id.strip():
@@ -2297,6 +2402,7 @@ class QuarantineController:
         )
         self._receipts[request.instance_id] = receipt
         self._quarantined_ids.add(request.instance_id)
+        self._ood_hold_state = OodHoldState.QUARANTINED
 
         if budget_exceeded:
             raise EpochBudgetExceededError(
@@ -2359,6 +2465,10 @@ class QuarantineController:
         if self.shadow_evaluator is None:
             raise FleetQuarantineError(
                 "FAIL_CLOSED: ShadowEvaluator não vinculado ao QuarantineController"
+            )
+        if self.human_escalation_tracker is not None:
+            self.enforce_human_escalation_budget(
+                now_unix_ms=int(request.evaluated_at_unix) * 1000,
             )
 
         verdict = self.shadow_evaluator.evaluate_promotion(request)
