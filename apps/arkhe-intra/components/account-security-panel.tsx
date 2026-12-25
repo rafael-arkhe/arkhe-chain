@@ -374,7 +374,7 @@ export function AccountSecurityPanel({
                         </span>
                       </td>
                       <td>{alert.message}</td>
-                      <td>{alert.ip || alert.origin || '—'}</td>
+                      <td>{alert.ip || alert.origin || '–'}</td>
                       <td>
                         {new Date(alert.detectedAt).toLocaleString('pt-BR', {
                           day: '2-digit',
