@@ -32,6 +32,7 @@ DEPENDÊNCIAS:
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -39,6 +40,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import rfc8785
@@ -758,15 +760,49 @@ def expected_memo(content_hash, mmr_root):
 
 
 MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024
+_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
 
 
 def validate_rpc_url(rpc_url: str) -> str:
     """Valida a URL de RPC Solana antes de abrir conexão HTTP de saída."""
+    if not isinstance(rpc_url, str) or not rpc_url.strip():
+        raise ValueError("URL RPC ausente ou vazia")
+    parsed = urlsplit(rpc_url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("credenciais embutidas na URL RPC não são permitidas")
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise ValueError(f"esquema RPC não permitido: {parsed.scheme!r}")
+    if not parsed.hostname:
+        raise ValueError("URL RPC sem host válido")
+
+    host = parsed.hostname.rstrip(".").lower()
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"host de metadados bloqueado: {host}")
+
+    ip_literal = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(ip_literal)
+    except ValueError:
+        is_loopback = host == "localhost"
+    else:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f"endereço IP bloqueado na URL RPC: {ip}")
+        if isinstance(ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("255.255.255.255"):
+            raise ValueError(f"endereço IP broadcast bloqueado na URL RPC: {ip}")
+        is_loopback = ip.is_loopback
+
+    if scheme == "http" and not is_loopback:
+        raise ValueError("HTTPS obrigatório fora de loopback")
     return rpc_url
 
 
 def fetch_transaction(rpc_url, signature):
     validate_rpc_url(rpc_url)
+    if requests is None:
+        raise RuntimeError("biblioteca requests não disponível")
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -780,9 +816,39 @@ def fetch_transaction(rpc_url, signature):
             },
         ],
     }
-    resp = requests.post(rpc_url, json=payload, timeout=15)
-    resp.raise_for_status()
-    return resp.json().get("result")
+    with requests.post(
+        rpc_url,
+        json=payload,
+        timeout=(5, 15),
+        allow_redirects=False,
+        stream=True,
+    ) as resp:
+        if 300 <= resp.status_code < 400:
+            raise ValueError(f"redirecionamento HTTP não permitido ({resp.status_code})")
+        resp.raise_for_status()
+        content_length = resp.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                declared_size = int(content_length)
+            except (TypeError, ValueError):
+                declared_size = None
+            if declared_size is not None and declared_size > MAX_RPC_RESPONSE_BYTES:
+                raise ValueError(
+                    f"resposta RPC excede o limite de {MAX_RPC_RESPONSE_BYTES} bytes (4 MiB)"
+                )
+        body = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            body.extend(chunk)
+            if len(body) > MAX_RPC_RESPONSE_BYTES:
+                raise ValueError(
+                    f"resposta RPC excede o limite de {MAX_RPC_RESPONSE_BYTES} bytes (4 MiB)"
+                )
+    data = json.loads(body.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("resposta JSON-RPC inválida")
+    return data.get("result")
 
 
 def extract_memos(tx):

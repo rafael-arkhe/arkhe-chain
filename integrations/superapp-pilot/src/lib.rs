@@ -385,13 +385,53 @@ impl Client {
         Ok(value)
     }
 }
+fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()
+}
+
+fn is_blocked_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let is_unicast_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+    is_unicast_link_local || ip.is_unspecified() || ip.is_multicast()
+}
+
 /// Validates the artifact distribution URL before opening any outbound HTTP connection.
 pub fn validate_artifact_url(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    if parsed.scheme() != "https"
-        && !(parsed.scheme() == "http"
-            && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
-    {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials in URL are not allowed".into());
+    }
+    let raw_host = parsed.host_str().ok_or("URL must include a host")?;
+    let normalized_host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if matches!(
+        normalized_host.as_str(),
+        "metadata.google.internal" | "metadata.goog"
+    ) {
+        return Err("metadata host is not allowed".into());
+    }
+    let is_loopback = match normalized_host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            if is_blocked_ipv4(v4) {
+                return Err("blocked IPv4 address (link-local, unspecified, or multicast)".into());
+            }
+            v4.is_loopback()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if is_blocked_ipv6(v6) {
+                return Err("blocked IPv6 address (link-local, unspecified, or multicast)".into());
+            }
+            v6.to_ipv4_mapped()
+                .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback())
+        }
+        Err(_) => normalized_host == "localhost",
+    };
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
         return Err("HTTPS required outside loopback".into());
     }
     Ok(())
@@ -401,6 +441,7 @@ pub fn validate_artifact_url(url: &str) -> Result<()> {
 pub fn fetch_artifact(url: &str) -> Result<Artifact> {
     validate_artifact_url(url)?;
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()
