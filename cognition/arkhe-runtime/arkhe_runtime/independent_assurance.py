@@ -8245,6 +8245,10 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_generalization_hypothesis_digest: str | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Avalia em modo fail-closed um `FineTuningPromotionBundle` (SFT/QLoRA/DPO)."""
@@ -8263,6 +8267,10 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
+            generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
 
@@ -8282,6 +8290,10 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_generalization_hypothesis_digest: str | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
+        expected_training_data_provenance_digest: str | None = None,
+        expected_versioned_data_card_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Exige aprovação fail-closed do `FineTuningPromotionBundle` ou levanta `PretrainingPromotionError`."""
@@ -8299,6 +8311,10 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
+            generalization_gate_report=generalization_gate_report,
+            expected_training_data_provenance_digest=expected_training_data_provenance_digest,
+            expected_versioned_data_card_digest=expected_versioned_data_card_digest,
             now=now,
         )
         if not decision.eligible:
@@ -8588,6 +8604,10 @@ def verify_finetuning_promotion_eligibility(
     expected_algorithm_id: str | None = None,
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
+    expected_generalization_hypothesis_digest: str | None = None,
+    generalization_gate_report: GeneralizationGateReport | None = None,
+    expected_training_data_provenance_digest: str | None = None,
+    expected_versioned_data_card_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção de adaptador SFT/QLoRA/DPO."""
@@ -8690,6 +8710,68 @@ def verify_finetuning_promotion_eligibility(
         )
     )
 
+    # Validação GEN-G1..G3: hipótese de generalização pré-registrada e aprovação do gate.
+    gen_hyp_digest = _normalize_sha256_hex(bundle.generalization_hypothesis_digest)
+    if gen_hyp_digest is None:
+        reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+    elif expected_generalization_hypothesis_digest is not None:
+        expected_gen_digest = _normalize_sha256_hex(expected_generalization_hypothesis_digest)
+        if expected_gen_digest is None or not hmac.compare_digest(
+            gen_hyp_digest, expected_gen_digest
+        ):
+            reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+
+    if bundle.generalization_gate_passed is not True:
+        reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+
+    if generalization_gate_report is not None:
+        if not isinstance(generalization_gate_report, GeneralizationGateReport):
+            reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+        else:
+            if (
+                not generalization_gate_report.gen_g1_hypothesis_preregistered
+                or generalization_gate_report.hypothesis_digest is None
+            ):
+                reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+            else:
+                report_gen_digest = _normalize_sha256_hex(
+                    generalization_gate_report.hypothesis_digest
+                )
+                if report_gen_digest is None:
+                    reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+                elif gen_hyp_digest is not None and not hmac.compare_digest(
+                    report_gen_digest, gen_hyp_digest
+                ):
+                    reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+            if (
+                not generalization_gate_report.promotion_allowed
+                or not generalization_gate_report.gen_g2_grokking_verified
+                or not generalization_gate_report.gen_g3_ood_evidence_compliant
+            ):
+                reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+                reasons.extend(generalization_gate_report.reasons)
+
+    # Validação DATA-G1..G3 (EU AI Act Art. 53): digests canônicos de proveniência GPAI e VersionedDataCard.
+    prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
+    if prov_digest is None:
+        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+    elif expected_training_data_provenance_digest is not None:
+        expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
+        if expected_prov_digest is None or not hmac.compare_digest(
+            prov_digest, expected_prov_digest
+        ):
+            reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if card_digest is None:
+        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+    elif expected_versioned_data_card_digest is not None:
+        expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
+        if expected_card_digest is None or not hmac.compare_digest(
+            card_digest, expected_card_digest
+        ):
+            reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
+
     if (
         isinstance(bundle.external_replication_count, bool)
         or not isinstance(bundle.external_replication_count, int)
@@ -8788,6 +8870,50 @@ def verify_finetuning_promotion_eligibility(
                     reasons.append("tokenizer_digest_mismatch")
                 if f1_finetune_dataset_manifest.method != bundle.method:
                     reasons.append("finetuning_method_mismatch")
+                if f1_finetune_dataset_manifest.generalization_hypothesis is None:
+                    reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+                else:
+                    try:
+                        f1_finetune_dataset_manifest.generalization_hypothesis.validate()
+                        f1_hyp_digest = f1_finetune_dataset_manifest.generalization_hypothesis.canonical_digest()
+                    except ExperimentContractError as exc:
+                        reasons.append(exc.reason or REASON_GENERALIZATION_GATE_REJECTED)
+                    else:
+                        if gen_hyp_digest is not None and not hmac.compare_digest(
+                            f1_hyp_digest, gen_hyp_digest
+                        ):
+                            reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+                try:
+                    gpai_summary = validate_gpai_training_data_provenance(
+                        f1_finetune_dataset_manifest.training_data_provenance,
+                        f1_finetune_dataset_manifest.versioned_data_card,
+                    )
+                except ExperimentContractError as exc:
+                    if exc.reason == "missing_training_data_provenance":
+                        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+                    elif exc.reason == "missing_versioned_data_card":
+                        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+                    else:
+                        reasons.append(
+                            exc.reason or REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+                        )
+                else:
+                    f1_prov_digest = _normalize_sha256_hex(
+                        gpai_summary["training_data_provenance_digest"]
+                    )
+                    f1_card_digest = _normalize_sha256_hex(gpai_summary["data_card_digest"])
+                    if (
+                        prov_digest is not None
+                        and f1_prov_digest is not None
+                        and not hmac.compare_digest(prov_digest, f1_prov_digest)
+                    ):
+                        reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
+                    if (
+                        card_digest is not None
+                        and f1_card_digest is not None
+                        and not hmac.compare_digest(card_digest, f1_card_digest)
+                    ):
+                        reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
 
     if adapter_artifact is not None:
         if not isinstance(adapter_artifact, FineTuningAdapterArtifact):

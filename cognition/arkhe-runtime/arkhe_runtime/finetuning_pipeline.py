@@ -66,6 +66,9 @@ from arkhe_runtime.experiment_contract import (
     FineTuningAdapterArtifact,
     FineTuningDatasetManifestF1,
     FineTuningMethod,
+    GeneralizationHypothesis,
+    TrainingDataProvenanceRecord,
+    VersionedDataCard,
     jcs_canonical_bytes,
     sha256_jcs_canonical,
     validate_finetuning_dataset_contamination,
@@ -714,6 +717,10 @@ class FineTuningPipelineAdapter(Protocol):
         f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
         algorithm_card: AlgorithmCardV1 | None = None,
         epistemic_derivation: EpistemicStateDerivation | None = None,
+        generalization_hypothesis_digest: str | None = None,
+        generalization_gate_passed: bool = False,
+        training_data_provenance_digest: str | None = None,
+        versioned_data_card_digest: str | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
         """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
@@ -880,6 +887,10 @@ class RayFineTuningPipeline:
         f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
         algorithm_card: AlgorithmCardV1 | None = None,
         epistemic_derivation: EpistemicStateDerivation | None = None,
+        generalization_hypothesis_digest: str | None = None,
+        generalization_gate_passed: bool = False,
+        training_data_provenance_digest: str | None = None,
+        versioned_data_card_digest: str | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
         """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
@@ -925,6 +936,9 @@ class RayFineTuningPipeline:
             )
 
         f1_contamination_rate: float | None = None
+        f1_gen_hyp_digest: str | None = None
+        f1_prov_digest: str | None = None
+        f1_card_digest: str | None = None
         if f1_finetune_dataset_manifest is not None:
             if not isinstance(f1_finetune_dataset_manifest, FineTuningDatasetManifestF1):
                 raise FineTuningPipelineError(
@@ -939,6 +953,9 @@ class RayFineTuningPipeline:
                     f"INV-ARKHE-09: f1_finetune_dataset_manifest rejeitado — {exc}",
                     reason=exc.reason,
                 ) from exc
+            f1_gen_hyp_digest = f1_canonical.get("generalization_hypothesis_digest")
+            f1_prov_digest = f1_canonical.get("training_data_provenance_digest")
+            f1_card_digest = f1_canonical.get("versioned_data_card_digest")
             if not hmac.compare_digest(
                 f1_canonical["tokenizer_digest"], canonical_spec["tokenizer_digest"]
             ):
@@ -1142,6 +1159,60 @@ class RayFineTuningPipeline:
             epistemic_derivation=epistemic_derivation,
         )
 
+        resolved_gen_hyp_digest = (
+            generalization_hypothesis_digest
+            if generalization_hypothesis_digest is not None
+            else f1_gen_hyp_digest
+        )
+        if (
+            generalization_hypothesis_digest is not None
+            and f1_gen_hyp_digest is not None
+            and not hmac.compare_digest(
+                _require_non_zero_hex(
+                    generalization_hypothesis_digest, "generalization_hypothesis_digest"
+                ),
+                f1_gen_hyp_digest,
+            )
+        ):
+            raise FineTuningPipelineError(
+                "generalization_hypothesis_digest informado diverge do manifesto F1.",
+                reason="generalization_hypothesis_digest_mismatch",
+            )
+        resolved_prov_digest = (
+            training_data_provenance_digest
+            if training_data_provenance_digest is not None
+            else f1_prov_digest
+        )
+        if (
+            training_data_provenance_digest is not None
+            and f1_prov_digest is not None
+            and not hmac.compare_digest(
+                _require_non_zero_hex(
+                    training_data_provenance_digest, "training_data_provenance_digest"
+                ),
+                f1_prov_digest,
+            )
+        ):
+            raise FineTuningPipelineError(
+                "training_data_provenance_digest informado diverge do manifesto F1.",
+                reason="training_data_provenance_digest_mismatch",
+            )
+        resolved_card_digest_data = (
+            versioned_data_card_digest if versioned_data_card_digest is not None else f1_card_digest
+        )
+        if (
+            versioned_data_card_digest is not None
+            and f1_card_digest is not None
+            and not hmac.compare_digest(
+                _require_non_zero_hex(versioned_data_card_digest, "versioned_data_card_digest"),
+                f1_card_digest,
+            )
+        ):
+            raise FineTuningPipelineError(
+                "versioned_data_card_digest informado diverge do manifesto F1.",
+                reason="versioned_data_card_digest_mismatch",
+            )
+
         unsigned_bundle = FineTuningPromotionBundle(
             method=_coerce_method(spec.method),
             base_model_id=canonical_spec["base_model_id"],
@@ -1177,6 +1248,10 @@ class RayFineTuningPipeline:
             s5_permutation_verdict=ood_evidence.s5_permutation_verdict,
             out_of_class_declared=bool(ood_evidence.out_of_class_declared),
             negative_boundary_cases=tuple(ood_evidence.negative_boundary_cases),
+            generalization_hypothesis_digest=resolved_gen_hyp_digest,
+            generalization_gate_passed=bool(generalization_gate_passed),
+            training_data_provenance_digest=resolved_prov_digest,
+            versioned_data_card_digest=resolved_card_digest_data,
         )
         signed_bundle = sign_finetuning_promotion_bundle(
             unsigned_bundle,
@@ -1378,6 +1453,9 @@ class FineTuningRunResult:
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    generalization_hypothesis_digest: str | None = None
+    training_data_provenance_digest: str | None = None
+    versioned_data_card_digest: str | None = None
     pipeline_version: str = FINETUNING_PIPELINE_VERSION
 
 
@@ -1769,6 +1847,9 @@ def build_f1_finetuning_dataset_manifest(
     tokenizer_digest: str,
     eval_texts_by_suite: Mapping[str, Sequence[str]],
     ngram_size: int = 5,
+    training_data_provenance: Sequence[TrainingDataProvenanceRecord] = (),
+    versioned_data_card: VersionedDataCard | None = None,
+    generalization_hypothesis: GeneralizationHypothesis | None = None,
 ) -> FineTuningDatasetManifestF1:
     """Constrói e verifica o `FineTuningDatasetManifestF1` bloqueando contaminação > 0% contra F2/F6."""
     if not isinstance(samples, Sequence) or len(samples) == 0:
@@ -1812,6 +1893,9 @@ def build_f1_finetuning_dataset_manifest(
         eval_contamination_rate_pct=0.0,
         contaminated_eval_items=0,
         eval_suites_checked=excluded_suites,
+        training_data_provenance=tuple(training_data_provenance),
+        versioned_data_card=versioned_data_card,
+        generalization_hypothesis=generalization_hypothesis,
     )
 
     finetuning_texts: list[str] = []
@@ -1993,6 +2077,9 @@ def run_finetuning_pipeline(
         algorithm_card_digest=resolved_card_digest,
         derived_epistemic_state=resolved_epistemic_state,
         epistemic_derivation_digest=resolved_derivation_digest,
+        generalization_hypothesis_digest=f1_canonical.get("generalization_hypothesis_digest"),
+        training_data_provenance_digest=f1_canonical.get("training_data_provenance_digest"),
+        versioned_data_card_digest=f1_canonical.get("versioned_data_card_digest"),
     )
 
 
@@ -2012,6 +2099,10 @@ def build_finetuning_promotion_bundle(
     algorithm_card_digest: str | None = None,
     derived_epistemic_state: str | None = None,
     epistemic_derivation_digest: str | None = None,
+    generalization_hypothesis_digest: str | None = None,
+    generalization_gate_passed: bool = False,
+    training_data_provenance_digest: str | None = None,
+    versioned_data_card_digest: str | None = None,
 ) -> FineTuningPromotionBundle:
     """Constrói `FineTuningPromotionBundle` canônico pronto para assinatura e submissão ao `PretrainingModelRegistry`."""
     (
@@ -2039,6 +2130,21 @@ def build_finetuning_promotion_bundle(
             else run_result.epistemic_derivation_digest
         ),
     )
+    resolved_gen_hyp_digest = (
+        generalization_hypothesis_digest
+        if generalization_hypothesis_digest is not None
+        else run_result.generalization_hypothesis_digest
+    )
+    resolved_prov_digest = (
+        training_data_provenance_digest
+        if training_data_provenance_digest is not None
+        else run_result.training_data_provenance_digest
+    )
+    resolved_card_digest_data = (
+        versioned_data_card_digest
+        if versioned_data_card_digest is not None
+        else run_result.versioned_data_card_digest
+    )
     return FineTuningPromotionBundle(
         method=run_result.artifact.method,
         base_model_id=run_result.artifact.base_model_id,
@@ -2058,6 +2164,10 @@ def build_finetuning_promotion_bundle(
         algorithm_id=resolved_algo_id,
         derived_epistemic_state=resolved_epistemic_state,
         epistemic_derivation_digest=resolved_derivation_digest,
+        generalization_hypothesis_digest=resolved_gen_hyp_digest,
+        generalization_gate_passed=bool(generalization_gate_passed),
+        training_data_provenance_digest=resolved_prov_digest,
+        versioned_data_card_digest=resolved_card_digest_data,
     )
 
 
