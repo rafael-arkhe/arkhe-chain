@@ -949,3 +949,65 @@ def test_python_monorepo_ci_has_scheduled_and_manual_rsi_stress_job():
         "Job rsi-jax-stress-artifacts deve publicar artefato via actions/upload-artifact"
     )
     assert upload_steps[0].get("with", {}).get("retention-days") == 90
+
+
+def test_src_uses_strict_json_loads_and_allow_nan_false():
+    """Guarda AST: zero json.loads nu e zero json.dumps/dump sem allow_nan=False em src/arkhe_rsi_jax/."""
+    import ast
+
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_rsi_jax"
+    py_files = sorted(src_dir.rglob("*.py"))
+    assert py_files, f"Nenhum arquivo Python encontrado em {src_dir}"
+
+    violations: list[str] = []
+
+    for py_path in py_files:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        rel = py_path.relative_to(src_dir).as_posix()
+        is_canonical_jcs = rel == "_canonical_jcs.py"
+
+        # Mapeia chamadas dentro de strict_json_loads em _canonical_jcs.py
+        allowed_strict_loads_nodes: set[int] = set()
+        if is_canonical_jcs:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "strict_json_loads":
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Call):
+                            allowed_strict_loads_nodes.add(id(sub))
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "json"
+            ):
+                continue
+
+            if func.attr in ("loads", "load"):
+                kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                if (
+                    is_canonical_jcs
+                    and func.attr == "loads"
+                    and id(node) in allowed_strict_loads_nodes
+                    and {"object_pairs_hook", "parse_constant"}.issubset(kw_names)
+                ):
+                    continue
+                violations.append(
+                    f"{rel}:{node.lineno}: chamada json.{func.attr} proibida "
+                    "(use strict_json_loads de _canonical_jcs.py)"
+                )
+            elif func.attr in ("dumps", "dump"):
+                allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
+                if not (
+                    allow_nan_kw is not None
+                    and isinstance(allow_nan_kw.value, ast.Constant)
+                    and allow_nan_kw.value.value is False
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno}: json.{func.attr} sem allow_nan=False"
+                    )
+
+    assert not violations, "Violações de higiene JSON fail-closed:\n" + "\n".join(violations)

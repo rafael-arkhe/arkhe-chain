@@ -22,7 +22,7 @@ from typing import Any
 
 import blake3
 
-from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes, strict_json_loads
 
 WORLD_SCENARIO_DOMAIN = b"AKG:WORLD:SCENARIO:v0\0"
 WORLD_FORECAST_DOMAIN = b"AKG:WORLD:FORECAST:v0\0"
@@ -210,7 +210,7 @@ def verify_bridge_with_arkhe_chain_rust(
         encoding="utf-8",
         delete=False,
     ) as tmp:
-        json.dump(dict(bridge_payload), tmp, sort_keys=True)
+        json.dump(dict(bridge_payload), tmp, sort_keys=True, allow_nan=False)
         tmp_path = Path(tmp.name)
 
     try:
@@ -240,7 +240,7 @@ def verify_bridge_with_arkhe_chain_rust(
                 f"arkhe-chain verify_rsi_bridge failed (exit={proc.returncode}): "
                 f"{proc.stderr.strip() or proc.stdout.strip()}"
             )
-        verified = json.loads(proc.stdout)
+        verified = strict_json_loads(proc.stdout)
         if verified.get("status") != "verified":
             raise RuntimeError(f"Unexpected verify_rsi_bridge response: {verified!r}")
         validate_learning_record_policy(verified["learning_record"])

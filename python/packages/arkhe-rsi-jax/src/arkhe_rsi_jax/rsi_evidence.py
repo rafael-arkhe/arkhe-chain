@@ -35,7 +35,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
+from arkhe_rsi_jax._canonical_jcs import (
+    CanonicalJcsError,
+    canonical_jcs_bytes,
+    strict_json_loads,
+)
 
 try:
     import arkhe_ann_py as _arkhe_ann_py
@@ -2065,8 +2069,8 @@ def parse_nostr_content(event: Mapping[str, Any]) -> dict[str, Any]:
     raw = event.get("content")
     if isinstance(raw, str):
         try:
-            decoded = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            decoded = strict_json_loads(raw)
+        except (json.JSONDecodeError, CanonicalJcsError) as exc:
             raise SchemaValidationError(f"nostr_event.content is not valid JSON: {exc}") from exc
         if not isinstance(decoded, Mapping):
             raise SchemaValidationError("nostr_event.content JSON must decode to an object")
@@ -2848,7 +2852,7 @@ def verify_evidence_bundle_with_authority(
             reason="authority_unavailable",
         )
     try:
-        resp = json.loads(raw.decode("utf-8"))
+        resp = strict_json_loads(raw.decode("utf-8"))
     except Exception as exc:
         raise SchemaValidationError(
             f"Malformed IPC response from Rust governance authority: {exc}",
@@ -3236,7 +3240,10 @@ def load_and_validate_evidence_file(
 ) -> dict[str, Any]:
     """Load an evidence bundle JSON file, verify canonical formatting, and validate digests."""
     raw_text = Path(path).read_text(encoding="utf-8")
-    data = json.loads(raw_text)
+    try:
+        data = strict_json_loads(raw_text)
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
+        raise SchemaValidationError(f"Invalid JSON in evidence file: {exc}") from exc
     validate_evidence_bundle(
         data,
         trusted_pubkeys=trusted_pubkeys,
@@ -3533,7 +3540,10 @@ def write_provenance_envelope(path: str | Path, envelope: Mapping[str, Any]) -> 
 def load_and_validate_provenance_file(path: str | Path) -> dict[str, Any]:
     """Load a provenance envelope JSON file and verify its schema and BLAKE3 digest."""
     raw_text = Path(path).read_text(encoding="utf-8")
-    data = json.loads(raw_text)
+    try:
+        data = strict_json_loads(raw_text)
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
+        raise SchemaValidationError(f"Invalid JSON in provenance file: {exc}") from exc
     validate_provenance_envelope(data)
     return data
 
@@ -4229,7 +4239,10 @@ def load_and_validate_extensions_file(
 ) -> dict[str, Any]:
     """Carrega e valida um arquivo anexo ``rsi_extensions.v1`` contra ``ext_digest``."""
     raw_text = Path(path).read_text(encoding="utf-8")
-    data = json.loads(raw_text)
+    try:
+        data = strict_json_loads(raw_text)
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
+        raise SchemaValidationError(f"Invalid JSON in extensions file: {exc}") from exc
     validate_extensions_attachment(
         data,
         bundle=bundle,
@@ -4589,14 +4602,23 @@ def load_and_verify_envelope_file(
     """Load and verify a ``SignedRsiEvidenceEnvelope`` JSON file against pinned trust roots."""
     env_path = Path(path)
     raw_text = env_path.read_text(encoding="utf-8")
-    data = json.loads(raw_text)
+    try:
+        data = strict_json_loads(raw_text)
+    except (json.JSONDecodeError, CanonicalJcsError) as exc:
+        raise SchemaValidationError(f"Invalid JSON in envelope file: {exc}") from exc
     extensions: dict[str, Any] | None = None
     if extensions_path is not None:
-        extensions = json.loads(Path(extensions_path).read_text(encoding="utf-8"))
+        try:
+            extensions = strict_json_loads(Path(extensions_path).read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, CanonicalJcsError) as exc:
+            raise SchemaValidationError(f"Invalid JSON in extensions file: {exc}") from exc
     else:
         default_ext = default_extensions_path(env_path)
         if default_ext.is_file():
-            extensions = json.loads(default_ext.read_text(encoding="utf-8"))
+            try:
+                extensions = strict_json_loads(default_ext.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, CanonicalJcsError) as exc:
+                raise SchemaValidationError(f"Invalid JSON in extensions file: {exc}") from exc
     verify_evidence_envelope(
         data,
         trusted_ed25519_pubkeys=trusted_ed25519_pubkeys,
