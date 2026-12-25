@@ -265,6 +265,7 @@ export function LoginForm({
                 <div
                   ref={turnstileContainerRef}
                   className="turnstile-widget"
+                  role="group"
                   aria-label="Verificação de segurança Turnstile"
                 />
               )}
@@ -276,7 +277,7 @@ export function LoginForm({
             disabled={busy || turnstileMisconfigured || turnstileScriptError || (turnstileEnabled && !turnstileToken)}
           >
             {busy ? 'Entrando…' : totpRequired ? 'Verificar 2FA e entrar' : 'Acessar ambiente'}
-            <ArrowRight size={17} />
+            <ArrowRight size={17} aria-hidden="true" />
           </button>
         </form>
         <p><Link href="/recuperar">Recuperar senha ou chave de assinatura</Link></p>
