@@ -974,10 +974,7 @@ class EgressDlpScanner:
                         detail=detail,
                         evidence=evidence,
                     )
-            if (
-                self._normalized_canary_prefix
-                and self._normalized_canary_prefix in normalized_text
-            ):
+            if self._normalized_canary_prefix and self._normalized_canary_prefix in normalized_text:
                 detail = "Token canário sintético ARKHE_CANARY_* detectado no egress SSE."
                 evidence = self._record_v1_violation(
                     tenant_id=tenant_id,
@@ -4655,23 +4652,6 @@ def create_serving_gateway_app(
 
             async def _buffered_sse() -> AsyncIterator[str]:
                 seq = 0
-                buffered_dlp = active_dlp_scanner.scan_egress(
-                    answer,
-                    tenant_id=payload.tenant_id,
-                )
-                if not buffered_dlp.allowed:
-                    yield _format_sse(
-                        StreamEvent(
-                            event=StreamEventType.ERROR,
-                            sequence=seq,
-                            error_code="dlp_egress_blocked",
-                            detail=buffered_dlp.detail
-                            or "Bloqueado pelo scanner DLP/canário/Markdown.",
-                            http_status=403,
-                            fail_closed=True,
-                        )
-                    )
-                    return
                 for tok in tokens:
                     yield _format_sse(
                         StreamEvent(
@@ -4753,6 +4733,7 @@ def create_serving_gateway_app(
             collected_bytes = 0
             first_token_ttft_ms: float | None = None
             interrupted = False
+            dlp_session = active_dlp_scanner.new_stream_session(tenant_id=payload.tenant_id)
             try:
                 async for token in upstream_tokens:
                     if await request.is_disconnected():
@@ -4772,11 +4753,7 @@ def create_serving_gateway_app(
                         )
                         return
                     collected_bytes += token_bytes
-                    candidate_text = "".join(collected) + token
-                    dlp_decision = active_dlp_scanner.scan_egress(
-                        candidate_text,
-                        tenant_id=payload.tenant_id,
-                    )
+                    dlp_decision = dlp_session.feed(token)
                     if not dlp_decision.allowed:
                         yield _format_sse(
                             StreamEvent(
@@ -4813,10 +4790,7 @@ def create_serving_gateway_app(
                     return
 
                 answer = "".join(collected)
-                final_dlp_decision = active_dlp_scanner.scan_egress(
-                    answer,
-                    tenant_id=payload.tenant_id,
-                )
+                final_dlp_decision = dlp_session.finalize()
                 if not final_dlp_decision.allowed:
                     yield _format_sse(
                         StreamEvent(
