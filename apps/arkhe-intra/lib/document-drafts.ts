@@ -120,6 +120,11 @@ export function serializeDocumentListQuery(state: Partial<DocumentListQueryState
   return buildDocumentListQuery(state).toString();
 }
 
+export function buildGlobalSearchHref(query: string): string {
+  const serialized = buildDocumentListQuery({ q: query }).toString();
+  return serialized ? `/documentos?${serialized}` : '/documentos';
+}
+
 export function hasActiveDocumentListFilters(state: Partial<DocumentListQueryState>): boolean {
   const q = typeof state.q === 'string' ? state.q.trim() : '';
   const normalizedState = normalizeStateFilter(state.state);

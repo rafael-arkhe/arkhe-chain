@@ -2,7 +2,7 @@
 import Link from 'next/link';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useRef, useState } from 'react';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import { api, buildLoginRedirectHref } from '@/lib/client';
-import { useUi } from '@/lib/ui-store';
+import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
 
@@ -81,14 +81,16 @@ function initials(name: string): string {
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname(),
     router = useRouter(),
+    searchParams = useSearchParams(),
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
     [isMobileViewport, setIsMobileViewport] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
-  const search = useUi(s => s.search),
-    setSearch = useUi(s => s.setSearch);
+  const [search, setSearch] = useState(() =>
+    pathname === '/documentos' ? (searchParams.get('q') ?? '') : '',
+  );
   const publicAccess =
     pathname === '/login' ||
     pathname === '/registro' ||
@@ -126,6 +128,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setMenuOpen(false);
   }, [pathname]);
+
+  useEffect(() => {
+    if (pathname !== '/documentos') return;
+    const nextQuery = searchParams.get('q') ?? '';
+    setSearch(current => (current.trim() === nextQuery.trim() ? current : nextQuery));
+  }, [pathname, searchParams]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -202,7 +210,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           className="global-search"
           onSubmit={event => {
             event.preventDefault();
-            router.push('/documentos');
+            router.push(buildGlobalSearchHref(search));
           }}
         >
           <Search size={17} aria-hidden="true" />
@@ -220,6 +228,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
               aria-label="Limpar pesquisa"
               onClick={() => {
                 setSearch('');
+                if (pathname === '/documentos' && searchParams.has('q')) {
+                  const nextParams = new URLSearchParams(searchParams.toString());
+                  nextParams.delete('q');
+                  const serialized = nextParams.toString();
+                  router.push(serialized ? `/documentos?${serialized}` : buildGlobalSearchHref(''));
+                }
                 searchInput.current?.focus();
               }}
             >
