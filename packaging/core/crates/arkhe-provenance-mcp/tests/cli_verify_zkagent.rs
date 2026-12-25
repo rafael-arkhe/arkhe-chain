@@ -432,3 +432,111 @@ fn cli_verify_zkagent_verifies_pqc_envelope_and_rejects_tampered_receipt() {
     assert_eq!(verdict["components"]["receipt_envelope"], "FAIL");
     let _ = &fx.trust;
 }
+
+#[test]
+fn cli_verify_zkagent_rejects_canonical_zkagent_v1_wire_and_directs_to_verify_core() {
+    assert_eq!(ZKAGENT_BUNDLE_SCHEMA, "arkhe-zkagent-bundle/v1");
+    assert_ne!(ZKAGENT_BUNDLE_SCHEMA, "arkhe-zkagent/v1");
+
+    let fx = build_fixture("reject-canonical-v1");
+
+    // 1. Pacote ZkAgentBundle declarando o schema colidente "arkhe-zkagent/v1" -> FAIL_CLOSED.
+    let mut legacy_schema_bundle = fx.bundle.clone();
+    legacy_schema_bundle.schema = "arkhe-zkagent/v1".to_string();
+    let legacy_bundle_path = fx.dir.join("legacy-schema.zkagent");
+    write_json(&legacy_bundle_path, &legacy_schema_bundle)
+        .expect("gravar .zkagent com schema arkhe-zkagent/v1");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&legacy_bundle_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+        "--subject",
+        path_str(&fx.subject_path),
+        "--policy",
+        path_str(&fx.policy_path),
+    ]);
+    assert_eq!(
+        code, 1,
+        "schema arkhe-zkagent/v1 deve ser rejeitado em verify-zkagent: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+    let notes = verdict["notes"]
+        .as_array()
+        .expect("verdict.notes deve ser array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("arkhe-zkagent/v1")
+            && notes.contains("arkhe-verify-core")
+            && notes.contains(ZKAGENT_BUNDLE_SCHEMA),
+        "notas devem direcionar explicitamente a arkhe-verify-core: {notes}"
+    );
+
+    // 2. Wire JSON canônico de 6 chaves ("arkhe-zkagent/v1") -> erro explícito direcionando a arkhe-verify-core.
+    let canonical_wire_json = br#"{"schema":"arkhe-zkagent/v1","version":1,"metadata":{"agent_id":"agent-01"},"io_commitments":{},"afir_mmr":{},"snark":{}}"#;
+    let canonical_json_path = fx.dir.join("canonical-wire.zkagent");
+    std::fs::write(&canonical_json_path, canonical_wire_json)
+        .expect("gravar wire JSON canônico arkhe-zkagent/v1");
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-provenance-mcp");
+    let json_output = Command::new(bin)
+        .arg("verify-zkagent")
+        .args([
+            "--bundle",
+            path_str(&canonical_json_path),
+            "--trust",
+            path_str(&fx.trust_path),
+            "--expect-purpose",
+            GATE0_PURPOSE,
+        ])
+        .output()
+        .expect("executar verify-zkagent com wire JSON canônico");
+    assert!(
+        !json_output.status.success(),
+        "wire JSON canônico arkhe-zkagent/v1 não pode passar"
+    );
+    let json_stderr = String::from_utf8_lossy(&json_output.stderr);
+    assert!(
+        json_stderr.contains("arkhe-zkagent/v1")
+            && json_stderr.contains("arkhe-verify-core")
+            && json_stderr.contains(ZKAGENT_BUNDLE_SCHEMA),
+        "stderr deve direcionar explicitamente a arkhe-verify-core: {json_stderr}"
+    );
+
+    // 3. Wire binário canônico com prefixo mágico ARKHE:ZKAGENT:v1 -> erro explícito direcionando a arkhe-verify-core.
+    let mut framed_wire = b"ARKHE:ZKAGENT:v1".to_vec();
+    framed_wire.extend_from_slice(canonical_wire_json);
+    let framed_wire_path = fx.dir.join("canonical-framed.zkagent");
+    std::fs::write(&framed_wire_path, &framed_wire).expect("gravar wire binário ARKHE:ZKAGENT:v1");
+
+    let framed_output = Command::new(bin)
+        .arg("verify-zkagent")
+        .args([
+            "--bundle",
+            path_str(&framed_wire_path),
+            "--trust",
+            path_str(&fx.trust_path),
+            "--expect-purpose",
+            GATE0_PURPOSE,
+        ])
+        .output()
+        .expect("executar verify-zkagent com wire binário ARKHE:ZKAGENT:v1");
+    assert!(
+        !framed_output.status.success(),
+        "wire binário ARKHE:ZKAGENT:v1 não pode passar"
+    );
+    let framed_stderr = String::from_utf8_lossy(&framed_output.stderr);
+    assert!(
+        framed_stderr.contains("arkhe-zkagent/v1")
+            && framed_stderr.contains("arkhe-verify-core")
+            && framed_stderr.contains(ZKAGENT_BUNDLE_SCHEMA),
+        "stderr deve direcionar explicitamente a arkhe-verify-core: {framed_stderr}"
+    );
+}
