@@ -109,6 +109,7 @@ export function LoginForm({
   const [totpCode, setTotpCode] = useState('');
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileScriptError, setTurnstileScriptError] = useState(false);
+  const [turnstileRetryKey, setTurnstileRetryKey] = useState(0);
   const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
   const turnstileWidgetIdRef = useRef<string | null>(null);
 
@@ -152,7 +153,7 @@ export function LoginForm({
       }
       turnstileWidgetIdRef.current = null;
     };
-  }, [mountTurnstileWidget, turnstileEnabled, turnstileMisconfigured]);
+  }, [mountTurnstileWidget, turnstileEnabled, turnstileMisconfigured, turnstileRetryKey]);
 
   const resetTurnstileWidget = useCallback(() => {
     setTurnstileToken('');
@@ -162,11 +163,33 @@ export function LoginForm({
       apiHandle.reset(widgetId);
     }
   }, []);
+
+  const retryTurnstileLoad = useCallback(() => {
+    const widgetId = turnstileWidgetIdRef.current;
+    const apiHandle = (window as WindowWithTurnstile).turnstile;
+    if (widgetId !== null && apiHandle && typeof apiHandle.remove === 'function') {
+      apiHandle.remove(widgetId);
+    }
+    turnstileWidgetIdRef.current = null;
+    setTurnstileToken('');
+    setTurnstileScriptError(false);
+    setError('');
+    setTurnstileRetryKey(current =>
+      nextTurnstileRetryState({
+        turnstileRetryKey: current,
+        turnstileToken: '',
+        turnstileScriptError: false,
+        error: '',
+      }).turnstileRetryKey,
+    );
+  }, []);
   return (
     <PublicMain className="login-layout">
       {turnstileEnabled && !turnstileMisconfigured ? (
         <Script
-          src={TURNSTILE_SCRIPT_URL}
+          key={`turnstile-script-${turnstileRetryKey}`}
+          id={`turnstile-script-${turnstileRetryKey}`}
+          src={buildTurnstileScriptUrl(turnstileRetryKey)}
           strategy="afterInteractive"
           nonce={turnstile?.nonce}
           onLoad={mountTurnstileWidget}
@@ -252,7 +275,22 @@ export function LoginForm({
         }}>
           <label>
             E-mail
-            <input name="email" disabled={busy} type="email" autoComplete="username" required placeholder="author@arkhe.local" maxLength={254} />
+            <input
+              name="email"
+              disabled={busy}
+              type="email"
+              autoComplete="username"
+              required
+              placeholder="author@arkhe.local"
+              maxLength={254}
+              onChange={() => {
+                if (totpRequired || totpCode) {
+                  const nextTotp = resolveTotpStateOnEmailChange({ totpRequired, totpCode });
+                  setTotpRequired(nextTotp.totpRequired);
+                  setTotpCode(nextTotp.totpCode);
+                }
+              }}
+            />
           </label>
           <PasswordField
             id="login-password"
@@ -292,12 +330,24 @@ export function LoginForm({
                   Verificação de segurança Turnstile obrigatória, mas a chave pública não está configurada.
                 </Notice>
               ) : (
-                <div
-                  ref={turnstileContainerRef}
-                  className="turnstile-widget"
-                  role="group"
-                  aria-label="Verificação de segurança Turnstile"
-                />
+                <>
+                  <div
+                    ref={turnstileContainerRef}
+                    className="turnstile-widget"
+                    role="group"
+                    aria-label="Verificação de segurança Turnstile"
+                  />
+                  {turnstileScriptError ? (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy}
+                      onClick={retryTurnstileLoad}
+                    >
+                      Recarregar verificação de segurança
+                    </button>
+                  ) : null}
+                </>
               )}
             </div>
           ) : null}
