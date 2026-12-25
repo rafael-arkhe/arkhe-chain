@@ -89,6 +89,44 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
     telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
     requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler']),
   }),
+  'melodic-lab': Object.freeze({
+    appScope: 'melodic-lab',
+    framework: 'angular-ssr',
+    defaultAppDir: path.join(REPO_APPS_ROOT, 'melodic-lab'),
+    trustedTypesPhase: 'report-only',
+    scanDirs: Object.freeze(['src']),
+    e2eSchema: 'melodic-lab/trusted-types-e2e/v1',
+    telemetrySchema: 'melodic-lab/trusted-types-telemetry-7d/v1',
+    reportFile: 'xss_audit_report.yaml',
+    evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
+    telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
+    requiredTrustedTypesPolicies: Object.freeze([
+      'angular',
+      'angular#bundler',
+      'arkhe-worker',
+      'angular#components',
+    ]),
+    allowedStaticSvgBypassFiles: Object.freeze(['src/app/icons/melodic-lab-icons.ts']),
+  }),
+  'preflight': Object.freeze({
+    appScope: 'preflight',
+    framework: 'angular-ssr',
+    defaultAppDir: path.join(REPO_APPS_ROOT, 'preflight'),
+    trustedTypesPhase: 'report-only',
+    scanDirs: Object.freeze(['src']),
+    e2eSchema: 'preflight/trusted-types-e2e/v1',
+    telemetrySchema: 'preflight/trusted-types-telemetry-7d/v1',
+    reportFile: 'xss_audit_report.yaml',
+    evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
+    telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
+    requiredTrustedTypesPolicies: Object.freeze([
+      'angular',
+      'angular#bundler',
+      'arkhe-worker',
+      'angular#components',
+    ]),
+    allowedStaticSvgBypassFiles: Object.freeze(['src/app/icons/preflight-icons.ts']),
+  }),
 });
 
 export const SUPPORTED_APP_SCOPES = Object.freeze(Object.keys(SUPPORTED_APP_PROFILES));
@@ -191,7 +229,18 @@ export function parseCliArgs(argv = [], cwd = process.cwd()) {
   };
 
   const hasFlag = (flag) => argv.includes(flag);
-  const rawAppScope = readValue('--app-scope');
+  const rawAppScopeFlag = readValue('--app-scope');
+  const rawAppAliasFlag = readValue('--app');
+  if (
+    rawAppScopeFlag !== undefined &&
+    rawAppAliasFlag !== undefined &&
+    rawAppScopeFlag.trim().toLowerCase() !== rawAppAliasFlag.trim().toLowerCase()
+  ) {
+    throw new Error(
+      `FAIL_CLOSED: flags conflitantes --app-scope "${rawAppScopeFlag}" e --app "${rawAppAliasFlag}"`,
+    );
+  }
+  const rawAppScope = rawAppScopeFlag ?? rawAppAliasFlag;
   const appScope = rawAppScope === undefined ? DEFAULT_APP_SCOPE : rawAppScope;
   const profile = resolveAppProfile(appScope);
 
@@ -554,7 +603,19 @@ function checkCanary(canary) {
   return { ok: true, reason: null };
 }
 
-export function scanSourceText(text, file = '<synthetic>') {
+function isAllowlistedStaticSvgBypass(text) {
+  const trustCalls = [...text.matchAll(/\bbypassSecurityTrust\w*\s*\(([^)]*)\)/g)];
+  if (trustCalls.length !== 1) return false;
+  if (!/\bbypassSecurityTrustHtml\s*\(\s*[A-Z][A-Z0-9_]*\s*\[\s*\w+\s*\]\s*\)/.test(trustCalls[0][0])) {
+    return false;
+  }
+  if (/\$\{|<script\b|\bon[a-z]+\s*=|javascript:|<foreignobject\b/i.test(text)) {
+    return false;
+  }
+  return true;
+}
+
+export function scanSourceText(text, file = '<synthetic>', options = {}) {
   const violations = [];
   let sinksMapped = 0;
   let sinksUnknown = 0;
@@ -636,7 +697,11 @@ export function scanSourceText(text, file = '<synthetic>') {
   }
 
   // G5: framework escape hatches & dangerous URL schemes
+  const staticSvgAllowed = Boolean(options.allowStaticSvgBypass) && isAllowlistedStaticSvgBypass(text);
   for (const m of text.matchAll(/\b(?:dangerouslySetInnerHTML|bypassSecurityTrust\w*|unsafeHTML)\b/g)) {
+    if (staticSvgAllowed && m[0] === 'bypassSecurityTrustHtml') {
+      continue;
+    }
     escapeHatchHits++;
     sinksMapped++;
     violations.push({ gate: 'G5', code: 'REJECTED_ESCAPE_HATCH', file, match: m[0] });
@@ -819,6 +884,178 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   };
 }
 
+export function checkAngularServerRenderMode(routesServerSrc, configServerSrc = '') {
+  if (!routesServerSrc || !routesServerSrc.trim()) {
+    return {
+      ok: false,
+      code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+      message: 'src/app/app.routes.server.ts não encontrado',
+    };
+  }
+  const hasServerMode = /renderMode\s*:\s*RenderMode\.Server\b/.test(routesServerSrc);
+  const hasPrerenderMode = /\bRenderMode\.Prerender\b/.test(routesServerSrc);
+  if (hasPrerenderMode) {
+    return {
+      ok: false,
+      code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+      message: 'RenderMode.Prerender é proibido com CSP_NONCE por requisição',
+    };
+  }
+  if (!hasServerMode) {
+    return {
+      ok: false,
+      code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+      message: 'app.routes.server.ts deve declarar renderMode: RenderMode.Server',
+    };
+  }
+  if (configServerSrc && !/\bCSP_NONCE\b/.test(configServerSrc)) {
+    return {
+      ok: false,
+      code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+      message: 'app.config.server.ts deve prover CSP_NONCE por requisição',
+    };
+  }
+  return { ok: true, code: null, message: null };
+}
+
+/**
+ * Audita cabeçalhos de segurança de aplicativos Angular SSR (`src/security-headers.ts` + `src/server.ts`).
+ * @param {string} securityHeadersSrc
+ * @param {string} serverSrc
+ * @param {{
+ *   requiredTrustedTypesPolicies?: readonly string[];
+ *   trustedTypesPhase?: 'enforce' | 'report-only';
+ * }} [options]
+ */
+export function auditAngularSecurityHeaders(securityHeadersSrc = '', serverSrc = '', options = {}) {
+  const file = 'src/security-headers.ts';
+  const requiredPolicies =
+    options.requiredTrustedTypesPolicies ?? ['angular', 'angular#bundler', 'arkhe-worker'];
+  const trustedTypesPhase = options.trustedTypesPhase ?? 'report-only';
+  if (!TRUSTED_TYPES_PHASES.includes(trustedTypesPhase)) {
+    throw new Error(
+      `FAIL_CLOSED: trustedTypesPhase inválido "${String(trustedTypesPhase)}" (suportados: ${TRUSTED_TYPES_PHASES.join(', ')})`,
+    );
+  }
+
+  const violations = [];
+  const hasMiddlewareExport = /export\s+function\s+securityHeadersMiddleware\b/.test(securityHeadersSrc);
+  const hasMiddlewareMount =
+    /\bsecurityHeadersMiddleware\b/.test(serverSrc) &&
+    /\bapp\.use\s*\(\s*securityHeadersMiddleware\s*\)/.test(serverSrc);
+  const hasNoncePropagation = /\bcspNonce\b/.test(serverSrc) && /\bcspNonce\b/.test(securityHeadersSrc);
+
+  if (!hasMiddlewareExport || !hasMiddlewareMount) {
+    violations.push({
+      gate: 'G4',
+      code: 'REJECTED_MISSING_SECURITY_HEADERS_MIDDLEWARE',
+      file: 'src/server.ts',
+      match: `securityHeadersMiddleware export=${hasMiddlewareExport}, mounted=${hasMiddlewareMount}`,
+    });
+  }
+  if (!hasNoncePropagation) {
+    violations.push({
+      gate: 'G4',
+      code: 'REJECTED_MISSING_CSP_NONCE',
+      file: 'src/server.ts',
+      match: 'missing per-request cspNonce propagation between securityHeadersMiddleware and angularApp.handle',
+    });
+  }
+
+  const usesBuildOfflineCsp =
+    /\bbuildOfflineCsp\s*\(/.test(securityHeadersSrc) &&
+    /setHeader\s*\(\s*['"]Content-Security-Policy['"]/.test(securityHeadersSrc);
+  const usesBuildTrustedTypesRo =
+    /\bbuildTrustedTypesReportOnlyCsp\s*\(/.test(securityHeadersSrc) &&
+    /setHeader\s*\(\s*['"]Content-Security-Policy-Report-Only['"]/.test(securityHeadersSrc);
+  const usesEnforceTrustedTypesOption =
+    /buildRequestCsp\s*\([^)]*enforceTrustedTypes\s*:\s*true/.test(securityHeadersSrc) ||
+    (!usesBuildTrustedTypesRo &&
+      /\btrustedTypes\s*:\s*\{[\s\S]*?\benforce\s*:\s*true\b/.test(securityHeadersSrc));
+
+  const extractLiteralHeader = (headerName) => {
+    const m = securityHeadersSrc.match(
+      new RegExp(`setHeader\\s*\\(\\s*['"]${headerName}['"]\\s*,\\s*(?:\`([^\`]+)\`|"([^"]+)"|'([^']+)')`),
+    );
+    return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+  };
+
+  const defaultAngularPolicies = ['angular', 'angular#bundler', 'arkhe-worker'];
+  const parsePolicyArrayBody = (arrayBody) => {
+    const out = [];
+    if (/\.\.\.\s*DEFAULT_TRUSTED_TYPES_POLICIES\b/.test(arrayBody)) {
+      out.push(...defaultAngularPolicies);
+    }
+    for (const item of arrayBody.matchAll(/['"]([^'"]+)['"]/g)) {
+      if (!out.includes(item[1])) out.push(item[1]);
+    }
+    return out;
+  };
+
+  const extractArrayPolicies = (src) => {
+    const inlineMatch = src.match(/\bpolicies\s*:\s*\[([^\]]+)\]/);
+    if (inlineMatch) {
+      return parsePolicyArrayBody(inlineMatch[1]);
+    }
+    const refMatch = src.match(/\bpolicies\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)/);
+    if (refMatch) {
+      const ident = refMatch[1];
+      if (ident === 'DEFAULT_TRUSTED_TYPES_POLICIES') {
+        return [...defaultAngularPolicies];
+      }
+      const declMatch = src.match(
+        new RegExp(`\\b(?:export\\s+)?const\\s+${ident}\\s*(?::[^=]+)?=\\s*\\[([^\\]]+)\\]`),
+      );
+      if (declMatch) {
+        return parsePolicyArrayBody(declMatch[1]);
+      }
+    }
+    return null;
+  };
+
+  const literalEnforce = extractLiteralHeader('Content-Security-Policy');
+  const literalReportOnly = extractLiteralHeader('Content-Security-Policy-Report-Only');
+
+  let syntheticEnforce = literalEnforce;
+  if (usesBuildOfflineCsp) {
+    const baseOffline =
+      "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'";
+    if (usesEnforceTrustedTypesOption) {
+      const explicitPolicies = extractArrayPolicies(securityHeadersSrc) ?? ['angular', 'angular#bundler', 'arkhe-worker'];
+      syntheticEnforce = `${baseOffline}; require-trusted-types-for 'script'; trusted-types ${explicitPolicies.join(' ')}`;
+    } else {
+      syntheticEnforce = baseOffline;
+    }
+  }
+
+  let syntheticReportOnly = literalReportOnly;
+  if (usesBuildTrustedTypesRo) {
+    const explicitPolicies = extractArrayPolicies(securityHeadersSrc) ?? ['angular', 'angular#bundler', 'arkhe-worker'];
+    syntheticReportOnly = `require-trusted-types-for 'script'; trusted-types ${explicitPolicies.join(' ')}`;
+  }
+
+  const hasNosniff = /setHeader\s*\(\s*['"]X-Content-Type-Options['"]\s*,\s*['"]nosniff['"]\s*\)/i.test(
+    securityHeadersSrc,
+  );
+  const syntheticConfig = [
+    'export default { async headers() { return [{ source: "/:path*", headers: [',
+    hasNosniff ? "{ key: 'X-Content-Type-Options', value: 'nosniff' }," : '',
+    syntheticEnforce ? `{ key: 'Content-Security-Policy', value: "${syntheticEnforce}" },` : '',
+    syntheticReportOnly ? `{ key: 'Content-Security-Policy-Report-Only', value: "${syntheticReportOnly}" },` : '',
+    '] }]; } };',
+  ].join('\n');
+
+  const audited = auditSecurityHeaders(syntheticConfig, file, '', {
+    requiredTrustedTypesPolicies: requiredPolicies,
+    trustedTypesPhase,
+  });
+
+  return {
+    ...audited,
+    violations: [...violations, ...audited.violations],
+  };
+}
+
 /**
  * Executa o portão XSS-Gate em modo fail-closed.
  * @param {{
@@ -840,7 +1077,7 @@ export function run(options = {}) {
   const violations = [];
   const srcFiles = profile.scanDirs
     .flatMap((dir) => walk(path.join(appRoot, ...dir.split('/')), ['.ts', '.tsx', '.js', '.mjs']))
-    .filter(f => !f.endsWith('.d.ts'));
+    .filter(f => !f.endsWith('.d.ts') && !f.endsWith('.spec.ts'));
 
   let sinksMapped = 0;
   let sinksUnknown = 0;
@@ -853,10 +1090,13 @@ export function run(options = {}) {
   let exfilGadgetHits = 0;
   let dompurifyConfigHits = 0;
 
+  const allowedSvgBypassSet = new Set(profile.allowedStaticSvgBypassFiles ?? []);
   for (const file of srcFiles) {
     const text = fs.readFileSync(file, 'utf8');
     const r = rel(file, appRoot);
-    const scan = scanSourceText(text, r);
+    const scan = scanSourceText(text, r, {
+      allowStaticSvgBypass: allowedSvgBypassSet.has(r),
+    });
     violations.push(...scan.violations);
     sinksMapped += scan.sinksMapped;
     sinksUnknown += scan.sinksUnknown;
@@ -887,16 +1127,33 @@ export function run(options = {}) {
     }
   }
 
-  // G2 / G4 / G10 / G13: inspect next.config.mjs and middleware.ts distinguishing ENFORCED vs REPORT-ONLY CSP
-  const nextConfigPath = path.join(appRoot, 'next.config.mjs');
-  const nextConfig = fs.existsSync(nextConfigPath) ? fs.readFileSync(nextConfigPath, 'utf8') : '';
-  const middlewarePath = path.join(appRoot, 'middleware.ts');
-  const middlewareSrc = fs.existsSync(middlewarePath) ? fs.readFileSync(middlewarePath, 'utf8') : '';
-  const cspSourceText = `${nextConfig}\n${middlewareSrc}`;
-  const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc, {
-    requiredTrustedTypesPolicies: profile.requiredTrustedTypesPolicies,
-    trustedTypesPhase: profile.trustedTypesPhase,
-  });
+  // G2 / G4 / G10 / G13: inspect security headers by framework discriminator
+  const isAngularSsr = profile.framework === 'angular-ssr';
+  let cspSourceText = '';
+  let hdr;
+  if (isAngularSsr) {
+    const securityHeadersPath = path.join(appRoot, 'src', 'security-headers.ts');
+    const securityHeadersSrc = fs.existsSync(securityHeadersPath)
+      ? fs.readFileSync(securityHeadersPath, 'utf8')
+      : '';
+    const serverPath = path.join(appRoot, 'src', 'server.ts');
+    const serverSrc = fs.existsSync(serverPath) ? fs.readFileSync(serverPath, 'utf8') : '';
+    cspSourceText = `${securityHeadersSrc}\n${serverSrc}`;
+    hdr = auditAngularSecurityHeaders(securityHeadersSrc, serverSrc, {
+      requiredTrustedTypesPolicies: profile.requiredTrustedTypesPolicies,
+      trustedTypesPhase: profile.trustedTypesPhase,
+    });
+  } else {
+    const nextConfigPath = path.join(appRoot, 'next.config.mjs');
+    const nextConfig = fs.existsSync(nextConfigPath) ? fs.readFileSync(nextConfigPath, 'utf8') : '';
+    const middlewarePath = path.join(appRoot, 'middleware.ts');
+    const middlewareSrc = fs.existsSync(middlewarePath) ? fs.readFileSync(middlewarePath, 'utf8') : '';
+    cspSourceText = `${nextConfig}\n${middlewareSrc}`;
+    hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc, {
+      requiredTrustedTypesPolicies: profile.requiredTrustedTypesPolicies,
+      trustedTypesPhase: profile.trustedTypesPhase,
+    });
+  }
   violations.push(...hdr.violations);
 
   // G6: canary discipline + encoder contract self-test (no false live claim)
@@ -913,22 +1170,26 @@ export function run(options = {}) {
     violations.push({ gate: 'G6', code: 'REJECTED_UNENCODED_PROBE', file: 'scripts/xss-gate.mjs', match: 'encoder contract failed' });
   }
 
-  // G11: Next.js CVE-2026-44581 check (>= 15.5.16 for 15.x, >= 16.2.5 for 16.x)
-  const nextVer = String(pkg.dependencies?.next ?? '');
+  // G11 / G2: framework version checks (Next.js/React vs Angular SSR)
+  const angularVer = isAngularSsr ? String(pkg.dependencies?.['@angular/core'] ?? '') : '';
+  const nextVer = isAngularSsr ? '' : String(pkg.dependencies?.next ?? '');
   const nextParts = nextVer.replace(/^[^\d]*/, '').split('.').map(n => Number(n) || 0);
-  const nextOk = nextParts[0] > 16
-    || (nextParts[0] === 16 && (nextParts[1] > 2 || (nextParts[1] === 2 && (nextParts[2] ?? 0) >= 5)))
-    || (nextParts[0] === 15 && (nextParts[1] > 5 || (nextParts[1] === 5 && (nextParts[2] ?? 0) >= 16)))
-    || (nextParts[0] > 0 && nextParts[0] < 13);
-  if (nextVer && !nextOk) {
+  const nextOk = isAngularSsr
+    ? true
+    : nextParts[0] > 16
+      || (nextParts[0] === 16 && (nextParts[1] > 2 || (nextParts[1] === 2 && (nextParts[2] ?? 0) >= 5)))
+      || (nextParts[0] === 15 && (nextParts[1] > 5 || (nextParts[1] === 5 && (nextParts[2] ?? 0) >= 16)))
+      || (nextParts[0] > 0 && nextParts[0] < 13);
+  if (!isAngularSsr && nextVer && !nextOk) {
     violations.push({ gate: 'G11', code: 'REJECTED_NEXTJS_CVE_2026_44581', file: 'package.json', match: `next@${nextVer}` });
   }
 
-  // G2: React >= 19.3 Trusted Types compatibility (XSS-I63)
-  const reactVer = String(pkg.dependencies?.react ?? '');
+  const reactVer = isAngularSsr ? '' : String(pkg.dependencies?.react ?? '');
   const reactParts = reactVer.replace(/^[^\d]*/, '').split('.').map(n => Number(n) || 0);
-  const reactTtOk = reactParts[0] > 19 || (reactParts[0] === 19 && reactParts[1] >= 3);
-  if (!reactTtOk) {
+  const reactTtOk = isAngularSsr
+    ? true
+    : reactParts[0] > 19 || (reactParts[0] === 19 && reactParts[1] >= 3);
+  if (!isAngularSsr && !reactTtOk) {
     violations.push({ gate: 'G2', code: 'REJECTED_REACT_VERSION_TRUSTED_TYPES', file: 'package.json', match: `react@${reactVer} < 19.3` });
   }
 
@@ -962,7 +1223,14 @@ export function run(options = {}) {
       match: `Playwright E2E evidence required (reason=${e2eEvidence.reason})`,
     });
   }
-  if (telemetry7d.present && !telemetry7d.schemaValid) {
+  if (isAngularSsr && !telemetry7d.present) {
+    violations.push({
+      gate: 'G16',
+      code: 'REJECTED_MISSING_TELEMETRY_7D',
+      file: telemetry7d.path,
+      match: `7d CSP telemetry evidence required (reason=${telemetry7d.reason})`,
+    });
+  } else if (telemetry7d.present && !telemetry7d.schemaValid) {
     violations.push({
       gate: 'G16',
       code: 'REJECTED_INVALID_TELEMETRY_SCHEMA',
@@ -977,20 +1245,43 @@ export function run(options = {}) {
       match: `violations_legitimate=${telemetry7d.violationsLegitimate} (expected 0)`,
     });
   }
-  // G4: AST-based root layout dynamic-rendering check (replaces regex)
-  const layoutPath = path.join(appRoot, 'app', 'layout.tsx');
-  const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
-  const rootLayoutCheck = layoutSrc
-    ? checkRootLayoutSource(layoutSrc, 'layout.tsx')
-    : { ok: false, code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP', message: 'app/layout.tsx not found' };
-  const rootLayoutDynamic = rootLayoutCheck.ok;
-  if (!rootLayoutDynamic) {
-    violations.push({
-      gate: 'G4',
-      code: rootLayoutCheck.code || 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
-      file: 'app/layout.tsx',
-      match: rootLayoutCheck.message || 'Root layout must be dynamic',
-    });
+
+  // G4: dynamic SSR rendering check (Next.js app/layout.tsx AST vs Angular RenderMode.Server)
+  let rootLayoutDynamic = false;
+  if (isAngularSsr) {
+    const routesServerPath = path.join(appRoot, 'src', 'app', 'app.routes.server.ts');
+    const configServerPath = path.join(appRoot, 'src', 'app', 'app.config.server.ts');
+    const routesServerSrc = fs.existsSync(routesServerPath)
+      ? fs.readFileSync(routesServerPath, 'utf8')
+      : '';
+    const configServerSrc = fs.existsSync(configServerPath)
+      ? fs.readFileSync(configServerPath, 'utf8')
+      : '';
+    const angularModeCheck = checkAngularServerRenderMode(routesServerSrc, configServerSrc);
+    rootLayoutDynamic = angularModeCheck.ok;
+    if (!rootLayoutDynamic) {
+      violations.push({
+        gate: 'G4',
+        code: angularModeCheck.code || 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+        file: 'src/app/app.routes.server.ts',
+        match: angularModeCheck.message || 'Angular SSR must use RenderMode.Server',
+      });
+    }
+  } else {
+    const layoutPath = path.join(appRoot, 'app', 'layout.tsx');
+    const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
+    const rootLayoutCheck = layoutSrc
+      ? checkRootLayoutSource(layoutSrc, 'layout.tsx')
+      : { ok: false, code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP', message: 'app/layout.tsx not found' };
+    rootLayoutDynamic = rootLayoutCheck.ok;
+    if (!rootLayoutDynamic) {
+      violations.push({
+        gate: 'G4',
+        code: rootLayoutCheck.code || 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+        file: 'app/layout.tsx',
+        match: rootLayoutCheck.message || 'Root layout must be dynamic',
+      });
+    }
   }
   const styleSrcUnsafeInline = /style-src[^;]*'unsafe-inline'/i.test(hdr.enforceCsp);
   const hasCacheControlNoStore = /Cache-Control[\s\S]*?no-store/i.test(cspSourceText);
@@ -999,11 +1290,12 @@ export function run(options = {}) {
   const hasReportSample = /'report-sample'/i.test(hdr.enforceCsp);
 
   // G11/G14: fail-closed Cache-Control: no-store + Vary: Cookie, Authorization (CVE-2026-44581)
+  const headerSourceFile = isAngularSsr ? 'src/security-headers.ts' : 'middleware.ts';
   if (!hasCacheControlNoStore) {
     violations.push({
       gate: 'G14',
       code: 'REJECTED_MISSING_CACHE_CONTROL_NO_STORE',
-      file: 'middleware.ts',
+      file: headerSourceFile,
       match: 'missing Cache-Control: no-store for dynamic CSP nonce responses (CVE-2026-44581)',
     });
   }
@@ -1011,7 +1303,7 @@ export function run(options = {}) {
     violations.push({
       gate: 'G14',
       code: 'REJECTED_MISSING_VARY_COOKIE_AUTH',
-      file: 'middleware.ts',
+      file: headerSourceFile,
       match: 'missing Vary: Cookie, Authorization for dynamic CSP nonce responses (CVE-2026-44581)',
     });
   }
@@ -1053,12 +1345,20 @@ export function run(options = {}) {
     '  gate_version: "1.0"',
     '  gate_mode: "ratchet"',
     '  framework:',
-    `    nextjs_version: "${nextVer}"`,
-    `    cve_2026_44581_clear: ${nextOk}`,
-    `    react_version: "${reactVer}"`,
-    `    react_version_tt_ok: ${reactTtOk}`,
+    `    type: "${profile.framework}"`,
+    ...(isAngularSsr
+      ? [
+          `    angular_version: "${angularVer}"`,
+          `    render_mode_server: ${rootLayoutDynamic}`,
+        ]
+      : [
+          `    nextjs_version: "${nextVer}"`,
+          `    cve_2026_44581_clear: ${nextOk}`,
+          `    react_version: "${reactVer}"`,
+          `    react_version_tt_ok: ${reactTtOk}`,
+        ]),
     `    root_layout_dynamic: ${rootLayoutDynamic}`,
-    `    style_src_unsafe_inline: ${styleSrcUnsafeInline} # accepted Next.js state, not debt`,
+    `    style_src_unsafe_inline: ${styleSrcUnsafeInline} # accepted SSR framework state, not debt`,
     `  files_scanned: ${srcFiles.length}`,
     `  sinks_mapped: ${sinksMapped}`,
     `  sinks_unknown: ${sinksUnknown}`,

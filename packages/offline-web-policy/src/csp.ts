@@ -114,6 +114,7 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     mediaSrc = ["blob:"],
     workerSrc = ["blob:"],
     target = "http",
+    trustedTypes,
   } = options;
 
   const scriptTokens = ["'self'"];
@@ -166,6 +167,17 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     "object-src 'none'",
     "form-action 'self'",
   );
+
+  if (trustedTypes?.enforce) {
+    if (target === "meta") {
+      throw new Error(
+        "Trusted Types em modo Enforce exige cabeçalho HTTP Content-Security-Policy (target: 'http').",
+      );
+    }
+    directives.push(
+      ...buildTrustedTypesDirectives(trustedTypes, "buildOfflineCsp"),
+    );
+  }
 
   return directives.join("; ");
 }
@@ -231,6 +243,8 @@ const FORBIDDEN_TRUSTED_TYPES_TOKENS = new Set([
   "'allow-duplicates'",
   "trusted-types-eval",
   "'trusted-types-eval'",
+  "default",
+  "'default'",
   "*",
   "'none'",
   "none",
@@ -380,13 +394,10 @@ export function buildReportingEndpointsHeader(
   return `${validGroup}="${validUri}"`;
 }
 
-/**
- * Gera o valor de cabeçalho `Content-Security-Policy-Report-Only` para Trusted Types.
- * Proíbe explicitamente `'allow-duplicates'`, `'trusted-types-eval'` e curingas (`*`).
- */
-export function buildTrustedTypesReportOnlyCsp(
-  options: TrustedTypesReportOnlyOptions = {},
-): string {
+function buildTrustedTypesDirectives(
+  options: TrustedTypesReportOnlyOptions,
+  callerName: string,
+): string[] {
   const {
     policies = DEFAULT_TRUSTED_TYPES_POLICIES,
     reportUri,
@@ -409,22 +420,29 @@ export function buildTrustedTypesReportOnlyCsp(
   ];
 
   if (reportUri !== undefined) {
-    const validUri = assertValidReportUri(
-      reportUri,
-      "buildTrustedTypesReportOnlyCsp",
-    );
+    const validUri = assertValidReportUri(reportUri, callerName);
     directives.push(`report-uri ${validUri}`);
   }
 
   if (reportTo !== undefined) {
-    const validGroup = assertValidReportToGroup(
-      reportTo,
-      "buildTrustedTypesReportOnlyCsp",
-    );
+    const validGroup = assertValidReportToGroup(reportTo, callerName);
     directives.push(`report-to ${validGroup}`);
   }
 
-  return directives.join("; ");
+  return directives;
+}
+
+/**
+ * Gera o valor de cabeçalho `Content-Security-Policy-Report-Only` para Trusted Types.
+ * Proíbe explicitamente `'allow-duplicates'`, `'trusted-types-eval'`, `'default'` e curingas (`*`).
+ */
+export function buildTrustedTypesReportOnlyCsp(
+  options: TrustedTypesReportOnlyOptions = {},
+): string {
+  return buildTrustedTypesDirectives(
+    options,
+    "buildTrustedTypesReportOnlyCsp",
+  ).join("; ");
 }
 
 /**

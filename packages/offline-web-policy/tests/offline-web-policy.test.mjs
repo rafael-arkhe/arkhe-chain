@@ -355,6 +355,89 @@ test("buildTrustedTypesReportOnlyCsp gera política padrão sem allow-duplicates
     () => buildTrustedTypesReportOnlyCsp({ policies: [] }),
     /vazia|pelo menos/i,
   );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["default"] }),
+    /proibid/i,
+  );
+});
+
+test("buildOfflineCsp emite Trusted Types em modo Enforce quando trustedTypes.enforce=true e falha fechado em tokens proibidos ou meta", () => {
+  const sampleNonce = "abcdef0123456789abcdef0123456789";
+
+  // enforce: false não altera a saída padrão
+  const nonEnforced = buildOfflineCsp({
+    scriptNonce: sampleNonce,
+    trustedTypes: { enforce: false },
+  });
+  assert.doesNotMatch(nonEnforced, /require-trusted-types-for/);
+  assert.doesNotMatch(nonEnforced, /\btrusted-types\b/);
+
+  // enforce: true emite require-trusted-types-for 'script', políticas nomeadas e reporting
+  const enforced = buildOfflineCsp({
+    scriptNonce: sampleNonce,
+    allowInlineStyle: true,
+    trustedTypes: {
+      enforce: true,
+      reportUri: REPORT_URI,
+      reportTo: REPORTING_ENDPOINT_GROUP,
+    },
+  });
+  const directives = parseCsp(enforced);
+  assert.deepEqual(directives.get("require-trusted-types-for"), ["'script'"]);
+  assert.deepEqual(directives.get("trusted-types"), [
+    "angular",
+    "angular#bundler",
+    "arkhe-worker",
+  ]);
+  assert.deepEqual(directives.get("report-uri"), [REPORT_URI]);
+  assert.deepEqual(directives.get("report-to"), [REPORTING_ENDPOINT_GROUP]);
+  assert.deepEqual(directives.get("base-uri"), ["'none'"]);
+  assert.deepEqual(directives.get("object-src"), ["'none'"]);
+
+  // Rejeita tokens proibidos, lista vazia, CRLF e target meta
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        trustedTypes: { enforce: true, policies: ["angular", "allow-duplicates"] },
+      }),
+    /allow-duplicates/i,
+  );
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        trustedTypes: { enforce: true, policies: ["angular", "'trusted-types-eval'"] },
+      }),
+    /trusted-types-eval/i,
+  );
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        trustedTypes: { enforce: true, policies: ["default"] },
+      }),
+    /proibid/i,
+  );
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        trustedTypes: { enforce: true, policies: [] },
+      }),
+    /pelo menos/i,
+  );
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        trustedTypes: { enforce: true, reportUri: "/api/csp-report\r\nX-Injected: 1" },
+      }),
+    /reportUri inválido/i,
+  );
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        target: "meta",
+        trustedTypes: { enforce: true },
+      }),
+    /target: 'http'|cabeçalho HTTP/i,
+  );
 });
 
 test("createTrustedWorkerScriptUrl valida mesma origem e cria política singleton arkhe-worker uma única vez", () => {

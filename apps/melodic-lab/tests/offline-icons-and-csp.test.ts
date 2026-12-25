@@ -174,7 +174,7 @@ test('security-headers.ts emite Content-Security-Policy-Report-Only com Trusted 
   const directives = parseCspDirectives(reportOnly);
   assert.deepEqual(directives.get('require-trusted-types-for'), ["'script'"]);
   const trustedTypes = directives.get('trusted-types') ?? [];
-  assert.deepEqual(trustedTypes, ['angular', 'angular#bundler', 'arkhe-worker']);
+  assert.deepEqual(trustedTypes, ['angular', 'angular#bundler', 'arkhe-worker', 'angular#components']);
   assert.ok(
     !trustedTypes.includes("'allow-duplicates'") && !trustedTypes.includes('allow-duplicates'),
     'trusted-types não pode conter allow-duplicates',
@@ -197,6 +197,30 @@ test('security-headers.ts emite Content-Security-Policy-Report-Only com Trusted 
     headers.get('reporting-endpoints'),
     'csp-endpoint="/api/csp-report"',
     'Cabeçalho Reporting-Endpoints obrigatório apontando para /api/csp-report',
+  );
+
+  // Contrato de promoção determinística para Enforce via buildRequestCsp
+  const {buildRequestCsp} = await import('../src/security-headers.ts');
+  const sampleNonce = '0123456789abcdef0123456789abcdef';
+  const enforcedCsp = buildRequestCsp(sampleNonce, {enforceTrustedTypes: true});
+  const enforcedDirectives = parseCspDirectives(enforcedCsp);
+  assert.deepEqual(enforcedDirectives.get('require-trusted-types-for'), ["'script'"]);
+  assert.deepEqual(enforcedDirectives.get('trusted-types'), [
+    'angular',
+    'angular#bundler',
+    'arkhe-worker',
+    'angular#components',
+  ]);
+  assert.deepEqual(enforcedDirectives.get('report-uri'), ['/api/csp-report']);
+  assert.deepEqual(enforcedDirectives.get('report-to'), ['csp-endpoint']);
+
+  // Contrato de sonda E2E Chromium e integração com XSS-Gate em package.json
+  const pkg = JSON.parse(readFileSync(join(appRoot, 'package.json'), 'utf-8'));
+  assert.equal(pkg.scripts?.['test:e2e:tt'], 'node --test e2e/trusted-types.spec.mjs');
+  assert.match(String(pkg.scripts?.['xss:gate'] ?? ''), /--app-scope melodic-lab/);
+  assert.ok(
+    statSync(join(appRoot, 'e2e', 'trusted-types.spec.mjs')).isFile(),
+    'e2e/trusted-types.spec.mjs obrigatório em apps/melodic-lab',
   );
 });
 

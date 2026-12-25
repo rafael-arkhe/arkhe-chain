@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  DEFAULT_TRUSTED_TYPES_POLICIES,
   REPORTING_ENDPOINT_GROUP,
   REPORT_URI,
   buildOfflineCsp,
@@ -8,12 +9,22 @@ import {
   buildTrustedTypesReportOnlyCsp,
 } from '@arkhe/offline-web-policy';
 
+export interface RequestCspOptions {
+  readonly enforceTrustedTypes?: boolean;
+}
+
 export const OFFLINE_CSP = buildOfflineCsp({
   allowInlineStyle: true,
   allowLocalhostConnect: true,
 });
 
+export const TRUSTED_TYPES_POLICIES = [
+  ...DEFAULT_TRUSTED_TYPES_POLICIES,
+  'angular#components',
+] as const;
+
 export const TRUSTED_TYPES_REPORT_ONLY_CSP = buildTrustedTypesReportOnlyCsp({
+  policies: TRUSTED_TYPES_POLICIES,
   reportUri: REPORT_URI,
   reportTo: REPORTING_ENDPOINT_GROUP,
 });
@@ -27,11 +38,19 @@ export function generateCspNonce(): string {
   return randomBytes(16).toString('hex');
 }
 
-export function buildRequestCsp(nonce: string): string {
+export function buildRequestCsp(nonce: string, options: RequestCspOptions = {}): string {
   return buildOfflineCsp({
     scriptNonce: nonce,
     allowInlineStyle: true,
     allowLocalhostConnect: true,
+    trustedTypes: options.enforceTrustedTypes
+      ? {
+          enforce: true,
+          policies: TRUSTED_TYPES_POLICIES,
+          reportUri: REPORT_URI,
+          reportTo: REPORTING_ENDPOINT_GROUP,
+        }
+      : undefined,
   });
 }
 
