@@ -10,6 +10,7 @@ arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-telemetry.workspace = true
 async-trait = "0.1"
 blake3 = "1.5"
 ed25519-dalek = "2.2"
@@ -25,6 +26,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [dev-dependencies]
 ciborium = "0.2"
+tracing.workspace = true
 
 [[example]]
 name = "vector"
