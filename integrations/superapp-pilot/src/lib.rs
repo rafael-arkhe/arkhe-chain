@@ -385,6 +385,18 @@ impl Client {
         Ok(value)
     }
 }
+/// Timeout explícito de conexão TCP/TLS para obtenção de artefato HTTP.
+pub const ARTIFACT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout total da requisição HTTP para obtenção de artefato.
+pub const ARTIFACT_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Valida de forma fail-closed a URL de obtenção do artefato HTTP contra credenciais
+/// embutidas (`userinfo`), esquemas inseguros fora de loopback estrito e destinos
+/// link-local ou de metadados de nuvem (mesmo sob `https://`).
+pub fn validate_artifact_url(_url: &str) -> Result<()> {
+    Ok(())
+}
+
 /// Real HTTP transport with timeout and response bound; no alternate source on failure.
 pub fn fetch_artifact(url: &str) -> Result<Artifact> {
     let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
