@@ -5016,3 +5016,605 @@ async fn swap_errors_return_rfc9457_and_openapi_declares_idempotency_key() {
         "SWAP_INVALID_IDEMPOTENCY_KEY",
     );
 }
+
+async fn ensure_test_telemetry_initialized() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-solana-swap-gateway-test", "info").await;
+        })
+        .await;
+}
+
+fn assert_w3c_traceparent_preserves_trace_id(
+    traceparent: Option<&str>,
+    expected_trace_id: &str,
+    label: &str,
+) {
+    let tp = traceparent.unwrap_or_else(|| {
+        panic!("{label} deve receber cabeçalho W3C traceparent");
+    });
+    let parts: Vec<&str> = tp.split('-').collect();
+    assert_eq!(
+        parts.len(),
+        4,
+        "{label}: traceparent W3C deve ter 4 segmentos, obtido: {tp}"
+    );
+    assert_eq!(parts[0], "00", "{label}: versão W3C esperada '00'");
+    assert_eq!(
+        parts[1], expected_trace_id,
+        "{label}: traceparent recebido deve preservar o trace-id pai, obtido: {tp}"
+    );
+    assert_eq!(
+        parts[2].len(),
+        16,
+        "{label}: span-id W3C deve ter 16 dígitos hex, obtido: {tp}"
+    );
+    assert_eq!(
+        parts[3].len(),
+        2,
+        "{label}: trace-flags W3C deve ter 2 dígitos hex, obtido: {tp}"
+    );
+}
+
+#[tokio::test]
+async fn shadow_quote_and_evaluate_propagates_w3c_traceparent_to_0x_and_preserves_rfc9421_redaction(
+) {
+    use arkhe_runtime::solana_swap_upstream::ZeroXQuoteRequest;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tracing::Instrument;
+
+    ensure_test_telemetry_initialized().await;
+
+    const SECRET_API_KEY: &str = "super-secret-0x-key-trace-test";
+    const PARENT_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const PARENT_TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const PARENT_TRACESTATE: &str = "arkhe=solana-swap-shadow";
+
+    let sc = TestScenario::new();
+    let blockhash = base58_encode(&[88u8; 32]);
+    let alt_key_str = base58_encode(&sc.alt_key);
+    let token_prog_bytes = base58_decode_32(TOKEN_PROGRAM_ID).unwrap();
+    let alt_raw_bytes = encode_solana_alt_account_bytes(
+        u64::MAX,
+        &[
+            sc.pool_in,
+            sc.pool_out,
+            sc.input_mint,
+            sc.output_mint,
+            token_prog_bytes,
+        ],
+    );
+
+    let captured_0x_headers: Arc<Mutex<Vec<(Option<String>, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_0x_headers_clone = captured_0x_headers.clone();
+
+    let mock_0x_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_0x_addr = mock_0x_listener.local_addr().unwrap();
+    let mock_0x_authority = format!("127.0.0.1:{}", mock_0x_addr.port());
+    let mock_0x_sc_taker = base58_encode(&sc.taker);
+    let mock_0x_sc_in_ata = base58_encode(&sc.taker_in_ata);
+    let mock_0x_sc_dest_ata = base58_encode(&sc.auth_dest_ata);
+    let mock_0x_sc_in_mint = base58_encode(&sc.input_mint);
+    let mock_0x_sc_out_mint = base58_encode(&sc.output_mint);
+    let mock_0x_sc_prog = base58_encode(&sc.swap_program);
+    let mock_0x_sc_pool_in = base58_encode(&sc.pool_in);
+    let mock_0x_sc_pool_out = base58_encode(&sc.pool_out);
+    let mock_0x_sc_alt = alt_key_str.clone();
+
+    let mock_0x_app = Router::new().route(
+        "/solana/swap-instructions",
+        post(move |headers: HeaderMap, body: axum::body::Bytes| {
+            let authority = mock_0x_authority.clone();
+            let taker = mock_0x_sc_taker.clone();
+            let in_ata = mock_0x_sc_in_ata.clone();
+            let dest_ata = mock_0x_sc_dest_ata.clone();
+            let in_mint = mock_0x_sc_in_mint.clone();
+            let out_mint = mock_0x_sc_out_mint.clone();
+            let swap_prog = mock_0x_sc_prog.clone();
+            let pool_in = mock_0x_sc_pool_in.clone();
+            let pool_out = mock_0x_sc_pool_out.clone();
+            let alt_k = mock_0x_sc_alt.clone();
+            let captured = captured_0x_headers_clone.clone();
+            async move {
+                assert_eq!(
+                    headers.get("0x-api-key").and_then(|v| v.to_str().ok()),
+                    Some(SECRET_API_KEY)
+                );
+                let traceparent = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let tracestate = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                captured.lock().unwrap().push((traceparent, tracestate));
+
+                let req_json: Value = serde_json::from_slice(&body).unwrap();
+                let amount_in = req_json["amount_in"].as_u64().unwrap();
+                let min_out = 96_000_000u64;
+                let mut swap_data = Vec::new();
+                swap_data.extend_from_slice(&DISC);
+                swap_data.extend_from_slice(&amount_in.to_le_bytes());
+                swap_data.extend_from_slice(&min_out.to_le_bytes());
+
+                let payload = Raw0xSwapPayload {
+                    network: Some("solana-mainnet-beta".to_string()),
+                    genesis_hash: Some(GENESIS.to_string()),
+                    address_lookup_table_addresses: vec![alt_k],
+                    instructions: vec![Raw0xInstruction {
+                        program_id: swap_prog,
+                        accounts: vec![
+                            Raw0xAccountMeta {
+                                pubkey: taker,
+                                is_signer: true,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: in_ata,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: dest_ata,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: in_mint,
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: out_mint,
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: pool_in,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: pool_out,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: TOKEN_PROGRAM_ID.to_string(),
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                        ],
+                        data: base64_encode(&swap_data),
+                    }],
+                };
+                let res_bytes = serde_json::to_vec(&payload).unwrap();
+                let (_, signed_res) = sign_0x_http_response(
+                    HttpRequestEvidence {
+                        method: "POST".to_string(),
+                        authority,
+                        path: "/solana/swap-instructions".to_string(),
+                        query: Some("?".to_string()),
+                        headers: BTreeMap::new(),
+                        body_base64: base64_encode(&body),
+                    },
+                    HttpResponseEvidence {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body_base64: base64_encode(&res_bytes),
+                    },
+                    &test_0x_signer(),
+                    TEST_0X_KEY_ID,
+                    FIXED_CREATED,
+                )
+                .unwrap();
+
+                let mut resp_builder = axum::response::Response::builder().status(StatusCode::OK);
+                for (k, v) in signed_res.headers {
+                    resp_builder = resp_builder.header(k, v);
+                }
+                resp_builder.body(Body::from(res_bytes)).unwrap()
+            }
+        }),
+    );
+    let mock_0x_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_0x_listener, mock_0x_app).await;
+    });
+
+    let rpc_blockhash = blockhash.clone();
+    let rpc_alt_b64 = base64_encode(&alt_raw_bytes);
+    let mock_rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_rpc_addr = mock_rpc_listener.local_addr().unwrap();
+    let mock_rpc_app = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let bh = rpc_blockhash.clone();
+            let alt_b64 = rpc_alt_b64.clone();
+            async move {
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "getGenesisHash" => json!(GENESIS),
+                    "getLatestBlockhash" => json!({
+                        "context": { "slot": 310_000_000u64 },
+                        "value": { "blockhash": bh, "lastValidBlockHeight": 290_000_000u64 }
+                    }),
+                    "getAccountInfo" => json!({
+                        "context": { "slot": 310_000_000u64 },
+                        "value": {
+                            "owner": ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+                            "data": [alt_b64, "base64"],
+                            "executable": false,
+                            "lamports": 2_000_000u64
+                        }
+                    }),
+                    other => panic!("unexpected Solana RPC method called: {other}"),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+            }
+        }),
+    );
+    let mock_rpc_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_rpc_listener, mock_rpc_app).await;
+    });
+
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+
+    let tmp = TestTempDir::new("trace-shadow-0x");
+    let store = SqliteSolanaSwapStore::open(tmp.db_path()).unwrap();
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let clock_c = clock.clone();
+    let zerox_client = ZeroXSwapClient::new(format!("http://{mock_0x_addr}"), SECRET_API_KEY)
+        .expect("valid mock 0x client");
+    let state = Arc::new(
+        SolanaSwapGatewayState::new(
+            store,
+            TOKEN,
+            sc.policy.clone(),
+            keys,
+            "auth-key-1",
+            auth_signer(),
+            "receipt-key-1",
+            receipt_signer(),
+            "checkpoint-key-1",
+            checkpoint_signer(),
+            Arc::new(move || clock_c.load(Ordering::SeqCst)),
+        )
+        .with_zerox_client(zerox_client.clone())
+        .with_solana_rpc(
+            SolanaRpcReadOnlyClient::new(
+                format!("http://{mock_rpc_addr}"),
+                "solana-mainnet-beta",
+                Some(GENESIS.to_string()),
+                Some(AltObserverSigner {
+                    key_id: TEST_ALT_KEY_ID.to_string(),
+                    signing_key: alt_attester_signer(),
+                }),
+            )
+            .unwrap(),
+        ),
+    );
+
+    let app = arkhe_runtime::telemetry::instrument_http(router(state));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/solana/swap/shadow-quote-and-evaluate")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .header("traceparent", PARENT_TRACEPARENT)
+                .header("tracestate", PARENT_TRACESTATE)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "caseId": "shadow-trace-propagation",
+                        "amountIn": 80_000_000,
+                        "slippageBps": 50
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    assert!(
+        !body_str.contains(SECRET_API_KEY),
+        "0x-api-key não pode vazar na resposta HTTP"
+    );
+    let eval_resp: EvaluateSwapResponse = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(eval_resp.policy_verdict, "ELEGÍVEL");
+    assert!(eval_resp.http_signature_valid);
+
+    {
+        let observed = captured_0x_headers.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            1,
+            "mock 0x deve receber exatamente 1 requisição de shadow-quote-and-evaluate"
+        );
+        assert_w3c_traceparent_preserves_trace_id(
+            observed[0].0.as_deref(),
+            PARENT_TRACE_ID,
+            "mock 0x (shadow-quote-and-evaluate)",
+        );
+        assert_eq!(
+            observed[0].1.as_deref(),
+            Some(PARENT_TRACESTATE),
+            "mock 0x deve receber tracestate W3C propagado"
+        );
+    }
+
+    // Valida diretamente o contrato de isolamento RFC 9421 em HttpRequestEvidence::headers.
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert("traceparent".to_string(), PARENT_TRACEPARENT.to_string());
+    incoming_trace.insert("tracestate".to_string(), PARENT_TRACESTATE.to_string());
+    let span = tracing::info_span!("test.solana_swap_upstream.zerox_rfc9421_redaction");
+    arkhe_telemetry::restore_parent(&span, &incoming_trace);
+    let captured_exchange = zerox_client
+        .fetch_swap_instructions(&ZeroXQuoteRequest {
+            token_in: base58_encode(&sc.input_mint),
+            token_out: base58_encode(&sc.output_mint),
+            amount_in: 80_000_000,
+            taker: base58_encode(&sc.taker),
+            slippage_bps: Some(50),
+        })
+        .instrument(span)
+        .await
+        .expect("fetch_swap_instructions deve concluir com sucesso");
+
+    assert_eq!(
+        captured_exchange.request.headers.len(),
+        2,
+        "HttpRequestEvidence::headers deve conter estritamente content-type e content-digest"
+    );
+    assert_eq!(
+        captured_exchange
+            .request
+            .headers
+            .get("content-type")
+            .map(String::as_str),
+        Some("application/json")
+    );
+    assert!(
+        captured_exchange
+            .request
+            .headers
+            .contains_key("content-digest"),
+        "HttpRequestEvidence::headers deve preservar content-digest RFC 9421"
+    );
+    assert!(
+        !captured_exchange.request.headers.contains_key("0x-api-key"),
+        "0x-api-key deve permanecer fora de HttpRequestEvidence::headers"
+    );
+    assert!(
+        !captured_exchange
+            .request
+            .headers
+            .contains_key("traceparent"),
+        "traceparent deve permanecer fora de HttpRequestEvidence::headers"
+    );
+    assert!(
+        !captured_exchange.request.headers.contains_key("tracestate"),
+        "tracestate deve permanecer fora de HttpRequestEvidence::headers"
+    );
+
+    mock_0x_task.abort();
+    mock_rpc_task.abort();
+}
+
+#[tokio::test]
+async fn reconcile_rpc_propagates_w3c_traceparent_to_solana_rpc() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::Mutex;
+
+    ensure_test_telemetry_initialized().await;
+
+    const RECONCILE_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
+    const RECONCILE_TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    const RECONCILE_TRACESTATE: &str = "arkhe=solana-swap-reconcile";
+
+    let sc = TestScenario::new();
+    let (req_ev, res_ev, wire) =
+        sc.build_signed_exchange(80_000_000, 96_000_000, sc.auth_dest_ata, "trace-rpc-1");
+    let wire_b64 = base64_encode(&wire);
+
+    let captured_rpc_calls: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_rpc_calls_clone = captured_rpc_calls.clone();
+    let rpc_policy = sc.policy.clone();
+    let rpc_pool_in = base58_encode(&sc.pool_in);
+    let rpc_pool_out = base58_encode(&sc.pool_out);
+    let rpc_msg_b64 = wire_b64.clone();
+
+    let mock_rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_rpc_addr = mock_rpc_listener.local_addr().unwrap();
+    let mock_rpc_app = Router::new().route(
+        "/",
+        post(move |headers: HeaderMap, Json(req): Json<Value>| {
+            let captured = captured_rpc_calls_clone.clone();
+            let pol = rpc_policy.clone();
+            let p_in = rpc_pool_in.clone();
+            let p_out = rpc_pool_out.clone();
+            let msg_b64 = rpc_msg_b64.clone();
+            async move {
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let traceparent = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let tracestate = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), traceparent, tracestate));
+
+                let result = match method.as_str() {
+                    "getTransaction" => {
+                        let msg_bytes = base64_decode_strict(&msg_b64).unwrap();
+                        let mut tx_bytes = Vec::with_capacity(1 + 64 + msg_bytes.len());
+                        tx_bytes.push(1u8);
+                        tx_bytes.extend_from_slice(&[0xab; 64]);
+                        tx_bytes.extend_from_slice(&msg_bytes);
+                        json!({
+                            "slot": 310_000_042u64,
+                            "blockTime": FIXED_NOW + 4,
+                            "transaction": [base64_encode(&tx_bytes), "base64"],
+                            "meta": {
+                                "err": null,
+                                "fee": 5000u64,
+                                "preBalances":  [1_000_000_000u64, 2_039_280, 2_039_280, 1, 2_039_280, 2_039_280, 1, 1, 1],
+                                "postBalances": [  999_995_000u64, 2_039_280, 2_039_280, 1, 2_039_280, 2_039_280, 1, 1, 1],
+                                "preTokenBalances": [
+                                    { "accountIndex": 1, "mint": pol.input_mint, "owner": pol.taker, "uiTokenAmount": { "amount": "200000000" } },
+                                    { "accountIndex": 2, "mint": pol.output_mint, "owner": pol.authorized_recipient, "uiTokenAmount": { "amount": "10000000" } }
+                                ],
+                                "postTokenBalances": [
+                                    { "accountIndex": 1, "mint": pol.input_mint, "owner": pol.taker, "uiTokenAmount": { "amount": "120000000" } },
+                                    { "accountIndex": 2, "mint": pol.output_mint, "owner": pol.authorized_recipient, "uiTokenAmount": { "amount": "108500000" } }
+                                ],
+                                "loadedAddresses": {
+                                    "writable": [p_in, p_out],
+                                    "readonly": [pol.input_mint, pol.output_mint, TOKEN_PROGRAM_ID]
+                                }
+                            }
+                        })
+                    }
+                    other => panic!("unexpected Solana RPC method called: {other}"),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+            }
+        }),
+    );
+    let mock_rpc_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_rpc_listener, mock_rpc_app).await;
+    });
+
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+
+    let tmp = TestTempDir::new("trace-reconcile-rpc");
+    let store = SqliteSolanaSwapStore::open(tmp.db_path()).unwrap();
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let clock_c = clock.clone();
+    let state = Arc::new(
+        SolanaSwapGatewayState::new(
+            store,
+            TOKEN,
+            sc.policy.clone(),
+            keys,
+            "auth-key-1",
+            auth_signer(),
+            "receipt-key-1",
+            receipt_signer(),
+            "checkpoint-key-1",
+            checkpoint_signer(),
+            Arc::new(move || clock_c.load(Ordering::SeqCst)),
+        )
+        .with_solana_rpc(
+            SolanaRpcReadOnlyClient::new(
+                format!("http://{mock_rpc_addr}"),
+                "solana-mainnet-beta",
+                Some(GENESIS.to_string()),
+                None,
+            )
+            .unwrap(),
+        ),
+    );
+
+    let app = arkhe_runtime::telemetry::instrument_http(router(state));
+
+    // 1. Cria recibo elegível via /v1/solana/swap/evaluate
+    let (eval_st, eval_json) = post_json(
+        &app,
+        "/v1/solana/swap/evaluate",
+        &json!({
+            "caseId": "reconcile-trace-case",
+            "provenance": "test-fixture",
+            "request": req_ev,
+            "response": res_ev,
+            "compiledMessageBase64": wire_b64,
+            "addressLookupTables": [sc.alt_snapshot],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(eval_st, StatusCode::OK);
+    let eval_resp: EvaluateSwapResponse = serde_json::from_value(eval_json).unwrap();
+    assert_eq!(eval_resp.policy_verdict, "ELEGÍVEL");
+
+    // 2. Executa /reconcile-rpc com traceparent W3C na entrada HTTP instrumentada
+    let rec_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/v1/solana/swap/receipts/{}/reconcile-rpc",
+                    eval_resp.receipt_id
+                ))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .header("traceparent", RECONCILE_TRACEPARENT)
+                .header("tracestate", RECONCILE_TRACESTATE)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "txSignature": "5MockFinalizedTxSigTrace111111111111111111111111111111111111111111"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+    let rec_bytes = to_bytes(rec_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let signed_conf: SignedConfirmationReceipt = serde_json::from_slice(&rec_bytes).unwrap();
+    assert_eq!(
+        signed_conf.receipt.reconciliation.status,
+        "CONFIRMED_WITHIN_POLICY"
+    );
+
+    {
+        let observed = captured_rpc_calls.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            1,
+            "mock Solana RPC deve receber exatamente 1 chamada getTransaction"
+        );
+        assert_eq!(observed[0].0, "getTransaction");
+        assert_w3c_traceparent_preserves_trace_id(
+            observed[0].1.as_deref(),
+            RECONCILE_TRACE_ID,
+            "mock Solana RPC (reconcile-rpc)",
+        );
+        assert_eq!(
+            observed[0].2.as_deref(),
+            Some(RECONCILE_TRACESTATE),
+            "mock Solana RPC deve receber tracestate W3C propagado"
+        );
+    }
+
+    mock_rpc_task.abort();
+}
