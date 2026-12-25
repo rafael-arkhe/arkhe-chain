@@ -783,6 +783,98 @@ def jcs_canonical_bytes(payload: Any) -> bytes:
     return _jcs_encode_value(payload).encode("utf-8")
 
 
+def _validate_strict_json_utf8(value: Any) -> None:
+    """Valida recursivamente que toda string decodificada de JSON é UTF-8 estrita (sem surrogates)."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ExperimentContractError(
+                f"String inválida em UTF-8 proibida na desserialização F0.1: {value!r}",
+                reason="invalid_jcs_utf8_string",
+                invariant="F0-I03",
+            ) from exc
+    elif isinstance(value, list):
+        for item in value:
+            _validate_strict_json_utf8(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _validate_strict_json_utf8(item)
+
+
+def strict_json_loads(raw: str) -> Any:
+    """Desserializa JSON estritamente sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`), fail-closed.
+
+    Rejeita com `ExperimentContractError` (`F0-I03`):
+    - entradas que não sejam `str` ou contenham UTF-8 inválido / surrogates isolados;
+    - constantes não finitas (`NaN`, `Infinity`, `-Infinity`) via `parse_constant`;
+    - chaves duplicadas exatas ou colisões de chave após normalização Unicode NFC
+      via `object_pairs_hook`;
+    - sintaxe JSON inválida (`json.JSONDecodeError`).
+    """
+    if not isinstance(raw, str):
+        raise ExperimentContractError(
+            f"Entrada JSON estrita F0.1 deve ser str, obtido {type(raw).__name__}",
+            reason="invalid_strict_json_input",
+            invariant="F0-I03",
+        )
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ExperimentContractError(
+            "Entrada JSON inválida em UTF-8 proibida sob disciplina F0.1",
+            reason="invalid_jcs_utf8_string",
+            invariant="F0-I03",
+        ) from exc
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise ExperimentContractError(
+            f"Constante JSON não finita proibida sob disciplina F0.1: {token!r}",
+            reason="invalid_jcs_non_finite_number",
+            invariant="F0-I03",
+        )
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_raw_keys: set[str] = set()
+        for key, value in pairs:
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if key in seen_raw_keys:
+                raise ExperimentContractError(
+                    f"Chave JSON duplicada proibida sob disciplina F0.1: {key!r}",
+                    reason="jcs_duplicate_key",
+                    invariant="F0-I03",
+                )
+            if normalized_key in result:
+                raise ExperimentContractError(
+                    "Colisão de chaves JSON após normalização NFC proibida sob disciplina F0.1: "
+                    f"{normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
+                    invariant="F0-I03",
+                )
+            seen_raw_keys.add(key)
+            result[normalized_key] = value
+        return result
+
+    try:
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_strict_object_pairs_hook,
+        )
+    except ExperimentContractError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise ExperimentContractError(
+            f"JSON inválido sob disciplina F0.1: {exc}",
+            reason="invalid_json_syntax",
+            invariant="F0-I03",
+        ) from exc
+
+    _validate_strict_json_utf8(parsed)
+    return parsed
+
+
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
@@ -6624,6 +6716,7 @@ __all__ = [
     "sha256_jcs_canonical",
     "sign_cognitive_prereg_contract",
     "sign_measurement",
+    "strict_json_loads",
     "transition_task_state",
     "validate_criteria_integrity",
     "validate_finetuning_dataset_contamination",
