@@ -1,5 +1,16 @@
 export type CspTarget = "http" | "meta";
 
+export interface TrustedTypesEnforcementOptions {
+  /** Habilita `require-trusted-types-for 'script'` e `trusted-types <políticas>` no cabeçalho Enforce. */
+  readonly enforce: boolean;
+  /** Lista explícita de nomes de políticas Trusted Types permitidas. Padrão: ["angular", "angular#bundler", "arkhe-worker"]. */
+  readonly policies?: readonly string[];
+  /** URI opcional para envio de relatórios de violação (`report-uri`). */
+  readonly reportUri?: string;
+  /** Nome opcional do grupo de relatório (`report-to`). */
+  readonly reportTo?: string;
+}
+
 export interface CspOptions {
   /** Permite 'wasm-unsafe-eval' em script-src para execução WASM local (ex.: blake3-wasm-rs). Padrão: false. */
   readonly allowWasm?: boolean;
@@ -21,6 +32,8 @@ export interface CspOptions {
   readonly workerSrc?: readonly string[];
   /** Destino da política: 'http' inclui frame-ancestors 'none'; 'meta' omite frame-ancestors. Padrão: 'http'. */
   readonly target?: CspTarget;
+  /** Opções de promoção determinística de Trusted Types em modo Enforce no cabeçalho Content-Security-Policy. */
+  readonly trustedTypes?: TrustedTypesEnforcementOptions;
 }
 
 export interface VercelHeaderItem {

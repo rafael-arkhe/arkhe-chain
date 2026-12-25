@@ -70,6 +70,12 @@ console.log("@arkhe/offline-web-policy build concluído.");
 function buildFallbackDts(file) {
   if (file === "csp.ts") {
     return `export type CspTarget = "http" | "meta";
+export interface TrustedTypesEnforcementOptions {
+  readonly enforce: boolean;
+  readonly policies?: readonly string[];
+  readonly reportUri?: string;
+  readonly reportTo?: string;
+}
 export interface CspOptions {
   readonly allowWasm?: boolean;
   readonly scriptNonce?: string;
@@ -81,6 +87,7 @@ export interface CspOptions {
   readonly mediaSrc?: readonly string[];
   readonly workerSrc?: readonly string[];
   readonly target?: CspTarget;
+  readonly trustedTypes?: TrustedTypesEnforcementOptions;
 }
 export interface VercelHeaderItem {
   readonly key: string;
@@ -319,7 +326,7 @@ export declare function triggerBlobDownload(
     return `export {};\n`;
   }
   return `export { CSP_REPORT_ACCEPTED_CONTENT_TYPES, CSP_REPORT_COLLECTOR_CONTRACT, CSP_VIOLATION_NOISE_CATEGORIES, DEDUP_WINDOW_MS, DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, MAX_CSP_REPORT_BYTES, OFFLINE_CSP, REPORTING_ENDPOINT_GROUP, REPORT_URI, buildCspMetaTag, buildOfflineCsp, buildReportingEndpointsHeader, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
-export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
+export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesEnforcementOptions, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
 export { CSP_PURGE_RECEIPT_SCHEMA_SUFFIX, CSP_TELEMETRY_SCHEMA_SUFFIX, CSP_TELEMETRY_WINDOW_DAYS, canonicalizeCspField, canonicalizeJcs, classifyCspViolation, computeCspViolationFingerprint, createCspReportHandler, createSqliteCspReportStore, exportCspTelemetry7d, extractCspViolations, normalizeCspAppScope, redactCspSample, sanitizeCspUri, validateCspTelemetry7dArtifact } from "./csp-report-handler.js";
 export type { CspPurgeReceipt, CspReportRequestHandler, CspReportStore, CspTelemetry7dArtifact, ExportCspTelemetry7dOptions, SqliteCspReportStoreOptions } from "./csp-report-handler.js";
 export { ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME, createTrustedWorkerScriptUrl } from "./trusted-types.js";

@@ -25,6 +25,7 @@ export type {
   CspReportRecord,
   CspTarget,
   CspViolationNoiseCategory,
+  TrustedTypesEnforcementOptions,
   TrustedTypesReportOnlyOptions,
   VercelHeaderItem,
   VercelHeaderRule,

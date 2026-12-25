@@ -27,10 +27,16 @@ export const DEFAULT_APP_SCOPE = 'arkhe-intra';
 export const TRUSTED_TYPES_PHASES = Object.freeze(['enforce', 'report-only']);
 
 /**
+ * Enum fechado (fail-closed) de frameworks suportados pelo XSS-Gate.
+ */
+export const SUPPORTED_FRAMEWORKS = Object.freeze(['nextjs', 'angular-ssr']);
+
+/**
  * Mapa fechado (enum fail-closed) de perfis de aplicativos suportados pelo XSS-Gate.
  * Qualquer appScope fora deste mapa é rejeitado de forma determinística.
  * @typedef {{
- *   readonly appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech';
+ *   readonly appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech' | 'melodic-lab' | 'preflight';
+ *   readonly framework: 'nextjs' | 'angular-ssr';
  *   readonly defaultAppDir: string;
  *   readonly trustedTypesPhase: 'enforce' | 'report-only';
  *   readonly scanDirs: readonly string[];
@@ -40,11 +46,13 @@ export const TRUSTED_TYPES_PHASES = Object.freeze(['enforce', 'report-only']);
  *   readonly evidenceRelPath: string;
  *   readonly telemetryRelPath: string;
  *   readonly requiredTrustedTypesPolicies: readonly string[];
+ *   readonly allowedStaticSvgBypassFiles?: readonly string[];
  * }} AppProfile
  */
 export const SUPPORTED_APP_PROFILES = Object.freeze({
   'arkhe-intra': Object.freeze({
     appScope: 'arkhe-intra',
+    framework: 'nextjs',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-intra'),
     trustedTypesPhase: 'enforce',
     scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech']),
@@ -57,6 +65,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   }),
   'arkhe-enterprise': Object.freeze({
     appScope: 'arkhe-enterprise',
+    framework: 'nextjs',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-enterprise'),
     trustedTypesPhase: 'report-only',
     scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline']),
@@ -69,6 +78,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   }),
   'arkhe-govtech': Object.freeze({
     appScope: 'arkhe-govtech',
+    framework: 'nextjs',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-govtech'),
     trustedTypesPhase: 'report-only',
     scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech']),
@@ -91,6 +101,11 @@ export const SUPPORTED_APP_SCOPES = Object.freeze(Object.keys(SUPPORTED_APP_PROF
 export function validateAppProfile(profile) {
   if (!profile || typeof profile !== 'object') {
     throw new Error('FAIL_CLOSED: perfil de app obrigatório');
+  }
+  if (!SUPPORTED_FRAMEWORKS.includes(profile.framework)) {
+    throw new Error(
+      `FAIL_CLOSED: framework inválido "${String(profile.framework)}" para "${String(profile.appScope)}" (suportados: ${SUPPORTED_FRAMEWORKS.join(', ')})`,
+    );
   }
   if (!TRUSTED_TYPES_PHASES.includes(profile.trustedTypesPhase)) {
     throw new Error(
