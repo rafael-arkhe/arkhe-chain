@@ -1,5 +1,21 @@
 //! Contrato Rust para verificação offline de pacotes `.zkagent` contra
 //! `trust.json` e provas de inclusão `AKG-MMR-v2` do kit de auditoria.
+//!
+//! ## Contrato de Despacho (`arkhe-provenance-mcp verify-zkagent`)
+//!
+//! O subcomando `verify-zkagent` aceita exatamente dois formatos mutuamente exclusivos,
+//! sem colisão de schema e com fechamento estrito (*fail-closed*):
+//!
+//! 1. **Wire canônico (`"arkhe-zkagent/v1"`)**: envelope binário enquadrado pelo prefixo
+//!    mágico [`ZKAGENT_MAGIC`] (`ARKHE:ZKAGENT:v1`) seguido de objeto JSON de 6 chaves
+//!    (`schema`, `version`, `metadata`, `io_commitments`, `afir_mmr`, `snark`), decodificado
+//!    diretamente por [`arkhe_verify_core::zkagent::decode_zkagent_bytes`].
+//! 2. **Bundle interno (`"arkhe-zkagent-bundle/v1"`)**: objeto JSON puro de 7 chaves
+//!    ([`ZkAgentBundle`]: `schema`, `agent_id`, `receipt`, `receipt_envelope`,
+//!    `mmr_root_hex`, `mmr_proof`, `workload_identity`), sem prefixo mágico binário.
+//!
+//! Payloads misturados entre os dois schemas, envelopes `"arkhe-zkagent/v1"` sem o prefixo
+//! mágico `ARKHE:ZKAGENT:v1`, ou campos desconhecidos são rejeitados em modo *fail-closed*.
 
 use crate::{canonical_receipt_payload_digest, judge, receipt_envelope_cbor_hex, VerifyRequest};
 use arkhe_core::WorkloadIdentity;
@@ -7,14 +23,31 @@ use arkhe_flow::{AnchorCheckpoint, Receipt, Trust, Verdict, ANCHOR_CHECKPOINT_SC
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
 };
+pub use arkhe_verify_core::zkagent::{
+    ZkAgentPackage, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
+};
 use arkhe_verify_primitives::ReceiptEnvelope;
 use serde::{Deserialize, Serialize};
 
-/// Schema canônico de um pacote offline `.zkagent` (`arkhe-zkagent/v1`).
-pub const ZKAGENT_BUNDLE_SCHEMA: &str = "arkhe-zkagent/v1";
+/// Schema do formato de bundle JSON interno (`arkhe-zkagent-bundle/v1`, 7 chaves).
+///
+/// Distinto do formato wire canônico [`ZKAGENT_ENVELOPE_SCHEMA`] (`"arkhe-zkagent/v1"`,
+/// prefixo `ARKHE:ZKAGENT:v1` + 6 chaves) mantido em `arkhe-verify-core::zkagent`.
+pub const ZKAGENT_BUNDLE_SCHEMA: &str = "arkhe-zkagent-bundle/v1";
 
-/// Pacote portátil `.zkagent` verificado de forma 100% offline pelo binário
+/// Entrada tipada resultante do despacho estrito de um arquivo `.zkagent` pelo CLI
 /// `arkhe-provenance-mcp verify-zkagent`.
+#[derive(Debug, Clone)]
+pub enum ZkAgentInput {
+    /// Envelope binário canônico `"arkhe-zkagent/v1"` (`ARKHE:ZKAGENT:v1` + 6 chaves JSON),
+    /// decodificado por `arkhe_verify_core::zkagent::decode_zkagent_bytes`.
+    CanonicalWire(Box<ZkAgentPackage>),
+    /// Bundle JSON interno `"arkhe-zkagent-bundle/v1"` (7 chaves JSON puro).
+    InternalBundle(Box<ZkAgentBundle>),
+}
+
+/// Pacote portátil de bundle interno (`arkhe-zkagent-bundle/v1`) verificado de forma
+/// 100% offline pelo binário `arkhe-provenance-mcp verify-zkagent`.
 ///
 /// Cada pacote transporta o recibo assinado (`arkhe-receipt/v1`), a raiz MMR
 /// reivindicada (`mmr_root_hex`), uma prova de inclusão `AKG-MMR-v2` opcional
@@ -33,6 +66,22 @@ pub struct ZkAgentBundle {
     pub mmr_proof: Option<AkgMmrV2InclusionProof>,
     #[serde(default)]
     pub workload_identity: Option<WorkloadIdentity>,
+}
+
+/// Requisição offline para verificação de um [`ZkAgentPackage`] canônico
+/// (`"arkhe-zkagent/v1"`, prefixo `ARKHE:ZKAGENT:v1`) contra `trust.json`,
+/// propósito esperado e evidências MMR do kit de auditoria.
+#[derive(Debug, Clone)]
+pub struct ZkAgentWireVerifyRequest {
+    pub package: ZkAgentPackage,
+    pub trust: Trust,
+    pub expect_purpose: Option<String>,
+    /// Raiz MMR de 32 bytes em hexadecimal fixada externamente pelo auditor.
+    pub expect_mmr_root: Option<String>,
+    /// Prova de inclusão `AKG-MMR-v2` externa fornecida pelo kit de auditoria.
+    pub external_mmr_proof: Option<AkgMmrV2InclusionProof>,
+    /// Checkpoint de âncora configurado pelo auditor (`arkhe-anchor-checkpoint/v1`).
+    pub anchor_checkpoint: Option<AnchorCheckpoint>,
 }
 
 /// Requisição offline para verificação de um [`ZkAgentBundle`] contra um
