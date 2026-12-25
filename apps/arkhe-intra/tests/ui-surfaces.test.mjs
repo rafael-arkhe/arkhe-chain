@@ -3665,3 +3665,162 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
     'app/avaliacoes/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
   );
 });
+
+function collectMarkupSourceFiles(dir) {
+  const results = [];
+  if (!existsSync(dir)) return results;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectMarkupSourceFiles(fullPath));
+    } else if (/\.(tsx|jsx|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function findGenericElementsWithProhibitedAriaLabel(source) {
+  const violations = [];
+  const tagPattern = /<(div|span)(?=[\s>/])/g;
+  let match;
+  while ((match = tagPattern.exec(source)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        break;
+      }
+      i += 1;
+    }
+    const openTag = source.slice(start, i + 1);
+    const hasAriaName = /\baria-label(?:ledby)?\s*=/.test(openTag);
+    const hasExplicitRole = /\brole\s*=/.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = source.slice(0, start).split('\n').length;
+      violations.push({ line, tag: match[1], openTag: openTag.replace(/\s+/g, ' ').trim() });
+    }
+  }
+  return violations;
+}
+
+test('WCAG 2.2 SC 4.1.2 / ARIA 1.2: zero <div>/<span> com aria-label/aria-labelledby sem role explícito em apps/arkhe-intra', () => {
+  const files = [
+    ...collectMarkupSourceFiles(join(root, 'app')),
+    ...collectMarkupSourceFiles(join(root, 'components')),
+  ];
+  assert.ok(files.length > 0, 'Deve localizar arquivos TSX/JSX em app/ e components/');
+
+  const violations = [];
+  for (const filePath of files) {
+    const content = readFileSync(filePath, 'utf8');
+    const relPath = filePath.slice(root.length);
+    for (const hit of findGenericElementsWithProhibitedAriaLabel(content)) {
+      violations.push(`${relPath}:${hit.line} — ${hit.openTag}`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
+  );
+
+  // Contrato explícito do widget Turnstile em /login e ícones decorativos com aria-hidden="true"
+  const loginFormSrc = readFileSync(join(root, 'app/login/login-form.tsx'), 'utf8');
+  assert.match(
+    loginFormSrc,
+    /<div\s+ref=\{turnstileContainerRef\}[\s\S]*?role="group"[\s\S]*?aria-label="Verificação de segurança Turnstile"/,
+    'app/login/login-form.tsx deve declarar role="group" no contêiner do widget Turnstile',
+  );
+  assert.ok(
+    loginFormSrc.includes('<ArrowRight size={17} aria-hidden="true" />'),
+    'app/login/login-form.tsx deve marcar ícone decorativo ArrowRight com aria-hidden="true"',
+  );
+
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assert.ok(
+    credenciaisSrc.includes('<ShieldCheck size={13} aria-hidden="true" />'),
+    'app/credenciais/page.tsx deve marcar ícone decorativo ShieldCheck (status 2FA) com aria-hidden="true"',
+  );
+  assert.ok(
+    credenciaisSrc.includes('<ShieldCheck size={16} aria-hidden="true" />'),
+    'app/credenciais/page.tsx deve marcar ícone decorativo ShieldCheck (botão Configurar 2FA) com aria-hidden="true"',
+  );
+});
+
+test('WCAG 2.2 SC 1.4.10: fluxo 2FA (TOTP) em /credenciais quebra URI otpauth:// sem overflow horizontal', () => {
+  const credentialsCss = readFileSync(join(root, 'app/credentials.css'), 'utf8');
+  assert.match(
+    credentialsCss,
+    /\.totp-stack\{[^}]*display:\s*flex;[^}]*min-width:\s*0/,
+    'app/credentials.css deve definir .totp-stack com display:flex e min-width:0',
+  );
+  assert.match(
+    credentialsCss,
+    /\.totp-code-row\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0/,
+    'app/credentials.css deve definir .totp-code-row com display:flex, flex-wrap:wrap e min-width:0',
+  );
+  assert.match(
+    credentialsCss,
+    /\.totp-actions-row\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0/,
+    'app/credentials.css deve definir .totp-actions-row com display:flex, flex-wrap:wrap e min-width:0',
+  );
+  assert.match(
+    credentialsCss,
+    /\.totp-secret-code\{[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere;[^}]*word-break:\s*break-word/,
+    'app/credentials.css deve definir .totp-secret-code com max-width:100%, overflow-wrap:anywhere e word-break:break-word',
+  );
+
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assert.equal(
+    /className="(?:stack|row)"/.test(credenciaisSrc),
+    false,
+    'app/credenciais/page.tsx não deve usar classes órfãs .stack ou .row sem definição CSS',
+  );
+  assert.equal(
+    credenciaisSrc.includes('<code>{totpSetup.secret}</code>'),
+    false,
+    'app/credenciais/page.tsx não deve renderizar <code>{totpSetup.secret}</code> sem classe de reflow .totp-secret-code',
+  );
+  assert.equal(
+    credenciaisSrc.includes('<code>{totpSetup.otpauthUri}</code>'),
+    false,
+    'app/credenciais/page.tsx não deve renderizar <code>{totpSetup.otpauthUri}</code> sem classe de reflow .totp-secret-code',
+  );
+  assert.ok(
+    credenciaisSrc.includes('<code className="totp-secret-code">{totpSetup.secret}</code>'),
+    'app/credenciais/page.tsx deve aplicar .totp-secret-code ao segredo Base32',
+  );
+  assert.ok(
+    credenciaisSrc.includes('<code className="totp-secret-code">{totpSetup.otpauthUri}</code>'),
+    'app/credenciais/page.tsx deve aplicar .totp-secret-code à URI otpauth://',
+  );
+  assert.ok(
+    credenciaisSrc.includes('className="totp-code-row"'),
+    'app/credenciais/page.tsx deve usar .totp-code-row para segredo Base32 e URI otpauth://',
+  );
+  assert.ok(
+    credenciaisSrc.includes('className="totp-actions-row"'),
+    'app/credenciais/page.tsx deve usar .totp-actions-row para os botões de confirmação/cancelamento do 2FA',
+  );
+  assert.ok(
+    credenciaisSrc.includes('className="totp-stack"'),
+    'app/credenciais/page.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
+  );
+});
