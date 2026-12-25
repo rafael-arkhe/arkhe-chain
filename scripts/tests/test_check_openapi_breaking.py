@@ -187,6 +187,86 @@ def test_default_specs_include_runtime_and_solana_swap() -> None:
     assert solana_doc["openapi"] == "3.1.0"
 
 
+def test_all_default_specs_enforce_rfc9457_problem_details() -> None:
+    """Falha se qualquer spec em DEFAULT_OPENAPI_SPECS regredir para HttpApiError ou application/json em 4xx/5xx."""
+    required_problem_fields = {"type", "title", "status", "detail", "code"}
+    solana_domain_error_schemas = {
+        "#/components/schemas/EvaluateSwapResponse",
+        "#/components/schemas/SigningBoundaryResponse",
+        "#/components/schemas/SignedConfirmationReceipt",
+        "#/components/schemas/VerifyBundleResponse",
+    }
+
+    for spec_rel in openapi_gate.DEFAULT_OPENAPI_SPECS:
+        doc = _load_real_spec(spec_rel)
+        schemas = doc.get("components", {}).get("schemas", {})
+        assert "HttpApiError" not in schemas, (
+            f"{spec_rel} não deve manter o schema legado HttpApiError"
+        )
+        assert "ProblemDetails" in schemas, (
+            f"{spec_rel} deve declarar components.schemas.ProblemDetails (RFC 9457)"
+        )
+        problem_schema = schemas["ProblemDetails"]
+        missing_required = required_problem_fields - set(problem_schema.get("required", []))
+        assert not missing_required, (
+            f"{spec_rel} ProblemDetails sem campos RFC 9457 obrigatórios: {sorted(missing_required)}"
+        )
+
+        if spec_rel == RUNTIME_SPEC_REL:
+            props = problem_schema.get("properties", {})
+            assert "error" in props and "message" in props, (
+                f"{spec_rel} ProblemDetails deve documentar extensões retrocompatíveis `error` e `message`"
+            )
+            responses_comp = doc.get("components", {}).get("responses", {})
+            for resp_name in (
+                "BadRequestError",
+                "UnauthorizedError",
+                "ForbiddenError",
+                "NotFoundError",
+                "ServiceUnavailableError",
+            ):
+                resp_obj = responses_comp.get(resp_name, {})
+                content = resp_obj.get("content", {})
+                assert "application/json" not in content, (
+                    f"{spec_rel} components.responses.{resp_name} não deve usar application/json"
+                )
+                assert (
+                    content.get("application/problem+json", {}).get("schema", {}).get("$ref")
+                    == "#/components/schemas/ProblemDetails"
+                ), (
+                    f"{spec_rel} components.responses.{resp_name} deve usar application/problem+json "
+                    "com $ref #/components/schemas/ProblemDetails"
+                )
+
+        for path, methods in doc.get("paths", {}).items():
+            for method, operation in methods.items():
+                if not isinstance(operation, dict):
+                    continue
+                for status_code, raw_resp in operation.get("responses", {}).items():
+                    if not (status_code.startswith("4") or status_code.startswith("5")):
+                        continue
+                    resolved_resp, _ = openapi_gate._resolve_ref(doc, raw_resp)
+                    content = resolved_resp.get("content", {})
+                    if not content:
+                        continue
+                    if spec_rel == SOLANA_SWAP_SPEC_REL:
+                        json_ref = content.get("application/json", {}).get("schema", {}).get("$ref")
+                        if json_ref in solana_domain_error_schemas:
+                            continue
+                    assert "application/json" not in content, (
+                        f"{spec_rel} {method.upper()} {path} ({status_code}) não deve usar "
+                        "application/json em resposta de erro 4xx/5xx"
+                    )
+                    problem_ref = (
+                        content.get("application/problem+json", {}).get("schema", {}).get("$ref")
+                    )
+                    assert problem_ref == "#/components/schemas/ProblemDetails", (
+                        f"{spec_rel} {method.upper()} {path} ({status_code}) deve usar "
+                        "application/problem+json -> #/components/schemas/ProblemDetails, "
+                        f"obtido: {content}"
+                    )
+
+
 def _extract_yaml_job_block(workflow_text: str, job_id: str) -> str | None:
     """Extrai o bloco YAML de um job sob `jobs:` em um workflow GitHub Actions."""
     lines = workflow_text.splitlines()
@@ -301,6 +381,9 @@ class CheckOpenApiBreakingTest(unittest.TestCase):
 
     def test_default_specs_include_runtime_and_solana_swap(self) -> None:
         test_default_specs_include_runtime_and_solana_swap()
+
+    def test_all_default_specs_enforce_rfc9457_problem_details(self) -> None:
+        test_all_default_specs_enforce_rfc9457_problem_details()
 
     def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field(self) -> None:
         test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
