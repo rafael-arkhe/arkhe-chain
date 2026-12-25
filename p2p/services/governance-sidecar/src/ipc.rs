@@ -875,6 +875,23 @@ fn spawn_ledger_verifier(
     })
 }
 
+const IPC_SERIALIZATION_FALLBACK_JSON: &str =
+    r#"{"status":"error","message":"Falha interna ao serializar resposta IPC."}"#;
+
+fn encode_ipc_response(response: &IpcResponse) -> String {
+    match serde_json::to_string(response) {
+        Ok(encoded) => encoded,
+        Err(err) => {
+            tracing::error!(
+                service = "governance-sidecar",
+                error = %err,
+                "Falha ao serializar resposta IPC; utilizando fallback JSON estático"
+            );
+            IPC_SERIALIZATION_FALLBACK_JSON.to_string()
+        }
+    }
+}
+
 async fn handle_connection(
     stream: UnixStream,
     engine: Arc<RwLock<GovernanceEngine>>,
@@ -897,7 +914,7 @@ async fn handle_connection(
             let err_resp = IpcResponse::Error {
                 message: "Quadro IPC excede o limite máximo permitido.".to_string(),
             };
-            let encoded = serde_json::to_string(&err_resp).unwrap_or_default();
+            let encoded = encode_ipc_response(&err_resp);
             writer.write_all(encoded.as_bytes()).await?;
             writer.write_all(b"\n").await?;
             writer.flush().await?;
@@ -910,7 +927,7 @@ async fn handle_connection(
                 let err_resp = IpcResponse::Error {
                     message: format!("Quadro IPC UTF-8 inválido: {err}"),
                 };
-                let encoded = serde_json::to_string(&err_resp).unwrap_or_default();
+                let encoded = encode_ipc_response(&err_resp);
                 writer.write_all(encoded.as_bytes()).await?;
                 writer.write_all(b"\n").await?;
                 writer.flush().await?;
@@ -939,8 +956,7 @@ async fn handle_connection(
             },
         };
 
-        let encoded = serde_json::to_string(&response)
-            .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"message\":\"{e}\"}}"));
+        let encoded = encode_ipc_response(&response);
         writer.write_all(encoded.as_bytes()).await?;
         writer.write_all(b"\n").await?;
         writer.flush().await?;
@@ -966,12 +982,27 @@ impl SidecarIpcClient {
     pub async fn send_with_timeout(
         &self,
         request: &IpcRequest,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> std::io::Result<IpcResponse> {
-        self.send(request).await
+        tokio::time::timeout(timeout, self.send_bounded(request))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "Tempo limite ({} ms) excedido na requisição IPC ao governance-sidecar",
+                        timeout.as_millis()
+                    ),
+                )
+            })?
     }
 
     pub async fn send(&self, request: &IpcRequest) -> std::io::Result<IpcResponse> {
+        self.send_with_timeout(request, DEFAULT_IPC_CLIENT_TIMEOUT)
+            .await
+    }
+
+    async fn send_bounded(&self, request: &IpcRequest) -> std::io::Result<IpcResponse> {
         let stream = UnixStream::connect(&self.socket_path).await?;
         let (reader, mut writer) = stream.into_split();
         let encoded = serde_json::to_string(request)
@@ -981,16 +1012,136 @@ impl SidecarIpcClient {
         writer.flush().await?;
 
         let mut buf_reader = BufReader::new(reader);
-        let mut response_line = String::new();
-        let n = buf_reader.read_line(&mut response_line).await?;
+        let mut raw_response = Vec::new();
+        let n = (&mut buf_reader)
+            .take((MAX_IPC_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw_response)
+            .await?;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "Sidecar encerrou a conexão sem resposta",
             ));
         }
+        if raw_response.len() > MAX_IPC_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Resposta IPC do sidecar excede o limite máximo permitido ({MAX_IPC_FRAME_BYTES} bytes)."
+                ),
+            ));
+        }
 
+        let response_line = std::str::from_utf8(&raw_response)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         serde_json::from_str(response_line.trim())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SOCKET_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_socket_path(label: &str) -> PathBuf {
+        let seq = TEST_SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "governance-sidecar-ipc-{label}-{}-{seq}.sock",
+            std::process::id()
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_ipc_rejects_unknown_fields_and_client_bounds_oversized_response() {
+        // 1. Rejeita campos desconhecidos em IpcRequest.
+        let req_struct_unknown = r#"{"type":"get_audit_ledger","limit":10,"shadow_admin":true}"#;
+        assert!(
+            serde_json::from_str::<IpcRequest>(req_struct_unknown).is_err(),
+            "IpcRequest deve rejeitar campos desconhecidos"
+        );
+
+        let req_gate_unknown =
+            r#"{"type":"get_weight_gate_state","gate_id":"default","unexpected_field":true}"#;
+        assert!(
+            serde_json::from_str::<IpcRequest>(req_gate_unknown).is_err(),
+            "IpcRequest deve rejeitar campos desconhecidos em get_weight_gate_state"
+        );
+
+        // 2. Rejeita campos desconhecidos em IpcResponse.
+        let resp_unknown = r#"{"status":"error","message":"falha","injected_field":123}"#;
+        assert!(
+            serde_json::from_str::<IpcResponse>(resp_unknown).is_err(),
+            "IpcResponse deve rejeitar campos desconhecidos"
+        );
+
+        // 3. Cliente limita leitura da resposta a MAX_IPC_FRAME_BYTES e falha fechado com InvalidData.
+        let socket_path = unique_test_socket_path("oversized");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("falha ao vincular socket de teste");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("falha ao aceitar conexão");
+            let (reader, mut writer) = stream.into_split();
+            let mut buf_reader = BufReader::new(reader);
+            let mut req_line = String::new();
+            let _ = buf_reader.read_line(&mut req_line).await;
+
+            let oversized_msg = "a".repeat(MAX_IPC_FRAME_BYTES + 1024);
+            let payload = format!(r#"{{"status":"error","message":"{oversized_msg}"}}"#);
+            let _ = writer.write_all(payload.as_bytes()).await;
+            let _ = writer.write_all(b"\n").await;
+            let _ = writer.flush().await;
+        });
+
+        let client = SidecarIpcClient::new(&socket_path);
+        let err = client
+            .send_with_timeout(&IpcRequest::Health, Duration::from_secs(5))
+            .await
+            .expect_err("cliente IPC deve rejeitar resposta acima de MAX_IPC_FRAME_BYTES");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = server_task.await;
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn test_ipc_client_times_out_on_stalled_server() {
+        let socket_path = unique_test_socket_path("timeout");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("falha ao vincular socket de teste");
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("falha ao aceitar conexão");
+            let _ = release_rx.await;
+        });
+
+        let client = SidecarIpcClient::new(&socket_path);
+        let err = client
+            .send_with_timeout(&IpcRequest::Health, Duration::from_millis(80))
+            .await
+            .expect_err("cliente IPC deve falhar por timeout quando o servidor trava");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let _ = release_tx.send(());
+        let _ = server_task.await;
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[test]
+    fn test_ipc_fallback_json_is_valid_error_response() {
+        let parsed: IpcResponse = serde_json::from_str(IPC_SERIALIZATION_FALLBACK_JSON)
+            .expect("fallback estático deve ser JSON válido de IpcResponse::Error");
+        assert!(matches!(parsed, IpcResponse::Error { .. }));
+
+        let encoded = encode_ipc_response(&IpcResponse::Error {
+            message: "erro de teste".to_string(),
+        });
+        let roundtrip: IpcResponse = serde_json::from_str(&encoded)
+            .expect("encode_ipc_response deve gerar JSON válido para IpcResponse::Error");
+        assert!(matches!(roundtrip, IpcResponse::Error { .. }));
     }
 }
