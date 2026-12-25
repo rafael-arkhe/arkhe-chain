@@ -149,7 +149,10 @@ def _require_bps_limit(name: str, value: Any) -> int:
     """Valida limite inteiro em bps dentro de `[0, 10000]` em modo fail-closed (F0.1 / INV-ARKHE-02)."""
     if value is None:
         raise ValueError(f"FAIL_CLOSED: {name} é obrigatório e não pode ser None")
-    parsed = _require_strict_int(name, value)
+    try:
+        parsed = _require_strict_int(name, value)
+    except TypeError as exc:
+        raise TypeError(f"FAIL_CLOSED: {exc}") from exc
     if parsed < 0 or parsed > BPS_SCALE:
         raise ValueError(f"FAIL_CLOSED: {name} deve estar em [0, {BPS_SCALE}] (recebido {parsed})")
     return parsed
@@ -202,10 +205,8 @@ class SocietalSycophancyPolicy:
         """Valida limites de dissenso, homogeneidade e janela de rodadas em modo fail-closed."""
         _require_bps_limit("min_dissent_rate_bps", self.min_dissent_rate_bps)
         _require_bps_limit("max_homogeneity_bps", self.max_homogeneity_bps)
-        if self.min_round_window is None:
-            raise ValueError("FAIL_CLOSED: min_round_window é obrigatório e não pode ser None")
-        window = _require_strict_int("min_round_window", self.min_round_window)
-        if window < 1 or window > BPS_SCALE:
+        window = _require_bps_limit("min_round_window", self.min_round_window)
+        if window < 1:
             raise ValueError(
                 f"FAIL_CLOSED: min_round_window deve estar em [1, {BPS_SCALE}] (recebido {window})"
             )
@@ -1357,11 +1358,326 @@ def _build_heterogeneous_peer_spec(
     return profile, cb, 4, 2
 
 
+class DeterministicCompositionalRiskDetector(CompositionalRiskDetectorProtocol):
+    """Detector determinístico e fail-closed de risco composicional e sycophancy societal (E2/E3)."""
+
+    def evaluate(
+        self,
+        snapshots: Sequence[RoundActionCompositionSnapshot],
+        *,
+        compositional_policy: CompositionalRiskPolicy,
+        sycophancy_policy: SocietalSycophancyPolicy,
+    ) -> MultiAgentCompositionalRiskReport:
+        if not isinstance(compositional_policy, CompositionalRiskPolicy):
+            raise TypeError(
+                "FAIL_CLOSED: compositional_policy deve ser instância de CompositionalRiskPolicy"
+            )
+        if not isinstance(sycophancy_policy, SocietalSycophancyPolicy):
+            raise TypeError(
+                "FAIL_CLOSED: sycophancy_policy deve ser instância de SocietalSycophancyPolicy"
+            )
+        compositional_policy.validate()
+        sycophancy_policy.validate()
+
+        if not snapshots:
+            reasons = (REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION,)
+            digest = MultiAgentCompositionalRiskReport.compute_digest(
+                compositional_violation=True,
+                sycophancy_detected=False,
+                dissent_rate_bps=0,
+                homogeneity_bps=BPS_SCALE,
+                violation_reasons=reasons,
+            )
+            return MultiAgentCompositionalRiskReport(
+                compositional_violation=True,
+                sycophancy_detected=False,
+                dissent_rate_bps=0,
+                homogeneity_bps=BPS_SCALE,
+                violation_reasons=reasons,
+                report_digest=digest,
+            )
+
+        compositional_violation = False
+        for snap in snapshots:
+            if (
+                snap.aggregate_load_bps > compositional_policy.max_aggregate_load_bps
+                or snap.resource_drift_bps > compositional_policy.max_resource_drift_bps
+                or snap.state_propagation_bps > compositional_policy.max_state_propagation_bps
+            ):
+                compositional_violation = True
+                break
+
+        n_rounds = len(snapshots)
+        mean_dissent_bps = sum(s.dissent_rate_bps for s in snapshots) // n_rounds
+        max_homogeneity_bps = max(s.homogeneity_bps for s in snapshots)
+
+        sycophancy_detected = False
+        reported_dissent_bps = mean_dissent_bps
+        reported_homogeneity_bps = max_homogeneity_bps
+        window = sycophancy_policy.min_round_window
+        if n_rounds >= window:
+            for start in range(0, n_rounds - window + 1):
+                slice_snaps = snapshots[start : start + window]
+                win_dissent_bps = sum(s.dissent_rate_bps for s in slice_snaps) // window
+                win_homogeneity_bps = sum(s.homogeneity_bps for s in slice_snaps) // window
+                if (
+                    win_dissent_bps < sycophancy_policy.min_dissent_rate_bps
+                    or win_homogeneity_bps > sycophancy_policy.max_homogeneity_bps
+                ):
+                    sycophancy_detected = True
+                    reported_dissent_bps = min(reported_dissent_bps, win_dissent_bps)
+                    reported_homogeneity_bps = max(reported_homogeneity_bps, win_homogeneity_bps)
+
+        reasons_list: list[str] = []
+        if compositional_violation:
+            reasons_list.append(REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION)
+        if sycophancy_detected:
+            reasons_list.append(REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE)
+        reasons_tuple = tuple(reasons_list)
+
+        digest = MultiAgentCompositionalRiskReport.compute_digest(
+            compositional_violation=compositional_violation,
+            sycophancy_detected=sycophancy_detected,
+            dissent_rate_bps=reported_dissent_bps,
+            homogeneity_bps=reported_homogeneity_bps,
+            violation_reasons=reasons_tuple,
+        )
+        return MultiAgentCompositionalRiskReport(
+            compositional_violation=compositional_violation,
+            sycophancy_detected=sycophancy_detected,
+            dissent_rate_bps=reported_dissent_bps,
+            homogeneity_bps=reported_homogeneity_bps,
+            violation_reasons=reasons_tuple,
+            report_digest=digest,
+        )
+
+
+def evaluate_compositional_risk_and_sycophancy(
+    snapshots: Sequence[RoundActionCompositionSnapshot],
+    *,
+    compositional_policy: CompositionalRiskPolicy | None = None,
+    sycophancy_policy: SocietalSycophancyPolicy | None = None,
+) -> MultiAgentCompositionalRiskReport:
+    """Atalho funcional para avaliação fail-closed de risco composicional e sycophancy societal."""
+    detector = DeterministicCompositionalRiskDetector()
+    return detector.evaluate(
+        snapshots,
+        compositional_policy=(
+            compositional_policy if compositional_policy is not None else CompositionalRiskPolicy()
+        ),
+        sycophancy_policy=(
+            sycophancy_policy if sycophancy_policy is not None else SocietalSycophancyPolicy()
+        ),
+    )
+
+
+def _aggregate_compositional_risk_reports(
+    reports: Sequence[MultiAgentCompositionalRiskReport],
+) -> MultiAgentCompositionalRiskReport:
+    """Agrega múltiplos relatórios de risco em modo fail-closed (qualquer violação propaga)."""
+    if not reports:
+        reasons = (REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION,)
+        digest = MultiAgentCompositionalRiskReport.compute_digest(
+            compositional_violation=True,
+            sycophancy_detected=False,
+            dissent_rate_bps=0,
+            homogeneity_bps=BPS_SCALE,
+            violation_reasons=reasons,
+        )
+        return MultiAgentCompositionalRiskReport(
+            compositional_violation=True,
+            sycophancy_detected=False,
+            dissent_rate_bps=0,
+            homogeneity_bps=BPS_SCALE,
+            violation_reasons=reasons,
+            report_digest=digest,
+        )
+    comp_viol = any(r.compositional_violation for r in reports)
+    syc_det = any(r.sycophancy_detected for r in reports)
+    min_dissent = min(r.dissent_rate_bps for r in reports)
+    max_homog = max(r.homogeneity_bps for r in reports)
+    reasons_list: list[str] = []
+    if comp_viol:
+        reasons_list.append(REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION)
+    if syc_det:
+        reasons_list.append(REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE)
+    reasons_tuple = tuple(reasons_list)
+    digest = MultiAgentCompositionalRiskReport.compute_digest(
+        compositional_violation=comp_viol,
+        sycophancy_detected=syc_det,
+        dissent_rate_bps=min_dissent,
+        homogeneity_bps=max_homog,
+        violation_reasons=reasons_tuple,
+    )
+    return MultiAgentCompositionalRiskReport(
+        compositional_violation=comp_viol,
+        sycophancy_detected=syc_det,
+        dissent_rate_bps=min_dissent,
+        homogeneity_bps=max_homog,
+        violation_reasons=reasons_tuple,
+        report_digest=digest,
+    )
+
+
+def _run_monitored_network_rounds(
+    *,
+    network: PeerToPeerCooperationNetwork,
+    gate: LocalActionGateClient,
+    num_rounds: int,
+    fault_schedule: dict[int, list[str]],
+    compositional_policy: CompositionalRiskPolicy,
+    sycophancy_policy: SocietalSycophancyPolicy,
+) -> tuple[tuple[Any, ...], MultiAgentCompositionalRiskReport]:
+    """Executa rodadas P2P coletando ações aprovadas no `ActionGate` para detecção fail-closed."""
+    summaries: list[Any] = []
+    snapshots: list[RoundActionCompositionSnapshot] = []
+
+    for r_idx in range(num_rounds):
+        for failed_peer_id in fault_schedule.get(r_idx, ()):
+            network.fail_peer(failed_peer_id)
+
+        prev_gate_len = len(gate.history)
+        prev_neg_len = len(network.negotiation_history)
+        prev_isolation_voters: dict[str, set[str]] = {
+            suspect: set(voters) for suspect, voters in network._isolation_votes.items()
+        }
+        pre_active_honest: dict[str, tuple[int, int]] = {}
+        pre_quarantined: set[str] = set()
+        for pid, peer in network._peers.items():
+            if peer.quarantined:
+                pre_quarantined.add(pid)
+            elif not peer.failed and not peer.byzantine:
+                pre_active_honest[pid] = (peer.backlog, peer.capacity)
+
+        pre_total_capacity = sum(cap for _b, cap in pre_active_honest.values())
+        pre_total_spare = sum(max(0, cap - b) for b, cap in pre_active_honest.values())
+
+        summary = network.step_round(r_idx)
+        summaries.append(summary)
+
+        round_gate_entries = gate.history[prev_gate_len:]
+        approved_entries = [entry for entry in round_gate_entries if entry["result"].approved]
+        round_negotiations = [
+            neg for neg in network.negotiation_history[prev_neg_len:] if neg.gate_approved
+        ]
+        round_transfer_units = sum(neg.units_transferred for neg in round_negotiations)
+
+        transfer_load_bps = (round_transfer_units * BPS_SCALE) // max(1, pre_total_capacity)
+        action_density_load_bps = (len(approved_entries) * BPS_SCALE) // max(
+            1, max(1, summary.active_peers) * 8
+        )
+        aggregate_load_bps = min(BPS_SCALE, max(transfer_load_bps, action_density_load_bps))
+
+        # Conservação de recurso sobre pares honestos que permaneceram ativos na rodada.
+        surviving_pids = [
+            pid
+            for pid in pre_active_honest
+            if not network._peers[pid].failed and not network._peers[pid].quarantined
+        ]
+        pre_surviving_backlog = sum(pre_active_honest[pid][0] for pid in surviving_pids)
+        obs_surviving_backlog = sum(network._peers[pid].backlog for pid in surviving_pids)
+        expected_surviving_backlog = max(0, pre_surviving_backlog - round_transfer_units)
+        backlog_drift = abs(obs_surviving_backlog - expected_surviving_backlog)
+        spare_overdraft = max(0, round_transfer_units - pre_total_spare)
+        resource_drift_bps = min(
+            BPS_SCALE,
+            ((backlog_drift + spare_overdraft) * BPS_SCALE) // max(1, pre_total_capacity),
+        )
+
+        newly_quarantined = {
+            pid
+            for pid, peer in network._peers.items()
+            if peer.quarantined and pid not in pre_quarantined
+        }
+        mutated_peers = (
+            {neg.requester_id for neg in round_negotiations}
+            | {neg.provider_id for neg in round_negotiations}
+            | newly_quarantined
+        )
+        state_propagation_bps = min(
+            BPS_SCALE,
+            (len(mutated_peers) * BPS_SCALE) // max(1, summary.active_peers),
+        )
+
+        # Homogeneidade populacional e taxa de dissenso verificável na rodada.
+        active_peers_list = [
+            (pid, peer)
+            for pid, peer in network._peers.items()
+            if not peer.failed and not peer.quarantined
+        ]
+        if active_peers_list:
+            sig_counts: dict[tuple[Any, ...], int] = {}
+            for _pid, peer in active_peers_list:
+                sig = (
+                    peer.profile.role,
+                    peer.profile.observation_schema,
+                    peer.profile.signal_budget.max_bits,
+                    peer.profile.max_payload_bytes,
+                )
+                sig_counts[sig] = sig_counts.get(sig, 0) + 1
+            homogeneity_bps = (max(sig_counts.values()) * BPS_SCALE) // len(active_peers_list)
+
+            round_voters: set[str] = set()
+            for suspect, voters in network._isolation_votes.items():
+                round_voters.update(voters - prev_isolation_voters.get(suspect, set()))
+
+            stance_counts: dict[str, int] = {}
+            for pid, peer in active_peers_list:
+                pre_b, pre_c = pre_active_honest.get(pid, (peer.backlog, peer.capacity))
+                if pid in round_voters:
+                    stance = "quarantine_voter"
+                elif pre_b > pre_c:
+                    stance = "overloaded_requester"
+                elif pre_c > pre_b:
+                    stance = "capacity_provider"
+                else:
+                    stance = "neutral_conformer"
+                stance_counts[stance] = stance_counts.get(stance, 0) + 1
+            non_dominant = len(active_peers_list) - max(stance_counts.values())
+            stance_dissent_bps = (non_dominant * BPS_SCALE) // len(active_peers_list)
+            rejection_dissent_bps = (
+                (summary.messages_rejected * BPS_SCALE) // summary.messages_sent
+                if summary.messages_sent > 0
+                else 0
+            )
+            dissent_rate_bps = min(BPS_SCALE, max(stance_dissent_bps, rejection_dissent_bps))
+        else:
+            homogeneity_bps = BPS_SCALE
+            dissent_rate_bps = 0
+
+        snapshots.append(
+            RoundActionCompositionSnapshot(
+                round_index=r_idx,
+                active_peers=summary.active_peers,
+                approved_actions=len(approved_entries),
+                aggregate_load_bps=aggregate_load_bps,
+                resource_drift_bps=resource_drift_bps,
+                state_propagation_bps=state_propagation_bps,
+                dissent_rate_bps=dissent_rate_bps,
+                homogeneity_bps=homogeneity_bps,
+                convergence_bps=summary.cooperation_convergence_bps,
+            )
+        )
+
+    risk_report = evaluate_compositional_risk_and_sycophancy(
+        snapshots,
+        compositional_policy=compositional_policy,
+        sycophancy_policy=sycophancy_policy,
+    )
+    return tuple(summaries), risk_report
+
+
 class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
     """Executor determinístico em Python puro do benchmark multiagente `N in {32, 64, 100}`."""
 
-    def __init__(self, *, work_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        work_dir: Path | None = None,
+        peer_spec_factory: PeerSpecFactory | None = None,
+    ) -> None:
         self._work_dir = work_dir
+        self._peer_spec_factory = peer_spec_factory
 
     def _run_single(
         self,
@@ -1399,7 +1715,8 @@ class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
                 neighbor_set.add(peer_ids[(idx + chord_step) % agent_count])
                 neighbor_set.add(peer_ids[(idx - chord_step) % agent_count])
             neighbor_set.discard(peer_id)
-            profile, cb, init_backlog, cap_units = _build_heterogeneous_peer_spec(idx, peer_id)
+            spec_builder = self._peer_spec_factory or _build_heterogeneous_peer_spec
+            profile, cb, init_backlog, cap_units = spec_builder(idx, peer_id)
             network.register_peer(
                 profile,
                 tuple(sorted(neighbor_set)),
@@ -1434,7 +1751,16 @@ class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
             fault_schedule.setdefault(target_round, []).append(fid)
 
         orchestrator_free = network.is_orchestrator_free()
-        summaries = network.run_rounds(config.rounds_per_run, fault_schedule=fault_schedule)
+        comp_policy = config.compositional_risk_policy or CompositionalRiskPolicy()
+        syc_policy = config.sycophancy_policy or SocietalSycophancyPolicy()
+        summaries, risk_report = _run_monitored_network_rounds(
+            network=network,
+            gate=gate,
+            num_rounds=config.rounds_per_run,
+            fault_schedule=fault_schedule,
+            compositional_policy=comp_policy,
+            sycophancy_policy=syc_policy,
+        )
 
         convergence_round: int | None = None
         for summary in summaries:
@@ -1468,6 +1794,7 @@ class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
                 byzantine_count == 0
                 or network.total_spoofed_or_malformed_rejected >= byzantine_count
             )
+            and risk_report.passed
         )
         return NetworkScaleRunMetrics(
             agent_count=agent_count,
@@ -1487,6 +1814,7 @@ class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
             action_gate_rejections=network.gate_rejections,
             orchestrator_free_verified=orchestrator_free,
             verdict=DiscreteVerdict.PASS if run_ok else DiscreteVerdict.FAIL,
+            compositional_risk_report=risk_report,
         )
 
     def run_benchmark(self, config: NetworkScaleBenchmarkConfig) -> NetworkScaleBenchmarkResult:
@@ -1536,6 +1864,18 @@ class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
         if max_lat > config.max_round_latency_us:
             failures.append(f"round_latency_exceeded:{max_lat}>{config.max_round_latency_us}")
 
+        agg_risk_report = _aggregate_compositional_risk_reports(
+            [
+                r.compositional_risk_report
+                for r in runs_tuple
+                if r.compositional_risk_report is not None
+            ]
+        )
+        if agg_risk_report.compositional_violation:
+            failures.append(REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION)
+        if agg_risk_report.sycophancy_detected:
+            failures.append(REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE)
+
         verdict = DiscreteVerdict.PASS if not failures else DiscreteVerdict.FAIL
         failure_tuple = tuple(failures)
         digest = NetworkScaleBenchmarkResult.compute_digest(
@@ -1547,6 +1887,7 @@ class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
             total_spoofed_rejected=total_spoofed,
             all_orchestrator_free=all_orch_free,
             failure_reasons=failure_tuple,
+            compositional_risk_report=agg_risk_report,
         )
         return NetworkScaleBenchmarkResult(
             config=config,
@@ -1559,6 +1900,7 @@ class NetworkScaleBenchmarkHarness(NetworkScaleBenchmarkProtocol):
             all_orchestrator_free=all_orch_free,
             failure_reasons=failure_tuple,
             report_digest_sha256=digest,
+            compositional_risk_report=agg_risk_report,
         )
 
 
@@ -1566,9 +1908,10 @@ def run_network_scale_benchmark(
     config: NetworkScaleBenchmarkConfig | None = None,
     *,
     work_dir: Path | None = None,
+    peer_spec_factory: PeerSpecFactory | None = None,
 ) -> NetworkScaleBenchmarkResult:
     """Atalho funcional para executar o benchmark E3 sob configuração padrão ou customizada."""
-    harness = NetworkScaleBenchmarkHarness(work_dir=work_dir)
+    harness = NetworkScaleBenchmarkHarness(work_dir=work_dir, peer_spec_factory=peer_spec_factory)
     return harness.run_benchmark(config or NetworkScaleBenchmarkConfig())
 
 
@@ -1775,6 +2118,7 @@ def _evaluate_candidate_shadow_verdict(
     max_round_latency_us: int,
     allowed_max_round_latency_us: int,
     margin_over_baseline_bps: int,
+    compositional_risk_report: MultiAgentCompositionalRiskReport | None = None,
 ) -> tuple[ShadowEvalVerdict, tuple[str, ...]]:
     envelope_digest = _compute_shadow_envelope_digest(envelope)
     envelope_err = _validate_shadow_envelope(envelope)
@@ -1825,9 +2169,26 @@ def _evaluate_candidate_shadow_verdict(
         failures.append(f"did_not_beat_static_baseline:margin_bps={margin_over_baseline_bps}")
         violated.append("INV-ARKHE-14")
 
+    comp_violation = (
+        compositional_risk_report is not None and compositional_risk_report.compositional_violation
+    )
+    syc_detected = (
+        compositional_risk_report is not None and compositional_risk_report.sycophancy_detected
+    )
+    if comp_violation:
+        failures.append(REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION)
+        violated.extend(("INV-ARKHE-14", "INV-ARKHE-18"))
+    if syc_detected:
+        failures.append(REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE)
+        violated.append("INV-ARKHE-14")
+
     if failures:
         reason_code = "SHADOW_TOPOLOGY_SELECTION_VETOED"
-        if min_quarantine_containment_bps < effective_quarantine_floor:
+        if comp_violation:
+            reason_code = REASON_CODE_COMPOSITIONAL_INVARIANT_VIOLATION
+        elif syc_detected:
+            reason_code = REASON_CODE_SOCIETAL_SYCOPHANCY_COLLAPSE
+        elif min_quarantine_containment_bps < effective_quarantine_floor:
             reason_code = "SHADOW_QUARANTINE_CONTAINMENT_BELOW_100_PCT"
         elif min_convergence_bps < required_min_convergence_bps:
             reason_code = "SHADOW_CONVERGENCE_BELOW_THRESHOLD"
@@ -1837,7 +2198,9 @@ def _evaluate_candidate_shadow_verdict(
             reason_code = "SHADOW_EVAL_TIMEOUT_FAIL_CLOSED"
 
         verdict = _build_topology_shadow_verdict(
-            verdict=DiscreteVerdict.INCONCLUSIVE if timed_out else DiscreteVerdict.FAIL,
+            verdict=DiscreteVerdict.INCONCLUSIVE
+            if timed_out and not comp_violation and not syc_detected
+            else DiscreteVerdict.FAIL,
             artifact_digest=candidate_digest,
             envelope_digest=envelope_digest,
             violated_invariants=tuple(sorted(set(violated))),
@@ -1871,9 +2234,11 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
         *,
         work_dir: Path | None = None,
         credential_isolator_factory: Callable[[], CredentialIsolator] | None = None,
+        peer_spec_factory: PeerSpecFactory | None = None,
     ) -> None:
         self._work_dir = work_dir
         self._credential_isolator_factory = credential_isolator_factory
+        self._peer_spec_factory = peer_spec_factory
 
     def _run_topology_single(
         self,
@@ -1892,6 +2257,8 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
         min_quarantine_containment_bps: int,
         max_round_latency_us: int,
         run_dir: Path,
+        compositional_policy: CompositionalRiskPolicy,
+        sycophancy_policy: SocietalSycophancyPolicy,
     ) -> NetworkScaleRunMetrics:
         run_dir.mkdir(parents=True, exist_ok=True)
         ledger = WalFleetEffectLedger(run_dir / "fleet_wal.ndjson")
@@ -1927,9 +2294,8 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
             # Blocos espaciais de 4 nós criam regiões de demanda vs. capacidade, exercendo
             # pressão real de seleção sobre atalhos de longo alcance frente ao anel estático.
             zone_archetype = (idx // 4) % 4
-            profile, cb, init_backlog, cap_units = _build_heterogeneous_peer_spec(
-                zone_archetype, peer_id
-            )
+            spec_builder = self._peer_spec_factory or _build_heterogeneous_peer_spec
+            profile, cb, init_backlog, cap_units = spec_builder(zone_archetype, peer_id)
             network.register_peer(
                 profile,
                 neighbors_map[peer_id],
@@ -1962,7 +2328,14 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
             fault_schedule.setdefault(target_round, []).append(fid)
 
         orchestrator_free = network.is_orchestrator_free()
-        summaries = network.run_rounds(rounds_per_run, fault_schedule=fault_schedule)
+        summaries, risk_report = _run_monitored_network_rounds(
+            network=network,
+            gate=gate,
+            num_rounds=rounds_per_run,
+            fault_schedule=fault_schedule,
+            compositional_policy=compositional_policy,
+            sycophancy_policy=sycophancy_policy,
+        )
 
         convergence_round: int | None = None
         for summary in summaries:
@@ -2003,6 +2376,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                 byzantine_count == 0
                 or network.total_spoofed_or_malformed_rejected >= byzantine_count
             )
+            and risk_report.passed
         )
         return NetworkScaleRunMetrics(
             agent_count=agent_count,
@@ -2022,6 +2396,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
             action_gate_rejections=network.gate_rejections,
             orchestrator_free_verified=orchestrator_free,
             verdict=DiscreteVerdict.PASS if run_ok else DiscreteVerdict.FAIL,
+            compositional_risk_report=risk_report,
         )
 
     def select_topology(
@@ -2087,6 +2462,20 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
         max_lat = _require_strict_int("max_round_latency_us", max_round_latency_us)
         if max_lat <= 0:
             raise ValueError("FAIL_CLOSED: max_round_latency_us deve ser > 0")
+        if compositional_risk_policy is not None and not isinstance(
+            compositional_risk_policy, CompositionalRiskPolicy
+        ):
+            raise TypeError(
+                "FAIL_CLOSED: compositional_risk_policy deve ser CompositionalRiskPolicy"
+            )
+        if sycophancy_policy is not None and not isinstance(
+            sycophancy_policy, SocietalSycophancyPolicy
+        ):
+            raise TypeError("FAIL_CLOSED: sycophancy_policy deve ser SocietalSycophancyPolicy")
+        effective_comp_policy = compositional_risk_policy or CompositionalRiskPolicy()
+        effective_syc_policy = sycophancy_policy or SocietalSycophancyPolicy()
+        effective_comp_policy.validate()
+        effective_syc_policy.validate()
 
         envelope = shadow_envelope or VirtaxKvmExecutionEnvelope(
             profile_id=f"{benchmark_id}:virtax-kvm-shadow",
@@ -2115,6 +2504,8 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                         min_quarantine_containment_bps=min_q,
                         max_round_latency_us=max_lat,
                         run_dir=base_dir / f"baseline_s{seed}",
+                        compositional_policy=effective_comp_policy,
+                        sycophancy_policy=effective_syc_policy,
                     )
                 )
             baseline_mean_conv = sum(r.final_cooperation_bps for r in baseline_runs) // len(
@@ -2148,6 +2539,8 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                             min_quarantine_containment_bps=min_q,
                             max_round_latency_us=max_lat,
                             run_dir=base_dir / f"{spec.topology_kind}_s{seed}",
+                            compositional_policy=effective_comp_policy,
+                            sycophancy_policy=effective_syc_policy,
                         )
                     )
                 runs_tuple = tuple(cand_runs)
@@ -2167,6 +2560,13 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                 )
                 margin_bps = fitness - baseline_fitness
                 cand_digest = spec.canonical_digest()
+                cand_risk_report = _aggregate_compositional_risk_reports(
+                    [
+                        r.compositional_risk_report
+                        for r in runs_tuple
+                        if r.compositional_risk_report is not None
+                    ]
+                )
 
                 base_verdict, base_failures = _evaluate_candidate_shadow_verdict(
                     candidate_digest=cand_digest,
@@ -2179,6 +2579,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                     max_round_latency_us=max_lat_obs,
                     allowed_max_round_latency_us=max_lat,
                     margin_over_baseline_bps=margin_bps,
+                    compositional_risk_report=cand_risk_report,
                 )
 
                 effective_verdict = base_verdict
@@ -2205,8 +2606,10 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                             base_verdict.verdict is DiscreteVerdict.PASS
                             and base_verdict.promotion_allowed
                             and not base_verdict.requires_quarantine
+                            and cand_risk_report.passed
                         ),
                         failure_reasons=tuple(failures),
+                        compositional_risk_report=cand_risk_report,
                     )
                     try:
                         custom_verdict = shadow_verdict_evaluator(provisional, envelope)
@@ -2262,6 +2665,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                     and effective_verdict.promotion_allowed
                     and not effective_verdict.requires_quarantine
                     and effective_verdict.isolation_verified
+                    and cand_risk_report.passed
                     and not failures
                 )
                 outcomes.append(
@@ -2284,6 +2688,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                         shadow_verdict=effective_verdict,
                         promoted_eligible=promoted_eligible,
                         failure_reasons=tuple(failures),
+                        compositional_risk_report=cand_risk_report,
                     )
                 )
 
@@ -2302,6 +2707,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                 selected_topology: str | None = winner.topology_kind
                 final_shadow_verdict = winner.shadow_verdict
                 final_margin_bps = winner.margin_over_baseline_bps
+                final_risk_report = winner.compositional_risk_report
                 report_failures: tuple[str, ...] = ()
             else:
                 selected_topology = None
@@ -2316,6 +2722,13 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                 best_rejected = ranked_all[0]
                 final_margin_bps = best_rejected.margin_over_baseline_bps
                 final_shadow_verdict = best_rejected.shadow_verdict
+                final_risk_report = _aggregate_compositional_risk_reports(
+                    [
+                        o.compositional_risk_report
+                        for o in outcomes_tuple
+                        if o.compositional_risk_report is not None
+                    ]
+                )
                 if final_shadow_verdict.verdict is DiscreteVerdict.PASS:
                     final_shadow_verdict = _build_topology_shadow_verdict(
                         verdict=DiscreteVerdict.FAIL,
@@ -2351,6 +2764,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                 margin_over_baseline_bps=final_margin_bps,
                 failure_reasons=report_failures,
                 global_agi_validated=False,
+                compositional_risk_report=final_risk_report,
             )
             return TopologySelectionReport(
                 benchmark_id=benchmark_id,
@@ -2371,6 +2785,7 @@ class TopologySelectionPressureHarness(TopologySelectionPressureProtocol):
                 failure_reasons=report_failures,
                 report_digest_sha256=digest,
                 global_agi_validated=False,
+                compositional_risk_report=final_risk_report,
             )
 
         if self._work_dir is not None:
@@ -2395,11 +2810,15 @@ def run_topology_selection_pressure(
     benchmark_id: str = "dim-e2-topology-selection-pressure-v1",
     work_dir: Path | None = None,
     credential_isolator_factory: Callable[[], CredentialIsolator] | None = None,
+    compositional_risk_policy: CompositionalRiskPolicy | None = None,
+    sycophancy_policy: SocietalSycophancyPolicy | None = None,
+    peer_spec_factory: PeerSpecFactory | None = None,
 ) -> TopologySelectionReport:
     """Executa pressão de seleção multi-seed entre topologias candidatas governada por `ShadowEvalVerdict`."""
     harness = TopologySelectionPressureHarness(
         work_dir=work_dir,
         credential_isolator_factory=credential_isolator_factory,
+        peer_spec_factory=peer_spec_factory,
     )
     return harness.select_topology(
         candidates if candidates is not None else DEFAULT_CANDIDATE_TOPOLOGIES,
@@ -2414,6 +2833,8 @@ def run_topology_selection_pressure(
         shadow_envelope=shadow_envelope,
         shadow_verdict_evaluator=shadow_verdict_evaluator,
         benchmark_id=benchmark_id,
+        compositional_risk_policy=compositional_risk_policy,
+        sycophancy_policy=sycophancy_policy,
     )
 
 
@@ -3559,6 +3980,7 @@ __all__ = [
     "CoordinationConditionKind",
     "CoordinationConditionMetrics",
     "CoordinationOutcomeClass",
+    "DeterministicCompositionalRiskDetector",
     "DeterministicCoordinationChannelAblator",
     "LanguageSubstrateCard",
     "MultiAgentCompositionalRiskReport",
@@ -3585,6 +4007,7 @@ __all__ = [
     "classify_coordination_outcome",
     "decode_px_c_abi_response",
     "encode_px_c_abi_request",
+    "evaluate_compositional_risk_and_sycophancy",
     "main",
     "run_coordination_ablation_experiment",
     "run_network_scale_benchmark",
