@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from arkhe_runtime import self_modification as self_modification_module
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import L3ForensicStore, verify_l3_forensic_chain
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
@@ -869,3 +870,80 @@ def test_self_modification_digests_enforce_utf8_nfc_jcs_and_reject_nfc_collision
             state_digest_before=expected_state_digest,
         )
     assert exc_prop_collision.value.reason == "jcs_nfc_key_collision"
+
+
+def test_consumer_f01_jcs_nfc_nfd_invariance_in_apply_proposal_receipts_and_unsafe_int_rejection() -> (
+    None
+):
+    """Consumidor F0.1: invariância NFC==NFD em canonical_state_digest e recibos de apply_proposal, e rejeição de NaN/Inf/unsafe int."""
+    # 1. Garante ausência permanente dos helpers JSON ad-hoc removidos.
+    assert not hasattr(self_modification_module, "_canonical_json_bytes")
+    assert not hasattr(self_modification_module, "_normalize_for_canonical_json")
+
+    # 2. Invariância NFC == NFD em canonical_state_digest() e equivalência exata com JCS.
+    state_nfc = {"k": unicodedata.normalize("NFC", "ação")}
+    state_nfd = {"k": unicodedata.normalize("NFD", "ação")}
+    assert state_nfc["k"] != state_nfd["k"]
+    expected_digest = hashlib.sha256(
+        SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state_nfc)
+    ).hexdigest()
+    assert canonical_state_digest(state_nfc) == expected_digest
+    assert canonical_state_digest(state_nfd) == expected_digest
+
+    # 3. Invariância NFC == NFD ponta a ponta nos recibos de ControlledSelfModifier.apply_proposal().
+    cycle_nfc = AgenticCognitiveCycle(identity="b4-f01-jcs-node", allow_simulation_fallback=True)
+    cycle_nfd = AgenticCognitiveCycle(identity="b4-f01-jcs-node", allow_simulation_fallback=True)
+    canary_ok = _StaticPostEvaluator(
+        PostModificationEvalResult(
+            passed=True,
+            reason_code="CANARY_OK",
+            metrics_before={"regret": 2.0},
+            metrics_after={"regret": 1.5},
+            degradation_detected=False,
+        )
+    )
+
+    proposal_nfc = cycle_nfc.self_modifier.propose(
+        proposal_id=unicodedata.normalize("NFC", "b4-f01-ação-001"),
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        rationale=unicodedata.normalize("NFC", "Calibração de ação sob F0.1."),
+        metadata={"etiqueta": unicodedata.normalize("NFC", "sessão-ação")},
+    )
+    proposal_nfd = cycle_nfd.self_modifier.propose(
+        proposal_id=unicodedata.normalize("NFD", "b4-f01-ação-001"),
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        rationale=unicodedata.normalize("NFD", "Calibração de ação sob F0.1."),
+        metadata={"etiqueta": unicodedata.normalize("NFD", "sessão-ação")},
+    )
+    assert proposal_nfc.proposal_digest == proposal_nfd.proposal_digest
+
+    outcome_nfc = cycle_nfc.self_modifier.apply_proposal(proposal_nfc, post_evaluator=canary_ok)
+    outcome_nfd = cycle_nfd.self_modifier.apply_proposal(proposal_nfd, post_evaluator=canary_ok)
+    assert outcome_nfc.status == SelfModificationStatus.APPLIED
+    assert outcome_nfd.status == SelfModificationStatus.APPLIED
+    assert outcome_nfc.state_digest_before == outcome_nfd.state_digest_before
+    assert outcome_nfc.state_digest_after == outcome_nfd.state_digest_after
+    assert outcome_nfc.audit_record is not None
+    assert outcome_nfd.audit_record is not None
+    assert outcome_nfc.audit_record.record_digest == outcome_nfd.audit_record.record_digest
+    assert verify_audit_chain(cycle_nfc.self_modifier.audit_records) is True
+    assert verify_audit_chain(cycle_nfd.self_modifier.audit_records) is True
+
+    # 4. Controles negativos fail-closed: NaN, ±Infinity e inteiros fora de [-2^53+1, 2^53-1].
+    max_safe_int = (1 << 53) - 1
+    assert canonical_state_digest({"safe_max": max_safe_int, "safe_min": -max_safe_int}) == (
+        hashlib.sha256(
+            SELF_MODIFICATION_STATE_DOMAIN
+            + jcs_canonical_bytes({"safe_max": max_safe_int, "safe_min": -max_safe_int})
+        ).hexdigest()
+    )
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError) as exc_non_finite:
+            canonical_state_digest({"v": non_finite})
+        assert exc_non_finite.value.reason == "invalid_jcs_non_finite_number"
+    for unsafe_int in (1 << 53, -(1 << 53)):
+        with pytest.raises(ExperimentContractError) as exc_unsafe_int:
+            canonical_state_digest({"v": unsafe_int})
+        assert exc_unsafe_int.value.reason == "invalid_jcs_unsafe_integer"

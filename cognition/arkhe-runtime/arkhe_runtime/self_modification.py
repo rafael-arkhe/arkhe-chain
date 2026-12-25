@@ -233,11 +233,14 @@ DEFAULT_PARAMETER_BOUNDS: Mapping[str, ParameterBound] = MappingProxyType(
 
 
 def canonical_state_digest(state: Mapping[str, Any]) -> str:
-    """Calcula digest SHA-256 determinístico (64 hex minúsculos) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+    """Calcula digest SHA-256 determinístico (64 hex minúsculos) do estado modificável.
 
-    Delega a serialização canônica integralmente a `experiment_contract.jcs_canonical_bytes()`,
-    garantindo invariância NFC/NFD e rejeição fail-closed de `NaN`/`Infinity`, inteiros fora da
-    faixa segura IEEE-754 `[-2^53+1, 2^53-1]`, chaves não-string e colisões de chaves após NFC.
+    Contrato normativo F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785):
+    - Delega a serialização canônica para `arkhe_runtime.experiment_contract.jcs_canonical_bytes()`
+      com domínio explícito `SELF_MODIFICATION_STATE_DOMAIN`;
+    - Garante invariância `NFC == NFD` para strings e chaves Unicode;
+    - Falha fechado (`ExperimentContractError`) para `NaN`/`Infinity`, inteiros fora da faixa
+      segura IEEE-754 `[-2^53+1, 2^53-1]`, chaves não-string e colisões de chave pós-NFC.
     """
     if not isinstance(state, Mapping):
         raise ValueError("state deve ser um mapeamento para cálculo de digest canônico")
