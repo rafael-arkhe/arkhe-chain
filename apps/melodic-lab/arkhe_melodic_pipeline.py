@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -151,6 +152,9 @@ ALLOWED_CALIBRATION_PAIR_KEYS = frozenset(
     {"label", "midi_a", "midi_b", "audio_a", "audio_b", "name_a", "name_b"}
 )
 REQUIRED_CALIBRATION_LABELS = frozenset({"positive", "negative"})
+MAX_DEEZER_RESPONSE_BYTES = 1 * 1024 * 1024
+ALLOWED_DEEZER_HOSTS = frozenset({"api.deezer.com"})
+ISRC_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
 
 log = logging.getLogger("arkhe")
 

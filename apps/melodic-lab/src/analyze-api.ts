@@ -45,6 +45,27 @@ export interface ServerAnalysisJobResponse {
   error?: ServerJobError;
 }
 
+export const CSRF_HEADER_NAME = 'X-Arkhe-CSRF';
+export const CSRF_COOKIE_NAME = 'arkhe_csrf';
+export const CSRF_META_NAME = 'arkhe-csrf-token';
+export const CSRF_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
+export const JOB_ID_PATTERN = /^[a-f0-9]{32}$/;
+
+export interface CsrfGuard {
+  ensureSessionToken(req: express.Request, res: express.Response): string;
+  issueToken(): string;
+  verifyRequest(req: express.Request): boolean;
+}
+
+export function createCsrfGuard(): CsrfGuard {
+  const placeholderToken = '0'.repeat(64);
+  return {
+    ensureSessionToken: () => placeholderToken,
+    issueToken: () => placeholderToken,
+    verifyRequest: () => false,
+  };
+}
+
 export interface AnalyzeApiOptions {
   scriptPath?: string;
   pythonBin?: string;
@@ -53,6 +74,7 @@ export interface AnalyzeApiOptions {
   basicPitchTimeoutMs?: number;
   midiTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  csrfGuard?: CsrfGuard;
 }
 
 interface ParsedMultipartFile {

@@ -5,7 +5,24 @@ import http from 'node:http';
 import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { analyzeApi, validateAudioOrMidiMagicBytes } from '../src/analyze-api.ts';
+import {
+  CSRF_COOKIE_NAME,
+  CSRF_HEADER_NAME,
+  CSRF_TOKEN_PATTERN,
+  JOB_ID_PATTERN,
+  analyzeApi,
+  createCsrfGuard,
+  validateAudioOrMidiMagicBytes,
+} from '../src/analyze-api.ts';
+
+function csrfHeaders(origin: string, token: string, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    Origin: origin,
+    [CSRF_HEADER_NAME]: token,
+    Cookie: `${CSRF_COOKIE_NAME}=${token}`,
+    ...extra,
+  };
+}
 
 const appRoot = resolve(import.meta.dirname, '..');
 const scriptPath = resolve(appRoot, 'arkhe_melodic_pipeline.py');
@@ -114,12 +131,16 @@ test('validateAudioOrMidiMagicBytes validates WAV, MP3, FLAC, OGG, and MIDI head
 
 test('POST /api/analyze/upload runs Python MIDI pipeline, returns verified hashes, and cleans up temp files', async () => {
   const beforeTmp = new Set((await readdir(tmpdir())).filter((d) => d.startsWith('arkhe-upload-')));
+  const csrfGuard = createCsrfGuard();
+  const csrfToken = csrfGuard.issueToken();
+  assert.match(csrfToken, CSRF_TOKEN_PATTERN);
   const app = express();
-  app.use('/api/analyze', analyzeApi({ scriptPath, maxFileBytes: 512 * 1024 }));
+  app.use('/api/analyze', analyzeApi({ scriptPath, maxFileBytes: 512 * 1024, csrfGuard }));
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolveListen) => server.once('listening', resolveListen));
   const { port } = server.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${port}/api/analyze`;
+  const origin = `http://127.0.0.1:${port}`;
+  const baseUrl = `${origin}/api/analyze`;
 
   try {
     const midiA = buildTestMidi([73, 69, 66, 62, 66, 62, 69, 71, 73]);
@@ -134,12 +155,12 @@ test('POST /api/analyze/upload runs Python MIDI pipeline, returns verified hashe
 
     const uploadRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': mp.contentType },
+      headers: csrfHeaders(origin, csrfToken, { 'Content-Type': mp.contentType }),
       body: mp.body,
     });
     assert.equal(uploadRes.status, 202);
     const initial = await uploadRes.json();
-    assert.match(initial.jobId, /^[a-f0-9]{8}$/);
+    assert.match(initial.jobId, JOB_ID_PATTERN);
     assert.equal(initial.inputMode, 'midi');
 
     const finalJob = await pollUntilDone(baseUrl, initial.jobId);
@@ -176,27 +197,124 @@ test('POST /api/analyze/upload runs Python MIDI pipeline, returns verified hashe
   }
 });
 
-test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap, and structured error on missing basic-pitch', async () => {
+test('POST /api/analyze/upload enforces origin, CSRF token, 128-bit jobId, magic bytes, extension, size cap, and structured error on missing basic-pitch', async () => {
+  const csrfGuard = createCsrfGuard();
+  const csrfToken = csrfGuard.issueToken();
   const app = express();
-  app.use('/api/analyze', analyzeApi({ scriptPath, maxFileBytes: 4096 }));
+  app.use('/api/analyze', analyzeApi({ scriptPath, maxFileBytes: 4096, csrfGuard }));
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolveListen) => server.once('listening', resolveListen));
   const { port } = server.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${port}/api/analyze`;
+  const origin = `http://127.0.0.1:${port}`;
+  const baseUrl = `${origin}/api/analyze`;
 
   try {
-    // 1. Foreign origin -> 403
+    // 1. Missing Origin -> 403 FORBIDDEN_ORIGIN
     const validMidi = buildTestMidi([60, 62, 64]);
     const validMp = buildMultipart({}, {
       fileA: { filename: 'a.mid', contentType: 'audio/midi', data: validMidi },
       fileB: { filename: 'b.mid', contentType: 'audio/midi', data: validMidi },
     });
+    const missingOriginRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': validMp.contentType,
+        [CSRF_HEADER_NAME]: csrfToken,
+        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
+      },
+      body: validMp.body,
+    });
+    assert.equal(missingOriginRes.status, 403);
+    assert.equal((await missingOriginRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    // 1b. Foreign origin -> 403 FORBIDDEN_ORIGIN
     const foreignRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': validMp.contentType, Origin: 'https://evil.example' },
+      headers: {
+        'Content-Type': validMp.contentType,
+        Origin: 'https://evil.example',
+        [CSRF_HEADER_NAME]: csrfToken,
+        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
+      },
       body: validMp.body,
     });
     assert.equal(foreignRes.status, 403);
+    assert.equal((await foreignRes.json()).code, 'FORBIDDEN_ORIGIN');
+
+    // 1c. Missing X-Arkhe-CSRF header -> 403 CSRF_TOKEN_INVALID
+    const missingCsrfRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': validMp.contentType,
+        Origin: origin,
+        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
+      },
+      body: validMp.body,
+    });
+    assert.equal(missingCsrfRes.status, 403);
+    assert.equal((await missingCsrfRes.json()).code, 'CSRF_TOKEN_INVALID');
+
+    // 1d. Forged X-Arkhe-CSRF header -> 403 CSRF_TOKEN_INVALID
+    const forgedToken = 'f'.repeat(64);
+    const forgedCsrfRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: csrfHeaders(origin, forgedToken, { 'Content-Type': validMp.contentType }),
+      body: validMp.body,
+    });
+    assert.equal(forgedCsrfRes.status, 403);
+    assert.equal((await forgedCsrfRes.json()).code, 'CSRF_TOKEN_INVALID');
+
+    // 1e. Mismatched CSRF cookie vs header -> 403 CSRF_TOKEN_INVALID
+    const mismatchCsrfRes = await fetch(`${baseUrl}/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': validMp.contentType,
+        Origin: origin,
+        [CSRF_HEADER_NAME]: csrfToken,
+        Cookie: `${CSRF_COOKIE_NAME}=${forgedToken}`,
+      },
+      body: validMp.body,
+    });
+    assert.equal(mismatchCsrfRes.status, 403);
+    assert.equal((await mismatchCsrfRes.json()).code, 'CSRF_TOKEN_INVALID');
+
+    // 1f. Legacy 32-bit (8-hex) jobId rejected on GET and DELETE /jobs/:id
+    const legacyGetRes = await fetch(`${baseUrl}/jobs/deadbeef`);
+    assert.equal(legacyGetRes.status, 400);
+    assert.equal((await legacyGetRes.json()).code, 'INVALID_JOB_ID');
+
+    const legacyDeleteRes = await fetch(`${baseUrl}/jobs/deadbeef`, {
+      method: 'DELETE',
+      headers: csrfHeaders(origin, csrfToken),
+    });
+    assert.equal(legacyDeleteRes.status, 400);
+    assert.equal((await legacyDeleteRes.json()).code, 'INVALID_JOB_ID');
+
+    // 1g. DELETE /jobs/:id rejects missing Origin and missing/forged CSRF token
+    const missingId = 'a'.repeat(32);
+    const delNoOrigin = await fetch(`${baseUrl}/jobs/${missingId}`, {
+      method: 'DELETE',
+      headers: {
+        [CSRF_HEADER_NAME]: csrfToken,
+        Cookie: `${CSRF_COOKIE_NAME}=${csrfToken}`,
+      },
+    });
+    assert.equal(delNoOrigin.status, 403);
+    assert.equal((await delNoOrigin.json()).code, 'FORBIDDEN_ORIGIN');
+
+    const delNoCsrf = await fetch(`${baseUrl}/jobs/${missingId}`, {
+      method: 'DELETE',
+      headers: { Origin: origin },
+    });
+    assert.equal(delNoCsrf.status, 403);
+    assert.equal((await delNoCsrf.json()).code, 'CSRF_TOKEN_INVALID');
+
+    const delValidMissing = await fetch(`${baseUrl}/jobs/${missingId}`, {
+      method: 'DELETE',
+      headers: csrfHeaders(origin, csrfToken),
+    });
+    assert.equal(delValidMissing.status, 404);
+    assert.equal((await delValidMissing.json()).code, 'JOB_NOT_FOUND');
 
     // 2. Unsupported extension -> 415
     const badExtMp = buildMultipart({}, {
@@ -205,7 +323,7 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     });
     const badExtRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': badExtMp.contentType },
+      headers: csrfHeaders(origin, csrfToken, { 'Content-Type': badExtMp.contentType }),
       body: badExtMp.body,
     });
     assert.equal(badExtRes.status, 415);
@@ -218,7 +336,7 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     });
     const badMagicRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': badMagicMp.contentType },
+      headers: csrfHeaders(origin, csrfToken, { 'Content-Type': badMagicMp.contentType }),
       body: badMagicMp.body,
     });
     assert.equal(badMagicRes.status, 415);
@@ -231,7 +349,7 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     });
     const oversizedRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': oversizedMp.contentType },
+      headers: csrfHeaders(origin, csrfToken, { 'Content-Type': oversizedMp.contentType }),
       body: oversizedMp.body,
     });
     assert.equal(oversizedRes.status, 413);
@@ -247,7 +365,7 @@ test('POST /api/analyze/upload enforces origin, magic bytes, extension, size cap
     );
     const wavRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': wavMp.contentType },
+      headers: csrfHeaders(origin, csrfToken, { 'Content-Type': wavMp.contentType }),
       body: wavMp.body,
     });
     assert.equal(wavRes.status, 202);
@@ -291,11 +409,14 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
   const acrPort = (mockAcrServer.address() as { port: number }).port;
   const secretToken = 'SUPER_SECRET_ACR_TOKEN_XYZ_999';
 
+  const csrfGuard = createCsrfGuard();
+  const csrfToken = csrfGuard.issueToken();
   const app = express();
   app.use(
     '/api/analyze',
     analyzeApi({
       scriptPath,
+      csrfGuard,
       env: {
         ACRCLOUD_HOST: `http://127.0.0.1:${acrPort}`,
         ACRCLOUD_TOKEN: secretToken,
@@ -305,7 +426,8 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolveListen) => server.once('listening', resolveListen));
   const { port } = server.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${port}/api/analyze`;
+  const origin = `http://127.0.0.1:${port}`;
+  const baseUrl = `${origin}/api/analyze`;
 
   try {
     // Mixed upload: WAV (Target A -> hits ACRCloud) + MIDI (Target B)
@@ -320,7 +442,7 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
     );
     const uploadRes = await fetch(`${baseUrl}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': mp.contentType },
+      headers: csrfHeaders(origin, csrfToken, { 'Content-Type': mp.contentType }),
       body: mp.body,
     });
     assert.equal(uploadRes.status, 202);
@@ -371,11 +493,14 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
     );
     const redirectAcrPort = (redirectingAcrServer.address() as { port: number }).port;
 
+    const redirectCsrfGuard = createCsrfGuard();
+    const redirectCsrfToken = redirectCsrfGuard.issueToken();
     const redirectApp = express();
     redirectApp.use(
       '/api/analyze',
       analyzeApi({
         scriptPath,
+        csrfGuard: redirectCsrfGuard,
         env: {
           ACRCLOUD_HOST: `http://127.0.0.1:${redirectAcrPort}`,
           ACRCLOUD_TOKEN: secretToken,
@@ -385,7 +510,8 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
     const redirectServer = redirectApp.listen(0, '127.0.0.1');
     await new Promise<void>((resolveListen) => redirectServer.once('listening', resolveListen));
     const redirectApiPort = (redirectServer.address() as { port: number }).port;
-    const redirectBaseUrl = `http://127.0.0.1:${redirectApiPort}/api/analyze`;
+    const redirectOrigin = `http://127.0.0.1:${redirectApiPort}`;
+    const redirectBaseUrl = `${redirectOrigin}/api/analyze`;
 
     try {
       const mpRedirect = buildMultipart(
@@ -397,7 +523,9 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
       );
       const redirectUploadRes = await fetch(`${redirectBaseUrl}/upload`, {
         method: 'POST',
-        headers: { 'Content-Type': mpRedirect.contentType },
+        headers: csrfHeaders(redirectOrigin, redirectCsrfToken, {
+          'Content-Type': mpRedirect.contentType,
+        }),
         body: mpRedirect.body,
       });
       assert.equal(redirectUploadRes.status, 202);

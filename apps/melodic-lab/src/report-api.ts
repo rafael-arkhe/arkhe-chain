@@ -2,9 +2,15 @@ import express from 'express';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { type CsrfGuard } from './analyze-api.ts';
 import { reportPreimage } from './app/services/report-integrity.ts';
 
-export function reportApi(directory: string) {
+export interface ReportApiOptions {
+  csrfGuard?: CsrfGuard;
+}
+
+export function reportApi(directory: string, options: ReportApiOptions = {}) {
+  void options;
   const router = express.Router();
   router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
   router.post('/', async (req, res, next) => {
