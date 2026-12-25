@@ -35,6 +35,18 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import (  # noqa: E402
+    StrictDuplicateKeyError,
+    StrictInvalidRootError,
+    StrictNonFiniteNumberError,
+    StrictParseError,
+    strict_json_load_object,
+)
+
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_RECOVERY_DRILL_SCRIPT = ROOT / "scripts/security_recovery_drill.py"
 SCHEMA_VERSION = "1.0.0"
@@ -65,15 +77,6 @@ V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
-
-
-class _NonFiniteJsonNumberError(ValueError):
-    """Erro fail-closed ao detectar constante numérica não finita (NaN/Infinity) em JSON."""
-
-
-class _DuplicateJsonKeyError(ValueError):
-    """Erro fail-closed ao detectar chave JSON duplicada em qualquer nível de objeto."""
-
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
 TENANT_NON_L5_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3"})
@@ -369,26 +372,6 @@ def compute_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _reject_json_constant(constant: str) -> Any:
-    """Rejeita constantes não finitas (NaN, Infinity, -Infinity) em modo fail-closed."""
-    raise _NonFiniteJsonNumberError(
-        f"Constante numérica não finita proibida em JSON forense: {constant!r}."
-    )
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita chaves JSON duplicadas (literais ou equivalentes em NFC) em qualquer nível."""
-    result: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
-    for key, value in pairs:
-        norm_key = unicodedata.normalize("NFC", key)
-        if key in result or norm_key in seen_nfc:
-            raise _DuplicateJsonKeyError(f"Chave JSON duplicada detectada: {key!r}.")
-        seen_nfc.add(norm_key)
-        result[key] = value
-    return result
-
-
 def _normalize_nfc(value: Any) -> Any:
     """Normaliza recursivamente strings (chaves e valores) em NFC conforme contrato F0.1."""
     if isinstance(value, str):
@@ -402,7 +385,7 @@ def _normalize_nfc(value: Any) -> Any:
         for key, item in value.items():
             norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
             if norm_key in normalized:
-                raise _DuplicateJsonKeyError(
+                raise StrictDuplicateKeyError(
                     f"Chave JSON duplicada após normalização NFC: {norm_key!r}."
                 )
             normalized[norm_key] = _normalize_nfc(item)
@@ -451,23 +434,16 @@ def build_sha256sums_manifest(
 
 
 def parse_strict_json_object(raw_text: str, *, source: str) -> dict[str, Any]:
-    """Analisa JSON estrito em modo fail-closed (rejeita NaN/Infinity, duplicatas e raiz não-objeto)."""
-    loaded = json.loads(
-        raw_text,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_keys,
-    )
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Raiz de '{source}' deve ser um objeto JSON.")
-    return loaded
+    """Wrapper fino compatível delegando para ``strict_io.strict_json_load_object``."""
+    return strict_json_load_object(raw_text, source=source)
 
 
-def _load_json_object(
+def _read_forensic_json_object(
     path: Path, rel_path: str, findings: list[VerificationFinding]
 ) -> dict[str, Any] | None:
     try:
-        return parse_strict_json_object(path.read_text(encoding="utf-8"), source=rel_path)
-    except _NonFiniteJsonNumberError as exc:
+        return strict_json_load_object(path, source=rel_path)
+    except StrictNonFiniteNumberError as exc:
         findings.append(
             VerificationFinding(
                 code=FORENSIC_NON_FINITE_NUMBER_CODE,
@@ -476,7 +452,7 @@ def _load_json_object(
             )
         )
         return None
-    except _DuplicateJsonKeyError as exc:
+    except StrictDuplicateKeyError as exc:
         findings.append(
             VerificationFinding(
                 code=FORENSIC_DUPLICATE_JSON_KEY_CODE,
@@ -485,21 +461,21 @@ def _load_json_object(
             )
         )
         return None
-    except (OSError, json.JSONDecodeError) as exc:
-        findings.append(
-            VerificationFinding(
-                code="INVALID_JSON",
-                path=rel_path,
-                message=f"Falha ao ler JSON válido em '{rel_path}': {exc}",
-            )
-        )
-        return None
-    except ValueError as exc:
+    except StrictInvalidRootError as exc:
         findings.append(
             VerificationFinding(
                 code="INVALID_JSON_ROOT",
                 path=rel_path,
                 message=str(exc),
+            )
+        )
+        return None
+    except (OSError, StrictParseError) as exc:
+        findings.append(
+            VerificationFinding(
+                code="INVALID_JSON",
+                path=rel_path,
+                message=f"Falha ao ler JSON válido em '{rel_path}': {exc}",
             )
         )
         return None
@@ -1098,7 +1074,7 @@ def verify_forensic_bundle(
         )
         return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
 
-    sums_doc = _load_json_object(sums_path, SHA256SUMS_FILENAME, findings)
+    sums_doc = _read_forensic_json_object(sums_path, SHA256SUMS_FILENAME, findings)
     if sums_doc is None:
         return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
 
@@ -1230,7 +1206,7 @@ def verify_forensic_bundle(
     metadata_doc: dict[str, Any] | None = None
     metadata_path = bundle_dir / "incident-metadata.json"
     if metadata_path.is_file():
-        metadata_doc = _load_json_object(metadata_path, "incident-metadata.json", findings)
+        metadata_doc = _read_forensic_json_object(metadata_path, "incident-metadata.json", findings)
         if (
             metadata_doc is not None
             and metadata_doc.get("preserve_evidence_before_termination") is not True
@@ -1251,13 +1227,13 @@ def verify_forensic_bundle(
 
     plan_path = bundle_dir / "quarantine-plan.json"
     if plan_path.is_file():
-        plan_doc = _load_json_object(plan_path, "quarantine-plan.json", findings)
+        plan_doc = _read_forensic_json_object(plan_path, "quarantine-plan.json", findings)
         if plan_doc is not None:
             _verify_quarantine_plan(plan_doc, findings, alert_meta=alert_meta)
 
     timeline_path = bundle_dir / "timeline.json"
     if timeline_path.is_file():
-        timeline_doc = _load_json_object(timeline_path, "timeline.json", findings)
+        timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
             _verify_timeline(timeline_doc, findings, max_mttr_seconds=max_mttr_seconds)
 
@@ -1676,7 +1652,7 @@ def run_security_recovery_drill(
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         if not lines:
             raise RuntimeError("security_recovery_drill.py não produziu relatório JSON.")
-        report = parse_strict_json_object(lines[-1], source=drill_script.name)
+        report = strict_json_load_object(lines[-1], source=drill_script.name)
         for key in ("sqliteBackupRestore", "integrityCheck", "syntheticCredentialReplacement"):
             if report.get(key) != "PASS":
                 raise RuntimeError(
@@ -2262,12 +2238,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.alert_file is not None:
-            raw_alert = parse_strict_json_object(
-                args.alert_file.read_text(encoding="utf-8"),
-                source=str(args.alert_file),
-            )
+            raw_alert = strict_json_load_object(args.alert_file)
         else:
-            raw_alert = parse_strict_json_object(args.alert_json, source="--alert-json")
+            raw_alert = strict_json_load_object(args.alert_json, source="--alert-json")
         summary, verification = execute_incident_response(
             raw_alert,
             mode=args.mode,

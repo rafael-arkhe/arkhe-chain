@@ -1056,6 +1056,55 @@ class SecurityArchitectureTests(unittest.TestCase):
             self.assertIn("STRIDE_FIELD_MISSING", codes)
             self.assertIn("STRIDE_THREAT_FIELD_MISSING", codes)
 
+    def test_stride_auditor_rejects_duplicate_json_keys_and_nan(self) -> None:
+        test_stride_auditor_rejects_duplicate_json_keys_and_nan()
+
+
+def test_stride_auditor_rejects_duplicate_json_keys_and_nan() -> None:
+    """Auditor STRIDE emite STRIDE_SCHEMA_INVALID_JSON para chave duplicada ou NaN no bloco JSON."""
+    with tempfile.TemporaryDirectory(prefix="arkhe-stride-strict-") as tmp:
+        repo = Path(tmp)
+        _build_synthetic_repo(repo)
+        target_doc = repo / stride.REQUIRED_THREAT_MODELS[0]
+        original_text = target_doc.read_text(encoding="utf-8")
+        match = stride.STRIDE_FENCE_RE.search(original_text)
+        assert match is not None
+        original_json = match.group(1)
+
+        # 1. Chave duplicada no bloco JSON stride-threat-model
+        dup_json = original_json.replace(
+            '"surface":',
+            '"surface": "shadowed-surface",\n  "surface":',
+            1,
+        )
+        assert dup_json != original_json
+        target_doc.write_text(
+            original_text[: match.start(1)] + dup_json + original_text[match.end(1) :],
+            encoding="utf-8",
+        )
+        findings_dup = stride.run_stride_audit(repo)
+        codes_dup = {f.code for f in findings_dup}
+        assert "STRIDE_SCHEMA_INVALID_JSON" in codes_dup, (
+            f"Esperado STRIDE_SCHEMA_INVALID_JSON para chave duplicada, obtido: {findings_dup}"
+        )
+
+        # 2. Constante numérica não finita (NaN) no bloco JSON stride-threat-model
+        nan_json = original_json.replace(
+            '"schema_version":',
+            '"cvss_score": NaN,\n  "schema_version":',
+            1,
+        )
+        assert nan_json != original_json
+        target_doc.write_text(
+            original_text[: match.start(1)] + nan_json + original_text[match.end(1) :],
+            encoding="utf-8",
+        )
+        findings_nan = stride.run_stride_audit(repo)
+        codes_nan = {f.code for f in findings_nan}
+        assert "STRIDE_SCHEMA_INVALID_JSON" in codes_nan, (
+            f"Esperado STRIDE_SCHEMA_INVALID_JSON para NaN, obtido: {findings_nan}"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
