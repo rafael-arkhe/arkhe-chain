@@ -3672,6 +3672,48 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
 });
 
+test('test_avaliacoes_roleplay_and_runs_queries_render_query_panel_state_with_retry', () => {
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+
+  // 1. Mantém QueryPanelState raiz consolidado para overview, runs e roleplay
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'app/avaliacoes/page.tsx deve preservar QueryPanelState raiz consolidado via rootQueryState',
+  );
+
+  // 2. Etapa 3: seletor de candidatos (#evaluation-candidate) protegido por QueryPanelState para runs
+  const step3Match = avalSrc.match(
+    /<h2>3\. Comparar em tarefas reservadas<\/h2>[\s\S]*?<\/section>/,
+  );
+  assert.ok(step3Match, 'app/avaliacoes/page.tsx deve conter a seção 3 (Comparar em tarefas reservadas)');
+  const step3Block = step3Match[0];
+  assert.match(
+    step3Block,
+    /<QueryPanelState\b[^>]*isPending=\{runs\.isPending\}[^>]*isError=\{Boolean\(runs\.error\)\}[^>]*error=\{runs\.error\}[^>]*errorMessage="[^"]+"[^>]*onRetry=\{\(\)\s*=>\s*void\s+runs\.refetch\(\)\}[^>]*retryDisabled=\{runs\.isFetching\}>[\s\S]*?id="evaluation-candidate"[\s\S]*?<\/QueryPanelState>/,
+    'Etapa 3 em app/avaliacoes/page.tsx deve envolver #evaluation-candidate com QueryPanelState para runs (isPending, isError, error, errorMessage, onRetry e retryDisabled)',
+  );
+
+  // 3. Seção 5: Roleplay Verificável pré-fila N1 protegido por QueryPanelState para roleplay
+  const roleplaySectionMatch = avalSrc.match(
+    /<section\b[^>]*aria-labelledby="roleplay-n1-heading"[\s\S]*?<\/section>/,
+  );
+  assert.ok(roleplaySectionMatch, 'app/avaliacoes/page.tsx deve conter a seção 5 (Roleplay Verificável pré-fila N1)');
+  const roleplayBlock = roleplaySectionMatch[0];
+  assert.match(
+    roleplayBlock,
+    /<QueryPanelState\b[^>]*isPending=\{roleplay\.isPending\}[^>]*isError=\{Boolean\(roleplay\.error\)\}[^>]*error=\{roleplay\.error\}[^>]*errorMessage="Não foi possível carregar os dados do roleplay pré-fila N1\."[^>]*onRetry=\{\(\)\s*=>\s*void\s+roleplay\.refetch\(\)\}[^>]*retryDisabled=\{roleplay\.isFetching\}>[\s\S]*?id="roleplay-n1-template"[\s\S]*?Nenhum recibo pré-fila N1 emitido\.[\s\S]*?<\/QueryPanelState>/,
+    'Seção 5 em app/avaliacoes/page.tsx deve envolver templates, manifestos e recibos em QueryPanelState para roleplay sem mascarar erro como estado vazio',
+  );
+
+  // 4. Garante que haja ao menos 3 instâncias distintas de QueryPanelState (overview, runs, roleplay)
+  const queryPanelCount = (avalSrc.match(/<QueryPanelState\b/g) || []).length;
+  assert.ok(
+    queryPanelCount >= 3,
+    `app/avaliacoes/page.tsx deve renderizar QueryPanelState dedicado para overview, runs e roleplay (encontrado: ${queryPanelCount})`,
+  );
+});
+
 function collectMarkupSourceFiles(dir) {
   const results = [];
   if (!existsSync(dir)) return results;
@@ -3962,5 +4004,130 @@ test('test_avaliacoes_root_query_panel_state_aggregates_overview_runs_and_rolepl
     avalSrc.includes('onRetry={() => void overview.refetch()}'),
     false,
     'QueryPanelState raiz de /avaliacoes não deve refazer apenas overview.refetch()',
+  );
+});
+
+test('test_login_form_recovers_from_turnstile_script_error_and_resets_totp_on_email_change', () => {
+  const loginFormSrc = readFileSync(join(root, 'app/login/login-form.tsx'), 'utf8');
+
+  // 1. Contrato de tipos e funções puras de transição de estado
+  assert.match(
+    loginFormSrc,
+    /export\s+type\s+LoginTotpResetState\s*=\s*\{[\s\S]*?totpRequired:\s*boolean;[\s\S]*?totpCode:\s*string;/,
+    'app/login/login-form.tsx deve exportar o contrato LoginTotpResetState',
+  );
+  assert.match(
+    loginFormSrc,
+    /export\s+type\s+LoginTurnstileRetryState\s*=\s*\{[\s\S]*?turnstileRetryKey:\s*number;[\s\S]*?turnstileToken:\s*string;[\s\S]*?turnstileScriptError:\s*boolean;[\s\S]*?error:\s*string;/,
+    'app/login/login-form.tsx deve exportar o contrato LoginTurnstileRetryState',
+  );
+
+  const buildUrlMatch = loginFormSrc.match(
+    /export\s+function\s+buildTurnstileScriptUrl\s*\(\s*retryKey:\s*number\s*\)\s*:\s*string\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(
+    buildUrlMatch,
+    'app/login/login-form.tsx deve exportar buildTurnstileScriptUrl(retryKey: number): string',
+  );
+  const nextRetryMatch = loginFormSrc.match(
+    /export\s+function\s+nextTurnstileRetryState\s*\(\s*state:\s*LoginTurnstileRetryState\s*\)\s*:\s*LoginTurnstileRetryState\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(
+    nextRetryMatch,
+    'app/login/login-form.tsx deve exportar nextTurnstileRetryState(state: LoginTurnstileRetryState)',
+  );
+  const resetTotpMatch = loginFormSrc.match(
+    /export\s+function\s+resolveTotpStateOnEmailChange\s*\(\s*state:\s*LoginTotpResetState\s*\)\s*:\s*LoginTotpResetState\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(
+    resetTotpMatch,
+    'app/login/login-form.tsx deve exportar resolveTotpStateOnEmailChange(state: LoginTotpResetState)',
+  );
+
+  // 2. Comportamento executável das transições de estado puras
+  const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  const buildTurnstileScriptUrl = new Function('TURNSTILE_SCRIPT_URL', 'retryKey', buildUrlMatch[1]).bind(
+    null,
+    TURNSTILE_SCRIPT_URL,
+  );
+  const nextTurnstileRetryState = new Function('state', nextRetryMatch[1]);
+  const resolveTotpStateOnEmailChange = new Function('state', resetTotpMatch[1]);
+
+  assert.equal(
+    buildTurnstileScriptUrl(0),
+    TURNSTILE_SCRIPT_URL,
+    'tentativa inicial (retryKey=0) deve usar a URL canônica do Turnstile sem sufixo retry',
+  );
+  assert.equal(
+    buildTurnstileScriptUrl(1),
+    `${TURNSTILE_SCRIPT_URL}&retry=1`,
+    'retentativa (retryKey>0) deve variar a query string para forçar remount/recarregamento do script',
+  );
+  assert.deepEqual(
+    nextTurnstileRetryState({
+      turnstileRetryKey: 0,
+      turnstileToken: 'stale-token',
+      turnstileScriptError: true,
+      error: 'Não foi possível carregar a verificação de segurança Turnstile.',
+    }),
+    {
+      turnstileRetryKey: 1,
+      turnstileToken: '',
+      turnstileScriptError: false,
+      error: '',
+    },
+    'nextTurnstileRetryState deve incrementar turnstileRetryKey e limpar token, turnstileScriptError e error (fail-closed)',
+  );
+
+  assert.deepEqual(
+    resolveTotpStateOnEmailChange({ totpRequired: true, totpCode: '123456' }),
+    { totpRequired: false, totpCode: '' },
+    'alterar e-mail com 2FA ativo deve resetar totpRequired e totpCode',
+  );
+  assert.deepEqual(
+    resolveTotpStateOnEmailChange({ totpRequired: true, totpCode: '' }),
+    { totpRequired: false, totpCode: '' },
+    'alterar e-mail quando apenas totpRequired está ativo deve ocultar o campo 2FA',
+  );
+  const cleanTotp = { totpRequired: false, totpCode: '' };
+  assert.strictEqual(
+    resolveTotpStateOnEmailChange(cleanTotp),
+    cleanTotp,
+    'alterar e-mail sem 2FA pendente deve preservar o estado inalterado',
+  );
+
+  // 3. Integração no consumidor LoginForm: retry inline do Turnstile mantendo bloqueio fail-closed
+  assert.match(
+    loginFormSrc,
+    /const\s+\[\s*turnstileRetryKey\s*,\s*setTurnstileRetryKey\s*\]\s*=\s*useState\(\s*0\s*\)/,
+    'LoginForm deve manter estado turnstileRetryKey para remount controlado do Turnstile',
+  );
+  assert.match(
+    loginFormSrc,
+    /const\s+retryTurnstileLoad\s*=\s*useCallback\(\(\)\s*=>\s*\{[\s\S]*?apiHandle\.remove\(widgetId\)[\s\S]*?turnstileWidgetIdRef\.current\s*=\s*null[\s\S]*?setTurnstileToken\(''\)[\s\S]*?setTurnstileScriptError\(false\)[\s\S]*?setError\(''\)[\s\S]*?setTurnstileRetryKey\(/,
+    'retryTurnstileLoad deve remover widget anterior, limpar turnstileToken/turnstileScriptError/error e incrementar turnstileRetryKey',
+  );
+  assert.match(
+    loginFormSrc,
+    /<Script[\s\S]*?key=\{`turnstile-script-\$\{turnstileRetryKey\}`\}[\s\S]*?id=\{`turnstile-script-\$\{turnstileRetryKey\}`\}[\s\S]*?src=\{buildTurnstileScriptUrl\(turnstileRetryKey\)\}[\s\S]*?onLoad=\{mountTurnstileWidget\}[\s\S]*?onError=\{/,
+    '<Script> do Turnstile deve usar key, id e buildTurnstileScriptUrl(turnstileRetryKey) para remount controlado',
+  );
+  assert.match(
+    loginFormSrc,
+    /<div\s+className="turnstile-block"[^>]*>[\s\S]*?\{turnstileScriptError\s*\?[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?onClick=\{retryTurnstileLoad\}[\s\S]*?>[\s\S]*?Recarregar verificação de segurança[\s\S]*?<\/button>/,
+    '.turnstile-block deve exibir botão inline "Recarregar verificação de segurança" vinculado a retryTurnstileLoad quando turnstileScriptError for true',
+  );
+  assert.ok(
+    loginFormSrc.includes(
+      'disabled={busy || turnstileMisconfigured || turnstileScriptError || (turnstileEnabled && !turnstileToken)}',
+    ),
+    'botão de submit deve permanecer bloqueado (fail-closed) enquanto não houver turnstileToken válido ou houver turnstileScriptError',
+  );
+
+  // 4. Integração no consumidor LoginForm: reset de 2FA (totpRequired e totpCode) ao editar o e-mail
+  assert.match(
+    loginFormSrc,
+    /<input[\s\S]*?name="email"[\s\S]*?onChange=\{[\s\S]*?resolveTotpStateOnEmailChange\([\s\S]*?setTotpRequired\(nextTotp\.totpRequired\)[\s\S]*?setTotpCode\(nextTotp\.totpCode\)/,
+    'input de e-mail deve possuir onChange que reseta totpRequired e totpCode via resolveTotpStateOnEmailChange',
   );
 });

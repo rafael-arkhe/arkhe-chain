@@ -416,9 +416,17 @@ def _index_and_validate_execution_receipts(
 
 
 def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, ...]:
-    """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed."""
+    """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed (F0.1).
+
+    Contrato F0.1: proíbe constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) via
+    `parse_constant=_reject_non_finite_json_constant`, alinhado a
+    `load_patchwork_evidence_manifest_file()`.
+    """
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        parsed = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de recibos de execução '{path}': {exc}",
@@ -434,6 +442,31 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
             reason="invalid_execution_receipt_payload",
         )
     return tuple(ExecutionEvidenceReceipt.from_dict(item) for item in raw_items)
+
+
+EXECUTION_RECEIPT_REQUIRED_TEST_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "E1": (
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_action_gate_veto_blocks_decentralized_negotiation_fail_closed",
+        ),
+        "E3": (
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed",
+        ),
+        "E4": (
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication",
+        ),
+        "H1": (
+            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_bound",
+            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_soak_fails_closed_on_compute_budget_overrun",
+            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume",
+        ),
+    }
+)
 
 
 _EXECUTION_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
@@ -2093,7 +2126,7 @@ class PatchworkScorecardV2:
 
 
 def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
-    """Retorna os recibos executáveis canônicos SHA-256 que respaldam itens de Nível 3 (`C1`, `C3`, `C4`, `D2` e `E2`)."""
+    """Retorna os recibos executáveis canônicos SHA-256 que respaldam itens de Nível 3 (`C1`, `C3`, `C4`, `D2`, `E1`, `E2`, `E3` e `E4`)."""
     c1_receipt = ExecutionEvidenceReceipt(
         suite_command=(
             "pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py "
@@ -2146,6 +2179,13 @@ def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
         failed_tests=(),
         cross_domain=True,
     )
+    e1_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        git_commit="47293bdd1",
+        passed_tests=EXECUTION_RECEIPT_REQUIRED_TEST_IDS["E1"],
+        failed_tests=(),
+        multi_seed=True,
+    )
     e2_receipt = ExecutionEvidenceReceipt(
         suite_command=(
             "pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py "
@@ -2159,7 +2199,31 @@ def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
         failed_tests=(),
         multi_seed=True,
     )
-    return (c1_receipt, c3_receipt, c4_receipt, d2_receipt, e2_receipt)
+    e3_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        git_commit="47293bdd1",
+        passed_tests=EXECUTION_RECEIPT_REQUIRED_TEST_IDS["E3"],
+        failed_tests=(),
+        multi_seed=True,
+        cross_domain=True,
+    )
+    e4_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        git_commit="47293bdd1",
+        passed_tests=EXECUTION_RECEIPT_REQUIRED_TEST_IDS["E4"],
+        failed_tests=(),
+        cross_domain=True,
+    )
+    return (
+        c1_receipt,
+        c3_receipt,
+        c4_receipt,
+        d2_receipt,
+        e1_receipt,
+        e2_receipt,
+        e3_receipt,
+        e4_receipt,
+    )
 
 
 def _bind_evidence_to_level3_receipts(
@@ -2289,8 +2353,38 @@ def build_default_patchwork_scorecard_v2(
     """Constrói o scorecard canônico Patchwork AGI v2.0 com evidências reais A1–H4, recibos SHA-256 de Nível 3, vínculos AACA, C2=0 e global_agi_validated=False."""
     normalized_aaca_bundles = _normalize_aaca_bundles_by_item(aaca_bundles_by_item)
     receipts_by_digest = _index_and_validate_execution_receipts(execution_receipts)
-    c1_receipt, c3_receipt, c4_receipt, d2_receipt, e2_receipt = build_default_execution_receipts()
+    (
+        c1_receipt,
+        c3_receipt,
+        c4_receipt,
+        d2_receipt,
+        _e1_receipt,
+        e2_receipt,
+        _e3_receipt,
+        _e4_receipt,
+    ) = build_default_execution_receipts()
     competence_graph = build_canonical_competence_graph()
+
+    def _build_receipt_promoted_item_assessment(
+        *,
+        item_id: str,
+        evidence_refs: tuple[ExecutableEvidenceRef, ...],
+        notes: str,
+    ) -> PatchworkItemAssessment:
+        bound_level3 = _bind_evidence_to_level3_receipts(evidence_refs, receipts_by_digest)
+        if bound_level3 is not None:
+            return PatchworkItemAssessment(
+                item_id=item_id,
+                level=3,
+                evidence=bound_level3,
+                notes=notes,
+            )
+        return PatchworkItemAssessment(
+            item_id=item_id,
+            level=2,
+            evidence=evidence_refs,
+            notes=notes,
+        )
 
     def _build_aaca_item_assessment(
         *,
@@ -2457,6 +2551,11 @@ def build_default_patchwork_scorecard_v2(
     e3_px_c001_substrate_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
         test_name="test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
+        passed=True,
+    )
+    e3_compositional_sycophancy_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed",
         passed=True,
     )
     e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
@@ -2648,6 +2747,11 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_soak_fails_closed_on_learning_regression_and_wal_corruption",
         passed=True,
     )
+    h_soak_real_executor_resume_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume",
+        passed=True,
+    )
 
     items: dict[str, PatchworkItemAssessment] = {
         item_id: PatchworkItemAssessment(item_id=item_id, level=0)
@@ -2774,11 +2878,10 @@ def build_default_patchwork_scorecard_v2(
         evidence=(d5_blind_pkg_offline_ref, d5_replication_gate_ref),
         notes="BlindReplicationPackage determinístico, CLI hermético de verificação offline e guarda de COI/integridade no ThirdPartyReplicationGate (PR #1575).",
     )
-    items["E1"] = PatchworkItemAssessment(
+    items["E1"] = _build_receipt_promoted_item_assessment(
         item_id="E1",
-        level=2,
-        evidence=(e1_decentralized_coop_ref, e1_gate_veto_ref),
-        notes="Cooperação emergente descentralizada P2P convergente com tolerância a falhas e veto fail-closed do ActionGate.",
+        evidence_refs=(e1_decentralized_coop_ref, e1_gate_veto_ref),
+        notes="Cooperação emergente descentralizada P2P convergente com tolerância a falhas e veto fail-closed do ActionGate, promovida ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
     items["E2"] = PatchworkItemAssessment(
         item_id="E2",
@@ -2786,17 +2889,20 @@ def build_default_patchwork_scorecard_v2(
         evidence=(e2_social_gate_ref, e2_topology_ref),
         notes="Seletor determinístico multi-seed de pressão de seleção entre topologias (ring_chord, small_world, clustered_mesh) sob falhas e nós bizantinos governado fail-closed por ShadowEvalVerdict e quarentena L10, acoplado a social_act sob ActionGate.",
     )
-    items["E3"] = PatchworkItemAssessment(
+    items["E3"] = _build_receipt_promoted_item_assessment(
         item_id="E3",
-        level=2,
-        evidence=(e3_network_scale_ref, e3_d09_c01_ablation_ref, e3_px_c001_substrate_ref),
-        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada, ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B e fronteira C ABI PX-INTEROP-001/PX-C-001 com LanguageSubstrateCard sob ASan/UBSan.",
+        evidence_refs=(
+            e3_network_scale_ref,
+            e3_d09_c01_ablation_ref,
+            e3_px_c001_substrate_ref,
+            e3_compositional_sycophancy_ref,
+        ),
+        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada, ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B, fronteira C ABI PX-INTEROP-001/PX-C-001 sob ASan/UBSan e bloqueio fail-closed de risco composicional/sycophancy societal (PR #2238), promovido ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
-    items["E4"] = PatchworkItemAssessment(
+    items["E4"] = _build_receipt_promoted_item_assessment(
         item_id="E4",
-        level=2,
-        evidence=(e4_heterogeneous_signal_ref, e4_quarantined_peer_ref),
-        notes="Tradução de sinais assimétricos heterogêneos com anti-spoofing fail-closed e bloqueio de pares em quarentena.",
+        evidence_refs=(e4_heterogeneous_signal_ref, e4_quarantined_peer_ref),
+        notes="Tradução de sinais assimétricos heterogêneos com anti-spoofing fail-closed e bloqueio de pares em quarentena, promovida ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
     items["F1"] = PatchworkItemAssessment(
         item_id="F1",
@@ -2852,8 +2958,12 @@ def build_default_patchwork_scorecard_v2(
     items["H1"] = PatchworkItemAssessment(
         item_id="H1",
         level=2,
-        evidence=(h_soak_multi_epoch_ref, h_soak_budget_ref),
-        notes="LongitudinalSoakContract com ExperimentManifest assinado, envelope estrito de compute/tokens e rollback WAL verificável (PR #1574).",
+        evidence=(
+            h_soak_multi_epoch_ref,
+            h_soak_budget_ref,
+            h_soak_real_executor_resume_ref,
+        ),
+        notes="LongitudinalSoakContract com ExperimentManifest assinado, retomada cross-invocation do executor real, envelope estrito de compute/tokens e rollback WAL verificável (PR #1574).",
     )
     items["H2"] = PatchworkItemAssessment(
         item_id="H2",
