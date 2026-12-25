@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path";
 import {
   CSP_REPORT_ACCEPTED_CONTENT_TYPES,
   DEDUP_WINDOW_MS,
+  DEFAULT_TRUSTED_TYPES_POLICIES,
   MAX_CSP_REPORT_BYTES,
   type CanonicalCspViolation,
   type CspReportHandlerOptions,
@@ -177,6 +178,57 @@ export const CSP_TELEMETRY_SCHEMA_SUFFIX =
   "trusted-types-telemetry-7d/v1" as const;
 export const CSP_PURGE_RECEIPT_SCHEMA_SUFFIX =
   "csp-report-purge-receipt/v1" as const;
+export const TRUSTED_TYPES_E2E_SCHEMA_SUFFIX =
+  "trusted-types-e2e/v1" as const;
+export const TRUSTED_TYPES_STATIC_SCAN_SCHEMA_SUFFIX =
+  "trusted-types-static-scan/v1" as const;
+export const TRUSTED_TYPES_PROMOTION_DECISION_SCHEMA_SUFFIX =
+  "trusted-types-promotion-decision/v1" as const;
+export const TRUSTED_TYPES_PROMOTION_SOURCES: readonly TrustedTypesPromotionSource[] =
+  Object.freeze(["static_scan", "e2e_playwright", "csp_report_7d"] as const);
+
+const TRUSTED_TYPES_E2E_CLOSED_KEYS: ReadonlySet<string> = new Set([
+  "schema",
+  "app_scope",
+  "browser",
+  "routes_checked",
+  "hydration_violations",
+  "isolated_worlds",
+  "csp_header_enforced",
+  "policies_named",
+  "allow_duplicates",
+  "trusted_types_eval",
+  "importmap_count",
+]);
+
+const TRUSTED_TYPES_ISOLATED_WORLDS_CLOSED_KEYS: ReadonlySet<string> = new Set([
+  "iframe_about_blank_probed",
+  "inner_html_blocked",
+  "script_text_blocked",
+  "worker_plain_string_blocked",
+  "without_tt",
+]);
+
+const TRUSTED_TYPES_STATIC_SCAN_CLOSED_KEYS: ReadonlySet<string> = new Set([
+  "schema",
+  "app_scope",
+  "passed",
+  "direct_worker_violations",
+  "unsafe_sink_violations",
+  "forbidden_policy_tokens",
+]);
+
+const TRUSTED_TYPES_POLICY_NAME_PATTERN = /^[a-zA-Z0-9#=_/@.%-]+$/;
+const FORBIDDEN_EVIDENCE_TRUSTED_TYPES_TOKENS: ReadonlySet<string> = new Set([
+  "allow-duplicates",
+  "'allow-duplicates'",
+  "trusted-types-eval",
+  "'trusted-types-eval'",
+  "*",
+  "'none'",
+  "none",
+  "default",
+]);
 
 const APP_SCOPE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
@@ -199,6 +251,85 @@ export interface CspTelemetry7dArtifact {
   readonly violations_legitimate: number;
   readonly sources_independent: readonly string[];
   readonly eligible_for_enforce: boolean;
+}
+
+/**
+ * Enum fechado das 3 fontes independentes obrigatórias para promoção de
+ * Trusted Types de Report-Only para Enforce (XSS-Gate G15–G18).
+ */
+export type TrustedTypesPromotionSource =
+  | "static_scan"
+  | "e2e_playwright"
+  | "csp_report_7d";
+
+/**
+ * Evidência fechada de isolamento cross-realm (iframe `about:blank` e `Worker` sem `TrustedScriptURL`).
+ */
+export interface TrustedTypesIsolatedWorldsEvidenceV1 {
+  readonly iframe_about_blank_probed: boolean;
+  readonly inner_html_blocked: boolean;
+  readonly script_text_blocked: boolean;
+  readonly worker_plain_string_blocked: boolean;
+  readonly without_tt: number;
+}
+
+/**
+ * Schema fechado da evidência E2E Playwright Chromium para Trusted Types (`<app>/trusted-types-e2e/v1`).
+ */
+export interface TrustedTypesE2eEvidenceV1 {
+  readonly schema: `${string}/trusted-types-e2e/v1`;
+  readonly app_scope: string;
+  readonly browser: "chromium";
+  readonly routes_checked: readonly string[];
+  readonly hydration_violations: number;
+  readonly isolated_worlds: TrustedTypesIsolatedWorldsEvidenceV1;
+  readonly csp_header_enforced: boolean;
+  readonly policies_named: readonly string[];
+  readonly allow_duplicates: false;
+  readonly trusted_types_eval: false;
+  readonly importmap_count: number;
+}
+
+/**
+ * Schema fechado da evidência de varredura estática (`<app>/trusted-types-static-scan/v1`).
+ */
+export interface TrustedTypesStaticScanEvidenceV1 {
+  readonly schema: `${string}/trusted-types-static-scan/v1`;
+  readonly app_scope: string;
+  readonly passed: boolean;
+  readonly direct_worker_violations: number;
+  readonly unsafe_sink_violations: number;
+  readonly forbidden_policy_tokens: number;
+}
+
+/**
+ * Schema fechado da decisão determinística de promoção 3-fontes para Trusted Types Enforce.
+ */
+export interface TrustedTypesPromotionDecisionV1 {
+  readonly schema: `${string}/trusted-types-promotion-decision/v1`;
+  readonly app_scope: string;
+  readonly eligible_for_enforce: boolean;
+  readonly sources_independent: readonly TrustedTypesPromotionSource[];
+  readonly blocking_reasons: readonly string[];
+}
+
+/**
+ * Entrada para avaliação fail-closed de promoção em 3 fontes independentes.
+ */
+export interface EvaluateTrustedTypesPromotion3SourcesInput {
+  readonly appScope: string;
+  readonly staticScan?: TrustedTypesStaticScanEvidenceV1 | null;
+  readonly e2ePlaywright?: TrustedTypesE2eEvidenceV1 | null;
+  readonly cspReport7d?: CspTelemetry7dArtifact | null;
+  readonly requiredPolicies?: readonly string[];
+}
+
+/**
+ * Resultado da avaliação 3-fontes contendo o objeto fechado e sua serialização canônica JCS (`UTF-8 -> NFC -> RFC 8785`).
+ */
+export interface TrustedTypesPromotionEvaluationResult {
+  readonly decision: TrustedTypesPromotionDecisionV1;
+  readonly canonicalJson: string;
 }
 
 /**
@@ -491,6 +622,394 @@ export function validateCspTelemetry7dArtifact(
       entry.normalize("NFC").trim(),
     ),
     eligible_for_enforce: eligibleForEnforce,
+  };
+}
+
+function assertClosedObjectKeys(
+  obj: Record<string, unknown>,
+  expectedKeys: ReadonlySet<string>,
+  schemaLabel: string,
+): void {
+  const keys = Object.keys(obj);
+  if (keys.length !== expectedKeys.size) {
+    throw new Error(
+      `FAIL_CLOSED: schema fechado ${schemaLabel} violado (chaves recebidas: ${keys.join(", ")}).`,
+    );
+  }
+  for (const key of keys) {
+    if (!expectedKeys.has(key)) {
+      throw new Error(
+        `FAIL_CLOSED: chave não permitida no schema fechado ${schemaLabel}: "${key}".`,
+      );
+    }
+  }
+}
+
+function assertNonNegativeInteger(value: unknown, fieldLabel: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`FAIL_CLOSED: ${fieldLabel} inválido (esperado inteiro >= 0).`);
+  }
+  return value;
+}
+
+/**
+ * Valida em modo fail-closed o schema fechado `TrustedTypesE2eEvidenceV1`,
+ * incluindo vinculação estrita de `app_scope`, `schema`, `browser: "chromium"`,
+ * políticas nomeadas sem tokens proibidos e `isolated_worlds`.
+ */
+export function validateTrustedTypesE2eEvidenceV1(
+  evidence: unknown,
+  expectedAppScope?: string,
+): TrustedTypesE2eEvidenceV1 {
+  if (!isPlainObject(evidence)) {
+    throw new Error(
+      "FAIL_CLOSED: artefato TrustedTypesE2eEvidenceV1 deve ser um objeto JSON plano.",
+    );
+  }
+  assertClosedObjectKeys(
+    evidence,
+    TRUSTED_TYPES_E2E_CLOSED_KEYS,
+    "TrustedTypesE2eEvidenceV1",
+  );
+
+  const appScope = normalizeCspAppScope(evidence["app_scope"]);
+  if (expectedAppScope !== undefined) {
+    const expected = normalizeCspAppScope(expectedAppScope);
+    if (appScope !== expected) {
+      throw new Error(
+        `FAIL_CLOSED: spoofing de app_scope rejeitado em TrustedTypesE2eEvidenceV1 (esperado "${expected}", recebido "${appScope}").`,
+      );
+    }
+  }
+
+  const expectedSchema = `${appScope}/${TRUSTED_TYPES_E2E_SCHEMA_SUFFIX}`;
+  const rawSchema =
+    typeof evidence["schema"] === "string"
+      ? evidence["schema"].normalize("NFC").trim()
+      : "";
+  if (rawSchema !== expectedSchema) {
+    throw new Error(
+      `FAIL_CLOSED: schema inválido em TrustedTypesE2eEvidenceV1 (esperado "${expectedSchema}", recebido "${rawSchema}").`,
+    );
+  }
+
+  if (evidence["browser"] !== "chromium") {
+    throw new Error(
+      `FAIL_CLOSED: browser inválido em TrustedTypesE2eEvidenceV1 (esperado "chromium", recebido "${String(evidence["browser"])}").`,
+    );
+  }
+
+  const routesChecked = evidence["routes_checked"];
+  if (
+    !Array.isArray(routesChecked) ||
+    routesChecked.length === 0 ||
+    !routesChecked.every(
+      (route) => typeof route === "string" && route.trim().length > 0,
+    )
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: routes_checked inválido em TrustedTypesE2eEvidenceV1.",
+    );
+  }
+
+  const hydrationViolations = assertNonNegativeInteger(
+    evidence["hydration_violations"],
+    "hydration_violations",
+  );
+  const importmapCount = assertNonNegativeInteger(
+    evidence["importmap_count"],
+    "importmap_count",
+  );
+
+  if (typeof evidence["csp_header_enforced"] !== "boolean") {
+    throw new Error(
+      "FAIL_CLOSED: csp_header_enforced inválido em TrustedTypesE2eEvidenceV1.",
+    );
+  }
+  if (evidence["allow_duplicates"] !== false) {
+    throw new Error(
+      "FAIL_CLOSED: allow_duplicates deve ser false em TrustedTypesE2eEvidenceV1.",
+    );
+  }
+  if (evidence["trusted_types_eval"] !== false) {
+    throw new Error(
+      "FAIL_CLOSED: trusted_types_eval deve ser false em TrustedTypesE2eEvidenceV1.",
+    );
+  }
+
+  const policiesNamed = evidence["policies_named"];
+  if (
+    !Array.isArray(policiesNamed) ||
+    policiesNamed.length === 0 ||
+    !policiesNamed.every((entry) => typeof entry === "string")
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: policies_named inválido em TrustedTypesE2eEvidenceV1.",
+    );
+  }
+  const normalizedPolicies: string[] = [];
+  for (const rawPolicy of policiesNamed) {
+    const trimmed = rawPolicy.normalize("NFC").trim();
+    if (
+      !trimmed ||
+      FORBIDDEN_EVIDENCE_TRUSTED_TYPES_TOKENS.has(trimmed.toLowerCase()) ||
+      !TRUSTED_TYPES_POLICY_NAME_PATTERN.test(trimmed)
+    ) {
+      throw new Error(
+        `FAIL_CLOSED: política Trusted Types inválida ou proibida em TrustedTypesE2eEvidenceV1: "${rawPolicy}".`,
+      );
+    }
+    normalizedPolicies.push(trimmed);
+  }
+
+  const isolatedWorlds = evidence["isolated_worlds"];
+  if (!isPlainObject(isolatedWorlds)) {
+    throw new Error(
+      "FAIL_CLOSED: isolated_worlds deve ser um objeto JSON plano em TrustedTypesE2eEvidenceV1.",
+    );
+  }
+  assertClosedObjectKeys(
+    isolatedWorlds,
+    TRUSTED_TYPES_ISOLATED_WORLDS_CLOSED_KEYS,
+    "TrustedTypesIsolatedWorldsEvidenceV1",
+  );
+
+  if (
+    typeof isolatedWorlds["iframe_about_blank_probed"] !== "boolean" ||
+    typeof isolatedWorlds["inner_html_blocked"] !== "boolean" ||
+    typeof isolatedWorlds["script_text_blocked"] !== "boolean" ||
+    typeof isolatedWorlds["worker_plain_string_blocked"] !== "boolean"
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: campos booleanos de isolated_worlds inválidos em TrustedTypesE2eEvidenceV1.",
+    );
+  }
+  const withoutTt = assertNonNegativeInteger(
+    isolatedWorlds["without_tt"],
+    "isolated_worlds.without_tt",
+  );
+
+  return {
+    schema: expectedSchema as TrustedTypesE2eEvidenceV1["schema"],
+    app_scope: appScope,
+    browser: "chromium",
+    routes_checked: routesChecked.map((route) => route.normalize("NFC").trim()),
+    hydration_violations: hydrationViolations,
+    isolated_worlds: {
+      iframe_about_blank_probed: isolatedWorlds["iframe_about_blank_probed"],
+      inner_html_blocked: isolatedWorlds["inner_html_blocked"],
+      script_text_blocked: isolatedWorlds["script_text_blocked"],
+      worker_plain_string_blocked:
+        isolatedWorlds["worker_plain_string_blocked"],
+      without_tt: withoutTt,
+    },
+    csp_header_enforced: evidence["csp_header_enforced"],
+    policies_named: normalizedPolicies,
+    allow_duplicates: false,
+    trusted_types_eval: false,
+    importmap_count: importmapCount,
+  };
+}
+
+function validateTrustedTypesStaticScanEvidenceV1(
+  evidence: unknown,
+  expectedAppScope: string,
+): TrustedTypesStaticScanEvidenceV1 {
+  if (!isPlainObject(evidence)) {
+    throw new Error(
+      "FAIL_CLOSED: artefato TrustedTypesStaticScanEvidenceV1 deve ser um objeto JSON plano.",
+    );
+  }
+  assertClosedObjectKeys(
+    evidence,
+    TRUSTED_TYPES_STATIC_SCAN_CLOSED_KEYS,
+    "TrustedTypesStaticScanEvidenceV1",
+  );
+
+  const appScope = normalizeCspAppScope(evidence["app_scope"]);
+  if (appScope !== expectedAppScope) {
+    throw new Error(
+      `FAIL_CLOSED: spoofing de app_scope rejeitado em TrustedTypesStaticScanEvidenceV1 (esperado "${expectedAppScope}", recebido "${appScope}").`,
+    );
+  }
+
+  const expectedSchema = `${appScope}/${TRUSTED_TYPES_STATIC_SCAN_SCHEMA_SUFFIX}`;
+  const rawSchema =
+    typeof evidence["schema"] === "string"
+      ? evidence["schema"].normalize("NFC").trim()
+      : "";
+  if (rawSchema !== expectedSchema) {
+    throw new Error(
+      `FAIL_CLOSED: schema inválido em TrustedTypesStaticScanEvidenceV1 (esperado "${expectedSchema}", recebido "${rawSchema}").`,
+    );
+  }
+
+  if (typeof evidence["passed"] !== "boolean") {
+    throw new Error(
+      "FAIL_CLOSED: passed inválido em TrustedTypesStaticScanEvidenceV1.",
+    );
+  }
+
+  const directWorkerViolations = assertNonNegativeInteger(
+    evidence["direct_worker_violations"],
+    "direct_worker_violations",
+  );
+  const unsafeSinkViolations = assertNonNegativeInteger(
+    evidence["unsafe_sink_violations"],
+    "unsafe_sink_violations",
+  );
+  const forbiddenPolicyTokens = assertNonNegativeInteger(
+    evidence["forbidden_policy_tokens"],
+    "forbidden_policy_tokens",
+  );
+
+  return {
+    schema: expectedSchema as TrustedTypesStaticScanEvidenceV1["schema"],
+    app_scope: appScope,
+    passed: evidence["passed"],
+    direct_worker_violations: directWorkerViolations,
+    unsafe_sink_violations: unsafeSinkViolations,
+    forbidden_policy_tokens: forbiddenPolicyTokens,
+  };
+}
+
+/**
+ * Avalia em modo fail-closed a elegibilidade de promoção para Trusted Types Enforce
+ * exigindo 3 fontes independentes válidas (`static_scan`, `e2e_playwright`, `csp_report_7d`)
+ * e emitindo `TrustedTypesPromotionDecisionV1` em JCS canônico (`UTF-8 -> NFC -> RFC 8785`).
+ */
+export function evaluateTrustedTypesPromotion3Sources(
+  input: EvaluateTrustedTypesPromotion3SourcesInput,
+): TrustedTypesPromotionEvaluationResult {
+  const appScope = normalizeCspAppScope(input.appScope);
+  const requiredPolicies =
+    input.requiredPolicies ?? DEFAULT_TRUSTED_TYPES_POLICIES;
+
+  const verifiedSources: TrustedTypesPromotionSource[] = [];
+  const blockingReasons: string[] = [];
+
+  // Fonte 1: static_scan
+  if (input.staticScan === undefined || input.staticScan === null) {
+    blockingReasons.push("static_scan:missing");
+  } else {
+    try {
+      const scan = validateTrustedTypesStaticScanEvidenceV1(
+        input.staticScan,
+        appScope,
+      );
+      const sourceReasons: string[] = [];
+      if (!scan.passed) {
+        sourceReasons.push("static_scan:failed");
+      }
+      if (scan.direct_worker_violations > 0) {
+        sourceReasons.push("static_scan:direct_worker_violations");
+      }
+      if (scan.unsafe_sink_violations > 0) {
+        sourceReasons.push("static_scan:unsafe_sink_violations");
+      }
+      if (scan.forbidden_policy_tokens > 0) {
+        sourceReasons.push("static_scan:forbidden_policy_tokens");
+      }
+      if (sourceReasons.length === 0) {
+        verifiedSources.push("static_scan");
+      } else {
+        blockingReasons.push(...sourceReasons);
+      }
+    } catch {
+      blockingReasons.push("static_scan:invalid_evidence");
+    }
+  }
+
+  // Fonte 2: e2e_playwright
+  if (input.e2ePlaywright === undefined || input.e2ePlaywright === null) {
+    blockingReasons.push("e2e_playwright:missing");
+  } else {
+    try {
+      const e2e = validateTrustedTypesE2eEvidenceV1(
+        input.e2ePlaywright,
+        appScope,
+      );
+      const sourceReasons: string[] = [];
+      if (e2e.hydration_violations > 0) {
+        sourceReasons.push("e2e_playwright:hydration_violations");
+      }
+      if (e2e.importmap_count > 0) {
+        sourceReasons.push("e2e_playwright:importmap_present");
+      }
+      if (!e2e.csp_header_enforced) {
+        sourceReasons.push("e2e_playwright:csp_header_not_enforced");
+      }
+      if (
+        !e2e.isolated_worlds.iframe_about_blank_probed ||
+        !e2e.isolated_worlds.inner_html_blocked ||
+        !e2e.isolated_worlds.script_text_blocked ||
+        !e2e.isolated_worlds.worker_plain_string_blocked ||
+        e2e.isolated_worlds.without_tt > 0
+      ) {
+        sourceReasons.push("e2e_playwright:isolated_worlds_not_enforced");
+      }
+      const policySet = new Set(e2e.policies_named);
+      for (const reqPolicy of requiredPolicies) {
+        if (!policySet.has(reqPolicy)) {
+          sourceReasons.push("e2e_playwright:missing_required_policy");
+          break;
+        }
+      }
+      if (sourceReasons.length === 0) {
+        verifiedSources.push("e2e_playwright");
+      } else {
+        blockingReasons.push(...sourceReasons);
+      }
+    } catch {
+      blockingReasons.push("e2e_playwright:invalid_evidence");
+    }
+  }
+
+  // Fonte 3: csp_report_7d
+  if (input.cspReport7d === undefined || input.cspReport7d === null) {
+    blockingReasons.push("csp_report_7d:missing");
+  } else {
+    try {
+      const telemetry = validateCspTelemetry7dArtifact(
+        input.cspReport7d,
+        appScope,
+      );
+      const sourceReasons: string[] = [];
+      if (telemetry.window_days < CSP_TELEMETRY_WINDOW_DAYS) {
+        sourceReasons.push("csp_report_7d:window_incomplete");
+      }
+      if (telemetry.violations_legitimate > 0) {
+        sourceReasons.push("csp_report_7d:legitimate_violations");
+      }
+      if (!telemetry.eligible_for_enforce) {
+        sourceReasons.push("csp_report_7d:not_eligible");
+      }
+      if (sourceReasons.length === 0) {
+        verifiedSources.push("csp_report_7d");
+      } else {
+        blockingReasons.push(...sourceReasons);
+      }
+    } catch {
+      blockingReasons.push("csp_report_7d:invalid_evidence");
+    }
+  }
+
+  const eligibleForEnforce =
+    blockingReasons.length === 0 &&
+    verifiedSources.length === TRUSTED_TYPES_PROMOTION_SOURCES.length;
+
+  const decision: TrustedTypesPromotionDecisionV1 = {
+    schema: `${appScope}/${TRUSTED_TYPES_PROMOTION_DECISION_SCHEMA_SUFFIX}`,
+    app_scope: appScope,
+    eligible_for_enforce: eligibleForEnforce,
+    sources_independent: verifiedSources,
+    blocking_reasons: blockingReasons,
+  };
+
+  const canonicalJson = canonicalizeJcs(decision);
+  return {
+    decision: JSON.parse(canonicalJson) as TrustedTypesPromotionDecisionV1,
+    canonicalJson,
   };
 }
 

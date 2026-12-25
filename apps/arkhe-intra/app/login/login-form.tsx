@@ -33,7 +33,37 @@ export type LoginTurnstileProps = TurnstilePublicConfig & {
   readonly nonce?: string;
 };
 
+export type LoginTotpResetState = {
+  readonly totpRequired: boolean;
+  readonly totpCode: string;
+};
+
+export type LoginTurnstileRetryState = {
+  readonly turnstileRetryKey: number;
+  readonly turnstileToken: string;
+  readonly turnstileScriptError: boolean;
+  readonly error: string;
+};
+
 const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+
+export function buildTurnstileScriptUrl(retryKey: number): string {
+  return retryKey > 0 ? `${TURNSTILE_SCRIPT_URL}&retry=${retryKey}` : TURNSTILE_SCRIPT_URL;
+}
+
+export function nextTurnstileRetryState(state: LoginTurnstileRetryState): LoginTurnstileRetryState {
+  return {
+    turnstileRetryKey: state.turnstileRetryKey + 1,
+    turnstileToken: '',
+    turnstileScriptError: false,
+    error: '',
+  };
+}
+
+export function resolveTotpStateOnEmailChange(state: LoginTotpResetState): LoginTotpResetState {
+  if (!state.totpRequired && !state.totpCode) return state;
+  return { totpRequired: false, totpCode: '' };
+}
 
 function resolvePostLoginDestination(
   rawNext: string | null,
@@ -79,6 +109,7 @@ export function LoginForm({
   const [totpCode, setTotpCode] = useState('');
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileScriptError, setTurnstileScriptError] = useState(false);
+  const [turnstileRetryKey, setTurnstileRetryKey] = useState(0);
   const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
   const turnstileWidgetIdRef = useRef<string | null>(null);
 
@@ -122,7 +153,7 @@ export function LoginForm({
       }
       turnstileWidgetIdRef.current = null;
     };
-  }, [mountTurnstileWidget, turnstileEnabled, turnstileMisconfigured]);
+  }, [mountTurnstileWidget, turnstileEnabled, turnstileMisconfigured, turnstileRetryKey]);
 
   const resetTurnstileWidget = useCallback(() => {
     setTurnstileToken('');
@@ -132,11 +163,33 @@ export function LoginForm({
       apiHandle.reset(widgetId);
     }
   }, []);
+
+  const retryTurnstileLoad = useCallback(() => {
+    const widgetId = turnstileWidgetIdRef.current;
+    const apiHandle = (window as WindowWithTurnstile).turnstile;
+    if (widgetId !== null && apiHandle && typeof apiHandle.remove === 'function') {
+      apiHandle.remove(widgetId);
+    }
+    turnstileWidgetIdRef.current = null;
+    setTurnstileToken('');
+    setTurnstileScriptError(false);
+    setError('');
+    setTurnstileRetryKey(current =>
+      nextTurnstileRetryState({
+        turnstileRetryKey: current,
+        turnstileToken: '',
+        turnstileScriptError: false,
+        error: '',
+      }).turnstileRetryKey,
+    );
+  }, []);
   return (
     <PublicMain className="login-layout">
       {turnstileEnabled && !turnstileMisconfigured ? (
         <Script
-          src={TURNSTILE_SCRIPT_URL}
+          key={`turnstile-script-${turnstileRetryKey}`}
+          id={`turnstile-script-${turnstileRetryKey}`}
+          src={buildTurnstileScriptUrl(turnstileRetryKey)}
           strategy="afterInteractive"
           nonce={turnstile?.nonce}
           onLoad={mountTurnstileWidget}
@@ -231,8 +284,11 @@ export function LoginForm({
               placeholder="author@arkhe.local"
               maxLength={254}
               onChange={() => {
-                if (totpRequired) setTotpRequired(false);
-                if (totpCode) setTotpCode('');
+                if (totpRequired || totpCode) {
+                  const nextTotp = resolveTotpStateOnEmailChange({ totpRequired, totpCode });
+                  setTotpRequired(nextTotp.totpRequired);
+                  setTotpCode(nextTotp.totpCode);
+                }
               }}
             />
           </label>
@@ -273,24 +329,36 @@ export function LoginForm({
                 <Notice error>
                   Verificação de segurança Turnstile obrigatória, mas a chave pública não está configurada.
                 </Notice>
-              ) : turnstileScriptError ? (
-                <Notice error>
-                  <span>Não foi possível carregar a verificação de segurança Turnstile.</span>{' '}
-                  <button
-                    type="button"
-                    className="button secondary"
-                    onClick={() => window.location.reload()}
-                  >
-                    Recarregar página
-                  </button>
-                </Notice>
               ) : (
-                <div
-                  ref={turnstileContainerRef}
-                  className="turnstile-widget"
-                  role="group"
-                  aria-label="Verificação de segurança Turnstile"
-                />
+                <>
+                  <div
+                    ref={turnstileContainerRef}
+                    className="turnstile-widget"
+                    role="group"
+                    aria-label="Verificação de segurança Turnstile"
+                  />
+                  {turnstileScriptError ? (
+                    <Notice error>
+                      <span>Não foi possível carregar a verificação de segurança Turnstile.</span>{' '}
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={retryTurnstileLoad}
+                      >
+                        Recarregar verificação de segurança
+                      </button>{' '}
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() => window.location.reload()}
+                      >
+                        Recarregar página
+                      </button>
+                    </Notice>
+                  ) : null}
+                </>
               )}
             </div>
           ) : null}

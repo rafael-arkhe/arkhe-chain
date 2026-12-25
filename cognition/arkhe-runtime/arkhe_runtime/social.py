@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import math
 import random
 import time
@@ -20,6 +19,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 
 INTENTS = ("COOPERATE", "CONTEND", "DISTRESS")
 TOPOLOGY_ACTIONS = ("OFFER_CAPACITY", "ISOLATE_PEER")
@@ -31,6 +32,9 @@ DECENTRALIZED_SOCIAL_ACTIONS = (
     "TRANSLATE_HETEROGENEOUS_SIGNAL",
 )
 HETEROGENEOUS_SCHEMA_VERSION = "arkhe.social.heterogeneous.v1"
+SOCIAL_DIGEST_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
+HETEROGENEOUS_PROFILE_DOMAIN = b"ARKHE:SOCIAL:HETEROGENEOUS_PROFILE:v1\x00"
+ASYMMETRIC_ENVELOPE_DOMAIN = b"ARKHE:SOCIAL:ASYMMETRIC_ENVELOPE:v1\x00"
 DEFAULT_MAX_PAYLOAD_BYTES = 512
 DEFAULT_LOCAL_QUORUM_BPS = 5_000
 BPS_SCALE = 10_000
@@ -325,8 +329,12 @@ class EmergentSignalCodebook:
         self.last_receipt_hash: str | None = last_receipt_hash
 
     def canonical_hash(self) -> str:
-        """Retorna o hash SHA-256 canônico e determinístico do estado atual do codebook."""
-        canonical = json.dumps(
+        """Retorna o hash SHA-256 canônico do estado atual do codebook sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed).
+
+        Rejeita fail-closed valores não finitos (`NaN`/`Inf`), colisões de chaves após
+        normalização Unicode NFC e tipos não suportados pela RFC 8785.
+        """
+        return sha256_jcs_canonical(
             {
                 "budget": self.budget.to_dict(),
                 "revision": int(self.revision),
@@ -334,11 +342,8 @@ class EmergentSignalCodebook:
                     sym: {act: int(w) for act, w in sorted(actions.items())}
                     for sym, actions in sorted(self.weights_bps.items())
                 },
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return hashlib.sha256(canonical).hexdigest()
+            }
+        )
 
     def symbol_bit_length(self, symbol: str) -> int:
         """Retorna o comprimento em bits do símbolo segundo representação binária ou índice discreto."""
@@ -491,8 +496,12 @@ def compute_signal_proposal_digest(
     delta_bps: int,
     own_anchor: str,
 ) -> str:
-    """Calcula digest SHA-256 canônico e determinístico da proposta de sinalização emergente."""
-    canonical = json.dumps(
+    """Calcula digest SHA-256 canônico da proposta de sinalização emergente sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed).
+
+    Rejeita fail-closed valores não finitos (`NaN`/`Inf`), colisões de chaves NFC
+    e tipos não JSON antes do cálculo de digest.
+    """
+    return sha256_jcs_canonical(
         {
             "action": action,
             "symbol": symbol,
@@ -502,11 +511,8 @@ def compute_signal_proposal_digest(
             "codebook_hash_after": codebook_hash_after,
             "delta_bps": int(delta_bps),
             "own_anchor": own_anchor,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+        }
+    )
 
 
 def compute_topology_proposal_digest(
@@ -516,18 +522,19 @@ def compute_topology_proposal_digest(
     proposed_edges: tuple[PeerTopologyEdge, ...],
     own_anchor: str,
 ) -> str:
-    """Calcula digest SHA-256 canônico e determinístico da proposta de topologia."""
-    canonical = json.dumps(
+    """Calcula digest SHA-256 canônico da proposta de topologia sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed).
+
+    Rejeita fail-closed valores não finitos (`NaN`/`Inf`), colisões de chaves NFC
+    e tipos não JSON nas arestas propostas.
+    """
+    return sha256_jcs_canonical(
         {
             "action": action,
             "own_anchor": own_anchor,
             "target_peers": list(target_peers),
             "proposed_edges": [edge.to_dict() for edge in proposed_edges],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+        }
+    )
 
 
 def _normalize_action_gate_payload(raw_result: Any) -> Mapping[str, Any] | None:
@@ -1585,6 +1592,7 @@ class HeterogeneousAgentProfile:
         return action in self.supported_actions
 
     def canonical_digest(self) -> str:
+        """Calcula digest SHA-256 de domínio (`HETEROGENEOUS_PROFILE_DOMAIN`) sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
         payload = {
             "agent_id": self.agent_id,
             "max_payload_bytes": self.max_payload_bytes,
@@ -1594,8 +1602,8 @@ class HeterogeneousAgentProfile:
             "signal_budget": self.signal_budget.to_dict(),
             "supported_actions": list(self.supported_actions),
         }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(b"ARKHE:SOCIAL:HETEROGENEOUS_PROFILE:v1\x00" + raw).hexdigest()
+        raw = jcs_canonical_bytes(payload)
+        return hashlib.sha256(HETEROGENEOUS_PROFILE_DOMAIN + raw).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1626,8 +1634,8 @@ class AsymmetricSignalEnvelope:
     round_index: int = 0
 
     def canonical_payload_bytes(self) -> int:
-        raw = json.dumps(self.payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return len(raw)
+        """Retorna o comprimento em bytes canônicos do payload sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
+        return len(jcs_canonical_bytes(self.payload))
 
     @staticmethod
     def compute_auth_digest(
@@ -1643,6 +1651,7 @@ class AsymmetricSignalEnvelope:
         payload: Mapping[str, Any],
         round_index: int,
     ) -> str:
+        """Calcula digest SHA-256 de domínio (`ASYMMETRIC_ENVELOPE_DOMAIN`) sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
         body = {
             "declared_intent": declared_intent,
             "envelope_id": envelope_id,
@@ -1655,8 +1664,8 @@ class AsymmetricSignalEnvelope:
             "symbol": symbol,
             "trusted_sender_digest": trusted_sender_digest,
         }
-        raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(b"ARKHE:SOCIAL:ASYMMETRIC_ENVELOPE:v1\x00" + raw).hexdigest()
+        raw = jcs_canonical_bytes(body)
+        return hashlib.sha256(ASYMMETRIC_ENVELOPE_DOMAIN + raw).hexdigest()
 
     @classmethod
     def create_signed(
@@ -1805,7 +1814,13 @@ class DecentralizedRoundSummary:
 
 @runtime_checkable
 class DecentralizedCooperationProtocol(Protocol):
-    """Protocolo público de cooperação emergente descentralizada sem orquestrador central (E1)."""
+    """Protocolo público de cooperação emergente descentralizada sem orquestrador central (E1).
+
+    Contrato F0.1 fail-closed (`SOCIAL_DIGEST_CANONICALIZATION`): todos os digests de
+    codebook, proposta, perfil heterogêneo, envelope assimétrico e evidência de quórum
+    local serializam payloads sob `UTF-8->NFC->JCS-RFC8785`, rejeitando valores não
+    finitos (`NaN`/`Inf`), colisões de chaves NFC e tipos não suportados.
+    """
 
     def register_peer(
         self,
@@ -2279,18 +2294,14 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
             if iso_ok:
                 suspect.quarantined = True
                 if self.quarantine_controller is not None:
-                    evidence_digest = hashlib.sha256(
-                        json.dumps(
-                            {
-                                "quorum_bps": quorum_bps,
-                                "round_index": round_int,
-                                "suspect_id": suspect_id,
-                                "voters": sorted(voters),
-                            },
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ).encode("utf-8")
-                    ).hexdigest()
+                    evidence_digest = sha256_jcs_canonical(
+                        {
+                            "quorum_bps": quorum_bps,
+                            "round_index": round_int,
+                            "suspect_id": suspect_id,
+                            "voters": sorted(voters),
+                        }
+                    )
                     self.quarantine_controller.quarantine_social_peer(
                         peer_id=suspect_id,
                         reason=f"local_quorum_isolation:round={round_int}:quorum_bps={quorum_bps}",

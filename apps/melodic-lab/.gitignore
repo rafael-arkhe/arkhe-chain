@@ -38,6 +38,7 @@ yarn-error.log
 /connect.lock
 /coverage
 /.data/
+/test-results/
 /libpeerconnection.log
 testem.log
 /typings

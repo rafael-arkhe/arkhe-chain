@@ -16,6 +16,7 @@
     "serve:ssr:app": "node dist/app/server/server.mjs",
     "pretest:api": "node ../../scripts/ensure_workspace_deps.mjs @arkhe/preflight-ui",
     "test:api": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:e2e:tt": "node --test e2e/trusted-types.spec.mjs",
     "check:offline-policy": "arkhe-offline-policy-check --root . --csp-source none"
   },
   "private": true,
