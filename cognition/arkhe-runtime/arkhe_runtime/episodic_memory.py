@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - plataformas sem fcntl
     fcntl = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
+    from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
     from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 from arkhe_runtime.experiment_contract import (
@@ -148,6 +149,17 @@ class PersistenceContinuityError(EpisodicMemoryVerificationError):
     """Falha fechada para invariantes `SS-I9..SS-I16`, mitigações `TM-09..TM-15` e `OD-23`."""
 
 
+class AsmStateError(ValueError):
+    """Falha fechada em transições de working memory ASM (NaN, deleção destrutiva ou contrato inválido)."""
+
+
+class SelfReferenceContinuityError(PersistenceContinuityError, AsmStateError):
+    """Falha fechada para violações de `SelfReferenceEnvelope`, ciclos ou profundidade > `MAX_STATE_DEPTH`."""
+
+
+WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION = "arkhe.asm.working-memory-snapshot.v1"
+
+
 RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
 CrashSimulationStage = Literal[
     "after_wal_before_anchor",
@@ -173,6 +185,7 @@ class SnapshotAnchor:
     prev_anchor_hash: str
     anchor_hash: str
     created_at_unix: int
+    self_reference: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +204,7 @@ class ContinuityReplayToken:
     issued_at_unix: int
     expires_at_unix: int
     token_mac: str
+    self_reference: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2400,13 +2414,21 @@ class EpisodicMemoryWormGraphAdapter:
 
     @staticmethod
     def _compute_anchor_hash(anchor_fields: Mapping[str, Any]) -> str:
-        canonical_fields = {k: v for k, v in anchor_fields.items() if k != "anchor_hash"}
+        canonical_fields = {
+            k: v
+            for k, v in anchor_fields.items()
+            if k != "anchor_hash" and not (k == "self_reference" and v is None)
+        }
         return "0x" + _canonical_sha256(canonical_fields)
 
     def _compute_replay_token_mac(self, token_fields: Mapping[str, Any]) -> str:
         try:
             canonical = jcs_canonical_bytes(
-                {k: v for k, v in token_fields.items() if k != "token_mac"}
+                {
+                    k: v
+                    for k, v in token_fields.items()
+                    if k != "token_mac" and not (k == "self_reference" and v is None)
+                }
             )
         except ExperimentContractError as exc:
             raise PersistenceContinuityError(f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}") from exc
@@ -3130,10 +3152,6 @@ class EpisodicMemoryWormGraphAdapter:
 # =============================================================================
 
 
-class AsmStateError(ValueError):
-    """Falha fechada em transições de working memory ASM (NaN, deleção destrutiva ou contrato inválido)."""
-
-
 class AsmLifecycleState(str, Enum):
     """Estados explícitos do ciclo de vida de um slot de working memory ASM (`ASM-G1`)."""
 
@@ -3306,6 +3324,59 @@ class AsmPolicyProtocol(Protocol):
 
     def candidate_acts(self) -> tuple[AsmCandidateAct, ...]:
         """Retorna o log append-only de `Candidate Act`s emitidos pelo controlador."""
+        ...
+
+
+@dataclass(frozen=True)
+class WorkingMemorySnapshot:
+    """Contrato imutável de snapshot/handoff cross-instância da working memory ASM.
+
+    Vincula o estado serializado dos slots/atos ao contrato `SelfReferenceEnvelope`
+    de `arkhe_runtime.metacognition`, permitindo validação fail-closed contra
+    profundidade excessiva (`> MAX_STATE_DEPTH`), ciclos e envelopes corrompidos.
+    """
+
+    instance_id: str
+    snapshot_digest: str
+    max_active_slots: int
+    uncertainty_retention_threshold: float
+    backprop_decay: float
+    act_seq: int
+    cycle_seq: int
+    insertion_order: tuple[str, ...]
+    slots: tuple[dict[str, Any], ...]
+    candidate_acts: tuple[dict[str, Any], ...]
+    self_reference: SelfReferenceEnvelope
+    metadata: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION
+
+
+@runtime_checkable
+class CrossInstanceContinuityProtocol(Protocol):
+    """Protocolo de persistência e handoff cross-instância sob `SelfReferenceEnvelope`."""
+
+    def export_snapshot(
+        self,
+        *,
+        instance_id: str,
+        self_reference: SelfReferenceEnvelope | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`."""
+        ...
+
+    def restore_snapshot(
+        self,
+        snapshot: WorkingMemorySnapshot | Mapping[str, Any],
+        *,
+        target_instance_id: str,
+        expected_lineage_prefix: Sequence[str] = (),
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
         ...
 
 
