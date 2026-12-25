@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 mod serializer;
@@ -417,7 +417,133 @@ pub fn canonicalize(value: &CborValue) -> Result<Vec<u8>, Error> {
 pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(
     slice: &[u8],
 ) -> Result<T, CanonicalError> {
+    let mut duplicate_key: Option<String> = None;
+    let mut deserializer = serde_json::Deserializer::from_slice(slice);
+
+    let scan_result = serde::de::DeserializeSeed::deserialize(
+        StrictJsonKeyChecker {
+            duplicate_key: &mut duplicate_key,
+        },
+        &mut deserializer,
+    );
+
+    if let Some(key) = duplicate_key {
+        return Err(CanonicalError::DuplicateJsonKey(key));
+    }
+    scan_result.map_err(|err| CanonicalError::InvalidJson(err.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|err| CanonicalError::InvalidJson(err.to_string()))?;
+
     serde_json::from_slice(slice).map_err(|err| CanonicalError::InvalidJson(err.to_string()))
+}
+
+struct StrictJsonKeyChecker<'a> {
+    duplicate_key: &'a mut Option<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonKeyChecker<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _value: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _value: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _value: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _value: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(StrictJsonKeyChecker {
+                duplicate_key: self.duplicate_key,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                *self.duplicate_key = Some(key);
+                return Err(serde::de::Error::custom("chave JSON duplicada"));
+            }
+            map.next_value_seed(StrictJsonKeyChecker {
+                duplicate_key: self.duplicate_key,
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -520,5 +646,53 @@ mod tests {
         assert_eq!(val, CborValue::Negative(-42));
         let bytes = to_vec(&-42i64).unwrap();
         assert_eq!(decode(&bytes).unwrap(), CborValue::Negative(-42));
+    }
+
+    #[test]
+    fn strict_json_accepts_valid_and_sibling_keys() {
+        let input = br#"{"left":{"k":1},"right":{"k":2},"items":[{"id":1},{"id":2}]}"#;
+        let parsed: serde_json::Value = from_strict_json_slice(input).expect("JSON válido");
+        assert_eq!(parsed["left"]["k"], 1);
+        assert_eq!(parsed["right"]["k"], 2);
+        assert_eq!(parsed["items"][1]["id"], 2);
+    }
+
+    #[test]
+    fn strict_json_rejects_duplicate_keys_recursively_and_unicode_escapes() {
+        let top_dup = br#"{"a":1,"a":2}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(top_dup),
+            Err(CanonicalError::DuplicateJsonKey("a".to_string()))
+        );
+
+        let nested_dup = br#"{"outer":{"inner":1,"inner":2}}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(nested_dup),
+            Err(CanonicalError::DuplicateJsonKey("inner".to_string()))
+        );
+
+        let array_dup = br#"{"items":[{"x":1},{"y":2,"y":3}]}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(array_dup),
+            Err(CanonicalError::DuplicateJsonKey("y".to_string()))
+        );
+
+        let escaped_dup = br#"{"a":1,"\u0061":2}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(escaped_dup),
+            Err(CanonicalError::DuplicateJsonKey("a".to_string()))
+        );
+
+        let trailing = br#"{"a":1} {"b":2}"#;
+        assert!(matches!(
+            from_strict_json_slice::<serde_json::Value>(trailing),
+            Err(CanonicalError::InvalidJson(_))
+        ));
+
+        let malformed = br#"{"a": "#;
+        assert!(matches!(
+            from_strict_json_slice::<serde_json::Value>(malformed),
+            Err(CanonicalError::InvalidJson(_))
+        ));
     }
 }

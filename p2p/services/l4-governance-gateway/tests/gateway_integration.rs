@@ -2018,3 +2018,220 @@ async fn test_slh_dsa_verification_offload_preserves_readyz_and_rejects_oversize
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
 }
+
+#[tokio::test]
+async fn test_unauthenticated_malformed_request_returns_401_before_json_parse() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let store_path = temp_store_path("unauth_malformed_401").with_extension("sqlite");
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-unauth-401"),
+            policy,
+            &store_path,
+        )
+        .unwrap(),
+    );
+    let app = build_router(HttpGatewayState::new(
+        Arc::clone(&service),
+        "strict-auth-token".to_string(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Rotas públicas continuam acessíveis sem token Bearer.
+    for public_path in ["/healthz", "/readyz"] {
+        let (status, body) = send_raw_http_get(addr, public_path).await;
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "rota pública {public_path} deve responder 200 OK sem autenticação: {body}"
+        );
+    }
+
+    // Todas as rotas autenticadas devem retornar 401 ANTES de ler/parsear JSON malformado.
+    for path in [
+        "/v2/rsi/ingest",
+        "/v3/rsi/ingest",
+        "/v2/governance/slh-dsa/contingency",
+    ] {
+        // 1. Sem cabeçalho Authorization e JSON truncado/malformado -> 401 (nunca 400/422).
+        let (status, body) = send_raw_http_post(addr, path, None, "{malformed-json").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED.as_u16(),
+            "POST {path} sem Bearer com JSON malformado deve retornar 401 antes do parse: {body}"
+        );
+
+        // 2. Token Bearer inválido com chaves duplicadas e JSON malformado -> 401.
+        let (status, body) =
+            send_raw_http_post(addr, path, Some("wrong-token"), r#"{"a":1,"a":2"#).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED.as_u16(),
+            "POST {path} com Bearer inválido deve retornar 401 antes do parse: {body}"
+        );
+
+        // 3. Sem Authorization e sem Content-Type: application/json -> 401 (nunca 415).
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let raw_body = "not-json-at-all";
+        let raw_req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_body}",
+            raw_body.len()
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = String::new();
+        stream.read_to_string(&mut raw_resp).await.unwrap();
+        let status: u16 = raw_resp
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED.as_u16(),
+            "POST {path} sem Authorization e sem Content-Type deve retornar 401: {raw_resp}"
+        );
+    }
+
+    assert_eq!(service.verified_event_count(), 0);
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
+
+#[tokio::test]
+async fn test_authenticated_duplicate_json_keys_rejected_fail_closed() {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("dup_json_keys").with_extension("sqlite");
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-dup-json"),
+            policy,
+            &store_path,
+        )
+        .unwrap(),
+    );
+    let token = "strict-json-token";
+    let app = build_router(HttpGatewayState::new(
+        Arc::clone(&service),
+        token.to_string(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let valid_req = IngestRsiRequest {
+        bundle: load_fixture(),
+        proposer_id: "trainer-dup".into(),
+        description: "duplicate key test".into(),
+        new_weights_cid: "bafk2-blake3-dup".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    };
+    let valid_json = serde_json::to_string(&valid_req).unwrap();
+
+    // 1. Chave duplicada no nível superior (proposer_id) em /v2/rsi/ingest e /v3/rsi/ingest -> 400.
+    let top_dup_json = valid_json.replacen(
+        r#""proposer_id":"trainer-dup""#,
+        r#""proposer_id":"trainer-dup","proposer_id":"attacker-override""#,
+        1,
+    );
+    for path in ["/v2/rsi/ingest", "/v3/rsi/ingest"] {
+        let (status, body) = send_raw_http_post(addr, path, Some(token), &top_dup_json).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST.as_u16(),
+            "POST {path} com chave duplicada no topo deve retornar 400 fail-closed: {body}"
+        );
+        assert!(
+            body.contains("duplicada") && body.contains("proposer_id"),
+            "resposta de erro deve indicar chave duplicada em {path}: {body}"
+        );
+    }
+
+    // 2. Chave duplicada aninhada em bundle (seed) -> 400 fail-closed.
+    let nested_dup_json = valid_json.replacen(
+        &format!(r#""seed":{}"#, valid_req.bundle.seed),
+        &format!(
+            r#""seed":{},"seed":{}"#,
+            valid_req.bundle.seed, valid_req.bundle.seed
+        ),
+        1,
+    );
+    let (status, body) =
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some(token), &nested_dup_json).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST.as_u16(),
+        "chave JSON duplicada aninhada em bundle deve retornar 400: {body}"
+    );
+    assert!(
+        body.contains("duplicada") && body.contains("seed"),
+        "resposta de erro deve indicar chave duplicada aninhada: {body}"
+    );
+
+    // 3. Chave duplicada disfarçada com escape Unicode (\u0070 == 'p') -> 400 fail-closed.
+    let escaped_dup_json = valid_json.replacen(
+        r#""proposer_id":"trainer-dup""#,
+        r#""proposer_id":"trainer-dup","\u0070roposer_id":"unicode-spoof""#,
+        1,
+    );
+    let (status, body) =
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some(token), &escaped_dup_json).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST.as_u16(),
+        "chave JSON duplicada com escape Unicode deve retornar 400: {body}"
+    );
+    assert!(
+        body.contains("duplicada") && body.contains("proposer_id"),
+        "resposta de erro deve indicar chave duplicada normalizada: {body}"
+    );
+
+    // 4. Chave duplicada na rota /v2/governance/slh-dsa/contingency -> 400 fail-closed.
+    let slh_dup_json = r#"{"chain_id":"arkhe-mainnet","chain_id":"arkhe-evil","rotation_epoch":1,"payload_hex":"aa","public_key_hex":"bb","signature_hex":"cc","fips205_context":"ctx","quorum_root_commitment_hex":"dd"}"#;
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some(token),
+        slh_dup_json,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST.as_u16(),
+        "chave JSON duplicada em /v2/governance/slh-dsa/contingency deve retornar 400: {body}"
+    );
+    assert!(
+        body.contains("duplicada") && body.contains("chain_id"),
+        "resposta de erro deve indicar chave duplicada em contingency: {body}"
+    );
+
+    // Fail-closed: nenhum evento foi certificado ou persistido no diário de replay.
+    assert_eq!(service.verified_event_count(), 0);
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}

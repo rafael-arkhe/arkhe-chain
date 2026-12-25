@@ -6,6 +6,7 @@ use crate::service::{
 };
 use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -159,11 +160,7 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
 
 /// Constrói o roteador Axum autenticado do L4 Governance Gateway com limites explícitos de corpo por rota.
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
-    let app = Router::new()
-        .route("/health", get(health_handler::<K>))
-        .route("/healthz", get(healthz_handler::<K>))
-        .route("/readyz", get(readyz_handler::<K>))
-        .route("/v1/trust-root", get(trust_root_handler::<K>))
+    let authenticated_routes = Router::new()
         .route(
             "/v2/rsi/ingest",
             post(ingest_handler::<K>).layer(DefaultBodyLimit::max(RSI_INGEST_BODY_LIMIT_BYTES)),
@@ -177,6 +174,17 @@ pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>)
             post(slh_dsa_contingency_handler::<K>)
                 .layer(DefaultBodyLimit::max(SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES)),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth_middleware::<K>,
+        ));
+
+    let app = Router::new()
+        .route("/health", get(health_handler::<K>))
+        .route("/healthz", get(healthz_handler::<K>))
+        .route("/readyz", get(readyz_handler::<K>))
+        .route("/v1/trust-root", get(trust_root_handler::<K>))
+        .merge(authenticated_routes)
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state(state);
     arkhe_observability::instrument_router(app, "l4-governance-gateway")
@@ -289,17 +297,16 @@ pub async fn require_bearer_auth_middleware<K: GatewayKeyProvider + 'static>(
 
 async fn ingest_handler<K: GatewayKeyProvider + 'static>(
     State(state): State<HttpGatewayState<K>>,
-    headers: HeaderMap,
-    Json(payload): Json<IngestRsiRequest>,
+    body: Bytes,
 ) -> Result<Json<IngestRsiResponse>, (StatusCode, Json<ErrorResponse>)> {
-    if !verify_bearer_token(&headers, &state.bearer_token) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
+    let payload: IngestRsiRequest = arkhe_core::from_strict_json_slice(&body).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
-                error: "token de autenticação ausente ou inválido".to_string(),
+                error: err.to_string(),
             }),
-        ));
-    }
+        )
+    })?;
 
     let _permit = match tokio::time::timeout(
         state.ingest_permit_timeout,
@@ -367,17 +374,17 @@ async fn ingest_handler<K: GatewayKeyProvider + 'static>(
 
 async fn slh_dsa_contingency_handler<K: GatewayKeyProvider + 'static>(
     State(state): State<HttpGatewayState<K>>,
-    headers: HeaderMap,
-    Json(payload): Json<SlhDsaContingencyRequest>,
+    body: Bytes,
 ) -> Result<Json<SlhDsaContingencyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    if !verify_bearer_token(&headers, &state.bearer_token) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "token de autenticação ausente ou inválido".to_string(),
-            }),
-        ));
-    }
+    let payload: SlhDsaContingencyRequest =
+        arkhe_core::from_strict_json_slice(&body).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: err.to_string(),
+                }),
+            )
+        })?;
 
     let _permit = match tokio::time::timeout(
         state.ingest_permit_timeout,
