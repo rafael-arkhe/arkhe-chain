@@ -231,6 +231,19 @@ impl CascadeRevocationLatencySnapshot {
     }
 }
 
+/// Calcula percentil determinístico pelo método *nearest-rank* sobre amostras ordenadas.
+fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize) -> u64 {
+    if sorted_samples.is_empty() {
+        return 0;
+    }
+    let rank = sorted_samples
+        .len()
+        .saturating_mul(percentile)
+        .div_ceil(100);
+    let idx = rank.saturating_sub(1).min(sorted_samples.len() - 1);
+    sorted_samples[idx]
+}
+
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -535,6 +548,15 @@ impl FederationCoordinator {
         self.config.cascade_revocation_sla_ms
     }
 
+    /// Registra uma amostra observada de latência (ms) da revogação em cascata Seam S7.
+    fn record_cascade_revocation_latency(&self, elapsed_ms: u64) {
+        let mut guard = self
+            .cascade_revocation_latencies_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.push(elapsed_ms);
+    }
+
     /// Retorna o snapshot estruturado de percentis (`p50`/`p95`/`p99` + contagem de amostras)
     /// das latências observadas de revogação em cascata Seam S7.
     #[must_use]
@@ -545,20 +567,27 @@ impl FederationCoordinator {
         } else {
             CASCADE_REVOCATION_SLA_PROFILE_FEDERATED
         };
-        let _samples_guard = self
+        let mut sorted_samples = self
             .cascade_revocation_latencies_ms
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        sorted_samples.sort_unstable();
+        let sample_count = u64::try_from(sorted_samples.len()).unwrap_or(u64::MAX);
+        let p50_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 50);
+        let p95_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 95);
+        let p99_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 99);
+        let within_sla = sample_count > 0 && sla_budget_ms > 0 && p99_ms <= sla_budget_ms;
         CascadeRevocationLatencySnapshot {
             evidence_source: CASCADE_REVOCATION_SLA_EVIDENCE_SOURCE.to_string(),
-            p50_ms: 0,
-            p95_ms: 0,
-            p99_ms: 0,
+            p50_ms,
+            p95_ms,
+            p99_ms,
             profile: profile.to_string(),
-            sample_count: 0,
+            sample_count,
             schema_version: CASCADE_REVOCATION_SLA_SCHEMA_VERSION.to_string(),
             sla_budget_ms,
-            within_sla: false,
+            within_sla,
         }
     }
 
@@ -696,6 +725,7 @@ impl FederationCoordinator {
 
         if sla_ms == 0 {
             let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.record_cascade_revocation_latency(elapsed_ms.max(1));
             metrics::histogram!("arkhe_federation_cascade_revocation_latency_ms")
                 .record(elapsed_ms as f64);
             let err = FederationError::SeamS7RevocationSlaExceeded {
@@ -798,8 +828,14 @@ impl FederationCoordinator {
         revoked_by_idx.sort_by_key(|(idx, _)| *idx);
         let revoked_txs: Vec<String> = revoked_by_idx.into_iter().map(|(_, tx)| tx).collect();
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let recorded_ms = if sla_timed_out {
+            elapsed_ms.max(sla_ms.saturating_add(1))
+        } else {
+            elapsed_ms
+        };
+        self.record_cascade_revocation_latency(recorded_ms);
         metrics::histogram!("arkhe_federation_cascade_revocation_latency_ms")
-            .record(elapsed_ms as f64);
+            .record(recorded_ms as f64);
 
         if sla_timed_out || elapsed_ms > sla_ms {
             let reason = if errors.is_empty() {

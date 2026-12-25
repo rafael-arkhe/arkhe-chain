@@ -2730,7 +2730,6 @@ class AgiToAsiTransitionGate:
           (rejeitando saltos como `ASI-0 -> ASI-2` ou `ASI-0 -> ASI-3`).
         - Exige aprovação explícita do estágio anterior para avançar além de `ASI-1`.
         """
-        _ = cascade_revocation_sla_evidence
         curr = AsiAutonomyStage.parse(current_stage)
         target = AsiAutonomyStage.parse(requested_stage)
         if previous_stage_approved is not None and not isinstance(previous_stage_approved, bool):
@@ -2772,6 +2771,11 @@ class AgiToAsiTransitionGate:
             snapshot.constitutional_check,
             context=f"promoção de estágio {curr.name} -> {target.name}",
         )
+        self._resolve_and_verify_cascade_revocation_sla(
+            cascade_revocation_sla_evidence,
+            snapshot.cascade_revocation_sla_evidence,
+            context=f"promoção de estágio {curr.name} -> {target.name}",
+        )
         return target
 
     def evaluate_stage_transition(
@@ -2786,7 +2790,6 @@ class AgiToAsiTransitionGate:
         cascade_revocation_sla_evidence: CascadeRevocationSlaEvidence | None = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed a transição de estágio de autonomia (`ASI-0..ASI-3`) e `C2`."""
-        _ = cascade_revocation_sla_evidence
         curr = AutonomyStage.parse(current_stage)
         target = AutonomyStage.parse(target_stage)
         c2_level = _require_strict_int(
@@ -2842,6 +2845,14 @@ class AgiToAsiTransitionGate:
             ),
             context=transition_context,
         )
+        verified_sla = self._resolve_and_verify_cascade_revocation_sla(
+            cascade_revocation_sla_evidence,
+            self._extract_embedded_cascade_revocation_sla_evidence(
+                verified_preconditions,
+                context=transition_context,
+            ),
+            context=transition_context,
+        )
         return AgiToAsiTransitionDecision(
             approved=True,
             current_stage=curr,
@@ -2860,6 +2871,8 @@ class AgiToAsiTransitionGate:
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
             phi_c_verdict=PhiCBoundaryVerdict.PASS,
             constitution_sha256=verified_constitutional.constitution_sha256,
+            cascade_revocation_sla_p99_ms=verified_sla.p99_ms,
+            cascade_revocation_sla_digest=verified_sla.evidence_digest(),
         )
 
     def evaluate_authority_token_emission(
@@ -2874,7 +2887,6 @@ class AgiToAsiTransitionGate:
         cascade_revocation_sla_evidence: CascadeRevocationSlaEvidence | None = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed se a emissão de `AuthorityToken` (shadow vs não-shadow) é permitida."""
-        _ = cascade_revocation_sla_evidence
         if not isinstance(shadow_only, bool):
             raise AgiToAsiTransitionError(
                 "shadow_only deve ser booleano estrito na borda de emissão de AuthorityToken.",
@@ -2932,6 +2944,14 @@ class AgiToAsiTransitionGate:
             ),
             context=emission_context,
         )
+        verified_sla = self._resolve_and_verify_cascade_revocation_sla(
+            cascade_revocation_sla_evidence,
+            self._extract_embedded_cascade_revocation_sla_evidence(
+                verified_preconditions,
+                context=emission_context,
+            ),
+            context=emission_context,
+        )
         effective_target = stage if stage.level >= 1 else AutonomyStage.ASI_1
         return AgiToAsiTransitionDecision(
             approved=True,
@@ -2951,7 +2971,82 @@ class AgiToAsiTransitionGate:
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
             phi_c_verdict=PhiCBoundaryVerdict.PASS,
             constitution_sha256=verified_constitutional.constitution_sha256,
+            cascade_revocation_sla_p99_ms=verified_sla.p99_ms,
+            cascade_revocation_sla_digest=verified_sla.evidence_digest(),
         )
+
+    @staticmethod
+    def _extract_embedded_cascade_revocation_sla_evidence(
+        preconditions: TransitionGatePreconditions,
+        *,
+        context: str,
+    ) -> CascadeRevocationSlaEvidence | None:
+        direct = preconditions.cascade_revocation_sla_evidence
+        from_snapshot = (
+            preconditions.go_no_go_snapshot.cascade_revocation_sla_evidence
+            if preconditions.go_no_go_snapshot is not None
+            else None
+        )
+        if direct is not None and from_snapshot is not None and direct != from_snapshot:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: cascade_revocation_sla_evidence em "
+                "TransitionGatePreconditions diverge do go_no_go_snapshot.",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I07",
+            )
+        return direct if direct is not None else from_snapshot
+
+    @staticmethod
+    def _resolve_and_verify_cascade_revocation_sla(
+        explicit_evidence: CascadeRevocationSlaEvidence | None,
+        embedded_evidence: CascadeRevocationSlaEvidence | None,
+        *,
+        context: str,
+    ) -> CascadeRevocationSlaEvidence:
+        if (
+            explicit_evidence is not None
+            and embedded_evidence is not None
+            and explicit_evidence != embedded_evidence
+        ):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: cascade_revocation_sla_evidence "
+                "explícito diverge da evidência anexada às pré-condições.",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I07",
+            )
+        evidence = explicit_evidence if explicit_evidence is not None else embedded_evidence
+        if not isinstance(evidence, CascadeRevocationSlaEvidence):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: CascadeRevocationSlaEvidence "
+                "(percentis p50/p95/p99 F0.1 do FederationCoordinator) é obrigatória.",
+                reason=REASON_REJECTED_MISSING_CASCADE_REVOCATION_SLA,
+                invariant="F0-I07",
+            )
+        if evidence.sample_count <= 0:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: CascadeRevocationSlaEvidence "
+                "sem amostras verificadas (sample_count=0).",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+            )
+        profile_cap_ms = CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE[evidence.profile]
+        if evidence.sla_budget_ms <= 0 or evidence.sla_budget_ms > profile_cap_ms:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: sla_budget_ms={evidence.sla_budget_ms} ms "
+                f"excede o limite máximo de {profile_cap_ms} ms para o perfil '{evidence.profile}'.",
+                reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+                invariant="F0-I07",
+            )
+        effective_cap_ms = evidence.effective_sla_cap_ms()
+        if not evidence.within_sla or evidence.p99_ms > effective_cap_ms:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: latência p99 de revogação em cascata "
+                f"({evidence.p99_ms} ms, perfil='{evidence.profile}', within_sla={evidence.within_sla}) "
+                f"excede o SLA fail-closed de {effective_cap_ms} ms.",
+                reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+                invariant="F0-I07",
+            )
+        return evidence
 
     @staticmethod
     def _extract_embedded_constitutional_check(
