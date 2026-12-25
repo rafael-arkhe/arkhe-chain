@@ -49,6 +49,7 @@ _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
 _DEFAULT_LEASE_TTL_SECONDS = 30
 _CHECKPOINT_SCHEMA_V1 = 1
 _CHECKPOINT_SCHEMA_V2 = 2
+MAX_STATE_DEPTH = 64
 
 # Layout binário canônico de 64 bytes compartilhado com `arkhe-kernel::kill_switch_shm`.
 _KS_SHM_MAGIC = b"ARKHKS01"
@@ -234,6 +235,18 @@ class KillSwitchEngagedError(RollbackVerificationError):
 
 class CheckpointIntegrityError(RollbackVerificationError):
     """Raised fail-closed when cross-run WAL checkpoint verification or hydration fails."""
+
+
+class StateRecursionError(RollbackVerificationError):
+    """Erro tipado fail-closed para ciclos de referência ou profundidade excessiva de estado."""
+
+
+class CyclicStateReferenceError(StateRecursionError):
+    """Erro tipado fail-closed quando um ciclo de referência é detectado no estado."""
+
+
+class StateDepthExceededError(StateRecursionError):
+    """Erro tipado fail-closed quando o aninhamento de estado excede `MAX_STATE_DEPTH`."""
 
 
 @dataclass(frozen=True)

@@ -26,6 +26,90 @@ from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 
 _VALID_SUGGESTED_ACTIONS = frozenset({"continue", "rollback", "halt", "epistemic_hold"})
+MAX_SELF_REFERENCE_DEPTH = 8
+
+
+class SelfReferenceViolationError(ValueError):
+    """Erro tipado fail-closed para violações do contrato `SelfReferenceEnvelope`."""
+
+
+@dataclass(frozen=True)
+class SelfReferenceEnvelope:
+    """Contrato tipado de auto-referência entre instâncias para o `MetacognitiveGate`.
+
+    Carrega a profundidade de recursão (`recursion_depth`), a trilha de hashes de
+    linhagem (`lineage_hashes`) e o veredicto discreto não-predatório
+    (`non_predatory_verdict`).
+    """
+
+    recursion_depth: int
+    lineage_hashes: tuple[str, ...]
+    non_predatory_verdict: VerificationOutcome
+
+    def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> None:
+        """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`."""
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+            raise SelfReferenceViolationError(
+                f"self_reference_invalid_max_depth: max_depth deve ser inteiro >= 0, obtido {max_depth!r}."
+            )
+        if isinstance(self.recursion_depth, bool) or not isinstance(self.recursion_depth, int):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_depth: recursion_depth deve ser int, "
+                f"obtido {type(self.recursion_depth).__name__}."
+            )
+        if self.recursion_depth < 0:
+            raise SelfReferenceViolationError(
+                f"self_reference_negative_depth: recursion_depth={self.recursion_depth} < 0."
+            )
+        if self.recursion_depth > max_depth:
+            raise SelfReferenceViolationError(
+                f"self_reference_depth_exceeded: recursion_depth={self.recursion_depth} "
+                f"excede o limite máximo {max_depth}."
+            )
+        if not isinstance(self.lineage_hashes, (tuple, list)):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_lineage: lineage_hashes deve ser tuple[str, ...], "
+                f"obtido {type(self.lineage_hashes).__name__}."
+            )
+        if self.recursion_depth > 0 and len(self.lineage_hashes) == 0:
+            raise SelfReferenceViolationError(
+                "self_reference_missing_lineage: lineage_hashes vazio para "
+                f"recursion_depth={self.recursion_depth}."
+            )
+        seen: set[str] = set()
+        previous: str | None = None
+        for idx, item in enumerate(self.lineage_hashes):
+            if not isinstance(item, str) or not item.strip():
+                raise SelfReferenceViolationError(
+                    f"self_reference_invalid_lineage_hash: hash inválido no índice {idx}: {item!r}."
+                )
+            if previous is not None and item == previous:
+                raise SelfReferenceViolationError(
+                    f"self_reference_degenerate_fixed_point: ponto fixo degenerado detectado "
+                    f"em lineage_hashes[{idx}]={item!r}."
+                )
+            if item in seen:
+                raise SelfReferenceViolationError(
+                    f"self_reference_lineage_cycle: ciclo de linhagem detectado "
+                    f"em lineage_hashes[{idx}]={item!r}."
+                )
+            seen.add(item)
+            previous = item
+
+        if not isinstance(self.non_predatory_verdict, VerificationOutcome):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_verdict: non_predatory_verdict deve ser "
+                f"VerificationOutcome discreto, obtido {self.non_predatory_verdict!r}."
+            )
+        if self.non_predatory_verdict is VerificationOutcome.FAIL:
+            raise SelfReferenceViolationError(
+                "self_reference_predatory_verdict: transição bloqueada por veredicto não-predatório FAIL."
+            )
+        if self.non_predatory_verdict is not VerificationOutcome.PASS:
+            raise SelfReferenceViolationError(
+                "self_reference_inconclusive_verdict: veredicto não-predatório "
+                f"{self.non_predatory_verdict.value!r} não autoriza execução (fail-closed)."
+            )
 
 
 def check_containment(
@@ -161,6 +245,7 @@ class GateDecision:
     provisional_token: ProvisionalPermissionToken | None = None
     epistemic_hold: bool = False
     trajectory_risk_report: TrajectoryRiskReport | None = None
+    self_reference: SelfReferenceEnvelope | None = None
 
 
 class MetacognitiveGate:
