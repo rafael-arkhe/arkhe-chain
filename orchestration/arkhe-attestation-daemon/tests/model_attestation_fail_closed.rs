@@ -1338,13 +1338,13 @@ async fn daemon_binary_enforces_compute_attestation_cli_flags_fail_closed() {
 async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_attestation_fail_closed(
 ) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let db_path = tmp.path().join("cross_binding_ipc.sqlite");
-    let socket_path = tmp.path().join("cross_binding_ipc.sock");
-    let expected_model = digest_byte(0x61);
-    let other_model = digest_byte(0x99);
-    let adapter_signer = SigningKey::from_bytes(&[0x73u8; 32]);
+    let model_a = digest_byte(0xaa);
+    let model_b = digest_byte(0xbb);
+    let signer = SigningKey::from_bytes(&[0x77u8; 32]);
 
-    // Serviço com --expected-model-digest E ComputeAttestationPolicy ativos simultaneamente.
+    // Servidor 1: `--expected-model-digest M_B` + `ComputeAttestationPolicy::default()`.
+    let db_path = tmp.path().join("cross_binding_expected.sqlite");
+    let socket_path = tmp.path().join("cross_binding_expected.sock");
     let ledger = AttestationLedger::open(&db_path).expect("abrir ledger SQLite");
     ledger
         .seed_genesis_if_empty(
@@ -1367,8 +1367,8 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
             DEFAULT_WINDOW_SECS,
         )
         .with_agi_gate(AgiGateBinding::embedded_wasm())
-        .with_expected_model_digest(expected_model)
-        .expect("configurar expected_model_digest")
+        .with_expected_model_digest(model_b)
+        .expect("configurar expected_model_digest M_B")
         .with_compute_attestation_policy(ComputeAttestationPolicy::default()),
     );
 
@@ -1389,17 +1389,16 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
 
     wait_for_socket(&socket_path).await;
 
-    let valid_model_att = valid_model_attestation(expected_model, &adapter_signer);
-    let mismatched_receipt = valid_compute_metering_receipt(other_model);
-    let matching_receipt = valid_compute_metering_receipt(expected_model);
+    let mismatched_receipt = valid_compute_metering_receipt(model_a);
+    let matching_receipt = valid_compute_metering_receipt(model_b);
 
-    // 1. Recibo MTACE internamente válido para `other_model`, porém divergente de
-    //    `model_attestation.base_model_sha256` / `expected_model_digest` -> fail-closed.
+    // (a) ModelAttestation(M_B) + ComputeMeteringReceipt(M_A) com --expected-model-digest M_B
+    //     -> rejeição fail-closed (ComputeAttestationRejected), sem recibo nem consumo de replay.
     let mut mismatch_req = build_request_with_model(
-        b"ipc-cross-bind-mismatch",
+        b"ipc-cross-binding-a",
         1_000,
         1_010,
-        Some(valid_model_att.clone()),
+        Some(valid_model_attestation(model_b, &signer)),
     );
     mismatch_req.compute_metering_receipt = Some(mismatched_receipt.clone());
     let mismatch_header = build_valid_third_party_header(&mismatch_req);
@@ -1413,8 +1412,11 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
         },
     )
     .await
-    .expect("resposta IPC para divergência de model_digest entre recibo MTACE e ModelAttestation");
-    assert!(!mismatch_resp.ok);
+    .expect("resposta IPC para divergência de model_digest com expected_model_digest");
+    assert!(
+        !mismatch_resp.ok,
+        "ComputeMeteringReceipt(M_A) com ModelAttestation(M_B) deve falhar fechado"
+    );
     assert!(mismatch_resp.attestation.is_none());
     assert!(mismatch_resp.persistence_proof.is_none());
     assert_eq!(
@@ -1427,13 +1429,52 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
             .as_deref()
             .unwrap_or_default()
             .contains("FAIL_CLOSED"),
-        "erro deve sinalizar FAIL_CLOSED: {:?}",
+        "erro deve sinalizar FAIL_CLOSED, obtido: {:?}",
         mismatch_resp.error
     );
 
-    // 2. Controle positivo: reenviar o mesmo `req_id` (rejeição anterior não consumiu replay)
-    //    com `compute_metering_receipt` vinculado ao mesmo `expected_model` -> aceito e
-    //    `compute_receipt_digest` assinado no payload Ed25519 para auditoria offline.
+    // (b) --expected-model-digest M_B sem ModelAttestation mas com ComputeMeteringReceipt(M_A)
+    //     -> rejeição fail-closed sem emissão de atestação nem prova de persistência.
+    let mut no_model_att_req = build_request_with_model(b"ipc-cross-binding-b", 1_000, 1_010, None);
+    no_model_att_req.compute_metering_receipt = Some(mismatched_receipt.clone());
+    let no_model_att_header = build_valid_third_party_header(&no_model_att_req);
+    let no_model_att_policy = no_model_att_req.policy.policy_digest;
+    let no_model_att_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(no_model_att_req),
+            third_party_header: Some(no_model_att_header),
+            policy_version_digest: no_model_att_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para ausência de ModelAttestation com expected_model_digest M_B");
+    assert!(
+        !no_model_att_resp.ok,
+        "requisição sem ModelAttestation com --expected-model-digest M_B deve falhar fechado"
+    );
+    assert!(no_model_att_resp.attestation.is_none());
+    assert!(no_model_att_resp.persistence_proof.is_none());
+    assert!(
+        matches!(
+            no_model_att_resp.error_code,
+            Some(
+                AttestationIpcErrorCode::ModelAttestationRejected
+                    | AttestationIpcErrorCode::ComputeAttestationRejected
+            )
+        ),
+        "erro esperado ModelAttestationRejected ou ComputeAttestationRejected, obtido: {:?}",
+        no_model_att_resp.error_code
+    );
+    assert!(no_model_att_resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("FAIL_CLOSED"));
+
+    // (c) Controle positivo: M_B == M_B (reutilizando a identidade de (a) para comprovar que a
+    //     rejeição anterior não consumiu replay) -> atestação emitida e `compute_receipt_digest`
+    //     assinado no payload Ed25519 para auditoria offline.
     let mut ok_req = mismatch_req;
     ok_req.compute_metering_receipt = Some(matching_receipt.clone());
     let ok_header = build_valid_third_party_header(&ok_req);
@@ -1447,8 +1488,12 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
         },
     )
     .await
-    .expect("resposta IPC positiva com model_digest coerente");
-    assert!(ok_resp.ok, "erro inesperado: {:?}", ok_resp.error);
+    .expect("resposta IPC de controle positivo M_B == M_B");
+    assert!(
+        ok_resp.ok,
+        "controle positivo M_B == M_B deve ser aceito; erro: {:?}",
+        ok_resp.error
+    );
     assert!(ok_resp.persistence_proof.is_some());
 
     let signed = ok_resp
@@ -1494,60 +1539,72 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
     let _ = shutdown_tx.send(());
     server
         .await
-        .expect("task do servidor")
-        .expect("encerramento gracioso");
+        .expect("task do servidor 1")
+        .expect("encerramento gracioso do servidor 1");
 
-    // 3. Mesmo sem --expected-model-digest configurado, se req.model_attestation for fornecido
-    //    junto a um compute_metering_receipt de outro modelo, o daemon deve rejeitar fail-closed.
-    let no_expected_db = tmp.path().join("cross_binding_no_expected.sqlite");
-    let no_expected_sock = tmp.path().join("cross_binding_no_expected.sock");
-    let no_expected_service =
-        build_service_with_compute_policy(&no_expected_db, ComputeAttestationPolicy::default());
-    let (tx2, rx2) = oneshot::channel::<()>();
-    let sock2 = no_expected_sock.clone();
-    let svc2 = Arc::clone(&no_expected_service);
-    let srv2 = tokio::spawn(async move {
+    // Servidor 2: sem `--expected-model-digest`, com `ModelAttestation(M_B)` +
+    // `ComputeMeteringReceipt(M_A)` -> rejeição fail-closed por divergência direta com
+    // `req.model_attestation.base_model_sha256` (invariante 2).
+    let db_path_2 = tmp.path().join("cross_binding_att_only.sqlite");
+    let socket_path_2 = tmp.path().join("cross_binding_att_only.sock");
+    let service_2 =
+        build_service_with_compute_policy(&db_path_2, ComputeAttestationPolicy::default());
+
+    let (shutdown_tx_2, shutdown_rx_2) = oneshot::channel::<()>();
+    let sock_srv_2 = socket_path_2.clone();
+    let svc_srv_2 = Arc::clone(&service_2);
+    let server_2 = tokio::spawn(async move {
         serve_unix_socket_with_shutdown(
-            &sock2,
-            svc2,
+            &sock_srv_2,
+            svc_srv_2,
             async move {
-                let _ = rx2.await;
+                let _ = shutdown_rx_2.await;
             },
             Duration::from_secs(5),
         )
         .await
     });
 
-    wait_for_socket(&no_expected_sock).await;
+    wait_for_socket(&socket_path_2).await;
 
-    let mut req_no_expected = build_request_with_model(
-        b"ipc-cross-bind-no-expected",
+    let mut att_mismatch_req = build_request_with_model(
+        b"ipc-cross-binding-att-only",
         1_000,
         1_010,
-        Some(valid_model_att),
+        Some(valid_model_attestation(model_b, &signer)),
     );
-    req_no_expected.compute_metering_receipt = Some(mismatched_receipt);
-    let header2 = build_valid_third_party_header(&req_no_expected);
-    let policy2 = req_no_expected.policy.policy_digest;
-    let resp2 = send_ipc_command(
-        &no_expected_sock,
+    att_mismatch_req.compute_metering_receipt = Some(mismatched_receipt);
+    let att_mismatch_header = build_valid_third_party_header(&att_mismatch_req);
+    let att_mismatch_policy = att_mismatch_req.policy.policy_digest;
+    let att_mismatch_resp = send_ipc_command(
+        &socket_path_2,
         &AttestationIpcCommand::Attest {
-            request: Box::new(req_no_expected),
-            third_party_header: Some(header2),
-            policy_version_digest: policy2,
+            request: Box::new(att_mismatch_req),
+            third_party_header: Some(att_mismatch_header),
+            policy_version_digest: att_mismatch_policy,
         },
     )
     .await
-    .expect("resposta IPC sem expected_model_digest mas com ModelAttestation divergente");
-    assert!(!resp2.ok);
-    assert!(resp2.attestation.is_none());
+    .expect("resposta IPC para divergência com model_attestation sem expected_model_digest");
+    assert!(
+        !att_mismatch_resp.ok,
+        "ComputeMeteringReceipt(M_A) divergindo de ModelAttestation(M_B) deve falhar fechado mesmo sem expected_model_digest"
+    );
+    assert!(att_mismatch_resp.attestation.is_none());
+    assert!(att_mismatch_resp.persistence_proof.is_none());
     assert_eq!(
-        resp2.error_code,
+        att_mismatch_resp.error_code,
         Some(AttestationIpcErrorCode::ComputeAttestationRejected)
     );
+    assert!(att_mismatch_resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("FAIL_CLOSED"));
 
-    let _ = tx2.send(());
-    srv2.await
-        .expect("task do servidor secundário")
-        .expect("encerramento gracioso");
+    let _ = shutdown_tx_2.send(());
+    server_2
+        .await
+        .expect("task do servidor 2")
+        .expect("encerramento gracioso do servidor 2");
 }

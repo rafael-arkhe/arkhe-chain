@@ -6,14 +6,18 @@ use crate::service::{
 };
 use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
-use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,11 +163,7 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
 
 /// Constrói o roteador Axum autenticado do L4 Governance Gateway com limites explícitos de corpo por rota.
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
-    let app = Router::new()
-        .route("/health", get(health_handler::<K>))
-        .route("/healthz", get(healthz_handler::<K>))
-        .route("/readyz", get(readyz_handler::<K>))
-        .route("/v1/trust-root", get(trust_root_handler::<K>))
+    let protected_routes = Router::new()
         .route(
             "/v2/rsi/ingest",
             post(ingest_handler::<K>).layer(DefaultBodyLimit::max(RSI_INGEST_BODY_LIMIT_BYTES)),
@@ -177,6 +177,17 @@ pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>)
             post(slh_dsa_contingency_handler::<K>)
                 .layer(DefaultBodyLimit::max(SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES)),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth_middleware::<K>,
+        ));
+
+    let app = Router::new()
+        .route("/health", get(health_handler::<K>))
+        .route("/healthz", get(healthz_handler::<K>))
+        .route("/readyz", get(readyz_handler::<K>))
+        .route("/v1/trust-root", get(trust_root_handler::<K>))
+        .merge(protected_routes)
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state(state);
     arkhe_observability::instrument_router(app, "l4-governance-gateway")
@@ -268,20 +279,246 @@ fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
         && bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
 }
 
-async fn ingest_handler<K: GatewayKeyProvider + 'static>(
+/// Middleware Axum que exige autenticação `Bearer` em tempo constante antes da leitura
+/// do corpo HTTP, validação de `Content-Type` ou parsing JSON.
+pub async fn require_bearer_auth_middleware<K: GatewayKeyProvider>(
     State(state): State<HttpGatewayState<K>>,
-    headers: HeaderMap,
-    Json(payload): Json<IngestRsiRequest>,
-) -> Result<Json<IngestRsiResponse>, (StatusCode, Json<ErrorResponse>)> {
-    if !verify_bearer_token(&headers, &state.bearer_token) {
-        return Err((
+    request: Request,
+    next: Next,
+) -> Response {
+    if !verify_bearer_token(request.headers(), &state.bearer_token) {
+        return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
                 error: "token de autenticação ausente ou inválido".to_string(),
             }),
-        ));
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// Rejeição estruturada do extrator [`StrictJson`], preservando respostas JSON em `pt-BR`.
+pub struct StrictJsonRejection {
+    status: StatusCode,
+    error: String,
+}
+
+impl StrictJsonRejection {
+    fn new(status: StatusCode, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            error: error.into(),
+        }
+    }
+}
+
+impl IntoResponse for StrictJsonRejection {
+    fn into_response(self) -> Response {
+        (self.status, Json(ErrorResponse { error: self.error })).into_response()
+    }
+}
+
+/// Extrator JSON estrito que valida `Content-Type`, respeita `DefaultBodyLimit`, rejeita
+/// chaves duplicadas em qualquer nível de aninhamento com `400 Bad Request` antes da
+/// deserialização em `T`, e preserva `422 Unprocessable Entity` / `400 Bad Request` para
+/// campos desconhecidos ou erros de formato.
+pub struct StrictJson<T>(pub T);
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(raw) = content_type.to_str() else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    if let Some((ty, sub)) = essence.split_once('/') {
+        ty.eq_ignore_ascii_case("application")
+            && sub
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"))
+    } else {
+        false
+    }
+}
+
+struct DuplicateKeyDetector<'a> {
+    duplicate_key: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for DuplicateKeyDetector<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DuplicateKeyVisitor {
+            duplicate_key: self.duplicate_key,
+        })
+    }
+}
+
+struct DuplicateKeyVisitor<'a> {
+    duplicate_key: &'a mut Option<String>,
+}
+
+impl<'de> Visitor<'de> for DuplicateKeyVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
     }
 
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(DuplicateKeyDetector {
+                duplicate_key: self.duplicate_key,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                *self.duplicate_key = Some(key.clone());
+                return Err(serde::de::Error::custom(format!(
+                    "chave JSON duplicada não permitida: {key}"
+                )));
+            }
+            map.next_value_seed(DuplicateKeyDetector {
+                duplicate_key: self.duplicate_key,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), StrictJsonRejection> {
+    let mut duplicate_key = None;
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    if let Err(err) = (DuplicateKeyDetector {
+        duplicate_key: &mut duplicate_key,
+    })
+    .deserialize(&mut deserializer)
+    {
+        if let Some(key) = duplicate_key {
+            return Err(StrictJsonRejection::new(
+                StatusCode::BAD_REQUEST,
+                format!("chave JSON duplicada não permitida: {key}"),
+            ));
+        }
+        return Err(StrictJsonRejection::new(
+            StatusCode::BAD_REQUEST,
+            format!("payload JSON malformado: {err}"),
+        ));
+    }
+    deserializer.end().map_err(|err| {
+        StrictJsonRejection::new(
+            StatusCode::BAD_REQUEST,
+            format!("payload JSON com dados excedentes: {err}"),
+        )
+    })?;
+    Ok(())
+}
+
+impl<S, T> FromRequest<S> for StrictJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = StrictJsonRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(StrictJsonRejection::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "cabeçalho Content-Type deve ser application/json",
+            ));
+        }
+
+        let bytes = Bytes::from_request(req, state).await.map_err(|rejection| {
+            StrictJsonRejection::new(
+                rejection.status(),
+                format!(
+                    "falha ao ler corpo HTTP da requisição: {}",
+                    rejection.body_text()
+                ),
+            )
+        })?;
+
+        reject_duplicate_json_keys(&bytes)?;
+
+        let value = serde_json::from_slice::<T>(&bytes).map_err(|err| {
+            let status = if err.is_data() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            StrictJsonRejection::new(status, format!("payload JSON inválido: {err}"))
+        })?;
+
+        Ok(Self(value))
+    }
+}
+
+async fn ingest_handler<K: GatewayKeyProvider + 'static>(
+    State(state): State<HttpGatewayState<K>>,
+    StrictJson(payload): StrictJson<IngestRsiRequest>,
+) -> Result<Json<IngestRsiResponse>, (StatusCode, Json<ErrorResponse>)> {
     let _permit = match tokio::time::timeout(
         state.ingest_permit_timeout,
         Arc::clone(&state.ingest_semaphore).acquire_owned(),
@@ -348,18 +585,8 @@ async fn ingest_handler<K: GatewayKeyProvider + 'static>(
 
 async fn slh_dsa_contingency_handler<K: GatewayKeyProvider + 'static>(
     State(state): State<HttpGatewayState<K>>,
-    headers: HeaderMap,
-    Json(payload): Json<SlhDsaContingencyRequest>,
+    StrictJson(payload): StrictJson<SlhDsaContingencyRequest>,
 ) -> Result<Json<SlhDsaContingencyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    if !verify_bearer_token(&headers, &state.bearer_token) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "token de autenticação ausente ou inválido".to_string(),
-            }),
-        ));
-    }
-
     let _permit = match tokio::time::timeout(
         state.ingest_permit_timeout,
         Arc::clone(&state.ingest_semaphore).acquire_owned(),

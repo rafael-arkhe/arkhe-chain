@@ -534,6 +534,15 @@ impl IsolatedAttestationService {
             .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))
     }
 
+    /// Valida `ComputeMeteringReceipt` (`COMP-G1..G4`) e impõe vínculo cruzado fail-closed de
+    /// `receipt.model_digest` sempre que `req.compute_metering_receipt` estiver presente:
+    ///
+    /// 1. Quando `self.model_attestation_policy.expected_model_digest` for `Some(expected)`,
+    ///    exige `receipt.model_digest == expected` (caso contrário retorna
+    ///    `VerifierError::ComputeAttestationRejected("FAIL_CLOSED: ...")`).
+    /// 2. Quando `req.model_attestation` for `Some(att)`, exige
+    ///    `receipt.model_digest == att.base_model_sha256` (caso contrário retorna
+    ///    `VerifierError::ComputeAttestationRejected("FAIL_CLOSED: ...")`).
     fn validate_compute_attestation(
         &self,
         req: &AttestationRequest,
