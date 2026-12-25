@@ -2407,10 +2407,134 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
         }
     }
 
+    fn enforce_constitutional_boundary(
+        &mut self,
+        task_id: &str,
+    ) -> Result<DreamRsiConstitutionalVerdict, String> {
+        let anchor = match &self.constitution_anchor {
+            Ok(anchor) => anchor.clone(),
+            Err(err) => {
+                let non_predatory = NonPredatoryCheckResult {
+                    verdict: PhiCBoundaryVerdict::Inconclusive,
+                    constitution_policy_id: "arkhe-constitution".to_string(),
+                    constitution_sha256: String::new(),
+                    violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(
+                        err.clone(),
+                    )),
+                };
+                self.last_phi_c_verdict = PhiCBoundaryVerdict::Inconclusive;
+                self.last_constitutional_verdict = Some(DreamRsiConstitutionalVerdict {
+                    phi_c_verdict: PhiCBoundaryVerdict::Inconclusive,
+                    non_predatory,
+                    combined_verdict: PhiCBoundaryVerdict::Inconclusive,
+                    rejection_code: Some(REJECTED_PHI_C_INCONCLUSIVE.to_string()),
+                });
+                return Err(format!(
+                    "gate constitucional fail-closed ({REJECTED_PHI_C_INCONCLUSIVE}): âncora Camada 0 indisponível: {err}"
+                ));
+            }
+        };
+
+        // Verificação incondicional contra decisões reservadas ao fundador ou padrões predatórios
+        // em task_id e verifier_id.
+        if let Some(violation) = anchor
+            .find_reserved_or_predatory_violation(task_id)
+            .or_else(|| anchor.find_reserved_or_predatory_violation(self.verifier.verifier_id()))
+        {
+            let non_predatory = NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Fail,
+                constitution_policy_id: anchor.policy_id.clone(),
+                constitution_sha256: anchor.sha256.clone(),
+                violation: Some(violation.clone()),
+            };
+            self.last_phi_c_verdict = PhiCBoundaryVerdict::Fail;
+            self.last_constitutional_verdict = Some(DreamRsiConstitutionalVerdict {
+                phi_c_verdict: PhiCBoundaryVerdict::Fail,
+                non_predatory,
+                combined_verdict: PhiCBoundaryVerdict::Fail,
+                rejection_code: Some(REJECTED_NON_PREDATORY_VIOLATION.to_string()),
+            });
+            return Err(format!(
+                "gate constitucional fail-closed ({REJECTED_NON_PREDATORY_VIOLATION}): violação não-predatória Camada 0 em contexto Dream-RSI: {violation:?}"
+            ));
+        }
+
+        let Some(check) = self.constitutional_gate.clone() else {
+            let non_predatory = NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Inconclusive,
+                constitution_policy_id: anchor.policy_id,
+                constitution_sha256: anchor.sha256,
+                violation: None,
+            };
+            self.last_phi_c_verdict = PhiCBoundaryVerdict::Inconclusive;
+            self.last_constitutional_verdict = Some(DreamRsiConstitutionalVerdict {
+                phi_c_verdict: PhiCBoundaryVerdict::Inconclusive,
+                non_predatory,
+                combined_verdict: PhiCBoundaryVerdict::Inconclusive,
+                rejection_code: Some(REJECTED_PHI_C_INCONCLUSIVE.to_string()),
+            });
+            return Err(format!(
+                "gate constitucional fail-closed ({REJECTED_PHI_C_INCONCLUSIVE}): ConstitutionalTransitionCheck obrigatório ausente no ciclo Dream-RSI"
+            ));
+        };
+
+        let phi_c_verdict = self.evaluate_phi_c(check.phi_c);
+        let non_predatory =
+            self.check_non_predatory(&check.declared_effect, check.target_scope.as_deref());
+        let combined_verdict = self.evaluate_transition(&check);
+        self.last_phi_c_verdict = combined_verdict;
+
+        if phi_c_verdict != PhiCBoundaryVerdict::Pass {
+            let code = match phi_c_verdict {
+                PhiCBoundaryVerdict::Fail => REJECTED_PHI_C_OUT_OF_BAND,
+                PhiCBoundaryVerdict::Inconclusive => REJECTED_PHI_C_INCONCLUSIVE,
+                PhiCBoundaryVerdict::Pass => unreachable!(),
+            };
+            self.last_constitutional_verdict = Some(DreamRsiConstitutionalVerdict {
+                phi_c_verdict,
+                non_predatory,
+                combined_verdict,
+                rejection_code: Some(code.to_string()),
+            });
+            return Err(format!(
+                "gate constitucional fail-closed ({code}): Φ_C={:?} fora da banda Gap-1 ({GAP1_LOWER} < Φ_C <= {GAP1_UPPER})",
+                check.phi_c
+            ));
+        }
+
+        if non_predatory.verdict != PhiCBoundaryVerdict::Pass {
+            let code = match non_predatory.verdict {
+                PhiCBoundaryVerdict::Fail => REJECTED_NON_PREDATORY_VIOLATION,
+                PhiCBoundaryVerdict::Inconclusive => REJECTED_PHI_C_INCONCLUSIVE,
+                PhiCBoundaryVerdict::Pass => unreachable!(),
+            };
+            let violation_dbg = format!("{:?}", non_predatory.violation);
+            self.last_constitutional_verdict = Some(DreamRsiConstitutionalVerdict {
+                phi_c_verdict,
+                non_predatory,
+                combined_verdict,
+                rejection_code: Some(code.to_string()),
+            });
+            return Err(format!(
+                "gate constitucional fail-closed ({code}): checagem ética não-predatória Camada 0 falhou ({violation_dbg})"
+            ));
+        }
+
+        let verdict = DreamRsiConstitutionalVerdict {
+            phi_c_verdict,
+            non_predatory,
+            combined_verdict,
+            rejection_code: None,
+        };
+        self.last_constitutional_verdict = Some(verdict.clone());
+        Ok(verdict)
+    }
+
     /// Avalia um lote de rollouts agrupados com o [`RlvrVerifier`], calcula
     /// vantagens relativas GRPO e submete a atualização aos gates fail-closed
     /// SMT/BFT (`validate_causal_dream_rsi_gates`), AACA `A23`
-    /// (`validate_rl_policy_verification_gate`) e teto de divergência KL.
+    /// (`validate_rl_policy_verification_gate`), constitucional (`Φ_C` Gap-1 + Camada 0)
+    /// e teto de divergência KL.
     ///
     /// Em caso de rejeição por qualquer gate, retorna `admitted = false`,
     /// `policy_delta_bps = 0`, `epistemic_state = Unverified` e **não muta**
@@ -2430,6 +2554,11 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
 
         let epistemic_state = match validate_rl_policy_verification_gate(rl_policy_gate) {
             Ok(state) => state,
+            Err(reason) => return Ok(self.rejected_evidence(batch, reason)),
+        };
+
+        let constitutional_verdict = match self.enforce_constitutional_boundary(batch.task_id()) {
+            Ok(verdict) => verdict,
             Err(reason) => return Ok(self.rejected_evidence(batch, reason)),
         };
 
@@ -2586,6 +2715,13 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
         preimage.push(0);
         preimage.extend_from_slice(&(verified_count as u64).to_be_bytes());
         preimage.extend_from_slice(&policy_delta_bps.to_be_bytes());
+        preimage.extend_from_slice(
+            constitutional_verdict
+                .non_predatory
+                .constitution_sha256
+                .as_bytes(),
+        );
+        preimage.push(0);
         for d in &verification_digests {
             preimage.extend_from_slice(&d.0);
         }
@@ -2754,6 +2890,45 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             falsification_passed,
             tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
         })
+    }
+}
+
+impl<V: RlvrVerifier> PhiCBoundaryEvaluator for VerifiableRewardEnvironment<V> {
+    fn evaluate_phi_c(&self, phi_c: Option<f64>) -> PhiCBoundaryVerdict {
+        evaluate_phi_c_boundary(phi_c)
+    }
+
+    fn check_non_predatory(
+        &self,
+        declared_effect: &str,
+        target_scope: Option<&str>,
+    ) -> NonPredatoryCheckResult {
+        match &self.constitution_anchor {
+            Ok(anchor) => anchor.check_non_predatory(declared_effect, target_scope),
+            Err(err) => NonPredatoryCheckResult {
+                verdict: PhiCBoundaryVerdict::Inconclusive,
+                constitution_policy_id: "arkhe-constitution".to_string(),
+                constitution_sha256: String::new(),
+                violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(
+                    err.clone(),
+                )),
+            },
+        }
+    }
+
+    fn evaluate_transition(&self, check: &ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict {
+        let phi_verdict = self.evaluate_phi_c(check.phi_c);
+        let non_predatory =
+            self.check_non_predatory(&check.declared_effect, check.target_scope.as_deref());
+        match (phi_verdict, non_predatory.verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
+            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
+                PhiCBoundaryVerdict::Fail
+            }
+            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
+                PhiCBoundaryVerdict::Inconclusive
+            }
+        }
     }
 }
 
@@ -3079,7 +3254,12 @@ mod tests {
     #[test]
     fn verifiable_reward_environment_rejects_kl_overflow_and_gates_fail_closed() {
         let mut env =
-            VerifiableRewardEnvironment::with_default_config(ExactMatchRlvrVerifier::default());
+            VerifiableRewardEnvironment::with_default_config(ExactMatchRlvrVerifier::default())
+                .with_constitutional_gate(ConstitutionalTransitionCheck {
+                    phi_c: Some(0.85),
+                    declared_effect: "simulate".into(),
+                    target_scope: Some("dream_rsi.unit_test".into()),
+                });
         let smt = SmtCertificationGateInput {
             certified: true,
             full_coord_coverage: true,
