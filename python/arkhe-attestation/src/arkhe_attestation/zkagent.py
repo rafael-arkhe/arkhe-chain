@@ -26,6 +26,7 @@ from .contract import _require_native
 
 ZKAGENT_FORMAT_VERSION = 1
 ZKAGENT_ENVELOPE_SCHEMA = "arkhe-zkagent/v1"
+ZKAGENT_PYTHON_ENVELOPE_SCHEMA = "arkhe-zkagent-python/v1"
 ZKAGENT_MAGIC = b"ARKHE:ZKAGENT:v1"
 ZKAGENT_ENVELOPE_MAX_BYTES = 8 * 1024 * 1024
 ZKAGENT_MAX_PROOF_BYTES = 4 * 1024 * 1024
@@ -101,6 +102,14 @@ def _canonical_json_bytes(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
     )
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    """Desserializa JSON estrito RFC 8259 para payloads `.zkagent`."""
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"FAIL_CLOSED: payload JSON .zkagent inválido: {exc}") from exc
 
 
 def _is_valid_hex_digest(raw: object) -> bool:
@@ -824,6 +833,7 @@ __all__ = [
     "ZKAGENT_BINDING_DOMAIN",
     "ZKAGENT_ENVELOPE_MAX_BYTES",
     "ZKAGENT_ENVELOPE_SCHEMA",
+    "ZKAGENT_PYTHON_ENVELOPE_SCHEMA",
     "ZKAGENT_FORMAT_VERSION",
     "ZKAGENT_MAGIC",
     "ZKAGENT_MAX_PROOF_BYTES",
