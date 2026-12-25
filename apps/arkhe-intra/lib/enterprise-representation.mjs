@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { db, transaction, appendEvent } from './store.mjs';
+import { db, transaction, appendEvent, runSchemaInitOnce } from './store.mjs';
 import { demand, Fault } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import {
@@ -30,11 +30,13 @@ export const representationPolicy = () => {
   };
 };
 
-function tables() {
-  db().exec(`CREATE TABLE IF NOT EXISTS enterprise_representation_challenges(user_id TEXT PRIMARY KEY, id TEXT NOT NULL, statement TEXT NOT NULL, expires INTEGER NOT NULL);
+function tables(connection = db()) {
+  runSchemaInitOnce(connection, ENTERPRISE_REPRESENTATION_SCHEMA_KEY, (conn) => {
+    conn.exec(`CREATE TABLE IF NOT EXISTS enterprise_representation_challenges(user_id TEXT PRIMARY KEY, id TEXT NOT NULL, statement TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS enterprise_representations(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, preview_hash TEXT NOT NULL, value TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS no_representation_update BEFORE UPDATE ON enterprise_representations BEGIN SELECT RAISE(ABORT,'immutable representation evidence'); END;
     CREATE TRIGGER IF NOT EXISTS no_representation_delete BEFORE DELETE ON enterprise_representations BEGIN SELECT RAISE(ABORT,'immutable representation evidence'); END;`);
+  });
 }
 
 function preview(user, previewHash) {

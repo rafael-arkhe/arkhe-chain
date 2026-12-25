@@ -8,7 +8,7 @@ import {local} from './paths.mjs';
 import {getRun} from './development.mjs';
 import {digest} from './crypto.mjs';
 import {demand} from './documents.mjs';
-import {db,appendEvent,transaction} from './store.mjs';
+import {db,appendEvent,transaction,runSchemaInitOnce} from './store.mjs';
 const exec=promisify(execFile);
 const sha=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function load(path){const bytes=readFileSync(path);demand(bytes.length<=262144,422,'Arquivo de preview excede o limite.');return JSON.parse(bytes);}
@@ -16,7 +16,11 @@ export function cockpitBinding(run){
   return digest(Buffer.concat([Buffer.from('AKG:PREVIEW:COCKPIT:v1\0'),Buffer.from(JSON.stringify({runId:run.id,actorId:run.actorId,moduleId:run.moduleId,baselineDigest:run.baselineDigest,proposalDigest:run.proposalDigest,evidenceDigest:run.evidenceDigest,image:run.image}))]));
 }
 export const PREVIEW_SCHEMA_KEY = 'preview-v1';
-function table(){db().exec('CREATE TABLE IF NOT EXISTS development_preview_links(run_id TEXT PRIMARY KEY,operation_id TEXT NOT NULL)');}
+function table(connection=db()){
+  runSchemaInitOnce(connection, PREVIEW_SCHEMA_KEY, (conn)=>{
+    conn.exec('CREATE TABLE IF NOT EXISTS development_preview_links(run_id TEXT PRIMARY KEY,operation_id TEXT NOT NULL)');
+  });
+}
 // Dependency injection is for tests only; production paths are operator-controlled.
 export function createPreviewBridge({configuration,runFor,execute,linkFor,saveLink}){
   function context(user,id,required=true){

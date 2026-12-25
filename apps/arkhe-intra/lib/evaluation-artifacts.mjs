@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync, readFileSync, lstatSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { local } from './paths.mjs';
-import { db } from './store.mjs';
+import { db, runSchemaInitOnce } from './store.mjs';
 import { demand } from './documents.mjs';
 import { hash, canonical, preregisteredManifestVersion, validatePreregisteredManifest, ComputeCostSummary, COMPUTE_COST_NOT_INFORMED, f3CycleBudgetPolicy } from './evaluation-core.mjs';
 const directory=join(local,'evaluation-artifacts');
@@ -16,12 +16,14 @@ export const AUXILIARY_SCHEMA_KEYS = Object.freeze({
   development: 'development-v1',
   preview: 'preview-v1',
 });
-export function evaluationTables() {
-  db().exec(`CREATE TABLE IF NOT EXISTS evaluation_artifacts(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+export function evaluationTables(connection = db()) {
+  runSchemaInitOnce(connection, EVALUATION_ARTIFACTS_SCHEMA_KEY, (conn) => {
+    conn.exec(`CREATE TABLE IF NOT EXISTS evaluation_artifacts(id TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS no_artifact_update BEFORE UPDATE ON evaluation_artifacts BEGIN SELECT RAISE(ABORT,'immutable artifact'); END;
     CREATE TRIGGER IF NOT EXISTS no_artifact_delete BEFORE DELETE ON evaluation_artifacts BEGIN SELECT RAISE(ABORT,'immutable artifact'); END;
     CREATE TABLE IF NOT EXISTS evaluation_studies(id TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS evaluation_cycles(id TEXT PRIMARY KEY,study_id TEXT NOT NULL,value TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS ${EVALUATION_REQUIRED_INDEXES.cyclesByStudy} ON evaluation_cycles(study_id);
     CREATE TRIGGER IF NOT EXISTS freeze_study_baseline BEFORE UPDATE ON evaluation_studies WHEN
       json_extract(OLD.value,'$.baseline') IS NOT json_extract(NEW.value,'$.baseline') OR
       json_extract(OLD.value,'$.image') IS NOT json_extract(NEW.value,'$.image') OR
@@ -42,8 +44,10 @@ export function evaluationTables() {
       BEGIN SELECT RAISE(ABORT,'immutable evaluation evidence'); END;
     CREATE TABLE IF NOT EXISTS evaluation_secrets(id TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS evaluation_history(seq INTEGER PRIMARY KEY AUTOINCREMENT,study_id TEXT NOT NULL,value TEXT NOT NULL,previous TEXT NOT NULL,hash TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS ${EVALUATION_REQUIRED_INDEXES.historyByStudySeq} ON evaluation_history(study_id, seq);
     CREATE TRIGGER IF NOT EXISTS no_evaluation_history_update BEFORE UPDATE ON evaluation_history BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS no_evaluation_history_delete BEFORE DELETE ON evaluation_history BEGIN SELECT RAISE(ABORT,'append only'); END;`);
+  });
 }
 function safePath(path) {return typeof path==='string' && /^(Cargo\.(toml|lock)|(kernel|cognition|governance|work|evidence|orchestration|storage\/sql|verification\/crates|integration)\/[A-Za-z0-9_./-]+)$/.test(path) && !path.split('/').some(part=>part==='..'||part==='.'||part==='');}
 export function freezeArtifact(snapshot,manifest,preregisteredManifest) {

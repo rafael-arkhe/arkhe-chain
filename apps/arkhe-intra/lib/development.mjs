@@ -15,7 +15,7 @@ let configuration = {};
 try { configuration = JSON.parse(readFileSync(join(local, 'development.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
 const sourceRoot = resolve(process.env.ARKHE_DEVELOPMENT_ROOT || configuration.sourceRoot || root);
 const sandboxImage = () => process.env.ARKHE_SANDBOX_IMAGE || configuration.image;
-import { db, appendEvent, transaction } from './store.mjs';
+import { db, appendEvent, transaction, runSchemaInitOnce } from './store.mjs';
 import { demand } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { askOllama } from './ollama.mjs';
@@ -60,7 +60,11 @@ export function catalog() {
   }; });
 }
 export const DEVELOPMENT_SCHEMA_KEY = 'development-v1';
-function table() { db().exec('CREATE TABLE IF NOT EXISTS development_runs(id TEXT PRIMARY KEY,value TEXT NOT NULL)'); }
+function table(connection = db()) {
+  runSchemaInitOnce(connection, DEVELOPMENT_SCHEMA_KEY, (conn) => {
+    conn.exec('CREATE TABLE IF NOT EXISTS development_runs(id TEXT PRIMARY KEY,value TEXT NOT NULL)');
+  });
+}
 function save(run) { table(); db().prepare('INSERT INTO development_runs(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(run.id, JSON.stringify(run)); }
 export function getRun(id) { table(); const row = db().prepare('SELECT value FROM development_runs WHERE id=?').get(id); demand(row, 404, 'Execução não encontrada.'); return JSON.parse(row.value); }
 function owner(user) { demand(user.role === 'owner', 403, 'A bancada de desenvolvimento exige governança.'); }
