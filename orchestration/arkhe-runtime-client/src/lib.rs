@@ -660,14 +660,13 @@ impl RuntimeCredentialProvider {
                         "ator/tenant vazio para troca de token".into(),
                     ));
                 }
-                let resp = http
-                    .post(exchange_url)
-                    .json(&serde_json::json!({
+                let resp =
+                    apply_w3c_trace_headers(http.post(exchange_url).json(&serde_json::json!({
                         "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
                         "tenant_id": tenant_id,
                         "audience": RUNTIME_TOKEN_AUDIENCE,
                         "scope": scope,
-                    }))
+                    })))
                     .send()
                     .await
                     .map_err(|source| RuntimeClientError::Transport {
@@ -1573,6 +1572,7 @@ impl ArkheRuntimeClient {
         req: reqwest::RequestBuilder,
         actor: &str,
     ) -> Result<reqwest::RequestBuilder, RuntimeClientError> {
+        let req = apply_w3c_trace_headers(req);
         let effective_actor = if actor.trim().is_empty() {
             self.default_actor.as_str()
         } else {
@@ -1819,15 +1819,13 @@ impl ArkheRuntimeClient {
     /// Verifica a sonda de liveness `GET /healthz` do `arkhe-runtime`.
     pub async fn healthz(&self) -> Result<Value, RuntimeClientError> {
         let url = format!("{}/healthz", self.base_url);
-        let resp =
-            self.http
-                .get(&url)
-                .send()
-                .await
-                .map_err(|source| RuntimeClientError::Transport {
-                    url: url.clone(),
-                    source,
-                })?;
+        let resp = apply_w3c_trace_headers(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
         parse_json_response(resp, self.policy.max_response_bytes).await
     }
 
@@ -1876,6 +1874,23 @@ impl ArkheRuntimeClient {
 /// Aplica os cabeçalhos W3C Trace Context (`traceparent` e opcionalmente `tracestate`)
 /// do span ativo a uma requisição `reqwest::RequestBuilder`, sem sobrescrever cabeçalhos
 /// já definidos explicitamente pelo chamador.
+#[cfg(feature = "telemetry")]
+pub fn apply_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |builder, name| {
+            builder
+                .try_clone()
+                .and_then(|cloned| cloned.build().ok())
+                .is_some_and(|built| built.headers().contains_key(name))
+        },
+        |builder, name, value| builder.header(name, value),
+    )
+}
+
+/// Aplica os cabeçalhos W3C Trace Context (`traceparent` e opcionalmente `tracestate`)
+/// quando a feature `telemetry` está desabilitada (no-op seguro).
+#[cfg(not(feature = "telemetry"))]
 pub fn apply_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     req
 }
@@ -3484,12 +3499,12 @@ mod tests {
 
         init_test_telemetry().await;
 
+        type CapturedTraceHeaders = Arc<Mutex<Option<(String, Option<String>)>>>;
+
         let expected_trace_id = "aa11bb22cc33dd44ee55ff6677889900";
         let expected_tracestate = "arkhe=runtime-client-healthz-exchange";
-        let healthz_headers: Arc<Mutex<Option<(String, Option<String>)>>> =
-            Arc::new(Mutex::new(None));
-        let exchange_headers: Arc<Mutex<Option<(String, Option<String>)>>> =
-            Arc::new(Mutex::new(None));
+        let healthz_headers: CapturedTraceHeaders = Arc::new(Mutex::new(None));
+        let exchange_headers: CapturedTraceHeaders = Arc::new(Mutex::new(None));
         let h_cap = Arc::clone(&healthz_headers);
         let e_cap = Arc::clone(&exchange_headers);
 

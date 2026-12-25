@@ -41,15 +41,23 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         let client =
             arkhe_ask::build_blocking_egress_client(Duration::from_secs(10), allow_loopback, None)
                 .map_err(|_| ChainError::RpcUnavailable)?;
-        let resp = client
-            .post(&self.endpoint)
-            .bearer_auth(&self.bearer_token)
-            .json(&serde_json::json!({
-                "key_id": self.key_id,
-                "digest_b64": STANDARD.encode(artifact_sha256),
-            }))
-            .send()
-            .map_err(|_| ChainError::RpcUnavailable)?;
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            client
+                .post(&self.endpoint)
+                .bearer_auth(&self.bearer_token)
+                .json(&serde_json::json!({
+                    "key_id": self.key_id,
+                    "digest_b64": STANDARD.encode(artifact_sha256),
+                })),
+            |builder, name| {
+                builder
+                    .try_clone()
+                    .and_then(|cloned| cloned.build().ok())
+                    .is_some_and(|built| built.headers().contains_key(name))
+            },
+            |builder, name, value| builder.header(name, value),
+        );
+        let resp = req.send().map_err(|_| ChainError::RpcUnavailable)?;
         if !resp.status().is_success() {
             return Err(ChainError::RpcAuth);
         }

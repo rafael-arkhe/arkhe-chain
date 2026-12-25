@@ -644,11 +644,20 @@ impl RitualAnchorGateway for HttpRitualAnchorGateway {
             timestamp_imprint_hex: hex::encode(timestamp_imprint),
             witness_domain_hex: hex::encode(witness_domain),
         };
-        let resp = self
-            .client
-            .post(&endpoint)
-            .bearer_auth(&self.bearer_token)
-            .json(&payload)
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            self.client
+                .post(&endpoint)
+                .bearer_auth(&self.bearer_token)
+                .json(&payload),
+            |builder, name| {
+                builder
+                    .try_clone()
+                    .and_then(|cloned| cloned.build().ok())
+                    .is_some_and(|built| built.headers().contains_key(name))
+            },
+            |builder, name, value| builder.header(name, value),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|_| Error::Rejected("anchor gateway request failed"))?;

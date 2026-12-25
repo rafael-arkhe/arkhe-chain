@@ -248,19 +248,25 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
         let mut last_err = String::from("no OpenTimestamps calendars configured");
         for calendar in &self.calendars {
             let url = format!("{calendar}/digest");
-            let resp = match self
-                .client
-                .post(&url)
-                .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
-                .body(digest.to_vec())
-                .send()
-                .await
-            {
+            let req = arkhe_telemetry::apply_w3c_trace_headers(
+                self.client
+                    .post(&url)
+                    .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
+                    .body(digest.to_vec()),
+                |builder, name| {
+                    builder
+                        .try_clone()
+                        .and_then(|cloned| cloned.build().ok())
+                        .is_some_and(|built| built.headers().contains_key(name))
+                },
+                |builder, name, value| builder.header(name, value),
+            );
+            let resp = match req.send().await {
                 Ok(r) => r,
                 Err(err) => {
                     last_err = format!("OTS calendar {calendar} request failed: {err}");
@@ -314,11 +320,20 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
         crate::validate_outbound_url(base, self.allow_loopback)
             .map_err(|e| format!("URL de calendário OpenTimestamps rejeitada ({base}): {e}"))?;
         let url = format!("{base}/timestamp/{}", hex::encode(commitment));
-        let resp = self
-            .client
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
-            .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1")
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            self.client
+                .get(&url)
+                .header(reqwest::header::USER_AGENT, "arkhe-ask-ots/0.1")
+                .header(reqwest::header::ACCEPT, "application/vnd.opentimestamps.v1"),
+            |builder, name| {
+                builder
+                    .try_clone()
+                    .and_then(|cloned| cloned.build().ok())
+                    .is_some_and(|built| built.headers().contains_key(name))
+            },
+            |builder, name, value| builder.header(name, value),
+        );
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("OTS upgrade request to {base} failed: {e}"))?;
@@ -1320,8 +1335,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let calendar_url = format!("http://{addr}");
         let calendar_ops = sample_pending_calendar_ops(&calendar_url);
-        let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type CapturedRequests = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
+
+        let captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
 
         let server = tokio::spawn(async move {
