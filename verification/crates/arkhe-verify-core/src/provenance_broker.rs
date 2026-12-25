@@ -10,6 +10,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "provenance_broker_host.rs"]
+mod provenance_broker_host;
+
 pub const PROFILE_V1: &str = "arkhe-broker-local-v1";
 pub const PROFILE_V2: &str = "arkhe-broker-local-v2";
 pub const MAX_CHUNKS: usize = 32;
