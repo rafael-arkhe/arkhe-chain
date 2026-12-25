@@ -27,6 +27,23 @@ from arkhe_runtime.experiment_contract import (
 
 ASM_PROPOSAL_SCHEMA_VERSION = "arkhe.asm.transition-proposal.v1"
 ASM_CYCLE_REPORT_SCHEMA_VERSION = "arkhe.asm.cycle-report.v1"
+ACTION_TYPE_STATE_TRANSITION: int = 2
+
+
+def _extract_receipt_field(receipt: object, field_name: str) -> Any:
+    if isinstance(receipt, Mapping):
+        return receipt.get(field_name)
+    return getattr(receipt, field_name, None)
+
+
+def _is_empty_or_zero_hex(value: object) -> bool:
+    if not isinstance(value, str):
+        return True
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return True
+    raw = cleaned[2:] if cleaned.startswith("0x") else cleaned
+    return not raw or set(raw) == {"0"}
 
 
 class AsmValidationError(ValueError):
@@ -361,6 +378,19 @@ class AutonomousStateController(Protocol):
         reason: str = "backpropagate_relevance",
     ) -> tuple[WorkingMemorySlot, AsmTransitionProposal]: ...
 
+    def plan_cycle(
+        self,
+        signals: Sequence[Mapping[str, Any]],
+    ) -> tuple[AsmTransitionProposal, ...]: ...
+
+    def apply_approved_proposal(
+        self,
+        proposal: AsmTransitionProposal,
+        receipt: Mapping[str, Any] | Any,
+        *,
+        expected_candidate_digest: str | None = None,
+    ) -> WorkingMemorySlot: ...
+
     def evaluate_cycle(
         self,
         signals: Sequence[Mapping[str, Any]],
@@ -658,6 +688,139 @@ class AutonomousStateManager:
         self._slots[slot.slot_id] = slot
         self._proposals.append(proposal)
         return slot, proposal
+
+    def plan_cycle(
+        self,
+        signals: Sequence[Mapping[str, Any]],
+    ) -> tuple[AsmTransitionProposal, ...]:
+        """Planeja transições ASM puramente em cópia isolada, sem nunca mutar `self._slots`."""
+        report = self.evaluate_cycle(signals, mutate=False)
+        return report.proposals
+
+    def apply_approved_proposal(
+        self,
+        proposal: AsmTransitionProposal,
+        receipt: Mapping[str, Any] | Any,
+        *,
+        expected_candidate_digest: str | None = None,
+    ) -> WorkingMemorySlot:
+        """Efetiva uma `AsmTransitionProposal` somente com recibo aprovado `STATE_TRANSITION` (fail-closed)."""
+        if not isinstance(proposal, AsmTransitionProposal):
+            raise AsmValidationError(
+                "proposal deve ser instância válida de AsmTransitionProposal.",
+                invariant="ASM-G3",
+            )
+        recomputed_digest = _canonical_digest_jcs(
+            proposal.to_canonical_payload(), invariant="ASM-G3"
+        )
+        if proposal.canonical_digest != recomputed_digest:
+            raise AsmValidationError(
+                "canonical_digest da proposta ASM divergente do SHA-256 JCS (fail-closed).",
+                invariant="ASM-G3",
+            )
+
+        if receipt is None:
+            raise AsmValidationError(
+                "Recibo de ActionGate ausente para transição de estado ASM (fail-closed).",
+                invariant="ASM-G3",
+            )
+        approved = _extract_receipt_field(receipt, "approved")
+        if approved is not True:
+            raise AsmValidationError(
+                "Recibo de ActionGate não aprovado para transição de estado ASM (fail-closed).",
+                invariant="ASM-G3",
+            )
+        action_type = _extract_receipt_field(receipt, "action_type")
+        if (
+            isinstance(action_type, bool)
+            or not isinstance(action_type, int)
+            or action_type != ACTION_TYPE_STATE_TRANSITION
+        ):
+            raise AsmValidationError(
+                f"Recibo de ActionGate exige action_type={ACTION_TYPE_STATE_TRANSITION} "
+                f"(STATE_TRANSITION); recebido {action_type!r}.",
+                invariant="ASM-G3",
+            )
+        receipt_hash = _extract_receipt_field(receipt, "receipt_hash")
+        if _is_empty_or_zero_hex(receipt_hash):
+            raise AsmValidationError(
+                "Recibo de ActionGate exige receipt_hash não nulo e não zerado (fail-closed).",
+                invariant="ASM-G3",
+            )
+        if expected_candidate_digest is not None:
+            expected_digest = _validate_non_empty_str(
+                expected_candidate_digest,
+                "expected_candidate_digest",
+                invariant="ASM-G3",
+            )
+        else:
+            expected_digest = proposal.canonical_digest
+
+        receipt_digest = _extract_receipt_field(receipt, "asm_candidate_digest")
+        if not isinstance(receipt_digest, str) or receipt_digest.strip() != expected_digest:
+            raise AsmValidationError(
+                "asm_candidate_digest do recibo diverge do digest esperado da proposta ASM (fail-closed).",
+                invariant="ASM-G3",
+            )
+
+        prev = self._slots.get(proposal.slot_id)
+        if proposal.decision is AsmDecisionKind.RETAIN:
+            if prev is not None and prev.status is AsmStateStatus.RETIRED:
+                raise AsmValidationError(
+                    f"Slot '{proposal.slot_id}' já está RETIRED; sobrescrita destrutiva proibida.",
+                    invariant="ASM-G1",
+                )
+            if proposal.to_status is not AsmStateStatus.ACTIVE:
+                raise AsmValidationError(
+                    "Proposta RETAIN exige to_status=ACTIVE.",
+                    invariant="ASM-G3",
+                )
+        elif proposal.decision is AsmDecisionKind.COMPRESS:
+            if prev is None or prev.status is AsmStateStatus.RETIRED:
+                raise AsmValidationError(
+                    f"Slot '{proposal.slot_id}' indisponível ou RETIRED para COMPRESS.",
+                    invariant="ASM-G1",
+                )
+            if proposal.to_status is not AsmStateStatus.COMPRESSED:
+                raise AsmValidationError(
+                    "Proposta COMPRESS exige to_status=COMPRESSED.",
+                    invariant="ASM-G3",
+                )
+        elif proposal.decision is AsmDecisionKind.RETIRE:
+            if prev is None:
+                raise AsmValidationError(
+                    f"Slot '{proposal.slot_id}' inexistente para aposentadoria não destrutiva.",
+                    invariant="ASM-G1",
+                )
+            if proposal.to_status is not AsmStateStatus.RETIRED or proposal.retired_pointer is None:
+                raise AsmValidationError(
+                    "Proposta RETIRE exige to_status=RETIRED e retired_pointer não vazio.",
+                    invariant="ASM-G3",
+                )
+        elif proposal.decision is AsmDecisionKind.RETRO_REWEIGHT:
+            if prev is None or prev.status is AsmStateStatus.RETIRED:
+                raise AsmValidationError(
+                    f"Slot '{proposal.slot_id}' indisponível ou RETIRED para RETRO_REWEIGHT.",
+                    invariant="ASM-G1",
+                )
+
+        slot = WorkingMemorySlot(
+            slot_id=proposal.slot_id,
+            content_digest=proposal.content_digest,
+            uncertainty=proposal.uncertainty,
+            relevance_score=proposal.relevance_score,
+            status=proposal.to_status,
+            provenance_refs=proposal.provenance_refs,
+            retired_pointer=proposal.retired_pointer,
+            tau_tag=proposal.tau_tag,
+        )
+        # Nunca executa `del`/`pop`; preserva histórico imutável de slots aposentados.
+        self._slots[slot.slot_id] = slot
+        if slot.slot_id not in self._order:
+            self._order.append(slot.slot_id)
+        self._proposals.append(proposal)
+        self._seq += 1
+        return slot
 
     def evaluate_cycle(
         self,

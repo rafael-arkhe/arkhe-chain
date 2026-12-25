@@ -37,6 +37,10 @@ from arkhe_runtime.action_gate_client import (
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.autonomous_state_manager import (
     AsmCycleReport,
+    AsmDecisionKind,
+    AsmStateStatus,
+    AsmTransitionProposal,
+    AsmValidationError,
     AutonomousStateController,
     AutonomousStateManager,
 )
@@ -98,6 +102,7 @@ from arkhe_runtime.operational_governance import (
     ActionGateDecision,
     AsmActionReceipt,
     AsmSlotCandidateAct,
+    AsmTransitionKind,
 )
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
@@ -543,6 +548,28 @@ class AsmSlotStateManager:
         return slot
 
 
+_ASM_DECISION_TO_TRANSITION_KIND: dict[AsmDecisionKind, AsmTransitionKind] = {
+    AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
+    AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
+    AsmDecisionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
+    AsmDecisionKind.RETRO_REWEIGHT: AsmTransitionKind.ASM_RETRO_REWEIGHT,
+}
+
+
+def _asm_proposal_to_candidate_act(
+    proposal: AsmTransitionProposal,
+    *,
+    action_scope: str = "scope:asm:working-memory:v1",
+) -> AsmCandidateAct:
+    return AsmCandidateAct(
+        transition_kind=_ASM_DECISION_TO_TRANSITION_KIND[proposal.decision],
+        target_keys=(proposal.slot_id,),
+        rationale_digest=proposal.canonical_digest,
+        action_scope=action_scope,
+        causal_parents=proposal.provenance_refs,
+    )
+
+
 class AgenticCognitiveCycle:
     def __init__(
         self,
@@ -636,6 +663,7 @@ class AgenticCognitiveCycle:
         self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
         self.asm_state_transition_receipts: list[dict[str, Any]] = []
+        self._asm_gate_step_seq: int = 0
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
         self.asm: AsmSlotStateManager = asm if asm is not None else AsmSlotStateManager()
@@ -1791,6 +1819,7 @@ class AgenticCognitiveCycle:
         retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
         security_context: RetrievalSecurityContextBinding | None = None,
         working_signals: Sequence[Mapping[str, Any]] | None = None,
+        defer_asm_commit: bool = False,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -1945,10 +1974,48 @@ class AgenticCognitiveCycle:
         ]
         if working_signals:
             cycle_asm_signals.extend(working_signals)
-        asm_report: AsmCycleReport = self.asm_controller.evaluate_cycle(
-            cycle_asm_signals,
-            mutate=mutate,
-        )
+        if not mutate or defer_asm_commit:
+            asm_report: AsmCycleReport = self.asm_controller.evaluate_cycle(
+                cycle_asm_signals,
+                mutate=False,
+            )
+        else:
+            planned_proposals = self.asm_controller.plan_cycle(cycle_asm_signals)
+            applied_proposals: list[AsmTransitionProposal] = []
+            for proposal in planned_proposals:
+                candidate_act = _asm_proposal_to_candidate_act(proposal)
+                asm_step_index = self._asm_gate_step_seq
+                self._asm_gate_step_seq += 1
+                try:
+                    gate_outcome = self.propose_asm_state_transition(
+                        candidate_act,
+                        goal=str(drive.get("goal", "asm:working_memory")),
+                        anchor=anchor,
+                        telemetry=telemetry,
+                        step_index=asm_step_index,
+                    )
+                except Exception:
+                    continue
+                receipt = gate_outcome.get("receipt")
+                if gate_outcome.get("approved") is True and receipt is not None:
+                    try:
+                        self.asm_controller.apply_approved_proposal(
+                            proposal,
+                            receipt,
+                            expected_candidate_digest=candidate_act.digest(),
+                        )
+                    except AsmValidationError:
+                        continue
+                    applied_proposals.append(proposal)
+            all_asm_slots = self.asm_controller.slots()
+            asm_report = AsmCycleReport(
+                active_slots=tuple(s for s in all_asm_slots if s.status is AsmStateStatus.ACTIVE),
+                compressed_slots=tuple(
+                    s for s in all_asm_slots if s.status is AsmStateStatus.COMPRESSED
+                ),
+                retired_slots=tuple(s for s in all_asm_slots if s.status is AsmStateStatus.RETIRED),
+                proposals=tuple(applied_proposals),
+            )
         recalled_receipts: list[AnchoredReceipt] = []
         if self.episodic_memory is not None:
             recalled_receipts = self.episodic_memory.recall_for_planning()
@@ -2278,6 +2345,7 @@ class AgenticCognitiveCycle:
                 retrieved_memories=retrieved_memories,
                 retrieval_candidates=retrieval_candidates,
                 security_context=security_context,
+                defer_asm_commit=True,
             )
             anchor = decision["anchor"]
             resolved_embedding: CanonicalTaskEmbedding = decision["task_embedding"]
@@ -3134,6 +3202,7 @@ class AgenticCognitiveCycle:
         goal: str = "asm:working_memory",
         anchor: str = "state:asm",
         telemetry: dict[str, Any] | None = None,
+        step_index: int | None = None,
     ) -> dict[str, Any]:
         """Medeia uma transição de estado ASM (`ASM_*`) pelo `ActionGate` em modo fail-closed (ASM-G3)."""
         if not isinstance(candidate_act, AsmCandidateAct):
@@ -3175,13 +3244,14 @@ class AgenticCognitiveCycle:
         merged_telemetry["asm_candidate_act"] = candidate_act.canonical_payload()
         merged_telemetry["asm_candidate_digest"] = candidate_act.digest()
 
+        effective_step_index = self.step_index if step_index is None else int(step_index)
         if isinstance(self.action_gate_client, EvmActionGateClient):
             receipt = self.action_gate_client.execute_state_transition(
                 candidate_act,
                 goal=goal,
                 anchor=anchor,
                 telemetry=merged_telemetry,
-                step_index=self.step_index,
+                step_index=effective_step_index,
             )
             receipt_dict = receipt.to_dict()
             approved = (
@@ -3221,7 +3291,7 @@ class AgenticCognitiveCycle:
             goal=goal,
             anchor=anchor,
             telemetry=merged_telemetry,
-            step_index=self.step_index,
+            step_index=effective_step_index,
             causal_parents=candidate_act.causal_parents,
             strict_onchain_finality=self.strict_onchain_finality,
         )
