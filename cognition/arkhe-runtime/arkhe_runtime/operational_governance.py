@@ -7644,14 +7644,37 @@ class OperationalGovernanceController:
             if autonomy_stage is not None
             else self._autonomy_stage
         )
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityToken,
+            AuthorityTokenError,
+        )
+
+        if (
+            isinstance(shadow_only, bool)
+            and not shadow_only
+            and (
+                effective_stage.level >= AutonomyStage.ASI_2.level
+                or (
+                    isinstance(requested_c2_level, int)
+                    and not isinstance(requested_c2_level, bool)
+                    and requested_c2_level >= 2
+                )
+            )
+            and human_escalation_budget is None
+        ):
+            from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+            raise AuthorityTokenError(
+                f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                f"HumanEscalationBudget obrigatório para emissão não-shadow em estágio "
+                f"{effective_stage.value} (C2={requested_c2_level})."
+            )
         self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
             shadow_only=shadow_only,
             autonomy_stage=effective_stage,
             requested_c2_level=requested_c2_level,
             preconditions=transition_gate_preconditions,
         )
-        from arkhe_runtime.metacognition.graduated_response import AuthorityToken
-
         return AuthorityToken.sign(
             token_id=token_id,
             subject_did=subject_did,

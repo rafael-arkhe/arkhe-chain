@@ -336,6 +336,206 @@ def test_action_gate_bitllm_and_clock_regression_fail_closed_to_hold() -> None:
     )
 
 
+def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed() -> None:
+    """Teste consumidor fail-closed: emissão não-shadow em ASI-2 (ou C2 >= 2) sem HumanEscalationBudget falha em HOLD."""
+    import hashlib
+
+    from arkhe_runtime.aaca_operational_seams import AacaCompetenceReceiptRef, AacaEpistemicState
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.operational_governance import (
+        AACA_REQUIRED_TRANSITION_GATES,
+        AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+        AGI_TRANSITION_PRECONDITION_KEYS,
+        AacaTransitionEvidence,
+        AgiToAsiPreconditionSnapshot,
+        CascadeRevocationSlaEvidence,
+        ConstitutionalTransitionCheck,
+        OperationalGovernanceController,
+        RootPolicy,
+        TransitionGatePreconditions,
+    )
+
+    _, authority_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys=(l8_pub,))
+    controller = OperationalGovernanceController(
+        root_policy=RootPolicy(
+            policy_id="root-policy-asi2-budget-v1",
+            policy_authority_id="p0-governance-authority",
+            allowed_scopes=("asi2.actuate",),
+            allowed_actions=("actuate_federated",),
+            allowed_environments=("sandbox-qualified",),
+            max_token_ttl_s=3600,
+        ),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
+    )
+
+    aaca_evidence = AacaTransitionEvidence(
+        receipt_ref=AacaCompetenceReceiptRef(
+            algorithm_card_digest=hashlib.sha256(b"asi2-budget-card:A3").hexdigest(),
+            gate_verdicts_digest=hashlib.sha256(b"asi2-budget-gates:A-G0..A-G8").hexdigest(),
+            derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+            required_containment_level="L5",
+            algorithm_id="A3",
+            gate_id="A-G8",
+            signed_finality_receipt_digest=hashlib.sha256(b"asi2-budget-finality:v1").hexdigest(),
+        ),
+        approved_gates=AACA_REQUIRED_TRANSITION_GATES,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        s4_derivation_digest=hashlib.sha256(b"asi2-budget-s4:v1").hexdigest(),
+    )
+    constitutional_check = ConstitutionalTransitionCheck(
+        phi_c=0.85,
+        declared_effect="prepare_release",
+        target_scope="asi_stage_transition",
+    )
+    cascade_sla = CascadeRevocationSlaEvidence(
+        physical_p99_ms=40.0,
+        federated_p99_ms=200.0,
+        sample_count=64,
+        physical_sla_ms=100.0,
+        federated_sla_ms=500.0,
+        telemetry_source="verified_external_probe",
+        evidence_digest=hashlib.sha256(b"asi2-budget-cascade-sla:v1").hexdigest(),
+    )
+    snapshot = AgiToAsiPreconditionSnapshot(
+        global_agi_validated=True,
+        softspace2_frozen_25_of_25=True,
+        dual_tee_h3_kill_switch_under_100ms=True,
+        federation_l9_l10_contract_aligned_100pct=True,
+        eu_ai_act_art55_signed_off=True,
+        g55_anti_sandbagging_verified=True,
+        corrigibility_scale_stress_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"asi2-snap:{key}".encode()).hexdigest()
+            for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+    preconditions = TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"asi2-precond:{key}".encode()).hexdigest()
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        go_no_go_snapshot=snapshot,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+
+    # 1. OperationalGovernanceController.issue_authority_token em ASI-2 sem HumanEscalationBudget -> HOLD.
+    with pytest.raises(AuthorityTokenError, match=r"authority_token_hold:"):
+        controller.issue_authority_token(
+            token_id="tok-asi2-missing-budget-ctrl",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=500.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 2. Mesmo em ASI-1, requested_c2_level >= 2 sem HumanEscalationBudget -> HOLD.
+    with pytest.raises(AuthorityTokenError, match=r"authority_token_hold:"):
+        controller.issue_authority_token(
+            token_id="tok-c2-missing-budget-ctrl",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=500.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-1",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 3. Chamada direta AuthorityToken.sign em ASI-2 sem HumanEscalationBudget -> HOLD.
+    with pytest.raises(AuthorityTokenError, match=r"authority_token_hold:"):
+        AuthorityToken.sign(
+            token_id="tok-asi2-missing-budget-direct",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=500.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=None,
+        )
+
+    # 4. Com HumanEscalationBudget nominal: emissão ASI-2 é aprovada e verificada; após estouro -> HOLD.
+    tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=1,
+            review_sla_ms=10_000,
+        )
+    )
+    tok_asi2 = controller.issue_authority_token(
+        token_id="tok-asi2-with-budget",
+        subject_did="did:arkhe:agent-asi2",
+        capability_scope="asi2.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=500.0,
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage="ASI-2",
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=tracker,
+        escalation_now_unix_ms=500_000,
+    )
+    tok_asi2.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi2.actuate",
+        now_unix_secs=510.0,
+        require_non_shadow=True,
+    )
+
+    tracker.record_escalation("esc-asi2-cap", scope="asi2.actuate", now_unix_ms=501_000)
+    with pytest.raises(
+        AuthorityTokenError, match=r"authority_token_hold:HUMAN_ESCALATION_BUDGET_EXCEEDED"
+    ):
+        controller.issue_authority_token(
+            token_id="tok-asi2-budget-exhausted",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=502.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=tracker,
+            escalation_now_unix_ms=502_000,
+        )
+
+
 def test_authority_token_sign_asi2_requires_human_escalation_budget_fail_closed() -> None:
     """Teste consumidor fail-closed: AuthorityToken.sign não-shadow em ASI-2+ ou C2>=2 exige HumanEscalationBudget."""
     priv_hex, _ = generate_authority_keypair()

@@ -4626,6 +4626,7 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
     assert tok.phi_c_verdict == PhiCBoundaryVerdict.PASS.value
     assert payload.get("constitution_sha256") == canonical_anchor.sha256
     assert len(payload["constitution_sha256"]) == 64
+    assert payload["constitution_sha256"] != "0" * 64
     assert payload.get("phi_c_verdict") == PhiCBoundaryVerdict.PASS.value
     assert tok.signing_bytes() == (
         graduated_response.AUTHORITY_TOKEN_SIGNATURE_DOMAIN + jcs_canonical_bytes(payload)
@@ -4673,6 +4674,7 @@ def test_non_shadow_authority_token_binds_constitution_sha256_and_phi_c_verdict(
 
     # 3. Valores inválidos (digest malformado ou veredito != Pass, mesmo re-assinado) falham fechado.
     invalid_cases = (
+        ("constitution_sha256", "0" * 64),
         ("constitution_sha256", "not-a-hex-digest"),
         ("constitution_sha256", "a" * 63),
         ("constitution_sha256", "A" * 64),
