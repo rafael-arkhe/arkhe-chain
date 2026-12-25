@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,16 @@ FEDERATED_VECTOR_MIRRORS: tuple[tuple[str, str, str], ...] = (
         "tests/vectors/aaca_conformance_v1.json",
         "tests/vectors/aaca_conformance_v1.json",
     ),
+    (
+        "akg_federated_conformance",
+        "tests/vectors/akg_federated_conformance_v1.json",
+        "tests/vectors/akg_federated_conformance_v1.json",
+    ),
+    (
+        "akg_unified",
+        "tests/vectors/akg_unified_v1.json",
+        "tests/vectors/akg_unified_v1.json",
+    ),
 )
 HARNESS_CONTRACT_SCHEMA_VERSION = "arkhe.f3.unified-ood-harness.v1"
 HARNESS_CONTRACT_PROTOCOL_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
@@ -75,10 +86,88 @@ PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 
 
+def loads_strict_json_object(raw: str) -> dict[str, object]:
+    """Desserializa um objeto JSON sob disciplina estrita AACA/F0.1 (NFC + sem duplicatas/não finitos)."""
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw).__name__}"
+        )
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "Entrada JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
+        ) from exc
+
+    def _reject_non_finite_constant(token: str) -> object:
+        raise ValueError(f"Constante JSON não finita proibida sob disciplina AACA/F0.1: {token!r}")
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        seen_raw_keys: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "Chave JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
+                ) from exc
+            normalized_key = unicodedata.normalize("NFC", key)
+            if key in seen_raw_keys:
+                raise ValueError(f"Chave JSON duplicada proibida sob disciplina AACA/F0.1: {key!r}")
+            if normalized_key in result:
+                raise ValueError(
+                    "Colisão de chaves JSON após normalização NFC proibida sob "
+                    f"disciplina AACA/F0.1: {normalized_key!r}"
+                )
+            seen_raw_keys.add(key)
+            result[normalized_key] = value
+        return result
+
+    parsed = json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs_hook,
+        parse_constant=_reject_non_finite_constant,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("Documento JSON deve ser um objeto JSON válido sob disciplina AACA/F0.1")
+    return parsed
+
+
+def _normalize_nfc_json_value(value: object) -> object:
+    """Normaliza recursivamente strings e chaves de mapeamentos de UTF-8 para Unicode NFC."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("String com UTF-8 inválido proibida sob disciplina AACA/F0.1") from exc
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, Mapping):
+        normalized: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"Chave JSON deve ser str sob disciplina AACA/F0.1, obtido {type(key).__name__}"
+                )
+            norm_key = _normalize_nfc_json_value(key)
+            assert isinstance(norm_key, str)
+            if norm_key in normalized:
+                raise ValueError(
+                    "Colisão de chaves após normalização NFC em _canonical_json_bytes: "
+                    f"{norm_key!r}"
+                )
+            normalized[norm_key] = _normalize_nfc_json_value(item)
+        return normalized
+    if isinstance(value, (list, tuple)):
+        return [_normalize_nfc_json_value(item) for item in value]
+    return value
+
+
 def _canonical_json_bytes(payload: object) -> bytes:
-    """Serializa payload em JSON canônico UTF-8 determinístico para cálculo de digest SHA-256."""
+    """Serializa payload em JSON canônico UTF-8 (NFC) determinístico para cálculo de digest SHA-256."""
+    normalized_payload = _normalize_nfc_json_value(payload)
     return json.dumps(
-        payload,
+        normalized_payload,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -320,14 +409,10 @@ class HarnessContractParity:
         if not path.is_file():
             return None, [f"[{label}] manifesto do contrato de harness OOD ausente: {path}"]
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raw = loads_strict_json_object(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             return None, [
                 f"[{label}] falha ao ler/decodificar JSON do contrato de harness OOD ({path}): {exc}"
-            ]
-        if not isinstance(raw, dict):
-            return None, [
-                f"[{label}] manifesto do contrato de harness OOD deve ser objeto JSON: {path}"
             ]
         return raw, []
 
@@ -1792,7 +1877,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = arkhe_dir / "verification/arkhe-proof-release/source-manifest.json"
     if manifest_path.is_file():
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = loads_strict_json_object(manifest_path.read_text(encoding="utf-8"))
             for entry in manifest.get("files", []):
                 if str(entry.get("path", "")).startswith("runtime-reference/"):
                     errors.append(

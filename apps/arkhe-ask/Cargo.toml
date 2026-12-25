@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-chain = { path = "../../kernel/arkhe-chain" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
-arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 arkhe-custody = { path = "../arkhe-custody" }
 arkhe-observability.workspace = true
 arkhe-ollama = { path = "../../integration/arkhe-ollama" }
