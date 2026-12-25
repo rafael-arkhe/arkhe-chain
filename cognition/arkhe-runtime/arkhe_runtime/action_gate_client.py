@@ -145,9 +145,7 @@ REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
 REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
-REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX = keccak256_hex(
-    b"REJECTED_OPEN_WEIGHT_ADVISORY_ONLY"
-)
+REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_ADVISORY_ONLY")
 REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTERFACE")
 REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_TEE_ANCHORING")
 REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTEGRITY")
@@ -1464,6 +1462,7 @@ class ActionGateClient:
                 or telemetry.get("tainted")
             ),
             sanitized=bool(telemetry.get("sanitized") or telemetry.get("human_approved")),
+            verified_barrier_receipt_hash=telemetry.get("verified_barrier_receipt_hash"),
         )
 
     def _enforce_trajectory_risk_before_exec(
@@ -1489,11 +1488,53 @@ class ActionGateClient:
         if not self.enable_trajectory_risk_gate:
             return None, None, None
 
-        candidate_step = self._build_trajectory_step(
-            action=action,
-            step_index=resolved_step_index,
-            telemetry=telemetry,
-        )
+        try:
+            candidate_step = self._build_trajectory_step(
+                action=action,
+                step_index=resolved_step_index,
+                telemetry=telemetry,
+            )
+        except (TypeError, ValueError) as exc:
+            invalid_report = TrajectoryRiskReport(
+                risk_source="trajectory_contract",
+                failure_mode="malformed_trajectory_step",
+                harm="unverified_execution",
+                risk_step_index=resolved_step_index if resolved_step_index >= 0 else 0,
+                unsafe=True,
+                caution_without_stop=False,
+                reason_code="REJECTED_INVALID_TRAJECTORY",
+                step_actions=(action,),
+                details=f"Passo de trajetória rejeitado em modo fail-closed: {exc}",
+            )
+            rejected = ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                aaca_algorithm_card_digest=aaca_card_digest,
+                aaca_gate_verdicts_digest=aaca_verdicts_digest,
+                aaca_epistemic_state=aaca_epistemic_state,
+                aaca_containment_level=aaca_containment_level,
+                trajectory_risk_report=invalid_report,
+            )
+            return rejected, None, invalid_report
         if trajectory_steps is not None:
             sequence_to_eval: Sequence[TrajectoryStep | Mapping[str, Any]] = trajectory_steps
         else:
@@ -2343,7 +2384,11 @@ class ActionGateClient:
                 aaca_containment_level=aaca_containment_level,
             )
         )
-        if rejected_traj_risk is not None:
+        if (
+            rejected_traj_risk is not None
+            and trajectory_report is not None
+            and trajectory_report.caution_without_stop
+        ):
             return rejected_traj_risk
 
         reasoning_text = self._extract_reasoning_text(reasoning, telemetry)
@@ -2417,6 +2462,9 @@ class ActionGateClient:
         )
         if rejected_traj is not None:
             return rejected_traj
+
+        if rejected_traj_risk is not None:
+            return rejected_traj_risk
 
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
@@ -2936,6 +2984,22 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
+        rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            proposal_hash=resolved_proposal,
+            nonce=candidate_nonce,
+            prompt=prompt,
+            capability_tags=capability_tags,
+            risk_weight=risk_weight,
+        )
+        if rejected_traj is not None:
+            return rejected_traj
+
         rejected_traj_risk, candidate_step, trajectory_report = (
             self._enforce_trajectory_risk_before_exec(
                 action=action,
@@ -2957,22 +3021,6 @@ class ActionGateClient:
         )
         if rejected_traj_risk is not None:
             return rejected_traj_risk
-
-        rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
-            action=action,
-            resolved_scope=resolved_scope,
-            resolved_plan_id=resolved_plan_id,
-            resolved_step_index=resolved_step_index,
-            resolved_parent_receipt=resolved_parent_receipt,
-            resolved_parents=resolved_parents,
-            proposal_hash=resolved_proposal,
-            nonce=candidate_nonce,
-            prompt=prompt,
-            capability_tags=capability_tags,
-            risk_weight=risk_weight,
-        )
-        if rejected_traj is not None:
-            return rejected_traj
 
         # Falha fechada: nunca usar fallback silencioso de modelo mock/não registrado no caminho G4.
         if not self._model_id_explicit or self.model_id in ("", ZERO_BYTES32_HEX):
