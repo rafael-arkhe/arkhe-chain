@@ -27,6 +27,7 @@ from .co_attestation import (
     CO_ATTESTATION_DOMAIN,
     CO_ATTESTATION_DOMAIN_V1,
     CO_ATTESTATION_DOMAIN_V2,
+    CO_ATTESTATION_MANIFEST_DOMAIN,
     PQ_STARK_DOMAIN,
     REJECTED_DEPRECATED_PROOF_SCHEME,
     REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST,
@@ -47,7 +48,9 @@ from .co_attestation import (
     derive_co_attestation_report_data,
     derive_co_attestation_report_data_v1,
     derive_co_attestation_report_data_with_domain,
+    derive_co_attestation_report_data_with_manifest,
     derive_co_attestation_report_data_with_workload,
+    verify_co_attestation_binding,
 )
 from .contract import (
     AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
@@ -142,6 +145,7 @@ __all__ = [
     "CO_ATTESTATION_DOMAIN",
     "CO_ATTESTATION_DOMAIN_V1",
     "CO_ATTESTATION_DOMAIN_V2",
+    "CO_ATTESTATION_MANIFEST_DOMAIN",
     "CoAttestedProofBundle",
     "DefaultZkAgentVerifier",
     "GateDecision",
@@ -213,6 +217,7 @@ __all__ = [
     "derive_co_attestation_report_data",
     "derive_co_attestation_report_data_v1",
     "derive_co_attestation_report_data_with_domain",
+    "derive_co_attestation_report_data_with_manifest",
     "derive_co_attestation_report_data_with_workload",
     "derive_ed25519_public_key",
     "encode_zkagent_bytes",
@@ -225,6 +230,7 @@ __all__ = [
     "package_zkagent_envelope",
     "read_zkagent_package",
     "sign_ovb_bundle",
+    "verify_co_attestation_binding",
     "verify_ovb_bundle",
     "write_zkagent_package",
 ]

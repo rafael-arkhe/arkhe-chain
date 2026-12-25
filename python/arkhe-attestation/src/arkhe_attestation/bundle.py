@@ -6,7 +6,6 @@ Compartilhados por pipelines de atestação de memória e progresso (`corvo-arkh
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
 
@@ -14,6 +13,7 @@ try:
     from arkhe_native import (
         MmrV2,
         blake3_hex,
+        canonical_json_bytes,
         sign_ed25519,
         sign_mldsa65,
         verify_ed25519,
@@ -22,6 +22,7 @@ try:
 except ImportError:
     MmrV2 = None  # type: ignore[assignment]
     blake3_hex = None  # type: ignore[assignment]
+    canonical_json_bytes = None  # type: ignore[assignment]
     sign_ed25519 = None  # type: ignore[assignment]
     sign_mldsa65 = None  # type: ignore[assignment]
     verify_ed25519 = None  # type: ignore[assignment]
@@ -72,6 +73,12 @@ def _require_mmr():
     return MmrV2
 
 
+def _require_canonical_json():
+    if canonical_json_bytes is None:
+        raise RuntimeError("kernel nativo arkhe_native indisponível (canonical_json_bytes ausente)")
+    return canonical_json_bytes
+
+
 def _hash_text(value: str | bytes) -> str:
     raw = value.encode("utf-8") if isinstance(value, str) else value
     return _require_blake3()(raw)
@@ -117,18 +124,12 @@ def build_wormgraph_node(
 
 
 def canonical_agent_identity(nodes: Sequence[Mapping[str, Any]]) -> str:
-    """Calcula a identidade canônica do agente sobre a lista ordenada de nós.
+    """Calcula a identidade canônica do agente sobre a lista ordenada de nós via `arkhe-native`.
 
-    Serializa o payload em JSON estrito conforme RFC 8259 (`allow_nan=False`),
+    Serializa o payload em JSON estrito conforme RFC 8259 via `canonical_json_bytes`,
     levantando `ValueError` para valores não finitos (`NaN`, `Infinity`, `-Infinity`).
     """
-    serialized = json.dumps(
-        list(nodes),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
+    serialized = _require_canonical_json()(list(nodes))
     return _hash_text(serialized)
 
 
@@ -142,23 +143,19 @@ def compute_ovb_mmr_root(leaves: Sequence[bytes | str]) -> str:
 
 
 def ovb_signing_message(ovb: Mapping[str, Any]) -> bytes:
-    """Constrói a mensagem canônica com separação de domínio para assinatura de OVB.
+    """Constrói a mensagem canônica com separação de domínio para assinatura de OVB via `arkhe-native`.
 
-    Serializa o payload em JSON estrito conforme RFC 8259 (`allow_nan=False`),
+    Serializa o payload em JSON estrito conforme RFC 8259 via `canonical_json_bytes`,
     levantando `ValueError` para valores não finitos (`NaN`, `Infinity`, `-Infinity`).
     """
-    payload = json.dumps(
+    payload = _require_canonical_json()(
         {
             "bundle_version": ovb["bundle_version"],
             "agent_identity": ovb["agent_identity"],
             "mmr_root": ovb["mmr_root"],
             "trust_root_id": ovb["trust_root_id"],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
+        }
+    )
     return OVB_SIGNATURE_DOMAIN + payload
 
 

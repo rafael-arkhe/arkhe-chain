@@ -423,6 +423,116 @@ def test_relayer_v2_rejects_workload_substitution_and_incomplete_trusted_base_ma
     )
 
 
+def test_verify_co_attestation_binding_parity_and_rejects_zero_digests() -> None:
+    """Valida paridade direta com arkhe-tee::verify_co_attestation_binding e rejeição de digests zerados."""
+    now = 1_800_000_000
+    action_digest = bytes.fromhex("55" * 32)
+    proof_bytes = b"\xab" * 192
+    image_id_hex = "11" * 32
+    proof_digest = arkhe_native.blake3_bytes(proof_bytes)
+    manifest_digest = VALID_TRUSTED_BASE_MANIFEST.digest()
+
+    report_data = arkhe_native.derive_co_attestation_report_data_with_manifest(
+        ProofSchemeId.BLS12_381_GROTH16.value,
+        action_digest,
+        proof_digest,
+        WORKLOAD_ID,
+        manifest_digest,
+    )
+    assert (
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            WORKLOAD_ID,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+            ["01" * 32, "02" * 32],
+        )
+        is True
+    )
+
+    # report_data derivado apenas sob ARKHE-TEE-COATTEST-V2 (sem manifesto) deve falhar fechado.
+    workload_only_rd = derive_co_attestation_report_data_with_workload(
+        ProofSchemeId.BLS12_381_GROTH16,
+        action_digest,
+        proof_digest,
+        WORKLOAD_ID,
+    )
+    assert (
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            WORKLOAD_ID,
+            workload_only_rd,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+        is False
+    )
+
+    # Digests zerados devem falhar com ValueError explícito em verify_co_attestation_binding.
+    with pytest.raises(ValueError, match="action_digest"):
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            b"\x00" * 32,
+            WORKLOAD_ID,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+
+    with pytest.raises(ValueError, match="workload_id"):
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            image_id_hex,
+            proof_bytes,
+            action_digest,
+            b"\x00" * 32,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+
+    with pytest.raises(ValueError, match="image_id"):
+        arkhe_native.verify_co_attestation_binding(
+            ProofSchemeId.BLS12_381_GROTH16.value,
+            "00" * 32,
+            proof_bytes,
+            action_digest,
+            WORKLOAD_ID,
+            report_data,
+            VALID_TRUSTED_BASE_MANIFEST.source_hash,
+            VALID_TRUSTED_BASE_MANIFEST.binary_hash,
+            VALID_TRUSTED_BASE_MANIFEST.compiler_version,
+            VALID_TRUSTED_BASE_MANIFEST.axioms_manifest_hash,
+            VALID_TRUSTED_BASE_MANIFEST.enclave_measurement_hex,
+            now,
+        )
+
+
 def test_reject_zero_action_digest_and_workload_id() -> None:
     """Alinhado a arkhe-tee/src/co_attestation.rs:521-525: digests zerados falham fechado."""
     now = 1_800_000_000
