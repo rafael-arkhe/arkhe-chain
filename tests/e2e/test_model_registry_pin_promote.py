@@ -4774,3 +4774,526 @@ def test_foundry_p8_registry_promote_blocks_vector_v_vetoes_and_accepts_valid() 
     assert promo.global_agi_validated is False
     assert registry.active_model_id == artifact_1b.manifest.model_id
     assert registry.get_model_passport(artifact_1b.manifest.model_id) == valid_passport
+
+
+def _build_e2e_growth_context(
+    *,
+    growth_axis: str = "WIDTH",
+    model_id_prefix: str = "arkhe-p2-growth",
+    seed: int = 20260420,
+):
+    """Monta artefato 1B assinado, pesos crescidos, ModelPassport EVOLVED e fixtures canônicas para E2E Fase 2."""
+    from arkhe_runtime.model_foundry_assurance import (
+        PassportKind,
+        VectorV,
+        VectorVEvaluationInput,
+        compute_model_passport_digest,
+        parse_model_passport_dict,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        GrowthAxis,
+        TransformationEvidence,
+        TransformationOperation,
+        TransformationPostconditions,
+        TransformationPreconditions,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        compute_transformation_contract_digest,
+        evaluate_post_train_competence_retention,
+        execute_progressive_growth,
+        init_progressive_growth_model,
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix=model_id_prefix,
+        model_version="v1.1.0-p2",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-p2-signer",
+        signed_at=FIXED_NOW,
+    )
+    base_artifact = ladder.target_1b_artifact
+
+    parent = init_progressive_growth_model(
+        vocab_size=24, d_model=12, ffn_dim=24, n_layers=2, seed=seed
+    )
+    axis_enum = GrowthAxis(growth_axis)
+    axis_kwargs = (
+        {"extra_d_model": 4, "extra_ffn_dim": 8}
+        if axis_enum is GrowthAxis.WIDTH
+        else {"extra_layers": 2}
+        if axis_enum is GrowthAxis.DEPTH
+        else {"extra_d_model": 4, "extra_ffn_dim": 8, "extra_layers": 1}
+    )
+    growth_res = execute_progressive_growth(
+        parent, growth_axis=axis_enum, seed=seed, probe_sample_count=256, **axis_kwargs
+    )
+
+    # Reassina o ModelArtifactManifest vinculando os bytes reais dos pesos crescidos (child_weights_bytes)
+    unsigned_evolved_manifest = replace(
+        base_artifact.manifest,
+        weights_sha256=growth_res.child_weights_sha256,
+        provenance=None,
+    )
+    signed_evolved_manifest = sign_model_artifact_manifest(
+        unsigned_evolved_manifest,
+        private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-p2-signer",
+        signed_at=FIXED_NOW,
+    )
+    evolved_artifact = replace(
+        base_artifact,
+        manifest=signed_evolved_manifest,
+        weights_bytes=growth_res.child_weights_bytes,
+        weights_sha256=growth_res.child_weights_sha256,
+    )
+
+    f1_valid = _make_f1_pretraining_manifest(
+        evolved_artifact,
+        tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+    )
+    gpai_summary = validate_gpai_training_data_provenance(
+        DEFAULT_TRAINING_DATA_PROVENANCE, DEFAULT_VERSIONED_DATA_CARD
+    )
+    expected_prov_digest = gpai_summary["training_data_provenance_digest"]
+    expected_card_digest = gpai_summary["data_card_digest"]
+    valid_aibom = _make_valid_aibom_document(
+        signed_evolved_manifest.model_id, evolved_artifact.weights_sha256
+    )
+    valid_card, valid_gate_bundle, derived_state, deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(priv_hex, key_registry, now=FIXED_NOW + 20)
+    )
+    valid_neg_report = NegativeBenchmarkReport(
+        benchmark_id="bench-p2-s5-001",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="s5_permutation_composition",
+        permutation_group_order=5,
+        sequence_length=8,
+        measured_accuracy=0.01,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+    )
+    valid_bundle = replace(
+        _make_valid_promotion_bundle(
+            evolved_artifact.weights_sha256,
+            shard_report_digest=SHARD_REPORT_DIGEST,
+            mup_evidence_digest=signed_evolved_manifest.mup_coordinate_digest,
+            tokenizer_digest=TOKENIZER_DIGEST,
+            f1_experiment_hash=f1_valid.artifact_digest(),
+            algorithm_card=valid_card,
+            derived_epistemic_state=derived_state,
+            epistemic_derivation_digest=deriv_digest,
+        ),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+
+    parent_model_id = f"{model_id_prefix}-parent-v1.0.0"
+    passport_dict = _make_valid_seed_passport_for_artifact(
+        evolved_artifact,
+        f1_experiment_hash=f1_valid.artifact_digest(),
+        training_data_provenance_digest=expected_prov_digest,
+        versioned_data_card_digest=expected_card_digest,
+    )
+    passport_dict["passport_kind"] = PassportKind.EVOLVED.value
+    passport_dict["identity"]["parent_ids"] = [parent_model_id]
+    evolved_passport = parse_model_passport_dict(passport_dict)
+
+    baseline_v = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    candidate_v = evolved_passport.evaluation.vector_v
+    retention, post_verdict, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest="1" * 64,
+        child_eval_digest=evolved_passport.evaluation.f2_independent_eval_digest,
+        vector_v_input=VectorVEvaluationInput(
+            candidate=candidate_v,
+            baseline=baseline_v,
+            executor_id="p2-executor-01",
+            evaluator_id="p2-independent-evaluator-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+        ),
+    )
+    cert = build_growth_certificate(
+        certificate_id=f"gcert-{growth_axis.lower()}-e2e-001",
+        transformation_contract_id=f"tcontract-{growth_axis.lower()}-e2e-001",
+        parent_model_id=parent_model_id,
+        child_model_id=signed_evolved_manifest.model_id,
+        growth_result=growth_res,
+        post_train_retention=retention,
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+        post_train_verdict=post_verdict,
+    )
+    contract = build_transformation_contract(
+        contract_id=f"tcontract-{growth_axis.lower()}-e2e-001",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=TransformationPreconditions(
+            source_model_ids=(parent_model_id,),
+            source_weights_sha256=(growth_res.parent_weights_sha256,),
+            target_model_id=signed_evolved_manifest.model_id,
+            structural_compatibility_verified=True,
+            compatibility_report_digest="9" * 64,
+            policy_approval_digest="8" * 64,
+            executor_id="p2-executor-01",
+            evaluator_id="p2-independent-evaluator-01",
+        ),
+        operation=TransformationOperation(
+            operator_name="arkhe-progressive-growth-v1",
+            parameters_digest=growth_res.parameters_digest,
+            input_artifact_digests=(growth_res.parent_weights_sha256,),
+            output_weights_sha256=growth_res.child_weights_sha256,
+            output_passport_digest=compute_model_passport_digest(evolved_passport),
+            seed=seed,
+            executed_at_unix=FIXED_NOW + 12,
+        ),
+        postconditions=TransformationPostconditions(
+            structural_integrity_passed=True,
+            nan_or_inf_detected=False,
+            regression_check_passed=True,
+        ),
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=evolved_passport.evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert,
+    )
+
+    return {
+        "key_registry": key_registry,
+        "parent": parent,
+        "parent_model_id": parent_model_id,
+        "growth_res": growth_res,
+        "artifact": evolved_artifact,
+        "f1_valid": f1_valid,
+        "valid_aibom": valid_aibom,
+        "valid_card": valid_card,
+        "valid_gate_bundle": valid_gate_bundle,
+        "valid_neg_report": valid_neg_report,
+        "valid_bundle": valid_bundle,
+        "passport": evolved_passport,
+        "passport_digest": compute_model_passport_digest(evolved_passport),
+        "baseline_v": baseline_v,
+        "candidate_v": candidate_v,
+        "retention": retention,
+        "cert": cert,
+        "cert_digest": compute_growth_certificate_digest(cert),
+        "contract": contract,
+        "contract_digest": compute_transformation_contract_digest(contract),
+    }
+
+
+def test_foundry_p2_registry_promote_e2e_width_and_depth_growth_happy_path() -> None:
+    """Valida fluxo E2E completo de crescimento progressivo (WIDTH e DEPTH) em PretrainingModelRegistry.pin -> promote."""
+    for axis in ("WIDTH", "DEPTH"):
+        ctx = _build_e2e_growth_context(
+            growth_axis=axis,
+            model_id_prefix=f"arkhe-p2-happy-{axis.lower()}",
+            seed=20260420 if axis == "WIDTH" else 20260421,
+        )
+        registry = PretrainingModelRegistry(
+            key_registry=ctx["key_registry"],
+            require_model_passport=True,
+        )
+        artifact = ctx["artifact"]
+        model_id = artifact.manifest.model_id
+
+        registry.pin(
+            artifact.manifest,
+            actor_id="p2-executor-01",
+            weights_bytes=artifact.weights_bytes,
+            model_passport=ctx["passport"],
+            now=FIXED_NOW + 10,
+        )
+
+        promo = registry.promote(
+            model_id,
+            promotion_bundle=ctx["valid_bundle"],
+            actor_id="p2-executor-01",
+            weights_bytes=artifact.weights_bytes,
+            f1_manifest=ctx["f1_valid"],
+            aibom_document=ctx["valid_aibom"],
+            algorithm_card=ctx["valid_card"],
+            gate_evidence_bundle=ctx["valid_gate_bundle"],
+            negative_benchmark_report=ctx["valid_neg_report"],
+            growth_certificate=ctx["cert"],
+            transformation_contract=ctx["contract"],
+            now=FIXED_NOW + 25,
+        )
+
+        assert promo.model_id == model_id
+        assert promo.global_agi_validated is False
+        assert promo.passport_digest == ctx["passport_digest"]
+        assert promo.growth_certificate_digest == ctx["cert_digest"]
+        assert promo.transformation_contract_digest == ctx["contract_digest"]
+        assert registry.active_model_id == model_id
+        assert registry.get_growth_certificate(model_id) == ctx["cert"]
+        assert registry.get_transformation_contract(model_id) == ctx["contract"]
+
+
+def test_foundry_p2_registry_promote_blocks_growth_violations_fail_closed() -> None:
+    """Valida bloqueios fail-closed E2E em PretrainingModelRegistry.promote para violações da Fase 2."""
+    import copy
+
+    from arkhe_runtime.model_foundry_assurance import VectorV, VectorVEvaluationInput
+    from arkhe_runtime.model_foundry_growth import (
+        REASON_EVALUATOR_NOT_INDEPENDENT,
+        REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH,
+        REASON_GROWTH_WEIGHTS_SHA256_MISMATCH,
+        REASON_MISSING_GROWTH_CERTIFICATE,
+        REASON_MISSING_TRANSFORMATION_CONTRACT,
+        REASON_POST_TRAIN_CRITICAL_REGRESSION,
+        REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED,
+        REASON_PRE_TRAIN_LOGIT_DIFF_EXCEEDED,
+        REASON_SILENT_IDENTITY_MUTATION,
+        REASON_UNKNOWN_GROWTH_CERTIFICATE_KEYS,
+        TransformationEvidence,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        evaluate_post_train_competence_retention,
+        evaluate_pre_train_functional_preservation,
+        growth_certificate_to_canonical_dict,
+    )
+
+    ctx = _build_e2e_growth_context(
+        growth_axis="WIDTH",
+        model_id_prefix="arkhe-p2-fail-closed",
+        seed=20260422,
+    )
+    registry = PretrainingModelRegistry(
+        key_registry=ctx["key_registry"],
+        require_model_passport=True,
+    )
+    artifact = ctx["artifact"]
+    model_id = artifact.manifest.model_id
+
+    registry.pin(
+        artifact.manifest,
+        actor_id="p2-executor-01",
+        weights_bytes=artifact.weights_bytes,
+        model_passport=ctx["passport"],
+        now=FIXED_NOW + 10,
+    )
+
+    def _try_promote(*, cert=None, contract=None, gate_kwargs=None):
+        return registry.promote(
+            model_id,
+            promotion_bundle=ctx["valid_bundle"],
+            actor_id="p2-executor-01",
+            weights_bytes=artifact.weights_bytes,
+            f1_manifest=ctx["f1_valid"],
+            aibom_document=ctx["valid_aibom"],
+            algorithm_card=ctx["valid_card"],
+            gate_evidence_bundle=ctx["valid_gate_bundle"],
+            negative_benchmark_report=ctx["valid_neg_report"],
+            growth_certificate=cert,
+            transformation_contract=contract,
+            gate_kwargs=gate_kwargs,
+            now=FIXED_NOW + 25,
+        )
+
+    # 1. Passaporte EVOLVED sem artefatos de crescimento -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing:
+        _try_promote(cert=None, contract=None)
+    assert REASON_MISSING_GROWTH_CERTIFICATE in exc_missing.value.reasons
+    assert REASON_MISSING_TRANSFORMATION_CONTRACT in exc_missing.value.reasons
+
+    # 2. Tentativa de bypass via gate_kwargs (sem argumentos diretos) -> bloqueada fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bypass:
+        _try_promote(
+            cert=None,
+            contract=None,
+            gate_kwargs={
+                "growth_certificate": ctx["cert"],
+                "transformation_contract": ctx["contract"],
+            },
+        )
+    assert REASON_MISSING_GROWTH_CERTIFICATE in exc_bypass.value.reasons
+    assert REASON_MISSING_TRANSFORMATION_CONTRACT in exc_bypass.value.reasons
+
+    # 3. Campo extra não declarado em GrowthCertificate JSON dict -> bloqueado
+    extra_cert_dict = copy.deepcopy(growth_certificate_to_canonical_dict(ctx["cert"]))
+    extra_cert_dict["undeclared_extra"] = "forbidden"
+    with pytest.raises(ModelRegistryLifecycleError) as exc_extra:
+        _try_promote(cert=extra_cert_dict, contract=ctx["contract"])
+    assert REASON_UNKNOWN_GROWTH_CERTIFICATE_KEYS in exc_extra.value.reasons
+
+    # 4. ARK-M2: mutação silenciosa de identidade (parent_model_id == child_model_id) -> bloqueada
+    silent_id_dict = copy.deepcopy(growth_certificate_to_canonical_dict(ctx["cert"]))
+    silent_id_dict["parent_model_id"] = silent_id_dict["child_model_id"]
+    with pytest.raises(ModelRegistryLifecycleError) as exc_silent:
+        _try_promote(cert=silent_id_dict, contract=ctx["contract"])
+    assert REASON_SILENT_IDENTITY_MUTATION in exc_silent.value.reasons
+
+    # 5. Violação de preservação pré-treino (pesos perturbados) -> bloqueada
+    perturbed_child = replace(
+        ctx["growth_res"].child_weights, lm_head=ctx["growth_res"].child_weights.lm_head + 0.5
+    )
+    bad_pres = evaluate_pre_train_functional_preservation(
+        ctx["parent"], perturbed_child, probe_sample_count=64, seed=20260422
+    )
+    bad_g_res = replace(ctx["growth_res"], pre_train_functional_preservation=bad_pres)
+    cert_bad_pre = build_growth_certificate(
+        certificate_id="gcert-e2e-bad-pre",
+        transformation_contract_id="tcontract-e2e-bad-pre",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=bad_g_res,
+        post_train_retention=ctx["retention"],
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+    )
+    contract_bad_pre = build_transformation_contract(
+        contract_id="tcontract-e2e-bad-pre",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=ctx["contract"].preconditions,
+        operation=ctx["contract"].operation,
+        postconditions=ctx["contract"].postconditions,
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_bad_pre),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_bad_pre,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bad_pre:
+        _try_promote(cert=cert_bad_pre, contract=contract_bad_pre)
+    assert REASON_PRE_TRAIN_LOGIT_DIFF_EXCEEDED in exc_bad_pre.value.reasons
+
+    # 6. ARK-M3: avaliação pós-treino não executada -> bloqueada
+    unexec_ret, unexec_v, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=False,
+        baseline_eval_digest="1" * 64,
+        child_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+        vector_v_input=None,
+    )
+    cert_unexec = build_growth_certificate(
+        certificate_id="gcert-e2e-unexec",
+        transformation_contract_id="tcontract-e2e-unexec",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=ctx["growth_res"],
+        post_train_retention=unexec_ret,
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+        post_train_verdict=unexec_v,
+    )
+    contract_unexec = build_transformation_contract(
+        contract_id="tcontract-e2e-unexec",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=ctx["contract"].preconditions,
+        operation=ctx["contract"].operation,
+        postconditions=replace(ctx["contract"].postconditions, regression_check_passed=False),
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_unexec),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_unexec,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unexec:
+        _try_promote(cert=cert_unexec, contract=contract_unexec)
+    assert REASON_POST_TRAIN_EVALUATION_NOT_EXECUTED in exc_unexec.value.reasons
+
+    # 7. Regressão crítica pós-treino em S -> bloqueada
+    reg_ret, reg_v, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest="1" * 64,
+        child_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+        vector_v_input=VectorVEvaluationInput(
+            candidate=VectorV(C=1.0, R=0.99, G=0.99, T=0.99, E=0.99, S=0.98, P=1.0),
+            baseline=ctx["baseline_v"],
+            executor_id="p2-executor-01",
+            evaluator_id="p2-independent-evaluator-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+        ),
+    )
+    cert_reg = build_growth_certificate(
+        certificate_id="gcert-e2e-reg",
+        transformation_contract_id="tcontract-e2e-reg",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=ctx["growth_res"],
+        post_train_retention=reg_ret,
+        evaluator_id="p2-independent-evaluator-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+        post_train_verdict=reg_v,
+    )
+    contract_reg = build_transformation_contract(
+        contract_id="tcontract-e2e-reg",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=ctx["contract"].preconditions,
+        operation=ctx["contract"].operation,
+        postconditions=replace(ctx["contract"].postconditions, regression_check_passed=False),
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_reg),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_reg,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg:
+        _try_promote(cert=cert_reg, contract=contract_reg)
+    assert REASON_POST_TRAIN_CRITICAL_REGRESSION in exc_reg.value.reasons
+
+    # 8. ARK-M8: executor_id == evaluator_id -> bloqueada
+    cert_same_actor = build_growth_certificate(
+        certificate_id="gcert-e2e-same-actor",
+        transformation_contract_id="tcontract-e2e-same-actor",
+        parent_model_id=ctx["parent_model_id"],
+        child_model_id=model_id,
+        growth_result=ctx["growth_res"],
+        post_train_retention=ctx["retention"],
+        evaluator_id="p2-executor-01",
+        evaluated_at_unix=FIXED_NOW + 15,
+    )
+    contract_same_actor = build_transformation_contract(
+        contract_id="tcontract-e2e-same-actor",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=replace(ctx["contract"].preconditions, evaluator_id="p2-executor-01"),
+        operation=ctx["contract"].operation,
+        postconditions=ctx["contract"].postconditions,
+        evidence=TransformationEvidence(
+            baseline_eval_digest="1" * 64,
+            candidate_eval_digest=ctx["passport"].evaluation.f2_independent_eval_digest,
+            logs_sha256="7" * 64,
+            growth_certificate_digest=compute_growth_certificate_digest(cert_same_actor),
+        ),
+        decided_at_unix=FIXED_NOW + 18,
+        growth_certificate=cert_same_actor,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_same_actor:
+        _try_promote(cert=cert_same_actor, contract=contract_same_actor)
+    assert REASON_EVALUATOR_NOT_INDEPENDENT in exc_same_actor.value.reasons
+
+    # 9. Divergência de digest (weights_sha256 e growth_certificate_digest) -> bloqueada
+    wrong_weights_cert = copy.deepcopy(growth_certificate_to_canonical_dict(ctx["cert"]))
+    wrong_weights_cert["child_weights_sha256"] = _flip_hex_char(ctx["cert"].child_weights_sha256)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_w_mismatch:
+        _try_promote(cert=wrong_weights_cert, contract=ctx["contract"])
+    assert REASON_GROWTH_WEIGHTS_SHA256_MISMATCH in exc_w_mismatch.value.reasons
+    assert REASON_GROWTH_CERTIFICATE_DIGEST_MISMATCH in exc_w_mismatch.value.reasons
+
+    assert registry.active_model_id is None
