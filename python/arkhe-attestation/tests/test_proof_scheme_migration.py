@@ -16,12 +16,17 @@ from arkhe_attestation.co_attestation import (
     REJECTED_INVALID_PROOF,
     REJECTED_INVALID_TEE_ATTESTATION,
     REJECTED_MISSING_TEE_ATTESTATION,
+    ZERO_ACTION_DIGEST,
+    ZERO_WORKLOAD_ID,
     CoAttestedProofBundle,
     MultiSchemeProverRelayer,
     ProofSchemeId,
     ProofSchemePolicy,
     ProofSchemeStatus,
+    SchemeProofEnvelope,
     TrustedBaseManifest,
+    WavsSgxTeeAttestation,
+    _sign_tee_attestation,
     derive_co_attestation_report_data_v1,
     derive_co_attestation_report_data_with_domain,
     derive_co_attestation_report_data_with_workload,
@@ -416,3 +421,102 @@ def test_relayer_v2_rejects_workload_substitution_and_incomplete_trusted_base_ma
         False,
         REJECTED_INVALID_TEE_ATTESTATION,
     )
+
+
+def test_reject_zero_action_digest_and_workload_id() -> None:
+    """Alinhado a arkhe-tee/src/co_attestation.rs:521-525: digests zerados falham fechado."""
+    now = 1_800_000_000
+    zero_digest = b"\x00" * 32
+    valid_action_digest = bytes.fromhex("55" * 32)
+    image_id_hex = "4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d"
+
+    relayer = MultiSchemeProverRelayer(
+        policies={
+            ProofSchemeId.BLS12_381_GROTH16: ProofSchemePolicy(
+                scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+                status=ProofSchemeStatus.ACTIVE,
+                sunset_timestamp=0,
+                requires_tee_co_attestation=True,
+            ),
+        },
+        pinned_measurements=[ENCLAVE_MEASUREMENT],
+        attestor_secrets={ATTESTOR_ID: ATTESTOR_SECRET},
+    )
+    relayer.bind_model("model-v2-bls12", ProofSchemeId.BLS12_381_GROTH16, now)
+
+    # 1. emit_bundle() rejeita action_digest zerado com ValueError(ZERO_ACTION_DIGEST).
+    with pytest.raises(ValueError, match=ZERO_ACTION_DIGEST):
+        relayer.emit_bundle(
+            model_id="model-v2-bls12",
+            scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+            image_id_hex=image_id_hex,
+            action_digest=zero_digest,
+            proof_bytes=b"\x22" * 192,
+            public_inputs_hex=("01" * 32,),
+            enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+            attestor_id=ATTESTOR_ID,
+            issued_at_secs=now,
+            workload_id=WORKLOAD_ID,
+            trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+        )
+
+    # 2. emit_bundle() rejeita workload_id zerado com ValueError(ZERO_WORKLOAD_ID).
+    with pytest.raises(ValueError, match=ZERO_WORKLOAD_ID):
+        relayer.emit_bundle(
+            model_id="model-v2-bls12",
+            scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+            image_id_hex=image_id_hex,
+            action_digest=valid_action_digest,
+            proof_bytes=b"\x22" * 192,
+            public_inputs_hex=("01" * 32,),
+            enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+            attestor_id=ATTESTOR_ID,
+            issued_at_secs=now,
+            workload_id=zero_digest,
+            trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+        )
+
+    def _forged_signed_bundle(action_digest: bytes, workload_id: bytes) -> CoAttestedProofBundle:
+        envelope = SchemeProofEnvelope(
+            proof_scheme_id=ProofSchemeId.BLS12_381_GROTH16,
+            image_id_hex=image_id_hex,
+            proof_bytes=b"\x22" * 192,
+            public_inputs_hex=("01" * 32,),
+        )
+        rd = derive_co_attestation_report_data_with_workload(
+            ProofSchemeId.BLS12_381_GROTH16,
+            action_digest,
+            envelope.proof_digest(),
+            workload_id,
+        )
+        sig = _sign_tee_attestation(
+            ATTESTOR_SECRET,
+            ENCLAVE_MEASUREMENT,
+            rd,
+            now,
+            workload_id,
+            VALID_TRUSTED_BASE_MANIFEST.digest(),
+        )
+        tee = WavsSgxTeeAttestation(
+            enclave_measurement_hex=ENCLAVE_MEASUREMENT,
+            report_data=rd,
+            issued_at_secs=now,
+            attestor_id=ATTESTOR_ID,
+            signature_hex=sig,
+        )
+        return CoAttestedProofBundle(
+            model_id="model-v2-bls12",
+            action_digest=action_digest,
+            workload_id=workload_id,
+            trusted_base_manifest=VALID_TRUSTED_BASE_MANIFEST,
+            envelope=envelope,
+            tee_attestation=tee,
+        )
+
+    # 3. verify_bundle() rejeita action_digest zerado mesmo com assinatura HMAC coerente.
+    zero_action_bundle = _forged_signed_bundle(zero_digest, WORKLOAD_ID)
+    assert relayer.verify_bundle(zero_action_bundle, now) == (False, ZERO_ACTION_DIGEST)
+
+    # 4. verify_bundle() rejeita workload_id zerado mesmo com assinatura HMAC coerente.
+    zero_workload_bundle = _forged_signed_bundle(valid_action_digest, zero_digest)
+    assert relayer.verify_bundle(zero_workload_bundle, now) == (False, ZERO_WORKLOAD_ID)

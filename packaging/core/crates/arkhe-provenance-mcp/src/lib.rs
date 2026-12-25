@@ -29,9 +29,10 @@ pub use meter_worker::{
 };
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 pub use zkagent::{
-    fail_closed_parse_verdict, parse_zkagent_input, verify_zkagent_bundle,
-    verify_zkagent_wire_package, ZkAgentBundle, ZkAgentInput, ZkAgentPackage, ZkAgentVerifyRequest,
-    ZkAgentWireVerifyRequest, ZKAGENT_BUNDLE_SCHEMA, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
+    fail_closed_parse_verdict, parse_zkagent_bundle_bytes, parse_zkagent_input,
+    verify_zkagent_bundle, verify_zkagent_wire_package, ZkAgentBundle, ZkAgentInput,
+    ZkAgentPackage, ZkAgentVerifyRequest, ZkAgentWireVerifyRequest, ZKAGENT_BUNDLE_SCHEMA,
+    ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
 };
 
 use arkhe_core::evidence::EvidenceCommitter;
