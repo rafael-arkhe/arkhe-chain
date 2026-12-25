@@ -554,6 +554,22 @@ try:
 except ImportError:  # pragma: no cover - allows stdlib-only imports
     pass
 
+from arkhe_runtime.fleet_quarantine import (
+    HUMAN_ESCALATION_APPROVED_CODE,
+    HUMAN_ESCALATION_BUDGET_DOMAIN,
+    HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+    HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+    HUMAN_ESCALATION_DECISION_DOMAIN,
+    HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+    HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
+    HumanEscalationBudget,
+    HumanEscalationBudgetError,
+    HumanEscalationDecision,
+    HumanEscalationRecord,
+    HumanEscalationWindowTracker,
+    coerce_human_escalation_tracker,
+)
+
 __all__ = [
     "A3LogisticRegression",
     "A3LogisticRegressionProtocol",
@@ -990,4 +1006,17 @@ __all__ = [
     "evaluate_localization_metrics",
     "parse_atbench_sample",
     "parse_hintbench_sample",
+    "HUMAN_ESCALATION_APPROVED_CODE",
+    "HUMAN_ESCALATION_BUDGET_DOMAIN",
+    "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
+    "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
+    "HUMAN_ESCALATION_DECISION_DOMAIN",
+    "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
+    "HUMAN_ESCALATION_SLA_EXCEEDED_CODE",
+    "HumanEscalationBudget",
+    "HumanEscalationBudgetError",
+    "HumanEscalationDecision",
+    "HumanEscalationRecord",
+    "HumanEscalationWindowTracker",
+    "coerce_human_escalation_tracker",
 ]
