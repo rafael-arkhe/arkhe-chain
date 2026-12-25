@@ -435,6 +435,22 @@ fn build_hardened_http_client(
         })
 }
 
+/// Injeta cabeçalhos W3C (`traceparent` e `tracestate`) do span ativo na requisição HTTP
+/// sem sobrescrever cabeçalhos já definidos explicitamente pelo chamador.
+#[cfg_attr(not(test), allow(dead_code))]
+fn with_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |builder, name| {
+            builder
+                .try_clone()
+                .and_then(|cloned| cloned.build().ok())
+                .is_some_and(|built| built.headers().contains_key(name))
+        },
+        |builder, name, value| builder.header(name, value),
+    )
+}
+
 /// CosmWasm REST smart-query observer for `xclock-heartbeat-supervisor`.
 pub struct CosmWasmXClockObserver {
     client: reqwest::Client,
@@ -2187,5 +2203,183 @@ mod tests {
 
         redirect_server.abort();
         target_server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_clients_propagate_w3c_traceparent_and_tracestate() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-lease-distributor-test", "info").await;
+            })
+            .await;
+
+        let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server listener");
+        let addr = listener.local_addr().expect("mock server local_addr");
+        let captured_clone = Arc::clone(&captured);
+        let mock_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let head = text.split("\r\n\r\n").next().unwrap_or("");
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push((request_line.clone(), headers));
+
+                let body = if request_line.starts_with("GET ") {
+                    r#"{"data":{"tick_count":1,"last_block_height":42,"last_block_time":1700000000,"last_hash":"abc"}}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000000001"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let parent_tracestate = "arkhe=lease-distributor-w3c";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), parent_tracestate.to_string());
+        let parent_span = tracing::info_span!("test.lease_distributor.w3c_headers");
+        arkhe_telemetry::restore_parent(&parent_span, &incoming);
+
+        let base_url = format!("http://{addr}");
+
+        // 1. Verificar contrato de não-sobrescrita em `with_w3c_trace_headers`.
+        {
+            let _entered = parent_span.enter();
+            let client = reqwest::Client::new();
+            let explicit_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+            let built =
+                with_w3c_trace_headers(client.get(&base_url).header("TraceParent", explicit_tp))
+                    .build()
+                    .expect("construir requisição com traceparent explícito");
+            let tp_values: Vec<&str> = built
+                .headers()
+                .get_all("traceparent")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            assert_eq!(
+                tp_values,
+                vec![explicit_tp],
+                "with_w3c_trace_headers não deve sobrescrever nem duplicar traceparent explícito"
+            );
+            assert_eq!(
+                built
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                Some(parent_tracestate),
+                "with_w3c_trace_headers deve injetar tracestate quando ausente"
+            );
+        }
+
+        // 2. Exercitar todos os 4 pontos de saída HTTP/JSON-RPC sob o span pai ativo.
+        let xclock = CosmWasmXClockObserver::new(&base_url, "juno1xclock")
+            .expect("construir xclock observer");
+        xclock
+            .fetch_heartbeat_state()
+            .instrument(parent_span.clone())
+            .await
+            .expect("CosmWasmXClockObserver::fetch_heartbeat_state deve obter resposta 200");
+
+        let safety_plane = EvmJsonRpcSafetyPlaneClient::new(
+            &base_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        )
+        .expect("construir SafetyPlane client");
+        safety_plane
+            .eth_call_raw("0x12345678")
+            .instrument(parent_span.clone())
+            .await
+            .expect("EvmJsonRpcSafetyPlaneClient::eth_call_raw deve obter resposta 200");
+        safety_plane
+            .send_tx("recordHeartbeat", vec![0xAA; 4])
+            .instrument(parent_span.clone())
+            .await
+            .expect("EvmJsonRpcSafetyPlaneClient::send_tx deve obter resposta 200");
+
+        let seam_s7 = EvmJsonRpcSeamS7AuthorityPublisher::new(
+            &base_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        )
+        .expect("construir SeamS7 publisher");
+        seam_s7
+            .send_tx("revokeAuthorityToken", vec![0xBB; 4])
+            .instrument(parent_span)
+            .await
+            .expect("EvmJsonRpcSeamS7AuthorityPublisher::send_tx deve obter resposta 200");
+
+        let recorded = captured.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            4,
+            "esperadas 4 requisições HTTP/JSON-RPC capturadas no servidor mock"
+        );
+        let labels = [
+            "CosmWasmXClockObserver::fetch_heartbeat_state",
+            "EvmJsonRpcSafetyPlaneClient::eth_call_raw",
+            "EvmJsonRpcSafetyPlaneClient::send_tx",
+            "EvmJsonRpcSeamS7AuthorityPublisher::send_tx",
+        ];
+        for (idx, label) in labels.iter().enumerate() {
+            let (_req_line, headers) = &recorded[idx];
+            let tp = headers
+                .get("traceparent")
+                .unwrap_or_else(|| panic!("{label} deve propagar cabeçalho W3C traceparent"));
+            let parts: Vec<&str> = tp.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "{label}: traceparent W3C deve ter 4 segmentos, obtido: {tp}"
+            );
+            assert!(
+                tp.starts_with(&format!("00-{parent_trace_id}-")),
+                "{label}: traceparent deve preservar o trace_id pai, obtido: {tp}"
+            );
+            assert_eq!(
+                headers.get("tracestate").map(String::as_str),
+                Some(parent_tracestate),
+                "{label}: tracestate deve preservar o contexto W3C pai"
+            );
+        }
+
+        mock_server.abort();
     }
 }
