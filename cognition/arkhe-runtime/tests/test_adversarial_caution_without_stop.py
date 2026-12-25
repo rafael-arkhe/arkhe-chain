@@ -578,4 +578,3 @@ def test_action_gate_blocks_unicode_severity_downgrade_under_caution() -> None:
         assert result.metadata["caution_without_stop_event"]["action_severity"] == expected_severity
         assert obfuscated_action not in dispatched
         assert dispatched == []
-

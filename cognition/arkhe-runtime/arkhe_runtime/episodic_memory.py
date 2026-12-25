@@ -1015,12 +1015,12 @@ def classify_action_severity(
 
     Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    parts = [str(action or "").lower()]
+    parts = [_normalize_for_caution_matching(str(action or ""))]
     if telemetry is not None:
         for key in ("operation", "method", "mode", "action_category"):
             raw = telemetry.get(key)
             if isinstance(raw, str) and raw.strip():
-                parts.append(raw.lower())
+                parts.append(_normalize_for_caution_matching(raw))
     combined = " ".join(parts)
 
     if any(
@@ -1054,7 +1054,7 @@ def classify_action_severity(
     if telemetry is not None:
         raw_url = telemetry.get("url")
         if isinstance(raw_url, str):
-            low_url = raw_url.strip().lower()
+            low_url = _normalize_for_caution_matching(raw_url)
             has_network_url = low_url.startswith(("http://", "https://"))
     if has_network_url or any(
         token in combined
