@@ -26,7 +26,7 @@ const {
 } = await import('../lib/auth-security.mjs');
 const { login } = await import('../lib/auth.mjs');
 const { handle } = await import('../lib/http.mjs');
-const { auditIntegrity, db, events } = await import('../lib/store.mjs');
+const { auditIntegrity, db, events, purgeExpiredIntraIdentityRecords } = await import('../lib/store.mjs');
 
 const ORIGIN = 'http://127.0.0.1:3003';
 const credentials = JSON.parse(
@@ -410,4 +410,63 @@ test('UI de login e credenciais expõe fluxos 2FA e alertas em pt-BR sem sinks i
   assert.ok(credentialsSrc.includes('Alertas recentes de login e atividade suspeita'));
   assert.equal(loginFormSrc.includes('dangerouslySetInnerHTML'), false);
   assert.equal(credentialsSrc.includes('dangerouslySetInnerHTML'), false);
+});
+
+test('consumer_lgpd_retention_purges_expired_login_history_and_security_alerts_after_real_login_flow', async () => {
+  clearSuspiciousActivitySinks();
+  db().exec('DELETE FROM login_attempts; DELETE FROM security_alerts; DELETE FROM auth_login_history; DELETE FROM account_totp;');
+
+  const dayMs = 24 * 60 * 60 * 1000;
+  const tNow = Date.UTC(2026, 11, 24, 15, 0, 0);
+  const tOld = tNow - 95 * dayMs;
+  const tRecent = tNow - 5 * dayMs;
+
+  // 1. Fluxo real de login antigo (> 90 dias) com origem anômala gera registro em auth_login_history e security_alerts
+  await login(authorCred.email, authorCred.password, {
+    context: {
+      ip: '198.51.100.77',
+      userAgent: 'LegacyClient/1.0',
+      origin: 'https://origem-expirada.example',
+      nowMs: tOld,
+    },
+    policy: { trustedOrigins: [ORIGIN] },
+  });
+
+  // 2. Fluxo real de login recente (< 90 dias) com novo IP/User-Agent gera novo registro em auth_login_history e security_alerts
+  await login(authorCred.email, authorCred.password, {
+    context: {
+      ip: '203.0.113.88',
+      userAgent: 'CurrentClient/2.0',
+      origin: ORIGIN,
+      nowMs: tRecent,
+    },
+    policy: { trustedOrigins: [ORIGIN] },
+  });
+
+  const loginsBefore = db().prepare('SELECT COUNT(*) AS n FROM auth_login_history').get().n;
+  const alertsBefore = db().prepare('SELECT COUNT(*) AS n FROM security_alerts').get().n;
+  assert.equal(loginsBefore, 2, 'esperados 2 registros de histórico de login antes do expurgo');
+  assert.ok(alertsBefore >= 2, 'esperados alertas antigo e recente antes do expurgo');
+
+  // 3. Executa expurgo LGPD com TTL padrão de 90 dias
+  const receipt = purgeExpiredIntraIdentityRecords(db(), tNow);
+  assert.equal(receipt.scope, 'intra-identity');
+  assert.equal(receipt.policyStatus, 'enforced');
+  assert.equal(receipt.deletedByTable.auth_login_history, 1);
+  assert.ok(receipt.deletedByTable.security_alerts >= 1);
+  assert.match(receipt.digest, /^[0-9a-f]{64}$/);
+
+  // 4. Apenas o histórico e os alertas recentes permanecem; trilha append-only events segue íntegra
+  const remainingLogins = db().prepare('SELECT ip, logged_in_at FROM auth_login_history').all();
+  assert.equal(remainingLogins.length, 1);
+  assert.equal(remainingLogins[0].ip, '203.0.113.88');
+
+  const remainingAlerts = db().prepare('SELECT ip, detected_at FROM security_alerts').all();
+  assert.ok(remainingAlerts.length >= 1);
+  assert.equal(
+    remainingAlerts.some(row => row.ip === '198.51.100.77'),
+    false,
+    'alertas expirados (> 90 dias) não devem permanecer após expurgo LGPD',
+  );
+  assert.equal(auditIntegrity(), true, 'trilha de auditoria encadeada deve permanecer íntegra após expurgo LGPD');
 });

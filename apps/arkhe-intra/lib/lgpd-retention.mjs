@@ -876,6 +876,43 @@ export const INTRA_IDENTITY_RETENTION_POLICIES = Object.freeze([
   }),
 ]);
 
+function resolveIntraRetentionOverrides(rawRetentionDays, policyByTable) {
+  const overrides = new Map();
+  if (rawRetentionDays === undefined) {
+    return overrides;
+  }
+  if (typeof rawRetentionDays === 'number') {
+    if (!Number.isFinite(rawRetentionDays) || rawRetentionDays <= 0) {
+      throw new RangeError(
+        'FAIL_CLOSED: retentionDays deve ser um número finito positivo em purgeExpiredIntraIdentityRecords.',
+      );
+    }
+    const ttlMs = Math.trunc(rawRetentionDays * DAY_MS);
+    overrides.set('auth_login_history', ttlMs);
+    overrides.set('security_alerts', ttlMs);
+    return overrides;
+  }
+  if (isPlainObject(rawRetentionDays)) {
+    assertClosedKeys(
+      rawRetentionDays,
+      policyByTable.keys(),
+      'purgeExpiredIntraIdentityRecords.options.retentionDays',
+    );
+    for (const [rawTable, days] of Object.entries(rawRetentionDays)) {
+      if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) {
+        throw new RangeError(
+          `FAIL_CLOSED: retentionDays inválido para "${rawTable}" em purgeExpiredIntraIdentityRecords; esperado número finito positivo.`,
+        );
+      }
+      overrides.set(rawTable.normalize('NFC'), Math.trunc(days * DAY_MS));
+    }
+    return overrides;
+  }
+  throw new RangeError(
+    'FAIL_CLOSED: retentionDays deve ser um número finito positivo ou mapa por tabela em purgeExpiredIntraIdentityRecords.',
+  );
+}
+
 /**
  * Expurga registros expirados das tabelas mutáveis de identidade, histórico de login,
  * alertas de segurança, recuperação e jobs de exportação de auditoria em `intra.sqlite`,
@@ -890,13 +927,32 @@ export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now(),
   if (!connection || typeof connection.prepare !== 'function') {
     throw new TypeError('Conexão SQLite válida é obrigatória para purgeExpiredIntraIdentityRecords.');
   }
+  const safeOptions = options === undefined ? {} : options;
+  assertClosedKeys(safeOptions, ALLOWED_INTRA_PURGE_OPTIONS_KEYS, 'purgeExpiredIntraIdentityRecords.options');
+
   const now = normalizeNowMs(nowMs);
   const policyByTable = new Map(INTRA_IDENTITY_RETENTION_POLICIES.map((policy) => [policy.table, policy]));
-  const requestTtlMs = policyByTable.get('credential_requests')?.ttlMs ?? DEFAULT_INTRA_REQUEST_RETENTION_DAYS * DAY_MS;
+  const ttlOverrides = resolveIntraRetentionOverrides(safeOptions.retentionDays, policyByTable);
+  const requestTtlMs =
+    ttlOverrides.get('credential_requests') ??
+    policyByTable.get('credential_requests')?.ttlMs ??
+    DEFAULT_INTRA_REQUEST_RETENTION_DAYS * DAY_MS;
   const auditExportJobTtlMs =
-    policyByTable.get('audit_export_jobs')?.ttlMs ?? DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS * DAY_MS;
+    ttlOverrides.get('audit_export_jobs') ??
+    policyByTable.get('audit_export_jobs')?.ttlMs ??
+    DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS * DAY_MS;
+  const authLoginHistoryTtlMs =
+    ttlOverrides.get('auth_login_history') ??
+    policyByTable.get('auth_login_history')?.ttlMs ??
+    DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS * DAY_MS;
+  const securityAlertsTtlMs =
+    ttlOverrides.get('security_alerts') ??
+    policyByTable.get('security_alerts')?.ttlMs ??
+    DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS * DAY_MS;
   const requestCutoffIso = new Date(Math.max(0, now - requestTtlMs)).toISOString();
   const auditExportJobCutoffMs = Math.max(0, now - auditExportJobTtlMs);
+  const authLoginHistoryCutoffIso = new Date(Math.max(0, now - authLoginHistoryTtlMs)).toISOString();
+  const securityAlertsCutoffIso = new Date(Math.max(0, now - securityAlertsTtlMs)).toISOString();
 
   const manageTx = !connection.isTransaction;
   if (manageTx) connection.exec('BEGIN IMMEDIATE');
@@ -961,11 +1017,31 @@ export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now(),
           params: [auditExportJobCutoffMs],
           skipIfMissing: true,
         },
+        {
+          table: 'auth_login_history',
+          strategy: 'delete',
+          whereSql: 'logged_in_at < ?',
+          params: [authLoginHistoryCutoffIso],
+          skipIfMissing: true,
+        },
+        {
+          table: 'security_alerts',
+          strategy: 'delete',
+          whereSql: 'detected_at < ?',
+          params: [securityAlertsCutoffIso],
+          skipIfMissing: true,
+        },
       ],
     });
 
     if (manageTx) connection.exec('COMMIT');
-    return receipt;
+    const deletedByTable = Object.freeze(
+      Object.fromEntries(receipt.tables.map((entry) => [entry.table, entry.deleted])),
+    );
+    return Object.freeze({
+      ...receipt,
+      deletedByTable,
+    });
   } catch (error) {
     if (manageTx && connection.isTransaction) {
       try {
