@@ -168,5 +168,145 @@ class CognitionEvidenceTests(unittest.TestCase):
         self.assertIn("discover", conformance_text)
 
 
+class AgiPreflightContractTests(unittest.TestCase):
+    """Testes consumidores fail-closed para o preflight unificado cross-repo da AGI."""
+
+    def test_required_gates_contract_registered_in_deterministic_order(self):
+        gates = ci.build_agi_preflight_gates(ci.ROOT, python_executable="python3")
+        gate_ids = tuple(gate.gate_id for gate in gates)
+        self.assertEqual(gate_ids, ci.AGI_PREFLIGHT_REQUIRED_GATE_IDS)
+
+        by_id = {gate.gate_id: gate for gate in gates}
+        self.assertIn(
+            "scripts/sync_constitutional_invariants.py", by_id["constitutional-parity"].command
+        )
+        self.assertIn("--check", by_id["constitutional-parity"].command)
+
+        self.assertIn("arkhe-metacognition", by_id["rust-metacognition"].command)
+        self.assertIn("--locked", by_id["rust-metacognition"].command)
+        self.assertIn(
+            "constitutional_enforcement", by_id["rust-constitutional-enforcement"].command
+        )
+        self.assertIn("dream_rsi_causal_loop", by_id["rust-dream-rsi-phic"].command)
+
+        py_cmd = " ".join(by_id["python-cognition-critical"].command)
+        self.assertIn("test_l4_gate.py", py_cmd)
+        self.assertIn("test_operational_governance.py", py_cmd)
+        self.assertIn("test_softspace2_persistence_continuity.py", py_cmd)
+        self.assertIn("test_gate_invariants.py", py_cmd)
+        self.assertIn("arkhe_runtime.patchwork_audit", by_id["python-patchwork-audit"].command)
+
+        self.assertEqual(by_id["ruff-check"].command[:2], ("ruff", "check"))
+        self.assertEqual(by_id["ruff-format"].command[:3], ("ruff", "format", "--check"))
+        self.assertIn("scripts/check_pt_br_locale.py", by_id["guardrail-pt-br-locale"].command)
+        self.assertIn("scripts/verify_spec_lock.py", by_id["guardrail-spec-lock"].command)
+        self.assertIn(
+            "scripts/check_python_undefined_names.py",
+            by_id["guardrail-python-undefined-names"].command,
+        )
+
+    def test_sibling_repo_detection_and_explicit_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td)
+            fake_repo = parent / "arkhe-chain"
+            fake_repo.mkdir()
+
+            # Sem repositório irmão presente: retorna None (mantém fail-closed no repo atual).
+            self.assertIsNone(ci.resolve_sibling_quadratic_agi_root(fake_repo))
+
+            # Com --sibling-repos explícito mas sem quadratic-agi válido: falha fail-closed.
+            with self.assertRaises(ValueError):
+                ci.resolve_sibling_quadratic_agi_root(fake_repo, sibling_repos=parent)
+
+            # Criando checkout irmão válido de quadratic-agi: detecção automática segura.
+            sibling_q = parent / "quadratic-agi"
+            (sibling_q / "docs").mkdir(parents=True)
+            (sibling_q / "locales").mkdir(parents=True)
+            (sibling_q / "docs" / "ARCHITECTURE.md").write_text("# Arch\n", encoding="utf-8")
+            (sibling_q / "locales" / "pt-BR.json").write_text("{}\n", encoding="utf-8")
+
+            detected = ci.resolve_sibling_quadratic_agi_root(fake_repo)
+            self.assertEqual(detected, sibling_q.resolve())
+
+            explicit = ci.resolve_sibling_quadratic_agi_root(fake_repo, sibling_repos=parent)
+            self.assertEqual(explicit, sibling_q.resolve())
+
+            gates = ci.build_agi_preflight_gates(
+                fake_repo,
+                python_executable="python3",
+                sibling_quadratic_agi_root=explicit,
+            )
+            parity_cmd = gates[0].command
+            self.assertIn("--quadratic-agi-root", parity_cmd)
+            self.assertIn(str(sibling_q.resolve()), parity_cmd)
+
+    def test_fail_closed_when_any_gate_fails_and_supports_fail_fast(self):
+        executed: list[str] = []
+
+        def fake_runner(gate, _root):
+            executed.append(gate.gate_id)
+            if gate.gate_id == "rust-metacognition":
+                return (1, "falha simulada em arkhe-metacognition")
+            return (0, "ok")
+
+        report = ci.run_agi_preflight(ci.ROOT, runner=fake_runner)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.schema, ci.AGI_PREFLIGHT_SCHEMA_VERSION)
+        self.assertEqual(report.failed_gates, ("rust-metacognition",))
+        self.assertEqual(tuple(executed), ci.AGI_PREFLIGHT_REQUIRED_GATE_IDS)
+
+        executed_fast: list[str] = []
+
+        def fake_runner_fast(gate, _root):
+            executed_fast.append(gate.gate_id)
+            if gate.gate_id == "rust-metacognition":
+                return (1, "falha simulada")
+            return (0, "ok")
+
+        report_fast = ci.run_agi_preflight(ci.ROOT, fail_fast=True, runner=fake_runner_fast)
+        self.assertFalse(report_fast.ok)
+        self.assertEqual(report_fast.failed_gates, ("rust-metacognition",))
+        self.assertEqual(executed_fast, ["constitutional-parity", "rust-metacognition"])
+
+    def test_fail_closed_when_required_gate_is_removed_from_plan(self):
+        full_gates = ci.build_agi_preflight_gates(ci.ROOT, python_executable="python3")
+        tampered_gates = [g for g in full_gates if g.gate_id != "constitutional-parity"]
+
+        report = ci.run_agi_preflight(
+            ci.ROOT,
+            gates=tampered_gates,
+            runner=lambda _gate, _root: (0, "ok"),
+        )
+        self.assertFalse(report.ok)
+        self.assertIn("constitutional-parity", report.failed_gates)
+        missing_results = [r for r in report.results if r.gate_id == "constitutional-parity"]
+        self.assertEqual(len(missing_results), 1)
+        self.assertEqual(missing_results[0].status, "FAIL")
+        self.assertIn("FAIL_CLOSED", missing_results[0].error)
+
+    def test_cli_list_gates_dry_run_and_makefile_target(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        old_argv = sys.argv
+        try:
+            sys.argv = ["cognition_ci.py", "agi-preflight", "--list-gates", "--json"]
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = ci.main()
+        finally:
+            sys.argv = old_argv
+
+        self.assertEqual(rc, 0, msg=stderr.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["schema"], ci.AGI_PREFLIGHT_SCHEMA_VERSION)
+        self.assertEqual(
+            tuple(item["gate_id"] for item in payload["gates"]),
+            ci.AGI_PREFLIGHT_REQUIRED_GATE_IDS,
+        )
+
+        makefile_text = (ci.ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("agi-preflight", makefile_text)
+        self.assertIn("scripts/cognition_ci.py agi-preflight", makefile_text)
+
+
 if __name__ == "__main__":
     unittest.main()
