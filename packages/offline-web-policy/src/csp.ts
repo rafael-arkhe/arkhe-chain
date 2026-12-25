@@ -115,6 +115,8 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     mediaSrc = ["blob:"],
     workerSrc = ["blob:"],
     target = "http",
+    enforceTrustedTypes = false,
+    trustedTypesPolicies,
   } = options;
 
   const scriptTokens = ["'self'"];
@@ -167,6 +169,22 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     "object-src 'none'",
     "form-action 'self'",
   );
+
+  if (enforceTrustedTypes) {
+    const policies = trustedTypesPolicies ?? DEFAULT_TRUSTED_TYPES_POLICIES;
+    if (policies.length === 0) {
+      throw new Error(
+        "FAIL_CLOSED: A diretiva trusted-types exige pelo menos uma política nomeada.",
+      );
+    }
+    const validatedPolicies = dedupe(
+      policies.map((policy) => assertAllowedTrustedTypesPolicy(policy)),
+    );
+    directives.push(
+      "require-trusted-types-for 'script'",
+      `trusted-types ${validatedPolicies.join(" ")}`,
+    );
+  }
 
   return directives.join("; ");
 }
