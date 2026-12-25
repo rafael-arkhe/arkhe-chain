@@ -108,7 +108,7 @@ impl AttestationClient {
         })?;
         Ok(AttestationOutcome {
             attestation,
-            window_closing_alert: None,
+            window_closing_alert: resp.window_closing_alert,
         })
     }
 }
