@@ -772,13 +772,13 @@ def test_stride_anchors_cover_post_2263_strict_json_ipc_mtace_constitutional_and
     expected_local_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
             "p2p/services/governance-sidecar/src/ipc.rs::SidecarIpcClient",
-            "kernel/arkhe-kernel/src/constitutional.rs::GovernanceGateVerifier",
             "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "p2p/services/l4-governance-gateway/src/http.rs::StrictJson",
             "p2p/crates/common/arkhe-p2p-core/src/canonical/mod.rs::from_strict_json_slice",
             "orchestration/arkhe-attestation-daemon/src/verifier.rs::IsolatedAttestationService",
+            "kernel/arkhe-kernel/src/constitutional.rs::GovernanceGateVerifier",
             "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs::PaymentChannel",
         ),
     }
@@ -810,6 +810,7 @@ def test_stride_anchors_cover_post_2263_strict_json_ipc_mtace_constitutional_and
     assert real_findings == [], (
         f"Auditoria STRIDE no repositório real falhou para âncoras pós-#2263: {real_findings}"
     )
+    assert stride.main(["--root", str(ROOT)]) == 0
     with tempfile.TemporaryDirectory() as tmp:
         qagi_fixture = _materialize_real_quadratic_agi_fixture(Path(tmp) / "quadratic-agi")
         assert stride.audit_stride_threat_models(ROOT, quadratic_agi_root=qagi_fixture) == []
@@ -1161,6 +1162,55 @@ class SecurityArchitectureTests(unittest.TestCase):
             codes = {f.code for f in findings}
             self.assertIn("STRIDE_FIELD_MISSING", codes)
             self.assertIn("STRIDE_THREAT_FIELD_MISSING", codes)
+
+    def test_stride_auditor_rejects_duplicate_json_keys_and_nan(self) -> None:
+        test_stride_auditor_rejects_duplicate_json_keys_and_nan()
+
+
+def test_stride_auditor_rejects_duplicate_json_keys_and_nan() -> None:
+    """Auditor STRIDE emite STRIDE_SCHEMA_INVALID_JSON para chave duplicada ou NaN no bloco JSON."""
+    with tempfile.TemporaryDirectory(prefix="arkhe-stride-strict-") as tmp:
+        repo = Path(tmp)
+        _build_synthetic_repo(repo)
+        target_doc = repo / stride.REQUIRED_THREAT_MODELS[0]
+        original_text = target_doc.read_text(encoding="utf-8")
+        match = stride.STRIDE_FENCE_RE.search(original_text)
+        assert match is not None
+        original_json = match.group(1)
+
+        # 1. Chave duplicada no bloco JSON stride-threat-model
+        dup_json = original_json.replace(
+            '"surface":',
+            '"surface": "shadowed-surface",\n  "surface":',
+            1,
+        )
+        assert dup_json != original_json
+        target_doc.write_text(
+            original_text[: match.start(1)] + dup_json + original_text[match.end(1) :],
+            encoding="utf-8",
+        )
+        findings_dup = stride.run_stride_audit(repo)
+        codes_dup = {f.code for f in findings_dup}
+        assert "STRIDE_SCHEMA_INVALID_JSON" in codes_dup, (
+            f"Esperado STRIDE_SCHEMA_INVALID_JSON para chave duplicada, obtido: {findings_dup}"
+        )
+
+        # 2. Constante numérica não finita (NaN) no bloco JSON stride-threat-model
+        nan_json = original_json.replace(
+            '"schema_version":',
+            '"cvss_score": NaN,\n  "schema_version":',
+            1,
+        )
+        assert nan_json != original_json
+        target_doc.write_text(
+            original_text[: match.start(1)] + nan_json + original_text[match.end(1) :],
+            encoding="utf-8",
+        )
+        findings_nan = stride.run_stride_audit(repo)
+        codes_nan = {f.code for f in findings_nan}
+        assert "STRIDE_SCHEMA_INVALID_JSON" in codes_nan, (
+            f"Esperado STRIDE_SCHEMA_INVALID_JSON para NaN, obtido: {findings_nan}"
+        )
 
 
 if __name__ == "__main__":

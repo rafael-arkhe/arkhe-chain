@@ -1525,6 +1525,54 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
             "error timeout http_502 http_503",
         )
 
+    def test_staging_admission_probe_rejects_duplicate_json_keys(self) -> None:
+        test_staging_admission_probe_rejects_duplicate_json_keys()
+
+
+def test_staging_admission_probe_rejects_duplicate_json_keys() -> None:
+    """staging_admission_probe rejeita ValidatingWebhookConfiguration com chave JSON duplicada ou NaN."""
+    import staging_admission_probe  # noqa: PLC0415
+    import strict_io  # noqa: PLC0415
+
+    duplicate_webhook_json = (
+        '{"webhooks": [{"name": "policy.sigstore.dev", '
+        '"failurePolicy": "Ignore", "failurePolicy": "Fail"}]}'
+    )
+    nan_webhook_json = (
+        '{"webhooks": [{"name": "policy.sigstore.dev", '
+        '"failurePolicy": "Fail", "timeoutSeconds": NaN}]}'
+    )
+
+    def _dup_runner(_args: list[str], _stdin: str | None = None) -> tuple[int, str, str]:
+        return 0, duplicate_webhook_json, ""
+
+    def _nan_runner(_args: list[str], _stdin: str | None = None) -> tuple[int, str, str]:
+        return 0, nan_webhook_json, ""
+
+    try:
+        staging_admission_probe.check_policy_controller_fail_closed(
+            "policy.sigstore.dev",
+            runner=_dup_runner,
+        )
+    except strict_io.StrictDuplicateKeyError:
+        pass
+    else:
+        raise AssertionError(
+            "check_policy_controller_fail_closed deveria rejeitar chave JSON duplicada em ValidatingWebhookConfiguration."
+        )
+
+    try:
+        staging_admission_probe.check_policy_controller_fail_closed(
+            "policy.sigstore.dev",
+            runner=_nan_runner,
+        )
+    except strict_io.StrictNonFiniteNumberError:
+        pass
+    else:
+        raise AssertionError(
+            "check_policy_controller_fail_closed deveria rejeitar NaN em ValidatingWebhookConfiguration."
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
