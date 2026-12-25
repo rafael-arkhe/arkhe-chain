@@ -48,6 +48,30 @@ class _RecordingServer:
         self._thread.join(timeout=3)
 
 
+class _FakeResponse:
+    def __init__(
+        self,
+        *,
+        status_code: int = 200,
+        chunks: list[bytes] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self._chunks = chunks if chunks is not None else [b'{"jsonrpc":"2.0","id":1,"result":null}']
+        self.headers = headers or {}
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def iter_content(self, chunk_size: int = 65536):
+        yield from self._chunks
+
+
 @pytest.mark.parametrize(
     "forbidden_url",
     [
@@ -58,10 +82,12 @@ class _RecordingServer:
         "ftp://api.devnet.solana.com/rpc",
         "file:///etc/passwd",
         "http://api.devnet.solana.com",
+        "http://rpc.externo:8899/",
         "http://localhost.evil.com/rpc",
         "http://127.0.0.1:8899",
         "https://user:pass@api.devnet.solana.com",
         "https://user@api.devnet.solana.com",
+        "https://:pass@rpc.example.com",
         "https://169.254.169.254/latest/meta-data/",
         "http://169.254.169.254/latest/meta-data/",
         "https://0xa9fea9fe/latest/meta-data/",
@@ -70,11 +96,14 @@ class _RecordingServer:
         "https://[::ffff:169.254.169.254]/rpc",
         "https://[fd00:ec2::254]/latest/meta-data/",
         "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.google.internal./computeMetadata/v1/",
+        "https://metadata.goog",
         "https://metadata.aws.internal/latest/meta-data/",
         "https://10.0.0.1/rpc",
         "https://172.16.0.1/rpc",
         "https://192.168.1.10/rpc",
         "https://100.64.0.1/rpc",
+        "https://224.0.0.1/rpc",
         "https://0.0.0.0/rpc",
         "https://[::]/rpc",
         "https://",
@@ -85,7 +114,7 @@ def test_fetch_transaction_rejects_ssrf_userinfo_and_insecure_urls(
     forbidden_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """fetch_transaction deve rejeitar URLs proibidas antes de qualquer envio na rede."""
+    """fetch_transaction e validate_rpc_url devem rejeitar URLs proibidas antes de qualquer envio na rede."""
     network_called = False
 
     def _forbid_network(*_args: object, **_kwargs: object) -> object:
@@ -95,6 +124,9 @@ def test_fetch_transaction_rejects_ssrf_userinfo_and_insecure_urls(
 
     monkeypatch.setattr(arkhe_preflight.requests, "post", _forbid_network)
     monkeypatch.setattr(arkhe_preflight.requests, "request", _forbid_network)
+
+    with pytest.raises(egress.EgressBlockedError):
+        arkhe_preflight.validate_rpc_url(forbidden_url)
 
     with pytest.raises(egress.EgressBlockedError):
         arkhe_preflight.fetch_transaction(forbidden_url, "sig-test")
@@ -245,6 +277,74 @@ def test_fetch_transaction_blocks_redirects_without_following_and_enforces_size_
                 allow_loopback_http=True,
                 max_response_bytes=512,
             )
+
+
+@pytest.mark.parametrize(
+    ("allowed_url", "allow_loopback_http"),
+    [
+        ("https://api.mainnet-beta.solana.com", False),
+        ("http://127.0.0.1:8899", True),
+        ("http://localhost:8899", True),
+        ("http://[::1]:8899", True),
+    ],
+)
+def test_fetch_transaction_allows_valid_rpc_url_with_hardened_options(
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_url: str,
+    allow_loopback_http: bool,
+) -> None:
+    """fetch_transaction aplica timeout explícito (5, 15), allow_redirects=False e stream=True."""
+    captured: dict[str, object] = {}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"slot": 42}}).encode("utf-8")
+
+    def _fake_request(method: str, url: str, **kwargs: object) -> _FakeResponse:
+        captured["method"] = method
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return _FakeResponse(status_code=200, chunks=[body])
+
+    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(request=_fake_request))
+
+    result = arkhe_preflight.fetch_transaction(
+        allowed_url,
+        "sig-ok",
+        allow_loopback_http=allow_loopback_http,
+    )
+    assert result == {"slot": 42}
+    assert captured["method"] == "POST"
+    assert captured["url"] == allowed_url
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["timeout"] == (5.0, 15.0)
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["stream"] is True
+
+
+def test_fetch_transaction_rejects_default_max_rpc_response_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_transaction rejeita resposta acima de MAX_RPC_RESPONSE_BYTES (header e stream)."""
+
+    def _fake_request_header(method: str, url: str, **kwargs: object) -> _FakeResponse:
+        return _FakeResponse(
+            status_code=200,
+            headers={"Content-Length": str(arkhe_preflight.MAX_RPC_RESPONSE_BYTES + 1)},
+            chunks=[b"{}"],
+        )
+
+    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(request=_fake_request_header))
+    with pytest.raises(egress.EgressBlockedError, match="limite"):
+        arkhe_preflight.fetch_transaction("https://api.mainnet-beta.solana.com", "sig-teste")
+
+    oversized_chunk = b"a" * (1024 * 1024)
+    chunks = [oversized_chunk] * ((arkhe_preflight.MAX_RPC_RESPONSE_BYTES // (1024 * 1024)) + 1)
+
+    def _fake_request_stream(method: str, url: str, **kwargs: object) -> _FakeResponse:
+        return _FakeResponse(status_code=200, chunks=chunks)
+
+    monkeypatch.setattr(arkhe_preflight, "requests", SimpleNamespace(request=_fake_request_stream))
+    with pytest.raises(egress.EgressBlockedError, match="limite"):
+        arkhe_preflight.fetch_transaction("https://api.mainnet-beta.solana.com", "sig-teste")
 
 
 def test_check_solana_anchor_marks_i5_fail_on_blocked_ssrf_url() -> None:

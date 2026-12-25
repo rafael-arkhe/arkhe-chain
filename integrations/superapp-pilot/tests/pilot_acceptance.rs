@@ -122,8 +122,8 @@ fn t5_real_http_distribution_and_provider_unavailable_without_fallback() {
     assert!(fetch_artifact(&url).is_err());
     assert!(!log.exists());
 
-    // Controles negativos fail-closed de egresso HTTP (userinfo, link-local/metadata sob HTTPS,
-    // HTTP fora de loopback estrito e caracteres de controle).
+    // Controles negativos fail-closed de egresso HTTP (userinfo, link-local/multicast/metadata
+    // sob HTTPS, HTTP fora de loopback estrito e caracteres de controle).
     for forbidden in [
         "",
         "   ",
@@ -134,6 +134,8 @@ fn t5_real_http_distribution_and_provider_unavailable_without_fallback() {
         "http://localhost.evil.com/artifact.json",
         "http://127.0.0.2:8080/artifact.json",
         "https://user:pass@example.com/artifact.json",
+        "https://user@example.com/artifact.json",
+        "https://:pass@example.com/artifact.json",
         "http://user:pass@127.0.0.1:8080/artifact.json",
         "https://@example.com/artifact.json",
         "https://169.254.169.254/latest/meta-data/",
@@ -143,19 +145,24 @@ fn t5_real_http_distribution_and_provider_unavailable_without_fallback() {
         "https://[::ffff:169.254.169.254]/artifact.json",
         "https://[fd00:ec2::254]/latest/meta-data/",
         "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.goog/artifact.json",
         "https://metadata.aws.internal/latest/meta-data/",
         "https://0.0.0.0/artifact.json",
         "https://[::]/artifact.json",
+        "https://224.0.0.1/artifact.json",
         "https://",
         "https://./artifact.json",
     ] {
-        assert!(
-            validate_artifact_url(forbidden).is_err(),
+        let err = validate_artifact_url(forbidden).expect_err(&format!(
             "validate_artifact_url deve rejeitar URL proibida: {forbidden}"
-        );
-        assert!(
-            fetch_artifact(forbidden).is_err(),
+        ));
+        assert!(!err.is_empty(), "erro de validação vazio para: {forbidden}");
+        let fetch_err = fetch_artifact(forbidden).expect_err(&format!(
             "fetch_artifact deve rejeitar URL proibida: {forbidden}"
+        ));
+        assert!(
+            !fetch_err.starts_with("provider unavailable"),
+            "erro fail-closed de validação esperado antes do egresso de rede para {forbidden}, obtido: {fetch_err}"
         );
     }
 

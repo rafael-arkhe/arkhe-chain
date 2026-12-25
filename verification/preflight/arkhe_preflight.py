@@ -49,6 +49,7 @@ from http_egress_guard import (  # noqa: E402
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_READ_TIMEOUT_SECS,
     guarded_post_json,
+    validate_egress_url,
 )
 
 try:
@@ -768,12 +769,20 @@ def expected_memo(content_hash, mmr_root):
     )
 
 
+MAX_RPC_RESPONSE_BYTES = DEFAULT_MAX_RESPONSE_BYTES
+
+
+def validate_rpc_url(rpc_url: str, *, allow_loopback_http: bool = False) -> str:
+    """Valida a URL de RPC Solana de forma fail-closed via guarda compartilhada de egresso."""
+    return validate_egress_url(rpc_url, allow_loopback_http=allow_loopback_http)
+
+
 def fetch_transaction(
     rpc_url,
     signature,
     *,
     allow_loopback_http=False,
-    max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
+    max_response_bytes=MAX_RPC_RESPONSE_BYTES,
 ):
     payload = {
         "jsonrpc": "2.0",
