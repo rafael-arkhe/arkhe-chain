@@ -3,7 +3,7 @@
 Valida automaticamente que:
 1. Todos os códigos `REJECTED_*` e `SAFETY_VETO` declarados nos contratos críticos
    (`ActionGate`, `AgiN1GateFacade`, `SafetyPlane`, `AegisPolicyRegistry` / `PinnedSkillRegistry`,
-   e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
+   `ReasonCodes` e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
 2. Nenhum código `REJECTED_*` ou `SAFETY_VETO` inexistente nesses contratos foi inventado na tabela.
 3. Todos os custom errors Solidity dos contratos críticos (incluindo `WormGraphReceiptAnchor`
    e `WormGraphN1Anchor`) estão documentados na tabela operacional.
@@ -30,6 +30,7 @@ REJECTION_CODE_CONTRACTS: tuple[Path, ...] = (
     REPO_ROOT / "contracts/agievm/src/AgiN1GateFacade.sol",
     REPO_ROOT / "contracts/agievm/src/SafetyPlane.sol",
     REPO_ROOT / "contracts/agievm/src/AegisPolicyRegistry.sol",
+    REPO_ROOT / "contracts/agievm/src/ReasonCodes.sol",
     REPO_ROOT / "contracts/cosmwasm/receipt-anchor/src/error.rs",
 )
 
@@ -166,13 +167,30 @@ class FailureModesTableParityTests(unittest.TestCase):
             f"Alvo `check-contracts` em Makefile deve executar `{PARITY_TEST_REL}`.",
         )
 
-        # 2. .pre-commit-config.yaml: deve declarar hook executando o teste de paridade.
+        # 2. .pre-commit-config.yaml: deve declarar hook executando o teste de paridade
+        #    e disparar ao alterar `contracts/agievm/src/ReasonCodes.sol`.
         self.assertTrue(PRECOMMIT_PATH.is_file(), f"Pre-commit config ausente: {PRECOMMIT_PATH}")
         precommit_text = PRECOMMIT_PATH.read_text(encoding="utf-8")
         self.assertRegex(
             precommit_text,
             rf"entry:\s*[^\n]*{re.escape(PARITY_TEST_REL)}",
             f"Hook local executando `{PARITY_TEST_REL}` ausente em `.pre-commit-config.yaml`.",
+        )
+        hook_match = re.search(
+            r"id:\s*failure-modes-table-parity\b.*?\n\s*files:\s*['\"]([^'\"]+)['\"]",
+            precommit_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            hook_match,
+            "Hook `failure-modes-table-parity` com filtro `files:` ausente em `.pre-commit-config.yaml`.",
+        )
+        assert hook_match is not None
+        hook_files_pattern = hook_match.group(1)
+        self.assertIsNotNone(
+            re.search(hook_files_pattern, "contracts/agievm/src/ReasonCodes.sol"),
+            "Filtro `files:` do hook `failure-modes-table-parity` em `.pre-commit-config.yaml` "
+            "deve cobrir `contracts/agievm/src/ReasonCodes.sol`.",
         )
 
         # 3. .github/workflows/agievm-contracts.yml: deve executar o teste e monitorar doc + teste em extra-paths.
