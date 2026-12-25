@@ -3704,10 +3704,7 @@ class AsmCandidateAct:
 
     def digest(self) -> str:
         """Retorna digest SHA-256 canônico (`UTF-8 -> NFC -> RFC 8785 JCS`, F0.1) do Candidate Act."""
-        raw = json.dumps(self.canonical_payload(), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-        return hashlib.sha256(raw).hexdigest()
+        return sha256_jcs_canonical(self.canonical_payload())
 
 
 @dataclass(frozen=True)
