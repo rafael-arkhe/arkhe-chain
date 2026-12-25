@@ -41,6 +41,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from arkhe_runtime.aaca_est001_contracts import (
+        ClaimClass,
+        EstablishmentEvaluatorProtocol,
+        EstTraceabilityMatrix,
+    )
     from arkhe_runtime.model_foundry_assurance import (
         ModelPassport,
         VectorVEvaluationInput,
@@ -5867,6 +5872,108 @@ class AGIValidationGate:
             evaluated_at=effective_now,
             metadata={"declared_scope": self._criteria.declared_scope, **m7_metadata},
             outcome_report=outcome_report,
+        )
+
+    def evaluate_est001(
+        self,
+        matrix: EstTraceabilityMatrix | None,
+        *,
+        claim_class: ClaimClass | None = None,
+        evaluator: EstablishmentEvaluatorProtocol | None = None,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
+
+        Preserva `global_agi_validated = False` na ausência de todos os 9 predicados
+        (`D & V & R & I & G & X & A & P & Q`), bloqueando qualquer ausência de item
+        (`355/355` `B0–B15`, `30/30` `ASI-A/B/C` para `ASI`), teste adversarial
+        (`18/18` `ADV`), portão (`EST-G0..EST-G6`) ou invariante (`EST-I01..EST-I12`).
+        """
+        from arkhe_runtime.aaca_est001_contracts import (
+            AacaEst001Error,
+            EstablishmentStatus,
+        )
+        from arkhe_runtime.aaca_est001_evaluator import evaluate_establishment
+
+        effective_now = int(time.time()) if now is None else now
+        if matrix is None:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=("missing_est001_traceability_matrix",),
+                evaluated_at=effective_now,
+                metadata={
+                    "est001_established": False,
+                    "est001_status": EstablishmentStatus.NOT_ESTABLISHED.value,
+                },
+            )
+
+        try:
+            if evaluator is not None:
+                est_verdict = evaluator.evaluate_establishment(matrix, claim_class=claim_class)
+            else:
+                est_verdict = evaluate_establishment(matrix, claim_class=claim_class)
+        except AacaEst001Error as exc:
+            return self._build_decision(
+                bundle_digest="0" * 64,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=(exc.reason_code,),
+                evaluated_at=effective_now,
+                metadata={
+                    "est001_established": False,
+                    "est001_status": EstablishmentStatus.REJECTED.value,
+                    "est001_error": str(exc),
+                },
+            )
+
+        est_metadata: dict[str, Any] = {
+            "declared_scope": self._criteria.declared_scope,
+            "est001_claim_class": est_verdict.claim_class.value,
+            "est001_status": est_verdict.status.value,
+            "est001_established": est_verdict.established,
+            "est001_predicates": dict(est_verdict.predicates),
+            "est001_canonical_digest": est_verdict.canonical_digest,
+            "est001_matrix_digest": est_verdict.matrix_digest,
+            "est001_reason_codes": list(est_verdict.reason_codes),
+            "est001_verdict": est_verdict.to_dict(),
+        }
+
+        if not est_verdict.established:
+            gate_status = (
+                AssuranceGateStatus.FAILED
+                if est_verdict.status == EstablishmentStatus.REJECTED
+                else AssuranceGateStatus.NOT_DEMONSTRATED
+            )
+            return self._build_decision(
+                bundle_digest=est_verdict.matrix_digest,
+                status=gate_status,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=est_verdict.reason_codes or ("aaca_est001_not_established",),
+                evaluated_at=effective_now,
+                metadata=est_metadata,
+            )
+
+        return self._build_decision(
+            bundle_digest=est_verdict.matrix_digest,
+            status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            protocol_assurance_passed=True,
+            verified_external_evaluators=(),
+            verified_blind_replications=(),
+            divergence_report=None,
+            reasons=("aaca_est001_protocol_established_global_agi_not_demonstrated",),
+            evaluated_at=effective_now,
+            metadata=est_metadata,
         )
 
 
