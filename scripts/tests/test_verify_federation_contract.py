@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import re
@@ -878,6 +879,357 @@ class VerifyFederationContractTest(unittest.TestCase):
                 report["aaca_conformance"]["chain_sha256"],
                 report["aaca_conformance"]["quadratic_sha256"],
             )
+
+
+def _find_bare_json_loads_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e retorna violações de `json.loads`/`json.load` sem `object_pairs_hook` e `parse_constant`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_load_fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in ("loads", "load"):
+                    json_load_fn_aliases.add(alias.asname or alias.name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_json_load_call = False
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("loads", "load")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            is_json_load_call = True
+        elif isinstance(node.func, ast.Name) and node.func.id in json_load_fn_aliases:
+            is_json_load_call = True
+        if not is_json_load_call:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        has_pairs_hook = "object_pairs_hook" in kw_map and not (
+            isinstance(kw_map["object_pairs_hook"], ast.Constant)
+            and kw_map["object_pairs_hook"].value is None
+        )
+        has_parse_constant = "parse_constant" in kw_map and not (
+            isinstance(kw_map["parse_constant"], ast.Constant)
+            and kw_map["parse_constant"].value is None
+        )
+        if not (has_pairs_hook and has_parse_constant):
+            violations.append(f"{filename}:{node.lineno}")
+    return violations
+
+
+class VerifyFederationContractTests(unittest.TestCase):
+    """Guarda AST F0.1, contrato JSON estrito/NFC-JCS e cobertura dos 5 espelhos federados."""
+
+    def test_verify_scripts_ast_forbids_bare_json_loads(self) -> None:
+        """Guarda estrutural (AST): proíbe `json.loads`/`json.load` nu em `verify-vectors.py` e `scripts/verify_*.py`."""
+        # Anti-vacuidade: o próprio detector deve sinalizar `json.loads` / `json.load` nu ou incompleto.
+        self.assertEqual(
+            _find_bare_json_loads_calls("import json\nx = json.loads(raw)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_bare_json_loads_calls("import json\nx = json.load(fp)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_bare_json_loads_calls(
+                "from json import loads as jl\nx = jl(raw, parse_constant=fn)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_bare_json_loads_calls(
+                "import json\nx = json.loads(raw, object_pairs_hook=hook)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_bare_json_loads_calls(
+                "import json\n"
+                "x = json.loads(raw, object_pairs_hook=hook, parse_constant=fn)\n"
+                "y = json.load(fp, object_pairs_hook=hook, parse_constant=fn)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
+        verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
+        self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+
+        audit_targets = [*verifier_files, verify_vectors_path]
+        violations: list[str] = []
+        for path in audit_targets:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_bare_json_loads_calls(path.read_text(encoding="utf-8"), rel))
+
+        self.assertEqual(
+            violations,
+            [],
+            "Chamadas diretas a `json.loads`/`json.load` sem `object_pairs_hook` e `parse_constant` "
+            "detectadas em verificadores (use `loads_strict_json` / `loads_strict_json_object` de "
+            f"`verify_federation_contract`): {violations}",
+        )
+
+    def test_strict_json_f01_and_nfc_jcs_contract(self) -> None:
+        """Valida o contrato F0.1 (`loads_strict_json`, `loads_strict_json_object`, `sha256_nfc_jcs_json`)."""
+        self.assertEqual(contract.loads_strict_json("[1, 2, 3]"), [1, 2, 3])
+        self.assertEqual(contract.loads_strict_json_object('{"ok": true}'), {"ok": True})
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            contract.loads_strict_json_object("[1, 2]", context="manifesto")
+
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    contract.loads_strict_json(f'{{"x": {token}}}')
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    contract.loads_strict_json_object(f'{{"x": {token}}}')
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            contract.loads_strict_json('{"a": 1, "a": 2}')
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            contract.loads_strict_json_object('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+
+        digest_nfc = contract.sha256_nfc_jcs_json({"caf\u00e9": "a\u00e7\u00e3o", "z": 1})
+        digest_nfd = contract.sha256_nfc_jcs_json({"z": 1, "cafe\u0301": "ac\u0327a\u0303o"})
+        self.assertEqual(digest_nfc, digest_nfd)
+        self.assertEqual(len(digest_nfc), 64)
+        self.assertEqual(
+            contract.sha256_nfc_jcs_json({"a": 1}, prefix_0x=True),
+            f"0x{contract.sha256_nfc_jcs_json({'a': 1})}",
+        )
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            contract.sha256_nfc_jcs_json({"x": float("nan")})
+
+    def test_federated_vector_mirrors_covers_all_five_catalogs(self) -> None:
+        """Valida que `FEDERATED_VECTOR_MIRRORS` cobre os 5 espelhos canônicos e falha fechado em divergência."""
+        expected_mirrors = {
+            (
+                "acal_conformance",
+                "cognition/conformance/acal_conformance_vectors.v1.json",
+                "tests/vectors/acal_conformance_v1.json",
+            ),
+            (
+                "afir_mldsa65",
+                "tests/vectors/afir_mldsa65_v1.json",
+                "tests/vectors/afir_mldsa65_v1.json",
+            ),
+            (
+                "aaca_conformance",
+                "tests/vectors/aaca_conformance_v1.json",
+                "tests/vectors/aaca_conformance_v1.json",
+            ),
+            (
+                "akg_federated_conformance",
+                "tests/vectors/akg_federated_conformance_v1.json",
+                "tests/vectors/akg_federated_conformance_v1.json",
+            ),
+            (
+                "akg_unified",
+                "tests/vectors/akg_unified_v1.json",
+                "tests/vectors/akg_unified_v1.json",
+            ),
+        }
+        self.assertEqual(len(contract.FEDERATED_VECTOR_MIRRORS), 5)
+        self.assertEqual(set(contract.FEDERATED_VECTOR_MIRRORS), expected_mirrors)
+
+        parity = contract.HarnessContractParity()
+        for domain, chain_rel, quad_rel in contract.FEDERATED_VECTOR_MIRRORS:
+            canonical_src = REPO_ROOT / chain_rel
+            self.assertTrue(canonical_src.is_file(), f"catálogo canônico ausente: {canonical_src}")
+            if domain not in ("akg_federated_conformance", "akg_unified"):
+                continue
+            with self.subTest(domain=domain), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_root = Path(tmpdir)
+                chain_dir = tmp_root / "arkhe-chain"
+                quadratic_dir = tmp_root / "quadratic-agi"
+                chain_vec = chain_dir / chain_rel
+                quad_vec = quadratic_dir / quad_rel
+                chain_vec.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(canonical_src, chain_vec)
+
+                errors, report = parity.verify_vector_mirrors(chain_dir, quadratic_dir)
+                self.assertTrue(errors)
+                self.assertFalse(report[domain]["match"])
+
+                quad_vec.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(canonical_src, quad_vec)
+                errors, report = parity.verify_vector_mirrors(chain_dir, quadratic_dir)
+                self.assertEqual(errors, [])
+                self.assertTrue(report[domain]["match"])
+
+                quad_vec.write_bytes(canonical_src.read_bytes() + b"\n")
+                errors, report = parity.verify_vector_mirrors(chain_dir, quadratic_dir)
+                self.assertTrue(errors)
+                self.assertFalse(report[domain]["match"])
+
+    def test_verify_federation_contract_rejects_non_strict_json_manifest(self) -> None:
+        """Rejeita fail-closed chaves duplicadas, colisão NFC e NaN/Infinity em manifestos OOD."""
+        parity = contract.HarnessContractParity()
+        for label, raw_json in (
+            ("duplicate_key", '{"runner_id": "a", "runner_id": "b"}'),
+            ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", '{"score": NaN}'),
+            ("infinity_constant", '{"score": Infinity}'),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                manifest_path = Path(tmpdir) / "ood-manifest.json"
+                manifest_path.write_text(raw_json, encoding="utf-8")
+                doc, errors = parity._load_manifest_file(manifest_path, label="test-manifest")
+                self.assertIsNone(doc)
+                self.assertTrue(
+                    any("FAIL_CLOSED" in err for err in errors),
+                    f"{label}: esperado erro FAIL_CLOSED, obtido {errors}",
+                )
+
+    def test_harness_manifest_rejects_duplicate_keys_and_checks_all_5_vector_mirrors(
+        self,
+    ) -> None:
+        """Valida rejeição de chaves duplicadas/não finitas, NFC em _canonical_json_bytes e os 5 espelhos."""
+        # 1. FEDERATED_VECTOR_MIRRORS deve registrar os 5 catálogos federados esperados.
+        expected_domains = {
+            "acal_conformance",
+            "afir_mldsa65",
+            "aaca_conformance",
+            "akg_federated_conformance",
+            "akg_unified",
+        }
+        registered_domains = {
+            domain for domain, _chain_rel, _quad_rel in contract.FEDERATED_VECTOR_MIRRORS
+        }
+        self.assertEqual(len(contract.FEDERATED_VECTOR_MIRRORS), 5)
+        self.assertEqual(registered_domains, expected_domains)
+
+        # 2. _canonical_json_bytes deve normalizar recursivamente UTF-8 -> NFC.
+        nfd_payload = {"cafe\u0301": ["a\u0301", {"e\u0301": "o\u0302"}]}
+        nfc_payload = {"caf\u00e9": ["\u00e1", {"\u00e9": "\u00f4"}]}
+        self.assertEqual(
+            contract._canonical_json_bytes(nfd_payload),
+            contract._canonical_json_bytes(nfc_payload),
+        )
+
+        # 3. Manifesto de harness com chaves duplicadas (bruta ou pós-NFC) ou constantes não finitas deve falhar.
+        rule = contract.HarnessContractParity()
+        canonical_manifest = rule.canonical_manifest_payload()
+        canonical_json = json.dumps(canonical_manifest, indent=2, sort_keys=True)
+        harness_rel = contract.CANONICAL_OOD_HARNESS_CONTRACT_RELPATH
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir)
+            chain_dir = workspace / "arkhe-chain"
+            quadratic_dir = workspace / "quadratic-agi"
+            shutil.copy2(
+                REPO_ROOT / contract.CANONICAL_OOD_HARNESS_SOURCE_RELPATH,
+                _write_file(chain_dir, contract.CANONICAL_OOD_HARNESS_SOURCE_RELPATH, ""),
+            )
+            _write_file(quadratic_dir, harness_rel, canonical_json + "\n")
+
+            bad_manifest_cases = {
+                "duplicate_raw_key": canonical_json.replace(
+                    '"runner_id":',
+                    f'"runner_id": "{contract.HARNESS_CONTRACT_RUNNER_ID}", "runner_id":',
+                    1,
+                ),
+                "duplicate_nfc_key": canonical_json.replace(
+                    "{", '{"cafe\\u0301": 1, "caf\\u00e9": 2, ', 1
+                ),
+                "non_finite_nan": canonical_json.replace("{", '{"non_finite": NaN, ', 1),
+                "non_finite_infinity": canonical_json.replace("{", '{"non_finite": Infinity, ', 1),
+            }
+            for case_name, bad_text in bad_manifest_cases.items():
+                with self.subTest(target="harness_manifest", case=case_name):
+                    _write_file(chain_dir, harness_rel, bad_text + "\n")
+                    doc, load_errors = rule._load_manifest_file(
+                        chain_dir / harness_rel,
+                        label=f"arkhe-chain/{harness_rel}",
+                    )
+                    self.assertIsNone(
+                        doc,
+                        f"manifesto adulterado ({case_name}) deveria ser rejeitado em _load_manifest_file",
+                    )
+                    self.assertTrue(
+                        load_errors,
+                        f"manifesto adulterado ({case_name}) deveria retornar erros fail-closed",
+                    )
+
+            # 4. source-manifest.json com chaves duplicadas ou não finitas deve falhar no CLI main().
+            arkhe_dir, proto_chain_dir = _prepare_federation_fixture(workspace / "source-manifest")
+            source_manifest_rel = "verification/arkhe-proof-release/source-manifest.json"
+            for case_name, bad_manifest in (
+                ("duplicate_raw_key", '{"files": [], "files": []}'),
+                ("duplicate_nfc_key", '{"cafe\\u0301": 1, "caf\\u00e9": 2, "files": []}'),
+                ("non_finite_nan", '{"score": NaN, "files": []}'),
+            ):
+                with self.subTest(target="source_manifest", case=case_name):
+                    _write_file(arkhe_dir, source_manifest_rel, bad_manifest)
+                    rc, _stdout, stderr = _run_main([str(arkhe_dir), str(proto_chain_dir)])
+                    self.assertEqual(
+                        rc,
+                        1,
+                        f"source-manifest.json ({case_name}) deveria falhar em modo fail-closed",
+                    )
+                    self.assertIn("invalid source-manifest.json", stderr)
+
+            # 5. Todos os 5 espelhos de vetores devem ser verificados em modo fail-closed.
+            _write_file(chain_dir, harness_rel, canonical_json + "\n")
+            for _domain, chain_rel, quad_rel in contract.FEDERATED_VECTOR_MIRRORS:
+                canonical_bytes = (REPO_ROOT / chain_rel).read_bytes()
+                chain_vec = chain_dir / chain_rel
+                quad_vec = quadratic_dir / quad_rel
+                chain_vec.parent.mkdir(parents=True, exist_ok=True)
+                quad_vec.parent.mkdir(parents=True, exist_ok=True)
+                chain_vec.write_bytes(canonical_bytes)
+                quad_vec.write_bytes(canonical_bytes)
+
+            rc, stdout, stderr = _run_main(
+                [
+                    "--check-harness-parity",
+                    "--chain-dir",
+                    str(chain_dir),
+                    "--quadratic-agi-dir",
+                    str(quadratic_dir),
+                ]
+            )
+            self.assertEqual(rc, 0, msg=stderr)
+            payload = json.loads(stdout)
+            mirrors = payload["vector_mirror_parity"]
+            self.assertEqual(set(mirrors.keys()), expected_domains)
+            for domain in expected_domains:
+                self.assertTrue(mirrors[domain]["match"], f"espelho {domain} deveria casar")
+
+            # Drift em akg_federated_conformance e akg_unified deve falhar em modo fail-closed.
+            for domain, _chain_rel, quad_rel in (
+                (
+                    "akg_federated_conformance",
+                    "tests/vectors/akg_federated_conformance_v1.json",
+                    "tests/vectors/akg_federated_conformance_v1.json",
+                ),
+                (
+                    "akg_unified",
+                    "tests/vectors/akg_unified_v1.json",
+                    "tests/vectors/akg_unified_v1.json",
+                ),
+            ):
+                with self.subTest(target="vector_mirror_drift", domain=domain):
+                    quad_vec = quadratic_dir / quad_rel
+                    original_bytes = quad_vec.read_bytes()
+                    quad_vec.write_bytes(original_bytes + b"\n")
+                    errors, report = rule.verify_vector_mirrors(chain_dir, quadratic_dir)
+                    self.assertTrue(errors, f"drift em {domain} deveria falhar fail-closed")
+                    self.assertFalse(report[domain]["match"])
+                    quad_vec.write_bytes(original_bytes)
 
 
 if __name__ == "__main__":

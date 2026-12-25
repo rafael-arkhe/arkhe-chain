@@ -33,6 +33,7 @@ Qualquer adulteração, campo desconhecido, chave JSON duplicada, string não-NF
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import hmac
 import json
@@ -43,6 +44,12 @@ import unicodedata
 import unittest
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json  # noqa: E402
 
 PHOTONIC_H5_BUNDLE_SCHEMA = "arkhe-photonic-h5-bundle/v1"
 EXTERNAL_VERDICT_SCHEMA = "arkhe-photonic-h5-verification-verdict/v1"
@@ -1845,23 +1852,14 @@ def verify_bundle_dict(
     return verify_photonic_bundle(bundle, trusted_public_key_hex=trusted_public_key_hex)
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"chave JSON duplicada '{key}'")
-        obj[key] = value
-    return obj
-
-
 def verify_bundle_json_text(
     raw_json: str,
     *,
     trusted_public_key_hex: str,
 ) -> dict[str, Any]:
-    """Analisa JSON estrito (rejeitando chaves duplicadas) e verifica o pacote ``H5``."""
+    """Analisa JSON estrito F0.1 (rejeitando chaves duplicadas e NaN/Infinity) e verifica o pacote ``H5``."""
     try:
-        parsed = json.loads(raw_json, object_pairs_hook=_reject_duplicate_keys)
+        parsed = loads_strict_json(raw_json)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict([f"FAIL_CLOSED: JSON inválido na entrada do pacote H5: {detail}"], [])
@@ -2302,35 +2300,35 @@ class TestVerifyPhotonicReceiptV1H5MultiProfile(unittest.TestCase):
         self.assertEqual(verdict_wrong["status"], "FAIL_CLOSED")
         self.assertIn(REJECTION_UNTRUSTED_SIGNER_PUBKEY, verdict_wrong["rejection_codes"])
 
-        tampered_wl = json.loads(json.dumps(base))
+        tampered_wl = copy.deepcopy(base)
         tampered_wl["descriptor"]["wavelength_nm"] = 1551
         self.assertEqual(
             verify_bundle_dict(tampered_wl, trusted_public_key_hex=trusted_pub)["status"],
             "FAIL_CLOSED",
         )
 
-        tampered_epoch = json.loads(json.dumps(base))
+        tampered_epoch = copy.deepcopy(base)
         tampered_epoch["descriptor"]["policy_epoch"] = 99
         self.assertEqual(
             verify_bundle_dict(tampered_epoch, trusted_public_key_hex=trusted_pub)["status"],
             "FAIL_CLOSED",
         )
 
-        tampered_nonce = json.loads(json.dumps(base))
+        tampered_nonce = copy.deepcopy(base)
         tampered_nonce["descriptor"]["nonce"] = "f" * 32
         self.assertEqual(
             verify_bundle_dict(tampered_nonce, trusted_public_key_hex=trusted_pub)["status"],
             "FAIL_CLOSED",
         )
 
-        tampered_io = json.loads(json.dumps(base))
+        tampered_io = copy.deepcopy(base)
         tampered_io["io_fingerprint"]["reconciled_digest_blake3"] = "a" * 64
         self.assertEqual(
             verify_bundle_dict(tampered_io, trusted_public_key_hex=trusted_pub)["status"],
             "FAIL_CLOSED",
         )
 
-        tampered_sig = json.loads(json.dumps(base))
+        tampered_sig = copy.deepcopy(base)
         sig_bytes = bytearray.fromhex(tampered_sig["finality_receipt"]["signature_hex"])
         sig_bytes[-1] ^= 0x01
         tampered_sig["finality_receipt"]["signature_hex"] = sig_bytes.hex()
@@ -2339,14 +2337,14 @@ class TestVerifyPhotonicReceiptV1H5MultiProfile(unittest.TestCase):
             "FAIL_CLOSED",
         )
 
-        zero_digest = json.loads(json.dumps(base))
+        zero_digest = copy.deepcopy(base)
         zero_digest["h5_root"] = "0" * 64
         self.assertEqual(
             verify_bundle_dict(zero_digest, trusted_public_key_hex=trusted_pub)["status"],
             "FAIL_CLOSED",
         )
 
-        non_nfc = json.loads(json.dumps(base))
+        non_nfc = copy.deepcopy(base)
         non_nfc["descriptor"]["act_id"] = "act-e\u0301"
         verdict_nfc = verify_bundle_dict(non_nfc, trusted_public_key_hex=trusted_pub)
         self.assertEqual(verdict_nfc["status"], "FAIL_CLOSED")

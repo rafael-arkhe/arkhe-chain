@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-chain = { path = "../../kernel/arkhe-chain" }
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 arkhe-health = { workspace = true, features = ["axum"] }
 arkhe-observability = { workspace = true }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
