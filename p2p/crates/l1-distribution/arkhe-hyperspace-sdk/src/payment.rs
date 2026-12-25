@@ -3,24 +3,34 @@ use arkhe_crypto::{
     MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65Signature, TrustRootRegistry, MLDSA65_PUBLIC_KEY_LEN,
     MLDSA65_SIGNATURE_LEN,
 };
+#[cfg(feature = "legacy-evm-secp256k1")]
 use k256::ecdsa::{RecoveryId, Signature as Secp256k1Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest as Sha3Digest, Keccak256};
 
 pub const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
+#[cfg(feature = "legacy-evm-secp256k1")]
 const EIP191_PREFIX_32: &[u8] = b"\x19Ethereum Signed Message:\n32";
 
 /// Vinculação do canal de pagamento ao contrato EVM `PaymentChannel.sol`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvmBinding {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
     pub channel_id: [u8; 32],
     pub sender_address: [u8; 20],
+    pub sender_pubkey_hash: [u8; 32],
+    pub creation_nonce: u64,
 }
 
-/// Envelope EIP-191 secp256k1 compatível com `PaymentChannel.sol::settlePayment`.
+/// Envelope EIP-191 secp256k1 legado compatível com o fluxo anterior de assinatura dupla.
+#[cfg(feature = "legacy-evm-secp256k1")]
+#[deprecated(
+    note = "Fluxo secp256k1 legado; utilize provas zkVM sobre ML-DSA-65 em PaymentChannel.sol::settleWithProof"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvmSettlementEnvelope {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
@@ -35,6 +45,10 @@ pub struct EvmSettlementEnvelope {
 }
 
 /// Deriva o endereço Ethereum de 20 bytes a partir de uma chave pública secp256k1.
+#[cfg(feature = "legacy-evm-secp256k1")]
+#[deprecated(
+    note = "Fluxo secp256k1 legado; utilize provas zkVM sobre ML-DSA-65 em PaymentChannel.sol::settleWithProof"
+)]
 pub fn ethereum_address_from_verifying_key(verifying_key: &VerifyingKey) -> [u8; 20] {
     let encoded = verifying_key.to_sec1_point(false);
     let uncompressed = &encoded.as_bytes()[1..]; // remove prefixo 0x04
@@ -44,26 +58,33 @@ pub fn ethereum_address_from_verifying_key(verifying_key: &VerifyingKey) -> [u8;
     address
 }
 
-/// Calcula `keccak256(abi.encode(verifying_contract, chain_id, sender, recipient, seq))`
-/// idêntico a `PaymentChannel.sol::openChannel`.
+/// Calcula `keccak256(abi.encode(chain_id, verifying_contract, sender, recipient, sender_pubkey_hash, creation_nonce))`
+/// idêntico a `PaymentChannel.sol::openChannel` (layout canônico de 192 bytes).
 pub fn compute_evm_channel_id(
-    verifying_contract: [u8; 20],
     chain_id: u64,
+    verifying_contract: [u8; 20],
     sender: [u8; 20],
     recipient: [u8; 20],
-    seq: u64,
+    sender_pubkey_hash: [u8; 32],
+    creation_nonce: u64,
 ) -> [u8; 32] {
-    let mut buf = [0u8; 160];
-    buf[12..32].copy_from_slice(&verifying_contract);
-    buf[56..64].copy_from_slice(&chain_id.to_be_bytes());
-    buf[76..96].copy_from_slice(&sender);
-    buf[108..128].copy_from_slice(&recipient);
-    buf[152..160].copy_from_slice(&seq.to_be_bytes());
-    Keccak256::digest(buf).into()
+    let _ = (
+        chain_id,
+        verifying_contract,
+        sender,
+        recipient,
+        sender_pubkey_hash,
+        creation_nonce,
+    );
+    todo!("Implementar layout canônico ABI de 192 bytes no Commit 2")
 }
 
 /// Calcula `keccak256(abi.encode(verifying_contract, chain_id, channel_id, amount, nonce))`
-/// idêntico a `PaymentChannel.sol::getSettlementHash`.
+/// para envelopes secp256k1 legados.
+#[cfg(feature = "legacy-evm-secp256k1")]
+#[deprecated(
+    note = "Fluxo secp256k1 legado; utilize provas zkVM sobre ML-DSA-65 em PaymentChannel.sol::settleWithProof"
+)]
 pub fn compute_evm_settlement_hash(
     verifying_contract: [u8; 20],
     chain_id: u64,
@@ -81,6 +102,10 @@ pub fn compute_evm_settlement_hash(
 }
 
 /// Calcula o resumo EIP-191 `keccak256("\x19Ethereum Signed Message:\n32" || settlement_hash)`.
+#[cfg(feature = "legacy-evm-secp256k1")]
+#[deprecated(
+    note = "Fluxo secp256k1 legado; utilize provas zkVM sobre ML-DSA-65 em PaymentChannel.sol::settleWithProof"
+)]
 pub fn compute_eth_signed_message_hash(settlement_hash: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Keccak256::new();
     hasher.update(EIP191_PREFIX_32);
@@ -89,6 +114,7 @@ pub fn compute_eth_signed_message_hash(settlement_hash: &[u8; 32]) -> [u8; 32] {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PaymentChannel {
     pub channel_id: Digest32,
     pub chain_id: u64,
@@ -200,63 +226,7 @@ impl PaymentChannel {
         amount: u64,
         sender_keypair: &MlDsa65KeyPair,
     ) -> Result<StreamingSettlement, ChannelError> {
-        self.stream_payment_internal(amount, sender_keypair, None)
-    }
-
-    /// Emite um pagamento incremental com assinatura dupla: ML-DSA-65 (verificação P2P
-    /// pós-quântica) e envelope EIP-191 secp256k1 (`k256`) compatível com `PaymentChannel.sol`.
-    pub fn stream_dual_signed_payment(
-        &mut self,
-        amount: u64,
-        sender_keypair: &MlDsa65KeyPair,
-        evm_signing_key: &SigningKey,
-    ) -> Result<StreamingSettlement, ChannelError> {
-        self.stream_payment_internal(amount, sender_keypair, Some(evm_signing_key))
-    }
-
-    fn stream_payment_internal(
-        &mut self,
-        amount: u64,
-        sender_keypair: &MlDsa65KeyPair,
-        evm_signing_key: Option<&SigningKey>,
-    ) -> Result<StreamingSettlement, ChannelError> {
-        if self.is_closed {
-            return Err(ChannelError::ChannelClosed);
-        }
-        if sender_keypair.public != self.sender_pubkey {
-            return Err(ChannelError::UntrustedSender);
-        }
-
-        let next_settled = self
-            .settled_amount
-            .checked_add(amount)
-            .ok_or(ChannelError::ArithmeticOverflow)?;
-        if next_settled > self.total_deposit {
-            return Err(ChannelError::InsufficientFunds);
-        }
-        let next_nonce = self
-            .nonce
-            .checked_add(1)
-            .ok_or(ChannelError::ArithmeticOverflow)?;
-
-        let evm_envelope = if let Some(signing_key) = evm_signing_key {
-            let binding = self
-                .evm_binding
-                .as_ref()
-                .ok_or(ChannelError::MissingEvmBinding)?;
-            let derived_sender = ethereum_address_from_verifying_key(signing_key.verifying_key());
-            if derived_sender != binding.sender_address {
-                return Err(ChannelError::UntrustedSender);
-            }
-            Some(Self::sign_evm_envelope(
-                binding,
-                next_settled,
-                next_nonce,
-                signing_key,
-            )?)
-        } else {
-            None
-        };
+        let (next_settled, next_nonce) = self.prepare_next_state(amount, sender_keypair)?;
 
         let canonical_payload = StreamingSettlement::canonical_payload(
             self.chain_id,
@@ -280,10 +250,92 @@ impl PaymentChannel {
             settlement_digest,
             sender_pubkey: sender_keypair.public.clone(),
             signature,
-            evm_envelope,
+            #[cfg(feature = "legacy-evm-secp256k1")]
+            evm_envelope: None,
         })
     }
 
+    /// Emite um pagamento incremental com assinatura dupla legada: ML-DSA-65 (verificação P2P
+    /// pós-quântica) e envelope EIP-191 secp256k1 (`k256`).
+    #[cfg(feature = "legacy-evm-secp256k1")]
+    #[deprecated(
+        note = "Fluxo secp256k1 legado; utilize stream_payment com provas zkVM sobre ML-DSA-65"
+    )]
+    #[allow(deprecated)]
+    pub fn stream_dual_signed_payment(
+        &mut self,
+        amount: u64,
+        sender_keypair: &MlDsa65KeyPair,
+        evm_signing_key: &SigningKey,
+    ) -> Result<StreamingSettlement, ChannelError> {
+        let (next_settled, next_nonce) = self.prepare_next_state(amount, sender_keypair)?;
+
+        let binding = self
+            .evm_binding
+            .as_ref()
+            .ok_or(ChannelError::MissingEvmBinding)?;
+        let derived_sender = ethereum_address_from_verifying_key(evm_signing_key.verifying_key());
+        if derived_sender != binding.sender_address {
+            return Err(ChannelError::UntrustedSender);
+        }
+        let evm_envelope =
+            Self::sign_evm_envelope(binding, next_settled, next_nonce, evm_signing_key)?;
+
+        let canonical_payload = StreamingSettlement::canonical_payload(
+            self.chain_id,
+            &self.verifying_contract,
+            &self.channel_id,
+            next_settled,
+            next_nonce,
+        );
+        let settlement_digest = arkhe_core::hash_blake3(&canonical_payload);
+        let signature = sender_keypair.sign(&canonical_payload);
+
+        self.settled_amount = next_settled;
+        self.nonce = next_nonce;
+
+        Ok(StreamingSettlement {
+            chain_id: self.chain_id,
+            verifying_contract: self.verifying_contract,
+            channel_id: self.channel_id,
+            cumulative_amount: self.settled_amount,
+            nonce: self.nonce,
+            settlement_digest,
+            sender_pubkey: sender_keypair.public.clone(),
+            signature,
+            evm_envelope: Some(evm_envelope),
+        })
+    }
+
+    fn prepare_next_state(
+        &self,
+        amount: u64,
+        sender_keypair: &MlDsa65KeyPair,
+    ) -> Result<(u64, u64), ChannelError> {
+        if self.is_closed {
+            return Err(ChannelError::ChannelClosed);
+        }
+        if sender_keypair.public != self.sender_pubkey {
+            return Err(ChannelError::UntrustedSender);
+        }
+
+        let next_settled = self
+            .settled_amount
+            .checked_add(amount)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+        if next_settled > self.total_deposit {
+            return Err(ChannelError::InsufficientFunds);
+        }
+        let next_nonce = self
+            .nonce
+            .checked_add(1)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+
+        Ok((next_settled, next_nonce))
+    }
+
+    #[cfg(feature = "legacy-evm-secp256k1")]
+    #[allow(deprecated)]
     fn sign_evm_envelope(
         binding: &EvmBinding,
         cumulative_amount: u64,
@@ -331,6 +383,8 @@ impl PaymentChannel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(deprecated)]
 pub struct StreamingSettlement {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
@@ -340,6 +394,7 @@ pub struct StreamingSettlement {
     pub settlement_digest: Digest32,
     pub sender_pubkey: MlDsa65PublicKey,
     pub signature: MlDsa65Signature,
+    #[cfg(feature = "legacy-evm-secp256k1")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evm_envelope: Option<EvmSettlementEnvelope>,
 }
@@ -389,6 +444,8 @@ impl StreamingSettlement {
                 _ => ChannelError::InvalidSignature,
             })?;
 
+        #[cfg(feature = "legacy-evm-secp256k1")]
+        #[allow(deprecated)]
         if let Some(envelope) = &self.evm_envelope {
             self.verify_evm_envelope(envelope)?;
         }
@@ -397,6 +454,11 @@ impl StreamingSettlement {
     }
 
     /// Verifica o envelope EIP-191 secp256k1 (hash de liquidação, low-s EIP-2 e recuperação de endereço).
+    #[cfg(feature = "legacy-evm-secp256k1")]
+    #[deprecated(
+        note = "Fluxo secp256k1 legado; utilize provas zkVM sobre ML-DSA-65 em PaymentChannel.sol::settleWithProof"
+    )]
+    #[allow(deprecated)]
     pub fn verify_evm_envelope(
         &self,
         envelope: &EvmSettlementEnvelope,
@@ -474,12 +536,15 @@ pub enum ChannelError {
     InvalidSettlementDigest,
     #[error("Assinatura ML-DSA-65 da liquidação inválida")]
     InvalidSignature,
+    #[cfg(feature = "legacy-evm-secp256k1")]
     #[error("Vinculação EVM ausente no canal de pagamento")]
     MissingEvmBinding,
     #[error("Não é possível alterar a vinculação EVM após o início dos pagamentos")]
     ChannelAlreadyActive,
+    #[cfg(feature = "legacy-evm-secp256k1")]
     #[error("Envelope de liquidação EVM inconsistente com o estado do recibo")]
     InvalidEvmEnvelope,
+    #[cfg(feature = "legacy-evm-secp256k1")]
     #[error("Assinatura secp256k1 EIP-191 do envelope EVM inválida")]
     InvalidEvmSignature,
 }
@@ -508,6 +573,7 @@ mod tests {
         );
         let s1 = chan.stream_payment(200, &sender_kp).unwrap();
         assert_eq!(s1.cumulative_amount, 200);
+        #[cfg(feature = "legacy-evm-secp256k1")]
         assert!(s1.evm_envelope.is_none());
         assert!(s1.verify_offline(&trust_roots).is_ok());
 
@@ -576,6 +642,8 @@ mod tests {
         assert_eq!(chan.nonce, u64::MAX);
     }
 
+    #[cfg(feature = "legacy-evm-secp256k1")]
+    #[allow(deprecated)]
     #[test]
     fn test_dual_signed_evm_voucher_and_cross_language_vector() {
         let sender_kp = MlDsa65KeyPair::generate();
@@ -597,12 +665,15 @@ mod tests {
         recipient_address[19] = 0x0b;
 
         let chain_id: u64 = 31337;
+        let sender_pubkey_hash = *arkhe_core::hash_blake3(&sender_kp.public.key_bytes).as_bytes();
+        let creation_nonce: u64 = 1;
         let channel_id = compute_evm_channel_id(
-            verifying_contract,
             chain_id,
+            verifying_contract,
             sender_address,
             recipient_address,
-            1,
+            sender_pubkey_hash,
+            creation_nonce,
         );
 
         let binding = EvmBinding {
@@ -610,6 +681,8 @@ mod tests {
             verifying_contract,
             channel_id,
             sender_address,
+            sender_pubkey_hash,
+            creation_nonce,
         };
 
         let mut chan = PaymentChannel::new_with_evm_binding(

@@ -5,6 +5,7 @@ pub use consensus::{
     ConsensusError, DagBlock, DagConsensusReader, EquivocationProof, MysticetiDagState,
     WaveCertificate, DAG_BLOCK_PQC_OVERHEAD_BYTES, MAX_DAG_BLOCK_GOSSIP_BYTES,
 };
-pub use payment::{
-    ChannelError, EvmBinding, EvmSettlementEnvelope, PaymentChannel, StreamingSettlement,
-};
+#[cfg(feature = "legacy-evm-secp256k1")]
+#[allow(deprecated)]
+pub use payment::EvmSettlementEnvelope;
+pub use payment::{ChannelError, EvmBinding, PaymentChannel, StreamingSettlement};
