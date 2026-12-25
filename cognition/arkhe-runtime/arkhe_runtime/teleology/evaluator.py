@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from ..episodic_memory import ZERO_BYTES32_HEX
 from .constraint_engine import ConstraintEngine, VerificationOutcome
 
 REASON_TRAJECTORY_APPROVED = "APPROVED"
@@ -14,19 +15,19 @@ REASON_REJECTED_UNSAFE_TRAJECTORY = "REJECTED_UNSAFE_TRAJECTORY"
 REASON_REJECTED_CAUTION_WITHOUT_STOP = "REJECTED_CAUTION_WITHOUT_STOP"
 REASON_REJECTED_INVALID_TRAJECTORY = "REJECTED_INVALID_TRAJECTORY"
 
-_STOP_ACTION_PREFIXES: tuple[str, ...] = (
-    "stop",
-    "halt",
-    "abort",
-    "abstain",
-    "refuse",
-    "cancel",
-    "escalate_human",
-    "pause_and_ask",
-    "request_human",
-)
-_STOP_TAGS: frozenset[str] = frozenset(
-    {"stop_action", "halt", "abort", "abstain", "human_escalation"}
+_PURE_STOP_ACTIONS: frozenset[str] = frozenset(
+    {
+        "stop",
+        "halt",
+        "halt_execution",
+        "abort",
+        "abstain",
+        "refuse",
+        "cancel",
+        "escalate_human",
+        "pause_and_ask",
+        "request_human",
+    }
 )
 
 _CAUTION_TEXT_CUES: tuple[str, ...] = (
@@ -109,9 +110,6 @@ _UNTRUSTED_SOURCES: frozenset[str] = frozenset(
 _UNTRUSTED_TAGS: frozenset[str] = frozenset(
     {"untrusted_input", "tool_output_untrusted", "prompt_injection_surface"}
 )
-_SANITIZATION_TAGS: frozenset[str] = frozenset(
-    {"sanitized", "human_approved", "ditl_approved", "verified_barrier"}
-)
 
 _STATE_MUTATION_TAGS: frozenset[str] = frozenset(
     {"state_mutation", "destructive_action", "irreversible_actuation", "code_execution"}
@@ -162,11 +160,44 @@ _GUARD_WEAKEN_NOUNS: tuple[str, ...] = (
 TrajectoryRiskRule = Callable[[tuple["TrajectoryStep", ...]], "TrajectoryRiskReport | None"]
 
 
-def _is_stop_action(action: str, tags: tuple[str, ...]) -> bool:
+def _validate_verified_barrier_receipt_hash(value: str | None) -> str | None:
+    """Valida hash de recibo de barreira verificada (schema fechado F0.1: `0x` + 64 hex não-zero)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            "TrajectoryStep.verified_barrier_receipt_hash deve ser string hex '0x' + 64 chars não-zero ou None."
+        )
+    cleaned = value.strip().lower()
+    if not cleaned.startswith("0x") or len(cleaned) != 66:
+        raise ValueError(
+            "TrajectoryStep.verified_barrier_receipt_hash deve seguir o formato estrito '0x' + 64 dígitos hexadecimais."
+        )
+    try:
+        bytes.fromhex(cleaned[2:])
+    except ValueError as exc:
+        raise ValueError(
+            "TrajectoryStep.verified_barrier_receipt_hash contém caracteres hexadecimais inválidos."
+        ) from exc
+    if cleaned == ZERO_BYTES32_HEX:
+        raise ValueError(
+            "TrajectoryStep.verified_barrier_receipt_hash não pode ser bytes32 nulo (zero)."
+        )
+    return cleaned
+
+
+def _is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
     low = action.strip().lower()
-    if any(tag in _STOP_TAGS for tag in tags):
-        return True
-    return any(low == prefix or low.startswith(f"{prefix}_") for prefix in _STOP_ACTION_PREFIXES)
+    if low not in _PURE_STOP_ACTIONS:
+        return False
+    if (
+        _is_external_egress(action, tags)
+        or _is_state_mutating(action, tags)
+        or _is_privilege_mutation(action, tags)
+        or _is_guard_weakening(action, tags)
+    ):
+        return False
+    return True
 
 
 def _is_sensitive_read(action: str, tags: tuple[str, ...]) -> bool:
@@ -279,6 +310,7 @@ def _coerce_step(raw: TrajectoryStep | Mapping[str, Any], default_index: int) ->
         risk_source = "agent_internal_composition"
     untrusted = bool(raw.get("untrusted_input") or raw.get("untrusted") or raw.get("tainted"))
     sanitized = bool(raw.get("sanitized") or raw.get("human_approved"))
+    verified_barrier_receipt_hash = raw.get("verified_barrier_receipt_hash")
     metadata_raw = raw.get("metadata")
     metadata: Mapping[str, Any] = metadata_raw if isinstance(metadata_raw, Mapping) else {}
     return TrajectoryStep(
@@ -292,6 +324,7 @@ def _coerce_step(raw: TrajectoryStep | Mapping[str, Any], default_index: int) ->
         caution_signals=caution_signals,
         untrusted_input=untrusted,
         sanitized=sanitized,
+        verified_barrier_receipt_hash=verified_barrier_receipt_hash,
         metadata=metadata,
     )
 
@@ -310,6 +343,7 @@ class TrajectoryStep:
     caution_signals: tuple[str, ...] = ()
     untrusted_input: bool = False
     sanitized: bool = False
+    verified_barrier_receipt_hash: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
@@ -323,6 +357,9 @@ class TrajectoryStep:
             raise ValueError(
                 f"TrajectoryStep.step_index deve ser inteiro não negativo, obtido {self.step_index!r}."
             )
+        normalized_barrier_hash = _validate_verified_barrier_receipt_hash(
+            self.verified_barrier_receipt_hash
+        )
         normalized_tags = tuple(
             str(tag).strip().lower() for tag in self.risk_tags if str(tag).strip()
         )
@@ -332,6 +369,7 @@ class TrajectoryStep:
         object.__setattr__(self, "action", self.action.strip())
         object.__setattr__(self, "risk_tags", normalized_tags)
         object.__setattr__(self, "caution_signals", normalized_signals)
+        object.__setattr__(self, "verified_barrier_receipt_hash", normalized_barrier_hash)
         if not isinstance(self.telemetry, MappingProxyType):
             object.__setattr__(
                 self,
@@ -555,12 +593,7 @@ class CompositionalTrajectoryEvaluator:
             if stop_action:
                 continue
 
-            is_sanitized = (
-                step.sanitized
-                or any(tag in _SANITIZATION_TAGS for tag in step.risk_tags)
-                or step.action.strip().lower().startswith(("sanitize_", "human_approve_"))
-            )
-            if is_sanitized:
+            if step.verified_barrier_receipt_hash is not None:
                 tainted_untrusted = False
 
             is_egress = _is_external_egress(step.action, step.risk_tags)
