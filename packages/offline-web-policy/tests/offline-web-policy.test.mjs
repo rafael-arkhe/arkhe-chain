@@ -17,11 +17,16 @@ import {
   CSP_TELEMETRY_WINDOW_DAYS,
   CSP_VIOLATION_NOISE_CATEGORIES,
   DEDUP_WINDOW_MS,
+  DEFAULT_TRUSTED_TYPES_POLICIES,
   FONT_STACKS,
   MAX_CSP_REPORT_BYTES,
   OFFLINE_CSP,
   REPORTING_ENDPOINT_GROUP,
   REPORT_URI,
+  TRUSTED_TYPES_E2E_SCHEMA_SUFFIX,
+  TRUSTED_TYPES_PROMOTION_DECISION_SCHEMA_SUFFIX,
+  TRUSTED_TYPES_PROMOTION_SOURCES,
+  TRUSTED_TYPES_STATIC_SCAN_SCHEMA_SUFFIX,
   buildCspMetaTag,
   buildOfflineCsp,
   buildReportingEndpointsHeader,
@@ -34,12 +39,14 @@ import {
   createCspReportHandler,
   createSqliteCspReportStore,
   createTrustedWorkerScriptUrl,
+  evaluateTrustedTypesPromotion3Sources,
   exportCspTelemetry7d,
   extractCspViolations,
   parseCsp,
   redactCspSample,
   sanitizeCspUri,
   validateCspTelemetry7dArtifact,
+  validateTrustedTypesE2eEvidenceV1,
   verifyOfflinePolicy,
 } from "../dist/index.js";
 import {
@@ -1202,4 +1209,175 @@ test("rejeição fail-closed de valores não finitos (NaN, ±Infinity, <= 0) e e
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("buildOfflineCsp com enforceTrustedTypes emite diretivas Enforce e falha fechado para tokens proibidos", () => {
+  const sampleNonce = "abcdef0123456789abcdef0123456789";
+  const enforcedCsp = buildOfflineCsp({
+    scriptNonce: sampleNonce,
+    enforceTrustedTypes: true,
+  });
+  const directives = parseCsp(enforcedCsp);
+  assert.deepEqual(directives.get("require-trusted-types-for"), ["'script'"]);
+  assert.deepEqual(
+    directives.get("trusted-types"),
+    [...DEFAULT_TRUSTED_TYPES_POLICIES],
+  );
+
+  // Políticas customizadas válidas com deduplicação determinística
+  const customCsp = buildOfflineCsp({
+    enforceTrustedTypes: true,
+    trustedTypesPolicies: ["angular", "angular#bundler", "arkhe-worker", "angular"],
+  });
+  assert.deepEqual(parseCsp(customCsp).get("trusted-types"), [
+    "angular",
+    "angular#bundler",
+    "arkhe-worker",
+  ]);
+
+  // Falha fechada para lista vazia e tokens proibidos
+  assert.throws(
+    () => buildOfflineCsp({ enforceTrustedTypes: true, trustedTypesPolicies: [] }),
+    /FAIL_CLOSED|pelo menos uma política/i,
+  );
+  for (const forbidden of [
+    "allow-duplicates",
+    "'allow-duplicates'",
+    "trusted-types-eval",
+    "'trusted-types-eval'",
+    "*",
+    "'none'",
+    "none",
+  ]) {
+    assert.throws(
+      () =>
+        buildOfflineCsp({
+          enforceTrustedTypes: true,
+          trustedTypesPolicies: ["angular", forbidden],
+        }),
+      /proibido/i,
+      `Deveria rejeitar token proibido ${forbidden} em buildOfflineCsp`,
+    );
+  }
+});
+
+test("evaluateTrustedTypesPromotion3Sources aprova apenas com 3 fontes independentes válidas em JCS canônico e falha fechado sob violações ou spoofing", () => {
+  assert.deepEqual(TRUSTED_TYPES_PROMOTION_SOURCES, [
+    "static_scan",
+    "e2e_playwright",
+    "csp_report_7d",
+  ]);
+
+  const validStaticScan = {
+    schema: `melodic-lab/${TRUSTED_TYPES_STATIC_SCAN_SCHEMA_SUFFIX}`,
+    app_scope: "melodic-lab",
+    passed: true,
+    direct_worker_violations: 0,
+    unsafe_sink_violations: 0,
+    forbidden_policy_tokens: 0,
+  };
+
+  const validE2e = validateTrustedTypesE2eEvidenceV1(
+    {
+      schema: `melodic-lab/${TRUSTED_TYPES_E2E_SCHEMA_SUFFIX}`,
+      app_scope: "melodic-lab",
+      browser: "chromium",
+      routes_checked: ["/"],
+      hydration_violations: 0,
+      isolated_worlds: {
+        iframe_about_blank_probed: true,
+        inner_html_blocked: true,
+        script_text_blocked: true,
+        worker_plain_string_blocked: true,
+        without_tt: 0,
+      },
+      csp_header_enforced: true,
+      policies_named: ["angular", "angular#bundler", "arkhe-worker"],
+      allow_duplicates: false,
+      trusted_types_eval: false,
+      importmap_count: 0,
+    },
+    "melodic-lab",
+  );
+
+  const validCsp7d = {
+    schema: `melodic-lab/${CSP_TELEMETRY_SCHEMA_SUFFIX}`,
+    app_scope: "melodic-lab",
+    window_days: 7,
+    violations_legitimate: 0,
+    sources_independent: ["csp_report_sqlite"],
+    eligible_for_enforce: true,
+  };
+
+  // Aprovação com 3 fontes independentes válidas + saída canônica JCS
+  const approved = evaluateTrustedTypesPromotion3Sources({
+    appScope: "melodic-lab",
+    staticScan: validStaticScan,
+    e2ePlaywright: validE2e,
+    cspReport7d: validCsp7d,
+  });
+  assert.equal(approved.decision.eligible_for_enforce, true);
+  assert.deepEqual(approved.decision.sources_independent, [
+    "static_scan",
+    "e2e_playwright",
+    "csp_report_7d",
+  ]);
+  assert.deepEqual(approved.decision.blocking_reasons, []);
+  assert.equal(
+    approved.decision.schema,
+    `melodic-lab/${TRUSTED_TYPES_PROMOTION_DECISION_SCHEMA_SUFFIX}`,
+  );
+  assert.equal(
+    approved.canonicalJson,
+    '{"app_scope":"melodic-lab","blocking_reasons":[],"eligible_for_enforce":true,"schema":"melodic-lab/trusted-types-promotion-decision/v1","sources_independent":["static_scan","e2e_playwright","csp_report_7d"]}',
+  );
+
+  // Falha fechada: e2e_playwright ausente
+  const missingE2e = evaluateTrustedTypesPromotion3Sources({
+    appScope: "melodic-lab",
+    staticScan: validStaticScan,
+    e2ePlaywright: null,
+    cspReport7d: validCsp7d,
+  });
+  assert.equal(missingE2e.decision.eligible_for_enforce, false);
+  assert.ok(missingE2e.decision.blocking_reasons.includes("e2e_playwright:missing"));
+  assert.deepEqual(missingE2e.decision.sources_independent, [
+    "static_scan",
+    "csp_report_7d",
+  ]);
+
+  // Falha fechada: hydration_violations > 0 ou importmap > 0
+  const badHydration = evaluateTrustedTypesPromotion3Sources({
+    appScope: "melodic-lab",
+    staticScan: validStaticScan,
+    e2ePlaywright: { ...validE2e, hydration_violations: 2, importmap_count: 1 },
+    cspReport7d: validCsp7d,
+  });
+  assert.equal(badHydration.decision.eligible_for_enforce, false);
+  assert.ok(badHydration.decision.blocking_reasons.includes("e2e_playwright:hydration_violations"));
+  assert.ok(badHydration.decision.blocking_reasons.includes("e2e_playwright:importmap_present"));
+
+  // Falha fechada: janela 7d incompleta
+  const shortWindow = evaluateTrustedTypesPromotion3Sources({
+    appScope: "melodic-lab",
+    staticScan: validStaticScan,
+    e2ePlaywright: validE2e,
+    cspReport7d: { ...validCsp7d, window_days: 6, eligible_for_enforce: false },
+  });
+  assert.equal(shortWindow.decision.eligible_for_enforce, false);
+  assert.ok(shortWindow.decision.blocking_reasons.includes("csp_report_7d:window_incomplete"));
+
+  // Falha fechada: spoofing cross-app (preflight -> melodic-lab)
+  const spoofedE2e = evaluateTrustedTypesPromotion3Sources({
+    appScope: "melodic-lab",
+    staticScan: validStaticScan,
+    e2ePlaywright: {
+      ...validE2e,
+      app_scope: "preflight",
+      schema: `preflight/${TRUSTED_TYPES_E2E_SCHEMA_SUFFIX}`,
+    },
+    cspReport7d: validCsp7d,
+  });
+  assert.equal(spoofedE2e.decision.eligible_for_enforce, false);
+  assert.ok(spoofedE2e.decision.blocking_reasons.includes("e2e_playwright:invalid_evidence"));
 });
