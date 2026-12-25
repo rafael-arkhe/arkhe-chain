@@ -1461,4 +1461,82 @@ mod tests {
             .validate_revocation_url("http://attacker.invalid/ca.crl")
             .is_err());
     }
+
+    #[tokio::test]
+    async fn revocation_egress_resolver_blocks_dns_rebinding_to_private_and_metadata_ips() {
+        use arkhe_core::egress::SafeEgressResolver;
+        use reqwest::dns::Resolve;
+        use std::net::SocketAddr;
+
+        let strict_resolver = SafeEgressResolver::new(false);
+        let test_loopback_resolver = SafeEgressResolver::new(true);
+
+        // Nomes de metadata devem ser rejeitados independentemente de allow_loopback.
+        for metadata_host in [
+            "metadata",
+            "metadata.google.internal",
+            "metadata.goog",
+            "instance-data",
+            "metadata.aws.internal",
+            "metadata.azure.internal",
+        ] {
+            assert!(
+                strict_resolver
+                    .resolve(metadata_host.parse().unwrap())
+                    .await
+                    .is_err(),
+                "SafeEgressResolver estrito deve rejeitar host de metadata {metadata_host}"
+            );
+            assert!(
+                test_loopback_resolver
+                    .resolve(metadata_host.parse().unwrap())
+                    .await
+                    .is_err(),
+                "SafeEgressResolver com allow_loopback=true deve rejeitar host de metadata {metadata_host}"
+            );
+        }
+
+        // Em produção (allow_loopback=false), localhost deve ser rejeitado na resolução DNS.
+        assert!(
+            strict_resolver
+                .resolve("localhost".parse().unwrap())
+                .await
+                .is_err(),
+            "SafeEgressResolver estrito deve rejeitar resolução DNS de localhost"
+        );
+
+        // DNS rebinding misto (IP público + IP privado/metadata/loopback) deve falhar fechado.
+        for rebinding_target in [
+            "10.0.0.1:80",
+            "172.16.0.1:80",
+            "192.168.1.1:80",
+            "100.64.0.1:80",
+            "169.254.169.254:80",
+            "240.0.0.1:80",
+            "[fe80::1]:80",
+            "[fc00::1]:80",
+            "[fd00:ec2::254]:80",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:10.0.0.1]:80",
+        ] {
+            let mixed: Vec<SocketAddr> = vec![
+                "93.184.216.34:443".parse().unwrap(),
+                rebinding_target.parse().unwrap(),
+            ];
+            assert!(
+                strict_resolver.validate_addrs(mixed.clone()).is_err(),
+                "SafeEgressResolver estrito deve rejeitar DNS rebinding contendo {rebinding_target}"
+            );
+            assert!(
+                test_loopback_resolver.validate_addrs(mixed).is_err(),
+                "SafeEgressResolver (allow_loopback=true) deve rejeitar DNS rebinding privado/metadata contendo {rebinding_target}"
+            );
+        }
+
+        // Lista DNS vazia deve falhar fechado; IP público válido deve passar.
+        assert!(strict_resolver.validate_addrs(vec![]).is_err());
+        assert!(strict_resolver
+            .validate_addrs(vec!["93.184.216.34:443".parse().unwrap()])
+            .is_ok());
+    }
 }
