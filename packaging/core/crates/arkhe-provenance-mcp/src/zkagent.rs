@@ -10,16 +10,59 @@ use arkhe_verify_core::mmr::{
 use arkhe_verify_primitives::ReceiptEnvelope;
 use serde::{Deserialize, Serialize};
 
-/// Schema canônico de um pacote offline `.zkagent` (`arkhe-zkagent/v1`).
-pub const ZKAGENT_BUNDLE_SCHEMA: &str = "arkhe-zkagent/v1";
+/// Schema canônico de um pacote offline `.zkagent` do `arkhe-provenance-mcp`
+/// (`arkhe-zkagent-bundle/v1`).
+///
+/// Distinto do envelope canônico de execução SNARK/AFiR (`arkhe-zkagent/v1`,
+/// enquadrado com prefixo `ARKHE:ZKAGENT:v1`) verificado por `arkhe-verify-core`.
+pub const ZKAGENT_BUNDLE_SCHEMA: &str = "arkhe-zkagent-bundle/v1";
 
-/// Pacote portátil `.zkagent` verificado de forma 100% offline pelo binário
-/// `arkhe-provenance-mcp verify-zkagent`.
+/// Identificador do envelope canônico SNARK/AFiR verificado por `arkhe-verify-core`
+/// (declarado localmente para rejeição explícita sem acoplamento entre crates).
+const CANONICAL_ZKAGENT_ENVELOPE_SCHEMA: &str = "arkhe-zkagent/v1";
+
+/// Prefixo binário mágico do envelope canônico SNARK/AFiR (`arkhe-verify-core`).
+const CANONICAL_ZKAGENT_ENVELOPE_MAGIC: &[u8] = b"ARKHE:ZKAGENT:v1";
+
+fn canonical_zkagent_v1_rejection_message() -> String {
+    format!(
+        "FAIL_CLOSED: wire \"{CANONICAL_ZKAGENT_ENVELOPE_SCHEMA}\" corresponde ao envelope canônico SNARK/AFiR; utilize o verificador `arkhe-verify-core` (`arkhe-provenance-mcp verify-zkagent` espera \"{ZKAGENT_BUNDLE_SCHEMA}\")"
+    )
+}
+
+/// Desserializa um pacote [`ZkAgentBundle`] a partir de bytes brutos,
+/// rejeitando explicitamente o formato canônico `arkhe-zkagent/v1` (tanto
+/// enquadrado com prefixo `ARKHE:ZKAGENT:v1` quanto JSON de 6 chaves) e
+/// direcionando o auditor ao verificador `arkhe-verify-core`.
+pub fn parse_zkagent_bundle_bytes(bytes: &[u8]) -> Result<ZkAgentBundle, String> {
+    if bytes.starts_with(CANONICAL_ZKAGENT_ENVELOPE_MAGIC) {
+        return Err(canonical_zkagent_v1_rejection_message());
+    }
+    match serde_json::from_slice::<ZkAgentBundle>(bytes) {
+        Ok(bundle) => Ok(bundle),
+        Err(err) => {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                if value.get("schema").and_then(serde_json::Value::as_str)
+                    == Some(CANONICAL_ZKAGENT_ENVELOPE_SCHEMA)
+                {
+                    return Err(canonical_zkagent_v1_rejection_message());
+                }
+            }
+            Err(format!("falha ao ler pacote .zkagent: {err}"))
+        }
+    }
+}
+
+/// Pacote portátil `.zkagent` (`arkhe-zkagent-bundle/v1`) verificado de forma
+/// 100% offline pelo binário `arkhe-provenance-mcp verify-zkagent`.
 ///
 /// Cada pacote transporta o recibo assinado (`arkhe-receipt/v1`), a raiz MMR
 /// reivindicada (`mmr_root_hex`), uma prova de inclusão `AKG-MMR-v2` opcional
 /// (ou fornecida externamente pelo auditor via `--mmr-proof`), além de
 /// `ReceiptEnvelope` PQC/Ed25519 e `WorkloadIdentity` opcionais.
+///
+/// Para envelopes canônicos `arkhe-zkagent/v1` (SNARK + AFiR v2 + `AKG-MMR-v2`),
+/// utilize o verificador `arkhe-verify-core`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZkAgentBundle {
@@ -126,7 +169,10 @@ pub fn verify_zkagent_bundle(request: &ZkAgentVerifyRequest) -> Verdict {
     let mut extra_notes: Vec<String> = Vec::new();
 
     // 1. Validação de schema e identificador do pacote `.zkagent`.
-    let schema_ok = if request.bundle.schema != ZKAGENT_BUNDLE_SCHEMA {
+    let schema_ok = if request.bundle.schema == CANONICAL_ZKAGENT_ENVELOPE_SCHEMA {
+        extra_notes.push(canonical_zkagent_v1_rejection_message());
+        false
+    } else if request.bundle.schema != ZKAGENT_BUNDLE_SCHEMA {
         extra_notes.push(format!(
             "FAIL_CLOSED: schema do pacote .zkagent inválido (esperado {ZKAGENT_BUNDLE_SCHEMA})"
         ));
@@ -320,4 +366,42 @@ pub fn verify_zkagent_bundle(request: &ZkAgentVerifyRequest) -> Verdict {
     }
 
     verdict
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zkagent_bundle_schema_is_disambiguated_from_canonical_v1() {
+        assert_eq!(ZKAGENT_BUNDLE_SCHEMA, "arkhe-zkagent-bundle/v1");
+        assert_ne!(ZKAGENT_BUNDLE_SCHEMA, CANONICAL_ZKAGENT_ENVELOPE_SCHEMA);
+    }
+
+    #[test]
+    fn parse_zkagent_bundle_bytes_rejects_canonical_v1_json_and_magic_wire() {
+        let canonical_json = br#"{"schema":"arkhe-zkagent/v1","version":1,"metadata":{},"io_commitments":{},"afir_mmr":{},"snark":{}}"#;
+        let json_err = parse_zkagent_bundle_bytes(canonical_json)
+            .expect_err("wire JSON canônico arkhe-zkagent/v1 deve ser rejeitado");
+        assert!(json_err.contains("arkhe-zkagent/v1"), "erro: {json_err}");
+        assert!(json_err.contains("arkhe-verify-core"), "erro: {json_err}");
+        assert!(json_err.contains(ZKAGENT_BUNDLE_SCHEMA), "erro: {json_err}");
+
+        let mut framed_wire = b"ARKHE:ZKAGENT:v1".to_vec();
+        framed_wire.extend_from_slice(canonical_json);
+        let framed_err = parse_zkagent_bundle_bytes(&framed_wire)
+            .expect_err("wire binário ARKHE:ZKAGENT:v1 deve ser rejeitado");
+        assert!(
+            framed_err.contains("arkhe-zkagent/v1"),
+            "erro: {framed_err}"
+        );
+        assert!(
+            framed_err.contains("arkhe-verify-core"),
+            "erro: {framed_err}"
+        );
+        assert!(
+            framed_err.contains(ZKAGENT_BUNDLE_SCHEMA),
+            "erro: {framed_err}"
+        );
+    }
 }

@@ -1,9 +1,9 @@
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
-    connect_if_configured, judge, runtime_client_from_env, serve_stdio_async, try_router_with,
-    verify_zkagent_bundle, AppState, TenantRosters, VerifyRequest, ZkAgentBundle,
-    ZkAgentVerifyRequest,
+    connect_if_configured, judge, parse_zkagent_bundle_bytes, runtime_client_from_env,
+    serve_stdio_async, try_router_with, verify_zkagent_bundle, AppState, TenantRosters,
+    VerifyRequest, ZkAgentBundle, ZkAgentVerifyRequest,
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use clap::{Parser, Subcommand};
@@ -86,7 +86,8 @@ fn parse_workload_identity(raw: Option<String>) -> anyhow::Result<Option<Workloa
 
 #[derive(clap::Args)]
 struct VerifyZkAgentArgs {
-    /// Caminho para o pacote `.zkagent` (`arkhe-zkagent/v1`).
+    /// Caminho para o pacote `.zkagent` (`arkhe-zkagent-bundle/v1`; para
+    /// envelopes canônicos `arkhe-zkagent/v1`, utilize `arkhe-verify-core`).
     #[arg(long, alias = "zkagent")]
     bundle: PathBuf,
     /// Caminho para o catálogo público `trust.json`.
@@ -165,7 +166,9 @@ enum Command {
     /// produced: for one artifact they are the same file, and passing both is
     /// what makes the two claims meet rather than be assumed equal.
     Verify(Box<VerifyArgs>),
-    /// Verifica offline um pacote `.zkagent` contra `trust.json` e provas `AKG-MMR-v2`.
+    /// Verifica offline um pacote `.zkagent` (`arkhe-zkagent-bundle/v1`) contra
+    /// `trust.json` e provas `AKG-MMR-v2`. Para envelopes canônicos
+    /// `arkhe-zkagent/v1`, utilize `arkhe-verify-core`.
     #[command(name = "verify-zkagent")]
     VerifyZkAgent(Box<VerifyZkAgentArgs>),
     /// Serve GET /health and POST /v1/verify.
@@ -284,7 +287,9 @@ async fn main() -> anyhow::Result<()> {
                 expect_invariant_version,
                 workload_identity,
             } = *args;
-            let bundle: ZkAgentBundle = read_json(&bundle)?;
+            let bundle_bytes = std::fs::read(&bundle)?;
+            let bundle: ZkAgentBundle =
+                parse_zkagent_bundle_bytes(&bundle_bytes).map_err(anyhow::Error::msg)?;
             let trust: Trust = read_json(&trust)?;
             let external_mmr_proof = match mmr_proof {
                 Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),

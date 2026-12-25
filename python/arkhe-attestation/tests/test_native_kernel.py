@@ -466,3 +466,22 @@ def test_canonical_json_bytes_and_bundle_reject_nan_and_infinity(monkeypatch):
                 "trust_root_id": "rekor:prod:abc",
             }
         )
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_bundle_canonical_rejects_nan_and_infinity(non_finite: float):
+    """RFC 8259 estrito: canonical_agent_identity e ovb_signing_message rejeitam NaN/Infinity."""
+    from arkhe_attestation import canonical_agent_identity, ovb_signing_message
+
+    with pytest.raises(ValueError):
+        canonical_agent_identity([{"node_id": "n1", "score": non_finite}])
+
+    with pytest.raises(ValueError):
+        ovb_signing_message(
+            {
+                "bundle_version": non_finite,
+                "agent_identity": "a" * 64,
+                "mmr_root": "b" * 64,
+                "trust_root_id": "rekor:prod:root",
+            }
+        )

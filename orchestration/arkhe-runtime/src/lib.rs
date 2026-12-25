@@ -294,6 +294,10 @@ impl<R: PolicyResolver> Runtime<R> {
     /// serviço verificador isolado (`arkhe-attestation-daemon`) e validando-a no
     /// [`ContainmentGate`]. Em caso de indisponibilidade do serviço verificador,
     /// retorna `AuthorizationDecision::Reject` em modo estritamente fail-closed.
+    ///
+    /// Quando o verificador retorna um alerta `WINDOW_CLOSING` (`COMP-G4`) em modo
+    /// não-bloqueante, emite um evento estruturado `tracing::warn!` e propaga o alerta
+    /// no [`AttestedAuthorizationOutcome`] retornado.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_protected_work_attested<E: EvidenceReader>(
         &self,
@@ -302,32 +306,63 @@ impl<R: PolicyResolver> Runtime<R> {
         request: arkhe_attestation_daemon::AttestationRequest,
         third_party_header: arkhe_attestation_daemon::ThirdPartyAttestationHeader,
         now: i64,
-    ) -> AuthorizationDecision {
+    ) -> AttestedAuthorizationOutcome {
         let intent = request.intent.clone();
         let worker = request.worker.clone();
         let policy = request.policy.clone();
-        let attestation = match client
+        let outcome = match client
             .request_attestation(request, third_party_header)
             .await
         {
-            Ok(att) => att,
+            Ok(outcome) => outcome,
             Err(err) => {
-                return AuthorizationDecision::Reject {
-                    reason: err.to_string(),
+                return AttestedAuthorizationOutcome {
+                    decision: AuthorizationDecision::Reject {
+                        reason: err.to_string(),
+                    },
+                    window_closing_alert: None,
                 };
             }
         };
-        self.gate
+        if let Some(alert) = outcome.window_closing_alert.as_ref() {
+            tracing::warn!(
+                event_type = %alert.event_type,
+                receipt_id = %alert.receipt_id,
+                top_fab_share_bps = alert.top_fab_share_bps,
+                max_rd_lag_months = alert.max_rd_lag_months,
+                lagged_mechanisms = ?alert.lagged_mechanisms,
+                reason = %alert.reason,
+                "alerta COMP-G4 WINDOW_CLOSING propagado pelo arkhe-attestation-daemon"
+            );
+        }
+        let decision = self
+            .gate
             .authorize_admitted_with_attestation(
                 &intent,
                 &worker,
                 &policy,
                 evidence,
-                &attestation,
+                &outcome.attestation,
                 now,
             )
-            .await
+            .await;
+        AttestedAuthorizationOutcome {
+            decision,
+            window_closing_alert: outcome.window_closing_alert,
+        }
     }
+}
+
+/// Resultado da autorização de intenção protegida via `arkhe-attestation-daemon`,
+/// combinando a decisão fail-closed do [`ContainmentGate`] e eventual alerta
+/// `WINDOW_CLOSING` (`COMP-G4`) emitido em modo não-bloqueante.
+#[derive(Debug, Clone)]
+pub struct AttestedAuthorizationOutcome {
+    /// Decisão fail-closed do [`ContainmentGate`] (`Allow` ou `Reject`).
+    pub decision: AuthorizationDecision,
+    /// Alerta `WINDOW_CLOSING` (`COMP-G4`) propagado do verificador isolado quando
+    /// `block_on_window_closing = false` e o atraso de P&D ultrapassa o limiar.
+    pub window_closing_alert: Option<arkhe_attestation_daemon::WindowClosingAlert>,
 }
 
 #[derive(Debug, thiserror::Error)]
