@@ -124,68 +124,61 @@ class VerifyVectorsContractTests(unittest.TestCase):
             )
 
     def test_verify_vectors_rejects_duplicate_keys_and_non_finite_json(self) -> None:
-        """Valida rejeição fail-closed de chaves duplicadas (brutas/NFC) e constantes não finitas."""
-        base_golden_text = GOLDEN_VECTORS_PATH.read_text(encoding="utf-8")
-        base_c2pa_text = C2PA_MINIMAL_PATH.read_text(encoding="utf-8")
+        """Rejeita fail-closed chaves duplicadas, colisão pós-NFC e NaN/Infinity/-Infinity em golden_vectors.json e C2PA."""
+        raw_golden = GOLDEN_VECTORS_PATH.read_text(encoding="utf-8").strip()
+        self.assertTrue(raw_golden.endswith("}"))
+        raw_c2pa = C2PA_MINIMAL_PATH.read_text(encoding="utf-8").strip()
+        self.assertTrue(raw_c2pa.endswith("}"))
 
-        def _prepare_raw_workspace(
-            tmp_dir: Path,
-            *,
-            golden_text: str = base_golden_text,
-            c2pa_text: str = base_c2pa_text,
-        ) -> Path:
-            script_dst = tmp_dir / "scripts" / "verify-vectors.py"
-            golden_dst = tmp_dir / "tests" / "golden_vectors.json"
-            c2pa_dst = tmp_dir / "vectors" / "c2pa" / "valid-minimal.json"
-            script_dst.parent.mkdir(parents=True, exist_ok=True)
-            golden_dst.parent.mkdir(parents=True, exist_ok=True)
-            c2pa_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(VERIFY_SCRIPT, script_dst)
-            golden_dst.write_text(golden_text, encoding="utf-8")
-            c2pa_dst.write_text(c2pa_text, encoding="utf-8")
-            return script_dst
+        malicious_suffixes = (
+            ("duplicate_key", ', "schema_version": "dup-1", "schema_version": "dup-2"}'),
+            ("nfc_collision", ', "caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", ', "bad_metric": NaN}'),
+            ("infinity_constant", ', "bad_metric": Infinity}'),
+            ("neg_infinity_constant", ', "bad_metric": -Infinity}'),
+        )
 
-        golden_cases = {
-            "duplicate_raw_key": base_golden_text.replace(
-                "{", '{"dup_guard": 1, "dup_guard": 2, ', 1
-            ),
-            "duplicate_nfc_key": base_golden_text.replace(
-                "{", '{"cafe\\u0301": 1, "caf\\u00e9": 2, ', 1
-            ),
-            "non_finite_nan": base_golden_text.replace("{", '{"non_finite": NaN, ', 1),
-            "non_finite_inf": base_golden_text.replace("{", '{"non_finite": Infinity, ', 1),
-            "non_finite_neg_inf": base_golden_text.replace("{", '{"non_finite": -Infinity, ', 1),
-        }
-        for case_name, tampered_text in golden_cases.items():
-            with self.subTest(target="golden_vectors", case=case_name):
+        for label, suffix in malicious_suffixes:
+            with self.subTest(target="golden_vectors.json", case=label):
                 with tempfile.TemporaryDirectory() as tmp:
-                    script_path = _prepare_raw_workspace(Path(tmp), golden_text=tampered_text)
-                    proc = _run_verify_vectors(script_path)
+                    tmp_path = Path(tmp)
+                    script_dst = tmp_path / "scripts" / "verify-vectors.py"
+                    golden_dst = tmp_path / "tests" / "golden_vectors.json"
+                    c2pa_dst = tmp_path / "vectors" / "c2pa" / "valid-minimal.json"
+                    script_dst.parent.mkdir(parents=True, exist_ok=True)
+                    golden_dst.parent.mkdir(parents=True, exist_ok=True)
+                    c2pa_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(VERIFY_SCRIPT, script_dst)
+                    shutil.copy2(C2PA_MINIMAL_PATH, c2pa_dst)
+                    golden_dst.write_text(raw_golden[:-1] + suffix + "\n", encoding="utf-8")
+                    proc = _run_verify_vectors(script_dst)
                 self.assertNotEqual(
                     proc.returncode,
                     0,
-                    f"golden_vectors.json ({case_name}) deveria falhar em modo fail-closed",
+                    f"golden_vectors.json com {label} deveria falhar fechado",
                 )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
 
-        c2pa_cases = {
-            "duplicate_raw_key": base_c2pa_text.replace(
-                "{", '{"dup_guard": 1, "dup_guard": 2, ', 1
-            ),
-            "duplicate_nfc_key": base_c2pa_text.replace(
-                "{", '{"cafe\\u0301": 1, "caf\\u00e9": 2, ', 1
-            ),
-            "non_finite_nan": base_c2pa_text.replace("{", '{"non_finite": NaN, ', 1),
-        }
-        for case_name, tampered_text in c2pa_cases.items():
-            with self.subTest(target="c2pa_valid_minimal", case=case_name):
+        for label, suffix in malicious_suffixes:
+            with self.subTest(target="valid-minimal.json", case=label):
                 with tempfile.TemporaryDirectory() as tmp:
-                    script_path = _prepare_raw_workspace(Path(tmp), c2pa_text=tampered_text)
-                    proc = _run_verify_vectors(script_path)
+                    tmp_path = Path(tmp)
+                    script_dst = tmp_path / "scripts" / "verify-vectors.py"
+                    golden_dst = tmp_path / "tests" / "golden_vectors.json"
+                    c2pa_dst = tmp_path / "vectors" / "c2pa" / "valid-minimal.json"
+                    script_dst.parent.mkdir(parents=True, exist_ok=True)
+                    golden_dst.parent.mkdir(parents=True, exist_ok=True)
+                    c2pa_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(VERIFY_SCRIPT, script_dst)
+                    shutil.copy2(GOLDEN_VECTORS_PATH, golden_dst)
+                    c2pa_dst.write_text(raw_c2pa[:-1] + suffix + "\n", encoding="utf-8")
+                    proc = _run_verify_vectors(script_dst)
                 self.assertNotEqual(
                     proc.returncode,
                     0,
-                    f"valid-minimal.json ({case_name}) deveria falhar em modo fail-closed",
+                    f"valid-minimal.json com {label} deveria falhar fechado",
                 )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
 
 
 if __name__ == "__main__":

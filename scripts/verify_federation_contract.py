@@ -6,14 +6,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
 import tomllib
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, NoReturn
 
 CANONICAL_CHAIN_REPO_URL = "https://github.com/rafael-arkhe/arkhe-chain"
 CANONICAL_PROTO_CRATE_RELPATH = "integration/arkhe-federation-proto"
@@ -86,92 +88,145 @@ PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 
 
-def loads_strict_json_object(raw: str) -> dict[str, object]:
-    """Desserializa um objeto JSON sob disciplina estrita AACA/F0.1 (NFC + sem duplicatas/não finitos)."""
-    if not isinstance(raw, str):
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json(
+    raw_text: str,
+    *,
+    parse_float: Callable[[str], Any] | None = None,
+) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
+    e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    if not isinstance(raw_text, str):
         raise ValueError(
-            f"Entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw).__name__}"
+            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}"
         )
     try:
-        raw.encode("utf-8", errors="strict")
+        raw_text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
         raise ValueError(
-            "Entrada JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
         ) from exc
-
-    def _reject_non_finite_constant(token: str) -> object:
-        raise ValueError(f"Constante JSON não finita proibida sob disciplina AACA/F0.1: {token!r}")
-
-    def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result: dict[str, object] = {}
-        seen_raw_keys: set[str] = set()
-        for key, value in pairs:
-            try:
-                key.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise ValueError(
-                    "Chave JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
-                ) from exc
-            normalized_key = unicodedata.normalize("NFC", key)
-            if key in seen_raw_keys:
-                raise ValueError(f"Chave JSON duplicada proibida sob disciplina AACA/F0.1: {key!r}")
-            if normalized_key in result:
-                raise ValueError(
-                    "Colisão de chaves JSON após normalização NFC proibida sob "
-                    f"disciplina AACA/F0.1: {normalized_key!r}"
-                )
-            seen_raw_keys.add(key)
-            result[normalized_key] = value
-        return result
-
-    parsed = json.loads(
-        raw,
-        object_pairs_hook=_strict_object_pairs_hook,
-        parse_constant=_reject_non_finite_constant,
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_float=parse_float,
     )
+
+
+def loads_strict_json_object(
+    raw_text: str,
+    *,
+    context: str = "JSON",
+    parse_float: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita UTF-8 inválido, `NaN`/`Infinity`, chaves duplicadas (inclusive colisões
+    pós-NFC) e payloads cuja raiz não seja um objeto JSON (`dict`).
+    """
+    parsed = loads_strict_json(raw_text, parse_float=parse_float)
     if not isinstance(parsed, dict):
-        raise ValueError("Documento JSON deve ser um objeto JSON válido sob disciplina AACA/F0.1")
+        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
     return parsed
 
 
-def _normalize_nfc_json_value(value: object) -> object:
-    """Normaliza recursivamente strings e chaves de mapeamentos de UTF-8 para Unicode NFC."""
+def canonicalize_nfc_jcs(value: Any) -> str:
+    """Serializa valor JSON em forma canônica `UTF-8 -> NFC -> RFC 8785 (JCS)` (stdlib-only)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"FAIL_CLOSED: float não-finito proibido em JSON canônico AACA/F0.1: {value!r}"
+            )
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return repr(value)
     if isinstance(value, str):
         try:
             value.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
-            raise ValueError("String com UTF-8 inválido proibida sob disciplina AACA/F0.1") from exc
-        return unicodedata.normalize("NFC", value)
-    if isinstance(value, Mapping):
-        normalized: dict[str, object] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError(
-                    f"Chave JSON deve ser str sob disciplina AACA/F0.1, obtido {type(key).__name__}"
-                )
-            norm_key = _normalize_nfc_json_value(key)
-            assert isinstance(norm_key, str)
-            if norm_key in normalized:
-                raise ValueError(
-                    "Colisão de chaves após normalização NFC em _canonical_json_bytes: "
-                    f"{norm_key!r}"
-                )
-            normalized[norm_key] = _normalize_nfc_json_value(item)
-        return normalized
+            raise ValueError(
+                "FAIL_CLOSED: string com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
+            ) from exc
+        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
     if isinstance(value, (list, tuple)):
-        return [_normalize_nfc_json_value(item) for item in value]
-    return value
+        return "[" + ",".join(canonicalize_nfc_jcs(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"Chave de objeto JCS deve ser str, obtido {type(k).__name__}")
+            try:
+                k.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: chave com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
+                ) from exc
+            nk = unicodedata.normalize("NFC", k)
+            if nk in normalized:
+                raise ValueError(f"FAIL_CLOSED: chave JSON duplicada após normalização NFC: {nk!r}")
+            normalized[nk] = v
+        sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_nfc_jcs(normalized[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise TypeError(f"Tipo não suportado em serialização NFC/JCS: {type(value).__name__}")
+
+
+def canonicalize_nfc_jcs_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos `UTF-8 -> NFC -> RFC 8785 (JCS)`."""
+    return canonicalize_nfc_jcs(payload).encode("utf-8")
+
+
+def sha256_nfc_jcs_json(payload: Any, *, prefix_0x: bool = False) -> str:
+    """Calcula SHA-256 hexadecimal do JSON canônico AACA/F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
+    digest = hashlib.sha256(canonicalize_nfc_jcs_bytes(payload)).hexdigest()
+    return f"0x{digest}" if prefix_0x else digest
 
 
 def _canonical_json_bytes(payload: object) -> bytes:
-    """Serializa payload em JSON canônico UTF-8 (NFC) determinístico para cálculo de digest SHA-256."""
-    normalized_payload = _normalize_nfc_json_value(payload)
-    return json.dumps(
-        normalized_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    """Serializa payload em JSON canônico `UTF-8 -> NFC -> RFC 8785 (JCS)` para cálculo de digest SHA-256."""
+    return canonicalize_nfc_jcs_bytes(payload)
 
 
 @dataclass(frozen=True)
@@ -409,7 +464,7 @@ class HarnessContractParity:
         if not path.is_file():
             return None, [f"[{label}] manifesto do contrato de harness OOD ausente: {path}"]
         try:
-            raw = loads_strict_json_object(path.read_text(encoding="utf-8"))
+            raw = loads_strict_json_object(path.read_text(encoding="utf-8"), context=label)
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             return None, [
                 f"[{label}] falha ao ler/decodificar JSON do contrato de harness OOD ({path}): {exc}"
@@ -1877,7 +1932,10 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = arkhe_dir / "verification/arkhe-proof-release/source-manifest.json"
     if manifest_path.is_file():
         try:
-            manifest = loads_strict_json_object(manifest_path.read_text(encoding="utf-8"))
+            manifest = loads_strict_json_object(
+                manifest_path.read_text(encoding="utf-8"),
+                context="source-manifest.json",
+            )
             for entry in manifest.get("files", []):
                 if str(entry.get("path", "")).startswith("runtime-reference/"):
                     errors.append(
@@ -1926,7 +1984,7 @@ def main(argv: list[str] | None = None) -> int:
         output_payload["harness_contract_parity"] = harness_report
     if breaking_report is not None:
         output_payload["breaking_check"] = breaking_report
-    print(json.dumps(output_payload))
+    print(json.dumps(output_payload, allow_nan=False))
     return 0
 
 

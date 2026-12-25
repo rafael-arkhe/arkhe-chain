@@ -1,62 +1,23 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import json
 import re
-import unicodedata
+import sys
 from pathlib import Path
 
-
-def loads_strict_json_object(raw: str) -> dict[str, object]:
-    """Desserializa um objeto JSON sob disciplina estrita AACA/F0.1 (NFC + sem duplicatas/não finitos)."""
-    if not isinstance(raw, str):
-        raise ValueError(
-            f"Entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw).__name__}"
-        )
-    try:
-        raw.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ValueError(
-            "Entrada JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
-        ) from exc
-
-    def _reject_non_finite_constant(token: str) -> object:
-        raise ValueError(f"Constante JSON não finita proibida sob disciplina AACA/F0.1: {token!r}")
-
-    def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result: dict[str, object] = {}
-        seen_raw_keys: set[str] = set()
-        for key, value in pairs:
-            try:
-                key.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise ValueError(
-                    "Chave JSON com UTF-8 inválido proibida sob disciplina AACA/F0.1"
-                ) from exc
-            normalized_key = unicodedata.normalize("NFC", key)
-            if key in seen_raw_keys:
-                raise ValueError(f"Chave JSON duplicada proibida sob disciplina AACA/F0.1: {key!r}")
-            if normalized_key in result:
-                raise ValueError(
-                    "Colisão de chaves JSON após normalização NFC proibida sob "
-                    f"disciplina AACA/F0.1: {normalized_key!r}"
-                )
-            seen_raw_keys.add(key)
-            result[normalized_key] = value
-        return result
-
-    parsed = json.loads(
-        raw,
-        object_pairs_hook=_strict_object_pairs_hook,
-        parse_constant=_reject_non_finite_constant,
-    )
-    if not isinstance(parsed, dict):
-        raise ValueError("Documento JSON deve ser um objeto JSON válido sob disciplina AACA/F0.1")
-    return parsed
-
-
 root = Path(__file__).resolve().parents[1]
-data = loads_strict_json_object((root / "tests/golden_vectors.json").read_text(encoding="utf-8"))
+for _candidate_scripts_dir in (root.parent / "scripts", Path.cwd() / "scripts"):
+    if (_candidate_scripts_dir / "verify_federation_contract.py").is_file():
+        if str(_candidate_scripts_dir) not in sys.path:
+            sys.path.insert(0, str(_candidate_scripts_dir))
+        break
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
+data = loads_strict_json_object(
+    (root / "tests/golden_vectors.json").read_text(encoding="utf-8"),
+    context="tests/golden_vectors.json",
+)
 
 ids = [v["id"] for v in data["vectors"]]
 assert len(ids) == len(set(ids)), "duplicate vector ids"
@@ -115,7 +76,8 @@ for v in data["vectors"]:
             assert cose["negative"]["expected_authority"] is False
 
 c2pa_file = loads_strict_json_object(
-    (root / "vectors/c2pa/valid-minimal.json").read_text(encoding="utf-8")
+    (root / "vectors/c2pa/valid-minimal.json").read_text(encoding="utf-8"),
+    context="vectors/c2pa/valid-minimal.json",
 )
 assert c2pa_file["id"] == "C2PA-001" and c2pa_file["status"] == "READY", (
     "valid-minimal.json must be READY"

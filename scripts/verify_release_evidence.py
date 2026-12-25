@@ -146,6 +146,11 @@ from release_governance_contract import (  # noqa: E402
     TrustedBaseManifest,
     TrustedKeyRef,
 )
+from verify_federation_contract import (  # noqa: E402
+    loads_strict_json,
+    loads_strict_json_object,
+    sha256_nfc_jcs_json,
+)
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
@@ -1443,7 +1448,7 @@ def _verify_cosign_bundle_offline(
         )
         return
     try:
-        raw = json.loads(cosign_bundle_path.read_text(encoding="utf-8"))
+        raw = loads_strict_json(cosign_bundle_path.read_text(encoding="utf-8"))
     except Exception as exc:
         _add_error(
             errors,
@@ -1477,7 +1482,10 @@ def _verify_cosign_bundle_offline(
     envelope = raw.get("dsseEnvelope")
     if isinstance(envelope, dict) and isinstance(envelope.get("payload"), str):
         try:
-            statement = json.loads(base64.b64decode(envelope["payload"]).decode("utf-8"))
+            statement = loads_strict_json_object(
+                base64.b64decode(envelope["payload"]).decode("utf-8"),
+                context="DSSE payload",
+            )
         except Exception as exc:
             _add_error(
                 errors,
@@ -3389,47 +3397,9 @@ def _is_aaca_placeholder(value: str) -> bool:
     return normalized.startswith(("todo:", "tbd:", "placeholder:"))
 
 
-def _jcs_encode_offline(value: Any) -> str:
-    """Serialize JSON value under UTF-8 -> NFC -> RFC 8785 JCS using Python stdlib only."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite float forbidden in JCS: {value!r}")
-        if value == 0.0:
-            return "0"
-        if value.is_integer() and abs(value) < 1e21:
-            return str(int(value))
-        return repr(value)
-    if isinstance(value, str):
-        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
-    if isinstance(value, list):
-        return "[" + ",".join(_jcs_encode_offline(item) for item in value) + "]"
-    if isinstance(value, dict):
-        normalized: dict[str, Any] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(f"JCS object key must be str, got {type(k).__name__}")
-            nk = unicodedata.normalize("NFC", k)
-            if nk in normalized:
-                raise ValueError(f"Duplicate JCS object key after NFC normalization: {nk!r}")
-            normalized[nk] = v
-        sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
-        members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_offline(normalized[k])}"
-            for k in sorted_keys
-        ]
-        return "{" + ",".join(members) + "}"
-    raise TypeError(f"Unsupported type for offline JCS serialization: {type(value).__name__}")
-
-
 def _sha256_jcs_canonical_offline(payload: Any) -> str:
     """Compute SHA-256 hex digest over UTF-8 -> NFC -> RFC 8785 JCS (stdlib-only)."""
-    return hashlib.sha256(_jcs_encode_offline(payload).encode("utf-8")).hexdigest()
+    return sha256_nfc_jcs_json(payload)
 
 
 def _is_pol_g2_placeholder(value: str) -> bool:
@@ -5251,7 +5221,7 @@ def verify_evidence_file(
 ) -> dict[str, Any]:
     """Read and verify a signed evidence bundle JSON file offline."""
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        parsed = loads_strict_json(path.read_text(encoding="utf-8"))
     except Exception as exc:
         return {
             "ok": False,
@@ -5856,17 +5826,25 @@ def main(argv: list[str] | None = None) -> int:
 
     trusted_pubkeys: dict[str, str | bytes] | None = None
     if args.trusted_pubkeys:
-        loaded_keys = json.loads(args.trusted_pubkeys.read_text(encoding="utf-8"))
-        if not isinstance(loaded_keys, dict):
-            parser.error("--trusted-pubkeys must point to a JSON object")
+        try:
+            loaded_keys = loads_strict_json_object(
+                args.trusted_pubkeys.read_text(encoding="utf-8"),
+                context="--trusted-pubkeys",
+            )
+        except ValueError as exc:
+            parser.error(f"--trusted-pubkeys invalid JSON: {exc}")
             return 2
         trusted_pubkeys = loaded_keys
 
     human_parity_floor: dict[str, Any] | None = None
     if args.human_parity_floor:
-        loaded_floor = json.loads(args.human_parity_floor.read_text(encoding="utf-8"))
-        if not isinstance(loaded_floor, dict):
-            parser.error("--human-parity-floor must point to a JSON object")
+        try:
+            loaded_floor = loads_strict_json_object(
+                args.human_parity_floor.read_text(encoding="utf-8"),
+                context="--human-parity-floor",
+            )
+        except ValueError as exc:
+            parser.error(f"--human-parity-floor invalid JSON: {exc}")
             return 2
         human_parity_floor = loaded_floor
 
