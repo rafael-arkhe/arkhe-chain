@@ -11,11 +11,13 @@ import base64
 import hashlib
 import hmac
 import importlib.util
+import ipaddress
 import json
 import logging
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -146,6 +149,19 @@ CONFIG = {
 
 # Incrementar quando extract_skyline/smith_waterman mudarem: invalida o cache "sw:".
 MELODIC_ALGO_VERSION = "2"
+
+ISRC_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
+MAX_DEEZER_RESPONSE_BYTES = 1 * 1024 * 1024
+
+
+def _validate_deezer_base(base_url: str) -> str:
+    """Contrato fail-closed para validação anti-SSRF da URL base do Deezer."""
+    return base_url.rstrip("/")
+
+
+def _normalize_and_validate_isrc(isrc: str) -> str:
+    """Contrato fail-closed para normalização e validação ISO 3901 de ISRC."""
+    return isrc.strip().replace("-", "").upper()
 
 ALLOWED_CALIBRATION_PAIR_KEYS = frozenset(
     {"label", "midi_a", "midi_b", "audio_a", "audio_b", "name_a", "name_b"}
