@@ -634,7 +634,75 @@ class InfraManifestTests(unittest.TestCase):
                     f"Cluster {name} deve validar SAN do servidor upstream",
                 )
 
+    def _parse_systemd_service_directives(self, unit_path: Path) -> dict[str, list[str]]:
+        directives: dict[str, list[str]] = {}
+        in_service = False
+        for raw_line in unit_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_service = stripped == "[Service]"
+                continue
+            if not in_service or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            directives.setdefault(key.strip(), []).append(value.strip())
+        return directives
+
+    def _assert_testnet_systemd_sandboxing(self) -> None:
+        common_directives = {
+            "User": "arkhe",
+            "Group": "arkhe",
+            "NoNewPrivileges": "true",
+            "ProtectSystem": "strict",
+            "ProtectHome": "true",
+            "PrivateTmp": "true",
+            "PrivateDevices": "true",
+            "ProtectKernelTunables": "true",
+            "ProtectKernelModules": "true",
+            "ProtectControlGroups": "true",
+            "RestrictRealtime": "true",
+            "CapabilityBoundingSet": "",
+            "AmbientCapabilities": "",
+            "LockPersonality": "true",
+        }
+        unit_requirements = {
+            TESTNET_SYSTEMD_DIR / "arkhe-node@.service": {
+                **common_directives,
+                "ReadWritePaths": "/var/lib/arkhe",
+            },
+            TESTNET_SYSTEMD_DIR / "arkhe-health-agent@.service": common_directives,
+        }
+        for unit_path, required in unit_requirements.items():
+            with self.subTest(systemd_unit=str(unit_path.relative_to(ROOT))):
+                self.assertTrue(
+                    unit_path.is_file(),
+                    f"Unidade systemd esperada não encontrada: {unit_path}",
+                )
+                directives = self._parse_systemd_service_directives(unit_path)
+                for key, expected_value in required.items():
+                    with self.subTest(unit=unit_path.name, directive=key):
+                        values = directives.get(key)
+                        self.assertIsNotNone(
+                            values,
+                            f"{unit_path.relative_to(ROOT)} deve declarar "
+                            f"`{key}={expected_value}` em [Service].",
+                        )
+                        assert values is not None
+                        self.assertIn(
+                            expected_value,
+                            values,
+                            f"{unit_path.relative_to(ROOT)} deve declarar "
+                            f"`{key}={expected_value}` em [Service] (encontrado: {values!r}).",
+                        )
+
+    def test_testnet_systemd_units_enforce_sandboxing_directives(self):
+        self._assert_testnet_systemd_sandboxing()
+
     def test_systemd_units_pass_strict_verify_when_available(self):
+        self._assert_testnet_systemd_sandboxing()
+
         systemd_analyze = shutil.which("systemd-analyze")
         if not systemd_analyze:
             self.skipTest("systemd-analyze não instalado no ambiente local")
@@ -658,82 +726,6 @@ class InfraManifestTests(unittest.TestCase):
             combined = (res.stdout + res.stderr).strip()
             self.assertEqual(res.returncode, 0, combined)
             self.assertEqual(combined, "", f"systemd-analyze emitiu diagnósticos: {combined}")
-
-    def test_testnet_systemd_units_enforce_sandboxing_directives(self):
-        required_service_directives = {
-            "User": "arkhe",
-            "Group": "arkhe",
-            "NoNewPrivileges": "true",
-            "ProtectSystem": "strict",
-            "ProtectHome": "true",
-            "PrivateTmp": "true",
-            "PrivateDevices": "true",
-            "ProtectKernelTunables": "true",
-            "ProtectKernelModules": "true",
-            "ProtectControlGroups": "true",
-            "RestrictRealtime": "true",
-            "CapabilityBoundingSet": "",
-            "AmbientCapabilities": "",
-            "LockPersonality": "true",
-        }
-        unit_specs = (
-            (TESTNET_SYSTEMD_DIR / "arkhe-node@.service", ("/var/lib/arkhe",)),
-            (TESTNET_SYSTEMD_DIR / "arkhe-health-agent@.service", ()),
-        )
-
-        for unit_path, required_rw_paths in unit_specs:
-            rel_path = unit_path.relative_to(ROOT).as_posix()
-            with self.subTest(unit=rel_path):
-                self.assertTrue(unit_path.is_file(), f"Unidade systemd ausente: {rel_path}")
-                service_directives: dict[str, str] = {}
-                in_service = False
-                in_continuation = False
-                for raw_line in unit_path.read_text(encoding="utf-8").splitlines():
-                    stripped = raw_line.strip()
-                    if in_continuation:
-                        in_continuation = stripped.endswith("\\")
-                        continue
-                    if not stripped or stripped.startswith(("#", ";")):
-                        continue
-                    if stripped.startswith("[") and stripped.endswith("]"):
-                        in_service = stripped == "[Service]"
-                        continue
-                    if not in_service:
-                        continue
-                    if stripped.endswith("\\"):
-                        in_continuation = True
-                    key, sep, value = stripped.partition("=")
-                    if sep:
-                        service_directives[key.strip()] = value.strip()
-
-                for directive, expected in required_service_directives.items():
-                    self.assertIn(
-                        directive,
-                        service_directives,
-                        f"{rel_path} deve declarar `{directive}={expected}` em [Service].",
-                    )
-                    self.assertEqual(
-                        service_directives[directive],
-                        expected,
-                        f"{rel_path} deve declarar `{directive}={expected}` em [Service] "
-                        f"(encontrado: {service_directives[directive]!r}).",
-                    )
-
-                if required_rw_paths:
-                    self.assertIn(
-                        "ReadWritePaths",
-                        service_directives,
-                        f"{rel_path} deve declarar `ReadWritePaths` para persistência sob "
-                        "`ProtectSystem=strict`.",
-                    )
-                    configured_rw = set(service_directives["ReadWritePaths"].split())
-                    for rw_path in required_rw_paths:
-                        self.assertIn(
-                            rw_path,
-                            configured_rw,
-                            f"{rel_path} deve incluir {rw_path!r} em `ReadWritePaths` "
-                            f"(encontrado: {service_directives['ReadWritePaths']!r}).",
-                        )
 
     def test_pgbouncer_and_pitr_wal_contracts(self):
         # 1. PgBouncer em ops/jobplan/docker-compose.yml (pinado por digest, transaction mode)
