@@ -185,6 +185,7 @@ fn sign_test_attestation(
         agi_metrics: arkhe_kernel::AttestedAgiMetrics::from(agi_test_gate::valid_agi_metrics()),
         issued_at: now,
         expires_at: now + 300,
+        compute_receipt_digest: None,
     };
     arkhe_kernel::SignedConstitutionalAttestation::sign(payload, &test_attestation_key())
         .expect("sign test constitutional attestation")

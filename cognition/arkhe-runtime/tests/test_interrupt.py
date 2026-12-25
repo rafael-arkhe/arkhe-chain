@@ -2479,3 +2479,159 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
     )
     assert replayed_direct.requires_interrupt is True
     assert "replay" in replayed_direct.reason.lower()
+
+
+def test_save_checkpoint_and_checkpoint_reject_cyclic_references_fail_closed():
+    from arkhe_runtime.metacognition.rollback import (
+        CyclicStateReferenceError,
+        StateRecursionError,
+        _freeze_value,
+        _thaw_value,
+    )
+
+    manager, _ = _make_in_memory_manager("layer1")
+
+    # Ciclo direto em dict
+    direct_cycle: dict = {"step": 1}
+    direct_cycle["self"] = direct_cycle
+
+    with pytest.raises(CyclicStateReferenceError) as exc_save:
+        manager.save_checkpoint("cp-cyclic-direct", {"layer1": direct_cycle})
+    assert isinstance(exc_save.value, StateRecursionError)
+    assert isinstance(exc_save.value, RollbackVerificationError)
+
+    with pytest.raises(CyclicStateReferenceError):
+        Checkpoint("cp-1", {"layer1": direct_cycle})
+
+    with pytest.raises(CyclicStateReferenceError):
+        _freeze_value(direct_cycle)
+
+    with pytest.raises(CyclicStateReferenceError):
+        _thaw_value(direct_cycle)
+
+    # Ciclo mútuo entre dicts
+    node_a: dict = {"name": "a"}
+    node_b: dict = {"name": "b", "ref": node_a}
+    node_a["ref"] = node_b
+    with pytest.raises(CyclicStateReferenceError):
+        manager.save_checkpoint("cp-cyclic-mutual", {"layer1": node_a})
+
+    # Ciclo em lista
+    cyclic_list: list = []
+    cyclic_list.append(cyclic_list)
+    with pytest.raises(CyclicStateReferenceError):
+        manager.save_checkpoint("cp-cyclic-list", {"layer1": {"items": cyclic_list}})
+
+
+def test_save_checkpoint_and_checkpoint_reject_depth_exceeding_max_state_depth():
+    from arkhe_runtime.metacognition.rollback import (
+        MAX_STATE_DEPTH,
+        StateDepthExceededError,
+        StateRecursionError,
+    )
+
+    manager, _ = _make_in_memory_manager("layer1")
+
+    def _nested_dict(depth: int) -> dict:
+        current: dict = {"leaf": 1}
+        for _ in range(depth):
+            current = {"next": current}
+        return current
+
+    deep_1500 = _nested_dict(1500)
+    with pytest.raises(StateDepthExceededError) as exc_deep:
+        manager.save_checkpoint("cp-deep-1500", {"layer1": deep_1500})
+    assert isinstance(exc_deep.value, StateRecursionError)
+    assert isinstance(exc_deep.value, RollbackVerificationError)
+
+    with pytest.raises(StateDepthExceededError):
+        Checkpoint("cp-deep-1500", {"layer1": deep_1500})
+
+    over_limit = _nested_dict(MAX_STATE_DEPTH + 1)
+    with pytest.raises(StateDepthExceededError):
+        manager.save_checkpoint("cp-over-limit", {"layer1": over_limit})
+
+    # Profundidade dentro do teto deve persistir normalmente
+    safe_nested = _nested_dict(10)
+    handle = manager.save_checkpoint("cp-safe-nested", {"layer1": safe_nested})
+    assert handle.state_id == "cp-safe-nested"
+
+
+def test_save_checkpoint_allows_shared_acyclic_dag_references():
+    manager, restored = _make_in_memory_manager("layer1")
+    shared = {"token": "abc", "count": 2}
+    handle = manager.save_checkpoint(
+        "cp-dag",
+        {"layer1": {"left": shared, "right": shared}},
+    )
+    assert handle.state_id == "cp-dag"
+    manager.rollback("cp-dag")
+    assert restored["layer1"] == {
+        "left": {"token": "abc", "count": 2},
+        "right": {"token": "abc", "count": 2},
+    }
+
+
+def test_diagnostic_canonicalize_handles_cycles_and_deep_nesting_deterministically():
+    from arkhe_runtime.metacognition.rollback import (
+        _compute_diagnostic_live_digest,
+        _diagnostic_canonicalize,
+    )
+
+    cyclic: dict = {"step": 7}
+    cyclic["self"] = cyclic
+    state = {"layer1": cyclic}
+
+    canon = _diagnostic_canonicalize(state)
+    assert canon["layer1"]["self"] == {"__cycle__": "$.layer1"}
+
+    # Digest diagnóstico deve ser determinístico entre cópias independentes
+    d1 = _compute_diagnostic_live_digest(state)
+    d2 = _compute_diagnostic_live_digest(copy.deepcopy(state))
+    assert d1 == d2
+
+    deep: dict = {"leaf": 1}
+    for _ in range(1500):
+        deep = {"next": deep}
+    deep_digest = _compute_diagnostic_live_digest({"layer1": deep})
+    assert deep_digest.startswith(("blake3:", "sha256:"))
+
+
+def test_rollback_recovers_cleanly_from_cyclic_live_state_and_preserves_hydration(tmp_path):
+    db_path = tmp_path / "cyclic_recovery.sqlite"
+    live = {"layer1": {"status": "healthy", "step": 1}}
+
+    def _capture():
+        return live["layer1"]
+
+    def _restore(state):
+        live["layer1"] = dict(state)
+
+    manager = RollbackManager(
+        db_path=db_path,
+        restore_hooks={"layer1": _restore},
+        capture_hooks={"layer1": _capture},
+    )
+    saved = manager.save_checkpoint("cp-good", {"layer1": {"status": "healthy", "step": 1}})
+
+    # Injeta ciclo no estado vivo antes do rollback
+    cyclic_live: dict = {"status": "corrupted", "step": 99}
+    cyclic_live["self"] = cyclic_live
+    live["layer1"] = cyclic_live
+
+    restored_handle = manager.rollback("cp-good")
+    assert restored_handle == saved
+    assert live["layer1"] == {"status": "healthy", "step": 1}
+    assert manager.kill_switch_engaged is False
+
+    # Instância subsequente deve hidratar com segurança do mesmo WAL
+    hydrated_live: dict[str, dict] = {"layer1": {}}
+    next_instance = RollbackManager(
+        db_path=db_path,
+        restore_hooks={"layer1": lambda s: hydrated_live.__setitem__("layer1", dict(s))},
+        capture_hooks={"layer1": lambda: dict(hydrated_live["layer1"])},
+    )
+    hydrated_handle = next_instance.hydrate_from_checkpoint("cp-good")
+    assert hydrated_handle == saved
+    assert hydrated_live["layer1"] == {"status": "healthy", "step": 1}
+    assert next_instance.kill_switch_engaged is False

@@ -4,6 +4,7 @@ pub use arkhe_core::{
     from_canonical_cbor, hash_blake3, hash_domain, to_canonical_cbor, CoreCompatError as CoreError,
     Digest32,
 };
+pub use canonical::{from_strict_json_slice, CanonicalError};
 
 #[cfg(test)]
 mod tests {

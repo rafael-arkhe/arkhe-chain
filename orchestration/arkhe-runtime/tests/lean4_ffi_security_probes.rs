@@ -674,6 +674,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
             agi_metrics: AttestedAgiMetrics::from(*m),
             issued_at: 150,
             expires_at: 450,
+            compute_receipt_digest: None,
         };
         SignedConstitutionalAttestation::sign(payload, &signing_key).unwrap()
     };

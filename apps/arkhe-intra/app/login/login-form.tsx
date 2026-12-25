@@ -196,7 +196,7 @@ export function LoginForm({
           onError={() => {
             setTurnstileToken('');
             setTurnstileScriptError(true);
-            setError('Não foi possível carregar a verificação de segurança Turnstile.');
+            setError('');
           }}
         />
       ) : null}
@@ -338,14 +338,25 @@ export function LoginForm({
                     aria-label="Verificação de segurança Turnstile"
                   />
                   {turnstileScriptError ? (
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={busy}
-                      onClick={retryTurnstileLoad}
-                    >
-                      Recarregar verificação de segurança
-                    </button>
+                    <Notice error>
+                      <span>Não foi possível carregar a verificação de segurança Turnstile.</span>{' '}
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={retryTurnstileLoad}
+                      >
+                        Recarregar verificação de segurança
+                      </button>{' '}
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() => window.location.reload()}
+                      >
+                        Recarregar página
+                      </button>
+                    </Notice>
                   ) : null}
                 </>
               )}

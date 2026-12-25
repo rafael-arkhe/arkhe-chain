@@ -188,6 +188,10 @@ pub struct ConstitutionalAttestationPayload {
     pub agi_metrics: AttestedAgiMetrics,
     pub issued_at: i64,
     pub expires_at: i64,
+    /// Resumo canônico SHA-256 opcional do [`ComputeMeteringReceipt`] MTACE validado
+    /// durante a emissão desta atestação constitucional, incluído na assinatura Ed25519.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_receipt_digest: Option<Digest32>,
 }
 
 impl ConstitutionalAttestationPayload {
@@ -312,6 +316,11 @@ impl SignedConstitutionalAttestation {
         {
             return Err(AttestationError::BindingMismatch(
                 "policy_digest diverge do PolicyBinding".into(),
+            ));
+        }
+        if self.payload.compute_receipt_digest == Some(Digest32::ZERO) {
+            return Err(AttestationError::BindingMismatch(
+                "compute_receipt_digest nulo (Digest32::ZERO) rejeitado na atestação".into(),
             ));
         }
 

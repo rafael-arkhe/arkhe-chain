@@ -1190,7 +1190,6 @@ RUST_CRATE_ROOTS = (
     "firmware",
     "packaging",
     "python",
-    "tools",
     "fuzz",
 )
 

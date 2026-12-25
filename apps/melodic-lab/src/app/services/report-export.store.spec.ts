@@ -131,6 +131,42 @@ describe('ReportExportStore', () => {
     expect(store.exportHash()).toBe('');
   });
 
+  it('sends X-Arkhe-CSRF header from arkhe-csrf-token meta tag on saveReport', async () => {
+    const token = 'a'.repeat(64);
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'arkhe-csrf-token');
+    meta.setAttribute('content', token);
+    document.head.appendChild(meta);
+
+    try {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ id: 'proto-csrf' }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+
+      await store.saveReport();
+
+      expect(fetchSpy.mock.calls[0][0]).toBe('/api/reports');
+      expect(fetchSpy.mock.calls[0][1]?.credentials).toBe('same-origin');
+      expect(fetchSpy.mock.calls[0][1]?.headers).toEqual({
+        'Content-Type': 'application/json',
+        'X-Arkhe-CSRF': token,
+      });
+    } finally {
+      meta.remove();
+    }
+  });
+
   it('ignores concurrent saveReport calls while busy and handles save failure', async () => {
     let resolvePost!: (value: Response) => void;
     const postPromise = new Promise<Response>((resolve) => {

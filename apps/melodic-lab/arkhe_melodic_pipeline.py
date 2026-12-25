@@ -152,6 +152,7 @@ MELODIC_ALGO_VERSION = "2"
 
 ISRC_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
 MAX_DEEZER_RESPONSE_BYTES = 1 * 1024 * 1024
+ALLOWED_DEEZER_HOSTS = frozenset({"api.deezer.com"})
 
 
 def _validate_deezer_base(base_url: str) -> str:
@@ -162,6 +163,8 @@ def _validate_deezer_base(base_url: str) -> str:
     raw = base_url.strip()
     if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         raise ValueError("URL base do Deezer inválida: vazia ou contém caracteres de controle")
+    if "://" not in raw:
+        raise ValueError("URL base do Deezer inválida: esquema explícito obrigatório")
 
     parsed = urllib.parse.urlsplit(raw)
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
@@ -186,34 +189,40 @@ def _validate_deezer_base(base_url: str) -> str:
             mapped = getattr(ip, "ipv4_mapped", None)
             effective_ip = mapped if mapped is not None else ip
             is_loopback = effective_ip.is_loopback
-            if not is_loopback and (
-                effective_ip.is_link_local
-                or effective_ip.is_private
-                or effective_ip.is_unspecified
-                or effective_ip.is_multicast
-                or effective_ip.is_reserved
-            ):
+            if not is_loopback:
                 raise ValueError(f"IP bloqueado por política anti-SSRF: {effective_ip}")
 
     scheme = parsed.scheme.lower()
-    if scheme != "https" and not (scheme == "http" and is_loopback):
-        raise ValueError(
-            f"Esquema '{scheme}' bloqueado para URL base do Deezer (HTTPS obrigatório fora de loopback)"
-        )
+    if is_loopback:
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Esquema '{scheme}' bloqueado para URL base do Deezer")
+    else:
+        if scheme != "https" or hostname not in ALLOWED_DEEZER_HOSTS:
+            raise ValueError(
+                f"URL base do Deezer fora da allowlist anti-SSRF: {scheme}://{hostname}"
+            )
 
     return f"{scheme}://{parsed.netloc}"
 
 
-def _normalize_and_validate_isrc(isrc: str) -> str:
+def _validate_isrc(isrc: str) -> str:
     """Normaliza (uppercase/strip de hífens) e valida ISRC contra ISO 3901 estrito."""
     if not isinstance(isrc, str):
         raise ValueError("ISRC inválido: esperado texto")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in isrc):
         raise ValueError("ISRC inválido: contém caracteres de controle")
-    normalized = isrc.strip().replace("-", "").upper()
+    raw = isrc.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError("ISRC inválido: vazio ou contém espaços internos")
+    if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "@")):
+        raise ValueError("ISRC inválido: caracteres reservados de URL bloqueados")
+    normalized = raw.replace("-", "").upper()
     if not ISRC_PATTERN.fullmatch(normalized):
         raise ValueError(f"ISRC fora do padrão ISO 3901: {isrc!r}")
     return normalized
+
+
+_normalize_and_validate_isrc = _validate_isrc
 
 
 ALLOWED_CALIBRATION_PAIR_KEYS = frozenset(
@@ -564,8 +573,8 @@ def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | N
         return None
 
     try:
-        normalized_isrc = _normalize_and_validate_isrc(isrc)
-        base_url = _validate_deezer_base(CONFIG["deezer_base"])
+        normalized_isrc = _validate_isrc(isrc)
+        base_url = _validate_deezer_base(CONFIG.get("deezer_base", ""))
     except ValueError as e:
         log.warning("Deezer rejeitado por validação fail-closed (%s): %s", isrc, e)
         return None
@@ -619,19 +628,19 @@ def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | N
         log.warning("Deezer falhou para %s: %s", normalized_isrc, e)
         return None
 
-    if not isinstance(data, dict):
-        log.warning("Deezer retornou payload não-objeto para %s", normalized_isrc)
+    if not isinstance(data, dict) or "error" in data:
+        log.warning(
+            "Deezer erro: %s", data.get("error") if isinstance(data, dict) else "payload inválido"
+        )
         return None
 
-    if "error" in data:
-        log.warning("Deezer erro: %s", data["error"])
-        return None
-
+    artist = data.get("artist") if isinstance(data.get("artist"), dict) else {}
+    album = data.get("album") if isinstance(data.get("album"), dict) else {}
     result = {
         "deezer_id": data.get("id"),
         "title": data.get("title"),
-        "artist": data.get("artist", {}).get("name"),
-        "album": data.get("album", {}).get("title"),
+        "artist": artist.get("name"),
+        "album": album.get("title"),
         "isrc": data.get("isrc"),
     }
 

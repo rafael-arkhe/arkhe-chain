@@ -172,7 +172,13 @@ def log_event(event: str, *, level: str = "INFO", **fields: Any) -> str:
         if value is not None:
             record[key] = value
 
-    serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str)
+    serialized = json.dumps(
+        record,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=str,
+    )
     _LOGGER.log(numeric_level, serialized)
     return serialized
 

@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  aggregateQueryPanelStates,
   ApiError,
   api,
   buildCertificateExportHref,
@@ -3648,7 +3649,7 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
     'app/desenvolvimento/page.tsx deve conectar QueryPanelState a preview.refetch() e preview.isFetching',
   );
 
-  // 2. Avaliações independentes (app/avaliacoes/page.tsx): overview
+  // 2. Avaliações independentes (app/avaliacoes/page.tsx): overview, runs e roleplay agregados
   const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
   assert.match(
     avalSrc,
@@ -3662,19 +3663,24 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     avalSrc,
-    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
-    'app/avaliacoes/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve agregar overview, runs e roleplay via aggregateQueryPanelStates',
+  );
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'app/avaliacoes/page.tsx deve conectar QueryPanelState raiz ao estado agregado de overview, runs e roleplay',
   );
 });
 
 test('test_avaliacoes_roleplay_and_runs_queries_render_query_panel_state_with_retry', () => {
   const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
 
-  // 1. Mantém QueryPanelState dedicado para overview (carregamento independente)
+  // 1. Mantém QueryPanelState raiz consolidado para overview, runs e roleplay
   assert.match(
     avalSrc,
-    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
-    'app/avaliacoes/page.tsx deve preservar QueryPanelState independente para overview',
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'app/avaliacoes/page.tsx deve preservar QueryPanelState raiz consolidado via rootQueryState',
   );
 
   // 2. Etapa 3: seletor de candidatos (#evaluation-candidate) protegido por QueryPanelState para runs
@@ -3796,14 +3802,14 @@ test('WCAG 2.2 SC 4.1.2 / ARIA 1.2: zero <div>/<span> com aria-label/aria-labell
     'app/login/login-form.tsx deve marcar ícone decorativo ArrowRight com aria-hidden="true"',
   );
 
-  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  const securityPanelSrc = readFileSync(join(root, 'components/account-security-panel.tsx'), 'utf8');
   assert.ok(
-    credenciaisSrc.includes('<ShieldCheck size={13} aria-hidden="true" />'),
-    'app/credenciais/page.tsx deve marcar ícone decorativo ShieldCheck (status 2FA) com aria-hidden="true"',
+    securityPanelSrc.includes('<ShieldCheck size={13} aria-hidden="true" />'),
+    'components/account-security-panel.tsx deve marcar ícone decorativo ShieldCheck (status 2FA) com aria-hidden="true"',
   );
   assert.ok(
-    credenciaisSrc.includes('<ShieldCheck size={16} aria-hidden="true" />'),
-    'app/credenciais/page.tsx deve marcar ícone decorativo ShieldCheck (botão Configurar 2FA) com aria-hidden="true"',
+    securityPanelSrc.includes('<ShieldCheck size={16} aria-hidden="true" />'),
+    'components/account-security-panel.tsx deve marcar ícone decorativo ShieldCheck (botão Configurar 2FA) com aria-hidden="true"',
   );
 });
 
@@ -3831,40 +3837,302 @@ test('WCAG 2.2 SC 1.4.10: fluxo 2FA (TOTP) em /credenciais quebra URI otpauth://
   );
 
   const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  const securityPanelSrc = readFileSync(join(root, 'components/account-security-panel.tsx'), 'utf8');
   assert.equal(
     /className="(?:stack|row)"/.test(credenciaisSrc),
     false,
     'app/credenciais/page.tsx não deve usar classes órfãs .stack ou .row sem definição CSS',
   );
   assert.equal(
-    credenciaisSrc.includes('<code>{totpSetup.secret}</code>'),
+    /className="(?:stack|row)"/.test(securityPanelSrc),
     false,
-    'app/credenciais/page.tsx não deve renderizar <code>{totpSetup.secret}</code> sem classe de reflow .totp-secret-code',
+    'components/account-security-panel.tsx não deve usar classes órfãs .stack ou .row sem definição CSS',
   );
   assert.equal(
-    credenciaisSrc.includes('<code>{totpSetup.otpauthUri}</code>'),
+    securityPanelSrc.includes('<code>{totpSetup.secret}</code>'),
     false,
-    'app/credenciais/page.tsx não deve renderizar <code>{totpSetup.otpauthUri}</code> sem classe de reflow .totp-secret-code',
+    'components/account-security-panel.tsx não deve renderizar <code>{totpSetup.secret}</code> sem classe de reflow .totp-secret-code',
+  );
+  assert.equal(
+    securityPanelSrc.includes('<code>{totpSetup.otpauthUri}</code>'),
+    false,
+    'components/account-security-panel.tsx não deve renderizar <code>{totpSetup.otpauthUri}</code> sem classe de reflow .totp-secret-code',
   );
   assert.ok(
-    credenciaisSrc.includes('<code className="totp-secret-code">{totpSetup.secret}</code>'),
-    'app/credenciais/page.tsx deve aplicar .totp-secret-code ao segredo Base32',
+    securityPanelSrc.includes('<code className="totp-secret-code">{totpSetup.secret}</code>'),
+    'components/account-security-panel.tsx deve aplicar .totp-secret-code ao segredo Base32',
   );
   assert.ok(
-    credenciaisSrc.includes('<code className="totp-secret-code">{totpSetup.otpauthUri}</code>'),
-    'app/credenciais/page.tsx deve aplicar .totp-secret-code à URI otpauth://',
+    securityPanelSrc.includes('<code className="totp-secret-code">{totpSetup.otpauthUri}</code>'),
+    'components/account-security-panel.tsx deve aplicar .totp-secret-code à URI otpauth://',
   );
   assert.ok(
-    credenciaisSrc.includes('className="totp-code-row"'),
-    'app/credenciais/page.tsx deve usar .totp-code-row para segredo Base32 e URI otpauth://',
+    securityPanelSrc.includes('className="totp-code-row"'),
+    'components/account-security-panel.tsx deve usar .totp-code-row para segredo Base32 e URI otpauth://',
   );
   assert.ok(
-    credenciaisSrc.includes('className="totp-actions-row"'),
-    'app/credenciais/page.tsx deve usar .totp-actions-row para os botões de confirmação/cancelamento do 2FA',
+    securityPanelSrc.includes('className="totp-actions-row"'),
+    'components/account-security-panel.tsx deve usar .totp-actions-row para os botões de confirmação/cancelamento do 2FA',
   );
   assert.ok(
-    credenciaisSrc.includes('className="totp-stack"'),
-    'app/credenciais/page.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
+    securityPanelSrc.includes('className="totp-stack"'),
+    'components/account-security-panel.tsx deve usar .totp-stack nos contêineres verticais do fluxo 2FA e alertas',
+  );
+});
+
+test('test_account_security_panel_fail_closed_totp_status_and_alerts_retry', () => {
+  const panelPath = join(root, 'components/account-security-panel.tsx');
+  assert.equal(
+    existsSync(panelPath),
+    true,
+    'apps/arkhe-intra/components/account-security-panel.tsx deve existir como componente isolado',
+  );
+
+  const panelSrc = readFileSync(panelPath, 'utf8');
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+
+  // 1. Contrato de interface e resolução fail-closed do selo 2FA
+  assert.match(
+    panelSrc,
+    /export\s+interface\s+AccountSecurityPanelProps\b/,
+    'AccountSecurityPanel deve exportar a interface AccountSecurityPanelProps',
+  );
+  const fnMatch = panelSrc.match(
+    /export\s+function\s+resolveTotpBadgeState\s*\(\s*query:\s*TotpQueryStateSnapshot\s*\)\s*:\s*TotpBadgeState\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(
+    fnMatch,
+    'components/account-security-panel.tsx deve exportar resolveTotpBadgeState(query: TotpQueryStateSnapshot): TotpBadgeState',
+  );
+
+  const resolveTotpBadgeState = new Function('query', fnMatch[1]);
+
+  const loadingState = resolveTotpBadgeState({ isPending: true, isError: false, data: undefined });
+  assert.equal(loadingState.status, 'loading');
+  assert.notEqual(loadingState.label, '2FA inativo', 'estado pendente nunca pode renderizar 2FA inativo');
+  assert.notEqual(loadingState.label, '2FA ativo', 'estado pendente nunca pode renderizar 2FA ativo');
+
+  const errorState = resolveTotpBadgeState({ isPending: false, isError: true, data: undefined });
+  assert.equal(errorState.status, 'error');
+  assert.notEqual(errorState.label, '2FA inativo', 'erro em totpStatus nunca pode degradar para 2FA inativo');
+  assert.notEqual(errorState.label, '2FA ativo', 'erro em totpStatus nunca pode declarar 2FA ativo');
+
+  const missingDataState = resolveTotpBadgeState({ isPending: false, isError: false, data: null });
+  assert.equal(missingDataState.status, 'error', 'ausência de dados em totpStatus deve falhar fechado');
+  assert.notEqual(missingDataState.label, '2FA inativo');
+
+  const enabledState = resolveTotpBadgeState({ isPending: false, isError: false, data: { enabled: true } });
+  assert.equal(enabledState.status, 'enabled');
+  assert.equal(enabledState.label, '2FA ativo');
+
+  const disabledState = resolveTotpBadgeState({ isPending: false, isError: false, data: { enabled: false } });
+  assert.equal(disabledState.status, 'disabled');
+  assert.equal(disabledState.label, '2FA inativo');
+
+  // 2. QueryPanelState fail-closed para totpStatus e retry inline para securityAlerts
+  assert.equal(
+    panelSrc.includes("totpStatus.data?.enabled ? '2FA ativo' : '2FA inativo'"),
+    false,
+    'AccountSecurityPanel não pode usar ternário fail-open totpStatus.data?.enabled para o selo de 2FA',
+  );
+  assert.equal(
+    panelSrc.includes('<Notice error>{securityAlerts.error.message}</Notice>'),
+    false,
+    'AccountSecurityPanel não pode renderizar Notice de erro órfão sem QueryPanelState para securityAlerts',
+  );
+  assert.match(
+    panelSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{totpStatus\.isPending\}[\s\S]*?isError=\{Boolean\(totpStatus\.error\)\s*\|\|\s*!totpStatus\.data\}[\s\S]*?error=\{totpStatus\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+totpStatus\.refetch\(\)\}[\s\S]*?retryDisabled=\{totpStatus\.isFetching\}/,
+    'AccountSecurityPanel deve envolver o controle 2FA em QueryPanelState fail-closed com retry inline em totpStatus.refetch()',
+  );
+  assert.match(
+    panelSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{securityAlerts\.isPending\}[\s\S]*?isError=\{Boolean\(securityAlerts\.error\)\}[\s\S]*?error=\{securityAlerts\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+securityAlerts\.refetch\(\)\}[\s\S]*?retryDisabled=\{securityAlerts\.isFetching\}/,
+    'AccountSecurityPanel deve envolver alertas de segurança em QueryPanelState com retry inline em securityAlerts.refetch()',
+  );
+
+  // 3. CopyButton repassa onCopyError para setSecurityError em segredo Base32 e URI otpauth://
+  assert.match(
+    panelSrc,
+    /<CopyButton[\s\S]*?value=\{totpSetup\.secret\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
+    'CopyButton do segredo Base32 deve encaminhar onCopyError para setSecurityError',
+  );
+  assert.match(
+    panelSrc,
+    /<CopyButton[\s\S]*?value=\{totpSetup\.otpauthUri\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
+    'CopyButton da URI otpauth:// deve encaminhar onCopyError para setSecurityError',
+  );
+  assert.equal(
+    panelSrc.includes('as Error).message'),
+    false,
+    'AccountSecurityPanel não deve usar cast inseguro as Error).message',
+  );
+  assert.match(
+    panelSrc,
+    /\bformatUiError\s*\(/,
+    'AccountSecurityPanel deve usar formatUiError(...) nos handlers de erro',
+  );
+
+  // 4. Integração no consumidor /credenciais e remoção do bloco monolítico
+  assert.ok(
+    credenciaisSrc.includes("from '@/components/account-security-panel'"),
+    'app/credenciais/page.tsx deve importar AccountSecurityPanel',
+  );
+  assert.ok(
+    credenciaisSrc.includes('<AccountSecurityPanel'),
+    'app/credenciais/page.tsx deve montar <AccountSecurityPanel />',
+  );
+  for (const legacySymbol of [
+    'const totpStatus = useQuery',
+    'const securityAlerts = useQuery',
+    'startTotpSetup',
+    'handleDisableTotp',
+    'ALERT_KIND_LABELS',
+    'security-2fa-heading',
+  ]) {
+    assert.equal(
+      credenciaisSrc.includes(legacySymbol),
+      false,
+      `app/credenciais/page.tsx não deve reter o símbolo monolítico extraído (${legacySymbol})`,
+    );
+  }
+  assert.ok(
+    credenciaisSrc.split('\n').length < 1000,
+    'extração de AccountSecurityPanel deve reduzir app/credenciais/page.tsx abaixo de 1000 linhas',
+  );
+});
+
+test('test_avaliacoes_root_query_panel_state_aggregates_overview_runs_and_roleplay_errors', () => {
+  const makeQuery = (overrides = {}) => {
+    const query = {
+      isPending: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      refetchCount: 0,
+      refetch() {
+        query.refetchCount += 1;
+        return Promise.resolve();
+      },
+      ...overrides,
+    };
+    return query;
+  };
+
+  // 1. Contrato executável: estado pendente quando qualquer query está carregando sem erro
+  {
+    const overview = makeQuery({ isPending: false });
+    const runs = makeQuery({ isPending: true, isFetching: true });
+    const roleplay = makeQuery({ isPending: false });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isPending, true, 'isPending deve ser true enquanto runs estiver pendente');
+    assert.equal(state.isError, false, 'isError deve ser false sem erros');
+    assert.equal(state.error, null, 'error deve ser null sem erros');
+    assert.equal(state.retryDisabled, true, 'retryDisabled deve refletir isFetching quando não há erro');
+  }
+
+  // 2. Falha isolada em runs não deve ficar mascarada por overview saudável nem por roleplay pendente
+  {
+    const runsErr = new ApiError(503, 'Falha ao carregar candidatos de desenvolvimento.');
+    const overview = makeQuery();
+    const runs = makeQuery({ isError: true, error: runsErr });
+    const roleplay = makeQuery({ isPending: true, isFetching: true });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true, 'erro em runs deve acionar isError no QueryPanelState raiz');
+    assert.equal(state.isPending, false, 'erro ativo não deve ser mascarado por isPending de outra query');
+    assert.strictEqual(state.error, runsErr, 'erro único deve preservar a instância original');
+    assert.equal(state.retryDisabled, false, 'retryDisabled não deve travar por polling/fetch de query sem erro');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 0, 'onRetry não deve refazer overview saudável');
+    assert.equal(runs.refetchCount, 1, 'onRetry deve refazer runs com erro');
+    assert.equal(roleplay.refetchCount, 0, 'onRetry não deve refazer roleplay sem erro');
+  }
+
+  // 3. Falha isolada em roleplay aciona erro e refaz apenas roleplay
+  {
+    const roleplayErr = new ApiError(502, 'Serviço de roleplay N1 indisponível.');
+    const overview = makeQuery({ isFetching: true });
+    const runs = makeQuery();
+    const roleplay = makeQuery({ isError: true, error: roleplayErr });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true, 'erro em roleplay deve acionar isError no QueryPanelState raiz');
+    assert.strictEqual(state.error, roleplayErr, 'error deve propagar erro de roleplay');
+    assert.equal(state.retryDisabled, false, 'polling de overview saudável não deve desabilitar retry de roleplay');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 0);
+    assert.equal(runs.refetchCount, 0);
+    assert.equal(roleplay.refetchCount, 1, 'onRetry deve refazer roleplay com erro');
+  }
+
+  // 4. Múltiplas falhas simultâneas (runs + roleplay): agrega mensagens distintas e refaz todas as queries com erro
+  {
+    const overview = makeQuery();
+    const runs = makeQuery({ isError: true, error: new Error('Falha em runs'), isFetching: true });
+    const roleplay = makeQuery({ isError: true, error: new Error('Falha em roleplay'), isFetching: false });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true);
+    assert.ok(state.error instanceof Error, 'erros múltiplos distintos devem resultar em Error consolidado');
+    assert.equal(state.error.message, 'Falha em runs · Falha em roleplay');
+    assert.equal(state.retryDisabled, true, 'retryDisabled deve ser true enquanto qualquer query com erro estiver em refetch');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 0, 'overview saudável não deve ser refeita');
+    assert.equal(runs.refetchCount, 1, 'runs com erro deve ser refeita');
+    assert.equal(roleplay.refetchCount, 1, 'roleplay com erro deve ser refeita');
+  }
+
+  // 5. Todas as três queries com erro idêntico: deduplica mensagem e refaz todas as três
+  {
+    const sharedErr = new Error('Serviço indisponível');
+    const overview = makeQuery({ isError: true, error: sharedErr });
+    const runs = makeQuery({ isError: true, error: new Error('Serviço indisponível') });
+    const roleplay = makeQuery({ isError: true, error: null });
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isError, true);
+    assert.strictEqual(state.error, sharedErr, 'mensagens idênticas não devem ser duplicadas');
+    state.onRetry();
+    assert.equal(overview.refetchCount, 1);
+    assert.equal(runs.refetchCount, 1);
+    assert.equal(roleplay.refetchCount, 1, 'query com isError=true e error=null também deve ser refeita');
+  }
+
+  // 6. Todas as queries saudáveis
+  {
+    const overview = makeQuery();
+    const runs = makeQuery();
+    const roleplay = makeQuery();
+    const state = aggregateQueryPanelStates([overview, runs, roleplay]);
+    assert.equal(state.isPending, false);
+    assert.equal(state.isError, false);
+    assert.equal(state.error, null);
+    assert.equal(state.retryDisabled, false);
+  }
+
+  // 7. Consumidor app/avaliacoes/page.tsx: integra overview, runs e roleplay no QueryPanelState raiz
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+  assert.match(
+    avalSrc,
+    /import\s*\{[^}]*\baggregateQueryPanelStates\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/avaliacoes/page.tsx deve importar aggregateQueryPanelStates de @/lib/client',
+  );
+  assert.match(
+    avalSrc,
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve consolidar overview, runs e roleplay em rootQueryState',
+  );
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'QueryPanelState raiz de /avaliacoes deve consumir isPending, isError, error, onRetry e retryDisabled de rootQueryState',
+  );
+  assert.equal(
+    avalSrc.includes('isPending={overview.isPending}'),
+    false,
+    'QueryPanelState raiz de /avaliacoes não deve inspecionar apenas overview.isPending',
+  );
+  assert.equal(
+    avalSrc.includes('onRetry={() => void overview.refetch()}'),
+    false,
+    'QueryPanelState raiz de /avaliacoes não deve refazer apenas overview.refetch()',
   );
 });
 
@@ -3911,61 +4179,66 @@ test('test_credenciais_2fa_section_distinguishes_loading_error_and_disabled_with
     'enabled nulo sem isPending deve falhar fechado em error, sem fallback silencioso para disabled',
   );
 
-  // 2. Integração no consumidor app/credenciais/page.tsx
+  // 2. Integração no consumidor /credenciais -> AccountSecurityPanel
   const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  const securityPanelSrc = readFileSync(join(root, 'components/account-security-panel.tsx'), 'utf8');
 
-  assert.match(
-    credenciaisSrc,
-    /import\s*\{[\s\S]*?\bresolveTotpSectionState\b[\s\S]*?\}\s*from\s*['"]@\/lib\/client['"]/,
-    'app/credenciais/page.tsx deve importar resolveTotpSectionState de @/lib/client',
+  assert.ok(
+    credenciaisSrc.includes('<AccountSecurityPanel'),
+    'app/credenciais/page.tsx deve montar <AccountSecurityPanel />',
   );
   assert.match(
-    credenciaisSrc,
+    securityPanelSrc,
+    /import\s*\{[\s\S]*?\bresolveTotpSectionState\b[\s\S]*?\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/account-security-panel.tsx deve importar resolveTotpSectionState de @/lib/client',
+  );
+  assert.match(
+    securityPanelSrc,
     /const\s+totpState\s*=\s*resolveTotpSectionState\(\{\s*isPending:\s*totpStatus\.isPending,\s*error:\s*totpStatus\.error,\s*enabled:\s*totpStatus\.data\?\.enabled,?\s*\}\)/,
-    'app/credenciais/page.tsx deve derivar totpState via resolveTotpSectionState({ isPending, error, enabled })',
+    'components/account-security-panel.tsx deve derivar totpState via resolveTotpSectionState({ isPending, error, enabled })',
   );
 
   // Remoção do ternário ambíguo que exibia "2FA inativo" durante loading/error
   assert.equal(
-    credenciaisSrc.includes("totpStatus.data?.enabled ? '2FA ativo' : '2FA inativo'"),
+    securityPanelSrc.includes("totpStatus.data?.enabled ? '2FA ativo' : '2FA inativo'"),
     false,
-    'app/credenciais/page.tsx não deve usar ternário ambíguo totpStatus.data?.enabled ? 2FA ativo : 2FA inativo',
+    'components/account-security-panel.tsx não deve usar ternário ambíguo totpStatus.data?.enabled ? 2FA ativo : 2FA inativo',
   );
   assert.equal(
-    credenciaisSrc.includes('{totpStatus.data?.enabled ? ('),
+    securityPanelSrc.includes('{totpStatus.data?.enabled ? ('),
     false,
-    'app/credenciais/page.tsx não deve alternar o formulário 2FA apenas por totpStatus.data?.enabled',
+    'components/account-security-panel.tsx não deve alternar o formulário 2FA apenas por totpStatus.data?.enabled',
   );
   assert.ok(
-    credenciaisSrc.includes('Verificando 2FA…'),
-    'app/credenciais/page.tsx deve exibir o selo neutro "Verificando 2FA…" durante loading',
+    securityPanelSrc.includes('Verificando 2FA…'),
+    'components/account-security-panel.tsx deve exibir o selo neutro "Verificando 2FA…" durante loading',
   );
   assert.match(
-    credenciaisSrc,
-    /<QueryPanelState[\s\S]*?isPending=\{totpState === 'loading'\}[\s\S]*?isError=\{totpState === 'error'\}[\s\S]*?error=\{totpStatus\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+totpStatus\.refetch\(\)\}[\s\S]*?retryDisabled=\{totpStatus\.isFetching\}/,
-    'app/credenciais/page.tsx deve renderizar QueryPanelState com retry inline para totpStatus',
+    securityPanelSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{totpStatus\.isPending\}[\s\S]*?isError=\{Boolean\(totpStatus\.error\)\s*\|\|\s*!totpStatus\.data\}[\s\S]*?error=\{totpStatus\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+totpStatus\.refetch\(\)\}[\s\S]*?retryDisabled=\{totpStatus\.isFetching\}/,
+    'components/account-security-panel.tsx deve renderizar QueryPanelState com retry inline para totpStatus',
   );
 
   // Migração de securityAlerts para QueryPanelState com onRetry e retryDisabled
   assert.equal(
-    credenciaisSrc.includes('<Notice error>{securityAlerts.error.message}</Notice>'),
+    securityPanelSrc.includes('<Notice error>{securityAlerts.error.message}</Notice>'),
     false,
-    'app/credenciais/page.tsx não deve renderizar <Notice error>{securityAlerts.error.message}</Notice> manual sem retry',
+    'components/account-security-panel.tsx não deve renderizar <Notice error>{securityAlerts.error.message}</Notice> manual sem retry',
   );
   assert.match(
-    credenciaisSrc,
+    securityPanelSrc,
     /<QueryPanelState[\s\S]*?isPending=\{securityAlerts\.isPending\}[\s\S]*?isError=\{Boolean\(securityAlerts\.error\)\}[\s\S]*?error=\{securityAlerts\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+securityAlerts\.refetch\(\)\}[\s\S]*?retryDisabled=\{securityAlerts\.isFetching\}/,
-    'app/credenciais/page.tsx deve envolver securityAlerts em QueryPanelState com onRetry e retryDisabled',
+    'components/account-security-panel.tsx deve envolver securityAlerts em QueryPanelState com onRetry e retryDisabled',
   );
 
   // Conexão de onCopyError nos dois CopyButton do setup 2FA para securityError
   assert.match(
-    credenciaisSrc,
+    securityPanelSrc,
     /<CopyButton[\s\S]*?value=\{totpSetup\.secret\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
     'CopyButton do segredo Base32 deve conectar onCopyError ao estado setSecurityError',
   );
   assert.match(
-    credenciaisSrc,
+    securityPanelSrc,
     /<CopyButton[\s\S]*?value=\{totpSetup\.otpauthUri\}[\s\S]*?onCopyError=\{\(\)\s*=>[\s\S]*?setSecurityError\(/,
     'CopyButton da URI otpauth:// deve conectar onCopyError ao estado setSecurityError',
   );
@@ -4095,3 +4368,53 @@ test('test_login_form_recovers_from_turnstile_script_error_and_resets_totp_on_em
     'input de e-mail deve possuir onChange que reseta totpRequired e totpCode via resolveTotpStateOnEmailChange',
   );
 });
+
+test('test_login_form_offers_reload_action_on_turnstile_error_and_resets_totp', () => {
+  const loginFormSrc = readFileSync(join(root, 'app/login/login-form.tsx'), 'utf8');
+
+  // 1. Falha ao carregar script Turnstile marca turnstileScriptError=true e mantém submit fail-closed
+  assert.match(
+    loginFormSrc,
+    /onError=\{\(\)\s*=>\s*\{[\s\S]*?setTurnstileToken\(''\)[\s\S]*?setTurnstileScriptError\(true\)/,
+    'app/login/login-form.tsx deve marcar turnstileScriptError=true e limpar turnstileToken em onError do Script Turnstile',
+  );
+  assert.match(
+    loginFormSrc,
+    /disabled=\{busy \|\| turnstileMisconfigured \|\| turnstileScriptError \|\| \(turnstileEnabled && !turnstileToken\)\}/,
+    'app/login/login-form.tsx deve manter o botão de envio bloqueado (fail-closed) quando turnstileScriptError for true',
+  );
+
+  // 2. Dentro do bloco .turnstile-block, turnstileScriptError renderiza <Notice error> com botão inline Recarregar página
+  const turnstileBlockMatch = loginFormSrc.match(
+    /<div className="turnstile-block"[^>]*>([\s\S]*?)<\/div>\s*\)\s*:\s*null\}/,
+  );
+  assert.ok(
+    turnstileBlockMatch,
+    'app/login/login-form.tsx deve conter o bloco .turnstile-block condicional a turnstileEnabled',
+  );
+  const turnstileBlock = turnstileBlockMatch[1];
+  assert.match(
+    turnstileBlock,
+    /turnstileScriptError\s*\?\s*\(\s*<Notice error>[\s\S]*?<button\b[^>]*type="button"[^>]*onClick=\{\(\)\s*=>\s*window\.location\.reload\(\)\}[^>]*>\s*Recarregar página\s*<\/button>[\s\S]*?<\/Notice>\s*\)/,
+    'bloco .turnstile-block deve renderizar <Notice error> com botão type="button" "Recarregar página" chamando window.location.reload() quando turnstileScriptError for true',
+  );
+  assert.match(
+    turnstileBlock,
+    /<div\s+ref=\{turnstileContainerRef\}[\s\S]*?className="turnstile-widget"[\s\S]*?role="group"[\s\S]*?aria-label="Verificação de segurança Turnstile"/,
+    'bloco .turnstile-block deve preservar o contêiner .turnstile-widget acessível quando não houver erro de script ou configuração',
+  );
+
+  // 3. Editar o campo email deve resetar totpRequired e totpCode para evitar estado 2FA obsoleto de outra conta
+  const emailInputMatch = loginFormSrc.match(/<input\b[^>]*name="email"[\s\S]*?\/>/);
+  assert.ok(
+    emailInputMatch,
+    'app/login/login-form.tsx deve declarar <input name="email" ... />',
+  );
+  const emailInputTag = emailInputMatch[0];
+  assert.match(
+    emailInputTag,
+    /onChange=\{[\s\S]*?resolveTotpStateOnEmailChange\([\s\S]*?setTotpRequired\(nextTotp\.totpRequired\)[\s\S]*?setTotpCode\(nextTotp\.totpCode\)/,
+    'input de e-mail em app/login/login-form.tsx deve resetar totpRequired e totpCode via resolveTotpStateOnEmailChange em onChange',
+  );
+});
+

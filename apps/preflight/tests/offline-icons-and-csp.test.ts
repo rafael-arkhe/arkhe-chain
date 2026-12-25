@@ -175,7 +175,7 @@ test('security-headers.ts emite Content-Security-Policy-Report-Only com Trusted 
   const directives = parseCspDirectives(reportOnly);
   assert.deepEqual(directives.get('require-trusted-types-for'), ["'script'"]);
   const trustedTypes = directives.get('trusted-types') ?? [];
-  assert.deepEqual(trustedTypes, ['angular', 'angular#bundler', 'arkhe-worker']);
+  assert.deepEqual(trustedTypes, ['angular', 'angular#bundler', 'arkhe-worker', 'angular#components']);
   assert.ok(
     !trustedTypes.includes("'allow-duplicates'") && !trustedTypes.includes('allow-duplicates'),
     'trusted-types não pode conter allow-duplicates',
@@ -198,6 +198,30 @@ test('security-headers.ts emite Content-Security-Policy-Report-Only com Trusted 
     headers.get('reporting-endpoints'),
     'csp-endpoint="/api/csp-report"',
     'Cabeçalho Reporting-Endpoints obrigatório apontando para /api/csp-report',
+  );
+
+  // Contrato de promoção determinística para Enforce via buildRequestCsp
+  const {buildRequestCsp} = await import('../src/security-headers.ts');
+  const sampleNonce = '0123456789abcdef0123456789abcdef';
+  const enforcedCsp = buildRequestCsp(sampleNonce, {enforceTrustedTypes: true});
+  const enforcedDirectives = parseCspDirectives(enforcedCsp);
+  assert.deepEqual(enforcedDirectives.get('require-trusted-types-for'), ["'script'"]);
+  assert.deepEqual(enforcedDirectives.get('trusted-types'), [
+    'angular',
+    'angular#bundler',
+    'arkhe-worker',
+    'angular#components',
+  ]);
+  assert.deepEqual(enforcedDirectives.get('report-uri'), ['/api/csp-report']);
+  assert.deepEqual(enforcedDirectives.get('report-to'), ['csp-endpoint']);
+
+  // Contrato de sonda E2E Chromium e integração com XSS-Gate em package.json
+  const pkg = JSON.parse(readFileSync(join(appRoot, 'package.json'), 'utf-8'));
+  assert.equal(pkg.scripts?.['test:e2e:tt'], 'node --test e2e/trusted-types.spec.mjs');
+  assert.match(String(pkg.scripts?.['xss:gate'] ?? ''), /--app-scope preflight/);
+  assert.ok(
+    statSync(join(appRoot, 'e2e', 'trusted-types.spec.mjs')).isFile(),
+    'e2e/trusted-types.spec.mjs obrigatório em apps/preflight',
   );
 });
 
@@ -646,4 +670,104 @@ test('bypassSecurityTrustHtml is restricted to static literal SVGs in preflight-
       );
     }
   }
+});
+
+test('security-headers.ts suporta ARKHE_TRUSTED_TYPES_PHASE=enforce mantendo report-only como padrão seguro', async () => {
+  const {buildRequestCsp, resolveTrustedTypesPhase, securityHeadersMiddleware} = await import(
+    '../src/security-headers.ts'
+  );
+  const {buildOfflineCsp, evaluateTrustedTypesPromotion3Sources} = await import(
+    '@arkhe/offline-web-policy'
+  );
+
+  assert.equal(resolveTrustedTypesPhase({}), 'report-only');
+  assert.equal(resolveTrustedTypesPhase({ARKHE_TRUSTED_TYPES_PHASE: 'report-only'}), 'report-only');
+  assert.equal(resolveTrustedTypesPhase({ARKHE_TRUSTED_TYPES_PHASE: 'invalid'}), 'report-only');
+  assert.equal(resolveTrustedTypesPhase({ARKHE_TRUSTED_TYPES_PHASE: 'enforce'}), 'enforce');
+
+  const sampleNonce = '0123456789abcdef0123456789abcdef';
+  const enforcedCsp = buildRequestCsp(sampleNonce, {enforceTrustedTypes: true});
+  const directives = parseCspDirectives(enforcedCsp);
+  assert.deepEqual(directives.get('require-trusted-types-for'), ["'script'"]);
+  assert.deepEqual(directives.get('trusted-types'), [
+    'angular',
+    'angular#bundler',
+    'arkhe-worker',
+    'angular#components',
+  ]);
+
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        scriptNonce: sampleNonce,
+        enforceTrustedTypes: true,
+        trustedTypesPolicies: ['angular', "'allow-duplicates'"],
+      }),
+    /proibido/i,
+  );
+  assert.throws(
+    () =>
+      buildOfflineCsp({
+        scriptNonce: sampleNonce,
+        enforceTrustedTypes: true,
+        trustedTypesPolicies: ['angular', "'trusted-types-eval'"],
+      }),
+    /proibido/i,
+  );
+
+  const prevPhase = process.env['ARKHE_TRUSTED_TYPES_PHASE'];
+  try {
+    process.env['ARKHE_TRUSTED_TYPES_PHASE'] = 'enforce';
+    const headers = new Map<string, string>();
+    securityHeadersMiddleware(
+      {} as never,
+      {
+        locals: {},
+        setHeader(name: string, value: string) {
+          headers.set(name.toLowerCase(), value);
+        },
+      } as never,
+      () => undefined,
+    );
+    const enforceHeader = headers.get('content-security-policy') ?? '';
+    const enforceDirectives = parseCspDirectives(enforceHeader);
+    assert.deepEqual(enforceDirectives.get('require-trusted-types-for'), ["'script'"]);
+    assert.deepEqual(enforceDirectives.get('trusted-types'), [
+      'angular',
+      'angular#bundler',
+      'arkhe-worker',
+      'angular#components',
+    ]);
+    assert.equal(headers.has('content-security-policy-report-only'), false);
+  } finally {
+    if (prevPhase === undefined) {
+      delete process.env['ARKHE_TRUSTED_TYPES_PHASE'];
+    } else {
+      process.env['ARKHE_TRUSTED_TYPES_PHASE'] = prevPhase;
+    }
+  }
+
+  // Avaliação 3-fontes fail-closed para preflight
+  const rejected = evaluateTrustedTypesPromotion3Sources({
+    appScope: 'preflight',
+    staticScan: {
+      schema: 'preflight/trusted-types-static-scan/v1',
+      app_scope: 'preflight',
+      passed: true,
+      direct_worker_violations: 0,
+      unsafe_sink_violations: 0,
+      forbidden_policy_tokens: 0,
+    },
+    e2ePlaywright: null,
+    cspReport7d: {
+      schema: 'preflight/trusted-types-telemetry-7d/v1',
+      app_scope: 'preflight',
+      window_days: 7,
+      violations_legitimate: 0,
+      sources_independent: ['csp_report_sqlite'],
+      eligible_for_enforce: true,
+    },
+  });
+  assert.equal(rejected.decision.eligible_for_enforce, false);
+  assert.ok(rejected.decision.blocking_reasons.includes('e2e_playwright:missing'));
 });

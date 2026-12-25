@@ -702,3 +702,75 @@ export async function copyTextToClipboard(
   }
 }
 
+export type AggregatableQueryLike = {
+  isPending: boolean;
+  isFetching: boolean;
+  isError?: boolean;
+  error: unknown;
+  refetch: () => unknown;
+};
+
+export type AggregatedQueryPanelState = {
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  retryDisabled: boolean;
+  onRetry: () => void;
+};
+
+function isQueryInError(query: AggregatableQueryLike): boolean {
+  return Boolean(query.error) || query.isError === true;
+}
+
+function extractQueryErrorMessage(cause: unknown): string | null {
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return null;
+}
+
+export function aggregateQueryPanelStates(
+  queries: ReadonlyArray<AggregatableQueryLike>,
+): AggregatedQueryPanelState {
+  const failedQueries = queries.filter(isQueryInError);
+  const isError = failedQueries.length > 0;
+  const isPending = !isError && queries.some(query => query.isPending);
+
+  let error: unknown = null;
+  if (isError) {
+    const distinctMessages: string[] = [];
+    for (const query of failedQueries) {
+      const message = extractQueryErrorMessage(query.error);
+      if (message && !distinctMessages.includes(message)) {
+        distinctMessages.push(message);
+      }
+    }
+    if (distinctMessages.length > 1) {
+      error = new Error(distinctMessages.join(' · '));
+    } else {
+      error = failedQueries.find(query => query.error != null)?.error ?? null;
+    }
+  }
+
+  const retryDisabled = isError
+    ? failedQueries.some(query => query.isFetching)
+    : queries.some(query => query.isFetching);
+
+  const onRetry = () => {
+    for (const query of failedQueries) {
+      void Promise.resolve(query.refetch()).catch(() => undefined);
+    }
+  };
+
+  return {
+    isPending,
+    isError,
+    error,
+    retryDisabled,
+    onRetry,
+  };
+}
+

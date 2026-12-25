@@ -1,6 +1,28 @@
 export type CspTarget = "http" | "meta";
 
-export interface CspOptions {
+export interface TrustedTypesEnforcementOptions {
+  /**
+   * Emite `require-trusted-types-for 'script'` e `trusted-types <políticas>` diretamente
+   * no cabeçalho `Content-Security-Policy` (Enforce). Proíbe `'allow-duplicates'`,
+   * `'trusted-types-eval'`, `*` e `'none'`. Padrão: false.
+   */
+  readonly enforceTrustedTypes?: boolean;
+  /**
+   * Lista explícita de políticas Trusted Types nomeadas permitidas quando
+   * `enforceTrustedTypes` é `true`. Padrão: `DEFAULT_TRUSTED_TYPES_POLICIES`.
+   */
+  readonly trustedTypesPolicies?: readonly string[];
+  /** Habilita `require-trusted-types-for 'script'` e `trusted-types <políticas>` no cabeçalho Enforce (alias estruturado). */
+  readonly enforce?: boolean;
+  /** Lista explícita de nomes de políticas Trusted Types permitidas (alias estruturado). */
+  readonly policies?: readonly string[];
+  /** URI opcional para envio de relatórios de violação (`report-uri`). */
+  readonly reportUri?: string;
+  /** Nome opcional do grupo de relatório (`report-to`). */
+  readonly reportTo?: string;
+}
+
+export interface CspOptions extends TrustedTypesEnforcementOptions {
   /** Permite 'wasm-unsafe-eval' em script-src para execução WASM local (ex.: blake3-wasm-rs). Padrão: false. */
   readonly allowWasm?: boolean;
   /** Nonce criptográfico hexadecimal de 32 caracteres por requisição adicionado como 'nonce-<hex>' em script-src. */
@@ -21,6 +43,8 @@ export interface CspOptions {
   readonly workerSrc?: readonly string[];
   /** Destino da política: 'http' inclui frame-ancestors 'none'; 'meta' omite frame-ancestors. Padrão: 'http'. */
   readonly target?: CspTarget;
+  /** Opções de promoção determinística de Trusted Types em modo Enforce no cabeçalho Content-Security-Policy. */
+  readonly trustedTypes?: TrustedTypesEnforcementOptions;
 }
 
 export interface VercelHeaderItem {
@@ -101,6 +125,11 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     mediaSrc = ["blob:"],
     workerSrc = ["blob:"],
     target = "http",
+    trustedTypes,
+    enforceTrustedTypes = false,
+    trustedTypesPolicies,
+    reportUri,
+    reportTo,
   } = options;
 
   const scriptTokens = ["'self'"];
@@ -153,6 +182,36 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
     "object-src 'none'",
     "form-action 'self'",
   );
+
+  const shouldEnforceTrustedTypes =
+    enforceTrustedTypes === true ||
+    trustedTypes?.enforce === true ||
+    trustedTypes?.enforceTrustedTypes === true;
+
+  if (shouldEnforceTrustedTypes) {
+    if (target === "meta") {
+      throw new Error(
+        "FAIL_CLOSED: Trusted Types em modo Enforce exige cabeçalho HTTP Content-Security-Policy (target: 'http').",
+      );
+    }
+    const effectivePolicies =
+      trustedTypes?.policies ??
+      trustedTypes?.trustedTypesPolicies ??
+      trustedTypesPolicies ??
+      DEFAULT_TRUSTED_TYPES_POLICIES;
+    const effectiveReportUri = trustedTypes?.reportUri ?? reportUri;
+    const effectiveReportTo = trustedTypes?.reportTo ?? reportTo;
+    directives.push(
+      ...buildTrustedTypesDirectives(
+        {
+          policies: effectivePolicies,
+          reportUri: effectiveReportUri,
+          reportTo: effectiveReportTo,
+        },
+        "buildOfflineCsp",
+      ),
+    );
+  }
 
   return directives.join("; ");
 }
@@ -218,6 +277,8 @@ const FORBIDDEN_TRUSTED_TYPES_TOKENS = new Set([
   "'allow-duplicates'",
   "trusted-types-eval",
   "'trusted-types-eval'",
+  "default",
+  "'default'",
   "*",
   "'none'",
   "none",
@@ -367,13 +428,10 @@ export function buildReportingEndpointsHeader(
   return `${validGroup}="${validUri}"`;
 }
 
-/**
- * Gera o valor de cabeçalho `Content-Security-Policy-Report-Only` para Trusted Types.
- * Proíbe explicitamente `'allow-duplicates'`, `'trusted-types-eval'` e curingas (`*`).
- */
-export function buildTrustedTypesReportOnlyCsp(
-  options: TrustedTypesReportOnlyOptions = {},
-): string {
+function buildTrustedTypesDirectives(
+  options: TrustedTypesReportOnlyOptions,
+  callerName: string,
+): string[] {
   const {
     policies = DEFAULT_TRUSTED_TYPES_POLICIES,
     reportUri,
@@ -396,22 +454,29 @@ export function buildTrustedTypesReportOnlyCsp(
   ];
 
   if (reportUri !== undefined) {
-    const validUri = assertValidReportUri(
-      reportUri,
-      "buildTrustedTypesReportOnlyCsp",
-    );
+    const validUri = assertValidReportUri(reportUri, callerName);
     directives.push(`report-uri ${validUri}`);
   }
 
   if (reportTo !== undefined) {
-    const validGroup = assertValidReportToGroup(
-      reportTo,
-      "buildTrustedTypesReportOnlyCsp",
-    );
+    const validGroup = assertValidReportToGroup(reportTo, callerName);
     directives.push(`report-to ${validGroup}`);
   }
 
-  return directives.join("; ");
+  return directives;
+}
+
+/**
+ * Gera o valor de cabeçalho `Content-Security-Policy-Report-Only` para Trusted Types.
+ * Proíbe explicitamente `'allow-duplicates'`, `'trusted-types-eval'`, `'default'` e curingas (`*`).
+ */
+export function buildTrustedTypesReportOnlyCsp(
+  options: TrustedTypesReportOnlyOptions = {},
+): string {
+  return buildTrustedTypesDirectives(
+    options,
+    "buildTrustedTypesReportOnlyCsp",
+  ).join("; ");
 }
 
 /**

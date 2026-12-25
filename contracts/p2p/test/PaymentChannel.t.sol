@@ -5,6 +5,11 @@ import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
 import {PaymentChannel} from "../PaymentChannel.sol";
 import {ZkTestHelper} from "./ZkTestHelper.sol";
 
+interface VmChannelExt {
+    function chainId(uint256 newChainId) external;
+    function etch(address target, bytes calldata newRuntimeBytecode) external;
+}
+
 contract PaymentChannelTest is ZkTestHelper {
     ArkheZkVerifier internal verifier;
     PaymentChannel internal channelContract;
@@ -135,25 +140,28 @@ contract PaymentChannelTest is ZkTestHelper {
     }
 
     function testCrossLanguageChannelIdParityWithRustSdk() public {
-        // Vetor dourado compartilhado com `arkhe_hyperspace_sdk::payment::compute_evm_channel_id`
-        bytes32 rustSdkChannelIdVector = 0x9b222a1d17166a0a1a20df2f51e8fdce95e8bf8979be2ed06e6b01bdc6088f0f;
-        bytes32 vectorPubkeyHash = 0x1111111111111111111111111111111111111111111111111111111111111111;
+        // Vetor determinístico compartilhado com
+        // `arkhe_hyperspace_sdk::payment::tests::test_channel_id_matches_payment_channel_sol_and_rejects_unknown_fields`.
+        uint256 expectedChainId = 31337;
+        address verifyingContract = address(0x5000);
+        bytes32 expectedPubkeyHash = 0x55a8a6589ee7ac606fd26724f10c0f1f5f3d6b1d119c56f0a54a40f287713fe0;
+        bytes32 expectedChannelId = 0x1b935520266a8053b4e08fc7502d71b1183732d0edde17d5465c9a4e4e7ce564;
 
-        bytes32 solVector = keccak256(
-            abi.encode(uint256(31337), address(0x5000), address(0xA11CE), address(0xB0B), vectorPubkeyHash, uint256(1))
-        );
-        require(solVector == rustSdkChannelIdVector, "cross-language channelId parity mismatch");
+        bytes32 directAbiHash =
+            keccak256(abi.encode(expectedChainId, verifyingContract, sender, worker, expectedPubkeyHash, uint256(1)));
+        require(directAbiHash == expectedChannelId, "ABI channelId diverged from Rust SDK vector");
 
         // Layout legado de 160 bytes não deve coincidir com o vetor canônico de 192 bytes
-        bytes32 legacyVector =
-            keccak256(abi.encode(address(0x5000), uint256(31337), address(0xA11CE), address(0xB0B), uint256(1)));
-        require(legacyVector != rustSdkChannelIdVector, "legacy 160-byte layout must not match");
+        bytes32 legacyVector = keccak256(abi.encode(verifyingContract, expectedChainId, sender, worker, uint256(1)));
+        require(legacyVector != expectedChannelId, "legacy 160-byte layout must not match");
 
-        // Confirma que `openChannel` aplica o mesmo layout canônico de 192 bytes em cadeia
+        VmChannelExt vmExt = VmChannelExt(address(vm));
+        vmExt.chainId(expectedChainId);
+        vmExt.etch(verifyingContract, address(channelContract).code);
+
         vm.prank(sender);
-        bytes32 openedChannelId = channelContract.openChannel{value: 1 ether}(worker, vectorPubkeyHash);
-        bytes32 expectedOpenedId =
-            keccak256(abi.encode(block.chainid, address(channelContract), sender, worker, vectorPubkeyHash, uint256(1)));
-        require(openedChannelId == expectedOpenedId, "openChannel must match 192-byte ABI layout");
+        bytes32 onChainChannelId =
+            PaymentChannel(verifyingContract).openChannel{value: 1 ether}(worker, expectedPubkeyHash);
+        require(onChainChannelId == expectedChannelId, "openChannel channelId diverged from Rust SDK vector");
     }
 }

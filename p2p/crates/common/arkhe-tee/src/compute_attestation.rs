@@ -104,6 +104,15 @@ pub enum ComputeAttestationError {
         actual: String,
     },
 
+    /// O `model_digest` do recibo MTACE diverge do modelo atestado ou esperado em runtime.
+    #[error("FAIL_CLOSED: divergência entre model_digest do recibo MTACE ({actual}) e modelo atestado ({expected})")]
+    ModelDigestMismatch {
+        /// Digest esperado pelo `ModelAttestation` ou por `ModelAttestationPolicy.expected_model_digest`.
+        expected: String,
+        /// Digest encontrado no recibo MTACE.
+        actual: String,
+    },
+
     /// O compute declarado de treinamento é zero (`COMP-G2`).
     #[error("FAIL_CLOSED: declared_training_flops igual a zero em proof-of-training (COMP-G2)")]
     ZeroDeclaredTrainingFlops,
@@ -528,6 +537,25 @@ impl ComputeMeteringReceipt {
 
         Ok(())
     }
+
+    /// Verifica em modo fail-closed se `self.model_digest` coincide com o `expected_model_digest`
+    /// do modelo atestado em runtime (`ModelAttestation.base_model_sha256` ou
+    /// `ModelAttestationPolicy.expected_model_digest`).
+    pub fn verify_model_digest_binding(
+        &self,
+        expected_model_digest: Digest32,
+    ) -> Result<(), ComputeAttestationError> {
+        if expected_model_digest.is_zero() {
+            return Err(ComputeAttestationError::ZeroModelDigest);
+        }
+        if self.model_digest != expected_model_digest {
+            return Err(ComputeAttestationError::ModelDigestMismatch {
+                expected: expected_model_digest.to_hex(),
+                actual: self.model_digest.to_hex(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Política fail-closed de verificação de recibos MTACE e promoção de modelos.
@@ -840,6 +868,28 @@ mod tests {
                 observed: 1_000_000_000_000,
                 ceiling: 500_000_000_000
             })
+        ));
+    }
+
+    #[test]
+    fn rejects_model_digest_binding_mismatch_and_zero_expected_digest() {
+        let receipt = sample_receipt();
+        receipt
+            .verify_model_digest_binding(receipt.model_digest)
+            .expect("digest idêntico deve passar");
+
+        let other_model = sample_digest(0x99);
+        assert!(matches!(
+            receipt.verify_model_digest_binding(other_model),
+            Err(ComputeAttestationError::ModelDigestMismatch {
+                ref expected,
+                ref actual,
+            }) if expected == &other_model.to_hex() && actual == &receipt.model_digest.to_hex()
+        ));
+
+        assert!(matches!(
+            receipt.verify_model_digest_binding(Digest32::ZERO),
+            Err(ComputeAttestationError::ZeroModelDigest)
         ));
     }
 }

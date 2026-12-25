@@ -2808,24 +2808,53 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     ]
 
 
-def test_load_execution_receipts_file_rejects_non_finite_json_constants(tmp_path: Path) -> None:
-    """Consumidor F0.1: `load_execution_receipts_file` rejeita `NaN`, `Infinity` e `-Infinity` em modo fail-closed."""
+def test_load_execution_receipts_file_rejects_non_finite_json_constants(
+    tmp_path: Path,
+) -> None:
+    """Consumidor F0.1 fail-closed: rejeita NaN/Infinity/-Infinity em load_execution_receipts_file()."""
+    import json
+
     from arkhe_runtime.patchwork_audit import (
         PatchworkAuditError,
+        build_default_execution_receipts,
         load_execution_receipts_file,
     )
 
-    for bad_constant in ("NaN", "Infinity", "-Infinity"):
-        bad_file = tmp_path / f"receipts_{bad_constant}.json"
-        bad_file.write_text(
-            f'[{{"suite_command": "pytest -q", "git_commit": "47293bdd1", '
-            f'"passed_tests": ["t1"], "failed_tests": [], '
-            f'"receipt_digest": "{("a" * 64)}", "extra_metric": {bad_constant}}}]',
+    default_receipts = build_default_execution_receipts()
+    assert len(default_receipts) >= 8
+    valid_receipt_dict = default_receipts[0].to_dict()
+    valid_receipt_json = json.dumps(valid_receipt_dict, sort_keys=True)
+
+    # 1. Controle positivo: arquivo JSON finito válido é carregado integralmente.
+    valid_path = tmp_path / "valid_receipts.json"
+    valid_path.write_text(f'{{"receipts": [{valid_receipt_json}]}}', encoding="utf-8")
+    loaded = load_execution_receipts_file(valid_path)
+    assert loaded == (default_receipts[0],)
+
+    # 2. Controles negativos F0.1: NaN, Infinity e -Infinity devem falhar fechado no parser JSON
+    # tanto em chave irmã do objeto wrapper quanto dentro de um campo de recibo.
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        wrapper_path = tmp_path / f"receipts_wrapper_non_finite_{idx}.json"
+        wrapper_path.write_text(
+            f'{{"receipts": [{valid_receipt_json}], "extra": {token}}}',
             encoding="utf-8",
         )
-        with pytest.raises(PatchworkAuditError) as exc_info:
-            load_execution_receipts_file(bad_file)
-        assert exc_info.value.reason == "invalid_patchwork_manifest_payload"
+        with pytest.raises(PatchworkAuditError) as exc_wrapper:
+            load_execution_receipts_file(wrapper_path)
+        assert exc_wrapper.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_wrapper.value)
+
+        field_path = tmp_path / f"receipts_field_non_finite_{idx}.json"
+        field_payload = valid_receipt_json.replace(
+            '"multi_seed": true',
+            f'"multi_seed": {token}',
+        )
+        assert token in field_payload
+        field_path.write_text(f"[{field_payload}]", encoding="utf-8")
+        with pytest.raises(PatchworkAuditError) as exc_field:
+            load_execution_receipts_file(field_path)
+        assert exc_field.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_field.value)
 
 
 def test_patchwork_audit_dim_e_level3_requires_valid_e1_e3_e4_receipts() -> None:
