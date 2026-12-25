@@ -2065,7 +2065,6 @@ async fn test_unauthenticated_malformed_request_returns_401_before_json_parse() 
 
     let store_path = temp_store_path("unauth_401_before_parse").with_extension("sqlite");
     let _ = std::fs::remove_file(&store_path);
-
     let policy =
         RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
     let service = Arc::new(
@@ -2107,21 +2106,23 @@ async fn test_unauthenticated_malformed_request_returns_401_before_json_parse() 
     ];
 
     for (path, oversized_len) in protected_routes {
-        // 1. JSON malformado sem Bearer e com Bearer inválido -> sempre 401 (nunca 400/422).
+        // 1. JSON malformado e chaves duplicadas sem Bearer ou com Bearer inválido -> sempre 401 (nunca 400/422).
         for auth in [None, Some("wrong-token")] {
-            let (status, body) = send_raw_http_post_with_content_type(
-                addr,
-                path,
-                auth,
-                Some("application/json"),
-                "{\"broken\":",
-            )
-            .await;
-            assert_eq!(
-                status,
-                StatusCode::UNAUTHORIZED.as_u16(),
-                "rota {path} com JSON malformado e auth={auth:?} deve retornar 401 antes do parsing: {body}"
-            );
+            for malformed_body in ["{\"broken\":", r#"{"a":1,"a":2"#] {
+                let (status, body) = send_raw_http_post_with_content_type(
+                    addr,
+                    path,
+                    auth,
+                    Some("application/json"),
+                    malformed_body,
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    "rota {path} com JSON malformado e auth={auth:?} deve retornar 401 antes do parsing: {body}"
+                );
+            }
         }
 
         // 2. Content-Type inválido ou ausente sem Bearer -> 401 (nunca 415).
@@ -2238,7 +2239,7 @@ async fn test_authenticated_duplicate_json_keys_rejected_fail_closed() {
             "chave duplicada `proposer_id` em {path} deve retornar 400 Bad Request: {body}"
         );
         assert!(
-            body.contains("duplicada"),
+            body.contains("duplicada") && body.contains("proposer_id"),
             "mensagem de erro em {path} deve explicitar chave duplicada: {body}"
         );
     }
@@ -2256,6 +2257,33 @@ async fn test_authenticated_duplicate_json_keys_rejected_fail_closed() {
         status,
         StatusCode::BAD_REQUEST.as_u16(),
         "chave duplicada aninhada em IngestRsiRequest deve retornar 400 Bad Request: {body}"
+    );
+    assert!(
+        body.contains("duplicada") && body.contains("winding_index"),
+        "mensagem de erro deve indicar chave duplicada aninhada: {body}"
+    );
+
+    // 2b. Chave duplicada disfarçada com escape Unicode (`\u0070` == 'p') em /v2/rsi/ingest -> 400.
+    let dup_unicode_ingest_json = valid_ingest_json.replacen(
+        "\"proposer_id\":\"trainer-valid\"",
+        "\"proposer_id\":\"trainer-valid\",\"\\u0070roposer_id\":\"unicode-spoof\"",
+        1,
+    );
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/rsi/ingest",
+        Some(token),
+        &dup_unicode_ingest_json,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST.as_u16(),
+        "chave duplicada via escape Unicode em IngestRsiRequest deve retornar 400 Bad Request: {body}"
+    );
+    assert!(
+        body.contains("duplicada") && body.contains("proposer_id"),
+        "mensagem de erro deve indicar chave duplicada normalizada: {body}"
     );
 
     // 3. SlhDsaContingencyRequest com chave duplicada (`rotation_epoch` repetido e escape Unicode) -> 400 Bad Request.

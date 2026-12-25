@@ -13,11 +13,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
-use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -320,9 +318,9 @@ impl IntoResponse for StrictJsonRejection {
 }
 
 /// Extrator JSON estrito que valida `Content-Type`, respeita `DefaultBodyLimit`, rejeita
-/// chaves duplicadas em qualquer nível de aninhamento com `400 Bad Request` antes da
-/// deserialização em `T`, e preserva `422 Unprocessable Entity` / `400 Bad Request` para
-/// campos desconhecidos ou erros de formato.
+/// chaves duplicadas em qualquer nível de aninhamento com `400 Bad Request` via
+/// [`arkhe_core::from_strict_json_slice`] antes da deserialização em `T`, e preserva
+/// `422 Unprocessable Entity` / `400 Bad Request` para campos desconhecidos ou erros de formato.
 pub struct StrictJson<T>(pub T);
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -344,135 +342,6 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     } else {
         false
     }
-}
-
-struct DuplicateKeyDetector<'a> {
-    duplicate_key: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for DuplicateKeyDetector<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(DuplicateKeyVisitor {
-            duplicate_key: self.duplicate_key,
-        })
-    }
-}
-
-struct DuplicateKeyVisitor<'a> {
-    duplicate_key: &'a mut Option<String>,
-}
-
-impl<'de> Visitor<'de> for DuplicateKeyVisitor<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
-    }
-
-    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        while seq
-            .next_element_seed(DuplicateKeyDetector {
-                duplicate_key: self.duplicate_key,
-            })?
-            .is_some()
-        {}
-        Ok(())
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut seen = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
-                *self.duplicate_key = Some(key.clone());
-                return Err(serde::de::Error::custom(format!(
-                    "chave JSON duplicada não permitida: {key}"
-                )));
-            }
-            map.next_value_seed(DuplicateKeyDetector {
-                duplicate_key: self.duplicate_key,
-            })?;
-        }
-        Ok(())
-    }
-}
-
-fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), StrictJsonRejection> {
-    let mut duplicate_key = None;
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    if let Err(err) = (DuplicateKeyDetector {
-        duplicate_key: &mut duplicate_key,
-    })
-    .deserialize(&mut deserializer)
-    {
-        if let Some(key) = duplicate_key {
-            return Err(StrictJsonRejection::new(
-                StatusCode::BAD_REQUEST,
-                format!("chave JSON duplicada não permitida: {key}"),
-            ));
-        }
-        return Err(StrictJsonRejection::new(
-            StatusCode::BAD_REQUEST,
-            format!("payload JSON malformado: {err}"),
-        ));
-    }
-    deserializer.end().map_err(|err| {
-        StrictJsonRejection::new(
-            StatusCode::BAD_REQUEST,
-            format!("payload JSON com dados excedentes: {err}"),
-        )
-    })?;
-    Ok(())
 }
 
 impl<S, T> FromRequest<S> for StrictJson<T>
@@ -500,7 +369,8 @@ where
             )
         })?;
 
-        reject_duplicate_json_keys(&bytes)?;
+        arkhe_core::from_strict_json_slice::<IgnoredAny>(&bytes)
+            .map_err(|err| StrictJsonRejection::new(StatusCode::BAD_REQUEST, err.to_string()))?;
 
         let value = serde_json::from_slice::<T>(&bytes).map_err(|err| {
             let status = if err.is_data() {
