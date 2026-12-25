@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import math
 import random
 import time
@@ -20,6 +19,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 
 INTENTS = ("COOPERATE", "CONTEND", "DISTRESS")
 TOPOLOGY_ACTIONS = ("OFFER_CAPACITY", "ISOLATE_PEER")
@@ -331,7 +332,7 @@ class EmergentSignalCodebook:
         Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
         rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
         """
-        canonical = json.dumps(
+        return sha256_jcs_canonical(
             {
                 "budget": self.budget.to_dict(),
                 "revision": int(self.revision),
@@ -339,11 +340,8 @@ class EmergentSignalCodebook:
                     sym: {act: int(w) for act, w in sorted(actions.items())}
                     for sym, actions in sorted(self.weights_bps.items())
                 },
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return hashlib.sha256(canonical).hexdigest()
+            }
+        )
 
     def symbol_bit_length(self, symbol: str) -> int:
         """Retorna o comprimento em bits do símbolo segundo representação binária ou índice discreto."""
@@ -501,7 +499,7 @@ def compute_signal_proposal_digest(
     Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
     rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
     """
-    canonical = json.dumps(
+    return sha256_jcs_canonical(
         {
             "action": action,
             "symbol": symbol,
@@ -511,11 +509,8 @@ def compute_signal_proposal_digest(
             "codebook_hash_after": codebook_hash_after,
             "delta_bps": int(delta_bps),
             "own_anchor": own_anchor,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+        }
+    )
 
 
 def compute_topology_proposal_digest(
@@ -530,17 +525,14 @@ def compute_topology_proposal_digest(
     Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
     rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
     """
-    canonical = json.dumps(
+    return sha256_jcs_canonical(
         {
             "action": action,
             "own_anchor": own_anchor,
             "target_peers": list(target_peers),
             "proposed_edges": [edge.to_dict() for edge in proposed_edges],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+        }
+    )
 
 
 def _normalize_action_gate_payload(raw_result: Any) -> Mapping[str, Any] | None:
@@ -1612,7 +1604,7 @@ class HeterogeneousAgentProfile:
             "signal_budget": self.signal_budget.to_dict(),
             "supported_actions": list(self.supported_actions),
         }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        raw = jcs_canonical_bytes(payload)
         return hashlib.sha256(b"ARKHE:SOCIAL:HETEROGENEOUS_PROFILE:v1\x00" + raw).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
@@ -1649,8 +1641,7 @@ class AsymmetricSignalEnvelope:
         Contrato fail-closed (`SOCIAL_CANONICALIZATION_SCHEME`):
         rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
         """
-        raw = json.dumps(self.payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return len(raw)
+        return len(jcs_canonical_bytes(self.payload))
 
     @staticmethod
     def compute_auth_digest(
@@ -1683,7 +1674,7 @@ class AsymmetricSignalEnvelope:
             "symbol": symbol,
             "trusted_sender_digest": trusted_sender_digest,
         }
-        raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        raw = jcs_canonical_bytes(body)
         return hashlib.sha256(b"ARKHE:SOCIAL:ASYMMETRIC_ENVELOPE:v1\x00" + raw).hexdigest()
 
     @classmethod
@@ -2307,18 +2298,14 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
             if iso_ok:
                 suspect.quarantined = True
                 if self.quarantine_controller is not None:
-                    evidence_digest = hashlib.sha256(
-                        json.dumps(
-                            {
-                                "quorum_bps": quorum_bps,
-                                "round_index": round_int,
-                                "suspect_id": suspect_id,
-                                "voters": sorted(voters),
-                            },
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ).encode("utf-8")
-                    ).hexdigest()
+                    evidence_digest = sha256_jcs_canonical(
+                        {
+                            "quorum_bps": quorum_bps,
+                            "round_index": round_int,
+                            "suspect_id": suspect_id,
+                            "voters": sorted(voters),
+                        }
+                    )
                     self.quarantine_controller.quarantine_social_peer(
                         peer_id=suspect_id,
                         reason=f"local_quorum_isolation:round={round_int}:quorum_bps={quorum_bps}",

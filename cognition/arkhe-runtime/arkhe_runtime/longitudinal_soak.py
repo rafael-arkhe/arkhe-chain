@@ -43,7 +43,6 @@ from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     generate_evaluator_keypair,
     quantize_e6,
-    sha256_canonical,
     verify_evaluation_receipt,
 )
 from arkhe_runtime.eval_runner import (
@@ -62,6 +61,7 @@ from arkhe_runtime.experiment_contract import (
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
+    sha256_jcs_canonical,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle, CheckpointIntegrityError
 
@@ -354,7 +354,7 @@ class LongitudinalSoakContract:
         tanto no contrato quanto em cada `heldout_suite_digest`.
         """
         self.validate()
-        return sha256_canonical(
+        return sha256_jcs_canonical(
             {
                 "allows_global_agi_claim": False,
                 "contract_id": self.contract_id.strip(),
@@ -362,7 +362,7 @@ class LongitudinalSoakContract:
                     {
                         "domain_id": d.domain_id.strip(),
                         "epoch_index": d.epoch_index,
-                        "heldout_suite_digest": sha256_canonical(d.to_heldout_suite_dict()),
+                        "heldout_suite_digest": sha256_jcs_canonical(d.to_heldout_suite_dict()),
                         "seed": d.seed,
                     }
                     for d in self.domains
@@ -527,7 +527,7 @@ class LongitudinalSoakReport:
         Contrato fail-closed (`LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME`):
         rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
         """
-        return sha256_canonical(self.to_canonical_dict())
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -607,7 +607,7 @@ class SoakManifestState:
         Contrato fail-closed (`LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME`):
         rejeita `NaN`/`Infinity`, surrogates UTF-8 inválidos e colisões de chaves pós-NFC.
         """
-        return sha256_canonical(self.to_payload_dict())
+        return sha256_jcs_canonical(self.to_payload_dict())
 
     def sign(self, private_key_hex: str) -> SoakManifestState:
         """Assina o estado do manifesto com Ed25519 e retorna uma nova instância assinada."""

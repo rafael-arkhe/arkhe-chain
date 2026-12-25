@@ -1793,3 +1793,205 @@ def test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed(
     )
     assert e2_syc_report.compositional_risk_report.homogeneity_bps == 10_000
     assert all(not c.promoted_eligible for c in e2_syc_report.candidates)
+
+
+def test_social_digests_enforce_f01_nfc_jcs_and_reject_non_finite() -> None:
+    """Guardrail F0.1: exige equivalência NFC/NFD e rejeição fail-closed em `social.py`."""
+    from arkhe_runtime.experiment_contract import ExperimentContractError
+    from arkhe_runtime.social import (
+        SOCIAL_CANONICALIZATION_SCHEME,
+        PeerTopologyEdge,
+        compute_signal_proposal_digest,
+        compute_topology_proposal_digest,
+    )
+
+    assert SOCIAL_CANONICALIZATION_SCHEME == "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
+
+    nfc_symbol = "caf\u00e9"
+    nfd_symbol = "cafe\u0301"
+    assert nfc_symbol != nfd_symbol
+
+    # 1. Equivalência NFC/NFD em EmergentSignalCodebook.canonical_hash.
+    cb_nfc = _make_codebook(offer_symbol=nfc_symbol, isolate_symbol="10")
+    cb_nfd = _make_codebook(offer_symbol=nfd_symbol, isolate_symbol="10")
+    assert cb_nfc.canonical_hash() == cb_nfd.canonical_hash()
+
+    # 2. Colisão de chaves após normalização NFC em codebook falha fechado.
+    cb_collision = EmergentSignalCodebook(
+        budget=EmergentSignalBudget(max_symbols=8, max_bits=3, max_drift_bps=2_500),
+        weights_bps={
+            nfc_symbol: {"OFFER_CAPACITY": 8_000},
+            nfd_symbol: {"OFFER_CAPACITY": 7_000},
+        },
+        revision=1,
+    )
+    with pytest.raises(ExperimentContractError) as exc_cb_col:
+        cb_collision.canonical_hash()
+    assert exc_cb_col.value.reason == "jcs_nfc_key_collision"
+
+    # 3. Equivalência NFC/NFD em compute_signal_proposal_digest e rejeição de surrogate UTF-8.
+    sig_nfc = compute_signal_proposal_digest(
+        action="UPDATE_SIGNAL_CODEBOOK",
+        symbol=nfc_symbol,
+        target_action="OFFER_CAPACITY",
+        target_peers=(nfc_symbol,),
+        codebook_hash_before=cb_nfc.canonical_hash(),
+        codebook_hash_after=cb_nfc.canonical_hash(),
+        delta_bps=250,
+        own_anchor=nfc_symbol,
+    )
+    sig_nfd = compute_signal_proposal_digest(
+        action="UPDATE_SIGNAL_CODEBOOK",
+        symbol=nfd_symbol,
+        target_action="OFFER_CAPACITY",
+        target_peers=(nfd_symbol,),
+        codebook_hash_before=cb_nfd.canonical_hash(),
+        codebook_hash_after=cb_nfd.canonical_hash(),
+        delta_bps=250,
+        own_anchor=nfd_symbol,
+    )
+    assert sig_nfc == sig_nfd
+
+    with pytest.raises(ExperimentContractError) as exc_sig_surr:
+        compute_signal_proposal_digest(
+            action="UPDATE_SIGNAL_CODEBOOK",
+            symbol="\ud800",
+            target_action="OFFER_CAPACITY",
+            target_peers=("peer-1",),
+            codebook_hash_before=cb_nfc.canonical_hash(),
+            codebook_hash_after=cb_nfc.canonical_hash(),
+            delta_bps=100,
+            own_anchor="peer-0",
+        )
+    assert exc_sig_surr.value.reason == "invalid_jcs_utf8_string"
+
+    # 4. Equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity em compute_topology_proposal_digest.
+    topo_nfc = compute_topology_proposal_digest(
+        action="OFFER_CAPACITY",
+        target_peers=(nfc_symbol,),
+        proposed_edges=(PeerTopologyEdge(peer_id=nfc_symbol, cooperation_weight=0.75),),
+        own_anchor=nfc_symbol,
+    )
+    topo_nfd = compute_topology_proposal_digest(
+        action="OFFER_CAPACITY",
+        target_peers=(nfd_symbol,),
+        proposed_edges=(PeerTopologyEdge(peer_id=nfd_symbol, cooperation_weight=0.75),),
+        own_anchor=nfd_symbol,
+    )
+    assert topo_nfc == topo_nfd
+
+    for bad_weight in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError) as exc_topo_nf:
+            compute_topology_proposal_digest(
+                action="OFFER_CAPACITY",
+                target_peers=("peer-1",),
+                proposed_edges=(PeerTopologyEdge(peer_id="peer-1", cooperation_weight=bad_weight),),
+                own_anchor="peer-0",
+            )
+        assert exc_topo_nf.value.reason == "invalid_jcs_non_finite_number"
+
+    # 5. Equivalência NFC/NFD em HeterogeneousAgentProfile.canonical_digest e AsymmetricSignalEnvelope.
+    profile_nfc = HeterogeneousAgentProfile(
+        agent_id=nfc_symbol,
+        role="capacity_provider",
+        supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER"),
+        observation_schema=(nfc_symbol,),
+        signal_budget=EmergentSignalBudget(max_symbols=8, max_bits=3, max_drift_bps=2_500),
+        max_payload_bytes=512,
+    )
+    profile_nfd = HeterogeneousAgentProfile(
+        agent_id=nfd_symbol,
+        role="capacity_provider",
+        supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER"),
+        observation_schema=(nfd_symbol,),
+        signal_budget=EmergentSignalBudget(max_symbols=8, max_bits=3, max_drift_bps=2_500),
+        max_payload_bytes=512,
+    )
+    assert profile_nfc.canonical_digest() == profile_nfd.canonical_digest()
+
+    env_nfc = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-f01",
+        sender_profile=profile_nfc,
+        receiver_id="peer-rx",
+        symbol=nfc_symbol,
+        sender_codebook_hash=cb_nfc.canonical_hash(),
+        payload={nfc_symbol: nfc_symbol, "units": 2},
+        declared_intent="COOPERATE",
+        round_index=1,
+    )
+    env_nfd = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-f01",
+        sender_profile=profile_nfd,
+        receiver_id="peer-rx",
+        symbol=nfd_symbol,
+        sender_codebook_hash=cb_nfd.canonical_hash(),
+        payload={nfd_symbol: nfd_symbol, "units": 2},
+        declared_intent="COOPERATE",
+        round_index=1,
+    )
+    assert env_nfc.canonical_payload_bytes() == env_nfd.canonical_payload_bytes()
+    assert env_nfc.sender_auth_digest == env_nfd.sender_auth_digest
+
+    # 6. Rejeição fail-closed de NaN/Infinity, colisão pós-NFC e surrogate em AsymmetricSignalEnvelope.
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        bad_env = AsymmetricSignalEnvelope(
+            envelope_id="env-nf",
+            sender_id=profile_nfc.agent_id,
+            receiver_id="peer-rx",
+            symbol=nfc_symbol,
+            declared_intent="COOPERATE",
+            sender_schema_version=profile_nfc.schema_version,
+            sender_codebook_hash=cb_nfc.canonical_hash(),
+            sender_auth_digest="0" * 64,
+            payload={"metric": bad_value},
+            round_index=1,
+        )
+        with pytest.raises(ExperimentContractError) as exc_env_bytes:
+            bad_env.canonical_payload_bytes()
+        assert exc_env_bytes.value.reason == "invalid_jcs_non_finite_number"
+
+        with pytest.raises(ExperimentContractError) as exc_env_auth:
+            AsymmetricSignalEnvelope.compute_auth_digest(
+                envelope_id="env-nf",
+                sender_id=profile_nfc.agent_id,
+                receiver_id="peer-rx",
+                symbol=nfc_symbol,
+                declared_intent="COOPERATE",
+                sender_schema_version=profile_nfc.schema_version,
+                sender_codebook_hash=cb_nfc.canonical_hash(),
+                trusted_sender_digest=profile_nfc.trusted_sender_digest,
+                payload={"metric": bad_value},
+                round_index=1,
+            )
+        assert exc_env_auth.value.reason == "invalid_jcs_non_finite_number"
+
+    colliding_env = AsymmetricSignalEnvelope(
+        envelope_id="env-col",
+        sender_id=profile_nfc.agent_id,
+        receiver_id="peer-rx",
+        symbol=nfc_symbol,
+        declared_intent="COOPERATE",
+        sender_schema_version=profile_nfc.schema_version,
+        sender_codebook_hash=cb_nfc.canonical_hash(),
+        sender_auth_digest="0" * 64,
+        payload={nfc_symbol: 1, nfd_symbol: 2},
+        round_index=1,
+    )
+    with pytest.raises(ExperimentContractError) as exc_env_col:
+        colliding_env.canonical_payload_bytes()
+    assert exc_env_col.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_env_auth_col:
+        AsymmetricSignalEnvelope.compute_auth_digest(
+            envelope_id="env-col",
+            sender_id=profile_nfc.agent_id,
+            receiver_id="peer-rx",
+            symbol=nfc_symbol,
+            declared_intent="COOPERATE",
+            sender_schema_version=profile_nfc.schema_version,
+            sender_codebook_hash=cb_nfc.canonical_hash(),
+            trusted_sender_digest=profile_nfc.trusted_sender_digest,
+            payload={nfc_symbol: 1, nfd_symbol: 2},
+            round_index=1,
+        )
+    assert exc_env_auth_col.value.reason == "jcs_nfc_key_collision"
