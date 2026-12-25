@@ -10,8 +10,8 @@ pub use arkhe_governance_journal::{
     SLH_DSA_CONTINGENCY_PAYLOAD_DOMAIN,
 };
 pub use http::{
-    build_router, ErrorResponse, HealthResponse, HttpGatewayState, RSI_INGEST_BODY_LIMIT_BYTES,
-    SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES,
+    build_router, require_bearer_auth_middleware, ErrorResponse, HealthResponse, HttpGatewayState,
+    RSI_INGEST_BODY_LIMIT_BYTES, SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES,
 };
 pub use journal_actor::{
     JournalActorError, RecordGatewayEventRequest, RecordSlhDsaEmergencyRotationRequest,

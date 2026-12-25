@@ -23,11 +23,16 @@ pub enum Error {
     InvalidEncoding,
     ForbiddenType,
     DuplicateKey,
+    DuplicateJsonKey(String),
+    InvalidJson(String),
     NotShortestEncoding,
     NonCanonicalMapOrder,
     TrailingBytes,
     Serialization(String),
 }
+
+/// Alias canônico de erro para serialização e desserialização estrita (CBOR e JSON).
+pub type CanonicalError = Error;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -37,6 +42,10 @@ impl fmt::Display for Error {
             Self::InvalidEncoding => write!(f, "invalid canonical CBOR encoding"),
             Self::ForbiddenType => write!(f, "forbidden CBOR type in AKG-CBOR-v1"),
             Self::DuplicateKey => write!(f, "duplicate map key in CBOR map"),
+            Self::DuplicateJsonKey(key) => {
+                write!(f, "chave JSON duplicada rejeitada em modo estrito: {key}")
+            }
+            Self::InvalidJson(msg) => write!(f, "payload JSON inválido: {msg}"),
             Self::NotShortestEncoding => write!(f, "non-shortest CBOR integer/length encoding"),
             Self::NonCanonicalMapOrder => {
                 write!(f, "CBOR map keys violate RFC 8949 §4.2.1 bytewise order")
@@ -401,6 +410,14 @@ pub fn decode(data: &[u8]) -> Result<CborValue, Error> {
 
 pub fn canonicalize(value: &CborValue) -> Result<Vec<u8>, Error> {
     encode(value)
+}
+
+/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas recursivamente
+/// em paridade semântica com `from_canonical_cbor`.
+pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(
+    slice: &[u8],
+) -> Result<T, CanonicalError> {
+    serde_json::from_slice(slice).map_err(|err| CanonicalError::InvalidJson(err.to_string()))
 }
 
 #[cfg(test)]

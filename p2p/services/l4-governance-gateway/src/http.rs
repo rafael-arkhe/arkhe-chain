@@ -268,6 +268,25 @@ fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
         && bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
 }
 
+/// Middleware Axum que exige autenticação Bearer em tempo constante antes da leitura
+/// e do parse do corpo da requisição.
+pub async fn require_bearer_auth_middleware<K: GatewayKeyProvider + 'static>(
+    State(state): State<HttpGatewayState<K>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !verify_bearer_token(request.headers(), &state.bearer_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "token de autenticação ausente ou inválido".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 async fn ingest_handler<K: GatewayKeyProvider + 'static>(
     State(state): State<HttpGatewayState<K>>,
     headers: HeaderMap,
