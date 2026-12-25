@@ -265,5 +265,5 @@ def test_check_solana_anchor_marks_i5_fail_on_blocked_ssrf_url() -> None:
 
     i5_checks = [c for c in result.checks if c.id == "I5"]
     assert len(i5_checks) == 1
-    assert i5_checks[0].status == arkhe_preflight.FAIL
+    assert i5_checks[0].result == arkhe_preflight.FAIL
     assert "FAIL_CLOSED" in i5_checks[0].detail

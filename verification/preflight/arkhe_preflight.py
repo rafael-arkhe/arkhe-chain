@@ -40,6 +40,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+_VERIFICATION_ROOT = str(Path(__file__).resolve().parent.parent)
+if _VERIFICATION_ROOT not in sys.path:
+    sys.path.insert(0, _VERIFICATION_ROOT)
+
+from http_egress_guard import (  # noqa: E402
+    DEFAULT_CONNECT_TIMEOUT_SECS,
+    DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_READ_TIMEOUT_SECS,
+    guarded_post_json,
+)
+
 try:
     import rfc8785
 except ImportError:
@@ -757,7 +768,13 @@ def expected_memo(content_hash, mmr_root):
     )
 
 
-def fetch_transaction(rpc_url, signature):
+def fetch_transaction(
+    rpc_url,
+    signature,
+    *,
+    allow_loopback_http=False,
+    max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
+):
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -771,9 +788,18 @@ def fetch_transaction(rpc_url, signature):
             },
         ],
     }
-    resp = requests.post(rpc_url, json=payload, timeout=15)
-    resp.raise_for_status()
-    return resp.json().get("result")
+    data = guarded_post_json(
+        rpc_url,
+        payload,
+        connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECS,
+        read_timeout=DEFAULT_READ_TIMEOUT_SECS,
+        max_response_bytes=max_response_bytes,
+        allow_loopback_http=allow_loopback_http,
+        session=requests,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("FAIL_CLOSED: resposta JSON-RPC inválida (objeto esperado)")
+    return data.get("result")
 
 
 def extract_memos(tx):
