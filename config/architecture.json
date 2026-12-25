@@ -379,13 +379,6 @@
       "layer": "verification",
       "status": "test-harness",
       "authority": false
-    },
-    {
-      "id": "photonic-h5-verifier",
-      "path": "tools/photonic-h5-verifier",
-      "layer": "verification",
-      "status": "standalone-verifier",
-      "authority": false
     }
   ],
   "services": {

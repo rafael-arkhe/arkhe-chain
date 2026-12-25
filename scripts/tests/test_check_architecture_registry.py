@@ -2234,7 +2234,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertIn("photonic-h5-verifier", canonical_verifiers)
         canonical_spec = canonical_verifiers["photonic-h5-verifier"]
         self.assertEqual(canonical_spec["owner_repo"], "rafael-arkhe/arkhe-chain")
-        self.assertEqual(canonical_spec["canonical_path"], "tools/photonic-h5-verifier")
+        self.assertEqual(
+            canonical_spec["canonical_path"], "verification/crates/photonic-h5-verifier"
+        )
         self.assertTrue(canonical_spec.get("description", "").strip())
 
         tcb_verifiers = registry.get("tcb_graph", {}).get("verifiers", {})
@@ -2243,8 +2245,8 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertEqual(tcb_spec["repo"], "rafael-arkhe/arkhe-chain")
         self.assertEqual(tcb_spec["workspace"], "arkhe-chain-root")
         self.assertEqual(tcb_spec["crate"], "photonic-h5-verifier")
-        self.assertEqual(tcb_spec["canonical_path"], "tools/photonic-h5-verifier")
-        self.assertEqual(tcb_spec["trust_tier"], "standalone-verifier")
+        self.assertEqual(tcb_spec["canonical_path"], "verification/crates/photonic-h5-verifier")
+        self.assertEqual(tcb_spec["trust_tier"], "core-tcb")
 
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:

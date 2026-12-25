@@ -1057,8 +1057,8 @@ trust_tier = "host-verifier"
 repo = "rafael-arkhe/arkhe-chain"
 workspace = "arkhe-chain-root"
 crate = "photonic-h5-verifier"
-canonical_path = "tools/photonic-h5-verifier"
-trust_tier = "standalone-verifier"
+canonical_path = "verification/crates/photonic-h5-verifier"
+trust_tier = "core-tcb"
 
 [tcb_graph.verifiers.arkhe-verify]
 repo = "rafael-arkhe/arkhe"
@@ -1197,8 +1197,8 @@ description = "Contrato Arbitrum Stylus canônico verificador secp256r1/P-256 em
 
 [canonical_verifiers.photonic-h5-verifier]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "tools/photonic-h5-verifier"
-description = "Verificador externo independente de bundles PhotonicH5BundleV1 (Perfis IETF 204 / 205 / Optical-Lane) em rafael-arkhe/arkhe-chain"
+canonical_path = "verification/crates/photonic-h5-verifier"
+description = "Verificador independente canônico de bundles fotônicos H5 (IETF-204, IETF-205, Optical-Lane) em rafael-arkhe/arkhe-chain"
 
 [canonical_verifiers.arkhe-verify]
 owner_repo = "rafael-arkhe/arkhe"
