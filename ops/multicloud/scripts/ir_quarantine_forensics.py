@@ -450,15 +450,23 @@ def build_sha256sums_manifest(
     }
 
 
+def parse_strict_json_object(raw_text: str, *, source: str) -> dict[str, Any]:
+    """Analisa JSON estrito em modo fail-closed (rejeita NaN/Infinity, duplicatas e raiz não-objeto)."""
+    loaded = json.loads(
+        raw_text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Raiz de '{source}' deve ser um objeto JSON.")
+    return loaded
+
+
 def _load_json_object(
     path: Path, rel_path: str, findings: list[VerificationFinding]
 ) -> dict[str, Any] | None:
     try:
-        loaded = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_json_constant,
-            object_pairs_hook=_reject_duplicate_keys,
-        )
+        return parse_strict_json_object(path.read_text(encoding="utf-8"), source=rel_path)
     except _NonFiniteJsonNumberError as exc:
         findings.append(
             VerificationFinding(
@@ -486,16 +494,15 @@ def _load_json_object(
             )
         )
         return None
-    if not isinstance(loaded, dict):
+    except ValueError as exc:
         findings.append(
             VerificationFinding(
                 code="INVALID_JSON_ROOT",
                 path=rel_path,
-                message=f"Raiz de '{rel_path}' deve ser um objeto JSON.",
+                message=str(exc),
             )
         )
         return None
-    return loaded
 
 
 def _verify_v1_h5_integrity_check(
