@@ -3381,6 +3381,7 @@ def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
 
 
 def test_cycle_decide_invokes_asm_without_destructive_delete():
+    from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
     from arkhe_runtime.autonomous_state_manager import (
         AsmDecisionKind,
         AsmStateStatus,
@@ -3394,9 +3395,13 @@ def test_cycle_decide_invokes_asm_without_destructive_delete():
         compress_uncertainty_threshold=0.55,
         retire_uncertainty_threshold=0.85,
     )
+    sim = LocalActionGateSimulator()
+    gate_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
     cycle = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
         asm_controller=asm,
+        action_gate_client=gate_client,
+        strict_onchain_finality=False,
     )
 
     # 1. Fail-closed: rejeita NaN, Inf e valores fora de [0.0, 1.0].
@@ -3497,6 +3502,194 @@ def test_cycle_decide_invokes_asm_without_destructive_delete():
     assert pytest.approx(updated_slot.relevance_score, abs=1e-6) == 0.72
     assert pytest.approx(updated_slot.uncertainty, abs=1e-6) == 0.25
     assert report.canonical_digest == sha256_jcs_canonical(report.to_canonical_payload())
+
+
+def test_cycle_decide_blocks_asm_retirement_without_action_gate_receipt() -> None:
+    """Guardrail 1 (ASM-G3): decide(mutate=True) nunca muta/aposenta self.asm_controller sem recibo aprovado."""
+    from arkhe_runtime.action_gate_client import (
+        ZERO_BYTES32_HEX,
+        ActionGateClient,
+        ActionGateReceipt,
+        ActionType,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.autonomous_state_manager import (
+        AsmDecisionKind,
+        AsmStateStatus,
+        AsmValidationError,
+        AutonomousStateManager,
+    )
+
+    retire_signal = {
+        "slot_id": "slot-protected-retire",
+        "uncertainty": 0.95,
+        "relevance_score": 0.10,
+        "provenance_refs": ("src:sensor-critical",),
+        "retired_pointer": "asm://archive/sensor-critical-v1",
+    }
+
+    # 1. Sem ActionGate (None) -> decide(mutate=True) bloqueia fail-closed e mantém _slots inalterado.
+    asm_no_gate = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.55,
+        retire_uncertainty_threshold=0.85,
+    )
+    asm_no_gate.retain_with_uncertainty(
+        "slot-protected-retire",
+        "a" * 64,
+        uncertainty=0.10,
+        relevance_score=0.90,
+        provenance_refs=("src:baseline",),
+    )
+    slots_before_no_gate = asm_no_gate.slots()
+    cycle_no_gate = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_no_gate,
+        action_gate_client=None,
+    )
+    decision_no_gate = cycle_no_gate.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[retire_signal],
+    )
+    assert decision_no_gate["asm_proposals"] == ()
+    assert asm_no_gate.slots() == slots_before_no_gate
+    slot_still_active = asm_no_gate.get_slot("slot-protected-retire")
+    assert slot_still_active is not None
+    assert slot_still_active.status is AsmStateStatus.ACTIVE
+    assert cycle_no_gate.asm_state_transition_receipts == []
+
+    # 2. Com ActionGate que rejeita -> decide(mutate=True) também mantém _slots inalterado (fail-closed).
+    def _denying_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=False,
+            reason_code="0x" + "de" * 32,
+            receipt_hash=ZERO_BYTES32_HEX,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id="0x" + "11" * 32,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"",
+            sequence=0,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            action_type=int(ActionType.STATE_TRANSITION),
+        )
+
+    asm_denied = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.55,
+        retire_uncertainty_threshold=0.85,
+    )
+    asm_denied.retain_with_uncertainty(
+        "slot-protected-retire",
+        "a" * 64,
+        uncertainty=0.10,
+        relevance_score=0.90,
+        provenance_refs=("src:baseline",),
+    )
+    slots_before_denied = asm_denied.slots()
+    cycle_denied = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_denied,
+        action_gate_client=ActionGateClient(executor=_denying_executor),
+        strict_onchain_finality=False,
+    )
+    decision_denied = cycle_denied.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[retire_signal],
+    )
+    assert decision_denied["asm_proposals"] == ()
+    assert asm_denied.slots() == slots_before_denied
+    assert asm_denied.get_slot("slot-protected-retire").status is AsmStateStatus.ACTIVE  # type: ignore[union-attr]
+    assert cycle_denied.asm_state_transition_receipts == []
+
+    # 3. plan_cycle() é puro (nunca muta _slots) e apply_approved_proposal() rejeita recibos inválidos.
+    planned = asm_denied.plan_cycle([retire_signal])
+    assert any(
+        p.slot_id == "slot-protected-retire" and p.decision is AsmDecisionKind.RETIRE
+        for p in planned
+    )
+    assert asm_denied.slots() == slots_before_denied
+    retire_proposal = next(
+        p
+        for p in planned
+        if p.slot_id == "slot-protected-retire" and p.decision is AsmDecisionKind.RETIRE
+    )
+    invalid_receipts = (
+        None,
+        {
+            "approved": False,
+            "action_type": int(ActionType.STATE_TRANSITION),
+            "receipt_hash": "0x" + "ab" * 32,
+            "asm_candidate_digest": retire_proposal.canonical_digest,
+        },
+        {
+            "approved": True,
+            "action_type": int(ActionType.CHAT),
+            "receipt_hash": "0x" + "ab" * 32,
+            "asm_candidate_digest": retire_proposal.canonical_digest,
+        },
+        {
+            "approved": True,
+            "action_type": int(ActionType.TOOL_CALL),
+            "receipt_hash": "0x" + "ab" * 32,
+            "asm_candidate_digest": retire_proposal.canonical_digest,
+        },
+        {
+            "approved": True,
+            "action_type": int(ActionType.STATE_TRANSITION),
+            "receipt_hash": ZERO_BYTES32_HEX,
+            "asm_candidate_digest": retire_proposal.canonical_digest,
+        },
+        {
+            "approved": True,
+            "action_type": int(ActionType.STATE_TRANSITION),
+            "receipt_hash": "0x" + "ab" * 32,
+            "asm_candidate_digest": "tampered-digest",
+        },
+    )
+    for bad_receipt in invalid_receipts:
+        with pytest.raises(AsmValidationError):
+            asm_denied.apply_approved_proposal(retire_proposal, bad_receipt)
+    assert asm_denied.slots() == slots_before_denied
+
+    # 4. Com ActionGate aprovador -> decide(mutate=True) efetiva aposentadoria não destrutiva com recibo STATE_TRANSITION.
+    sim = LocalActionGateSimulator()
+    asm_approved = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.55,
+        retire_uncertainty_threshold=0.85,
+    )
+    cycle_approved = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_approved,
+        action_gate_client=ActionGateClient(model_id=sim.model_id, executor=sim.execute),
+        strict_onchain_finality=False,
+    )
+    decision_approved = cycle_approved.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[retire_signal],
+    )
+    retired = asm_approved.get_slot("slot-protected-retire")
+    assert retired is not None
+    assert retired.status is AsmStateStatus.RETIRED
+    assert retired.retired_pointer == "asm://archive/sensor-critical-v1"
+    assert decision_approved["asm_proposals"]
+    assert len(cycle_approved.asm_state_transition_receipts) == len(
+        decision_approved["asm_proposals"]
+    )
+    assert all(
+        r["approved"] is True and r["action_type"] == int(ActionType.STATE_TRANSITION)
+        for r in cycle_approved.asm_state_transition_receipts
+    )
 
 
 def test_orchestrator_asm_state_transition_requires_verifiable_action_gate_receipt() -> None:
