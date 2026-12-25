@@ -297,6 +297,7 @@ def _make_valid_promotion_bundle(
         else str(expressivity_class).strip().upper()
     )
     default_perm_status = "IN_CLASS" if resolved_expr == "NC1" else "OUT_OF_CLASS"
+    default_out_of_class = default_perm_status == "OUT_OF_CLASS"
     return PretrainingPromotionBundle(
         f1_experiment_hash=f1_experiment_hash,
         isoflop_forecast_id="isoflop-w3-1b-001",
@@ -313,13 +314,13 @@ def _make_valid_promotion_bundle(
         derived_epistemic_state=derived_epistemic_state,
         epistemic_derivation_digest=epistemic_derivation_digest,
         s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
+            (lambda _chain: (0, 1, 2, 3, 4)) if default_out_of_class else compose_s5_sequence,
             seed=20260401,
             chain_lengths=(4, 8),
             cases_per_length=2,
-            out_of_class_declared=False,
+            out_of_class_declared=default_out_of_class,
         ),
-        out_of_class_declared=False,
+        out_of_class_declared=default_out_of_class,
         negative_boundary_cases=(
             build_negative_boundary_case(
                 case_id="neg-boundary-e2e-registry-v1",
@@ -1411,13 +1412,13 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
         s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
+            lambda _chain: (0, 1, 2, 3, 4),
             seed=20260401,
             chain_lengths=(4, 8),
             cases_per_length=2,
-            out_of_class_declared=False,
+            out_of_class_declared=True,
         ),
-        out_of_class_declared=False,
+        out_of_class_declared=True,
         negative_boundary_cases=(
             build_negative_boundary_case(
                 case_id="neg-boundary-e2e-1ulp-v1",
@@ -2509,13 +2510,13 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             external_replication_count=1,
             eval_contamination_rate_pct=0.0,
             s5_permutation_verdict=evaluate_s5_permutation_composition(
-                compose_s5_sequence,
+                lambda _chain: (0, 1, 2, 3, 4),
                 seed=20260401,
                 chain_lengths=(4, 8),
                 cases_per_length=2,
-                out_of_class_declared=False,
+                out_of_class_declared=True,
             ),
-            out_of_class_declared=False,
+            out_of_class_declared=True,
             negative_boundary_cases=(
                 build_negative_boundary_case(
                     case_id="neg-boundary-e2e-ft-v1",

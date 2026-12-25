@@ -1733,7 +1733,6 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
         PretrainingPromotionDecision,
         PretrainingPromotionGate,
         build_negative_boundary_case,
-        compose_s5_sequence,
         evaluate_s5_permutation_composition,
     )
     from arkhe_runtime.pretraining_arch_contract import (
@@ -1985,13 +1984,13 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=HEX_B,
             s5_permutation_verdict=evaluate_s5_permutation_composition(
-                compose_s5_sequence,
+                lambda _chain: (0, 1, 2, 3, 4),
                 seed=20260401,
                 chain_lengths=(4, 8),
                 cases_per_length=2,
-                out_of_class_declared=False,
+                out_of_class_declared=True,
             ),
-            out_of_class_declared=False,
+            out_of_class_declared=True,
             negative_boundary_cases=(
                 build_negative_boundary_case(
                     case_id="neg-boundary-bpe-fertility-v1",
@@ -2604,7 +2603,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         uses_external_tools=True,
         uses_external_memory=False,
         arch_g1_digest=hybrid_digest,
-        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_status="IN_CLASS",
         permutation_composition_digest=HEX_C,
         negative_boundary_digest=HEX_D,
         generalization_hypothesis_digest=HEX_A,
