@@ -33,6 +33,7 @@ import {
   buildInviteRegistrationLink,
   formatUiError,
   resolveCredentialsTab,
+  resolveTotpSectionState,
   signLocally,
   type CredentialsTab,
 } from '@/lib/client';
@@ -156,6 +157,11 @@ function CredentialsContent() {
   const securityAlerts = useQuery({
     queryKey: ['security-alerts'],
     queryFn: () => api<{ alerts: SuspiciousActivityAlert[] }>('security/alerts?limit=10'),
+  });
+  const totpState = resolveTotpSectionState({
+    isPending: totpStatus.isPending,
+    error: totpStatus.error,
+    enabled: totpStatus.data?.enabled,
   });
   const [totpSetup, setTotpSetup] = useState<TotpSetupPayload | null>(null);
   const [totpCodeInput, setTotpCodeInput] = useState('');
@@ -423,13 +429,21 @@ function CredentialsContent() {
                 <h2 id="security-2fa-heading">Segurança da conta · 2FA (TOTP) e alertas de login</h2>
                 <span
                   className={
-                    totpStatus.data?.enabled
+                    totpState === 'enabled'
                       ? 'credential-status active'
-                      : 'credential-status neutral'
+                      : totpState === 'error'
+                        ? 'credential-status rejected'
+                        : 'credential-status neutral'
                   }
                 >
                   <ShieldCheck size={13} aria-hidden="true" />
-                  {totpStatus.data?.enabled ? '2FA ativo' : '2FA inativo'}
+                  {totpState === 'loading'
+                    ? 'Verificando 2FA…'
+                    : totpState === 'error'
+                      ? 'Status 2FA indisponível'
+                      : totpState === 'enabled'
+                        ? '2FA ativo'
+                        : '2FA inativo'}
                 </span>
               </div>
             </div>
@@ -440,153 +454,185 @@ function CredentialsContent() {
             {securityError ? <Notice error>{securityError}</Notice> : null}
             {securitySuccess ? <Notice>{securitySuccess}</Notice> : null}
 
-            {totpStatus.data?.enabled ? (
-              <form onSubmit={handleDisableTotp} className="totp-stack">
-                <p>
-                  2FA (TOTP) ativo · algoritmo <strong>{totpStatus.data.algorithm}</strong> ·{' '}
-                  {totpStatus.data.digits} dígitos · intervalo de {totpStatus.data.period}s.
-                </p>
-                <label htmlFor="totp-disable-code">
-                  Código TOTP atual para desativar 2FA
-                  <input
-                    id="totp-disable-code"
-                    name="totpDisableCode"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={8}
-                    required
-                    disabled={securityBusy}
-                    value={totpDisableCode}
-                    onChange={event => setTotpDisableCode(event.target.value)}
-                    placeholder="000000"
-                  />
-                </label>
-                <div>
-                  <button type="submit" className="button secondary" disabled={securityBusy}>
-                    {securityBusy ? 'Desativando…' : 'Desativar 2FA'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="totp-stack">
-                {!totpSetup ? (
-                  <div>
-                    <button
-                      type="button"
-                      className="button"
+            <QueryPanelState
+              isPending={totpState === 'loading'}
+              isError={totpState === 'error'}
+              error={totpStatus.error}
+              errorMessage="Não foi possível verificar o status de 2FA (TOTP)."
+              onRetry={() => void totpStatus.refetch()}
+              retryDisabled={totpStatus.isFetching}
+            >
+              {totpState === 'enabled' && totpStatus.data ? (
+                <form onSubmit={handleDisableTotp} className="totp-stack">
+                  <p>
+                    2FA (TOTP) ativo · algoritmo <strong>{totpStatus.data.algorithm}</strong> ·{' '}
+                    {totpStatus.data.digits} dígitos · intervalo de {totpStatus.data.period}s.
+                  </p>
+                  <label htmlFor="totp-disable-code">
+                    Código TOTP atual para desativar 2FA
+                    <input
+                      id="totp-disable-code"
+                      name="totpDisableCode"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={8}
+                      required
                       disabled={securityBusy}
-                      onClick={startTotpSetup}
-                    >
-                      <ShieldCheck size={16} aria-hidden="true" />
-                      {securityBusy ? 'Gerando segredo…' : 'Configurar 2FA (TOTP)'}
+                      value={totpDisableCode}
+                      onChange={event => setTotpDisableCode(event.target.value)}
+                      placeholder="000000"
+                    />
+                  </label>
+                  <div>
+                    <button type="submit" className="button secondary" disabled={securityBusy}>
+                      {securityBusy ? 'Desativando…' : 'Desativar 2FA'}
                     </button>
                   </div>
-                ) : (
-                  <form onSubmit={enableTotp} className="totp-stack">
+                </form>
+              ) : totpState === 'disabled' ? (
+                <div className="totp-stack">
+                  {!totpSetup ? (
                     <div>
-                      <p>
-                        <strong>Chave secreta Base32 (exibida apenas uma vez):</strong>
-                      </p>
-                      <div className="totp-code-row">
-                        <code className="totp-secret-code">{totpSetup.secret}</code>
-                        <CopyButton value={totpSetup.secret} label="Copiar segredo Base32" />
-                      </div>
-                    </div>
-                    <div>
-                      <p>
-                        <strong>URI otpauth:// para aplicativo autenticador:</strong>
-                      </p>
-                      <div className="totp-code-row">
-                        <code className="totp-secret-code">{totpSetup.otpauthUri}</code>
-                        <CopyButton value={totpSetup.otpauthUri} label="Copiar URI otpauth" />
-                      </div>
-                    </div>
-                    <label htmlFor="totp-confirm-code">
-                      Código de confirmação do aplicativo autenticador
-                      <input
-                        id="totp-confirm-code"
-                        name="totpConfirmCode"
-                        type="text"
-                        inputMode="numeric"
-                        autoComplete="one-time-code"
-                        maxLength={8}
-                        required
-                        disabled={securityBusy}
-                        value={totpCodeInput}
-                        onChange={event => setTotpCodeInput(event.target.value)}
-                        placeholder="000000"
-                      />
-                    </label>
-                    <div className="totp-actions-row">
-                      <button type="submit" className="button" disabled={securityBusy}>
-                        {securityBusy ? 'Validando…' : 'Confirmar e ativar 2FA'}
-                      </button>
                       <button
                         type="button"
-                        className="button secondary"
+                        className="button"
                         disabled={securityBusy}
-                        onClick={() => {
-                          setTotpSetup(null);
-                          setTotpCodeInput('');
-                        }}
+                        onClick={startTotpSetup}
                       >
-                        Cancelar
+                        <ShieldCheck size={16} aria-hidden="true" />
+                        {securityBusy ? 'Gerando segredo…' : 'Configurar 2FA (TOTP)'}
                       </button>
                     </div>
-                  </form>
-                )}
-              </div>
-            )}
+                  ) : (
+                    <form onSubmit={enableTotp} className="totp-stack">
+                      <div>
+                        <p>
+                          <strong>Chave secreta Base32 (exibida apenas uma vez):</strong>
+                        </p>
+                        <div className="totp-code-row">
+                          <code className="totp-secret-code">{totpSetup.secret}</code>
+                          <CopyButton
+                            value={totpSetup.secret}
+                            label="Copiar segredo Base32"
+                            failedAnnouncement="Não foi possível copiar o segredo Base32. Confira a permissão do navegador."
+                            onCopyError={() =>
+                              setSecurityError(
+                                'Não foi possível copiar o segredo Base32. Confira a permissão do navegador.',
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <p>
+                          <strong>URI otpauth:// para aplicativo autenticador:</strong>
+                        </p>
+                        <div className="totp-code-row">
+                          <code className="totp-secret-code">{totpSetup.otpauthUri}</code>
+                          <CopyButton
+                            value={totpSetup.otpauthUri}
+                            label="Copiar URI otpauth"
+                            failedAnnouncement="Não foi possível copiar a URI otpauth. Confira a permissão do navegador."
+                            onCopyError={() =>
+                              setSecurityError(
+                                'Não foi possível copiar a URI otpauth. Confira a permissão do navegador.',
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                      <label htmlFor="totp-confirm-code">
+                        Código de confirmação do aplicativo autenticador
+                        <input
+                          id="totp-confirm-code"
+                          name="totpConfirmCode"
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          maxLength={8}
+                          required
+                          disabled={securityBusy}
+                          value={totpCodeInput}
+                          onChange={event => setTotpCodeInput(event.target.value)}
+                          placeholder="000000"
+                        />
+                      </label>
+                      <div className="totp-actions-row">
+                        <button type="submit" className="button" disabled={securityBusy}>
+                          {securityBusy ? 'Validando…' : 'Confirmar e ativar 2FA'}
+                        </button>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          disabled={securityBusy}
+                          onClick={() => {
+                            setTotpSetup(null);
+                            setTotpCodeInput('');
+                          }}
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              ) : null}
+            </QueryPanelState>
 
             <div className="totp-stack">
               <h3>Alertas recentes de login e atividade suspeita</h3>
-              {securityAlerts.isPending ? (
-                <LoadingCards />
-              ) : securityAlerts.error ? (
-                <Notice error>{securityAlerts.error.message}</Notice>
-              ) : securityAlerts.data?.alerts.length ? (
-                <div className="table-wrap directory-table-wrap">
-                  <table className="directory-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Evento</th>
-                        <th scope="col">Severidade</th>
-                        <th scope="col">Descrição</th>
-                        <th scope="col">Origem / IP</th>
-                        <th scope="col">Data</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {securityAlerts.data.alerts.map(alert => (
-                        <tr key={alert.id}>
-                          <td>{ALERT_KIND_LABELS[alert.kind] || alert.kind}</td>
-                          <td>
-                            <span className={alertSeverityClass(alert.severity)}>
-                              {alertSeverityLabel(alert.severity)}
-                            </span>
-                          </td>
-                          <td>{alert.message}</td>
-                          <td>{alert.ip || alert.origin || '—'}</td>
-                          <td>
-                            {new Date(alert.detectedAt).toLocaleString('pt-BR', {
-                              day: '2-digit',
-                              month: '2-digit',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </td>
+              <QueryPanelState
+                isPending={securityAlerts.isPending}
+                isError={Boolean(securityAlerts.error)}
+                error={securityAlerts.error}
+                errorMessage="Não foi possível carregar os alertas recentes de segurança."
+                onRetry={() => void securityAlerts.refetch()}
+                retryDisabled={securityAlerts.isFetching}
+              >
+                {securityAlerts.data?.alerts.length ? (
+                  <div className="table-wrap directory-table-wrap">
+                    <table className="directory-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Evento</th>
+                          <th scope="col">Severidade</th>
+                          <th scope="col">Descrição</th>
+                          <th scope="col">Origem / IP</th>
+                          <th scope="col">Data</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <Empty title="Nenhuma atividade suspeita registrada">
-                  Falhas consecutivas, tentativas de reutilização de código 2FA e acessos de novos
-                  dispositivos aparecerão aqui.
-                </Empty>
-              )}
+                      </thead>
+                      <tbody>
+                        {securityAlerts.data.alerts.map(alert => (
+                          <tr key={alert.id}>
+                            <td>{ALERT_KIND_LABELS[alert.kind] || alert.kind}</td>
+                            <td>
+                              <span className={alertSeverityClass(alert.severity)}>
+                                {alertSeverityLabel(alert.severity)}
+                              </span>
+                            </td>
+                            <td>{alert.message}</td>
+                            <td>{alert.ip || alert.origin || '—'}</td>
+                            <td>
+                              {new Date(alert.detectedAt).toLocaleString('pt-BR', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <Empty title="Nenhuma atividade suspeita registrada">
+                    Falhas consecutivas, tentativas de reutilização de código 2FA e acessos de novos
+                    dispositivos aparecerão aqui.
+                  </Empty>
+                )}
+              </QueryPanelState>
             </div>
           </section>
 
