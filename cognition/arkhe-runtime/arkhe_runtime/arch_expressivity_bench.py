@@ -17,8 +17,9 @@ import hashlib
 import hmac
 import math
 import random
+import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 from arkhe_runtime.eval_receipt import canonical_json_bytes, normalize_canonical_float
@@ -68,6 +69,18 @@ REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE = "ARCH_G2_MISSING_NEGATIVE_EVIDENCE"
 REASON_ARCH_G2_DIGEST_MISMATCH = "ARCH_G2_DIGEST_MISMATCH"
 REASON_ARCH_G2_INVALID_REPORT = "ARCH_G2_INVALID_REPORT"
 REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY = "ARCH_G2_EMPTY_NEGATIVE_BOUNDARY"
+REASON_ARCH_G2_DUPLICATE_CONTRACT = "ARCH_G2_DUPLICATE_CONTRACT"
+
+ARCH_G2_CANONICAL_BUNDLE_FIELDS: tuple[str, ...] = (
+    "permutation_composition_status",
+    "permutation_composition_digest",
+    "negative_boundary_digest",
+)
+ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS: tuple[str, ...] = (
+    "s5_permutation_verdict",
+    "out_of_class_declared",
+    "negative_boundary_cases",
+)
 
 PermutationPredictor = Callable[[Sequence[tuple[int, ...]]], tuple[int, ...]]
 
@@ -574,12 +587,396 @@ def verify_negative_boundary_report(
     return recomputed
 
 
+@dataclass(frozen=True)
+class ArchG2CanonicalEvidence:
+    """Representação canônica única de evidência ARCH-G2 (composição S5 + fronteira negativa)."""
+
+    permutation_composition_status: str
+    permutation_composition_digest: str
+    negative_boundary_digest: str
+    permutation_composition_report: PermutationCompositionReport | None = None
+    negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None
+
+    @classmethod
+    def from_reports(
+        cls,
+        permutation_report: PermutationCompositionReport,
+        negative_boundary_report: NegativeBoundaryBenchmarkReport,
+        *,
+        require_confirmed_failure: bool = True,
+    ) -> ArchG2CanonicalEvidence:
+        """Constrói evidência ARCH-G2 canônica a partir dos relatórios verificados em modo fail-closed."""
+        perm_digest = verify_permutation_composition_report(permutation_report)
+        neg_digest = verify_negative_boundary_report(
+            negative_boundary_report,
+            require_confirmed_failure=require_confirmed_failure,
+        )
+        return cls(
+            permutation_composition_status=permutation_report.declared_status.strip().upper(),
+            permutation_composition_digest=perm_digest,
+            negative_boundary_digest=neg_digest,
+            permutation_composition_report=permutation_report,
+            negative_boundary_report=negative_boundary_report,
+        )
+
+    def bundle_fields(self) -> dict[str, str]:
+        """Retorna exatamente os campos canônicos ARCH-G2 aceitos pelo `PretrainingPromotionBundle`."""
+        return {
+            "permutation_composition_status": self.permutation_composition_status,
+            "permutation_composition_digest": self.permutation_composition_digest,
+            "negative_boundary_digest": self.negative_boundary_digest,
+        }
+
+
+def verify_single_arch_g2_bundle_contract(bundle_type_or_instance: Any) -> tuple[str, ...]:
+    """Valida em modo fail-closed que o bundle expõe apenas uma fonte de verdade ARCH-G2."""
+    if not is_dataclass(bundle_type_or_instance):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: bundle deve ser dataclass para validação de contrato único.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+    field_names = {f.name for f in fields(bundle_type_or_instance)}
+    missing_canonical = [
+        name for name in ARCH_G2_CANONICAL_BUNDLE_FIELDS if name not in field_names
+    ]
+    if missing_canonical:
+        raise ArchExpressivityBenchError(
+            f"ARCH-G2: bundle omite campos canônicos obrigatórios: {tuple(missing_canonical)}.",
+            reason=REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        )
+    duplicate_legacy = [
+        name for name in ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS if name in field_names
+    ]
+    if duplicate_legacy:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: contrato duplicado detectado no bundle; remova os campos legados "
+            f"{tuple(duplicate_legacy)} e mantenha apenas {ARCH_G2_CANONICAL_BUNDLE_FIELDS}.",
+            reason=REASON_ARCH_G2_DUPLICATE_CONTRACT,
+        )
+    return ARCH_G2_CANONICAL_BUNDLE_FIELDS
+
+
+def adapt_legacy_s5_verdict_to_report(
+    verdict: Any,
+    *,
+    out_of_class_declared: bool | None = None,
+    emit_warning: bool = True,
+) -> PermutationCompositionReport:
+    """Adaptador explícito de depreciação: converte `S5PermutationVerdict` legado para `PermutationCompositionReport`."""
+    if emit_warning:
+        warnings.warn(
+            "S5PermutationVerdict (agi_eval_protocol) está depreciado; use "
+            "arch_expressivity_bench.PermutationCompositionReport como contrato canônico ARCH-G2.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    if verdict is None:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: s5_permutation_verdict ausente no veredito F2 legado.",
+            reason=REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        )
+    required_attrs = (
+        "status",
+        "out_of_class_declared",
+        "seed",
+        "chain_lengths",
+        "total_cases",
+        "passed_cases",
+        "failed_cases",
+        "exact_match_rate",
+        "cases_digest",
+        "evidence_digest",
+        "compute_digest",
+    )
+    if not all(hasattr(verdict, attr) for attr in required_attrs):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: objeto s5_permutation_verdict legado inválido.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+
+    raw_status = verdict.status
+    status_str = (
+        str(raw_status.value).strip().upper()
+        if hasattr(raw_status, "value")
+        else str(raw_status).strip().upper()
+    )
+    if status_str not in {"PASSED", "OUT_OF_CLASS", "FAILED"}:
+        raise ArchExpressivityBenchError(
+            f"ARCH-G2: status S5 legado inválido: {raw_status!r}.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+    if isinstance(verdict.seed, bool) or not isinstance(verdict.seed, int):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: seed inválido em s5_permutation_verdict legado.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+    if (
+        not isinstance(verdict.chain_lengths, (tuple, list))
+        or not verdict.chain_lengths
+        or any(
+            isinstance(length, bool) or not isinstance(length, int) or length < 2
+            for length in verdict.chain_lengths
+        )
+    ):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: chain_lengths inválido em s5_permutation_verdict legado.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+    if (
+        isinstance(verdict.total_cases, bool)
+        or not isinstance(verdict.total_cases, int)
+        or verdict.total_cases < 1
+        or isinstance(verdict.passed_cases, bool)
+        or not isinstance(verdict.passed_cases, int)
+        or verdict.passed_cases < 0
+        or isinstance(verdict.failed_cases, bool)
+        or not isinstance(verdict.failed_cases, int)
+        or verdict.failed_cases < 0
+        or verdict.passed_cases + verdict.failed_cases != verdict.total_cases
+    ):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: contagem de casos inválida em s5_permutation_verdict legado.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+
+    rate = _normalize_accuracy(verdict.exact_match_rate, field_name="exact_match_rate")
+    expected_rate = float(verdict.passed_cases) / float(verdict.total_cases)
+    if abs(rate - expected_rate) > 1e-6:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: exact_match_rate diverge de passed_cases/total_cases no veredito S5 legado.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+    if _normalize_sha256_hex(verdict.cases_digest) is None:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: cases_digest inválido em s5_permutation_verdict legado.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+    norm_evidence = _normalize_sha256_hex(verdict.evidence_digest)
+    if norm_evidence is None:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: evidence_digest ausente ou inválido em s5_permutation_verdict legado.",
+            reason=REASON_ARCH_G2_DIGEST_MISMATCH,
+        )
+    try:
+        recomputed = str(verdict.compute_digest()).strip().lower()
+    except Exception as exc:
+        raise ArchExpressivityBenchError(
+            f"ARCH-G2: falha ao recomputar digest de s5_permutation_verdict legado: {exc}",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        ) from exc
+    if not hmac.compare_digest(norm_evidence, recomputed):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: evidence_digest adulterado em s5_permutation_verdict legado.",
+            reason=REASON_ARCH_G2_DIGEST_MISMATCH,
+        )
+
+    verdict_ooc = bool(verdict.out_of_class_declared)
+    if out_of_class_declared is not None and bool(out_of_class_declared) != verdict_ooc:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: out_of_class_declared diverge entre BatteryVerdict e s5_permutation_verdict.",
+            reason=REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        )
+    if status_str == "FAILED":
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: veredito S5 legado com falha sem declaração explícita de OUT_OF_CLASS.",
+            reason=REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        )
+    if status_str == "OUT_OF_CLASS" and not verdict_ooc:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: status OUT_OF_CLASS exige out_of_class_declared=True.",
+            reason=REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        )
+    if status_str == "PASSED" and verdict.failed_cases > 0:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: status PASSED inconsistente com failed_cases > 0.",
+            reason=REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        )
+    if verdict.failed_cases > 0 and (status_str != "OUT_OF_CLASS" or not verdict_ooc):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: falha S5 exige status OUT_OF_CLASS e out_of_class_declared=True.",
+            reason=REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        )
+
+    passed = status_str == "PASSED"
+    lengths = tuple(sorted(set(ARCH_G2_REQUIRED_LENGTHS) | {int(x) for x in verdict.chain_lengths}))
+    accuracy_by_length = {length: rate for length in lengths}
+    if passed:
+        threshold = (
+            min(ARCH_G2_DEFAULT_THRESHOLD, rate) if rate > 0.0 else ARCH_G2_DEFAULT_THRESHOLD
+        )
+        declared_status = PERMUTATION_STATUS_IN_CLASS
+    else:
+        threshold = 1.0 if rate >= ARCH_G2_DEFAULT_THRESHOLD else ARCH_G2_DEFAULT_THRESHOLD
+        declared_status = PERMUTATION_STATUS_OUT_OF_CLASS
+
+    draft = PermutationCompositionReport(
+        seed=int(verdict.seed),
+        group_name=ARCH_G2_GROUP_NAME,
+        lengths=lengths,
+        accuracy_by_length=accuracy_by_length,
+        threshold=threshold,
+        passed=passed,
+        declared_status=declared_status,
+        report_digest="0" * 64,
+    )
+    report = PermutationCompositionReport(
+        seed=draft.seed,
+        group_name=draft.group_name,
+        lengths=draft.lengths,
+        accuracy_by_length=draft.accuracy_by_length,
+        threshold=draft.threshold,
+        passed=draft.passed,
+        declared_status=draft.declared_status,
+        report_digest=draft.compute_digest(),
+    )
+    verify_permutation_composition_report(report)
+    return report
+
+
+def adapt_legacy_negative_boundary_cases_to_report(
+    cases: Sequence[Any],
+    *,
+    emit_warning: bool = True,
+) -> NegativeBoundaryBenchmarkReport:
+    """Adaptador explícito de depreciação: converte `agi_eval_protocol.NegativeBoundaryCase` para `NegativeBoundaryBenchmarkReport`."""
+    if emit_warning:
+        warnings.warn(
+            "agi_eval_protocol.NegativeBoundaryCase está depreciado; use "
+            "arch_expressivity_bench.NegativeBoundaryCase e NegativeBoundaryBenchmarkReport.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    if not isinstance(cases, Sequence) or isinstance(cases, (str, bytes)):
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: negative_boundary_cases legado deve ser sequência.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
+    if not cases:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: negative_boundary_cases legado não pode estar vazio.",
+            reason=REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        )
+
+    seen_ids: set[str] = set()
+    adapted: list[NegativeBoundaryCase] = []
+    for idx, case in enumerate(cases):
+        if isinstance(case, NegativeBoundaryCase):
+            adapted.append(case)
+            continue
+        required_attrs = (
+            "case_id",
+            "task_family",
+            "failure_mode",
+            "observed_accuracy",
+            "expected_upper_bound",
+            "evidence_digest",
+            "compute_digest",
+        )
+        if not all(hasattr(case, attr) for attr in required_attrs):
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: negative_boundary_cases[{idx}] legado inválido.",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            )
+        clean_id = case.case_id.strip() if isinstance(case.case_id, str) else ""
+        clean_family = case.task_family.strip() if isinstance(case.task_family, str) else ""
+        clean_mode = case.failure_mode.strip() if isinstance(case.failure_mode, str) else ""
+        if not clean_id or not clean_family or not clean_mode or clean_id in seen_ids:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: metadados inválidos ou case_id duplicado em negative_boundary_cases[{idx}].",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            )
+        seen_ids.add(clean_id)
+        obs = _normalize_accuracy(
+            case.observed_accuracy,
+            field_name=f"negative_boundary_cases[{idx}].observed_accuracy",
+        )
+        if obs >= 1.0:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: observed_accuracy deve ser < 1.0 em negative_boundary_cases[{idx}].",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            )
+        exp_upper = _normalize_accuracy(
+            case.expected_upper_bound,
+            field_name=f"negative_boundary_cases[{idx}].expected_upper_bound",
+        )
+        norm_digest = _normalize_sha256_hex(case.evidence_digest)
+        if norm_digest is None:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: evidence_digest ausente ou inválido em negative_boundary_cases[{idx}].",
+                reason=REASON_ARCH_G2_DIGEST_MISMATCH,
+            )
+        try:
+            recomputed = str(case.compute_digest()).strip().lower()
+        except Exception as exc:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: falha ao recomputar digest de negative_boundary_cases[{idx}]: {exc}",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            ) from exc
+        if not hmac.compare_digest(norm_digest, recomputed):
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: evidence_digest adulterado em negative_boundary_cases[{idx}].",
+                reason=REASON_ARCH_G2_DIGEST_MISMATCH,
+            )
+        adapted.append(
+            NegativeBoundaryCase(
+                problem_class=f"{clean_family}:{clean_id}",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=obs,
+                max_expected_accuracy=max(obs, exp_upper),
+                confirmed_failure=True,
+            )
+        )
+
+    return build_negative_boundary_report(tuple(adapted), require_confirmed_failure=True)
+
+
+def adapt_f2_battery_verdict_to_arch_g2(
+    f2_verdict: Any,
+    *,
+    emit_warning: bool = True,
+) -> ArchG2CanonicalEvidence:
+    """Adaptador explícito de depreciação para extrair `ArchG2CanonicalEvidence` de um `BatteryVerdict` F2."""
+    if emit_warning:
+        warnings.warn(
+            "Extração de campos ARCH-G2 legados de BatteryVerdict F2 está depreciada; forneça "
+            "PermutationCompositionReport e NegativeBoundaryBenchmarkReport canônicos de "
+            "arch_expressivity_bench.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    if f2_verdict is None:
+        raise ArchExpressivityBenchError(
+            "ARCH-G2: f2_verdict ausente para adaptação ARCH-G2.",
+            reason=REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        )
+    s5_verdict = getattr(f2_verdict, "s5_permutation_verdict", None)
+    out_of_class = bool(getattr(f2_verdict, "out_of_class_declared", False))
+    neg_cases = getattr(f2_verdict, "negative_boundary_cases", ())
+
+    perm_report = adapt_legacy_s5_verdict_to_report(
+        s5_verdict,
+        out_of_class_declared=out_of_class,
+        emit_warning=False,
+    )
+    neg_report = adapt_legacy_negative_boundary_cases_to_report(
+        neg_cases,
+        emit_warning=False,
+    )
+    return ArchG2CanonicalEvidence.from_reports(
+        perm_report,
+        neg_report,
+        require_confirmed_failure=True,
+    )
+
+
 __all__ = [
     "ALLOWED_EXPRESSIVITY_CLASSES",
     "ALLOWED_PERMUTATION_DECLARED_STATUSES",
+    "ARCH_G2_CANONICAL_BUNDLE_FIELDS",
     "ARCH_G2_CONTRACT_VERSION",
     "ARCH_G2_DEFAULT_INSTANCES_PER_LENGTH",
     "ARCH_G2_DEFAULT_THRESHOLD",
+    "ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS",
     "ARCH_G2_GROUP_NAME",
     "ARCH_G2_REQUIRED_LENGTHS",
     "EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE",
@@ -591,6 +988,7 @@ __all__ = [
     "PERMUTATION_STATUS_IN_CLASS",
     "PERMUTATION_STATUS_OUT_OF_CLASS",
     "REASON_ARCH_G2_DIGEST_MISMATCH",
+    "REASON_ARCH_G2_DUPLICATE_CONTRACT",
     "REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY",
     "REASON_ARCH_G2_INVALID_REPORT",
     "REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE",
@@ -599,15 +997,20 @@ __all__ = [
     "S5_IDENTITY",
     "TC0_EXPRESSIVITY_CLASSES",
     "ArchExpressivityBenchError",
+    "ArchG2CanonicalEvidence",
     "NegativeBoundaryBenchmarkReport",
     "NegativeBoundaryCase",
     "PermutationCompositionReport",
     "PermutationCompositionSuite",
     "PermutationPredictor",
+    "adapt_f2_battery_verdict_to_arch_g2",
+    "adapt_legacy_negative_boundary_cases_to_report",
+    "adapt_legacy_s5_verdict_to_report",
     "build_negative_boundary_report",
     "compose_s5",
     "compose_s5_sequence",
     "is_valid_s5_permutation",
     "verify_negative_boundary_report",
     "verify_permutation_composition_report",
+    "verify_single_arch_g2_bundle_contract",
 ]
