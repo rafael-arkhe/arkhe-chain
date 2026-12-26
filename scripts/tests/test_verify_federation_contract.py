@@ -878,16 +878,43 @@ class VerifyFederationContractTest(unittest.TestCase):
             )
             rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
             self.assertEqual(rc, 1)
+            self.assertIn("workspace inheritance failed", stderr)
             self.assertIn("missing from quadratic-agi/Cargo.toml[workspace.dependencies]", stderr)
 
-            # 6. Ausência de `Cargo.toml` com `[workspace]` ancestral dentro do repo falha fail-closed.
+            # 6. Omissão de `git` ou `rev` em `[workspace.dependencies].arkhe-federation-proto` falha fail-closed.
+            quad_ws.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ rev = "{shas["descendant"]}" }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn(f"must point to {repo_url}", stderr)
+
+            quad_ws.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{repo_url}" }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("must pin an explicit git commit SHA", stderr)
+
+            # 7. Ausência de `Cargo.toml` com `[workspace]` ancestral dentro do repo falha fail-closed.
             _write_ws(quadratic_dir, "Cargo.toml", shas["descendant"])
             arkhe_root_ws.unlink()
             rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
             self.assertEqual(rc, 1)
+            self.assertIn("workspace inheritance failed", stderr)
             self.assertIn("no enclosing workspace Cargo.toml with [workspace]", stderr)
 
-            # 7. `workspace = false` ou combinação conflitante `workspace = true` + `rev` falha fail-closed.
+            # 8. `workspace = false` ou combinação conflitante `workspace = true` + `rev` falha fail-closed.
             _write_ws(arkhe_dir, "Cargo.toml", shas["descendant"])
             _write_file(
                 arkhe_dir,

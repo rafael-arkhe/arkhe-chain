@@ -1641,8 +1641,8 @@ def _resolve_workspace_federation_proto_dep(
                     return (
                         None,
                         None,
-                        f"arkhe-federation-proto declared with workspace = true in {dep_id} "
-                        f"but missing from {ws_label}",
+                        f"arkhe-federation-proto workspace inheritance failed in {dep_id}: "
+                        f"missing from {ws_label} ([workspace.dependencies].arkhe-federation-proto)",
                     )
                 ws_spec = ws_deps["arkhe-federation-proto"]
                 if not isinstance(ws_spec, dict) or "workspace" in ws_spec:
@@ -1661,8 +1661,8 @@ def _resolve_workspace_federation_proto_dep(
     return (
         None,
         None,
-        f"arkhe-federation-proto declared with workspace = true in {dep_id} "
-        f"but no enclosing workspace Cargo.toml with [workspace] was found under {repo_root}",
+        f"arkhe-federation-proto workspace inheritance failed in {dep_id}: "
+        f"no enclosing workspace Cargo.toml with [workspace] was found under {repo_root}",
     )
 
 
