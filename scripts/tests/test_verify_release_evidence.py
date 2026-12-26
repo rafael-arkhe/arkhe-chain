@@ -547,11 +547,12 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             "podman-containment.v1.schema.json",
             "acal-epistemic-qualification.v1.schema.json",
             "aaca-algorithmic-competence.v1.schema.json",
-            "political-economy-regime.v1.schema.json",
+            "political-economy-regime-observation.v1.schema.json",
         }
         actual = {p.name for p in schema_dir.glob("*.json")}
         self.assertTrue(expected.issubset(actual), msg=f"Missing schemas: {expected - actual}")
         self.assertNotIn("podman-runtime-qualification.v1.schema.json", actual)
+        self.assertNotIn("political-economy-regime.v1.schema.json", actual)
         for name in expected:
             data = json.loads((schema_dir / name).read_text(encoding="utf-8"))
             self.assertEqual(data["$schema"], "https://json-schema.org/draft/2020-12/schema")
@@ -1844,63 +1845,61 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
 
 
 def _make_pol_g2_payload(**overrides: object) -> dict:
+    dimensions: dict[str, float] = {
+        "adoption": 0.42,
+        "employment": 0.03,
+        "wages": 0.02,
+        "concentration": 0.31,
+    }
+    instrument: dict[str, object] = {
+        "instrument_id": "ibge-pnad-ai-panel-v1",
+        "source_uri": "https://dados.gov.br/conjuntos-dados/pnad-continua-automacao-2026",
+        "methodology": "Painel longitudinal trimestral ponderado por setor CNAE e ocupação CBO.",
+        "cadence_days": 90,
+        "unit": "ratio_and_yoy_delta",
+        "uncertainty_bps": 350,
+        "collection_window_utc": "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+    }
+    observation_id = "obs-pol-g2-2026q4-01"
+    observed_at_utc = "2026-12-20T12:00:00Z"
+    regime_kind = "DIFFUSION_AUGMENTATION"
+    source_artifact_digests: list[str] = []
+
     base: dict = {
         "schema": rgc.SCHEMA_POL_G2,
         "authority": False,
         "gate": rgc.GATE_POL_G2,
-        "policy_gate": rgc.POL_G2_POLICY_GATE,
+        "gate_code": rgc.GATE_ID_POL_G2,
+        "artifact_kind": "measurement",
+        "counts_as_forecast": False,
         "release_tag": "v0.1.0-rc.1",
         "commit_sha": COMMIT_SHA,
         "ci_run_id": "99887771",
         "synthetic": False,
-        "tau_classification": "DERIVADO",
-        "regime_classification": "COMPETITIVE_PLURAL",
-        "measurement_instrument": {
-            "instrument_id": "pol-g2-hhi-panel-v1",
-            "methodology": "Herfindahl-Hirschman index and institutional capture audit panel",
-            "data_source": "Independent Compute & Market Structure Observatory Q4-2026",
-            "calibration_period": "2026-Q1..2026-Q4",
-            "instrument_spec_sha256": VALID_SHA256,
-            "independent_evaluator": "Independent Political Economy Audit Lab",
-        },
-        "economic_dimensions": {
-            "compute_concentration": {
-                "metric_name": "top_4_compute_hhi",
-                "value": 0.14,
-                "unit": "hhi_ratio",
-                "threshold": 0.25,
-                "status": "PASS",
-                "evidence_sha256": VALID_SHA256,
-            },
-            "capital_distribution": {
-                "metric_name": "top_decile_rent_share",
-                "value": 0.31,
-                "unit": "ratio",
-                "threshold": 0.45,
-                "status": "PASS",
-                "evidence_sha256": VALID_SHA256,
-            },
-            "governance_capture_risk": {
-                "metric_name": "independent_oversight_capture_index",
-                "value": 0.12,
-                "unit": "index_0_1",
-                "threshold": 0.30,
-                "status": "PASS",
-                "evidence_sha256": VALID_SHA256,
-            },
-            "labor_displacement_pressure": {
-                "metric_name": "net_displacement_velocity",
-                "value": 0.08,
-                "unit": "annual_rate",
-                "threshold": 0.20,
-                "status": "WARN",
-                "evidence_sha256": VALID_SHA256,
-            },
-        },
-        "report_sha256": VALID_SHA256,
+        "observation_id": observation_id,
+        "regime_kind": regime_kind,
+        "dimensions": dimensions,
+        "measurement_instrument": instrument,
+        "source_artifact_digests": source_artifact_digests,
+        "observed_at_utc": observed_at_utc,
         "executed_at_utc": "2026-12-24T10:00:00Z",
+        "trusted_base_manifest": _make_tcb_manifest(rgc.GATE_ID_POL_G2),
     }
     base.update(overrides)
+    if "observation_digest" not in overrides:
+        canonical_obs_payload = {
+            "artifact_kind": "measurement",
+            "can_grant_authority": False,
+            "counts_as_forecast": False,
+            "dimensions": base["dimensions"],
+            "measurement_instrument": base["measurement_instrument"],
+            "observation_id": str(base["observation_id"]).strip(),
+            "observed_at_utc": str(base["observed_at_utc"]).strip(),
+            "regime_kind": base["regime_kind"],
+            "schema_version": ev.POL_G2_OBS_SCHEMA_VERSION,
+            "source_artifact_digests": list(base.get("source_artifact_digests", [])),
+        }
+        base["observation_digest"] = ev._sha256_jcs_canonical_offline(canonical_obs_payload)
     return base
 
 
@@ -2189,145 +2188,7 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
 
     def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
-        import copy
-
-        # 1. Schema Draft 2020-12 fechado deve existir e declarar instrumento + dimensões econômicas.
-        schema_path = ROOT / rgc.POL_G2_EVIDENCE_SCHEMA_REL
-        self.assertTrue(schema_path.is_file(), msg=f"Schema ausente: {schema_path}")
-        schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
-        self.assertEqual(schema_doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
-        self.assertIs(schema_doc["additionalProperties"], False)
-        self.assertIn("measurement_instrument", schema_doc["required"])
-        self.assertIn("economic_dimensions", schema_doc["required"])
-
-        # 2. Bundle POL-G2 válido passa verificação offline (em memória e via arquivo) sem acoplar viability_observatory.
-        valid_bundle = _sign_bundle(
-            _make_pol_g2_payload(), signer_identity="auditor@independent-lab.org"
-        )
-        res_ok = ev.verify_evidence_bundle(valid_bundle)
-        self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
-        self.assertEqual(res_ok["gate"], rgc.GATE_POL_G2)
-        self.assertNotIn("arkhe_runtime.viability_observatory", sys.modules)
-        verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("viability_observatory", verifier_source)
-
-        with tempfile.TemporaryDirectory() as td:
-            bundle_file = _write_signed_bundle(Path(td), "pol-g2.json", copy.deepcopy(valid_bundle))
-            res_file = ev.verify_evidence_file(bundle_file)
-            self.assertTrue(res_file["ok"], msg=res_file["errors"])
-
-        # 3. Ausência do instrumento de medição ou de qualquer campo obrigatório falha fechado.
-        no_instrument = _make_pol_g2_payload()
-        del no_instrument["measurement_instrument"]
-        res_no_inst = ev.verify_evidence_bundle(
-            _sign_bundle(no_instrument, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_no_inst["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res_no_inst["error_codes"])
-
-        for field in (
-            "instrument_id",
-            "methodology",
-            "data_source",
-            "calibration_period",
-            "instrument_spec_sha256",
-            "independent_evaluator",
-        ):
-            with self.subTest(missing_instrument_field=field):
-                payload = _make_pol_g2_payload()
-                del payload["measurement_instrument"][field]
-                res = ev.verify_evidence_bundle(
-                    _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
-                )
-                self.assertFalse(res["ok"])
-                self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res["error_codes"])
-
-        # Placeholder, SHA-256 zerado e avaliador não-independente no instrumento falham fechado.
-        ph_inst = _make_pol_g2_payload()
-        ph_inst["measurement_instrument"]["methodology"] = "TODO"
-        res_ph_inst = ev.verify_evidence_bundle(
-            _sign_bundle(ph_inst, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_ph_inst["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res_ph_inst["error_codes"])
-
-        zero_inst = _make_pol_g2_payload()
-        zero_inst["measurement_instrument"]["instrument_spec_sha256"] = ev.ZERO_SHA256
-        res_zero_inst = ev.verify_evidence_bundle(
-            _sign_bundle(zero_inst, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_zero_inst["ok"])
-        self.assertIn(ev.EVIDENCE_ZERO_SHA256_FORBIDDEN, res_zero_inst["error_codes"])
-
-        self_eval_inst = _make_pol_g2_payload()
-        self_eval_inst["measurement_instrument"]["independent_evaluator"] = "rafael-arkhe"
-        res_self_eval = ev.verify_evidence_bundle(
-            _sign_bundle(self_eval_inst, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_self_eval["ok"])
-        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self_eval["error_codes"])
-
-        # 4. Ausência de economic_dimensions ou de qualquer dimensão obrigatória falha fechado.
-        no_dims = _make_pol_g2_payload()
-        del no_dims["economic_dimensions"]
-        res_no_dims = ev.verify_evidence_bundle(
-            _sign_bundle(no_dims, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_no_dims["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_MISSING, res_no_dims["error_codes"])
-
-        for dim_name in rgc.POL_G2_REQUIRED_DIMENSIONS:
-            with self.subTest(missing_dimension=dim_name):
-                payload = _make_pol_g2_payload()
-                del payload["economic_dimensions"][dim_name]
-                res = ev.verify_evidence_bundle(
-                    _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
-                )
-                self.assertFalse(res["ok"])
-                self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_MISSING, res["error_codes"])
-
-        # 5. Dimensão com status FAIL, valor booleano ou chave extra falha fechado.
-        failed_dim = _make_pol_g2_payload()
-        failed_dim["economic_dimensions"]["compute_concentration"]["status"] = "FAIL"
-        res_failed_dim = ev.verify_evidence_bundle(
-            _sign_bundle(failed_dim, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_failed_dim["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_FAILED, res_failed_dim["error_codes"])
-
-        bool_dim = _make_pol_g2_payload()
-        bool_dim["economic_dimensions"]["capital_distribution"]["value"] = True
-        res_bool_dim = ev.verify_evidence_bundle(
-            _sign_bundle(bool_dim, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_bool_dim["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_INVALID, res_bool_dim["error_codes"])
-
-        extra_key = _make_pol_g2_payload()
-        extra_key["economic_dimensions"]["unexpected_dimension"] = copy.deepcopy(
-            extra_key["economic_dimensions"]["compute_concentration"]
-        )
-        res_extra = ev.verify_evidence_bundle(
-            _sign_bundle(extra_key, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_extra["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES, res_extra["error_codes"])
-
-        # 6. tau_classification bloqueado, regime inválido e policy_gate divergente falham fechado.
-        bad_meta = _make_pol_g2_payload(
-            tau_classification="HIPÓTESE",
-            regime_classification="STABLE",
-            policy_gate="POL-G1",
-        )
-        res_bad_meta = ev.verify_evidence_bundle(
-            _sign_bundle(bad_meta, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_bad_meta["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_TAU_INVALID, res_bad_meta["error_codes"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_REGIME_INVALID, res_bad_meta["error_codes"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_POLICY_GATE_MISMATCH, res_bad_meta["error_codes"])
+        test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb()
 
     @staticmethod
     def _make_pol_g3_payload(**overrides: object) -> dict:
@@ -2595,6 +2456,132 @@ def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
         errors = []
         ev.validate_pol_g1_bundle(payload, errors)
         assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
+
+
+def test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb() -> None:
+    """Garante consolidação canônica POL-G2: rejeita legado, exige 4 dimensões, F0-I08 e TCB."""
+    import copy
+
+    # 1. Schema canônico Draft 2020-12 existe, é fechado e declara TCB + 4 dimensões + F0-I08; legado não existe.
+    schema_path = ROOT / rgc.POL_G2_EVIDENCE_SCHEMA_REL
+    assert schema_path.is_file(), f"Schema canônico POL-G2 ausente: {schema_path}"
+    legacy_schema_path = (
+        ROOT / "schemas" / "release-evidence" / "political-economy-regime.v1.schema.json"
+    )
+    assert not legacy_schema_path.exists(), (
+        f"Schema legado POL-G2 não deve existir: {legacy_schema_path}"
+    )
+
+    schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert schema_doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema_doc["additionalProperties"] is False
+    assert schema_doc["properties"]["schema"]["const"] == rgc.SCHEMA_POL_G2
+    assert schema_doc["properties"]["artifact_kind"]["const"] == "measurement"
+    assert schema_doc["properties"]["counts_as_forecast"]["const"] is False
+    assert "trusted_base_manifest" in schema_doc["required"]
+    assert "measurement_instrument" in schema_doc["required"]
+    assert "dimensions" in schema_doc["required"]
+    assert tuple(schema_doc["properties"]["dimensions"]["required"]) == (
+        "adoption",
+        "employment",
+        "wages",
+        "concentration",
+    )
+    assert rgc.POL_G2_REQUIRED_DIMENSIONS == ("adoption", "employment", "wages", "concentration")
+    assert rgc.GATE_ID_POL_G2 == "POL-G2"
+    assert rgc.RELEASE_GATE_ID_BY_CODE[rgc.GATE_POL_G2] == rgc.GATE_ID_POL_G2
+    assert rgc.GATE_ID_POL_G2 in rgc.ALLOWED_TCB_GATE_IDS
+
+    # 2. Formato legado não é aceito em SUPPORTED_SCHEMAS nem pelo verificador offline.
+    legacy_schema_id = "arkhe-evidence-political-economy-regime/v1"
+    assert legacy_schema_id not in ev.SUPPORTED_SCHEMAS
+    assert ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G2] == rgc.GATE_POL_G2
+
+    legacy_bundle = _sign_bundle(
+        _make_pol_g2_payload(schema=legacy_schema_id),
+        signer_identity="auditor@independent-lab.org",
+    )
+    res_legacy = ev.verify_evidence_bundle(legacy_bundle)
+    assert res_legacy["ok"] is False
+    assert "EVIDENCE_SCHEMA_UNSUPPORTED" in res_legacy["error_codes"]
+
+    # 3. Bundle POL-G2 canônico válido passa verificação offline (em memória e via arquivo) com TCB verificado.
+    valid_bundle = _sign_bundle(
+        _make_pol_g2_payload(),
+        signer_identity="auditor@independent-lab.org",
+    )
+    res_ok = ev.verify_evidence_bundle(valid_bundle)
+    assert res_ok["ok"] is True, res_ok["errors"]
+    assert res_ok["gate"] == rgc.GATE_POL_G2
+    assert res_ok["tcb_verified"] is True
+    assert "arkhe_runtime.viability_observatory" not in sys.modules
+    verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(encoding="utf-8")
+    assert "viability_observatory" not in verifier_source
+
+    with tempfile.TemporaryDirectory() as td:
+        bundle_file = _write_signed_bundle(Path(td), "pol-g2.json", copy.deepcopy(valid_bundle))
+        res_file = ev.verify_evidence_file(bundle_file)
+        assert res_file["ok"] is True, res_file["errors"]
+
+    # 4. Omissão ou gate_id divergente em trusted_base_manifest falha fechado.
+    no_tcb = _make_pol_g2_payload()
+    del no_tcb["trusted_base_manifest"]
+    res_no_tcb = ev.verify_evidence_bundle(
+        _sign_bundle(no_tcb, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_tcb["ok"] is False
+    assert rgc.EVIDENCE_TCB_MANIFEST_MISSING in res_no_tcb["error_codes"]
+
+    wrong_tcb_gate = _make_pol_g2_payload(
+        trusted_base_manifest=_make_tcb_manifest(rgc.GATE_ID_POL_G1)
+    )
+    res_wrong_tcb = ev.verify_evidence_bundle(
+        _sign_bundle(wrong_tcb_gate, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_wrong_tcb["ok"] is False
+    assert rgc.EVIDENCE_TCB_GATE_ID_MISMATCH in res_wrong_tcb["error_codes"]
+
+    # 5. Exigência estrita das 4 dimensões canônicas (adoption, employment, wages, concentration).
+    for dim_name in ("adoption", "employment", "wages", "concentration"):
+        payload = _make_pol_g2_payload()
+        del payload["dimensions"][dim_name]
+        res_missing_dim = ev.verify_evidence_bundle(
+            _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+        )
+        assert res_missing_dim["ok"] is False
+        assert ev.EVIDENCE_POL_G2_DIMENSIONS_INVALID in res_missing_dim["error_codes"]
+
+    extra_dim_payload = _make_pol_g2_payload()
+    extra_dim_payload["dimensions"]["compute_concentration"] = 0.2
+    res_extra_dim = ev.verify_evidence_bundle(
+        _sign_bundle(extra_dim_payload, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_extra_dim["ok"] is False
+    assert rgc.EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES in res_extra_dim["error_codes"]
+
+    # 6. F0-I08: forecast disfarçado como observação de regime econômico falha fechado.
+    forecast_payload = _make_pol_g2_payload(artifact_kind="forecast", counts_as_forecast=True)
+    res_forecast = ev.verify_evidence_bundle(
+        _sign_bundle(forecast_payload, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_forecast["ok"] is False
+    assert ev.EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN in res_forecast["error_codes"]
+
+    # 7. Ausência de measurement_instrument e observation_digest adulterado falham fechado.
+    no_instrument = _make_pol_g2_payload()
+    del no_instrument["measurement_instrument"]
+    res_no_inst = ev.verify_evidence_bundle(
+        _sign_bundle(no_instrument, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_inst["ok"] is False
+    assert ev.EVIDENCE_POL_G2_INSTRUMENT_INVALID in res_no_inst["error_codes"]
+
+    tampered_digest = _make_pol_g2_payload(observation_digest="f" * 64)
+    res_tampered = ev.verify_evidence_bundle(
+        _sign_bundle(tampered_digest, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_tampered["ok"] is False
+    assert ev.EVIDENCE_POL_G2_DIGEST_INVALID in res_tampered["error_codes"]
 
 
 if __name__ == "__main__":
