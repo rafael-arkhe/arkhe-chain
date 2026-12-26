@@ -575,7 +575,16 @@ impl PhotonicTelemetryCollector {
                             .fetch_add(1, Ordering::Relaxed);
                         match source.sample().await {
                             Ok(sample) => {
-                                worker_buffer.publish(sample);
+                                if sample.cadence_ms == 0
+                                    || sample.cadence_ms > GNMI_TELEMETRY_CADENCE_MS
+                                {
+                                    worker_buffer.record_source_error(format!(
+                                        "amostra gNMI com cadência inválida ({} ms > {} ms); rejeitada fail-closed",
+                                        sample.cadence_ms, GNMI_TELEMETRY_CADENCE_MS
+                                    ));
+                                } else {
+                                    worker_buffer.publish(sample);
+                                }
                             }
                             Err(err) => {
                                 worker_buffer.record_source_error(err);
