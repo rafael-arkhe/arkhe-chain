@@ -100,6 +100,13 @@ fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilde
     req
 }
 
+fn current_w3c_extra_headers() -> Vec<(String, String)> {
+    arkhe_telemetry::current_w3c_headers()
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
+}
+
 fn build_streaming_http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -181,12 +188,14 @@ impl OllamaLlmProvider {
 impl LlmProvider for OllamaLlmProvider {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String> {
         let user = format_grounded_user_prompt(query, chunks);
+        let extra_headers = current_w3c_extra_headers();
         let completion = self
             .client
-            .chat(
+            .chat_with_headers(
                 GROUNDED_SYSTEM_PROMPT,
                 &user,
                 Some(grounded_answer_json_schema()),
+                &extra_headers,
             )
             .await
             .map_err(|e| format!("ollama: {e}"))?;
@@ -378,13 +387,15 @@ impl<T: HttpTransport> VllmOpenAiCompatibleProvider<T> {
 impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String> {
         let user = format_grounded_user_prompt(query, chunks);
+        let extra_headers = current_w3c_extra_headers();
         let content = self
             .adapter
-            .chat_completion(
+            .chat_completion_with_headers(
                 Some(GROUNDED_SYSTEM_PROMPT),
                 &user,
                 None,
                 Some(json!({ "type": "json_object" })),
+                &extra_headers,
             )
             .await
             .map_err(|e| format!("vllm: {e}"))?;

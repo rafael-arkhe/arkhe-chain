@@ -2,10 +2,54 @@
 //! Model output is untrusted data, never authorization.
 pub mod providers;
 
+use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
+
+const RESERVED_EXTRA_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "cookie",
+    "x-api-key",
+    "x-goog-api-key",
+];
+
+pub(crate) fn validate_request_extra_headers(
+    extra_headers: &[(String, String)],
+) -> Result<Vec<(HeaderName, HeaderValue)>, &'static str> {
+    let mut validated = Vec::with_capacity(extra_headers.len());
+    for (name, value) in extra_headers {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed != name.as_str()
+            || name.contains(['\r', '\n', '\0'])
+            || value.contains(['\r', '\n', '\0'])
+        {
+            return Err("cabeçalho extra inválido ou contém caracteres de controle CR/LF");
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if RESERVED_EXTRA_HEADERS.contains(&lower.as_str()) {
+            return Err("cabeçalho extra reservado não permitido");
+        }
+        let header_name = HeaderName::from_bytes(trimmed.as_bytes())
+            .map_err(|_| "nome de cabeçalho HTTP inválido")?;
+        let header_value =
+            HeaderValue::from_str(value).map_err(|_| "valor de cabeçalho HTTP inválido")?;
+        validated.push((header_name, header_value));
+    }
+    Ok(validated)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -131,17 +175,23 @@ impl OllamaClient {
         }
         Ok(value)
     }
-    async fn get(&self, path: &str) -> Result<Value, Error> {
-        let response = self
-            .client
-            .get(self.endpoint(path)?)
-            .send()
-            .await
-            .map_err(|_| Error::Unavailable)?;
+    async fn get(
+        &self,
+        path: &str,
+        extra_headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<Value, Error> {
+        let mut req = self.client.get(self.endpoint(path)?);
+        for (name, value) in extra_headers {
+            req = req.header(name, value);
+        }
+        let response = req.send().await.map_err(|_| Error::Unavailable)?;
         self.body(response).await
     }
-    pub async fn validate_model(&self) -> Result<(), Error> {
-        let tags = self.get("api/tags").await?;
+    async fn validate_model_with_headers(
+        &self,
+        extra_headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<(), Error> {
+        let tags = self.get("api/tags", extra_headers).await?;
         let models = tags
             .get("models")
             .and_then(Value::as_array)
@@ -166,9 +216,12 @@ impl OllamaClient {
         }
         Ok(())
     }
+    pub async fn validate_model(&self) -> Result<(), Error> {
+        self.validate_model_with_headers(&[]).await
+    }
     pub async fn status(&self) -> Result<Status, Error> {
         let version = self
-            .get("api/version")
+            .get("api/version", &[])
             .await?
             .get("version")
             .and_then(Value::as_str)
@@ -188,21 +241,33 @@ impl OllamaClient {
         user: &str,
         schema: Option<Value>,
     ) -> Result<Completion, Error> {
+        self.chat_with_headers(system, user, schema, &[]).await
+    }
+
+    /// Executa inferência `/api/chat` propagando cabeçalhos HTTP extras validados
+    /// (por exemplo, `traceparent`/`tracestate` W3C) em todas as chamadas ao upstream.
+    pub async fn chat_with_headers(
+        &self,
+        system: &str,
+        user: &str,
+        schema: Option<Value>,
+        extra_headers: &[(String, String)],
+    ) -> Result<Completion, Error> {
+        let validated_headers = validate_request_extra_headers(extra_headers)
+            .map_err(|msg| Error::Configuration(msg.into()))?;
         if system.len() + user.len() > 32 * 1024 {
             return Err(Error::Configuration("prompt exceeds 32 KiB".into()));
         }
-        self.validate_model().await?;
+        self.validate_model_with_headers(&validated_headers).await?;
         let mut request = json!({"model":self.config.model,"stream":false,"think":false,"keep_alive":"5m","messages":[{"role":"system","content":system},{"role":"user","content":user}],"options":{"temperature":0,"num_ctx":self.config.context_tokens,"num_predict":self.config.max_output_tokens}});
         if let Some(schema) = schema {
             request["format"] = schema;
         }
-        let response = self
-            .client
-            .post(self.endpoint("api/chat")?)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|_| Error::Unavailable)?;
+        let mut req = self.client.post(self.endpoint("api/chat")?).json(&request);
+        for (name, value) in &validated_headers {
+            req = req.header(name, value);
+        }
+        let response = req.send().await.map_err(|_| Error::Unavailable)?;
         let response = self.body(response).await?;
         if response.get("done").and_then(Value::as_bool) != Some(true)
             || response
@@ -232,7 +297,7 @@ impl OllamaClient {
             .ok_or_else(|| Error::InvalidResponse("empty model output".into()))?
             .to_string();
         // Detect observable tag drift during inference. This is not atomic weight attestation.
-        self.validate_model().await?;
+        self.validate_model_with_headers(&validated_headers).await?;
         Ok(Completion {
             model: self.config.model.clone(),
             model_digest: self.config.model_digest.clone(),
@@ -240,17 +305,5 @@ impl OllamaClient {
             eval_count: response.get("eval_count").and_then(Value::as_u64),
             total_duration: response.get("total_duration").and_then(Value::as_u64),
         })
-    }
-
-    /// Executa inferência `/api/chat` propagando cabeçalhos HTTP extras validados
-    /// (por exemplo, `traceparent`/`tracestate` W3C) em todas as chamadas ao upstream.
-    pub async fn chat_with_headers(
-        &self,
-        system: &str,
-        user: &str,
-        schema: Option<Value>,
-        _extra_headers: &[(String, String)],
-    ) -> Result<Completion, Error> {
-        self.chat(system, user, schema).await
     }
 }
