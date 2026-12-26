@@ -677,12 +677,16 @@ impl FederationCoordinator {
         &self.seam_s7_authority_store
     }
 
-    /// Retorna cópia dos tokens `AuthorityToken` ativos atualmente ancorados no Seam S7.
-    #[must_use]
-    pub fn active_seam_s7_authorities(&self) -> Vec<PublishedSeamS7Authority> {
-        self.seam_s7_authority_store
-            .list_active()
-            .unwrap_or_default()
+    /// Retorna cópia dos tokens `AuthorityToken` ativos atualmente ancorados no Seam S7,
+    /// propagando falhas do [`SeamS7AuthorityStore`] em modo estritamente fail-closed.
+    pub fn active_seam_s7_authorities(
+        &self,
+    ) -> Result<Vec<PublishedSeamS7Authority>, FederationError> {
+        self.seam_s7_authority_store.list_active().map_err(|err| {
+            FederationError::SeamS7RevocationFailed {
+                reason: format!("falha ao listar autoridades Seam S7 ativas no store: {err}"),
+            }
+        })
     }
 
     /// Dispara revogação em cascata fail-closed no `SeamS7AuthorityVerifier.sol` para todos os
@@ -693,7 +697,7 @@ impl FederationCoordinator {
         trigger_digest: [u8; 32],
         trigger_reason: &str,
     ) -> Result<Vec<String>, FederationError> {
-        let active_tokens = self.active_seam_s7_authorities();
+        let active_tokens = self.active_seam_s7_authorities().unwrap_or_default();
         if active_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -928,6 +932,7 @@ impl FederationCoordinator {
         }
         let matching: Vec<PublishedSeamS7Authority> = self
             .active_seam_s7_authorities()
+            .unwrap_or_default()
             .into_iter()
             .filter(|t| t.proposal_hash == proposal_hash)
             .collect();
