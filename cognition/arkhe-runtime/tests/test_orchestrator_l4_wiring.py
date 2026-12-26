@@ -4701,7 +4701,8 @@ def test_orchestrator_couples_constitutional_self_reference_and_rejects_none_or_
     forged_env = SelfReferenceEnvelope(
         recursion_depth=0,
         lineage_hashes=("sha256:forged-orch",),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="simulate",
         constitutional_receipt_digest="sha256:" + "0" * 64,
     )
     ro_forged = cycle.evaluate_l4_gate_readonly(decision, self_reference=forged_env)

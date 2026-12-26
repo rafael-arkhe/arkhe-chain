@@ -152,6 +152,70 @@ class TestOciosoRunner(unittest.TestCase):
             rc = ocioso.main(["gpus", "--min-vram-gb", "16"])
         self.assertEqual(rc, 0)
 
+    def test_build_gpu_payload_and_submit_guards(self) -> None:
+        args = ocioso.build_parser().parse_args(
+            [
+                "submit",
+                "--modo",
+                "gpu",
+                "--modelo",
+                "RTX 3090",
+                "--vram-gb",
+                "24",
+                "--comando",
+                "nvidia-smi",
+                "--limite-min",
+                "5",
+                "--output-dir",
+                "out",
+                "--confirm-price",
+                "--max-tempo-cent",
+                "10",
+            ]
+        )
+        payload = ocioso.build_task_payload(args)
+        self.assertEqual(payload["modo"], "gpu")
+        self.assertEqual(payload["modelo"], "RTX 3090")
+        self.assertEqual(payload["vram_gb"], 24)
+
+        def fake_no_saldo(method: str, url: str, *, api_key=None, body=None, timeout=30):
+            return {
+                "preco_h_cent": 112,
+                "preco_gb_cent": 50,
+                "tempo_maximo_cent": 10,
+                "dados": {"maximo_cent": 51},
+                "total_maximo_cent": 61,
+                "saldo_ok": False,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args.output_dir = tmp
+            with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                with mock.patch.object(ocioso, "http_json", side_effect=fake_no_saldo):
+                    with self.assertRaises(ocioso.OciosoError) as ctx:
+                        ocioso.cmd_submit(args)
+            self.assertIn("saldo_ok=false", str(ctx.exception))
+
+        def fake_ok(method: str, url: str, *, api_key=None, body=None, timeout=30):
+            if url.endswith("/api/tarefas/orcamento"):
+                return {
+                    "preco_h_cent": 112,
+                    "preco_gb_cent": 50,
+                    "tempo_maximo_cent": 10,
+                    "dados": {"maximo_cent": 51},
+                    "total_maximo_cent": 61,
+                    "saldo_ok": True,
+                }
+            return {"id": "t-194", "estado": "concluida", "log": "ok\n"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args.output_dir = tmp
+            with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                with mock.patch.object(ocioso, "http_json", side_effect=fake_ok):
+                    rc = ocioso.cmd_submit(args)
+            self.assertEqual(rc, 0)
+            self.assertTrue((Path(tmp) / "task.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
