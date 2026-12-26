@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_db_arch_adversarial_contracts import DbArchEngineProtocol
+
 # =============================================================================
 # Constantes Canônicas AACA DB-ASI
 # =============================================================================
@@ -530,6 +532,25 @@ class DbAsiEngineProtocol(Protocol):
         ...
 
 
+@runtime_checkable
+class DbArchAdversarialEngineFactoryProtocol(Protocol):
+    """Contrato canônico de fábrica para acoplar o harness adversarial ao motor real DB-ASI."""
+
+    def __call__(self) -> DbArchEngineProtocol:
+        """Instancia e retorna um motor compatível com `DbArchEngineProtocol`."""
+        ...
+
+
+def create_adversarial_engine() -> DbArchEngineProtocol:
+    """Declaração de contrato para instanciação do motor adversarial real (`aaca_db_arch_engine`).
+
+    A implementação concreta reside em `arkhe_runtime.aaca_db_arch_engine.create_adversarial_engine`.
+    """
+    raise NotImplementedError(
+        "create_adversarial_engine() é implementado em arkhe_runtime.aaca_db_arch_engine."
+    )
+
+
 # =============================================================================
 # JSON Schemas Draft 2020-12 (`additionalProperties: false` recursivo)
 # =============================================================================
@@ -844,6 +865,8 @@ __all__ = [
     "SNAPSHOT_ID_PATTERN",
     "AacaDbArchError",
     "CommitReceipt",
+    "DbArchAdversarialEngineFactoryProtocol",
+    "DbArchEngineProtocol",
     "DbAsiAssessmentBundle",
     "DbAsiEnforcementVerdict",
     "DbAsiEngineProtocol",
@@ -863,6 +886,7 @@ __all__ = [
     "O0ReconciliationRecord",
     "SafeReclaimWatermark",
     "SnapshotWatermarkEntry",
+    "create_adversarial_engine",
     "get_db_arch_schema",
     "list_db_arch_schema_names",
 ]

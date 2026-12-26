@@ -14,6 +14,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -21,6 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import verify_federation_contract as contract  # noqa: E402
+import verify_photonic_receipt_v1_h5 as photonic_wrapper  # noqa: E402
 
 PROTO_REL = Path("integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto")
 LIB_RS_REL = Path("integration/arkhe-federation-proto/src/lib.rs")
@@ -1099,6 +1101,67 @@ class VerifyFederationContractTests(unittest.TestCase):
             "Chamadas a `json.dumps`/`json.dump` sem `allow_nan=False` detectadas em "
             f"verificadores (AACA/F0.1 exige serialização JSON estrita): {violations}",
         )
+
+    def test_photonic_receipt_wrapper_enforces_strict_json_f01(self) -> None:
+        """Valida fail-closed F0.1 em `verify_photonic_receipt_v1_h5` para saída e entrada JSON."""
+        fake_bin = Path("/fake/photonic-h5-verifier")
+        invalid_outputs = (
+            ("duplicate_raw_key", '{"status": "PASS", "status": "FAIL_CLOSED"}'),
+            ("duplicate_nfc_key", '{"caf\\u00e9": 1, "cafe\\u0301": 2, "status": "PASS"}'),
+            ("non_finite_nan", '{"status": "PASS", "score": NaN}'),
+            ("non_finite_infinity", '{"status": "PASS", "score": Infinity}'),
+            ("non_finite_neg_infinity", '{"status": "PASS", "score": -Infinity}'),
+            ("non_object_root", "[1, 2, 3]"),
+        )
+        for case_name, bad_stdout in invalid_outputs:
+            with self.subTest(case=case_name):
+                fake_proc = subprocess.CompletedProcess(
+                    args=[str(fake_bin)],
+                    returncode=0,
+                    stdout=bad_stdout.encode("utf-8"),
+                    stderr=b"",
+                )
+                with (
+                    mock.patch.object(
+                        photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin
+                    ) as mock_resolve,
+                    mock.patch.object(
+                        photonic_wrapper.subprocess, "run", return_value=fake_proc
+                    ) as mock_run,
+                ):
+                    verdict = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+                mock_resolve.assert_called_once_with()
+                mock_run.assert_called_once()
+                self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+                self.assertEqual(verdict["rejection_codes"], ["VERIFIER_INVALID_OUTPUT"], verdict)
+
+        # Controle positivo: objeto JSON estrito válido deve ser preservado.
+        valid_payload = '{"schema": "arkhe-photonic-h5-verification-verdict/v1", "status": "PASS"}'
+        valid_proc = subprocess.CompletedProcess(
+            args=[str(fake_bin)],
+            returncode=0,
+            stdout=valid_payload.encode("utf-8"),
+            stderr=b"",
+        )
+        with (
+            mock.patch.object(photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin),
+            mock.patch.object(photonic_wrapper.subprocess, "run", return_value=valid_proc),
+        ):
+            ok_verdict = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+        self.assertEqual(ok_verdict["status"], "PASS", ok_verdict)
+
+        # Entrada não-finita em `verify_bundle_dict` deve falhar fechado antes de invocar o binário.
+        for label, bad_value in (
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+            ("neg_inf", float("-inf")),
+        ):
+            with self.subTest(bundle_value=label):
+                with mock.patch.object(photonic_wrapper, "verify_bundle_json_text") as mock_verify:
+                    verdict = photonic_wrapper.verify_bundle_dict({"x": bad_value})
+                mock_verify.assert_not_called()
+                self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+                self.assertEqual(verdict["rejection_codes"], ["INVALID_BUNDLE_TYPE"], verdict)
 
     def test_strict_json_f01_and_nfc_jcs_contract(self) -> None:
         """Valida o contrato F0.1 (`loads_strict_json`, `loads_strict_json_object`, `sha256_nfc_jcs_json`)."""

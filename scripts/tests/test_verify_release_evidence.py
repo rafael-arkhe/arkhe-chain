@@ -547,7 +547,10 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             "podman-containment.v1.schema.json",
             "acal-epistemic-qualification.v1.schema.json",
             "aaca-algorithmic-competence.v1.schema.json",
+            "political-economy-concentration.v1.schema.json",
             "political-economy-regime-observation.v1.schema.json",
+            "political-economy-pol-g3.v1.schema.json",
+            "trusted-base-manifest.v1.schema.json",
         }
         actual = {p.name for p in schema_dir.glob("*.json")}
         self.assertTrue(expected.issubset(actual), msg=f"Missing schemas: {expected - actual}")
@@ -2458,6 +2461,85 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.POL_G2_OBSERVATION_SCHEMA], rgc.GATE_POL_G2)
         self.assertNotIn("arkhe-evidence-political-economy-regime/v1", ev.SUPPORTED_SCHEMAS)
         self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G3], rgc.GATE_POL_G3)
+
+    def test_pol_g1_g2_g3_bundles_conform_to_root_draft202012_schemas(self) -> None:
+        """Valida bundles completos POL-G1/G2/G3 contra schemas raiz Draft 2020-12 e paridade de gate_id no TCB."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        tcb_schema = json.loads(
+            (schema_dir / "trusted-base-manifest.v1.schema.json").read_text(encoding="utf-8")
+        )
+        sig_schema = json.loads(
+            (schema_dir / "signature-envelope.v1.schema.json").read_text(encoding="utf-8")
+        )
+
+        tcb_gate_enum = tcb_schema["properties"]["gate_id"]["enum"]
+        self.assertEqual(
+            set(tcb_gate_enum),
+            set(rgc.ALLOWED_TCB_GATE_IDS),
+            msg=(
+                "Drift entre trusted-base-manifest.v1.schema.json (properties.gate_id.enum) "
+                "e release_governance_contract.ALLOWED_TCB_GATE_IDS"
+            ),
+        )
+
+        signed_pol_g1, _ = self._sign_pol_g1_ed25519(self._make_pol_g1_payload())
+        signed_pol_g2 = _sign_bundle(
+            _make_pol_g2_payload(), signer_identity="auditor@independent-lab.org"
+        )
+        signed_pol_g3, _ = self._sign_pol_g1_ed25519(self._make_pol_g3_payload())
+
+        cases = (
+            ("POL-G1", "political-economy-concentration.v1.schema.json", signed_pol_g1),
+            ("POL-G2", "political-economy-regime-observation.v1.schema.json", signed_pol_g2),
+            ("POL-G3", "political-economy-pol-g3.v1.schema.json", signed_pol_g3),
+        )
+
+        loaded_root_schemas: dict[str, dict] = {}
+        for gate_label, schema_name, bundle in cases:
+            schema_doc = json.loads((schema_dir / schema_name).read_text(encoding="utf-8"))
+            loaded_root_schemas[schema_name] = schema_doc
+            with self.subTest(gate=gate_label, check="refs_and_tcb_enum"):
+                self.assertEqual(
+                    schema_doc["properties"]["trusted_base_manifest"],
+                    {"$ref": "./trusted-base-manifest.v1.schema.json"},
+                )
+                self.assertEqual(
+                    schema_doc["properties"]["signature"],
+                    {"$ref": "./signature-envelope.v1.schema.json"},
+                )
+                self.assertIn(bundle["trusted_base_manifest"]["gate_id"], tcb_gate_enum)
+
+        try:
+            import jsonschema
+            import referencing
+            import referencing.jsonschema
+        except ImportError:
+            return
+
+        resources = [
+            (
+                doc["$id"],
+                referencing.Resource.from_contents(
+                    doc, default_specification=referencing.jsonschema.DRAFT202012
+                ),
+            )
+            for doc in (tcb_schema, sig_schema, *loaded_root_schemas.values())
+        ]
+        registry = referencing.Registry().with_resources(resources)
+
+        for gate_label, schema_name, bundle in cases:
+            schema_doc = loaded_root_schemas[schema_name]
+            with self.subTest(gate=gate_label, check="draft202012_root_validation"):
+                jsonschema.Draft202012Validator.check_schema(schema_doc)
+                validator = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+                validator.validate(bundle)
+
+                tampered = copy.deepcopy(bundle)
+                tampered["trusted_base_manifest"]["gate_id"] = "POL-G99-INVALID"
+                with self.assertRaises(jsonschema.ValidationError):
+                    validator.validate(tampered)
 
 
 def test_pol_g2_rejects_legacy_schema_and_requires_tcb() -> None:

@@ -210,8 +210,11 @@ def verify_bundle_json_text(
             "VERIFIER_EMPTY_OUTPUT",
         )
     try:
-        verdict = loads_strict_json_object(stdout, context="veredito do photonic-h5-verifier")
-    except (json.JSONDecodeError, ValueError) as exc:
+        verdict = loads_strict_json_object(
+            stdout,
+            context="veredito do photonic-h5-verifier",
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
         return _fail_closed_verdict(
             f"FAIL_CLOSED: saída JSON inválida do photonic-h5-verifier: {exc}",
             "VERIFIER_INVALID_OUTPUT",
@@ -233,11 +236,16 @@ def verify_bundle_dict(
             "INVALID_BUNDLE_TYPE",
         )
     try:
-        raw_text = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        raw_text = json.dumps(
+            bundle,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
     except (TypeError, ValueError) as exc:
         return _fail_closed_verdict(
-            f"FAIL_CLOSED: bundle contém valor não serializável em JSON estrito AACA/F0.1: {exc}",
-            "INVALID_BUNDLE_JSON",
+            f"FAIL_CLOSED: bundle não serializável em JSON estrito AACA/F0.1: {exc}",
+            "INVALID_BUNDLE_TYPE",
         )
     return verify_bundle_json_text(
         raw_text,
