@@ -76,6 +76,9 @@ V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
+NO_FIRING_ALERTS_CODE = "NO_FIRING_ALERTS"
+TIMELINE_CEILING_INFLATED_CODE = "TIMELINE_CEILING_INFLATED"
+TIMELINE_SEVERITY_MISMATCH_CODE = "TIMELINE_SEVERITY_MISMATCH"
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
@@ -232,6 +235,18 @@ class AlertContext:
     instance: str = ""
     decision: str = ""
     tenant_id: str = ""
+    firing_alerts_count: int = 1
+    resolved_alerts_ignored: int = 0
+    suppressed_alerts_count: int = 0
+    secondary_alertnames: tuple[str, ...] = ()
+
+    @property
+    def requires_l5(self) -> bool:
+        """Indica se o alerta exige contenção obrigatória TRACE L5."""
+        return (
+            self.category in MANDATORY_L5_CATEGORIES
+            or self.alertname in MANDATORY_L5_ALERTNAMES
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -914,7 +929,9 @@ def _verify_timeline(
     findings: list[VerificationFinding],
     *,
     max_mttr_seconds: float | None = None,
+    alert_meta: dict[str, Any] | None = None,
 ) -> None:
+    _ = alert_meta
     rel = "timeline.json"
     required_ts = ("detected_at", "alerted_at", "contained_at")
     parsed_ts: dict[str, datetime] = {}
@@ -1307,6 +1324,25 @@ def _validate_tenant_id(value: str) -> str:
             f"Campo 'tenant_id' inválido ou rejeitado contra injeção de caracteres: {value!r}."
         )
     return cleaned
+
+
+def _select_primary_firing_alert(
+    alerts: list[Any],
+    *,
+    default_status: str = "firing",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Contrato do seletor determinístico multi-alerta (implementação completa no commit seguinte)."""
+    _ = default_status
+    if not alerts or not isinstance(alerts[0], dict):
+        raise ValueError(
+            "Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'."
+        )
+    return alerts[0], {
+        "firing_alerts_count": len(alerts),
+        "resolved_alerts_ignored": 0,
+        "suppressed_alerts_count": max(0, len(alerts) - 1),
+        "secondary_alertnames": (),
+    }
 
 
 def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> AlertContext:
