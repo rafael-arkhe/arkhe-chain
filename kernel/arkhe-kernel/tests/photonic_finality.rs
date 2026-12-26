@@ -2985,3 +2985,323 @@ async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
         PhotonicRejectionCode::RejectedInvalidReceipt
     );
 }
+
+// ============================================================================
+// Coletor assíncrono gNMI (100 ms) lock-free acoplado ao ContainmentGate
+// ============================================================================
+#[tokio::test]
+async fn test_async_gnmi_collector_wired_into_containment_gate_enforces_100ms_and_i12() {
+    use arkhe_kernel::photonic_telemetry_collector::{
+        LockFreePhotonicSnapshotBuffer, PhotonicCollectorSample, PhotonicTelemetryCollector,
+        PhotonicTelemetryCollectorConfig, PhotonicTelemetrySource,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let expected_egress = OpticalIoFingerprint::expected_egress_digest(
+        &act.route,
+        &act.tenant,
+        &envelope.wavelength_id,
+        &envelope.switch_port,
+    );
+
+    let make_sample = |seq: u64,
+                       sampled_at_ns: u64,
+                       cadence_ms: u64,
+                       pre_fec_ber_e12: u64,
+                       observed_egress_digest: Digest32|
+     -> PhotonicCollectorSample {
+        PhotonicCollectorSample {
+            sequence: seq,
+            cadence_ms,
+            sampled_at_ns,
+            pre_fec_ber_e12,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 4,
+            measured_power_mw: 250,
+            measured_temp_c: 64,
+            hardware_fingerprint: envelope.expected_fingerprint,
+            observed_egress_digest,
+        }
+    };
+
+    // 1) Buffer lock-free vazio acoplado ao ContainmentGate -> falha fechado com RejectedTelemetryMissing.
+    let empty_buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+    let sink_empty = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate_empty = build_gate(Arc::clone(&sink_empty))
+        .with_photonic_evidence_provider(
+            Arc::clone(&empty_buffer) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+    let err_empty = gate_empty
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("buffer lock-free vazio deve falhar fechado no ContainmentGate");
+    assert_eq!(
+        err_empty.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert!(gate_empty.photonic_evidence_records().is_empty());
+
+    // 2) Coletor assíncrono lock-free acoplado ao ContainmentGate via with_photonic_evidence_provider.
+    struct ControlledCollectorSource {
+        seq: AtomicU64,
+        fail_next: AtomicBool,
+        next_sample: Mutex<PhotonicCollectorSample>,
+    }
+
+    #[async_trait]
+    impl PhotonicTelemetrySource for ControlledCollectorSource {
+        async fn sample(&self) -> Result<PhotonicCollectorSample, String> {
+            if self.fail_next.load(Ordering::Acquire) {
+                return Err("timeout na subscrição gNMI".into());
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut s = *self.next_sample.lock().unwrap();
+            s.sequence = seq;
+            Ok(s)
+        }
+    }
+
+    let nominal_sample = make_sample(
+        1,
+        envelope.now_ns - 20_000_000, // 20 ms atrás (<= 100 ms)
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        expected_egress,
+    );
+    let source = Arc::new(ControlledCollectorSource {
+        seq: AtomicU64::new(0),
+        fail_next: AtomicBool::new(false),
+        next_sample: Mutex::new(nominal_sample),
+    });
+
+    let collector = PhotonicTelemetryCollector::start(
+        Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
+        PhotonicTelemetryCollectorConfig {
+            poll_interval: Duration::from_millis(10),
+            fail_closed_on_source_error: true,
+            stream_id: "gnmi-cpo-lockfree-01".into(),
+            tap_id: "optical-tap-lockfree-01".into(),
+        },
+    );
+    let reader = collector.reader();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor assíncrono deve publicar amostras no buffer lock-free");
+
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(
+            Arc::new(reader.clone()) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+
+    // 2a) Amostra nominal (<= 100 ms) + egress_digest reconciliado -> efetivado e ancorado em V1/H5.
+    let outcome = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect(
+            "coletor lock-free acoplado ao ContainmentGate deve autorizar amostra válida <= 100 ms",
+        );
+    assert_eq!(outcome.gnmi_sample.stream_id, "gnmi-cpo-lockfree-01");
+    assert_eq!(outcome.io_fingerprint.tap_id, "optical-tap-lockfree-01");
+    assert_eq!(outcome.io_fingerprint.egress_digest, expected_egress);
+    assert_eq!(outcome.evidence.mmr_leaf_index, 0);
+    assert_eq!(gate.photonic_evidence_records().len(), 1);
+
+    // 3) Corte estrito de 100 ms: amostra com 101 ms de idade (que passaria em política de 250 ms)
+    // deve ser rejeitada fail-closed pelo ContainmentGate com RejectedTelemetryMissing.
+    let stale_101ms = make_sample(
+        10,
+        envelope.now_ns - 101_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        expected_egress,
+    );
+    *source.next_sample.lock().unwrap() = stale_101ms;
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra obsoleta de 101 ms");
+
+    let mut act_stale = fixture_act();
+    act_stale.nonce = "nonce-lockfree-stale-101ms".into();
+    let err_stale = gate
+        .authorize_photonic_act_with_evidence(&act_stale, &envelope)
+        .await
+        .expect_err("amostra com 101 ms deve ser rejeitada pelo corte estrito de 100 ms");
+    assert_eq!(
+        err_stale.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+
+    // 4) Divergência de fingerprint de I/O no network tap -> RejectedFingerprintMismatch.
+    let rogue_egress = Digest32::blake3(b"TEST:ROGUE:EGRESS\0", b"hijacked-lane");
+    *source.next_sample.lock().unwrap() = make_sample(
+        20,
+        envelope.now_ns - 15_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        rogue_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra com egress_digest divergente");
+
+    let mut act_mismatch = fixture_act();
+    act_mismatch.nonce = "nonce-lockfree-io-mismatch".into();
+    let err_mismatch = gate
+        .authorize_photonic_act_with_evidence(&act_mismatch, &envelope)
+        .await
+        .expect_err("divergência de egress_digest no tap deve falhar fechado");
+    assert_eq!(
+        err_mismatch.code,
+        PhotonicRejectionCode::RejectedFingerprintMismatch
+    );
+
+    // 5) Tripwire PHOT-I12 (aritmética inteira u64/u128, sem f64): 10x/dia -> L2 e 100x/dia -> L3 Ring 6.
+    *source.next_sample.lock().unwrap() = make_sample(
+        30,
+        envelope.now_ns - 10_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        100, // 10x baseline (10) em 86_400 s -> L2
+        expected_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra L2 PHOT-I12");
+
+    let mut act_l2 = fixture_act();
+    act_l2.nonce = "nonce-lockfree-i12-l2".into();
+    let err_l2 = gate
+        .authorize_photonic_act_with_evidence(&act_l2, &envelope)
+        .await
+        .expect_err("PHOT-I12 >= 1 década/dia deve rejeitar com L2");
+    assert_eq!(err_l2.code, PhotonicRejectionCode::RejectedLinkDegradation);
+    assert_eq!(
+        err_l2.degradation_tier,
+        Some(PhotonicDegradationTier::L2ControlledDegradation)
+    );
+
+    *source.next_sample.lock().unwrap() = make_sample(
+        40,
+        envelope.now_ns - 10_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        1_000, // 100x baseline (10) em 86_400 s -> L3 Ring 6
+        expected_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra L3 PHOT-I12");
+
+    let mut act_l3 = fixture_act();
+    act_l3.nonce = "nonce-lockfree-i12-l3".into();
+    let err_l3 = gate
+        .authorize_photonic_act_with_evidence(&act_l3, &envelope)
+        .await
+        .expect_err("PHOT-I12 >= 2 décadas/dia deve rejeitar com L3 Ring 6");
+    assert_eq!(err_l3.code, PhotonicRejectionCode::RejectedLinkDegradation);
+    assert_eq!(
+        err_l3.degradation_tier,
+        Some(PhotonicDegradationTier::L3LinkQuarantine)
+    );
+    assert_eq!(gate.ring6_photonic_escalations().len(), 2);
+
+    // 6) Falha na fonte gNMI coloca o leitor lock-free em modo fail-closed no ContainmentGate.
+    source.fail_next.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector.telemetry().source_errors.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve registrar erro na fonte gNMI");
+
+    let mut act_after_err = fixture_act();
+    act_after_err.nonce = "nonce-lockfree-source-err".into();
+    let err_source = gate
+        .authorize_photonic_act_with_evidence(&act_after_err, &envelope)
+        .await
+        .expect_err("falha na fonte gNMI deve falhar fechado no ContainmentGate");
+    assert_eq!(
+        err_source.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert!(!reader.is_healthy());
+
+    collector.shutdown().await;
+}

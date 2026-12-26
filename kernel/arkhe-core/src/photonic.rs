@@ -17,7 +17,10 @@
 //!   via `SignedPolicyBundle` acoplado ao `ContainmentGate`;
 //! - Contratos de exportação [`PhotonicH5BundleV1`] e [`PhotonicReceiptH5BundleV1`]
 //!   (Perfis IETF 204, IETF 205 e OpticalLane), domínios criptográficos e serialização
-//!   determinística para auditoria por verificadores externos independentes.
+//!   determinística para auditoria por verificadores externos independentes;
+//! - Contrato canônico único [`PhotonicEvidenceProvider`] com [`GnmiTelemetrySample`]
+//!   (`<= 100 ms`, `u64` `pre_fec_ber_e12` sem ponto flutuante) e [`OpticalIoFingerprint`]
+//!   para reconciliação fail-closed em `ContainmentGate::authorize_photonic_act_with_evidence`.
 
 use crate::canonical::encode_value;
 use crate::evidence::EvidenceEnvelope;
