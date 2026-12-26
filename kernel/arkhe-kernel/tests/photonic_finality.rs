@@ -2399,3 +2399,612 @@ async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
         PhotonicRejectionCode::RejectedInvalidReceipt
     );
 }
+
+// ============================================================================
+// Coletor assíncrono gNMI (100 ms) lock-free acoplado ao ContainmentGate
+// ============================================================================
+#[tokio::test]
+async fn test_async_gnmi_collector_wired_into_containment_gate_enforces_100ms_and_i12() {
+    use arkhe_kernel::photonic_telemetry_collector::{
+        LockFreePhotonicSnapshotBuffer, PhotonicCollectorSample, PhotonicTelemetryCollector,
+        PhotonicTelemetryCollectorConfig, PhotonicTelemetrySource,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let expected_egress = OpticalIoFingerprint::expected_egress_digest(
+        &act.route,
+        &act.tenant,
+        &envelope.wavelength_id,
+        &envelope.switch_port,
+    );
+
+    let make_sample = |seq: u64,
+                       sampled_at_ns: u64,
+                       cadence_ms: u64,
+                       pre_fec_ber_e12: u64,
+                       observed_egress_digest: Digest32|
+     -> PhotonicCollectorSample {
+        PhotonicCollectorSample {
+            sequence: seq,
+            cadence_ms,
+            sampled_at_ns,
+            pre_fec_ber_e12,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 4,
+            measured_power_mw: 250,
+            measured_temp_c: 64,
+            hardware_fingerprint: envelope.expected_fingerprint,
+            observed_egress_digest,
+        }
+    };
+
+    // 1) Buffer lock-free vazio acoplado ao ContainmentGate -> falha fechado com RejectedTelemetryMissing.
+    let empty_buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+    let sink_empty = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate_empty = build_gate(Arc::clone(&sink_empty))
+        .with_photonic_evidence_provider(
+            Arc::clone(&empty_buffer) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+    let err_empty = gate_empty
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("buffer lock-free vazio deve falhar fechado no ContainmentGate");
+    assert_eq!(
+        err_empty.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert!(gate_empty.photonic_evidence_records().is_empty());
+
+    // 2) Coletor assíncrono lock-free acoplado ao ContainmentGate via with_photonic_evidence_provider.
+    struct ControlledCollectorSource {
+        seq: AtomicU64,
+        fail_next: AtomicBool,
+        next_sample: Mutex<PhotonicCollectorSample>,
+    }
+
+    #[async_trait]
+    impl PhotonicTelemetrySource for ControlledCollectorSource {
+        async fn sample(&self) -> Result<PhotonicCollectorSample, String> {
+            if self.fail_next.load(Ordering::Acquire) {
+                return Err("timeout na subscrição gNMI".into());
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut s = *self.next_sample.lock().unwrap();
+            s.sequence = seq;
+            Ok(s)
+        }
+    }
+
+    let nominal_sample = make_sample(
+        1,
+        envelope.now_ns - 20_000_000, // 20 ms atrás (<= 100 ms)
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        expected_egress,
+    );
+    let source = Arc::new(ControlledCollectorSource {
+        seq: AtomicU64::new(0),
+        fail_next: AtomicBool::new(false),
+        next_sample: Mutex::new(nominal_sample),
+    });
+
+    let collector = PhotonicTelemetryCollector::start(
+        Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
+        PhotonicTelemetryCollectorConfig {
+            poll_interval: Duration::from_millis(10),
+            fail_closed_on_source_error: true,
+            stream_id: "gnmi-cpo-lockfree-01".into(),
+            tap_id: "optical-tap-lockfree-01".into(),
+        },
+    );
+    let reader = collector.reader();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor assíncrono deve publicar amostras no buffer lock-free");
+
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(
+            Arc::new(reader.clone()) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+
+    // 2a) Amostra nominal (<= 100 ms) + egress_digest reconciliado -> efetivado e ancorado em V1/H5.
+    let outcome = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect(
+            "coletor lock-free acoplado ao ContainmentGate deve autorizar amostra válida <= 100 ms",
+        );
+    assert_eq!(outcome.gnmi_sample.stream_id, "gnmi-cpo-lockfree-01");
+    assert_eq!(outcome.io_fingerprint.tap_id, "optical-tap-lockfree-01");
+    assert_eq!(outcome.io_fingerprint.egress_digest, expected_egress);
+    assert_eq!(outcome.evidence.mmr_leaf_index, 0);
+    assert_eq!(gate.photonic_evidence_records().len(), 1);
+
+    // 3) Corte estrito de 100 ms: amostra com 101 ms de idade (que passaria em política de 250 ms)
+    // deve ser rejeitada fail-closed pelo ContainmentGate com RejectedTelemetryMissing.
+    let stale_101ms = make_sample(
+        10,
+        envelope.now_ns - 101_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        expected_egress,
+    );
+    *source.next_sample.lock().unwrap() = stale_101ms;
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra obsoleta de 101 ms");
+
+    let mut act_stale = fixture_act();
+    act_stale.nonce = "nonce-lockfree-stale-101ms".into();
+    let err_stale = gate
+        .authorize_photonic_act_with_evidence(&act_stale, &envelope)
+        .await
+        .expect_err("amostra com 101 ms deve ser rejeitada pelo corte estrito de 100 ms");
+    assert_eq!(
+        err_stale.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+
+    // 4) Divergência de fingerprint de I/O no network tap -> RejectedFingerprintMismatch.
+    let rogue_egress = Digest32::blake3(b"TEST:ROGUE:EGRESS\0", b"hijacked-lane");
+    *source.next_sample.lock().unwrap() = make_sample(
+        20,
+        envelope.now_ns - 15_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        rogue_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra com egress_digest divergente");
+
+    let mut act_mismatch = fixture_act();
+    act_mismatch.nonce = "nonce-lockfree-io-mismatch".into();
+    let err_mismatch = gate
+        .authorize_photonic_act_with_evidence(&act_mismatch, &envelope)
+        .await
+        .expect_err("divergência de egress_digest no tap deve falhar fechado");
+    assert_eq!(
+        err_mismatch.code,
+        PhotonicRejectionCode::RejectedFingerprintMismatch
+    );
+
+    // 5) Tripwire PHOT-I12 (aritmética inteira u64/u128, sem f64): 10x/dia -> L2 e 100x/dia -> L3 Ring 6.
+    *source.next_sample.lock().unwrap() = make_sample(
+        30,
+        envelope.now_ns - 10_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        100, // 10x baseline (10) em 86_400 s -> L2
+        expected_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra L2 PHOT-I12");
+
+    let mut act_l2 = fixture_act();
+    act_l2.nonce = "nonce-lockfree-i12-l2".into();
+    let err_l2 = gate
+        .authorize_photonic_act_with_evidence(&act_l2, &envelope)
+        .await
+        .expect_err("PHOT-I12 >= 1 década/dia deve rejeitar com L2");
+    assert_eq!(err_l2.code, PhotonicRejectionCode::RejectedLinkDegradation);
+    assert_eq!(
+        err_l2.degradation_tier,
+        Some(PhotonicDegradationTier::L2ControlledDegradation)
+    );
+
+    *source.next_sample.lock().unwrap() = make_sample(
+        40,
+        envelope.now_ns - 10_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        1_000, // 100x baseline (10) em 86_400 s -> L3 Ring 6
+        expected_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra L3 PHOT-I12");
+
+    let mut act_l3 = fixture_act();
+    act_l3.nonce = "nonce-lockfree-i12-l3".into();
+    let err_l3 = gate
+        .authorize_photonic_act_with_evidence(&act_l3, &envelope)
+        .await
+        .expect_err("PHOT-I12 >= 2 décadas/dia deve rejeitar com L3 Ring 6");
+    assert_eq!(err_l3.code, PhotonicRejectionCode::RejectedLinkDegradation);
+    assert_eq!(
+        err_l3.degradation_tier,
+        Some(PhotonicDegradationTier::L3LinkQuarantine)
+    );
+    assert_eq!(gate.ring6_photonic_escalations().len(), 2);
+
+    // 6) Falha na fonte gNMI coloca o leitor lock-free em modo fail-closed no ContainmentGate.
+    source.fail_next.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector.telemetry().source_errors.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve registrar erro na fonte gNMI");
+
+    let mut act_after_err = fixture_act();
+    act_after_err.nonce = "nonce-lockfree-source-err".into();
+    let err_source = gate
+        .authorize_photonic_act_with_evidence(&act_after_err, &envelope)
+        .await
+        .expect_err("falha na fonte gNMI deve falhar fechado no ContainmentGate");
+    assert_eq!(
+        err_source.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert!(!reader.is_healthy());
+
+    collector.shutdown().await;
+}
+
+/// Teste consumidor ponta a ponta do verificador externo canônico em Rust
+/// (`verification/crates/photonic-h5-verifier`) contra pacotes `PhotonicH5BundleV1`
+/// (`arkhe-photonic-h5-bundle/v1`) emitidos diretamente por
+/// `ContainmentGate::export_photonic_h5_bundle`.
+///
+/// Valida isolamento de TCB mínimo, veredito `PASS` nos três perfis IETF canônicos
+/// (`IETF-204`, `IETF-205`, `Optical-Lane-Activation`) e rejeição *fail-closed* sob
+/// telemetria gNMI > 100 ms, violação do tripwire `PHOT-I12`, adulteração de assinatura,
+/// chave confiável ausente/divergente, divergência de `io_fingerprint` e campo desconhecido.
+#[tokio::test]
+async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_rejects_gnmi_or_i12_tampering(
+) {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // 1. Garante isolamento de TCB mínimo no Cargo.toml do verificador externo Rust.
+    let verifier_manifest = std::fs::read_to_string(
+        workspace_root.join("verification/crates/photonic-h5-verifier/Cargo.toml"),
+    )
+    .expect("ler Cargo.toml do verificador photonic-h5-verifier");
+    assert!(
+        !verifier_manifest.contains("arkhe-core")
+            && !verifier_manifest.contains("arkhe-kernel")
+            && !verifier_manifest.contains("PhotonicFinalitySink"),
+        "TCB do photonic-h5-verifier não pode depender de arkhe-core, arkhe-kernel ou PhotonicFinalitySink"
+    );
+
+    // 2. Compila o binário independente `photonic-h5-verifier` e resolve o executável.
+    let build_out = Command::new(env!("CARGO"))
+        .current_dir(&workspace_root)
+        .args([
+            "build",
+            "-p",
+            "photonic-h5-verifier",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("compilar binário photonic-h5-verifier");
+    assert!(
+        build_out.status.success(),
+        "falha ao compilar photonic-h5-verifier:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let verifier_bin = String::from_utf8_lossy(&build_out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|msg| {
+            let is_target = msg
+                .get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(|n| n.as_str())
+                == Some("photonic-h5-verifier");
+            if is_target {
+                msg.get("executable")
+                    .and_then(|e| e.as_str())
+                    .map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("executável photonic-h5-verifier não encontrado na saída JSON do cargo build");
+    assert!(
+        verifier_bin.is_file(),
+        "executável photonic-h5-verifier ausente em {}",
+        verifier_bin.display()
+    );
+
+    let invoke_rust_verifier = |payload: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
+        let mut cmd = Command::new(&verifier_bin);
+        cmd.args(["--bundle", "-"]);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("invocar binário photonic-h5-verifier");
+        {
+            use std::io::Write as _;
+            let stdin = child.stdin.as_mut().expect("stdin do photonic-h5-verifier");
+            stdin
+                .write_all(payload.as_bytes())
+                .expect("escrever PhotonicH5BundleV1 no stdin");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("aguardar saída do photonic-h5-verifier");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "saída JSON inválida do photonic-h5-verifier ({e}): stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output.status.success(), verdict)
+    };
+
+    // 3. Caminho nominal nos 3 perfis IETF canônicos emitidos pelo ContainmentGate.
+    let signer = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let trusted_pubkey_hex = hex::encode(signer.verifying_key().as_bytes());
+    let mut nominal_bundle_value: Option<serde_json::Value> = None;
+
+    for (idx, (profile, act_type, data_class, expected_profile)) in [
+        (
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::ReconfigureOpticalRoute,
+            "confidential",
+            "IETF-204",
+        ),
+        (
+            PhotonicIetfProfile::Ietf205OpticalTensorEgress,
+            OpticalActType::ActivateOpticalLink,
+            "tensor-egress",
+            "IETF-205",
+        ),
+        (
+            PhotonicIetfProfile::OpticalLaneActivation,
+            OpticalActType::ActivateOpticalLink,
+            "confidential",
+            "Optical-Lane-Activation",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let envelope = fixture_envelope();
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+        let gate = build_gate(Arc::clone(&sink))
+            .with_photonic_evidence_provider(provider as Arc<dyn PhotonicEvidenceProvider>)
+            .with_photonic_evidence_signer(signer.clone());
+
+        let mut act = fixture_act();
+        act.act_id = format!("act-rust-verifier-e2e-{idx}");
+        act.nonce = format!("nonce-rust-verifier-e2e-{idx:04}");
+        act.ietf_profile = profile;
+        act.act_type = act_type;
+        act.data_class = data_class.into();
+
+        let governed = gate
+            .authorize_photonic_act_with_evidence(&act, &envelope)
+            .await
+            .unwrap_or_else(|e| panic!("perfil {expected_profile} válido deve passar: {e}"));
+        let bundle = gate
+            .export_photonic_h5_bundle(&act, &envelope, &governed)
+            .expect("export_photonic_h5_bundle deve ter sucesso");
+        let bundle_json =
+            serde_json::to_string(&bundle).expect("serializar PhotonicH5BundleV1 canônico");
+
+        let (ok, verdict) =
+            invoke_rust_verifier(&bundle_json, &["--trusted-pubkey-hex", &trusted_pubkey_hex]);
+        assert!(
+            ok && verdict["status"] == "PASS",
+            "verificador Rust deveria retornar PASS para perfil {expected_profile}: {verdict}"
+        );
+        assert_eq!(
+            verdict["schema"],
+            "arkhe-photonic-h5-verification-verdict/v1"
+        );
+        assert_eq!(verdict["bundle_schema"], "arkhe-photonic-h5-bundle/v1");
+        assert_eq!(verdict["act_digest_hex"], bundle.act_digest_hex);
+        assert_eq!(verdict["h5_root_hex"], bundle.h5_root_hex);
+
+        if nominal_bundle_value.is_none() {
+            nominal_bundle_value = Some(
+                serde_json::to_value(&bundle).expect("converter PhotonicH5BundleV1 para JSON"),
+            );
+        }
+    }
+
+    let base_bundle = nominal_bundle_value.expect("bundle nominal construído");
+
+    // 4a. gNMI stale (> 100 ms) deve falhar fechado.
+    let mut stale_gnmi = base_bundle.clone();
+    let sampled_at = stale_gnmi["gnmi_evidence"]["sampled_at_ns"]
+        .as_u64()
+        .expect("sampled_at_ns");
+    stale_gnmi["gnmi_evidence"]["observed_at_now_ns"] = serde_json::json!(sampled_at + 150_000_000);
+    let (ok_stale, v_stale) = invoke_rust_verifier(
+        &serde_json::to_string(&stale_gnmi).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_stale && v_stale["status"] == "FAIL_CLOSED",
+        "gNMI > 100 ms (stale) deve retornar FAIL_CLOSED: {v_stale}"
+    );
+
+    // 4b. gNMI cadence_ms > 100 ms deve falhar fechado.
+    let mut slow_cadence = base_bundle.clone();
+    slow_cadence["gnmi_evidence"]["cadence_ms"] = serde_json::json!(150);
+    let (ok_cadence, v_cadence) = invoke_rust_verifier(
+        &serde_json::to_string(&slow_cadence).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_cadence && v_cadence["status"] == "FAIL_CLOSED",
+        "cadence_ms > 100 ms deve retornar FAIL_CLOSED: {v_cadence}"
+    );
+
+    // 4c. Violação do tripwire PHOT-I12 (pre-FEC BER >= 1 década/dia) deve falhar fechado.
+    let mut i12_violated = base_bundle.clone();
+    let baseline = i12_violated["gnmi_evidence"]["baseline_ber_e12"]
+        .as_u64()
+        .expect("baseline_ber_e12");
+    i12_violated["gnmi_evidence"]["pre_fec_ber_e12"] = serde_json::json!(baseline * 10);
+    let (ok_i12, v_i12) = invoke_rust_verifier(
+        &serde_json::to_string(&i12_violated).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_i12 && v_i12["status"] == "FAIL_CLOSED",
+        "violação PHOT-I12 deve retornar FAIL_CLOSED: {v_i12}"
+    );
+
+    // 4d. Adulteração de signature_hex deve falhar fechado.
+    let mut bad_sig = base_bundle.clone();
+    bad_sig["signature_hex"] = serde_json::json!("ff".repeat(64));
+    let (ok_sig, v_sig) = invoke_rust_verifier(
+        &serde_json::to_string(&bad_sig).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_sig && v_sig["status"] == "FAIL_CLOSED",
+        "signature_hex adulterada deve retornar FAIL_CLOSED: {v_sig}"
+    );
+
+    // 4e. Chave pública confiável divergente -> UNTRUSTED_SIGNER_PUBKEY.
+    let wrong_pubkey_hex = hex::encode(
+        SigningKey::from_bytes(&[0x99u8; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let (ok_wrong_key, v_wrong_key) = invoke_rust_verifier(
+        &serde_json::to_string(&base_bundle).unwrap(),
+        &["--trusted-pubkey-hex", &wrong_pubkey_hex],
+    );
+    assert!(
+        !ok_wrong_key
+            && v_wrong_key["status"] == "FAIL_CLOSED"
+            && v_wrong_key["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "UNTRUSTED_SIGNER_PUBKEY")),
+        "chave confiável divergente deve retornar UNTRUSTED_SIGNER_PUBKEY: {v_wrong_key}"
+    );
+
+    // 4f. Chave pública confiável ausente -> TRUSTED_PUBKEY_MISSING.
+    let (ok_no_key, v_no_key) =
+        invoke_rust_verifier(&serde_json::to_string(&base_bundle).unwrap(), &[]);
+    assert!(
+        !ok_no_key
+            && v_no_key["status"] == "FAIL_CLOSED"
+            && v_no_key["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "TRUSTED_PUBKEY_MISSING")),
+        "ausência de chave confiável deve retornar TRUSTED_PUBKEY_MISSING: {v_no_key}"
+    );
+
+    // 4g. Adulteração de io_fingerprint e campo desconhecido injetado devem falhar fechado.
+    let mut bad_io = base_bundle.clone();
+    bad_io["io_fingerprint"]["egress_digest_hex"] = serde_json::json!("aa".repeat(32));
+    let (ok_io, v_io) = invoke_rust_verifier(
+        &serde_json::to_string(&bad_io).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_io && v_io["status"] == "FAIL_CLOSED",
+        "io_fingerprint adulterado deve retornar FAIL_CLOSED: {v_io}"
+    );
+
+    let mut extra_field = base_bundle;
+    extra_field
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_field".to_string(), serde_json::json!(true));
+    let (ok_extra, v_extra) = invoke_rust_verifier(
+        &serde_json::to_string(&extra_field).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_extra && v_extra["status"] == "FAIL_CLOSED",
+        "campo desconhecido deve retornar FAIL_CLOSED: {v_extra}"
+    );
+}

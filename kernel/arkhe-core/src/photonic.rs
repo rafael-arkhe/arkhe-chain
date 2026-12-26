@@ -1,8 +1,7 @@
 //! Contrato fechado da Arquitetura de Governança Fotônica (AGF / IETF Execution Finality),
 //! tipos canônicos de política e recibos de execução fotônica (`arkhe.photonic.policy/1`)
-//! e esquema canônico único [`PhotonicH5BundleV1`] (`arkhe-photonic-h5-bundle/v1`) para auditoria
-//! externa `H5` + `Ring 6` via binário TCB `verification/crates/photonic-h5-verifier`,
-//! além da camada de evidência fotônica fail-closed (V1/H5 + Ring 6, `PHOT-I12`).
+//! e esquema canônico único `PhotonicH5BundleV1` (`arkhe-photonic-h5-bundle/v1`) para auditoria
+//! `H5` + `Ring 6`, além da camada de evidência fotônica fail-closed (V1/H5 + Ring 6, `PHOT-I12`).
 //!
 //! Define:
 //! - Schema fechado [`OpticalCandidateAct`] com todos os 16 campos obrigatórios;
@@ -12,13 +11,15 @@
 //! - Códigos fechados `REJECTED_*` ([`PhotonicRejectionCode`]);
 //! - Interface [`PhotonicFinalitySink`] para acoplamento ao `ActionGate` (`ContainmentGate`),
 //!   `SafetyPlane` e escalonamento `Ring 6` sem motor de decisão paralelo;
-//! - Perfis IETF (`Ietf204WavelengthRetune`, `Ietf205OpticalTensorEgress` e
-//!   `OpticalLaneActivation`), estado de revogação unificado ([`RevocationState`]) e
-//!   regras declarativas de política ([`PhotonicPolicyRules`]) para validação fail-closed
-//!   via `SignedPolicyBundle` acoplado ao `ContainmentGate`;
-//! - Contrato único de exportação [`PhotonicH5BundleV1`] (`arkhe-photonic-h5-bundle/v1`,
-//!   AKG-CBOR-v1 + BLAKE3 + Ed25519) para auditoria pelo verificador externo independente
-//!   `verification/crates/photonic-h5-verifier`.
+//! - Perfis IETF (`IETF-204`, `IETF-205` e `Optical-Lane-Activation`), estado de revogação
+//!   unificado ([`RevocationState`]) e regras declarativas de política ([`PhotonicPolicyRules`])
+//!   para validação fail-closed via `SignedPolicyBundle` acoplado ao `ContainmentGate`;
+//! - Contrato canônico único [`PhotonicH5BundleV1`] (`arkhe-photonic-h5-bundle/v1`, AKG-CBOR-v1 +
+//!   BLAKE3 com separadores `AKG:PHOTONIC:*` + Ed25519, gNMI `<= 100 ms` e tripwire `PHOT-I12`)
+//!   para auditoria pelo verificador externo TCB `verification/crates/photonic-h5-verifier`;
+//! - Contrato canônico único [`PhotonicEvidenceProvider`] com [`GnmiTelemetrySample`]
+//!   (`<= 100 ms`, `u64` `pre_fec_ber_e12` sem ponto flutuante) e [`OpticalIoFingerprint`]
+//!   para reconciliação fail-closed em `ContainmentGate::authorize_photonic_act_with_evidence`.
 
 use crate::canonical::encode_value;
 use crate::evidence::EvidenceEnvelope;
@@ -1316,6 +1317,179 @@ mod tests {
         let c3 = act.route_commitment("wl-1550-ch1", "sw-port-12");
         assert_eq!(c1, c2);
         assert_ne!(c1, c3);
+    }
+
+    #[test]
+    fn photonic_ietf_profile_serde_matches_canonical_str() {
+        for (profile, expected) in [
+            (PhotonicIetfProfile::Ietf204WavelengthRetune, "IETF-204"),
+            (PhotonicIetfProfile::Ietf205OpticalTensorEgress, "IETF-205"),
+            (
+                PhotonicIetfProfile::OpticalLaneActivation,
+                "Optical-Lane-Activation",
+            ),
+        ] {
+            assert_eq!(profile.as_str(), expected);
+            let serialized = serde_json::to_string(&profile).expect("serialize profile");
+            assert_eq!(serialized, format!("\"{expected}\""));
+        }
+    }
+
+    #[test]
+    fn photonic_h5_bundle_canonical_contract_reference_vector() {
+        let act = OpticalCandidateAct {
+            act_id: "act-ref-vector-001".to_string(),
+            act_type: OpticalActType::ActivateOpticalLink,
+            ietf_profile: PhotonicIetfProfile::OpticalLaneActivation,
+            package_id: "pkg-cpo-01".to_string(),
+            chiplet_id: "chiplet-tfln-01".to_string(),
+            lane_id: "lane-1tbps-0".to_string(),
+            wavelength_nm: 1550,
+            route: "fabric-east:pod-a->pod-b".to_string(),
+            tenant: "tenant-alpha".to_string(),
+            data_class: "confidential".to_string(),
+            policy_epoch: 12,
+            freshness_ns: 9_950_000_000,
+            revocation_state: RevocationState::Active,
+            nonce: "nonce-ref-vector-0001".to_string(),
+            power_bound_mw: 280,
+            thermal_bound_c: 72,
+        };
+        let act_digest = act.digest();
+        let route_commitment = act.route_commitment("wl-1550-ch0", "ocs-port-04");
+        let receipt = FinalityReceipt {
+            act_id: act.act_id.clone(),
+            handle_id: "hdl-single-use-000001".to_string(),
+            policy_epoch: 12,
+            safety_plane_epoch: 7,
+            route_commitment,
+            wavelength_id: "wl-1550-ch0".to_string(),
+            switch_port: "ocs-port-04".to_string(),
+            route: act.route.clone(),
+            tenant: act.tenant.clone(),
+            issued_at_ns: 10_000_000_000,
+        };
+        let receipt_digest = receipt.digest();
+        let sample = GnmiTelemetrySample {
+            stream_id: "gnmi-stream-cpo-01".to_string(),
+            cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+            sampled_at_ns: 9_975_000_000,
+            pre_fec_ber_e12: 12,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 4,
+            measured_power_mw: 250,
+            measured_temp_c: 64,
+            hardware_fingerprint: Digest32::blake3(
+                b"test:photonic:hw-fp",
+                b"cpo-package-01:tfln-chiplet-01",
+            ),
+        };
+        sample
+            .validate_freshness(10_000_000_000)
+            .expect("amostra gNMI dentro de 100 ms deve ser válida");
+        assert_eq!(sample.evaluate_prefec_ber_tripwire(), None);
+
+        let bundle = PhotonicH5BundleV1 {
+            schema: PHOTONIC_H5_BUNDLE_SCHEMA.to_string(),
+            profile: act.ietf_profile.as_str().to_string(),
+            descriptor: act.clone(),
+            finality_receipt: PhotonicH5ReceiptView {
+                act_id: receipt.act_id.clone(),
+                handle_id: receipt.handle_id.clone(),
+                policy_epoch: receipt.policy_epoch,
+                safety_plane_epoch: receipt.safety_plane_epoch,
+                route_commitment_hex: route_commitment.to_hex(),
+                wavelength_id: receipt.wavelength_id.clone(),
+                switch_port: receipt.switch_port.clone(),
+                route: receipt.route.clone(),
+                tenant: receipt.tenant.clone(),
+                issued_at_ns: receipt.issued_at_ns,
+            },
+            gnmi_evidence: PhotonicH5GnmiView {
+                stream_id: sample.stream_id.clone(),
+                cadence_ms: sample.cadence_ms,
+                sampled_at_ns: sample.sampled_at_ns,
+                observed_at_now_ns: 10_000_000_000,
+                pre_fec_ber_e12: sample.pre_fec_ber_e12,
+                baseline_ber_e12: sample.baseline_ber_e12,
+                observation_window_secs: sample.observation_window_secs,
+                tfln_bias_drift_mv: sample.tfln_bias_drift_mv,
+                max_tfln_bias_drift_mv: 15,
+                measured_power_mw: sample.measured_power_mw,
+                measured_temp_c: sample.measured_temp_c,
+                hardware_fingerprint_hex: sample.hardware_fingerprint.to_hex(),
+                sample_digest_hex: sample.digest().to_hex(),
+            },
+            io_fingerprint: PhotonicH5IoFingerprintView {
+                tap_id: "optical-tap-east-04".to_string(),
+                route: act.route.clone(),
+                tenant: act.tenant.clone(),
+                wavelength_id: receipt.wavelength_id.clone(),
+                switch_port: receipt.switch_port.clone(),
+                egress_digest_hex: OpticalIoFingerprint::expected_egress_digest(
+                    &act.route,
+                    &act.tenant,
+                    &receipt.wavelength_id,
+                    &receipt.switch_port,
+                )
+                .to_hex(),
+                receipt_digest_hex: receipt_digest.to_hex(),
+                captured_at_ns: 10_000_000_000,
+                fingerprint_digest_hex: "11".repeat(32),
+            },
+            ring6_chain: PhotonicH5Ring6ChainView {
+                escalation_path: RING6_PHOTONIC_ESCALATION_PATH.to_string(),
+                reconciliation_route: PHOTONIC_V1_H5_RECONCILIATION_ROUTE.to_string(),
+                verdict: "admitted".to_string(),
+                prefec_ber_status: "NOMINAL".to_string(),
+                bias_drift_status: "NOMINAL".to_string(),
+                policy_epoch: 12,
+                safety_plane_epoch: 7,
+                chain_digest_hex: "22".repeat(32),
+            },
+            v1_envelope: PhotonicH5V1EnvelopeView {
+                record_hash_hex: "33".repeat(32),
+                kind: "photonic.finality.v1_h5".to_string(),
+                subject_hex: act_digest.to_hex(),
+                payload_digest_hex: "44".repeat(32),
+                policy_digest_hex: "55".repeat(32),
+                causal_parents_hex: vec![
+                    sample.digest().to_hex(),
+                    receipt_digest.to_hex(),
+                    "11".repeat(32),
+                ],
+            },
+            mmr_leaf_index: 0,
+            mmr_root_hex: "66".repeat(32),
+            h5_root_hex: "77".repeat(32),
+            act_digest_hex: act_digest.to_hex(),
+            receipt_digest_hex: receipt_digest.to_hex(),
+            bundle_digest_hex: String::new(),
+            public_key_hex: "88".repeat(32),
+            signature_hex: String::new(),
+        };
+
+        let digest_a = bundle.compute_bundle_digest();
+        let digest_b = Digest32::blake3(PHOTONIC_H5_BUNDLE_DOMAIN, &bundle.canonical_bytes());
+        assert_eq!(digest_a, digest_b);
+        assert_ne!(digest_a, Digest32::ZERO);
+
+        // Campos desconhecidos no contrato fechado devem falhar fechado na desserialização.
+        let mut raw = serde_json::to_value(&bundle).expect("serializar PhotonicH5BundleV1");
+        raw.as_object_mut()
+            .unwrap()
+            .insert("unknown_field".to_string(), json!(true));
+        assert!(serde_json::from_value::<PhotonicH5BundleV1>(raw).is_err());
+    }
+
+    #[test]
+    fn blake3_multi_chunk_vector_matches_python_verifier() {
+        let multi_chunk: Vec<u8> = (0..2049).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            blake3::hash(&multi_chunk).to_hex().as_str(),
+            "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+        );
     }
 
     #[test]

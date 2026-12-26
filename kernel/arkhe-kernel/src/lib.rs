@@ -5,6 +5,7 @@ pub mod constitutional;
 pub mod domain_evidence;
 pub mod mcu_bridge;
 pub mod motion_control;
+pub mod photonic_telemetry_collector;
 pub mod semantic_evidence;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
@@ -935,8 +936,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         })
     }
 
-    /// Exporta um [`PhotonicH5BundleV1`] canônico e assinado com Ed25519 para verificação
-    /// independente pelo verificador externo TCB `verification/crates/photonic-h5-verifier`.
+    /// Exporta um [`PhotonicH5BundleV1`] canônico (`arkhe-photonic-h5-bundle/v1`) assinado com
+    /// Ed25519 para verificação independente pelo verificador externo TCB
+    /// `verification/crates/photonic-h5-verifier`.
     pub fn export_photonic_h5_bundle(
         &self,
         act: &OpticalCandidateAct,

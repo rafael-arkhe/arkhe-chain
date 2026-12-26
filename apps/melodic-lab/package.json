@@ -16,6 +16,7 @@
     "serve:ssr:app": "node dist/app/server/server.mjs",
     "test:api": "node --experimental-strip-types --test tests/*.test.ts",
     "test:e2e:tt": "node --test e2e/trusted-types.spec.mjs",
+    "export:telemetry": "node ../arkhe-intra/scripts/xss-gate.mjs --export-telemetry --app-dir . --app-scope melodic-lab",
     "xss:gate": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope melodic-lab",
     "xss:audit": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope melodic-lab --report-only"
   },
@@ -58,6 +59,7 @@
     "cross-env": "^10.1.0",
     "eslint": "^9.39.1",
     "jsdom": "^27.0.0",
+    "playwright": "1.65.2",
     "postcss": "^8.5.3",
     "tailwindcss": "^4.1.12",
     "typescript": "~5.9.2",
