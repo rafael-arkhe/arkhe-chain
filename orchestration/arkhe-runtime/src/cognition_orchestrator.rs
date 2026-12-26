@@ -17,14 +17,22 @@ use crate::{
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
-use arkhe_agent::{verified_plan::plan_verified, Planner, PlanningTask, TopologicalDagPlanner};
-use arkhe_cognition_sdk::{Digest32, EvidenceEnvelope, EvidenceReader as SnapshotEvidenceReader};
+use arkhe_agent::{
+    verified_plan::plan_verified, PinnedModelProposalInput, Planner, PlanningError, PlanningTask,
+    TopologicalDagPlanner,
+};
+use arkhe_cognition_sdk::{
+    Digest32, EvidenceEnvelope, EvidenceReader as SnapshotEvidenceReader, ModelClientConfig,
+    ModelFuture, ModelPinError, ModelProposal, ModelProvider, ModelProviderError, ModelRequest,
+    PinnedInferencePort, VerifiedModelPinConfig,
+};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceReader as CoreEvidenceReader},
     work::WorkIntent,
     worker::WorkerExecutionRecord,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
+use arkhe_inference_router::{AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter};
 use arkhe_kernel::{classify, AuthorizationDecision, Classification, ContainmentGate};
 use arkhe_l10n::Locale;
 use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry};
@@ -50,6 +58,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
     sync::Arc,
 };
 
@@ -213,6 +222,10 @@ pub enum CognitiveOrchestrationError {
     UntrustedEvaluatorKey(String),
     #[error("saída protegida rejeitada pelo ContainmentGate: {0}")]
     ContainmentRejected(String),
+    #[error("pinagem M3 rejeitada em modo fail-closed (INT-04): {0}")]
+    ModelPinRejected(String),
+    #[error("violação da barreira de não-autoridade do substrato M3 (INT-04): {0}")]
+    ModelAuthorityViolation(String),
     #[error("falha no motor cognitivo determinístico: {0}")]
     EngineRejected(String),
     #[error(
@@ -816,6 +829,172 @@ impl DreamRsiConsolidationGate for CalibratedDreamRsiGate {
     }
 }
 
+/// Carrega e valida em modo fail-closed `models/client.toml` e o arquivo de pin
+/// referenciado (`models/pins/verified-baseline.toml`), rejeitando `unpinned`,
+/// `snapshot` vazio, aliases mutáveis ou qualquer flag de autoridade `true`.
+pub fn load_verified_model_client_config(
+    client_toml_path: &Path,
+) -> Result<(ModelClientConfig, VerifiedModelPinConfig), ModelPinError> {
+    let raw_client = std::fs::read_to_string(client_toml_path).map_err(|err| {
+        ModelPinError::MalformedConfig(format!(
+            "falha ao ler '{}' : {err}",
+            client_toml_path.display()
+        ))
+    })?;
+    let client_cfg = ModelClientConfig::parse_toml_str(&raw_client)?;
+    let pin_path = client_toml_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&client_cfg.pin);
+    let raw_pin = std::fs::read_to_string(&pin_path).map_err(|err| {
+        ModelPinError::MalformedConfig(format!(
+            "falha ao ler arquivo de pin '{}' : {err}",
+            pin_path.display()
+        ))
+    })?;
+    let pin_cfg = VerifiedModelPinConfig::parse_toml_str(&raw_pin)?;
+    Ok((client_cfg, pin_cfg))
+}
+
+/// Adaptador que conecta um [`ModelProvider`] concreto à porta [`PinnedInferencePort`]
+/// preservando a barreira estrita de não-autoridade do substrato M3
+/// (`holds_keys=false`, `writes_evidence=false`, `releases_effect=false`).
+pub struct PinnedModelProviderAdapter<P: ModelProvider> {
+    provider: P,
+    pin_config: VerifiedModelPinConfig,
+    holds_keys: bool,
+    writes_evidence: bool,
+    releases_effect: bool,
+    revoked_in_registry: bool,
+}
+
+impl<P: ModelProvider> PinnedModelProviderAdapter<P> {
+    /// Constrói um adaptador validando fail-closed o `VerifiedModelPinConfig` na criação.
+    pub fn new(provider: P, pin_config: VerifiedModelPinConfig) -> Result<Self, ModelPinError> {
+        pin_config.validate()?;
+        Ok(Self {
+            provider,
+            pin_config,
+            holds_keys: false,
+            writes_evidence: false,
+            releases_effect: false,
+            revoked_in_registry: false,
+        })
+    }
+
+    /// Constrói um adaptador sem pré-validação na criação para testar a rejeição
+    /// fail-closed da barreira M2 -> M3 em tempo de execução antes do `ContainmentGate`.
+    pub fn with_unvalidated_pin(provider: P, pin_config: VerifiedModelPinConfig) -> Self {
+        Self {
+            provider,
+            pin_config,
+            holds_keys: false,
+            writes_evidence: false,
+            releases_effect: false,
+            revoked_in_registry: false,
+        }
+    }
+
+    /// Marca se o modelo foi revogado no `ModelRegistry` (fail-closed quando `true`).
+    pub fn with_revoked_in_registry(mut self, revoked: bool) -> Self {
+        self.revoked_in_registry = revoked;
+        self
+    }
+
+    /// Configura explicitamente as flags de autoridade declaradas pelo substrato
+    /// (qualquer valor `true` provoca rejeição fail-closed antes de M4).
+    pub fn with_authority_flags(
+        mut self,
+        holds_keys: bool,
+        writes_evidence: bool,
+        releases_effect: bool,
+    ) -> Self {
+        self.holds_keys = holds_keys;
+        self.writes_evidence = writes_evidence;
+        self.releases_effect = releases_effect;
+        self
+    }
+}
+
+impl<P: ModelProvider> PinnedInferencePort for PinnedModelProviderAdapter<P> {
+    fn pin_config(&self) -> &VerifiedModelPinConfig {
+        &self.pin_config
+    }
+
+    fn model_family(&self) -> &str {
+        self.provider.model_family()
+    }
+
+    fn holds_keys(&self) -> bool {
+        self.holds_keys
+    }
+
+    fn writes_evidence(&self) -> bool {
+        self.writes_evidence
+    }
+
+    fn releases_effect(&self) -> bool {
+        self.releases_effect
+    }
+
+    fn is_revoked_in_registry(&self) -> bool {
+        self.revoked_in_registry
+    }
+
+    fn infer_proposal<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        Box::pin(async move {
+            self.validate_non_authority_boundary()
+                .map_err(|err| ModelProviderError::Rejected(err.to_string()))?;
+            let expected_pin = self
+                .pin_config
+                .weight_pin()
+                .map_err(|err| ModelProviderError::Rejected(err.to_string()))?;
+            let proposal = self.provider.propose(request).await?;
+            if proposal.model_id != self.pin_config.id {
+                return Err(ModelProviderError::Rejected(format!(
+                    "model_id da proposta '{}' diverge do pin verificado '{}'",
+                    proposal.model_id, self.pin_config.id
+                )));
+            }
+            if proposal.is_unattested_remote() || proposal.weight_pin != expected_pin {
+                return Err(ModelProviderError::Rejected(
+                    "weight_pin da proposta diverge do digest SHA-256 verificado do pin".into(),
+                ));
+            }
+            Ok(proposal)
+        })
+    }
+}
+
+/// Verifica um [`AttestationProof`] via [`SemanticInferenceRouter`] vinculando
+/// a requisição M2 e a proposta M3 a um [`RoutedInferenceEnvelope`] com raiz não-zero.
+pub fn verify_routed_inference_envelope(
+    router: &SemanticInferenceRouter,
+    session_id: &str,
+    request: &ModelRequest,
+    proposal: &ModelProposal,
+    proof: AttestationProof,
+) -> Result<RoutedInferenceEnvelope, CognitiveOrchestrationError> {
+    let output_digest =
+        Digest32::blake3(b"AKG:M3:PROPOSAL:v1\0", proposal.output_payload.as_bytes());
+    let envelope = router
+        .route_inference(session_id, request.request_digest, output_digest, proof)
+        .map_err(|err| {
+            CognitiveOrchestrationError::ModelPinRejected(format!(
+                "falha na verificação do RoutedInferenceEnvelope no SemanticInferenceRouter: {err}"
+            ))
+        })?;
+    if envelope.inference_root == Digest32::ZERO {
+        return Err(CognitiveOrchestrationError::ModelPinRejected(
+            "RoutedInferenceEnvelope retornou inference_root zerado".into(),
+        ));
+    }
+    Ok(envelope)
+}
+
 /// Serviço concreto de orquestração cognitiva determinística do `arkhe-runtime`.
 ///
 /// Hidrata instantâneos imutáveis de evidências, executa `arkhe-perception`,
@@ -836,6 +1015,9 @@ where
     trusted_evaluator_keys: HashMap<String, [u8; 32]>,
     acal_monitor: Option<Arc<dyn AcalMonitor>>,
     dream_rsi_gate: Arc<dyn DreamRsiConsolidationGate>,
+    pinned_model_port: Option<Arc<dyn PinnedInferencePort>>,
+    inference_router: Option<Arc<SemanticInferenceRouter>>,
+    require_pinned_model: bool,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -863,7 +1045,229 @@ where
             trusted_evaluator_keys: HashMap::new(),
             acal_monitor: None,
             dream_rsi_gate: Arc::new(CalibratedDreamRsiGate::default()),
+            pinned_model_port: None,
+            inference_router: None,
+            require_pinned_model: false,
         }
+    }
+
+    /// Conecta a porta de inferência pinada M3 (somente proposta, sem autoridade)
+    /// para o caminho de planejamento M2 -> M3 (INT-04).
+    pub fn with_pinned_model_port(mut self, port: Arc<dyn PinnedInferencePort>) -> Self {
+        self.pinned_model_port = Some(port);
+        self.require_pinned_model = true;
+        self
+    }
+
+    /// Exige substrato M3 pinado no caminho aberto de planejamento (remove fallback
+    /// implícito sem modelo quando `required=true`).
+    pub fn with_require_pinned_model(mut self, required: bool) -> Self {
+        self.require_pinned_model = required;
+        self
+    }
+
+    /// Conecta o [`SemanticInferenceRouter`] para verificação de `RoutedInferenceEnvelope`.
+    pub fn with_inference_router(mut self, router: Arc<SemanticInferenceRouter>) -> Self {
+        self.inference_router = Some(router);
+        self
+    }
+
+    async fn invoke_pinned_model_for_plan(
+        &self,
+        intent: &WorkIntent,
+        prompt: &str,
+        proof: Option<AttestationProof>,
+    ) -> Result<
+        (PinnedModelProposalInput, Option<RoutedInferenceEnvelope>),
+        CognitiveOrchestrationError,
+    > {
+        let Some(ref port) = self.pinned_model_port else {
+            return Err(CognitiveOrchestrationError::ModelPinRejected(
+                "substrato M3 pinado obrigatório ausente no planejamento aberto (fallback implícito sem modelo proibido)".into(),
+            ));
+        };
+
+        // Fail-closed ANTES do ContainmentGate (M4): valida pin, revogação e barreira de não-autoridade.
+        if let Err(err) = port.validate_non_authority_boundary() {
+            return Err(match err {
+                ModelPinError::AuthorityBoundaryViolation { .. } => {
+                    CognitiveOrchestrationError::ModelAuthorityViolation(err.to_string())
+                }
+                other => CognitiveOrchestrationError::ModelPinRejected(other.to_string()),
+            });
+        }
+
+        let pin_config = port.pin_config().clone();
+        let expected_weight_pin = pin_config
+            .weight_pin()
+            .map_err(|err| CognitiveOrchestrationError::ModelPinRejected(err.to_string()))?;
+
+        let mut req_material = Vec::new();
+        req_material.extend_from_slice(&intent.digest().0);
+        req_material.extend_from_slice(b"\0");
+        req_material.extend_from_slice(prompt.as_bytes());
+        let model_request = ModelRequest {
+            request_digest: Digest32::blake3(b"AKG:M2:MODEL_REQUEST:v1\0", &req_material),
+            prompt: prompt.to_string(),
+            system_prompt: Some("M2->M3 proposal-only non-authoritative substrate".into()),
+            payload_json: None,
+            max_output_tokens: Some(512),
+        };
+
+        let proposal = port
+            .infer_proposal(&model_request)
+            .await
+            .map_err(|err| CognitiveOrchestrationError::ModelPinRejected(err.to_string()))?;
+
+        if proposal.model_id != pin_config.id {
+            return Err(CognitiveOrchestrationError::ModelPinRejected(format!(
+                "model_id da proposta '{}' diverge do pin '{}'",
+                proposal.model_id, pin_config.id
+            )));
+        }
+        if proposal.is_unattested_remote() || proposal.weight_pin != expected_weight_pin {
+            return Err(CognitiveOrchestrationError::ModelPinRejected(
+                "weight_pin da proposta M3 diverge do digest SHA-256 verificado".into(),
+            ));
+        }
+
+        let session_id = intent.digest().to_hex();
+        let routed_envelope = match (proof, &self.inference_router) {
+            (Some(proof), Some(router)) => Some(verify_routed_inference_envelope(
+                router,
+                &session_id,
+                &model_request,
+                &proposal,
+                proof,
+            )?),
+            (Some(_), None) => {
+                return Err(CognitiveOrchestrationError::ModelPinRejected(
+                    "AttestationProof fornecido sem SemanticInferenceRouter configurado".into(),
+                ));
+            }
+            (None, _) => None,
+        };
+        let routed_inference_root = routed_envelope.as_ref().map(|env| env.inference_root);
+
+        Ok((
+            PinnedModelProposalInput {
+                pin_config,
+                proposal,
+                routed_inference_root,
+            },
+            routed_envelope,
+        ))
+    }
+
+    /// Executa o planejamento restrito M2 -> M3 com prompt e prova de atestação opcionais
+    /// verificados no [`SemanticInferenceRouter`], preservando a barreira fail-closed
+    /// antes do `ContainmentGate` (M4).
+    pub async fn plan_constrained_with_inference_proof(
+        &self,
+        request: ConstrainedPlanRequest,
+        model_prompt: Option<&str>,
+        proof: Option<AttestationProof>,
+    ) -> Result<
+        (ConstrainedPlanResponse, Option<RoutedInferenceEnvelope>),
+        CognitiveOrchestrationError,
+    > {
+        let mut refs = request.evidence_refs.clone();
+        if let Some(cand_ref) = request.candidate_evidence_ref {
+            refs.push(cand_ref);
+        }
+        let hydrated = self.store.hydrate_snapshot(&refs).await?;
+
+        let mut routed_envelope = None;
+        let (plan, record) = if let (Some(cand_json), Some(cand_ref)) = (
+            request.candidate_plan_json.as_deref(),
+            request.candidate_evidence_ref,
+        ) {
+            let reader = hydrated.to_evidence_reader(&[])?;
+            plan_verified(
+                &request.intent,
+                cand_ref,
+                cand_json.as_bytes(),
+                &request.initial_facts,
+                &reader,
+            )
+            .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+        } else if let Some(ref task) = request.task {
+            if self.require_pinned_model || self.pinned_model_port.is_some() || proof.is_some() {
+                let effective_prompt = model_prompt.unwrap_or(&task.task_id);
+                let (pinned_input, envelope) = self
+                    .invoke_pinned_model_for_plan(&request.intent, effective_prompt, proof)
+                    .await?;
+                routed_envelope = envelope;
+                self.planner
+                    .plan_task_with_pinned_model(&request.intent, task, &pinned_input)
+                    .map_err(|err| match err {
+                        PlanningError::ModelAuthorityViolation(msg) => {
+                            CognitiveOrchestrationError::ModelAuthorityViolation(msg)
+                        }
+                        PlanningError::InvalidModelPin(msg)
+                        | PlanningError::ModelProviderRejected(msg) => {
+                            CognitiveOrchestrationError::ModelPinRejected(msg)
+                        }
+                        PlanningError::MissingPinnedModelProvider => {
+                            CognitiveOrchestrationError::ModelPinRejected(err.to_string())
+                        }
+                        other => CognitiveOrchestrationError::EngineRejected(other.to_string()),
+                    })?
+            } else {
+                self.planner
+                    .plan_task(&request.intent, task)
+                    .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+            }
+        } else {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                "informe 'task' (DAG determinístico) ou ('candidate_plan_json' + 'candidate_evidence_ref')"
+                    .into(),
+            ));
+        };
+
+        let has_protected_step = plan.steps.iter().any(|s| s.protected);
+        let requires_containment = has_protected_step
+            || classify(&request.intent.intent_type) == Classification::Protected;
+
+        let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
+        let persisted_record_hash = self
+            .store
+            .persist_worker_record(
+                &record,
+                AGENT_PLAN_ENVELOPE_KIND,
+                request.intent.digest(),
+                policy_digest,
+            )
+            .await?;
+
+        self.observe_acal_route("/v1/cognition/plan", &record);
+
+        let containment_decision = if requires_containment {
+            Some(self.enforce_containment(&request.intent, request.policy.as_ref(), &record)?)
+        } else {
+            None
+        };
+
+        let steps = plan
+            .steps
+            .into_iter()
+            .map(|s| PlanStepSummary {
+                action: s.action,
+                protected: s.protected,
+            })
+            .collect();
+
+        Ok((
+            ConstrainedPlanResponse {
+                plan_digest: plan.plan_digest,
+                steps,
+                requires_containment,
+                worker_record: record,
+                persisted_record_hash,
+                containment_decision,
+            },
+            routed_envelope,
+        ))
     }
 
     pub fn with_trusted_evaluator_keys(
@@ -1051,76 +1455,10 @@ where
         &self,
         request: ConstrainedPlanRequest,
     ) -> Result<ConstrainedPlanResponse, CognitiveOrchestrationError> {
-        let mut refs = request.evidence_refs.clone();
-        if let Some(cand_ref) = request.candidate_evidence_ref {
-            refs.push(cand_ref);
-        }
-        let hydrated = self.store.hydrate_snapshot(&refs).await?;
-
-        let (plan, record) = if let (Some(cand_json), Some(cand_ref)) = (
-            request.candidate_plan_json.as_deref(),
-            request.candidate_evidence_ref,
-        ) {
-            let reader = hydrated.to_evidence_reader(&[])?;
-            plan_verified(
-                &request.intent,
-                cand_ref,
-                cand_json.as_bytes(),
-                &request.initial_facts,
-                &reader,
-            )
-            .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
-        } else if let Some(ref task) = request.task {
-            self.planner
-                .plan_task(&request.intent, task)
-                .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
-        } else {
-            return Err(CognitiveOrchestrationError::InvalidInput(
-                    "informe 'task' (DAG determinístico) ou ('candidate_plan_json' + 'candidate_evidence_ref')"
-                        .into(),
-                ));
-        };
-
-        let has_protected_step = plan.steps.iter().any(|s| s.protected);
-        let requires_containment = has_protected_step
-            || classify(&request.intent.intent_type) == Classification::Protected;
-
-        let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
-        let persisted_record_hash = self
-            .store
-            .persist_worker_record(
-                &record,
-                AGENT_PLAN_ENVELOPE_KIND,
-                request.intent.digest(),
-                policy_digest,
-            )
+        let (response, _) = self
+            .plan_constrained_with_inference_proof(request, None, None)
             .await?;
-
-        self.observe_acal_route("/v1/cognition/plan", &record);
-
-        let containment_decision = if requires_containment {
-            Some(self.enforce_containment(&request.intent, request.policy.as_ref(), &record)?)
-        } else {
-            None
-        };
-
-        let steps = plan
-            .steps
-            .into_iter()
-            .map(|s| PlanStepSummary {
-                action: s.action,
-                protected: s.protected,
-            })
-            .collect();
-
-        Ok(ConstrainedPlanResponse {
-            plan_digest: plan.plan_digest,
-            steps,
-            requires_containment,
-            worker_record: record,
-            persisted_record_hash,
-            containment_decision,
-        })
+        Ok(response)
     }
 
     async fn evaluate_shadow_rsi(
@@ -1511,6 +1849,12 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         }
         CognitiveOrchestrationError::ContainmentRejected(_) => {
             (StatusCode::FORBIDDEN, "COGNITION_CONTAINMENT_REJECTED")
+        }
+        CognitiveOrchestrationError::ModelPinRejected(_) => {
+            (StatusCode::FORBIDDEN, "COGNITION_MODEL_PIN_REJECTED")
+        }
+        CognitiveOrchestrationError::ModelAuthorityViolation(_) => {
+            (StatusCode::FORBIDDEN, "COGNITION_MODEL_AUTHORITY_VIOLATION")
         }
         CognitiveOrchestrationError::EvidenceNotFound(_) => {
             (StatusCode::NOT_FOUND, "COGNITION_EVIDENCE_NOT_FOUND")
