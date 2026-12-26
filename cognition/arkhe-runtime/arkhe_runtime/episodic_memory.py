@@ -928,20 +928,25 @@ def _strip_triage_invisibles(value: str) -> str:
 
 
 def _normalize_for_triage(value: str) -> str:
-    """Normaliza texto antes da triagem C3 sob contrato adversarial explícito.
+    """Normaliza texto antes da triagem C3 e avaliação composicional sob contrato F0.1 adversarial.
 
-    Contrato de normalização:
-    1. Remove caracteres de controle/formato (`Cf`/`Cc`, preservando `\\r`/`\\n`/`\\t` como espaço)
-       e fillers invisíveis não-`Cf`/`Cc` (`U+3164`, `U+2800`, `U+115F..U+1160`, `U+17B4..U+17B5`,
-       `U+180E`, `U+FFA0`, `U+FE00..U+FE0F`, `U+E0000..U+E01EF`) **antes e após** `NFKC`.
+    Contrato canônico fail-closed e idempotente (`f(f(x)) == f(x)`):
+    1. UTF-8 -> remove caracteres de controle/formato (`Cf`/`Cc`, preservando `\\r`/`\\n`/`\\t`
+       como espaço) e fillers invisíveis não-`Cf`/`Cc` (`U+3164`, `U+2800`, `U+115F..U+1160`,
+       `U+17B4..U+17B5`, `U+180E`, `U+FFA0`, `U+FE00..U+FE0F`, `U+E0000..U+E01EF`) **antes e após**
+       `NFKC`.
     2. Aplica dobramento de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
-    3. Colapsa espaços em branco, remove bordas e converte para minúsculas.
+    3. Aplica `NFD` + remoção determinística de marcas combinantes (`Mn`, ex.: `U+0301`) -> `NFC`
+       idempotente.
+    4. Colapsa espaços em branco, remove bordas e converte para minúsculas.
     """
     pre_cleaned = _strip_triage_invisibles(value)
     normalized = unicodedata.normalize("NFKC", pre_cleaned)
     post_cleaned = _strip_triage_invisibles(normalized)
     folded = post_cleaned.translate(_TRIAGE_UTS39_HOMOGLYPH_TABLE)
-    return re.sub(r"\s+", " ", folded).strip().lower()
+    stripped = _strip_combining_marks(folded)
+    nfc = unicodedata.normalize("NFC", stripped)
+    return re.sub(r"\s+", " ", nfc).strip().lower()
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
@@ -988,8 +993,8 @@ def _strip_combining_marks(value: str) -> str:
 
 
 def _normalize_for_caution_matching(value: str) -> str:
-    """Aplica normalização C3 (invisíveis + NFKC + UTS #39) seguida de dobramento de diacríticos."""
-    return _strip_combining_marks(_normalize_for_triage(value))
+    """Delega ao normalizador canônico C3/F0.1 (invisíveis + NFKC + UTS #39 + remoção `Mn` + NFC)."""
+    return _normalize_for_triage(value)
 
 
 def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
@@ -3719,6 +3724,7 @@ class AsmEvaluationResult:
     compressed_slot_ids: tuple[str, ...]
     non_destructive: bool = True
     mutated: bool = False
+    action_gate_receipts: tuple[dict[str, Any], ...] = ()
 
 
 @runtime_checkable
@@ -3780,7 +3786,7 @@ class AsmPolicyProtocol(Protocol):
         retrieved_memories: Sequence[Any] | None = None,
         mutate: bool = False,
     ) -> AsmEvaluationResult:
-        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()`."""
+        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()` sob mediação do `ActionGate`."""
         ...
 
     def get_slot(self, slot_id: str) -> AsmSlot | None:

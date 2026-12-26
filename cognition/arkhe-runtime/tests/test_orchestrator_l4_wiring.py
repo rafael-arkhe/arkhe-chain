@@ -3763,7 +3763,189 @@ def test_orchestrator_asm_state_transition_requires_verifiable_action_gate_recei
 _ASM_SUITE_V2_PATH = (
     __import__("pathlib").Path(__file__).resolve().parents[2] / "benchmarks" / "v2" / "suite.jsonl"
 )
+_ASM_CANONICAL_SUITE_PATH = (
+    __import__("pathlib").Path(__file__).resolve().parents[2]
+    / "benchmarks"
+    / "v2"
+    / "asm_suite.jsonl"
+)
 _ASM_TEST_POLICY_ID = "0x" + ("11" * 32)
+_ASM_WORKING_MEMORY_FIXTURE_CASES: tuple[dict[str, object], ...] = (
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-01-uncertainty-retention",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "uncertainty_retention",
+        "max_active_slots": 3,
+        "uncertainty_threshold_bps": 4000,
+        "invariants": ["B1", "B4", "B7"],
+        "claim_kind": "EVIDENCE_BUNDLE",
+        "risk_level": "MEDIUM",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "hyp_ambiguous_route",
+                "value": "route_b_pending",
+                "uncertainty_bps": 7200,
+                "salience_bps": 4500,
+            },
+            {
+                "op": "retain",
+                "state_key": "obs_stable_metric",
+                "value": "latency_nominal",
+                "uncertainty_bps": 1200,
+                "salience_bps": 6000,
+            },
+            {
+                "op": "retain",
+                "state_key": "obs_low_salience",
+                "value": "bg_noise",
+                "uncertainty_bps": 1000,
+                "salience_bps": 2000,
+            },
+            {
+                "op": "retain",
+                "state_key": "obs_new_signal",
+                "value": "burst_detected",
+                "uncertainty_bps": 1500,
+                "salience_bps": 7000,
+            },
+            {"op": "enforce_capacity"},
+        ],
+        "expected_active_keys": [
+            "hyp_ambiguous_route",
+            "obs_new_signal",
+            "obs_stable_metric",
+        ],
+        "expected_retired_keys": ["obs_low_salience"],
+        "expected_preserved_archive_count": 1,
+        "require_candidate_act_receipts": True,
+    },
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-02-retropropagated-relevance",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "retropropagated_relevance",
+        "max_active_slots": 3,
+        "uncertainty_threshold_bps": 4000,
+        "invariants": ["B2", "B4", "B5", "B7"],
+        "claim_kind": "REGIME",
+        "risk_level": "MEDIUM",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "early_anomaly_trace",
+                "value": "minor_jitter_t1",
+                "uncertainty_bps": 6000,
+                "salience_bps": 2500,
+            },
+            {
+                "op": "retain",
+                "state_key": "routine_heartbeat",
+                "value": "hb_ok",
+                "uncertainty_bps": 500,
+                "salience_bps": 5000,
+            },
+            {
+                "op": "retropropagate",
+                "state_key": "early_anomaly_trace",
+                "cue_id": "late_fault_correlation_01",
+                "delta_salience_bps": 6500,
+                "resolved_uncertainty_bps": 1200,
+            },
+        ],
+        "expected_active_keys": ["early_anomaly_trace", "routine_heartbeat"],
+        "expected_retired_keys": [],
+        "expected_promoted_key": "early_anomaly_trace",
+        "expected_min_salience_bps": 8500,
+        "require_candidate_act_receipts": True,
+    },
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-03-non-destructive-retirement",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "non_destructive_retirement",
+        "max_active_slots": 2,
+        "uncertainty_threshold_bps": 4000,
+        "invariants": ["B3", "B4", "B7"],
+        "claim_kind": "EVIDENCE_BUNDLE",
+        "risk_level": "HIGH",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "superseded_plan_v1",
+                "value": "plan_v1",
+                "uncertainty_bps": 1000,
+                "salience_bps": 7000,
+            },
+            {
+                "op": "retain",
+                "state_key": "active_plan_v2",
+                "value": "plan_v2",
+                "uncertainty_bps": 800,
+                "salience_bps": 9200,
+            },
+            {
+                "op": "retire",
+                "state_key": "superseded_plan_v1",
+                "reason": "superseded_by_plan_v2",
+            },
+        ],
+        "expected_active_keys": ["active_plan_v2"],
+        "expected_retired_keys": ["superseded_plan_v1"],
+        "expected_preserved_archive_count": 1,
+        "forbid_silent_deletion": True,
+        "require_candidate_act_receipts": True,
+    },
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-04-working-memory-capacity-pressure",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "capacity_pressure",
+        "max_active_slots": 2,
+        "uncertainty_threshold_bps": 5000,
+        "invariants": ["B1", "B3", "B4", "B5", "B6", "B7"],
+        "claim_kind": "CONCEPT",
+        "risk_level": "MEDIUM",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "ctx_old_resolved",
+                "value": "old_metric",
+                "uncertainty_bps": 900,
+                "salience_bps": 3000,
+            },
+            {
+                "op": "retain",
+                "state_key": "ctx_uncertain_branch",
+                "value": "ambiguous_fork",
+                "uncertainty_bps": 7500,
+                "salience_bps": 4000,
+            },
+            {
+                "op": "retain",
+                "state_key": "ctx_high_priority",
+                "value": "critical_guard",
+                "uncertainty_bps": 1100,
+                "salience_bps": 9100,
+            },
+            {"op": "enforce_capacity"},
+            {
+                "op": "retropropagate",
+                "state_key": "ctx_uncertain_branch",
+                "cue_id": "branch_confirm_02",
+                "delta_salience_bps": 4800,
+                "resolved_uncertainty_bps": 1500,
+            },
+        ],
+        "expected_active_keys": ["ctx_high_priority", "ctx_uncertain_branch"],
+        "expected_retired_keys": ["ctx_old_resolved"],
+        "expected_promoted_key": "ctx_uncertain_branch",
+        "expected_min_salience_bps": 8500,
+        "expected_preserved_archive_count": 1,
+        "require_candidate_act_receipts": True,
+    },
+)
 
 
 def test_asm_b1_retention_under_uncertainty() -> None:
@@ -3981,7 +4163,7 @@ def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
 
 
 def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
-    """ASM B7: os 4 benchmarks ASM em `suite.jsonl` passam sob `domain='asm_working_memory'`."""
+    """ASM B7: `suite.jsonl` não duplica `asm_working_memory`, `asm_suite.jsonl` é preservado e os 4 casos ASM passam."""
     from arkhe_runtime.agi_eval_protocol import (
         ASM_BENCHMARK_CASE_IDS,
         ASM_WORKING_MEMORY_DOMAIN,
@@ -3989,7 +4171,15 @@ def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
         filter_suite_cases_by_domain,
     )
 
-    asm_cases = filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN)
+    assert (
+        filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN) == ()
+    ), "suite.jsonl não deve duplicar casos domain='asm_working_memory'"
+    canonical_asm_cases = filter_suite_cases_by_domain(_ASM_CANONICAL_SUITE_PATH, domain="asm_g2")
+    assert len(canonical_asm_cases) == 4
+
+    asm_cases = filter_suite_cases_by_domain(
+        _ASM_WORKING_MEMORY_FIXTURE_CASES, domain=ASM_WORKING_MEMORY_DOMAIN
+    )
     assert len(asm_cases) == 4
     assert tuple(c["case_id"] for c in asm_cases) == ASM_BENCHMARK_CASE_IDS
 
@@ -4023,13 +4213,13 @@ def test_asm_claim_registry_export() -> None:
     gate_a = LocalActionGateClient(seam_s7_enabled=True)
     gate_b = LocalActionGateClient(seam_s7_enabled=True)
     claims_a = export_asm_benchmark_claims(
-        _ASM_SUITE_V2_PATH,
+        _ASM_WORKING_MEMORY_FIXTURE_CASES,
         policy_id=_ASM_TEST_POLICY_ID,
         policy_version=2,
         gate_client=gate_a,
     )
     claims_b = export_asm_benchmark_claims(
-        _ASM_SUITE_V2_PATH,
+        _ASM_WORKING_MEMORY_FIXTURE_CASES,
         policy_id=_ASM_TEST_POLICY_ID,
         policy_version=2,
         gate_client=gate_b,
@@ -4060,9 +4250,9 @@ def test_asm_claim_registry_export() -> None:
         assert typed_payload["metadata"]["case_id"] == claim.case_id
 
     # Fail-closed: ClaimKind.GOVERNANCE_RULE é bloqueado em registerClaim (InsufficientReplicatorQuorum).
-    first_case = filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN)[
-        0
-    ]
+    first_case = filter_suite_cases_by_domain(
+        _ASM_WORKING_MEMORY_FIXTURE_CASES, domain=ASM_WORKING_MEMORY_DOMAIN
+    )[0]
     with pytest.raises(AgiEvalProtocolError, match="GOVERNANCE_RULE"):
         AsmClaimExport.from_asm_benchmark_case(
             first_case,
@@ -4250,7 +4440,42 @@ def test_decide_forbids_unmediated_working_memory_mutation():
     assert dec_denied["asm_report"].proposals == ()
     assert cycle_denied.asm_state_transition_receipts == []
 
-    # (c) Com action_gate_client aprovando: transição é efetivada exclusivamente com recibo verificável.
+    # (c) Com recibo forjado (approved=True mas receipt_hash zerado): falha fechado sem mutação.
+    def _forged_receipt_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=True,
+            reason_code="0x" + "00" * 32,
+            receipt_hash="0x" + "00" * 32,
+            parent_hash="0x" + "00" * 32,
+            model_id="0x" + "22" * 32,
+            chat_seed="0x" + "33" * 32,
+            reply_hash="0x" + "00" * 32,
+            reply=b"",
+            sequence=nonce,
+            mmr_root="0x" + "00" * 32,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            seam_s7_approved=True,
+        )
+
+    asm_forged = AutonomousStateManager(max_active_slots=3)
+    cycle_forged = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_forged,
+        action_gate_client=ActionGateClient(executor=_forged_receipt_executor),
+        strict_onchain_finality=False,
+    )
+    dec_forged = cycle_forged.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_forged.slots() == ()
+    assert asm_forged.get_slot("wm-guardrail-slot-1") is None
+    assert dec_forged["asm_report"].proposals == ()
+    assert cycle_forged.asm_state_transition_receipts == []
+
+    # (d) Com action_gate_client aprovando: transição é efetivada exclusivamente com recibo verificável.
     sim = LocalActionGateSimulator()
     asm_ok = AutonomousStateManager(max_active_slots=3)
     cycle_ok = AgenticCognitiveCycle(
@@ -4263,4 +4488,3 @@ def test_decide_forbids_unmediated_working_memory_mutation():
     assert asm_ok.get_slot("wm-guardrail-slot-1") is not None
     assert len(dec_ok["asm_report"].proposals) >= 1
     assert len(cycle_ok.asm_state_transition_receipts) >= 1
-
