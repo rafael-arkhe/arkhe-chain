@@ -935,7 +935,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Exporta um [`PhotonicH5BundleV1`] canônico e assinado com Ed25519 para verificação
-    /// independente pelo verificador externo standalone (`scripts/verify_photonic_receipt_v1_h5.py`).
+    /// independente pelo verificador externo TCB `verification/crates/photonic-h5-verifier`.
     pub fn export_photonic_h5_bundle(
         &self,
         act: &OpticalCandidateAct,
