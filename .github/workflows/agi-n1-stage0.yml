@@ -118,71 +118,33 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Validate ephemeral GitHub App credentials (fail-closed)
+      - name: Validate cross-repo read token for quadratic-agi (fail-closed)
         env:
-          APP_ID: ${{ secrets.AGI_CORE_APP_ID }}
-          APP_KEY: ${{ secrets.AGI_CORE_APP_PRIVATE_KEY }}
+          CROSS_REPO_TOKEN: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${APP_ID}" ] || [ -z "${APP_KEY}" ]; then
-            echo "::error::FAIL_CLOSED: configure secrets.AGI_CORE_APP_ID e secrets.AGI_CORE_APP_PRIVATE_KEY para baixar a wheel versionada de agi-core."
+          if [ -z "${CROSS_REPO_TOKEN}" ]; then
+            echo "::error::FAIL_CLOSED: configure secrets.ARKHE_CROSS_REPO_READ_TOKEN (somente leitura para rafael-arkhe/quadratic-agi) para o checkout pinado de agi-core."
             exit 1
           fi
 
-      - name: Mint ephemeral GitHub App token for quadratic-agi release read
-        id: agi_core_app_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - name: Checkout pinned rafael-arkhe/quadratic-agi (agi-core + agi-n1-stages)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          app-id: ${{ secrets.AGI_CORE_APP_ID }}
-          private-key: ${{ secrets.AGI_CORE_APP_PRIVATE_KEY }}
-          owner: rafael-arkhe
-          repositories: quadratic-agi
-          permission-contents: read
+          repository: rafael-arkhe/quadratic-agi
+          ref: 2566515efe13aa0b037ded369d126a15ce2f1e8a
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+          path: _deps/quadratic-agi
+          persist-credentials: false
 
-      - name: Download pinned agi-core wheel from private release (immutable release asset)
-        env:
-          EPHEMERAL_TOKEN: ${{ steps.agi_core_app_token.outputs.token }}
-          AGI_CORE_REPO: rafael-arkhe/quadratic-agi
-          AGI_CORE_VERSION: "0.2.0"
-        run: |
-          set -euo pipefail
-          WHEEL_NAME="agi_core-${AGI_CORE_VERSION}-py3-none-any.whl"
-          RELEASE_TAG="agi-core-v${AGI_CORE_VERSION}"
-          WHEELHOUSE="${RUNNER_TEMP}/agi-core-wheelhouse"
-          mkdir -p "${WHEELHOUSE}"
-
-          RELEASE_JSON=$(curl -fsSL \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${EPHEMERAL_TOKEN}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${AGI_CORE_REPO}/releases/tags/${RELEASE_TAG}")
-
-          ASSET_API_URL=$(printf '%s' "${RELEASE_JSON}" | python3 -c '
-          import json, sys
-          target = sys.argv[1]
-          data = json.load(sys.stdin)
-          for asset in data.get("assets", []):
-              if asset.get("name") == target:
-                  print(asset["url"])
-                  raise SystemExit(0)
-          raise SystemExit(f"FAIL_CLOSED: artefato {target} ausente na release")
-          ' "${WHEEL_NAME}")
-
-          curl -fsSL \
-            -H "Accept: application/octet-stream" \
-            -H "Authorization: Bearer ${EPHEMERAL_TOKEN}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            -o "${WHEELHOUSE}/${WHEEL_NAME}" \
-            "${ASSET_API_URL}"
-
-      - name: Install hash-locked agi-core wheel, arkhe-runtime and pytest
+      - name: Install pinned agi-core, arkhe-runtime and pytest
         run: |
           set -euo pipefail
           python3 -m pip install --no-cache-dir --upgrade pip==25.0.1
-          python3 -m pip install --no-cache-dir --no-deps --require-hashes --no-index \
-            --find-links "${RUNNER_TEMP}/agi-core-wheelhouse" \
-            -r cognition/arkhe-runtime/requirements-agi-n1.lock
-          python3 -m pip install --no-cache-dir pytest==8.3.5
+          python3 -m pip install --no-cache-dir --no-deps \
+            ./_deps/quadratic-agi/packages/agi-n1-stages \
+            ./_deps/quadratic-agi/packages/agi-core
+          python3 -m pip install --no-cache-dir "cryptography>=42.0" "eth-account>=0.11.0" pytest==8.3.5
           python3 -m pip install --no-cache-dir --no-deps -e cognition/arkhe-runtime
 
       - name: Run AGI-N1 copilot shim contract tests without skips
