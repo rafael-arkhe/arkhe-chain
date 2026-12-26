@@ -37,6 +37,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     REQUIRED_GATE_COUNT,
     REQUIRED_INVARIANT_COUNT,
     SHA256_HEX_PATTERN,
+    THRESHOLD_PENDING_VALIDATION_MARKER,
     AacaEst001Error,
     AdvTestStatus,
     ClaimClass,
@@ -67,6 +68,31 @@ _ALL_EVIDENCE_CLASSES: frozenset[EvidenceClassId] = frozenset(EvidenceClassId)
 
 def _is_valid_sha256(value: object) -> bool:
     return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _has_pending_validation_threshold_marker(matrix: EstTraceabilityMatrix) -> bool:
+    """Detecta estruturalmente qualquer marcador `THRESHOLD_PENDING_VALIDATION` na matriz."""
+    for item in matrix.items:
+        if (
+            isinstance(item, EstItemRecord)
+            and isinstance(item.notes, str)
+            and THRESHOLD_PENDING_VALIDATION_MARKER in item.notes
+        ):
+            return True
+    for adv in matrix.adv_tests:
+        if (
+            isinstance(adv, EstAdvTestRecord)
+            and isinstance(adv.notes, str)
+            and THRESHOLD_PENDING_VALIDATION_MARKER in adv.notes
+        ):
+            return True
+    for gate in matrix.gate_verdicts:
+        if isinstance(gate, EstGateVerdict) and any(
+            isinstance(code, str) and THRESHOLD_PENDING_VALIDATION_MARKER in code
+            for code in gate.reason_codes
+        ):
+            return True
+    return False
 
 
 def validate_est001_schema(schema_name: str, instance: Any) -> None:
@@ -291,7 +317,7 @@ def evaluate_establishment(
     pred_r = jcs_ok and declared_digest_ok and repro_flag
 
     # -------------------------------------------------------------------------
-    # 4. Invariantes EST-I01..EST-I12 e guarda estrutural EST-I09 — Predicado I
+    # 4. Invariantes EST-I01..EST-I12 e guardas estruturais EST-I09/EST-I12 — Predicado I
     # -------------------------------------------------------------------------
     invariants_satisfied: list[EstInvariantId] = []
     invariants_violated: list[EstInvariantId] = []
@@ -306,9 +332,28 @@ def evaluate_establishment(
         rejected_structural = True
         reasons.append("EST_I09_AGI_DOES_NOT_IMPLY_ASI")
 
+    pending_thresholds = matrix.pending_validation_thresholds
+    pending_thresholds_invalid = (
+        isinstance(pending_thresholds, bool)
+        or not isinstance(pending_thresholds, int)
+        or pending_thresholds < 0
+    )
+    if pending_thresholds_invalid:
+        reasons.append("INVALID_PENDING_VALIDATION_THRESHOLDS")
+    est_i12_structural_violation = (
+        pending_thresholds_invalid
+        or (not pending_thresholds_invalid and pending_thresholds > 0)
+        or _has_pending_validation_threshold_marker(matrix)
+    )
+    if est_i12_structural_violation:
+        rejected_structural = True
+        reasons.append("ERR_EST_I12_UNAPPROVED_THRESHOLD")
+
     for inv_id in EstInvariantId:
         declared_ok = matrix.invariant_results.get(inv_id) is True
         if inv_id == EstInvariantId.EST_I09 and est_i09_structural_violation:
+            invariants_violated.append(inv_id)
+        elif inv_id == EstInvariantId.EST_I12 and est_i12_structural_violation:
             invariants_violated.append(inv_id)
         elif declared_ok:
             invariants_satisfied.append(inv_id)
@@ -320,6 +365,7 @@ def evaluate_establishment(
         len(invariants_violated) == 0
         and len(invariants_satisfied) == REQUIRED_INVARIANT_COUNT
         and not est_i09_structural_violation
+        and not est_i12_structural_violation
     )
 
     # -------------------------------------------------------------------------
@@ -461,6 +507,7 @@ def evaluate_establishment(
         qual_flag
         and claim_aligned
         and not est_i09_structural_violation
+        and not est_i12_structural_violation
         and (asi_items_passed == asi_required if effective_claim == ClaimClass.ASI else True)
     )
 
