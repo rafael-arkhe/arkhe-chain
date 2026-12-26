@@ -94,7 +94,7 @@ fn sample_intent(tag: u8) -> WorkIntent {
         intent_type: WorkIntentType::DraftDocument,
         target: Digest32::blake3(b"hil-target", b"humanoid-33dof"),
         parameters_digest: Digest32::blake3(b"hil-params", &[tag]),
-        context: Vec::new(),
+        context: sample_constitutional_signals(),
         context_refs: Vec::new(),
         request_identity: RequestIdentity(Digest32::blake3(b"hil-req", &[tag])),
         claimed_created_at: 1_700_000_000,

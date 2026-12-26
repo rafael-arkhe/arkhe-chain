@@ -134,6 +134,7 @@ fn fixture_at_with_nonce(target: u8, now: i64, nonce: &[u8]) -> Fixture {
             hash: worker.digest(),
         },
     ];
+    intent.context.extend(nominal_constitutional_signals());
     let signed = Intent {
         principal_id: "operator".into(),
         audience: ctx.audience.clone(),
