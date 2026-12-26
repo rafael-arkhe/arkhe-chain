@@ -2897,14 +2897,12 @@ async fn batch_prepare_concurrency_validates_bounds_and_enforces_offset_index_co
         MAX_BATCH_PREPARE_CONCURRENCY,
     };
 
+    let default_concurrency = BatchPrepareConcurrency::default().get();
     assert!(
-        DEFAULT_BATCH_PREPARE_CONCURRENCY >= 2,
+        default_concurrency >= 2,
         "concorrência padrão de preparação deve ser >= 2"
     );
-    assert_eq!(
-        BatchPrepareConcurrency::default().get(),
-        DEFAULT_BATCH_PREPARE_CONCURRENCY
-    );
+    assert_eq!(default_concurrency, DEFAULT_BATCH_PREPARE_CONCURRENCY);
     assert_eq!(BatchPrepareConcurrency::sequential().get(), 1);
 
     let zero_err = BatchPrepareConcurrency::new(0)
@@ -2924,4 +2922,68 @@ async fn batch_prepare_concurrency_validates_bounds_and_enforces_offset_index_co
         .await
         .expect_err("índices de offset fora de sequência devem falhar fechado");
     assert!(order_err.starts_with("FAIL_CLOSED:"));
+}
+
+#[tokio::test]
+async fn buffered_batch_prepare_preserves_deterministic_offset_order_under_variable_latency() {
+    use arkhe_ask::events::{prepare_candidates_ordered, BatchPrepareConcurrency};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let concurrency = BatchPrepareConcurrency::new(4).expect("concorrência válida");
+    // Latências invertidas/variáveis: offsets anteriores demoram mais do que offsets posteriores.
+    let delays_ms: [u64; 12] = [45, 35, 5, 40, 2, 30, 8, 25, 3, 20, 1, 15];
+    let base_offset = 100i64;
+    let items: Vec<(usize, i64, (usize, u64))> = delays_ms
+        .iter()
+        .enumerate()
+        .map(|(idx, &ms)| (idx, base_offset + idx as i64, (idx, ms)))
+        .collect();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let prepared = prepare_candidates_ordered(items, concurrency, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        move |(idx, delay_ms)| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                format!("prepared-offset-{idx}")
+            }
+        }
+    })
+    .await
+    .expect("preparação em lote com buffered(K) deve concluir sem erros");
+
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "preparação deve executar concorrentemente (pico observado = {observed_peak}; falha se reverter para loop sequencial)"
+    );
+    assert!(
+        observed_peak <= concurrency.get(),
+        "pico de concorrência ({observed_peak}) não pode exceder K ({})",
+        concurrency.get()
+    );
+
+    assert_eq!(prepared.len(), delays_ms.len());
+    for (expected_idx, item) in prepared.iter().enumerate() {
+        assert_eq!(
+            item.offset_index, expected_idx,
+            "ordem determinística por offset_index violada na posição {expected_idx}"
+        );
+        assert_eq!(
+            item.offset,
+            base_offset + expected_idx as i64,
+            "offset Kafka fora de ordem determinística na posição {expected_idx}"
+        );
+        assert_eq!(item.outcome, format!("prepared-offset-{expected_idx}"));
+    }
 }

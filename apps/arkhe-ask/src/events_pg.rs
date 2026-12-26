@@ -18,6 +18,7 @@ use arkhe_core::{
 };
 use arkhe_wormgraph::{anchor::SignedCheckpoint, regenerate::advance_peaks, WormGraph};
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use rskafka::client::partition::OffsetAt;
 use sqlx::{PgConnection, PgPool};
 use std::{
@@ -78,11 +79,12 @@ pub struct IndexedPreparedCandidate<T> {
     pub outcome: T,
 }
 
-/// Executa a preparação de candidatos de lote respeitando o contrato de concorrência limitada
-/// e preservação determinística da ordem por `offset_index`.
+/// Executa a preparação de candidatos de lote com concorrência limitada
+/// (`futures_util::stream::iter(...).buffered(K)`) e preservação determinística
+/// da ordem por `offset_index`.
 pub async fn prepare_candidates_ordered<Item, Out, Fut, F>(
     items: Vec<(usize, i64, Item)>,
-    _concurrency: BatchPrepareConcurrency,
+    concurrency: BatchPrepareConcurrency,
     mut prepare: F,
 ) -> Result<Vec<IndexedPreparedCandidate<Out>>, String>
 where
@@ -90,15 +92,21 @@ where
     Fut: std::future::Future<Output = Out>,
 {
     let expected_len = items.len();
-    let mut results = Vec::with_capacity(expected_len);
-    for (offset_index, offset, item) in items {
-        let outcome = prepare(item).await;
-        results.push(IndexedPreparedCandidate {
-            offset_index,
-            offset,
-            outcome,
-        });
-    }
+    let results: Vec<IndexedPreparedCandidate<Out>> =
+        stream::iter(items.into_iter().map(|(offset_index, offset, item)| {
+            let fut = prepare(item);
+            async move {
+                let outcome = fut.await;
+                IndexedPreparedCandidate {
+                    offset_index,
+                    offset,
+                    outcome,
+                }
+            }
+        }))
+        .buffered(concurrency.get())
+        .collect()
+        .await;
     verify_deterministic_offset_order(&results, expected_len)?;
     Ok(results)
 }
@@ -1400,7 +1408,6 @@ impl PgProofJournal {
         topic: &str,
         partition: i32,
         pending_batch: &mut Vec<PendingBatchEntry>,
-        seen_in_batch: &mut HashMap<String, serde_json::Value>,
         current_offset: &mut i64,
         processed: &mut usize,
     ) -> Result<bool, ConsumeRecordError> {
@@ -1422,7 +1429,6 @@ impl PgProofJournal {
             )
             .await?;
         pending_batch.clear();
-        seen_in_batch.clear();
         match committed {
             Some(envelopes) => {
                 for envelope in envelopes {
@@ -1549,14 +1555,18 @@ impl PgProofJournal {
             let mut seen_in_batch: HashMap<String, serde_json::Value> = HashMap::new();
             let mut cursor_contested = false;
 
-            for record in records.iter().take(batch_cap) {
-                let next_offset = record
-                    .offset
-                    .checked_add(1)
-                    .ok_or("Kafka offset overflow")?;
+            let batch_records: Vec<(usize, i64, &rskafka::record::RecordAndOffset)> = records
+                .iter()
+                .take(batch_cap)
+                .enumerate()
+                .map(|(offset_index, record)| (offset_index, record.offset, record))
+                .collect();
 
-                let candidate_res: Result<BatchCandidate, ConsumeRecordError> =
-                    match parse_kafka_record(record) {
+            let prepared_candidates = prepare_candidates_ordered(
+                batch_records,
+                self.batch_prepare_concurrency,
+                |record| async move {
+                    let prepared_res = match parse_kafka_record(record) {
                         Ok(event) => {
                             let context: HashMap<String, String> = record
                                 .record
@@ -1578,46 +1588,54 @@ impl PgProofJournal {
                             crate::telemetry::restore_parent(&consumer, &context);
                             let anchor =
                                 tracing::info_span!(parent: &consumer, "arkhe.ask.proof.anchor");
-                            let candidate =
-                                self.prepare_batch_candidate(event).instrument(anchor).await;
-                            match candidate {
-                                Ok(BatchCandidate::New {
-                                    event,
-                                    payload_json,
-                                }) => {
-                                    if let Some(prev_payload) = seen_in_batch.get(&event.event_id) {
-                                        if prev_payload != &payload_json {
-                                            Err(ConsumeRecordError::Permanent {
-                                                reason: PoisonPillReason::AnchorCollision,
-                                                detail: "anchor id collision".into(),
-                                            })
-                                        } else {
-                                            event
-                                                .envelope_with_policy(
-                                                    self.custody.as_ref().map(|c| c.policy_digest),
-                                                )
-                                                .map(|envelope| BatchCandidate::AlreadyAnchored {
-                                                    envelope,
-                                                })
-                                                .map_err(|e| ConsumeRecordError::Permanent {
-                                                    reason: PoisonPillReason::InvalidEvent,
-                                                    detail: e,
-                                                })
-                                        }
-                                    } else {
-                                        seen_in_batch
-                                            .insert(event.event_id.clone(), payload_json.clone());
-                                        Ok(BatchCandidate::New {
-                                            event,
-                                            payload_json,
-                                        })
-                                    }
-                                }
-                                other => other,
-                            }
+                            self.prepare_batch_candidate(event).instrument(anchor).await
                         }
                         Err(err) => Err(err),
                     };
+                    (record, prepared_res)
+                },
+            )
+            .await?;
+
+            for prepared in prepared_candidates {
+                let (record, prepared_res) = prepared.outcome;
+                let next_offset = record
+                    .offset
+                    .checked_add(1)
+                    .ok_or("Kafka offset overflow")?;
+
+                let candidate_res: Result<BatchCandidate, ConsumeRecordError> = match prepared_res {
+                    Ok(BatchCandidate::New {
+                        event,
+                        payload_json,
+                    }) => {
+                        if let Some(prev_payload) = seen_in_batch.get(&event.event_id) {
+                            if prev_payload != &payload_json {
+                                Err(ConsumeRecordError::Permanent {
+                                    reason: PoisonPillReason::AnchorCollision,
+                                    detail: "anchor id collision".into(),
+                                })
+                            } else {
+                                event
+                                    .envelope_with_policy(
+                                        self.custody.as_ref().map(|c| c.policy_digest),
+                                    )
+                                    .map(|envelope| BatchCandidate::AlreadyAnchored { envelope })
+                                    .map_err(|e| ConsumeRecordError::Permanent {
+                                        reason: PoisonPillReason::InvalidEvent,
+                                        detail: e,
+                                    })
+                            }
+                        } else {
+                            seen_in_batch.insert(event.event_id.clone(), payload_json.clone());
+                            Ok(BatchCandidate::New {
+                                event,
+                                payload_json,
+                            })
+                        }
+                    }
+                    other => other,
+                };
 
                 match candidate_res {
                     Ok(candidate) => {
@@ -1633,7 +1651,6 @@ impl PgProofJournal {
                                 &bus.topic,
                                 partition_id,
                                 &mut pending_batch,
-                                &mut seen_in_batch,
                                 &mut current_offset,
                                 &mut total_processed,
                             )
@@ -1694,7 +1711,6 @@ impl PgProofJournal {
                         &bus.topic,
                         partition_id,
                         &mut pending_batch,
-                        &mut seen_in_batch,
                         &mut current_offset,
                         &mut total_processed,
                     )
