@@ -8615,3 +8615,427 @@ def test_pretraining_promotion_gate_rejects_missing_permutation_status_for_nc1_a
         assert dec_tc0.eligible is False
         assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_tc0.reasons
         assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_tc0.reasons
+
+
+def test_verify_patchwork_level4_accepts_receipts_manifest_and_aaca_bundles(tmp_path) -> None:
+    """Consumidor CLI: export-patchwork e verify-patchwork-level4 carregam --receipts-manifest e --aaca-bundles."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        CalibrationEvidence,
+        GateEvidenceBundle,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.independent_assurance import (
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        _DEFAULT_AACA_DERIVATION_TIMESTAMP,
+        ExecutionEvidenceReceipt,
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+        verify_patchwork_scorecard_gate,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    aaca_ts = _DEFAULT_AACA_DERIVATION_TIMESTAMP
+    default_receipts = build_default_execution_receipts()
+    baseline_scorecard = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=default_receipts,
+    )
+    d4_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        git_commit="0f173f624",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in baseline_scorecard.items["D4"].evidence
+        ),
+        failed_tests=(),
+        multi_seed=True,
+        cross_domain=True,
+    )
+    receipts_with_d4 = (*default_receipts, d4_receipt)
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    aaca_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_graph_d4 = DependencyGraph(
+        model_digest="a" * 64,
+        code_digest="b" * 64,
+        prompt_config_digest="c" * 64,
+        dataset_seed_digest="d" * 64,
+        environment_digest="e" * 64,
+        evaluator_digest="f" * 64,
+    )
+    dep_root_d4 = dep_graph_d4.root_digest()
+    signed_d4_gate = sign_gate_evidence(
+        evidence_id="ev-cli-patchwork-d4-ag5",
+        algorithm_id="A12",
+        gate_id=AacaGateId.A_G5,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root_d4,
+        artifact_digest="1" * 64,
+        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+        evaluated_at=aaca_ts - 60,
+        expires_at=aaca_ts + 3600,
+        evaluator_id="eval-cli-aaca-d4",
+        executor_id="exec-cli-aaca-d4",
+        evaluator_private_key_hex=eval_priv,
+    )
+    d4_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph_d4,
+        gate_evidences={AacaGateId.A_G5: signed_d4_gate},
+        calibration=CalibrationEvidence(
+            ece=0.03,
+            max_ece=0.05,
+            conformal_coverage=0.94,
+            min_conformal_coverage=0.90,
+            under_shift=True,
+            dependency_root_digest=dep_root_d4,
+            artifact_digest="2" * 64,
+        ),
+    )
+
+    manifest = PatchworkEvidenceManifest(
+        receipts=receipts_with_d4,
+        aaca_bundles_by_item={"D4": (d4_bundle, aaca_registry)},
+        derivation_timestamp=aaca_ts,
+    )
+    expected_scorecard = verify_patchwork_scorecard_gate(repo_root, evidence_manifest=manifest)
+    assert expected_scorecard.scorecard_digest != baseline_scorecard.scorecard_digest
+    assert expected_scorecard.items["D4"].level == 3
+
+    manifest_dict = manifest.to_dict()
+    manifest_file = Path(tmp_path) / "patchwork_manifest.json"
+    manifest_file.write_text(json.dumps(manifest_dict, sort_keys=True), encoding="utf-8")
+
+    receipts_file = Path(tmp_path) / "execution_receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in receipts_with_d4], sort_keys=True),
+        encoding="utf-8",
+    )
+    bundles_file = Path(tmp_path) / "aaca_bundles.json"
+    bundles_file.write_text(
+        json.dumps(manifest_dict["aaca_bundles_by_item"], sort_keys=True),
+        encoding="utf-8",
+    )
+
+    # 1. export-patchwork com --receipts-manifest ancora no scorecard_digest promovido
+    pkg_manifest_file = Path(tmp_path) / "pkg_manifest.json"
+    exp_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--output",
+            str(pkg_manifest_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_manifest.returncode == 0, exp_manifest.stdout + exp_manifest.stderr
+    exp_manifest_out = json.loads(exp_manifest.stdout)
+    assert exp_manifest_out["exported"] is True
+    assert exp_manifest_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert exp_manifest_out["global_agi_validated"] is False
+
+    # 2. export-patchwork com --execution-receipts + --aaca-bundles produz pacote idêntico
+    pkg_split_file = Path(tmp_path) / "pkg_split.json"
+    exp_split = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--aaca-bundles",
+            str(bundles_file),
+            "--output",
+            str(pkg_split_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_split.returncode == 0, exp_split.stdout + exp_split.stderr
+    assert pkg_manifest_file.read_bytes() == pkg_split_file.read_bytes()
+
+    exported_pkg = deserialize_blind_replication_package(pkg_manifest_file.read_bytes())
+
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    ext_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-patchwork-manifest-auditor-01",
+        organization="Instituto Externo Independente Manifesto",
+        credential_id="ext-cred-manifest-01",
+        process_id="ext-proc-manifest-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-patchwork-manifest-001",
+        evaluator=ext_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=expected_scorecard.scorecard_digest,
+        replicated_artifact_digest=exported_pkg.manifest_digest,
+        replicated_dependency_root_digest=exported_pkg.dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.84, "ece": 0.03},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    att_file = Path(tmp_path) / "att_manifest.json"
+    att_file.write_text(
+        json.dumps(serialize_blind_replication_attestation(att), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    # 3. verify-patchwork-level4 SEM --receipts-manifest falha com mismatch de digest
+    verify_without_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_manifest_file),
+            "--repo-root",
+            str(repo_root),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_without_manifest.returncode != 0
+    without_out = json.loads(verify_without_manifest.stdout)
+    assert without_out["passed"] is False
+    assert "patchwork_scorecard_digest_mismatch" in without_out["reasons"]
+
+    # 4. verify-patchwork-level4 COM --receipts-manifest passa reconciliação
+    verify_with_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_manifest_file),
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_with_manifest.returncode == 0, (
+        verify_with_manifest.stdout + verify_with_manifest.stderr
+    )
+    with_manifest_out = json.loads(verify_with_manifest.stdout)
+    assert with_manifest_out["passed"] is True
+    assert with_manifest_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert with_manifest_out["global_agi_validated"] is False
+
+    # 5. verify-patchwork-level4 COM --execution-receipts + --aaca-bundles também passa
+    verify_with_split = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_split_file),
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--aaca-bundles",
+            str(bundles_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_with_split.returncode == 0, verify_with_split.stdout + verify_with_split.stderr
+    with_split_out = json.loads(verify_with_split.stdout)
+    assert with_split_out["passed"] is True
+    assert with_split_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert with_split_out["global_agi_validated"] is False
+
+
+def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> None:
+    """Consumidor F0.1 fail-closed: _load_json_object() e CLI rejeitam NaN, Infinity e -Infinity."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_const", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        bad_json_file = Path(tmp_path) / f"non_finite_{idx}.json"
+        bad_json_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_info:
+            cli_mod._load_json_object(bad_json_file, label="reference_metrics")
+        assert exc_info.value.reason == "non_finite_json_constant"
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(cli_path),
+                "export",
+                "--demo-fixture",
+                "--input-spec",
+                str(bad_json_file),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0
+        payload = json.loads(proc.stdout)
+        assert payload["exported"] is False
+        assert payload["global_agi_validated"] is False
+        assert payload["reason"] == "non_finite_json_constant"
+
+
+def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> None:
+    """Consumidor fail-closed: rejeita --receipts-manifest e --execution-receipts simultâneos."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    default_receipts = build_default_execution_receipts()
+    manifest = PatchworkEvidenceManifest(receipts=default_receipts)
+
+    manifest_file = Path(tmp_path) / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest.to_dict(), sort_keys=True), encoding="utf-8")
+
+    receipts_file = Path(tmp_path) / "receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in default_receipts], sort_keys=True),
+        encoding="utf-8",
+    )
+
+    pkg_file = Path(tmp_path) / "pkg.json"
+    exp_ok = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(pkg_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_ok.returncode == 0, exp_ok.stdout + exp_ok.stderr
+
+    # 1. export-patchwork com flags conflitantes -> rejeição fail-closed
+    exp_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--execution-receipts",
+            str(receipts_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_conflict.returncode != 0
+    exp_conflict_out = json.loads(exp_conflict.stdout)
+    assert exp_conflict_out["exported"] is False
+    assert exp_conflict_out["global_agi_validated"] is False
+    assert exp_conflict_out["reason"] == "conflicting_receipt_sources"
+
+    # 2. verify-patchwork-level4 com flags conflitantes -> rejeição fail-closed
+    verify_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--execution-receipts",
+            str(receipts_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_conflict.returncode != 0
+    verify_conflict_out = json.loads(verify_conflict.stdout)
+    assert verify_conflict_out["passed"] is False
+    assert verify_conflict_out["global_agi_validated"] is False
+    assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
