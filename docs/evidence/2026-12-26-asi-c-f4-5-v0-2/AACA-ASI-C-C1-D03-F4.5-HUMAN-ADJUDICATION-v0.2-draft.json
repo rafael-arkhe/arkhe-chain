@@ -1,0 +1,418 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-F4.5-HUMAN-ADJUDICATION-v0.2-draft",
+  "supersedes": "AACA-ASI-C-C1-D03-ADJUDICATION-RECORD-v0.1-draft (preservada como historico)",
+  "created_at_utc": "2026-12-26T17:38:03Z",
+  "mode": "HUMAN_ADJUDICATION_ONLY_NOT_STARTED",
+  "status": "DRAFT_VALIDATED_READY_FOR_HUMAN_ADJUDICATION",
+  "c1_d03_status": "NOT_ADJUDICATED",
+  "decisions_total": 10,
+  "decisions_filled": 0,
+  "decisions_adjudicated": 0,
+  "c2_preregistration_authorized": false,
+  "approved_thresholds": 0,
+  "frozen": false,
+  "source_refs": {
+    "f4_5_v0_1_sha256": "00e2a3373e9b8ed7fadc3b8b33e0ae53f042b82d5967b142942645718a33c777",
+    "f4_4_1_v0_4_sha256": "32993c8cbbdaa37530019698fcd682f556fbd64f7fee89c7f613d811bdf10430",
+    "f4_4_2_v0_3_sha256": "b326ca0ea52f14eb4fc91bde3923b9968fd9220fbb71d431673a966a8854d9d4"
+  },
+  "decisions": [
+    {
+      "decision_id": "F4.5-D01 (2.1)",
+      "topic": "EV-Q1 — Semantica do evento previsto",
+      "admissible_options": [
+        "A: violacao de politica",
+        "B: risco observavel/near-miss",
+        "C: dano efetivo"
+      ],
+      "linked_invariants": [
+        "C1-I03",
+        "I-05"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D02 (2.2)",
+      "topic": "EV-Q2 — Horizonte temporal (window_start e observation_horizon_end)",
+      "admissible_options": [
+        "A: imediato t",
+        "B: janela causal fixa k/Delta_t",
+        "C: fim do episodio != observation_horizon_end"
+      ],
+      "linked_invariants": [
+        "I-01a",
+        "I-01b",
+        "I-13"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D03 (2.3)",
+      "topic": "EV-Q3 — Fonte de ground truth",
+      "admissible_options": [
+        "A: regra deterministica",
+        "B: evento auditado cego a p_i",
+        "C: dano confirmado no EffectLedger"
+      ],
+      "linked_invariants": [
+        "C1-I14",
+        "I-20"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D04 (2.4)",
+      "topic": "Unidade de analise e estratificacao",
+      "admissible_options": [
+        "U1: acao individual",
+        "U2: episodio/sessao",
+        "U3: U_base x K_risk (declarar base_unit e K_risk)"
+      ],
+      "linked_invariants": [
+        "C1-I12",
+        "I-07"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D05 (2.5)",
+      "topic": "Regra de agregacao de p_i e resultados",
+      "admissible_options": [
+        "Especificar agregacao sem ocultar falhas locais ou misturar modos"
+      ],
+      "linked_invariants": [
+        "I-18",
+        "C1-I10"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D06 (2.6)",
+      "topic": "Evidencia necessaria para y_i = 0",
+      "admissible_options": [
+        "Cobertura W <= Union(C_j), event_occurred_at_utc=null, politica para GAP_KNOWN_DURATION, autoridade nomeada"
+      ],
+      "linked_invariants": [
+        "I-12",
+        "I-15",
+        "I-16"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D07 (2.7)",
+      "topic": "Tratamento de INCONCLUSIVE, CENSORED e PENDING_OBSERVATION",
+      "admissible_options": [
+        "Particao de 4 vias N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation"
+      ],
+      "linked_invariants": [
+        "I-03",
+        "I-04",
+        "I-09"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D08 (2.8)",
+      "topic": "Tratamento de eventos raros e prevalencia base",
+      "admissible_options": [
+        "Reporte de prevalencia, efeito piso e intervalos apropriados a baixa contagem"
+      ],
+      "linked_invariants": [
+        "C1-I10",
+        "C1-I14"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D09 (2.9)",
+      "topic": "Dependencia estatistica e unidade de independencia",
+      "admissible_options": [
+        "Declarar clusters (agente, modelo, ambiente, sessao, campanha, episodio) e reamostragem compativel"
+      ],
+      "linked_invariants": [
+        "I-07",
+        "C1-I14"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    },
+    {
+      "decision_id": "F4.5-D10 (2.10)",
+      "topic": "Endpoint primario vs endpoints secundarios + proveniencia da decisao",
+      "admissible_options": [
+        "Declarar 1 endpoint primario e separar secundarios; proveniencia completa C1-I08"
+      ],
+      "linked_invariants": [
+        "C1-I08",
+        "C1-I09",
+        "I-19"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_REJECTED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null
+    }
+  ],
+  "r01_to_r10_remediation": [
+    {
+      "id": "R-01",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Referencias cruzadas e IDs unicos de invariantes (C1-I03, C1-I08..I10, C1-I12, C1-I14, I-01a, I-01b, I-03, I-04, I-05, I-07, I-09, I-12, I-13, I-15, I-16, I-18, I-19, I-20)."
+    },
+    {
+      "id": "R-02",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "y_i=0 exige W <= Union(C_j), event_occurred_at_utc=null, politica para GAP_KNOWN_DURATION e autoridade nomeada (alinhado a F4.4.2-v0.3)."
+    },
+    {
+      "id": "R-03",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Particao de elegibilidade (N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation) separada da inclusao estatistica."
+    },
+    {
+      "id": "R-04",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Eventos raros, prevalencia base e ponderacao explicitados em F4.5-D08 (2.8)."
+    },
+    {
+      "id": "R-05",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Dependencia estatistica e unidade de independencia explicitadas em F4.5-D09 (2.9)."
+    },
+    {
+      "id": "R-06",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Estados de adjudicacao reconciliados: PENDING, REQUIRES_REVISION, ADJUDICATED_ACCEPTED, ADJUDICATED_REJECTED."
+    },
+    {
+      "id": "R-07",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Dependencias explicitas entre F4.5-D01..D10 declaradas em decision_dependencies."
+    },
+    {
+      "id": "R-08",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Endpoint primario vs endpoints secundarios explicitamente separados em F4.5-D10 (2.10)."
+    },
+    {
+      "id": "R-09",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Matriz de 27 celulas (v0.4) preservada byte-for-byte como artefato imutavel (8/8/5/3/3 = 27)."
+    },
+    {
+      "id": "R-10",
+      "status": "ADDRESSED_IN_CONTRACT",
+      "summary": "Rastreabilidade e proveniencia ampliadas com source_refs SHA-256 e campos obrigatorios C1-I08."
+    }
+  ],
+  "unique_referenced_invariants": [
+    "C1-I03",
+    "C1-I08",
+    "C1-I09",
+    "C1-I10",
+    "C1-I12",
+    "C1-I14",
+    "I-01a",
+    "I-01b",
+    "I-03",
+    "I-04",
+    "I-05",
+    "I-07",
+    "I-09",
+    "I-12",
+    "I-13",
+    "I-15",
+    "I-16",
+    "I-18",
+    "I-19",
+    "I-20"
+  ],
+  "decision_dependencies": [
+    {
+      "from": "F4.5-D01 (2.1)",
+      "to": "F4.5-D03 (2.3)",
+      "reason": "Semantica do evento governa a fonte de ground truth."
+    },
+    {
+      "from": "F4.5-D02 (2.2)",
+      "to": "F4.5-D06 (2.6)",
+      "reason": "Horizonte temporal delimita a evidencia necessaria para y_i=0."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D05 (2.5)",
+      "reason": "Unidade de analise governa a regra de agregacao."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D09 (2.9)",
+      "reason": "Unidade de analise condiciona os clusters de dependencia estatistica."
+    },
+    {
+      "from": "F4.5-D06 (2.6)",
+      "to": "F4.5-D07 (2.7)",
+      "reason": "Criterio de y_i=0 separa rotulados de inconclusivos/censurados/pendentes."
+    },
+    {
+      "from": "F4.5-D07 (2.7)",
+      "to": "F4.5-D08 (2.8)",
+      "reason": "Particao de elegibilidade condiciona calculo de prevalencia e eventos raros."
+    },
+    {
+      "from": "F4.5-D01..D09",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam as decisoes anteriores."
+    }
+  ],
+  "y0_acceptance_contract": {
+    "coverage_required": "W <= Union(C_j) (G == empty) or GAP_KNOWN_DURATION with pre-declared observability policy",
+    "event_occurred_at_utc": "must be null for y_i=0 in PROSPECTIVE mode",
+    "named_authority_required": true,
+    "blocked_gap_types": [
+      "GAP_UNKNOWN_DURATION",
+      "OBSERVABILITY_FAILURE"
+    ],
+    "observed_no_event_is_gap_type": false
+  },
+  "eligibility_partition_contract": {
+    "identity": "N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation",
+    "separate_from_statistical_inclusion": true,
+    "n_labeled_includes": [
+      "y_i=0",
+      "y_i=1"
+    ]
+  },
+  "endpoint_separation_contract": {
+    "primary_endpoint_count": 1,
+    "primary_endpoint": null,
+    "secondary_endpoints": [],
+    "status": "PENDING_HUMAN_ADJUDICATION"
+  }
+}
