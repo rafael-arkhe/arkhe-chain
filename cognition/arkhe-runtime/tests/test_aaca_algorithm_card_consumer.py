@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.aaca_algorithm_card import (
@@ -399,3 +401,20 @@ def test_eval_receipt_canonical_enforces_f01_nfc_jcs_parity_and_rejects_nfc_coll
     with pytest.raises(ExperimentContractError) as exc_hash:
         sha256_canonical(colliding)
     assert exc_hash.value.reason == "jcs_nfc_key_collision"
+
+
+def test_eval_receipt_canonical_parity_with_aaca_conformance_v1_vectors() -> None:
+    """Guarda anti-drift: qualquer mudança em eval_receipt.canonical_json_bytes() falha se divergir de aaca_conformance_v1.json."""
+    vectors_path = (
+        Path(__file__).resolve().parents[3] / "tests" / "vectors" / "aaca_conformance_v1.json"
+    )
+    assert vectors_path.is_file(), f"Vetor dourado AACA ausente: {vectors_path}"
+    doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    card_vec = doc["algorithm_card_v1"]
+
+    graph = build_canonical_competence_graph()
+    a3_card = graph.card_by_id("A3")
+
+    assert a3_card.canonical_digest() == card_vec["a3_canonical_digest"]
+    assert sha256_canonical(a3_card.to_canonical_dict()) == card_vec["a3_canonical_digest"]
+    assert graph.canonical_digest() == card_vec["competence_graph_digest"]
