@@ -1,6 +1,26 @@
 export type TeamHubTab = 'members' | 'invitations' | 'activations';
 export type TeamMemberRoleFilter = 'all' | 'owner' | 'author' | 'reviewer';
 export type TeamMemberStatusFilter = 'all' | 'active' | 'revoked';
+export type TeamInvitationRoleFilter = 'all' | 'author' | 'reviewer';
+export type TeamInvitationStatusFilter =
+  | 'all'
+  | 'pending'
+  | 'consumed'
+  | 'revoked'
+  | 'expired';
+
+export interface TeamInvitationFilterState {
+  q: string;
+  role: TeamInvitationRoleFilter;
+  status: TeamInvitationStatusFilter;
+}
+
+export const DEFAULT_TEAM_INVITATION_FILTERS: Readonly<TeamInvitationFilterState> =
+  Object.freeze({
+    q: '',
+    role: 'all',
+    status: 'all',
+  });
 
 export interface TeamHubQueryState {
   tab: TeamHubTab;
@@ -169,6 +189,27 @@ export function serializeTeamHubQuery(
   }
 
   return params.toString();
+}
+
+export function hasActiveInvitationFilters(
+  filters?: Partial<{ q: string; role: string; status: string }> | null,
+): boolean {
+  if (!filters || typeof filters !== 'object') return false;
+  const q = typeof filters.q === 'string' ? filters.q.trim() : '';
+  const role =
+    typeof filters.role === 'string'
+      ? filters.role.trim().toLowerCase()
+      : DEFAULT_TEAM_INVITATION_FILTERS.role;
+  const status =
+    typeof filters.status === 'string'
+      ? filters.status.trim().toLowerCase()
+      : DEFAULT_TEAM_INVITATION_FILTERS.status;
+
+  return (
+    q.length > 0 ||
+    (role.length > 0 && role !== DEFAULT_TEAM_INVITATION_FILTERS.role) ||
+    (status.length > 0 && status !== DEFAULT_TEAM_INVITATION_FILTERS.status)
+  );
 }
 
 const FORMULA_TRIGGER_RE = /^[\t\r ]*[=+\-@]|^[\t\r]/;

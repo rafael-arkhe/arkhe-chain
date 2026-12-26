@@ -40,6 +40,8 @@ export type GovTechQueryState = {
   q: string;
   agency: string;
   status: GovTechStatusFilter;
+  evQ: string;
+  evAction: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -67,6 +69,10 @@ export function isGovTechTab(value: unknown): value is GovTechTab {
 
 export function isGovTechCaseStatus(value: unknown): value is GovTechCaseStatus {
   return typeof value === 'string' && VALID_CASE_STATUSES.has(value);
+}
+
+export function isGovEvidenceAction(value: unknown): boolean {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(GOV_EVIDENCE_ACTION_LABELS, value);
 }
 
 function normalizeQueryString(raw: string): string {
@@ -121,7 +127,16 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
     ? trimmedStatus
     : DEFAULT_GOVTECH_FILTER_ALL;
 
-  return { tab, caseId, q, agency, status };
+  const rawEvQ = readSearchParam(searchParams, 'evQ');
+  const evQ = typeof rawEvQ === 'string' && rawEvQ.trim().length > 0 ? rawEvQ : '';
+
+  const rawEvAction = readSearchParam(searchParams, 'evAction');
+  const trimmedEvAction = typeof rawEvAction === 'string' ? rawEvAction.trim() : '';
+  const evAction = isGovEvidenceAction(trimmedEvAction)
+    ? trimmedEvAction
+    : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return { tab, caseId, q, agency, status, evQ, evAction };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -215,6 +230,23 @@ export function buildGovTechQueryUrl(
       params.set('status', trimmedStatus);
     } else {
       params.delete('status');
+    }
+  }
+
+  if (state.evQ !== undefined) {
+    if (state.evQ.trim().length > 0) {
+      params.set('evQ', state.evQ);
+    } else {
+      params.delete('evQ');
+    }
+  }
+
+  if (state.evAction !== undefined) {
+    const trimmedEvAction = state.evAction.trim();
+    if (isGovEvidenceAction(trimmedEvAction)) {
+      params.set('evAction', trimmedEvAction);
+    } else {
+      params.delete('evAction');
     }
   }
 
@@ -733,6 +765,25 @@ export function isGovSaveShortcut(event: GovSaveShortcutEventLike): boolean {
       !event.shiftKey &&
       typeof event.key === 'string' &&
       event.key.toLowerCase() === 's',
+  );
+}
+
+export type GovVerifyStateInput = {
+  bundle?: unknown;
+  checkpoint?: string | null;
+  verification?: string | null;
+  error?: string | null;
+  success?: string | null;
+};
+
+export function hasGovVerifyState(state?: GovVerifyStateInput | null): boolean {
+  if (!state) return false;
+  return Boolean(
+    state.bundle != null ||
+      hasNonEmptyText(state.checkpoint) ||
+      hasNonEmptyText(state.verification) ||
+      hasNonEmptyText(state.error) ||
+      hasNonEmptyText(state.success),
   );
 }
 
