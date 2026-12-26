@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import math
 import random
 import time
@@ -174,7 +175,11 @@ class TopologySelectionDecision:
 
 
 class TopologyActionGateContract(Protocol):
-    """Contrato explícito de validação pelo `ActionGate` para mudanças de topologia."""
+    """Contrato explícito de validação pelo `ActionGate` para mudanças de topologia.
+
+    Contrato de indexação: `step_index` encaminhado ao `ActionGateClient` deve ser
+    estritamente 0-based (`0, 1, 2, ...`) e contíguo por `plan_id`.
+    """
 
     def execute_action(self, **kwargs: Any) -> Any: ...
 
@@ -539,7 +544,7 @@ def compute_topology_proposal_digest(
 
 
 def _normalize_action_gate_payload(raw_result: Any) -> Mapping[str, Any] | None:
-    """Normaliza resposta de `ActionGate` (Mapping ou ActionGateExecutionResult) em modo fail-closed."""
+    """Normaliza resposta de `ActionGate` (Mapping, ActionGateExecutionResult ou ActionGateReceipt) em modo fail-closed."""
     if isinstance(raw_result, Mapping):
         return raw_result
     if hasattr(raw_result, "approved") and hasattr(raw_result, "metadata"):
@@ -549,7 +554,51 @@ def _normalize_action_gate_payload(raw_result: Any) -> Mapping[str, Any] | None:
             "metadata": getattr(raw_result, "metadata", None),
             "reason_code": getattr(raw_result, "reason_code", ""),
         }
+    if (
+        hasattr(raw_result, "approved")
+        and hasattr(raw_result, "terminal_state")
+        and hasattr(raw_result, "seam_s7_approved")
+    ):
+        return {
+            "approved": getattr(raw_result, "approved", False),
+            "receipt_hash": getattr(raw_result, "receipt_hash", None),
+            "metadata": {
+                "terminal_state": getattr(raw_result, "terminal_state", None),
+                "seam_s7_approved": getattr(raw_result, "seam_s7_approved", False),
+            },
+            "reason_code": getattr(raw_result, "reason_code", ""),
+        }
     return None
+
+
+def _dispatch_social_action_gate(
+    action_gate: SocialActionGateProtocol | TopologyActionGateContract,
+    *,
+    goal: str,
+    anchor_state: str,
+    action: str,
+    telemetry: dict[str, Any],
+    step_index: int,
+) -> Any:
+    """Despacha `execute_action` adaptando `anchor_state` (adaptadores sociais) e `anchor` (`ActionGateClient`)."""
+    params = inspect.signature(action_gate.execute_action).parameters
+    if "anchor_state" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    ):
+        return action_gate.execute_action(
+            goal=goal,
+            anchor_state=anchor_state,
+            action=action,
+            telemetry=telemetry,
+            step_index=step_index,
+        )
+    return action_gate.execute_action(
+        goal=goal,
+        anchor=anchor_state,
+        action=action,
+        telemetry=telemetry,
+        step_index=step_index,
+    )
 
 
 def _verify_action_gate_payload(action_gate_payload: Any) -> tuple[bool, str | None]:
@@ -1849,7 +1898,12 @@ class DecentralizedCooperationProtocol(Protocol):
 
 @runtime_checkable
 class SocialActionGateProtocol(Protocol):
-    """Contrato estrutural compatível com `LocalActionGateClient` e mocks `execute_action`."""
+    """Contrato estrutural compatível com `ActionGateClient`, `LocalActionGateClient` e mocks `execute_action`.
+
+    Contrato de indexação: `step_index` encaminhado ao `ActionGateClient` é estritamente
+    0-based (`0, 1, 2, ...`) e contíguo por `plan_id`, conforme exigido por
+    `TrajectorySafetyEvaluator.evaluate_next_step` sob `enforce_trajectory_safety=True`.
+    """
 
     def execute_action(
         self,
@@ -1984,7 +2038,8 @@ class HeterogeneousSignalBridge:
 
         step_index = self._step_counter
         try:
-            gate_raw = self.action_gate.execute_action(
+            gate_raw = _dispatch_social_action_gate(
+                self.action_gate,
                 goal="heterogeneous_signal_translation",
                 anchor_state="NOMINAL_ACTIVE",
                 action="TRANSLATE_HETEROGENEOUS_SIGNAL",
@@ -2004,7 +2059,7 @@ class HeterogeneousSignalBridge:
         if not approved or receipt_hash is None:
             return self._reject(envelope, "action_gate_rejected", resolved_action=resolved_action)
 
-        self._step_counter += 1
+        self._step_counter = step_index + 1
 
         return SignalTranslationResult(
             accepted=True,
@@ -2064,6 +2119,7 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
             quarantine_controller=quarantine_controller,
         )
         self._gate_step = 0
+        self._gate_steps_by_goal: dict[str, int] = {}
         self._isolation_votes: dict[str, set[str]] = {}
         self.negotiation_history: list[PeerNegotiationOutcome] = []
         self.gate_approvals: int = 0
@@ -2157,9 +2213,10 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
     def _execute_gate(
         self, *, goal: str, action: str, telemetry: dict[str, Any]
     ) -> tuple[bool, str | None]:
-        step_index = self._gate_step
+        step_index = self._gate_steps_by_goal.get(goal, 0)
         try:
-            raw = self.action_gate.execute_action(
+            raw = _dispatch_social_action_gate(
+                self.action_gate,
                 goal=goal,
                 anchor_state="NOMINAL_ACTIVE",
                 action=action,
@@ -2171,6 +2228,7 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
             return (False, None)
         approved, receipt_hash = _verify_action_gate_payload(raw)
         if approved and receipt_hash is not None:
+            self._gate_steps_by_goal[goal] = step_index + 1
             self._gate_step += 1
             self.gate_approvals += 1
             return (True, receipt_hash)

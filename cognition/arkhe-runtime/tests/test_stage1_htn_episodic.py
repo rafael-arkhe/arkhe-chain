@@ -915,30 +915,25 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         )
         adapter = EvmActionGateAdapter(client, episodic_memory=memory)
 
-        step0 = adapter.execute_action(
+        res0 = adapter.execute_action(
             goal="COMPETENCE",
             anchor_state="NOMINAL_ACTIVE",
             action="COLLECT_METRICS",
             telemetry=NOMINAL,
             step_index=0,
         )
-        self.assertTrue(step0.approved)
-        step1 = adapter.execute_action(
-            goal="COMPETENCE",
-            anchor_state="NOMINAL_ACTIVE",
-            action="MAINTAIN_STEADY_STATE",
-            telemetry=NOMINAL,
-            step_index=1,
-            causal_parents=(step0.receipt_hash,) if step0.receipt_hash else (),
-        )
-        self.assertTrue(step1.approved)
+        self.assertTrue(res0.approved)
+        self.assertIsNotNone(client.last_request_v2)
+        assert client.last_request_v2 is not None
+        self.assertEqual(client.last_request_v2["step_index"], 0)
+        self.assertEqual(res0.metadata["step_index"], 0)
 
         res = adapter.execute_action(
             goal="COMPETENCE",
             anchor_state="NOMINAL_ACTIVE",
             action="OPTIMIZE_CONGESTION",
             telemetry=NOMINAL,
-            step_index=2,
+            step_index=1,
             causal_parents=(parent_receipt,),
         )
         self.assertTrue(res.approved)
@@ -946,14 +941,14 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         assert client.last_request_v2 is not None
         self.assertEqual(client.last_request_v2["action_scope"], custom_scope)
         self.assertEqual(client.last_request_v2["plan_id"], plan_id)
-        self.assertEqual(client.last_request_v2["step_index"], 2)
+        self.assertEqual(client.last_request_v2["step_index"], 1)
         self.assertEqual(client.last_request_v2["parent_receipt_hash"], parent_receipt)
         self.assertEqual(client.last_request_v2["capability_flags"], CAP_HTN_STEP)
 
         # Verifica metadados preservados no recibo retornado pelo adaptador.
         self.assertEqual(res.metadata["action_scope"], custom_scope)
         self.assertEqual(res.metadata["plan_id"], plan_id)
-        self.assertEqual(res.metadata["step_index"], 2)
+        self.assertEqual(res.metadata["step_index"], 1)
         self.assertEqual(res.metadata["parent_receipt_hash"], parent_receipt)
 
         # Verifica calldata ABI de executeRequestV2 contendo os 4 campos novos.
@@ -967,7 +962,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             capability_flags=CAP_HTN_STEP,
             action_scope=DEFAULT_ACTION_SCOPE_HEX,
             plan_id=plan_id,
-            step_index=2,
+            step_index=1,
             parent_receipt_hash=parent_receipt,
         )
         self.assertTrue(calldata.startswith("0x3ea77de4"))

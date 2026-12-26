@@ -1764,3 +1764,33 @@ test('test_govtech_new_case_persists_draft_guards_unload_and_supports_save_short
     'changeTab não deve apagar o rascunho local ao trocar de aba',
   );
 });
+
+test('GovtechShell e GovtechApp bloqueiam reentrância no logout e no retry isFetching', () => {
+  const shellSrc = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  // 1. GovtechShell: estado explícito logoutBusy, guarda fail-closed, limpeza de logoutError e liberação no finally
+  assert.match(
+    shellSrc,
+    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState\(\s*false\s*\)/,
+    'components/govtech-shell.tsx deve declarar estado booleano explícito logoutBusy',
+  );
+  assert.match(
+    shellSrc,
+    /async function logout\(\)\s*\{[\s\S]*?if\s*\(\s*logoutBusy\s*\)\s*return;[\s\S]*?try\s*\{[\s\S]*?setLogoutBusy\(\s*true\s*\);[\s\S]*?setLogoutError\(\s*''\s*\);[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\);[\s\S]*?\}\s*catch\s*\{[\s\S]*?\}\s*finally\s*\{[\s\S]*?setLogoutBusy\(\s*false\s*\);[\s\S]*?\}/,
+    'logout() em components/govtech-shell.tsx deve retornar cedo se logoutBusy, ativar logoutBusy e limpar logoutError no try, e liberar logoutBusy no finally',
+  );
+  assert.match(
+    shellSrc,
+    /<button[\s\S]*?type="button"[\s\S]*?aria-label="Sair da conta"[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy\}[\s\S]*?>/,
+    'botão "Sair da conta" em components/govtech-shell.tsx deve expor type="button", disabled={logoutBusy} e aria-busy={logoutBusy}',
+  );
+
+  // 2. GovtechApp: botão de retry com type="button", trava disabled={q.isFetching} e label condicional
+  assert.match(
+    appSrc,
+    /if\s*\(\s*!data\s*\)[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{q\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*(?:void\s+)?q\.refetch\(\)\}[\s\S]*?>\s*\{q\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
+    'botão de retry em components/govtech-app.tsx deve declarar type="button", disabled={q.isFetching} e label condicional "Tentando novamente…"',
+  );
+});
+
