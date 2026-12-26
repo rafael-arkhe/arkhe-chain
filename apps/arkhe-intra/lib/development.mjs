@@ -56,29 +56,43 @@ export function resetCatalogCache() {
   catalogCache = null;
 }
 export function deriveRustMembers(rootDir = sourceRoot) {
-  const registryText = readFileSync(resolve(rootDir, 'architecture-registry.toml'), 'utf8');
+  const registryText = fs.readFileSync(resolve(rootDir, 'architecture-registry.toml'), 'utf8');
   const wsSection = registryText.match(/^\[workspaces\."rafael-arkhe\/arkhe-chain"\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
   const wsRootRel = wsSection?.match(/^root\s*=\s*"([^"]+)"\s*$/m)?.[1];
   demand(wsRootRel, 503, 'Missing canonical workspace root in architecture-registry.toml');
-  const cargoText = readFileSync(resolve(rootDir, wsRootRel, 'Cargo.toml'), 'utf8');
+  const cargoText = fs.readFileSync(resolve(rootDir, wsRootRel, 'Cargo.toml'), 'utf8');
   const workspaceSection = cargoText.match(/^\[workspace\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
   const membersBlock = workspaceSection?.match(/^members\s*=\s*\[([\s\S]*?)\]/m)?.[1];
   demand(membersBlock, 503, 'Missing [workspace].members in canonical Cargo.toml');
   return [...membersBlock.matchAll(/"([^"]+)"/g)].map(match => match[1]);
 }
 export function catalog() {
-  const architecture = JSON.parse(readFileSync(resolve(sourceRoot, 'config/architecture.json'), 'utf8'));
+  const signature = catalogManifestSignature(sourceRoot);
+  if (signature !== null && catalogCache && catalogCache.signature === signature) {
+    return catalogCache.entries;
+  }
+  if (signature === null) {
+    catalogCache = null;
+  }
+  const architecture = JSON.parse(fs.readFileSync(resolve(sourceRoot, 'config/architecture.json'), 'utf8'));
   const skeleton = new Set(architecture.skeleton_members || []);
-  return deriveRustMembers(sourceRoot).map(path => {
-    const manifest = readFileSync(resolve(sourceRoot, path, 'Cargo.toml'), 'utf8');
+  const entries = Object.freeze(deriveRustMembers(sourceRoot).map(path => {
+    const manifest = fs.readFileSync(resolve(sourceRoot, path, 'Cargo.toml'), 'utf8');
     const packageSection = manifest.match(/^\[package\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
     const id = packageSection?.match(/^name\s*=\s*"([A-Za-z0-9_-]+)"\s*$/m)?.[1];
     demand(id, 503, 'Missing explicit Cargo package name: ' + path);
-    return { id, path,
-    boundary: path.startsWith('cognition/') ? 'reference' : skeleton.has(path) ? 'skeleton' : 'implemented-baseline',
-    criterion: skeleton.has(path) ? 'Limite sem efeito. Não autoriza transição e não é baseline de produto.' : criteria[path.split('/').at(-1)] || 'Preservar contratos e limites de autoridade; acrescentar testes de integração, falhas e regressões.',
-    test: 'cargo test --locked --offline -p ' + id,
-  }; });
+    return Object.freeze({
+      id,
+      path,
+      boundary: path.startsWith('cognition/') ? 'reference' : skeleton.has(path) ? 'skeleton' : 'implemented-baseline',
+      criterion: skeleton.has(path) ? 'Limite sem efeito. Não autoriza transição e não é baseline de produto.' : criteria[path.split('/').at(-1)] || 'Preservar contratos e limites de autoridade; acrescentar testes de integração, falhas e regressões.',
+      test: 'cargo test --locked --offline -p ' + id,
+    });
+  }));
+  if (signature !== null) {
+    catalogCache = { signature, entries };
+  }
+  return entries;
 }
 export const DEVELOPMENT_SCHEMA_KEY = 'development-v1';
 function table(connection = db()) {
