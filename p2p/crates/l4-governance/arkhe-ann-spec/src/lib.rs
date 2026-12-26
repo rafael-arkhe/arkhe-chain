@@ -98,6 +98,7 @@ impl EnvelopeStatus {
 /// A ordem dos campos é estritamente lexicográfica para preservar serialização JSON
 /// determinística (`AKG-CBOR-v1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NumericalEnvelope {
     /// Limite máximo do número de condição (escalado por [`FIXED_POINT_SCALE`]).
     pub max_condition_number_fp: u64,
@@ -217,6 +218,7 @@ impl Default for NumericalEnvelope {
 /// All values are represented as fixed-point integers scaled by [`FIXED_POINT_SCALE`]
 /// so serialized states contain zero floating-point values (`AKG-CBOR-v1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConvergenceBounds {
     /// Maximum permissible entropy (scaled by [`FIXED_POINT_SCALE`]).
     pub max_entropy_fp: u64,
@@ -386,6 +388,7 @@ impl ConvergenceBounds {
 
 /// Deterministic fixed-point metrics reported for a single neural weight update step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepMetrics {
     /// Weight norm scaled by [`FIXED_POINT_SCALE`].
     pub weight_norm_fp: u64,
@@ -507,6 +510,7 @@ pub struct WindingAccumulatorState {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawWindingAccumulatorState {
     winding_index: u64,
     accumulator_hash: Digest32,

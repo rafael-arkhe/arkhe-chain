@@ -114,6 +114,7 @@ pub struct HarnessSelectionCandidate<'a> {
 
 /// Detalhe estruturado de regressão determinística de seleção abaixo da baseline ativa.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SelectionRegressionError {
     /// Modo de recursão de seleção (`parallel` ou `sequential`).
     pub mode: HarnessSelectionMode,
@@ -158,6 +159,7 @@ impl std::error::Error for SelectionRegressionError {}
 /// Veredito tipado emitido após validação criptográfica e anti-regressão de seleção de harness.
 #[must_use = "o veredito de seleção de harness deve ser verificado pelo consumidor"]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessSelectionVerdict {
     /// Modo de recursão utilizado (`parallel` ou `sequential`).
     pub mode: HarnessSelectionMode,

@@ -813,7 +813,6 @@ fn verify_rsi_evidence_envelope_json(
     Ok(acc.accumulator_hash().to_hex())
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum RawVerificationOutcome {
@@ -822,7 +821,6 @@ enum RawVerificationOutcome {
     Inconclusive,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum RawGateAction {
@@ -831,7 +829,6 @@ enum RawGateAction {
     Halt,
 }
 
-#[allow(dead_code)]
 impl RawGateAction {
     const fn as_str(self) -> &'static str {
         match self {
@@ -861,29 +858,34 @@ struct RawTeleologicalVerdict {
     outcomes: BTreeMap<String, RawVerificationOutcome>,
 }
 
-#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGateDecision {
     allowed: bool,
     action: RawGateAction,
+    #[allow(dead_code)]
     #[serde(default)]
     reason: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     interrupt_signal: Option<RawInterruptSignal>,
+    #[allow(dead_code)]
     #[serde(default)]
     verdict: Option<RawTeleologicalVerdict>,
+    #[allow(dead_code)]
     #[serde(default)]
     evidence_accumulator_hash: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     evaluator_receipt_hash: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     benchmark_suite_digest: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     error: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGateDecisionLease {
@@ -895,12 +897,12 @@ struct RawGateDecisionLease {
     issued_at: u64,
     expires_at: u64,
     ledger_entry_hash: String,
+    #[allow(dead_code)]
     #[serde(default)]
     sidecar_pubkey_hex: Option<String>,
     signature_hex: String,
 }
 
-#[allow(dead_code)]
 #[derive(Serialize)]
 struct CanonicalGateLeasePayload<'a> {
     action: &'a str,
@@ -941,63 +943,16 @@ fn verify_gate_decision_lease(
         AnnVerificationError::new_err(format!("[InvalidDigest] invalid Ed25519 key: {e}"))
     })?;
 
-    let val: serde_json::Value = serde_json::from_str(lease_json)
+    let lease: RawGateDecisionLease = serde_json::from_str(lease_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
 
-    let lease_id = val
-        .get("lease_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing lease_id"))?;
-    let runtime_id = val
-        .get("runtime_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing runtime_id"))?;
-    let checkpoint_digest = val
-        .get("checkpoint_digest")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            AnnVerificationError::new_err("[Serialization] missing checkpoint_digest")
-        })?;
-    let evidence_hash = val
-        .get("evidence_hash")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing evidence_hash"))?;
-    let issued_at = val
-        .get("issued_at")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing issued_at"))?;
-    let expires_at = val
-        .get("expires_at")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing expires_at"))?;
-    let ledger_entry_hash = val
-        .get("ledger_entry_hash")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            AnnVerificationError::new_err("[Serialization] missing ledger_entry_hash")
-        })?;
-    let sig_hex = val
-        .get("signature_hex")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing signature_hex"))?;
-    let decision = val
-        .get("decision")
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing decision"))?;
-    let allowed = decision
-        .get("allowed")
-        .and_then(|v| v.as_bool())
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing decision.allowed"))?;
-    let action = decision
-        .get("action")
-        .ok_or_else(|| AnnVerificationError::new_err("[Serialization] missing decision.action"))?;
-
-    if !allowed {
+    if !lease.decision.allowed {
         return Err(AnnVerificationError::new_err(
             "[GateDenied] lease decision.allowed is false",
         ));
     }
     if let Some(expected_cp) = expected_checkpoint_digest {
-        if checkpoint_digest != expected_cp {
+        if lease.checkpoint_digest != expected_cp {
             return Err(AnnVerificationError::new_err(
                 "[CheckpointMismatch] lease checkpoint_digest mismatch",
             ));
@@ -1009,23 +964,23 @@ fn verify_gate_decision_lease(
             .map(|d| d.as_secs())
             .unwrap_or(0)
     });
-    if now > expires_at {
+    if now > lease.expires_at {
         return Err(AnnVerificationError::new_err(
             "[LeaseExpired] GateDecisionLease has expired",
         ));
     }
 
-    let payload = serde_json::json!({
-        "action": action,
-        "allowed": allowed,
-        "checkpoint_digest": checkpoint_digest,
-        "evidence_hash": evidence_hash,
-        "expires_at": expires_at,
-        "issued_at": issued_at,
-        "lease_id": lease_id,
-        "ledger_entry_hash": ledger_entry_hash,
-        "runtime_id": runtime_id,
-    });
+    let payload = CanonicalGateLeasePayload {
+        action: lease.decision.action.as_str(),
+        allowed: lease.decision.allowed,
+        checkpoint_digest: &lease.checkpoint_digest,
+        evidence_hash: &lease.evidence_hash,
+        expires_at: lease.expires_at,
+        issued_at: lease.issued_at,
+        lease_id: &lease.lease_id,
+        ledger_entry_hash: &lease.ledger_entry_hash,
+        runtime_id: &lease.runtime_id,
+    };
     let canonical = serde_json::to_vec(&payload)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let mut hasher = blake3::Hasher::new();
@@ -1033,7 +988,7 @@ fn verify_gate_decision_lease(
     hasher.update(&canonical);
     let digest = hasher.finalize();
 
-    let sig_bytes = hex::decode(sig_hex.trim())
+    let sig_bytes = hex::decode(lease.signature_hex.trim())
         .map_err(|e| AnnVerificationError::new_err(format!("[InvalidSignature] {e}")))?;
     let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
         AnnVerificationError::new_err("[InvalidSignature] signature must be 64 bytes")

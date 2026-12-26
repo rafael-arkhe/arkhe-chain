@@ -75,6 +75,7 @@ struct LeaseSigningPayload<'a> {
 
 /// Signed commit lease issued by the Rust governance sidecar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateDecisionLease {
     pub lease_id: String,
     pub runtime_id: String,

@@ -465,7 +465,7 @@ pub fn compute_policy_digest(bounds: &ConvergenceBounds) -> Result<Digest32, Rsi
         max_loss_delta_fp: bounds.max_loss_delta_fp,
         max_weight_norm_fp: bounds.max_weight_norm_fp,
         min_entropy_fp: bounds.min_entropy_fp,
-        numerical_envelope: NumericalEnvelope::default(),
+        numerical_envelope: bounds.numerical_envelope,
     };
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
