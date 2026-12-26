@@ -4,9 +4,7 @@
 //! conexões RPC independentes (`HttpWitnessSigner`).
 
 use crate::GatewayError;
-use arkhe_core::egress::{
-    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver,
-};
+use arkhe_core::egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip};
 use arkhe_verify_core::anchor_attestation::AnchorWitnessSignature;
 use arkhe_verify_core::release_keyset::message_with_domain;
 use async_trait::async_trait;
@@ -44,6 +42,7 @@ const DEFAULT_WITNESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn is_loopback_host(host: &str) -> bool {
     let bare = host
+        .trim_end_matches('.')
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
@@ -102,19 +101,14 @@ pub(crate) fn validate_egress_endpoint(raw: &str, label: &str) -> Result<String,
     Ok(parsed.to_string())
 }
 
-/// Constrói um `reqwest::Client` endurecido com `Policy::none()`, `SafeEgressResolver`,
-/// `connect_timeout` limitado e `timeout` total explícito.
+/// Constrói um `reqwest::Client` endurecido via [`arkhe_core::egress::build_hardened_http_client`]
+/// com `Policy::none()`, `SafeEgressResolver`, `connect_timeout` limitado e `timeout` total explícito.
 pub(crate) fn build_hardened_http_client(
     timeout: Duration,
     allow_loopback: bool,
 ) -> Result<reqwest::Client, String> {
     let connect_timeout = DEFAULT_WITNESS_CONNECT_TIMEOUT.min(timeout);
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)))
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .build()
+    arkhe_core::egress::build_hardened_http_client(timeout, connect_timeout, allow_loopback)
         .map_err(|e| format!("erro cliente HTTP: {e}"))
 }
 

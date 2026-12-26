@@ -239,11 +239,16 @@ async fn disallowed_origin_credentials_and_wrong_locator_are_rejected_before_net
             Err(Error::InvalidInput)
         ));
     }
-    assert!(BlossomTransport::new(
-        vec![Url::parse("http://127.0.0.1/").unwrap()],
-        EndpointPolicy::default()
-    )
-    .is_err());
+    for disallowed_loopback in ["http://127.0.0.1/", "https://127.0.0.1/"] {
+        assert!(
+            BlossomTransport::new(
+                vec![Url::parse(disallowed_loopback).unwrap()],
+                EndpointPolicy::default()
+            )
+            .is_err(),
+            "EndpointPolicy::default deve rejeitar origem loopback: {disallowed_loopback}"
+        );
+    }
 
     for forbidden_origin in [
         "https://169.254.169.254/",

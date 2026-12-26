@@ -36,14 +36,14 @@ impl RpcQuorumConfig {
         Ok(())
     }
 
-    fn allow_loopback(&self) -> bool {
-        self.endpoints.iter().any(|ep| is_loopback_endpoint(ep))
+    fn allows_loopback(&self) -> bool {
+        !self.endpoints.is_empty() && self.endpoints.iter().all(|e| is_loopback_endpoint(e))
     }
 
     fn http_client(&self) -> Result<reqwest::Client, GatewayError> {
         build_hardened_http_client(
             Duration::from_millis(self.timeout_ms.max(500)),
-            self.allow_loopback(),
+            self.allows_loopback(),
         )
         .map_err(GatewayError::RpcQuorum)
     }
@@ -55,7 +55,7 @@ impl RpcQuorumConfig {
         }
         let Ok(client) = build_hardened_http_client(
             Duration::from_millis(self.timeout_ms.clamp(250, 1500)),
-            self.allow_loopback(),
+            self.allows_loopback(),
         ) else {
             return false;
         };
@@ -86,7 +86,7 @@ impl RpcQuorumConfig {
         }
         let Ok(client) = build_hardened_http_client(
             Duration::from_millis(self.timeout_ms.clamp(250, 1500)),
-            self.allow_loopback(),
+            self.allows_loopback(),
         ) else {
             return false;
         };

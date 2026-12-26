@@ -95,6 +95,7 @@ from arkhe_runtime.model_artifact_manifest import (
     AttestedEvidentiaryAnchoring,
     ModelArtifactManifestError,
     OpenWeightBundleSpec,
+    is_executable_threshold,
 )
 from arkhe_runtime.operational_governance import (
     ACTION_TYPE_STATE_TRANSITION,
@@ -188,6 +189,7 @@ TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
 TERMINAL_STATE_HOLD = "HOLD"
 TRAJECTORY_STEP_ORIGIN = 0
+HTN_ONCHAIN_STEP_ORIGIN = 1
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
@@ -838,6 +840,26 @@ def _verify_low_s_ecdsa(digest_hex: str, signature: bytes, expected_signer: str)
 def _is_infrastructural_action_type(action_type: int) -> bool:
     """Classifica `action_type` em modo fail-closed (`CHAT` = advisory; qualquer outro = executável)."""
     return int(action_type) != ACTION_TYPE_CHAT
+
+
+def resolve_effective_agency_threshold(
+    agency_threshold: AgencyThreshold | str,
+    action_type: int = ActionType.CHAT,
+) -> AgencyThreshold:
+    """Deriva o `AgencyThreshold` efetivo em paridade com `ActionGate.sol`.
+
+    Toda ação infraestrutural (`TOOL_CALL`, `STATE_TRANSITION`, etc.) promove
+    automaticamente limiares consultivos (`ADVISORY` / `ADVISORY_ONLY`) para
+    `AgencyThreshold.EXECUTABLE`, impedindo bypass OW-G2/OW-G3.
+    """
+    resolved = (
+        agency_threshold
+        if isinstance(agency_threshold, AgencyThreshold)
+        else AgencyThreshold(str(agency_threshold).strip())
+    )
+    if _is_infrastructural_action_type(action_type) and not is_executable_threshold(resolved):
+        return AgencyThreshold.EXECUTABLE
+    return resolved
 
 
 def validate_inference_envelope(
@@ -2267,12 +2289,16 @@ class ActionGateClient:
             )
 
         try:
-            resolved_threshold = (
+            declared_threshold = (
                 agency_threshold
                 if isinstance(agency_threshold, AgencyThreshold)
                 else AgencyThreshold(str(agency_threshold).strip())
             )
-        except ValueError:
+            resolved_threshold = resolve_effective_agency_threshold(
+                declared_threshold,
+                action_type,
+            )
+        except (ValueError, TypeError):
             return self._reject_open_weight_containment(
                 reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
                 **reject_kwargs,
@@ -2284,19 +2310,15 @@ class ActionGateClient:
                 **reject_kwargs,
             )
 
-        if resolved_threshold in (
-            AgencyThreshold.ADVISORY,
-            AgencyThreshold.ADVISORY_ONLY,
-        ) and _is_infrastructural_action_type(action_type):
+        if not is_executable_threshold(declared_threshold) and _is_infrastructural_action_type(
+            action_type
+        ):
             return self._reject_open_weight_containment(
                 reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
                 **reject_kwargs,
             )
 
-        if resolved_threshold in (
-            AgencyThreshold.EXECUTABLE,
-            AgencyThreshold.GATED_EXECUTION,
-        ):
+        if is_executable_threshold(resolved_threshold):
             if not isinstance(evidential_anchoring, AttestedEvidentiaryAnchoring):
                 return self._reject_open_weight_containment(
                     reason_code=REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
@@ -2509,6 +2531,29 @@ class ActionGateClient:
             return rejected, None, verdict
         return None, candidate, verdict
 
+    @staticmethod
+    def map_onchain_step_index(step_index: int, *, enable_htn_step: bool) -> int:
+        """Mapeia `step_index` 0-based do runtime (`TRAJ-G1`) para o índice esperado on-chain.
+
+        Contrato de compatibilidade `TRAJ-G1` <-> `HtnStepVerifier.sol`:
+        - O avaliador off-chain (`DefaultTrajectorySafetyEvaluator` e `ActionGateTrajectorySession`)
+          exige índices 0-based contíguos (`0, 1, 2, ...`, `TRAJECTORY_STEP_ORIGIN = 0`).
+        - Quando `enable_htn_step=True` (`CAP_HTN_STEP`), `HtnStepVerifier.sol` exige `stepIndex`
+          1-based contíguo (`1, 2, 3, ...`, `HTN_ONCHAIN_STEP_ORIGIN = 1`), rejeitando `0` com
+          `REJECTED_HTN_STEP_OUT_OF_ORDER`.
+        """
+        if isinstance(step_index, bool) or not isinstance(step_index, int):
+            raise ValueError(
+                f"FAIL_CLOSED: step_index deve ser inteiro, recebido {type(step_index).__name__}."
+            )
+        if not enable_htn_step:
+            return step_index
+        if step_index < TRAJECTORY_STEP_ORIGIN:
+            raise ValueError(
+                f"FAIL_CLOSED: step_index negativo ({step_index}) incompatível com HtnStepVerifier 1-based."
+            )
+        return step_index + (HTN_ONCHAIN_STEP_ORIGIN - TRAJECTORY_STEP_ORIGIN)
+
     def execute_action(
         self,
         *,
@@ -2590,6 +2635,12 @@ class ActionGateClient:
             capability_flags |= CAP_TYPED_ACTION
             if not dapp_name:
                 dapp_name = "asm.working_memory"
+        htn_step_active = bool(capability_flags & CAP_HTN_STEP)
+        onchain_step_index = (
+            self.map_onchain_step_index(resolved_step_index, enable_htn_step=htn_step_active)
+            if resolved_step_index >= TRAJECTORY_STEP_ORIGIN
+            else resolved_step_index
+        )
         asm_transition_kind = (
             asm_candidate_act.transition_kind.value if asm_candidate_act is not None else None
         )
@@ -2687,6 +2738,7 @@ class ActionGateClient:
             action_type=resolved_action_type,
         )
         if rejected_open_weight is not None:
+            self._nonce -= 1
             return rejected_open_weight
 
         # AgencyThreshold fail-closed: modelos open-weight em TOOL_CALL exigem CAP_PROOF_ENVELOPE
@@ -2876,6 +2928,7 @@ class ActionGateClient:
             "action_scope": resolved_scope,
             "plan_id": resolved_plan_id,
             "step_index": resolved_step_index,
+            "onchain_step_index": onchain_step_index,
             "parent_receipt_hash": resolved_parent_receipt,
             "causal_parents": resolved_parents,
             "cumulative_risk_bps": trajectory_summary.cumulative_risk_bps,
@@ -3000,7 +3053,7 @@ class ActionGateClient:
             dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
-            step_index=resolved_step_index,
+            step_index=onchain_step_index,
             parent_receipt_hash=resolved_parent_receipt,
         )
         digest_hex = _json_rpc(
@@ -3026,7 +3079,7 @@ class ActionGateClient:
             dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
-            step_index=resolved_step_index,
+            step_index=onchain_step_index,
             parent_receipt_hash=resolved_parent_receipt,
         )
         from_addr = self.sender_address or ("0x" + pubkey.hex())
@@ -3455,15 +3508,29 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
-        effective_action_type = (
-            int(action_type)
-            if action_type is not None
-            else (
-                ACTION_TYPE_CHAT
-                if agency_tier == AgencyTier.EPISTEMIC_ADVISORY
-                else ACTION_TYPE_TOOL_CALL
-            )
-        )
+        # Contenção de interface e ancoragem TEE fail-closed para open-weight antes do gateway/executor.
+        if action_type is not None:
+            resolved_bitllm_action_type = int(action_type)
+        elif agency_tier is not None:
+            try:
+                resolved_bitllm_action_type = (
+                    int(ActionType.CHAT)
+                    if classify_agency_tier(agency_tier) == AgencyTier.EPISTEMIC_ADVISORY
+                    else int(ActionType.TOOL_CALL)
+                )
+            except ValueError:
+                resolved_bitllm_action_type = int(ActionType.TOOL_CALL)
+        else:
+            resolved_bitllm_action_type = int(ActionType.TOOL_CALL)
+        if agency_tier is not None and not _is_infrastructural_action_type(
+            resolved_bitllm_action_type
+        ):
+            try:
+                if classify_agency_tier(agency_tier) == AgencyTier.INFRASTRUCTURAL_EXECUTABLE:
+                    resolved_bitllm_action_type = int(ActionType.TOOL_CALL)
+            except ValueError:
+                resolved_bitllm_action_type = int(ActionType.TOOL_CALL)
+
         rejected_open_weight = self._enforce_open_weight_interface_containment(
             open_weight_bundle=open_weight_bundle,
             agency_threshold=agency_threshold,
@@ -3477,7 +3544,7 @@ class ActionGateClient:
             resolved_step_index=resolved_step_index,
             resolved_parent_receipt=resolved_parent_receipt,
             resolved_parents=resolved_parents,
-            action_type=effective_action_type,
+            action_type=resolved_bitllm_action_type,
         )
         if rejected_open_weight is not None:
             return rejected_open_weight

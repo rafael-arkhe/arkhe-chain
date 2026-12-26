@@ -1568,6 +1568,10 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             recorded_at=RECORDED_AT + 10,
             algorithm_card=aaca_card,
             epistemic_derivation=aaca_derivation,
+            generalization_hypothesis_digest=_hex64("c"),
+            generalization_gate_passed=True,
+            training_data_provenance_digest=_hex64("d"),
+            versioned_data_card_digest=_hex64("e"),
         )
 
     assert stub_ray.remote_calls >= 2

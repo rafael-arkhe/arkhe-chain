@@ -3,7 +3,6 @@ use crate::{
     verify::{DualVerifier, ExpectedDigests, VerifiedBlob},
     EndpointPolicy, Error, Limits,
 };
-use arkhe_core::egress::SafeEgressResolver;
 use futures_util::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -102,14 +101,11 @@ impl BlossomTransport {
         {
             return Err(Error::InvalidInput);
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SafeEgressResolver::new(
-                policy.allow_cleartext_loopback,
-            )))
-            .connect_timeout(DEFAULT_BLOSSOM_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_BLOSSOM_REQUEST_TIMEOUT)
-            .build()?;
+        let client = arkhe_core::egress::build_hardened_http_client(
+            DEFAULT_BLOSSOM_REQUEST_TIMEOUT,
+            DEFAULT_BLOSSOM_CONNECT_TIMEOUT,
+            policy.allow_cleartext_loopback,
+        )?;
         let mut health_map = HashMap::with_capacity(origins.len());
         for origin in &origins {
             health_map.insert(origin.to_string(), OriginHealth::default());

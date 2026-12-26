@@ -13,9 +13,7 @@ use arkhe_chain::{
     btc_op_return, BitcoinBroadcastPolicy, HttpBitcoinRpc, HttpRekorSubmitter, PsbtSigner,
     RekorEntrySigner, RekorInclusionWitness,
 };
-use arkhe_core::egress::{
-    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver,
-};
+use arkhe_core::egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
 use arkhe_verify_core::rfc3161::{
     build_timestamp_req_der, parse_timestamp_resp_der, verify_cms_ocsp_responses_offline,
@@ -65,7 +63,7 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
 }
 
 /// Valida a URL de um serviço de custódia (KMS/TSA) contra credenciais embutidas (`user:pass@`),
-/// esquemas inválidos e endereços privados/CGNAT/ULA/metadados/link-local/não roteáveis.
+/// esquemas inválidos e endereços privados/RFC1918/CGNAT/ULA/metadados/link-local/não roteáveis.
 pub fn validate_custody_service_url(raw: &str) -> Result<reqwest::Url, CustodyError> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|e| CustodyError::InvalidRequest(format!("URL de serviço inválida: {e}")))?;
@@ -110,12 +108,7 @@ fn build_hardened_http_client(
     err_ctor: fn(String) -> CustodyError,
 ) -> Result<reqwest::Client, CustodyError> {
     let connect_timeout = DEFAULT_HTTP_CONNECT_TIMEOUT.min(timeout);
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)))
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .build()
+    arkhe_core::egress::build_hardened_http_client(timeout, connect_timeout, allow_loopback)
         .map_err(|e| err_ctor(format!("{label} HTTP client error: {e}")))
 }
 

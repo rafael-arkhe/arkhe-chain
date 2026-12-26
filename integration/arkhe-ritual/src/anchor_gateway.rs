@@ -2,16 +2,13 @@
 //! RFC 3161 CMS e coassinaturas Ed25519 de testemunhas.
 
 use crate::{require, Error, Result};
-use arkhe_core::egress::{
-    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver,
-};
+use arkhe_core::egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip};
 use arkhe_verify_core::anchor_attestation::{
     AnchorTimestampProof, AnchorWitnessSignature as AttestationWitness,
 };
 use arkhe_wormgraph::anchor::{TimestampProof, WitnessCosignature};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Timeout padrão de conexão TCP/TLS ao `arkhe-anchor-gateway`.
@@ -149,13 +146,12 @@ impl HttpRitualAnchorGateway {
             !bearer_token.trim().is_empty(),
             "gateway bearer token empty",
         )?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)))
-            .connect_timeout(DEFAULT_GATEWAY_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_GATEWAY_TIMEOUT)
-            .build()
-            .map_err(|_| Error::Rejected("failed to build anchor gateway http client"))?;
+        let client = arkhe_core::egress::build_hardened_http_client(
+            DEFAULT_GATEWAY_TIMEOUT,
+            DEFAULT_GATEWAY_CONNECT_TIMEOUT,
+            allow_loopback,
+        )
+        .map_err(|_| Error::Rejected("failed to build anchor gateway http client"))?;
         Ok(Self {
             base_url,
             bearer_token,
