@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ARKHE-ASCEND-P7-MEMORY-BUDGET-v0.1-draft",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "hardware_profile",
+    "model_residency",
+    "kv_cache_budget",
+    "activation_budget",
+    "buffer_budget",
+    "os_reserve",
+    "concurrency_profile",
+    "eviction_policy",
+    "unload_policy",
+    "peak_memory_estimate"
+  ],
+  "properties": {
+    "hardware_profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_residency": {
+      "type": "array"
+    },
+    "kv_cache_budget": {
+      "type": "object"
+    },
+    "activation_budget": {
+      "type": "object"
+    },
+    "buffer_budget": {
+      "type": "object"
+    },
+    "os_reserve": {
+      "type": "object"
+    },
+    "concurrency_profile": {
+      "type": "object"
+    },
+    "eviction_policy": {
+      "type": "string",
+      "minLength": 1
+    },
+    "unload_policy": {
+      "type": "string",
+      "minLength": 1
+    },
+    "peak_memory_estimate": {
+      "type": "object"
+    }
+  }
+}

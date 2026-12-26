@@ -5,11 +5,12 @@ It validates document structure and cross-document consistency only. It does not
 cryptographically re-verify external attestations; it checks that a reference to
 an external verification record is present and reports that limitation.
 """
+
 from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,16 +27,19 @@ SCHEMA_FILES = {
     "authorization": "authorization-record.schema.json",
     "decision": "merge-decision-record.schema.json",
 }
+ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
 
 
-def _parse_time(value: str) -> datetime | None:
+def _parse_time(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
-    if parsed.tzinfo is None:
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 def _schema_errors(name: str, instance: dict[str, Any]) -> list[str]:
@@ -46,7 +50,9 @@ def _schema_errors(name: str, instance: dict[str, Any]) -> list[str]:
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        return [f"{name}:{error.json_path}:{error.message}" for error in validator.iter_errors(instance)]
+        return [
+            f"{name}:{error.json_path}:{error.message}" for error in validator.iter_errors(instance)
+        ]
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         return [f"SCHEMA_LOAD_OR_VALIDATION_ERROR:{name}:{type(exc).__name__}"]
 
@@ -102,7 +108,7 @@ def evaluate_documents(
     if authorization["authorized_by"] == manifest["author_identity"]:
         errors.append("AUTHOR_CANNOT_AUTHORIZE_OWN_MERGE")
 
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    current = (now or datetime.now(UTC)).astimezone(UTC)
     authorized_at = _parse_time(authorization["authorized_at"])
     expires_at = _parse_time(authorization["expires_at"])
     if authorized_at is None or expires_at is None:
@@ -123,7 +129,10 @@ def evaluate_documents(
         errors.append("EXTERNAL_PROVENANCE_VERIFICATION_NOT_RECORDED")
     if not provenance.get("verifier_identity"):
         errors.append("EXTERNAL_VERIFIER_IDENTITY_MISSING")
-    elif provenance["verifier_identity"] in (manifest["author_identity"], authorization["authorized_by"]):
+    elif provenance["verifier_identity"] in (
+        manifest["author_identity"],
+        authorization["authorized_by"],
+    ):
         errors.append("EXTERNAL_VERIFIER_NOT_INDEPENDENT")
 
     for item in impact_matrix["items"]:
@@ -142,7 +151,10 @@ def evaluate_documents(
 
     if decision["actiongate"]["decision"] != "PENDING":
         errors.append("DECISION_ACTIONGATE_STATE_NOT_PENDING")
-    if decision["merge_result"]["status"] != "NOT_MERGED" or decision["merge_result"]["merge_commit_sha"] is not None:
+    if (
+        decision["merge_result"]["status"] != "NOT_MERGED"
+        or decision["merge_result"]["merge_commit_sha"] is not None
+    ):
         errors.append("MERGE_RESULT_ALREADY_RECORDED")
 
     review = decision["independent_review"]
@@ -151,7 +163,10 @@ def evaluate_documents(
             errors.append("REVIEW_SHA_MISMATCH")
         if not review["reviewer_identity"]:
             errors.append("REVIEWER_IDENTITY_MISSING")
-        elif review["reviewer_identity"] in (manifest["author_identity"], authorization["authorized_by"]):
+        elif review["reviewer_identity"] in (
+            manifest["author_identity"],
+            authorization["authorized_by"],
+        ):
             errors.append("REVIEWER_NOT_INDEPENDENT")
     elif review["decision"] in ("REQUEST_CHANGES", "REJECT", "INCONCLUSIVE"):
         errors.append(f"INDEPENDENT_REVIEW_{review['decision']}")
@@ -159,8 +174,85 @@ def evaluate_documents(
     if errors:
         return _result("BLOCKED", errors, "NOT_RECHECKED_BY_ACTIONGATE")
     if review["decision"] == "PENDING":
-        return _result("READY_FOR_INDEPENDENT_REVIEW", [], "REFERENCE_PRESENT_NOT_CRYPTOGRAPHICALLY_REVERIFIED")
-    return _result("ELIGIBLE_FOR_HUMAN_MERGE_DECISION", [], "REFERENCE_PRESENT_NOT_CRYPTOGRAPHICALLY_REVERIFIED")
+        return _result(
+            "READY_FOR_INDEPENDENT_REVIEW", [], "REFERENCE_PRESENT_NOT_CRYPTOGRAPHICALLY_REVERIFIED"
+        )
+    return _result(
+        "ELIGIBLE_FOR_HUMAN_MERGE_DECISION",
+        [],
+        "REFERENCE_PRESENT_NOT_CRYPTOGRAPHICALLY_REVERIFIED",
+    )
+
+
+def evaluate_delete_gate(
+    *,
+    branch_category: str,
+    ahead_by_main: int | None,
+    authorization: dict[str, Any] | None,
+    repository: str,
+    branch_name: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate branch deletion eligibility fail-closed via closed positive allowlist."""
+    errors: list[str] = []
+
+    if branch_category not in ELIGIBLE_DELETE_CATEGORIES:
+        errors.append("DELETE_CATEGORY_NOT_ELIGIBLE")
+    if isinstance(ahead_by_main, bool) or not isinstance(ahead_by_main, int) or ahead_by_main != 0:
+        errors.append("DELETE_AHEAD_BY_MAIN_MUST_BE_ZERO")
+    if not isinstance(repository, str) or not repository.strip():
+        errors.append("DELETE_REPOSITORY_REQUIRED")
+    if not isinstance(branch_name, str) or not branch_name.strip():
+        errors.append("DELETE_BRANCH_NAME_REQUIRED")
+
+    if not isinstance(authorization, dict):
+        errors.append("DELETE_AUTHORIZATION_MISSING")
+    else:
+        schema_errors = _schema_errors("authorization", authorization)
+        errors.extend(schema_errors)
+        if not schema_errors:
+            if authorization["authorization_type"] != "DELETE_AUTHORIZED":
+                errors.append("AUTHORIZATION_TYPE_NOT_DELETE")
+            if authorization["revoked"]:
+                errors.append("AUTHORIZATION_REVOKED")
+            if not authorization["explicit_approval"]:
+                errors.append("AUTHORIZATION_NOT_EXPLICIT")
+
+            current = (now or datetime.now(UTC)).astimezone(UTC)
+            authorized_at = _parse_time(authorization["authorized_at"])
+            expires_at = _parse_time(authorization["expires_at"])
+            if authorized_at is None or expires_at is None:
+                errors.append("AUTHORIZATION_TIME_INVALID")
+            elif authorized_at > current:
+                errors.append("AUTHORIZATION_NOT_YET_VALID")
+            elif expires_at <= current:
+                errors.append("AUTHORIZATION_EXPIRED")
+            elif expires_at <= authorized_at:
+                errors.append("AUTHORIZATION_WINDOW_INVALID")
+
+            if (
+                isinstance(repository, str)
+                and repository.strip()
+                and authorization["repository"] != repository
+            ):
+                errors.append("AUTHORIZATION_REPOSITORY_MISMATCH")
+            auth_branch = authorization.get("source_branch")
+            if not isinstance(auth_branch, str) or not auth_branch.strip():
+                errors.append("AUTHORIZATION_SOURCE_BRANCH_MISSING")
+            elif (
+                isinstance(branch_name, str) and branch_name.strip() and auth_branch != branch_name
+            ):
+                errors.append("AUTHORIZATION_BRANCH_MISMATCH")
+
+    eligible = not errors
+    return {
+        "schema": "aaca-actiongate-read-only-delete-result/v1",
+        "decision": "ELIGIBLE_FOR_HUMAN_DELETE_DECISION" if eligible else "BLOCKED",
+        "eligible_for_human_delete": eligible,
+        "blockers": sorted(errors),
+        "delete_performed": False,
+        "repository_mutated": False,
+    }
 
 
 def _result(decision: str, blockers: list[str], provenance_scope: str) -> dict[str, Any]:
@@ -197,7 +289,9 @@ def main(argv: list[str] | None = None) -> int:
             _read_json(args.decision),
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        result = _result("BLOCKED", [f"INPUT_READ_ERROR:{type(exc).__name__}"], "NOT_RECHECKED_BY_ACTIONGATE")
+        result = _result(
+            "BLOCKED", [f"INPUT_READ_ERROR:{type(exc).__name__}"], "NOT_RECHECKED_BY_ACTIONGATE"
+        )
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     return 0 if result["decision"] != "BLOCKED" else 2
 
