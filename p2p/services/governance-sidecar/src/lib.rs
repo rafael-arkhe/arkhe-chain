@@ -37,6 +37,7 @@ pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
     compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,
+    REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
 };
 pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{

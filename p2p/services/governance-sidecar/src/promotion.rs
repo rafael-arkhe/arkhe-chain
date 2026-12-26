@@ -7,6 +7,9 @@ use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::policy::{is_forbidden_scope, AuthorityPolicyManifest};
 use arkhe_ann_spec::RsiEvidenceBundle;
+pub use arkhe_metacognition::{
+    REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,6 +47,7 @@ pub struct ReferenceProbePayload {
 
 /// Solicitação unificada de promoção de pesos RSI avaliada exclusivamente pela autoridade Rust.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromotionRequest {
     pub runtime_id: String,
     pub proposal_id: String,
@@ -63,6 +67,10 @@ pub struct PromotionRequest {
     pub profile: Option<MetacognitiveProfile>,
     #[serde(default)]
     pub constraint_outcomes: Option<BTreeMap<String, VerificationOutcome>>,
+    #[serde(default)]
+    pub phi_c: Option<f64>,
+    #[serde(default)]
+    pub declared_effect: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
