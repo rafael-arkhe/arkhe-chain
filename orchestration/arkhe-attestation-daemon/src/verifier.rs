@@ -184,6 +184,19 @@ impl OcspFreshnessEnvelope {
 }
 
 /// Requisição imutável enviada pelo `arkhe-runtime` ao serviço verificador isolado.
+///
+/// # Contrato constitucional `INV-ARKHE-17` (modo `Strict` / *fail-closed*)
+/// Para operações cuja [`OperationClass`] exige `INV-ARKHE-17`
+/// (`GovernanceRelease`: `ReleaseSoftware`, `Hire`, `Fire`; e `AutonomousExpansion`:
+/// `AgentRegistration`), `intent.context` **deve** conter explicitamente:
+/// - `ContextKind::Named("arkhe:constitutional:phi_c:<valor>")` com `0.577350 < Φ_C <= 0.999900`
+///   (banda Gap-1, via [`arkhe_kernel::PHI_C_SIGNAL_PREFIX`]);
+/// - `ContextKind::Named("arkhe:constitutional:effect:<efeito>")` com efeito não-predatório e
+///   não reservado ancorado em `governance/camada0/CONSTITUTION-v1.json`
+///   (via [`arkhe_kernel::CONSTITUTION_EFFECT_SIGNAL_PREFIX`]).
+///
+/// A omissão ou violação de qualquer um dos dois sinais bloqueia a emissão da atestação em modo
+/// *fail-closed* com `INV-ARKHE-17`, tanto em produção quanto em testes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationRequest {
@@ -191,6 +204,9 @@ pub struct AttestationRequest {
     pub scope: String,
     /// Identidade estruturada da requisição e contexto opcional de COI para replicação por terceiros.
     pub identity: AttestationIdentity,
+    /// Intenção de trabalho a ser atestada; operações `GovernanceRelease` e `AutonomousExpansion`
+    /// devem incluir os sinais `PHI_C_SIGNAL_PREFIX` e `CONSTITUTION_EFFECT_SIGNAL_PREFIX` em
+    /// `intent.context` (auxiliar canônico: [`arkhe_kernel::constitutional_signal_entries`]).
     pub intent: WorkIntent,
     pub worker: WorkerExecutionRecord,
     pub policy: PolicyBinding,

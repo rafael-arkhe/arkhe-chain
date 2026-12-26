@@ -48,7 +48,9 @@ pub use attestation::{
     DEFAULT_ATTESTATION_WINDOW_SECS,
 };
 pub use constitutional::{
-    default_constitutional_enforcer, evaluate_phi_c_boundary, phi_c_verdict_to_outcome,
+    attach_constitutional_signals, constitution_effect_signal_entry,
+    constitutional_signal_entries, default_constitutional_enforcer, evaluate_phi_c_boundary,
+    phi_c_signal_entry, phi_c_verdict_to_outcome, strict_constitutional_enforcer,
     AntiExpansionVerifier, Camada0ConstitutionAnchor, ConfinementVerifier,
     ConstitutionalEnforcementMode, ConstitutionalTransitionCheck, EpistemicEconomicVerifier,
     GovernanceGateVerifier,
