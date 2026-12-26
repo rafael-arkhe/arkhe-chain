@@ -1129,6 +1129,8 @@ class PretrainingModelRegistry:
                 expressivity_class=manifest.architecture.expressivity_class,
                 uses_external_tools=manifest.architecture.uses_external_tools,
                 uses_external_memory=manifest.architecture.uses_external_memory,
+                uses_explicit_state_scratchpad=manifest.architecture.uses_explicit_state_scratchpad,
+                external_capabilities=manifest.architecture.external_capabilities,
             )
             manifest.architecture.arch_g1_digest()
         except (ModelArtifactManifestError, PretrainingArchContractError) as exc:
@@ -1818,6 +1820,10 @@ class PretrainingModelRegistry:
                     ),
                     uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                     uses_external_memory=pinned_manifest.architecture.uses_external_memory,
+                    uses_explicit_state_scratchpad=(
+                        pinned_manifest.architecture.uses_explicit_state_scratchpad
+                    ),
+                    external_capabilities=pinned_manifest.architecture.external_capabilities,
                     arch_g1_digest=pinned_manifest.architecture.arch_g1_digest(),
                     generalization_hypothesis_digest=(
                         promotion_bundle.generalization_hypothesis_digest
@@ -2064,6 +2070,10 @@ class PretrainingModelRegistry:
                 expressivity_class=pinned_manifest.architecture.expressivity_class,
                 uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                 uses_external_memory=pinned_manifest.architecture.uses_external_memory,
+                uses_explicit_state_scratchpad=(
+                    pinned_manifest.architecture.uses_explicit_state_scratchpad
+                ),
+                external_capabilities=pinned_manifest.architecture.external_capabilities,
             )
             pinned_arch_g1_digest = pinned_manifest.architecture.arch_g1_digest()
         except (ModelArtifactManifestError, PretrainingArchContractError) as exc:
@@ -2122,6 +2132,10 @@ class PretrainingModelRegistry:
                 expressivity_class=effective_promotion_bundle.expressivity_class,
                 uses_external_tools=effective_promotion_bundle.uses_external_tools,
                 uses_external_memory=effective_promotion_bundle.uses_external_memory,
+                uses_explicit_state_scratchpad=(
+                    effective_promotion_bundle.uses_explicit_state_scratchpad
+                ),
+                external_capabilities=effective_promotion_bundle.external_capabilities,
             )
         except PretrainingArchContractError as exc:
             raise ModelRegistryLifecycleError(

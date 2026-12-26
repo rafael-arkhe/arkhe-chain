@@ -166,6 +166,7 @@ from arkhe_runtime.arch_expressivity_contract import (
 )
 from arkhe_runtime.arch_expressivity_contract import (
     ExpressivityClass,
+    _normalize_external_capabilities,
     validate_expressivity_fields_for_promotion,
 )
 from arkhe_runtime.cognitive_candidate_pipeline import (
@@ -6779,6 +6780,8 @@ def _validate_arch_g1_bundle_fields(
     expressivity_class: ExpressivityClass | str | None,
     uses_external_tools: bool,
     uses_external_memory: bool,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
     arch_g1_digest: str | None,
     expected_expressivity_class: ExpressivityClass | str | None = None,
     expected_arch_g1_digest: str | None = None,
@@ -6793,6 +6796,8 @@ def _validate_arch_g1_bundle_fields(
             expressivity_class=expressivity_class,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=external_capabilities,
         )
     except PretrainingArchContractError as exc:
         arch_reasons.append(exc.reason or REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS)
@@ -6803,6 +6808,8 @@ def _validate_arch_g1_bundle_fields(
             expressivity_class=parsed_class,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=external_capabilities,
         )
 
     norm_bundle_digest: str | None = None
@@ -7146,6 +7153,8 @@ def verify_pretraining_promotion_eligibility(
             expressivity_class=bundle.expressivity_class,
             uses_external_tools=bundle.uses_external_tools,
             uses_external_memory=bundle.uses_external_memory,
+            uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
+            external_capabilities=bundle.external_capabilities,
             arch_g1_digest=bundle.arch_g1_digest,
             expected_expressivity_class=expected_expressivity_class,
             expected_arch_g1_digest=expected_arch_g1_digest,
@@ -7385,8 +7394,19 @@ def verify_pretraining_promotion_eligibility(
                     if f1_arch.expressivity_class is ExpressivityClass.OUT_OF_CLASS:
                         reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
                     if bundle_expressivity_class is not None:
+                        f1_norm_caps = _normalize_external_capabilities(
+                            f1_arch.external_capabilities
+                        )
+                        bundle_norm_caps = _normalize_external_capabilities(
+                            bundle.external_capabilities
+                        )
                         if (
-                            (f1_arch.uses_external_tools or f1_arch.uses_external_memory)
+                            (
+                                f1_arch.uses_external_tools
+                                or f1_arch.uses_external_memory
+                                or f1_arch.uses_explicit_state_scratchpad
+                                or bool(f1_norm_caps)
+                            )
                             and bundle_expressivity_class
                             is not ExpressivityClass.HYBRID_EXPLICIT_STATE
                         ):
@@ -7395,6 +7415,9 @@ def verify_pretraining_promotion_eligibility(
                             f1_arch.expressivity_class is not bundle_expressivity_class
                             or f1_arch.uses_external_tools != bool(bundle.uses_external_tools)
                             or f1_arch.uses_external_memory != bool(bundle.uses_external_memory)
+                            or f1_arch.uses_explicit_state_scratchpad
+                            != bool(bundle.uses_explicit_state_scratchpad)
+                            or f1_norm_caps != bundle_norm_caps
                         ):
                             reasons.append(REASON_ARCH_G1_DIGEST_MISMATCH)
                     if bundle_computed_arch_g1_digest is not None and not hmac.compare_digest(
@@ -8304,6 +8327,8 @@ class FineTuningPromotionBundle:
         expressivity_class: ExpressivityClass | str | None = None,
         uses_external_tools: bool = False,
         uses_external_memory: bool = False,
+        uses_explicit_state_scratchpad: bool = False,
+        external_capabilities: Sequence[str] = (),
         arch_g1_digest: str | None = None,
         permutation_composition_status: str | None = None,
         permutation_composition_digest: str | None = None,
@@ -8358,6 +8383,8 @@ class FineTuningPromotionBundle:
             expressivity_class=resolved_expressivity,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=tuple(external_capabilities),
             arch_g1_digest=arch_g1_digest,
             permutation_composition_status=permutation_composition_status,
             permutation_composition_digest=permutation_composition_digest,

@@ -998,6 +998,8 @@ class PretrainingArchitectureMetadata:
                 expressivity_class=expr_dict["expressivity_class"],
                 uses_external_tools=expr_dict["uses_external_tools"],
                 uses_external_memory=expr_dict["uses_external_memory"],
+                uses_explicit_state_scratchpad=expr_dict["uses_explicit_state_scratchpad"],
+                external_capabilities=expr_dict["external_capabilities"],
                 architecture_family=expr_dict["architecture_family"],
             )
         except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
@@ -1018,6 +1020,8 @@ class PretrainingArchitectureMetadata:
                 expressivity_class=expr_dict["expressivity_class"],
                 uses_external_tools=expr_dict["uses_external_tools"],
                 uses_external_memory=expr_dict["uses_external_memory"],
+                uses_explicit_state_scratchpad=expr_dict["uses_explicit_state_scratchpad"],
+                external_capabilities=expr_dict["external_capabilities"],
                 architecture_family=expr_dict["architecture_family"],
             )
         except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
