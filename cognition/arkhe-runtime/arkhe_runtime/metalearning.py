@@ -74,6 +74,8 @@ class MetaController:
         kp_horizon_regret: float = 0.75,
         kp_horizon_error: float = 0.65,
         high_error_threshold: float = HIGH_ERROR_THRESHOLD,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ):
         self.alpha = 40.0
         self.lr = 0.08
@@ -92,6 +94,8 @@ class MetaController:
         self._gate_rejection_penalties: dict[str, float] = {}
         self._gate_rejection_history: list[GateRejectionFeedback] = []
         self._receipt_issuer = receipt_issuer
+        self._phi_c = phi_c
+        self._declared_effect = declared_effect
         effective_profile = gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
         if (
@@ -201,7 +205,18 @@ class MetaController:
             "rejection_count": len(self._gate_rejection_history),
         }
 
-    def reflect(self, prediction_error: float, action_regret: float) -> dict:
+    def reflect(
+        self,
+        prediction_error: float,
+        action_regret: float,
+        *,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
+    ) -> dict:
+        effective_phi_c = self._phi_c if phi_c is None else phi_c
+        effective_declared_effect = (
+            self._declared_effect if declared_effect is None else declared_effect
+        )
         raw_error = float(prediction_error)
         raw_regret = float(action_regret)
         safe_error = raw_error if np.isfinite(raw_error) else 0.0
@@ -295,6 +310,8 @@ class MetaController:
                 model_hash_before=compute_weights_hash(weights_before),
                 target_scope=target_scope,
                 evaluation_receipt=receipt,
+                phi_c=effective_phi_c,
+                declared_effect=effective_declared_effect,
             )
             decision = self.gate.evaluate_proposal(proposal)
             param_update = {
@@ -349,6 +366,8 @@ class MetaController:
                 model_hash_before=compute_weights_hash(weights_before),
                 target_scope=cap_scope,
                 evaluation_receipt=cap_receipt,
+                phi_c=effective_phi_c,
+                declared_effect=effective_declared_effect,
             )
             decision = self.gate.evaluate_proposal(proposal)
             allowed = decision.approved

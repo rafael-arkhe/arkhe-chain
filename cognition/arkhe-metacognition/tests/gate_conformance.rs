@@ -74,6 +74,8 @@ fn make_valid_proposal(
         alignment_metrics: None,
         goal_drift_e6: None,
         preference_consistency: None,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".to_string()),
     }
 }
 
@@ -151,6 +153,8 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
                 alignment_metrics: None,
                 goal_drift_e6: None,
                 preference_consistency: None,
+                phi_c: Some(0.75),
+                declared_effect: Some("run_tests".to_string()),
             };
 
             let decision = gate.evaluate_proposal(&proposal);

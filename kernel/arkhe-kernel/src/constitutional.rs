@@ -502,11 +502,15 @@ impl ConstitutionalVerifier for GovernanceGateVerifier {
                     return VerificationOutcome::Fail;
                 }
 
+                let mut seen_phi_c = false;
+                let mut seen_effect = false;
+
                 for entry in &ctx.intent.context {
                     let ContextKind::Named(ref name) = entry.kind else {
                         continue;
                     };
                     if let Some(raw_phi_c) = name.strip_prefix(PHI_C_SIGNAL_PREFIX) {
+                        seen_phi_c = true;
                         let phi_verdict = self.evaluate_phi_c(parse_phi_c_signal(raw_phi_c));
                         if phi_verdict.is_blocking() {
                             return phi_c_verdict_to_outcome(phi_verdict);
@@ -514,6 +518,7 @@ impl ConstitutionalVerifier for GovernanceGateVerifier {
                     } else if let Some(raw_effect) =
                         name.strip_prefix(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
                     {
+                        seen_effect = true;
                         let check = anchor.check_non_predatory(raw_effect, None);
                         if check.verdict.is_blocking() {
                             return phi_c_verdict_to_outcome(check.verdict);
@@ -521,6 +526,10 @@ impl ConstitutionalVerifier for GovernanceGateVerifier {
                     } else if anchor.find_reserved_or_predatory_violation(name).is_some() {
                         return VerificationOutcome::Fail;
                     }
+                }
+
+                if !seen_phi_c || !seen_effect {
+                    return VerificationOutcome::Inconclusive;
                 }
 
                 VerificationOutcome::Pass

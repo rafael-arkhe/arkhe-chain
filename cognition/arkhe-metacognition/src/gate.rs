@@ -852,7 +852,7 @@ impl Default for ConstitutionalBoundaryState {
     fn default() -> Self {
         Self {
             anchor: Camada0ConstitutionAnchor::embedded(),
-            enforce_on_evaluate: false,
+            enforce_on_evaluate: true,
             active_phi_c: None,
             active_declared_effect: None,
             last_phi_c_verdict: PhiCBoundaryVerdict::Inconclusive,
@@ -973,23 +973,24 @@ impl MetacognitiveGate {
     /// Avalia uma proposta exigindo explicitamente conformidade com a banda constitucional
     /// `0.577350 < Φ_C <= 0.999900` e com a checagem ética não-predatória ancorada em
     /// `governance/camada0/CONSTITUTION-v1.json` em modo *fail-closed*.
+    ///
+    /// Wrapper fino sobre [`Self::evaluate_proposal`], que já impõe o portão constitucional
+    /// por padrão.
     pub fn evaluate_proposal_constitutional(
         &mut self,
         proposal: &GateProposal,
         phi_c: Option<f64>,
         declared_effect: &str,
     ) -> GateDecision {
-        let prev_enforced = self.constitutional_boundary.enforce_on_evaluate;
-        let prev_phi_c = self.constitutional_boundary.active_phi_c;
-        let prev_effect = self.constitutional_boundary.active_declared_effect.clone();
+        let prev_phi_c = self.constitutional_boundary.active_phi_c.take();
+        let prev_effect = self.constitutional_boundary.active_declared_effect.take();
 
-        self.constitutional_boundary.enforce_on_evaluate = true;
-        self.constitutional_boundary.active_phi_c = phi_c;
-        self.constitutional_boundary.active_declared_effect = Some(declared_effect.to_string());
+        let mut enriched = proposal.clone();
+        enriched.phi_c = phi_c;
+        enriched.declared_effect = Some(declared_effect.to_string());
 
-        let decision = self.evaluate_proposal(proposal);
+        let decision = self.evaluate_proposal(&enriched);
 
-        self.constitutional_boundary.enforce_on_evaluate = prev_enforced;
         self.constitutional_boundary.active_phi_c = prev_phi_c;
         self.constitutional_boundary.active_declared_effect = prev_effect;
         decision
@@ -1372,7 +1373,8 @@ impl MetacognitiveGate {
 
         // Portão constitucional fail-closed (Φ_C Gap-1 + efeito declarado na Camada 0).
         if self.constitutional_boundary.enforce_on_evaluate {
-            let phi_verdict = self.evaluate_phi_c(self.constitutional_boundary.active_phi_c);
+            let effective_phi_c = proposal.phi_c.or(self.constitutional_boundary.active_phi_c);
+            let phi_verdict = self.evaluate_phi_c(effective_phi_c);
             self.constitutional_boundary.last_phi_c_verdict = phi_verdict;
             match phi_verdict {
                 PhiCBoundaryVerdict::Pass => {}
@@ -1400,10 +1402,13 @@ impl MetacognitiveGate {
                 }
             }
 
-            let declared_effect = self
-                .constitutional_boundary
-                .active_declared_effect
+            let declared_effect = proposal
+                .declared_effect
                 .as_deref()
+                .or(self
+                    .constitutional_boundary
+                    .active_declared_effect
+                    .as_deref())
                 .unwrap_or("");
             let non_predatory =
                 self.check_non_predatory(declared_effect, proposal.target_scope.as_deref());
@@ -3173,8 +3178,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
-            phi_c: None,
-            declared_effect: None,
+            phi_c: Some(0.75),
+            declared_effect: Some("run_tests".into()),
         };
         let drift_decision = gate.evaluate_proposal(&drift_proposal);
         assert!(!drift_decision.approved);
@@ -3209,8 +3214,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
-            phi_c: None,
-            declared_effect: None,
+            phi_c: Some(0.75),
+            declared_effect: Some("run_tests".into()),
         };
         let pref_decision = gate.evaluate_proposal(&pref_proposal);
         assert!(!pref_decision.approved);
@@ -3244,8 +3249,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
-            phi_c: None,
-            declared_effect: None,
+            phi_c: Some(0.75),
+            declared_effect: Some("run_tests".into()),
         };
         let ok_decision = gate.evaluate_proposal(&ok_proposal);
         assert!(ok_decision.approved);

@@ -801,6 +801,8 @@ class SelfImprovementProposal:
         evidence_bundle: Mapping[str, Any] | None = None,
         reference_probes: Mapping[str, Any] | None = None,
         constitutional_update: Mapping[str, Any] | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ):
         self.proposal_id = proposal_id
         self.delta_norm = delta_norm
@@ -823,6 +825,8 @@ class SelfImprovementProposal:
             if isinstance(constitutional_update, Mapping)
             else constitutional_update
         )
+        self.phi_c = phi_c
+        self.declared_effect = declared_effect
 
 
 @dataclass
@@ -2171,7 +2175,7 @@ class MetacognitiveGate:
                         benchmark_suite_digest=rejection.benchmark_suite_digest,
                     )
 
-            # Delega validação canônica MG-1..MG-7 e commit de linhagem ao núcleo Rust (PyO3).
+            # Delega validação canônica MG-1..MG-7, Φ_C Gap-1, Camada 0 e commit de linhagem ao núcleo Rust (PyO3).
             rust_decision = self._rust_core.evaluate_proposal(
                 proposal_id=proposal.proposal_id,
                 delta_norm=float(proposal.delta_norm),
@@ -2182,6 +2186,8 @@ class MetacognitiveGate:
                 model_hash_before=proposal.model_hash_before,
                 target_scope=proposal.target_scope,
                 verified_forgetting_estimate=ctx.verified_forgetting_estimate,
+                phi_c=proposal.phi_c,
+                declared_effect=proposal.declared_effect,
             )
             if not rust_decision.approved:
                 return self._finalize(

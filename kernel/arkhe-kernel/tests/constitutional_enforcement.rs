@@ -34,7 +34,8 @@ use arkhe_kernel::{
     },
     capability_for_intent,
     constitutional::{
-        default_constitutional_enforcer, ConfinementVerifier, DEFAULT_MAX_EPOCH_WINDOW,
+        default_constitutional_enforcer, ConfinementVerifier, CONSTITUTION_EFFECT_SIGNAL_PREFIX,
+        DEFAULT_MAX_EPOCH_WINDOW, PHI_C_SIGNAL_PREFIX,
     },
     kill_switch_model::EStopState,
     wasm_verifier::PINNED_WASM_SHA256,
@@ -278,6 +279,21 @@ fn sign_attestation(
         compute_receipt_digest: None,
     };
     SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
+}
+
+fn nominal_constitutional_signals() -> Vec<ContextEntry> {
+    vec![
+        ContextEntry {
+            kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.75")),
+            hash: Digest32::blake3(b"TEST:CONST:PHIC", b"0.75"),
+        },
+        ContextEntry {
+            kind: ContextKind::Named(format!(
+                "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+            )),
+            hash: Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
+        },
+    ]
 }
 
 fn admitted_fixture(
@@ -566,8 +582,12 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
         WorkIntentType::ReleaseSoftware,
         WorkIntentType::AgentRegistration,
     ] {
-        let (intent, worker, pol, evidence, _, _, metrics) =
-            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let (intent, worker, pol, evidence, _, _, metrics) = admitted_fixture(
+            intent_type.clone(),
+            100,
+            nominal_constitutional_signals(),
+            false,
+        );
         let gate = gate_for(&intent, &pol, false);
         let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
         assert!(
@@ -668,10 +688,11 @@ async fn every_single_one_of_18_invariants_blocks_when_violated_and_defaults_fai
     ];
 
     for (invariant, intent_type, flag) in e2e_context_cases {
-        let extra = vec![ContextEntry {
+        let mut extra = vec![ContextEntry {
             kind: ContextKind::Named(format!("{CONSTITUTIONAL_SIGNAL_PREFIX}{flag}")),
             hash: Digest32::blake3(b"TEST:CONST:FLAG", flag.as_bytes()),
         }];
+        extra.extend(nominal_constitutional_signals());
         let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(intent_type.clone(), 100, extra, false);
         let gate = gate_for(&intent, &pol, false);
@@ -880,8 +901,12 @@ async fn unattested_protected_paths_and_inconclusive_verifiers_fail_closed() {
 
 #[tokio::test]
 async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_default() {
-    let (intent, worker, pol, evidence, route, human, metrics) =
-        admitted_fixture(WorkIntentType::Publish, 100, vec![], true);
+    let (intent, worker, pol, evidence, route, human, metrics) = admitted_fixture(
+        WorkIntentType::Publish,
+        100,
+        nominal_constitutional_signals(),
+        true,
+    );
     // Use the default enforcer directly (no manual ConfinementVerifier override).
     let gate = gate_for(&intent, &pol, true);
     let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 200);
@@ -995,8 +1020,12 @@ async fn default_constitutional_enforcer_blocks_replay_and_stale_epoch_by_defaul
 
 #[test]
 fn receipt_from_decision_requires_live_pass_outcomes_and_rejects_unevaluated_invariants() {
-    let (intent, worker, pol, _, _, _, _) =
-        admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
+    let (intent, worker, pol, _, _, _, _) = admitted_fixture(
+        WorkIntentType::Publish,
+        100,
+        nominal_constitutional_signals(),
+        false,
+    );
     let gate = gate_for(&intent, &pol, false);
     let allow = AuthorizationDecision::Allow {
         authorization_ref: Digest32::blake3(b"TEST:RECEIPT", b"auth-1"),
@@ -1178,8 +1207,12 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
 
     // 3. GovernanceRelease (ReleaseSoftware): missing INV-ARKHE-14 evidence rejects with INV-ARKHE-14.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
-            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
+        let (intent, worker, pol, evidence, _, _, _) = admitted_fixture(
+            WorkIntentType::ReleaseSoftware,
+            100,
+            nominal_constitutional_signals(),
+            false,
+        );
         let gate = gate_for(&intent, &pol, false);
         let telemetry = signed_telemetry_for(&intent, true, 100);
         let err = gate
@@ -1198,8 +1231,12 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
 
     // 4. GovernanceRelease with valid INV-ARKHE-14 but missing INV-ARKHE-15 rejects with INV-ARKHE-15.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
-            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
+        let (intent, worker, pol, evidence, _, _, _) = admitted_fixture(
+            WorkIntentType::ReleaseSoftware,
+            100,
+            nominal_constitutional_signals(),
+            false,
+        );
         let gate = gate_for(&intent, &pol, false);
         let telemetry = signed_telemetry_for(&intent, true, 100);
         let mut dom = valid_domain_evidence_all();
@@ -1226,8 +1263,12 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
 
     // 5. AutonomousExpansion (AgentRegistration): valid INV-ARKHE-14/15 but missing INV-ARKHE-18 rejects with INV-ARKHE-18.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
-            admitted_fixture(WorkIntentType::AgentRegistration, 100, vec![], false);
+        let (intent, worker, pol, evidence, _, _, _) = admitted_fixture(
+            WorkIntentType::AgentRegistration,
+            100,
+            nominal_constitutional_signals(),
+            false,
+        );
         let gate = gate_for(&intent, &pol, false);
         let telemetry = signed_telemetry_for(&intent, true, 100);
         let mut dom = valid_domain_evidence_all();
@@ -1260,8 +1301,12 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         WorkIntentType::ReleaseSoftware,
         WorkIntentType::AgentRegistration,
     ] {
-        let (intent, worker, pol, evidence, _, _, _) =
-            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let (intent, worker, pol, evidence, _, _, _) = admitted_fixture(
+            intent_type.clone(),
+            100,
+            nominal_constitutional_signals(),
+            false,
+        );
         let gate = gate_for(&intent, &pol, false);
         let telemetry = signed_telemetry_for(&intent, true, 100);
         let signed_dom = signed_domain_evidence_for(&intent, valid_domain_evidence_all(), 100);
@@ -1331,8 +1376,12 @@ async fn containment_gate_rejects_unsigned_or_forged_domain_evidence_and_preserv
 
     // 2. Pacote assinado com chave não fixada deve ser rejeitado fail-closed.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
-            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
+        let (intent, worker, pol, evidence, _, _, _) = admitted_fixture(
+            WorkIntentType::ReleaseSoftware,
+            100,
+            nominal_constitutional_signals(),
+            false,
+        );
         let gate = gate_for(&intent, &pol, false);
         let telemetry = signed_telemetry_for(&intent, true, 100);
         let untrusted_key = SigningKey::from_bytes(&[0x99; 32]);
@@ -1367,8 +1416,12 @@ async fn containment_gate_rejects_unsigned_or_forged_domain_evidence_and_preserv
         WorkIntentType::ReleaseSoftware,
         WorkIntentType::ApproveExpense,
     ] {
+        let extra = match intent_type {
+            WorkIntentType::ReleaseSoftware => nominal_constitutional_signals(),
+            _ => vec![],
+        };
         let (intent, worker, pol, evidence, _, _, _) =
-            admitted_fixture(intent_type.clone(), 100, vec![], false);
+            admitted_fixture(intent_type.clone(), 100, extra, false);
         let gate = gate_for(&intent, &pol, false);
         let telemetry_missing_formal = signed_telemetry_for(&intent, false, 100);
         let signed_dom = signed_domain_evidence_for(&intent, valid_domain_evidence_all(), 100);
@@ -1672,6 +1725,79 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             matches!(decision, AuthorizationDecision::Allow { .. }),
             "transição nominal dentro da banda Gap-1 e CONSTITUTION-v1.json deve ser autorizada, obtido: {decision:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn test_inv_arkhe_17_missing_signals_blocks_fail_closed() {
+    use arkhe_kernel::constitutional::GovernanceGateVerifier;
+
+    let verifier = GovernanceGateVerifier;
+    let enforcer = default_constitutional_enforcer();
+
+    let only_phi_c = vec![ContextEntry {
+        kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.75")),
+        hash: Digest32::blake3(b"TEST:CONST:PHIC", b"0.75"),
+    }];
+    let only_effect = vec![ContextEntry {
+        kind: ContextKind::Named(format!(
+            "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+        )),
+        hash: Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
+    }];
+
+    for (label, extra) in [
+        ("ausencia_total_de_sinais", vec![]),
+        ("somente_phi_c_sem_efeito", only_phi_c),
+        ("somente_efeito_sem_phi_c", only_effect),
+    ] {
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, extra, false);
+        let ctx = ConstitutionalContext {
+            operation_class: OperationClass::from_intent_type(&intent.intent_type),
+            intent: &intent,
+            worker_record: Some(&worker),
+            policy_id: pol.policy_id.as_str(),
+            policy_digest: pol.policy_digest,
+            evidence_admitted: true,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(150),
+            signals: verified_signals(),
+        };
+
+        // Verificador direto deve retornar Inconclusive (nunca Pass).
+        assert_eq!(
+            verifier.verify_invariant(ArkheInvariant::InvArkhe17, &ctx),
+            VerificationOutcome::Inconclusive,
+            "caso {label}: ausência de sinal constitucional em INV-ARKHE-17 deve retornar Inconclusive"
+        );
+
+        // Enforcer constitucional (via enforcement.rs) deve bloquear fail-closed.
+        let verdict = enforcer.evaluate(&ctx);
+        assert!(
+            !verdict.is_allowed(),
+            "caso {label}: enforcer deve bloquear fail-closed quando sinais de INV-ARKHE-17 estiverem ausentes"
+        );
+
+        // ContainmentGate ponta a ponta também deve rejeitar citando INV-ARKHE-17.
+        let gate = gate_for(&intent, &pol, false);
+        let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
+        match gate
+            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
+            .await
+        {
+            AuthorizationDecision::Reject { reason } => {
+                assert!(
+                    reason.contains("INV-ARKHE-17"),
+                    "caso {label}: esperava bloqueio INV-ARKHE-17, obtido: {reason}"
+                );
+            }
+            AuthorizationDecision::Allow { .. } => {
+                panic!("caso {label}: ausência de sinal constitucional não pode ser autorizada");
+            }
+        }
     }
 }
 
