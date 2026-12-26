@@ -63,6 +63,42 @@ SLA_ALERT_CONFLICT_GT_24H: str = "CONFLICT_GT_24H"
 SLA_ALERT_STALE_REVIEW_REQUIRED: str = "STALE_REVIEW_REQUIRED"
 SLA_ALERT_CONFLICT_RATIO_EXCEEDED: str = "CONFLICT_RATIO_EXCEEDED"
 
+# Contratos de chaves fechadas para parsing estrito F0.1 de snapshots offline
+SNAPSHOT_ROOT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"prs", "repos", "merged_prs", "recent_merged_prs"}
+)
+SNAPSHOT_PR_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "repo",
+        "number",
+        "state",
+        "title",
+        "html_url",
+        "url",
+        "author",
+        "user",
+        "created_at",
+        "updated_at",
+        "merged",
+        "merged_at",
+        "mergeable",
+        "mergeable_state",
+        "labels",
+        "jobs",
+        "check_runs",
+        "ci_jobs",
+        "files",
+        "changed_file_paths",
+        "changed_files",
+        "head_ref",
+        "branch",
+        "head",
+    }
+)
+SNAPSHOT_JOB_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"id", "name", "status", "conclusion", "started_at", "completed_at", "steps"}
+)
+
 # Os 7 repositórios do ecossistema Arkhe
 DEFAULT_REPOS: tuple[str, ...] = (
     "rafael-arkhe/arkhe",

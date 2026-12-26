@@ -1081,3 +1081,82 @@ def test_default_repos_includes_connected_qvac_repository() -> None:
         and auditor.BOTTLENECK_CONFLICTING in entry.bottlenecks
         for entry in report.ranked_bottlenecks
     )
+
+
+def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
+    """Consumidor CLI garante rejeição fail-closed F0.1 para duplicatas, NFC, NaN/Inf e chaves desconhecidas."""
+    assert "prs" in auditor.SNAPSHOT_ROOT_ALLOWED_KEYS
+    assert "repo" in auditor.SNAPSHOT_PR_ALLOWED_KEYS
+    assert "steps" in auditor.SNAPSHOT_JOB_ALLOWED_KEYS
+
+    malformed_cases: list[tuple[str, str]] = [
+        (
+            "duplicate_key",
+            '{"prs": [], "prs": []}',
+        ),
+        (
+            "nfc_collision",
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, "created_at": "2026-12-20T00:00:00Z", "caf\\u00e9": 1, "cafe\\u0301": 2}]}',
+        ),
+        (
+            "nan_constant",
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": NaN, "created_at": "2026-12-20T00:00:00Z"}]}',
+        ),
+        (
+            "infinity_constant",
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": Infinity, "created_at": "2026-12-20T00:00:00Z"}]}',
+        ),
+        (
+            "unknown_root_key",
+            '{"prs": [], "unexpected_root": true}',
+        ),
+        (
+            "unknown_pr_key",
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, "created_at": "2026-12-20T00:00:00Z", "unexpected_field": 123}]}',
+        ),
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        for case_name, raw_json in malformed_cases:
+            snapshot_path = tmp / f"{case_name}.json"
+            output_json = tmp / f"{case_name}_out.json"
+            snapshot_path.write_text(raw_json, encoding="utf-8")
+
+            result = _run_cli(
+                "--input-json",
+                str(snapshot_path),
+                "--now",
+                SNAPSHOT_NOW,
+                "--output-json",
+                str(output_json),
+            )
+            assert result.returncode != 0, (
+                f"CLI deveria rejeitar caso '{case_name}', mas retornou 0: stdout={result.stdout}"
+            )
+            assert "ERRO:" in result.stderr, (
+                f"CLI deve emitir 'ERRO:' em stderr para caso '{case_name}': {result.stderr}"
+            )
+            assert not output_json.exists(), (
+                f"CLI não deve gravar saída para caso inválido '{case_name}'"
+            )
+
+    # allow_nan=False na serialização JSON do relatório
+    bad_report = auditor.PrQueueReport(
+        generated_at=SNAPSHOT_NOW,
+        repos=auditor.DEFAULT_REPOS,
+        total_open_prs=0,
+        total_conflicting_prs=0,
+        total_stale_gt_48h_prs=0,
+        total_stale_gt_7d_prs=0,
+        total_ci_infra_blocked_prs=0,
+        conflict_ratio=float("nan"),
+        conflict_ratio_alert=False,
+        conflict_ratio_below_target=True,
+    )
+    try:
+        auditor._dumps_strict_json(bad_report.to_dict())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Serialização JSON deve rejeitar NaN com allow_nan=False")
