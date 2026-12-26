@@ -109,6 +109,8 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
             model_hash_before=compute_weights_hash(self.w_parent),
             target_scope="lifelong_projector.encoder",
             evaluation_receipt=receipt,
+            phi_c=0.75,
+            declared_effect="run_tests",
         )
         decision = gate.evaluate_proposal(proposal)
         self.assertTrue(decision.approved)
@@ -289,6 +291,8 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
             model_hash_before=compute_weights_hash(self.w_parent),
             target_scope="lifelong_projector.encoder",
             evaluation_receipt=new_receipt,
+            phi_c=0.75,
+            declared_effect="run_tests",
         )
         decision = gate.evaluate_proposal(new_prop)
         self.assertTrue(decision.approved)

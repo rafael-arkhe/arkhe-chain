@@ -745,6 +745,8 @@ fn payment_fixture_with_options(
             hash: w.digest(),
         },
     ];
+    i.context
+        .extend(agi_test_gate::nominal_constitutional_signals());
     let s = Store {
         worker: w.clone(),
         proof: Some(ProofCarryingOutput::PaymentMandate(Box::new(proof))),
@@ -1097,6 +1099,8 @@ async fn ap2_native_sd_jwt_rejects_tampered_disclosures_expired_mandates_and_con
             hash: w.digest(),
         },
     ];
+    i.context
+        .extend(agi_test_gate::nominal_constitutional_signals());
     s.worker = w.clone();
     assert!(!allowed(&i, &w, &p, &s).await);
 
