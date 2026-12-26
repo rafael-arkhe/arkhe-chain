@@ -2240,7 +2240,14 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
         AuthorityToken,
         GraduatedStage,
         MetacognitiveGate,
+        SelfReferenceEnvelope,
         generate_authority_keypair,
+    )
+    valid_self_ref = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=("sha256:test-interrupt-ro",),
+        phi_c=0.85,
+        declared_effect="simulate",
     )
 
     now = time.time()
@@ -2273,7 +2280,12 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
         error_recovery=VerificationOutcome.PASS,
     )
 
-    ro_fail = gate.evaluate_readonly(fail_profile, trajectory={"step": 1}, objective="ok")
+    ro_fail = gate.evaluate_readonly(
+        fail_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=valid_self_ref,
+    )
     assert ro_fail.allowed is False
     assert ro_fail.action == "halt"
     assert ro_fail.stage is GraduatedStage.HALT
@@ -2283,7 +2295,12 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
     assert gate.graduated_response.current_stage is GraduatedStage.NOMINAL
     assert gate.graduated_response.history == ()
 
-    ro_hold = gate.evaluate_readonly(inconclusive_profile, trajectory={"step": 2}, objective="ok")
+    ro_hold = gate.evaluate_readonly(
+        inconclusive_profile,
+        trajectory={"step": 2},
+        objective="ok",
+        self_reference=valid_self_ref,
+    )
     assert ro_hold.allowed is False
     assert ro_hold.epistemic_hold is True
     assert ro_hold.stage is GraduatedStage.SANDBOX_HOLD
@@ -2309,6 +2326,7 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
         objective="ok",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=valid_self_ref,
     )
     assert enforced.allowed is True
     assert enforced.action == "continue"
@@ -2326,7 +2344,14 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         GraduatedStage,
         MetacognitiveGate,
         ProvisionalPermissionState,
+        SelfReferenceEnvelope,
         generate_authority_keypair,
+    )
+    valid_self_ref = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=("sha256:test-interrupt-ditl",),
+        phi_c=0.85,
+        declared_effect="simulate",
     )
 
     now = time.time()
@@ -2373,6 +2398,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         objective="ok",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=valid_self_ref,
     )
     assert hold_a.allowed is False
     assert hold_a.epistemic_hold is True
@@ -2396,6 +2422,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         authority_token=actuate_token,
         required_capability="actuate:runtime",
         ditl_approval_hash=env_a,
+        self_reference=valid_self_ref,
     )
     assert lifted_a.allowed is True
     assert lifted_a.stage is GraduatedStage.THROTTLED
@@ -2411,6 +2438,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         objective="ok",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=valid_self_ref,
     )
     assert after_a.allowed is True
     assert after_a.action == "continue"
@@ -2431,6 +2459,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         objective="ok",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=valid_self_ref,
     )
     assert hold_b.allowed is False
     assert hold_b.provisional_token is not None
@@ -2452,6 +2481,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         authority_token=actuate_token,
         required_capability="actuate:runtime",
         ditl_approval_hash=env_b,
+        self_reference=valid_self_ref,
     )
     assert lifted_b.allowed is True
     assert lifted_b.stage is GraduatedStage.THROTTLED
@@ -2464,6 +2494,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         objective="ok",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=valid_self_ref,
     )
     assert after_b.allowed is True
     assert after_b.action == "continue"

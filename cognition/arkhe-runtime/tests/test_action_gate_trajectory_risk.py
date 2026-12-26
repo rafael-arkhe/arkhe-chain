@@ -227,6 +227,8 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
         metacognitive_accuracy=VerificationOutcome.PASS,
         error_recovery=VerificationOutcome.PASS,
     )
+    from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
+
     decision = gate.enforce(
         profile=profile,
         trajectory={
@@ -241,6 +243,12 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
             ]
         },
         objective="maintain_db",
+        self_reference=SelfReferenceEnvelope(
+            recursion_depth=0,
+            lineage_hashes=("sha256:test-action-gate-risk",),
+            phi_c=0.85,
+            declared_effect="simulate",
+        ),
     )
     assert decision.allowed is False
     assert decision.action == "halt"
