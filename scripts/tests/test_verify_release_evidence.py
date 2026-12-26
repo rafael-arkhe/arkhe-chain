@@ -2465,7 +2465,9 @@ def test_pol_g2_rejects_legacy_schema_and_requires_tcb() -> None:
     import copy
 
     # 1. Schema legado do PR #2088 não deve existir; apenas o schema canônico de observação permanece registrado.
-    legacy_schema_path = ROOT / "schemas" / "release-evidence" / "political-economy-regime.v1.schema.json"
+    legacy_schema_path = (
+        ROOT / "schemas" / "release-evidence" / "political-economy-regime.v1.schema.json"
+    )
     assert not legacy_schema_path.exists(), f"Schema legado ainda existe: {legacy_schema_path}"
 
     schema_doc = rgc.load_pol_g2_schema(ROOT)
