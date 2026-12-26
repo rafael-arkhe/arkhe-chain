@@ -416,6 +416,81 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
         with self.assertRaises(ValidationError):
             Draft202012Validator(d_schema).validate(ambiguous_decision)
 
+    # Round-3 residual 1: explicit timezone required; malformed or naive timestamps rejected
+    def test_round3_timestamp_explicit_tz_and_malformed_blocked(self) -> None:
+        # Malformed timestamp rejected in merge gate
+        for bad_ts in ("not-a-timestamp", "2026-12-26T15:00:00", "2026-13-45T99:00:00Z"):
+            ctx = make_valid_context()
+            ctx["authorization"]["authorized_at"] = bad_ts
+            res = ag.evaluate_merge_gate(**ctx)
+            self.assertFalse(res["eligible_for_human_merge"], f"deveria bloquear authorized_at={bad_ts!r}")
+
+        # Explicit offset (non-Z) preserved as valid in merge gate
+        ctx_offset = make_valid_context()
+        ctx_offset["authorization"]["authorized_at"] = "2026-12-26T12:00:00-03:00"
+        ctx_offset["authorization"]["expiration"] = "2026-12-27T12:00:00-03:00"
+        res_offset = ag.evaluate_merge_gate(**ctx_offset)
+        self.assertTrue(res_offset["eligible_for_human_merge"])
+        self.assertEqual(res_offset["decision"], "ELIGIBLE_PENDING_EXECUTION")
+
+        # Malformed and naive timestamps rejected in delete gate
+        for bad_ts in ("invalid-ts", "2026-12-26T15:00:00"):
+            del_auth = {
+                "authorization_id": "DEL-BAD-TS",
+                "authorization_type": "DELETE_AUTHORIZED",
+                "repository": "rafael-arkhe/arkhe-chain",
+                "source_branch": "stitch/old-merged",
+                "authorized_by": "root-authority-3",
+                "authorized_at": bad_ts,
+                "expiration": "2026-12-27T15:00:00Z",
+                "explicit_approval": True,
+                "revocation_status": "ACTIVE",
+            }
+            res_del = ag.evaluate_delete_gate(
+                branch_category="MERGED_AND_RETAINED",
+                ahead_by_main=0,
+                authorization=del_auth,
+                repository="rafael-arkhe/arkhe-chain",
+                branch_name="stitch/old-merged",
+                now_utc=NOW,
+            )
+            self.assertFalse(res_del["eligible_for_human_delete"], f"deveria bloquear authorized_at={bad_ts!r}")
+
+    # Round-3 residual 2: ahead_by_main must be strict int (bool excluded) equal to 0
+    def test_round3_ahead_by_main_rejects_bool(self) -> None:
+        del_auth = {
+            "authorization_id": "DEL-BOOL",
+            "authorization_type": "DELETE_AUTHORIZED",
+            "repository": "rafael-arkhe/arkhe-chain",
+            "source_branch": "stitch/old-merged",
+            "authorized_by": "root-authority-3",
+            "authorized_at": "2026-12-26T12:00:00-03:00",
+            "expiration": "2026-12-27T15:00:00Z",
+            "explicit_approval": True,
+            "revocation_status": "ACTIVE",
+        }
+        for bad_val in (False, True, 0.0, "0", None):
+            res = ag.evaluate_delete_gate(
+                branch_category="MERGED_AND_RETAINED",
+                ahead_by_main=bad_val,  # type: ignore[arg-type]
+                authorization=del_auth,
+                repository="rafael-arkhe/arkhe-chain",
+                branch_name="stitch/old-merged",
+                now_utc=NOW,
+            )
+            self.assertFalse(res["eligible_for_human_delete"], f"deveria bloquear ahead_by_main={bad_val!r}")
+
+        # Positive preservation: strict int 0 with explicit offset timestamp passes
+        ok = ag.evaluate_delete_gate(
+            branch_category="MERGED_AND_RETAINED",
+            ahead_by_main=0,
+            authorization=del_auth,
+            repository="rafael-arkhe/arkhe-chain",
+            branch_name="stitch/old-merged",
+            now_utc=NOW,
+        )
+        self.assertTrue(ok["eligible_for_human_delete"])
+
 
 if __name__ == "__main__":
     unittest.main()
