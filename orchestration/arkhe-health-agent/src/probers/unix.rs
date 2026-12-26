@@ -1,6 +1,6 @@
 use crate::{
     config::ProbeScope,
-    probers::{ProbeOutcome, Prober},
+    probers::{ProbeOutcome, Prober, MAX_UNIX_PROBE_RESPONSE_BYTES},
 };
 use async_trait::async_trait;
 use std::time::Duration;
@@ -56,7 +56,7 @@ impl Prober for UnixProber {
         #[cfg(unix)]
         {
             use tokio::{
-                io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+                io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
                 net::UnixStream,
             };
 
@@ -82,9 +82,10 @@ impl Prober for UnixProber {
                     ));
                 }
                 let _ = stream.flush().await;
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
+                let limited = stream.take((MAX_UNIX_PROBE_RESPONSE_BYTES + 1) as u64);
+                let mut reader = BufReader::new(limited);
+                let mut buf = Vec::new();
+                match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => {
                         return ProbeOutcome::fail(format!(
                             "socket Unix {} encerrou sem resposta",
@@ -92,6 +93,21 @@ impl Prober for UnixProber {
                         ));
                     }
                     Ok(_) => {
+                        if buf.len() > MAX_UNIX_PROBE_RESPONSE_BYTES {
+                            return ProbeOutcome::fail(format!(
+                                "resposta do socket Unix {} excedeu limite de {MAX_UNIX_PROBE_RESPONSE_BYTES} bytes",
+                                self.path
+                            ));
+                        }
+                        let line = match String::from_utf8(buf) {
+                            Ok(text) => text,
+                            Err(err) => {
+                                return ProbeOutcome::fail(format!(
+                                    "resposta do socket Unix {} contem UTF-8 invalido: {err}",
+                                    self.path
+                                ));
+                            }
+                        };
                         if let Some(needle) = &self.expected_response_contains {
                             if !line.contains(needle) {
                                 return ProbeOutcome::fail(format!(
