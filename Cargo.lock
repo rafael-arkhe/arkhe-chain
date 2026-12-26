@@ -2030,6 +2030,7 @@ dependencies = [
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-health",
+ "arkhe-inference-router",
  "arkhe-kernel",
  "arkhe-l10n",
  "arkhe-learning",

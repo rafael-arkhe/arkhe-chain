@@ -1006,7 +1006,17 @@ def test_pretraining_manifest_rejects_unpinned_model_pin_and_verifies_shards_on_
     repo_root = Path(__file__).resolve().parents[3]
     v1_suite = repo_root / "cognition" / "benchmarks" / "v1" / "suite.jsonl"
     v2_suite = repo_root / "cognition" / "benchmarks" / "v2" / "suite.jsonl"
-    unpinned_pin_file = repo_root / "models" / "pins" / "unpinned.toml"
+    assert not (repo_root / "models" / "pins" / "unpinned.toml").exists()
+    assert (repo_root / "models" / "pins" / "verified-baseline.toml").is_file()
+    unpinned_pin_file = tmp_path / "unpinned.toml"
+    unpinned_pin_file.write_text(
+        'id = "unpinned"\n'
+        'snapshot = ""\n'
+        "weights_in_git = false\n"
+        "may_sign = false\n"
+        "authority = false\n",
+        encoding="utf-8",
+    )
     assert v1_suite.is_file()
     assert v2_suite.is_file()
     assert unpinned_pin_file.is_file()
@@ -1740,7 +1750,17 @@ def test_pretraining_shard_verifier_single_item_formula_and_pin_parity(tmp_path:
     repo_root = Path(__file__).resolve().parents[3]
     v1_suite = repo_root / "cognition" / "benchmarks" / "v1" / "suite.jsonl"
     v2_suite = repo_root / "cognition" / "benchmarks" / "v2" / "suite.jsonl"
-    unpinned_pin_file = repo_root / "models" / "pins" / "unpinned.toml"
+    assert not (repo_root / "models" / "pins" / "unpinned.toml").exists()
+    assert (repo_root / "models" / "pins" / "verified-baseline.toml").is_file()
+    unpinned_pin_file = tmp_path / "unpinned.toml"
+    unpinned_pin_file.write_text(
+        'id = "unpinned"\n'
+        'snapshot = ""\n'
+        "weights_in_git = false\n"
+        "may_sign = false\n"
+        "authority = false\n",
+        encoding="utf-8",
+    )
     assert v1_suite.is_file()
     assert v2_suite.is_file()
     assert unpinned_pin_file.is_file()

@@ -13,7 +13,7 @@ import inspect
 import math
 import sqlite3
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -100,6 +100,18 @@ from arkhe_runtime.metacognition.rollback import (
     CrossRunCheckpointStore as CrossRunCheckpointStore,
 )
 from arkhe_runtime.metalearning import GateRejectionFeedback, MetaController
+from arkhe_runtime.model_artifact_manifest import (
+    REASON_MODEL_AUTHORITY_VIOLATION,
+    REASON_MODEL_DIGEST_MISMATCH,
+    REASON_MODEL_REVOKED_IN_REGISTRY,
+    REASON_UNPINNED_MODEL_REJECTED,
+    ModelArtifactManifest,
+    ModelArtifactManifestError,
+    ModelInferenceProposal,
+    ModelRegistryLifecycleAdapter,
+    ModelRegistryLifecycleError,
+    ProposalOnlyModelClient,
+)
 from arkhe_runtime.operational_governance import (
     ASM_ACTION_SCOPE,
     ActionGateDecision,
@@ -537,6 +549,11 @@ class AgenticCognitiveCycle:
         memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
         asm_controller: AutonomousStateController | None = None,
         belief_state_store: BeliefStateStore | None = None,
+        model_client: ProposalOnlyModelClient | None = None,
+        model_manifest: ModelArtifactManifest | None = None,
+        model_registry: ModelRegistryLifecycleAdapter | None = None,
+        revoked_model_ids: Iterable[str] = (),
+        require_pinned_model: bool = False,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -603,6 +620,13 @@ class AgenticCognitiveCycle:
         self.asm_controller: AutonomousStateController = (
             asm_controller if asm_controller is not None else AutonomousStateManager()
         )
+        self.model_client: ProposalOnlyModelClient | None = model_client
+        self.model_manifest: ModelArtifactManifest | None = model_manifest
+        self.model_registry: ModelRegistryLifecycleAdapter | None = model_registry
+        self.revoked_model_ids: frozenset[str] = frozenset(
+            mid.strip() for mid in revoked_model_ids if isinstance(mid, str) and mid.strip()
+        )
+        self.require_pinned_model: bool = bool(require_pinned_model)
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
@@ -1805,6 +1829,78 @@ class AgenticCognitiveCycle:
         self._sync_checkpoint_seq_from_store()
         return handle
 
+    def _invoke_pinned_model_client(
+        self,
+        *,
+        anchor: str,
+        goal: str,
+        telemetry: Mapping[str, Any],
+    ) -> ModelInferenceProposal | None:
+        """Invoca o cliente M3 somente-proposta validado contra `ModelArtifactManifest` e `ModelRegistry`.
+
+        Executa em modo fail-closed ANTES de qualquer avaliação de ética, L4 ou `ActionGate` (M4):
+        rejeita `unpinned`, alias mutável, digest divergente, modelo revogado ou qualquer tentativa
+        do substrato M3 de violar `holds_keys=False`, `writes_evidence=False`, `releases_effect=False`.
+        """
+        if self.model_client is None:
+            if self.require_pinned_model:
+                raise ModelArtifactManifestError(
+                    "Cliente de modelo M3 pinado obrigatório ausente em AgenticCognitiveCycle "
+                    "(fallback implícito sem modelo proibido).",
+                    reason=REASON_UNPINNED_MODEL_REJECTED,
+                )
+            return None
+
+        client = self.model_client
+        for flag in ("holds_keys", "writes_evidence", "releases_effect"):
+            if getattr(client, flag, True) is not False:
+                raise ModelArtifactManifestError(
+                    f"Cliente M3 violou barreira de não-autoridade: {flag} deve ser False.",
+                    reason=REASON_MODEL_AUTHORITY_VIOLATION,
+                )
+
+        pin_spec = client.pin_spec
+        pin_spec.validate()
+
+        if pin_spec.pin_id in self.revoked_model_ids:
+            raise ModelArtifactManifestError(
+                f"Modelo '{pin_spec.pin_id}' revogado no ModelRegistry (INT-04 fail-closed).",
+                reason=REASON_MODEL_REVOKED_IN_REGISTRY,
+            )
+
+        if self.model_manifest is not None:
+            pin_spec.validate_against_manifest(self.model_manifest)
+
+        if self.model_registry is not None:
+            try:
+                resolved = self.model_registry.resolve(
+                    pin_spec.pin_id,
+                    expected_weights_sha256=pin_spec.weights_sha256,
+                )
+            except ModelRegistryLifecycleError as exc:
+                raise ModelArtifactManifestError(
+                    f"Modelo '{pin_spec.pin_id}' não resolvido ou revogado no ModelRegistry: {exc}",
+                    reason=REASON_MODEL_REVOKED_IN_REGISTRY,
+                ) from exc
+            if resolved.weights_sha256.lower() != pin_spec.weights_sha256.lower():
+                raise ModelArtifactManifestError(
+                    f"Digest resolvido no ModelRegistry ({resolved.weights_sha256}) diverge do pin "
+                    f"({pin_spec.weights_sha256}).",
+                    reason=REASON_MODEL_DIGEST_MISMATCH,
+                )
+
+        proposal = client.propose(
+            prompt=f"anchor={anchor};goal={goal}",
+            context={"anchor": anchor, "goal": goal, "telemetry_keys": sorted(telemetry.keys())},
+        )
+        if not isinstance(proposal, ModelInferenceProposal):
+            raise ModelArtifactManifestError(
+                "Cliente M3 deve retornar ModelInferenceProposal não-autoritativa.",
+                reason=REASON_MODEL_AUTHORITY_VIOLATION,
+            )
+        proposal.validate_non_authoritative(expected_pin=pin_spec)
+        return proposal
+
     def decide(
         self,
         telemetry: dict,
@@ -2137,6 +2233,12 @@ class AgenticCognitiveCycle:
         legal = LEGAL_ACTIONS.get(anchor, ())
         if action not in legal:
             action = legal[0] if legal else None
+        # INT-04 (M2 -> M3): valida pinagem verificável e barreira de não-autoridade ANTES de ética/L4/ActionGate.
+        model_proposal = self._invoke_pinned_model_client(
+            anchor=anchor,
+            goal=str(drive.get("goal", "")),
+            telemetry=telemetry,
+        )
         saturation = hierarchy["saturation_now"]
         ethics = self.ethics.evaluate(action or "", anchor, saturation)
         vetoed_first = ethics["verdict"] == "VETO"
@@ -2185,6 +2287,7 @@ class AgenticCognitiveCycle:
             "asm_report": asm_report,
             "asm_proposals": asm_report.proposals,
             "belief_state_snapshot": belief_state_snapshot,
+            "model_proposal": model_proposal,
         }
 
     def _build_halt_payload(

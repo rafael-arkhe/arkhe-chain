@@ -991,17 +991,28 @@ def run_ci_fixture_check(
                 invariant="F0-I03",
             )
 
-        # 3. Auto-verificação negativa B: models/pins/unpinned.toml deve ser rejeitado
+        # 3. Auto-verificação negativa B: pin unpinned deve ser rejeitado fail-closed
+        effective_unpinned_pin_path = unpinned_pin_path
+        if not effective_unpinned_pin_path.is_file():
+            effective_unpinned_pin_path = tmp_root / "synthetic-unpinned.toml"
+            effective_unpinned_pin_path.write_text(
+                'id = "unpinned"\n'
+                'snapshot = ""\n'
+                "weights_in_git = false\n"
+                "may_sign = false\n"
+                "authority = false\n",
+                encoding="utf-8",
+            )
         unpinned_report = verify_shards_on_disk(
             clean_contract,
             shard_map,
             eval_suites,
-            pin_path=unpinned_pin_path,
+            pin_path=effective_unpinned_pin_path,
             fail_closed=False,
         )
         if unpinned_report.passed or "unpinned_model_pin_rejected" not in unpinned_report.reasons:
             raise ExperimentContractError(
-                "Auto-verificação negativa não bloqueou models/pins/unpinned.toml.",
+                "Auto-verificação negativa não bloqueou pinagem unpinned.",
                 reason="ci_negative_unpinned_gate_failed",
                 invariant="F0-I03",
             )
