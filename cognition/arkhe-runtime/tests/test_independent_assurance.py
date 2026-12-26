@@ -480,7 +480,7 @@ def _make_full_f1_to_f5_fixture():
     )
 
     # F5: governança operacional com ação confirmada e zero RECONCILIATION_REQUIRED
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-f6-v1",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("bounded_operational_execution",),

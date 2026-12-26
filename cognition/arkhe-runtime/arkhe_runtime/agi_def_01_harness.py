@@ -2653,14 +2653,38 @@ def evaluate_agi_def_01_with_f1_to_f6(
             observatory.ingest_observation(obs, now=now)
         trend_estimate = observatory.estimate_trend()
 
-        # F5: governança operacional fail-closed com efeito confirmado.
-        root_policy = RootPolicy(
+        # F5: governança operacional fail-closed derivada do snapshot Camada 0 (SSOT).
+        from arkhe_runtime.operational_governance import (
+            GovernanceCeilings,
+            sign_governance_authority_snapshot,
+        )
+
+        camada0_snapshot = sign_governance_authority_snapshot(
             policy_id=f"root-policy-{valid_spec.experiment_id}",
+            version=1,
+            constitution_digest=f"blake3:{hashlib.sha256(b'arkhe:agi-def-01:constitution:v1').hexdigest()}",
+            mandate_digest=f"blake3:{hashlib.sha256(f'arkhe:agi-def-01:mandate:{valid_spec.experiment_id}'.encode()).hexdigest()}",
+            allowed_effects=("record_agi_def_01_evidence",),
+            reserved_decisions=("sign_constitution", "rotate_master_key"),
+            ceilings=GovernanceCeilings(
+                currency="BRL", per_action_minor=50_000, daily_minor=200_000
+            ),
+            kill_switch_epoch=0,
+            kill_switch_engaged=False,
+            issuer="p0-governance-authority",
+            key_id="camada0-agi-def-01-v1",
+            issued_at=now - 600,
+            expires_at=now + 7200,
+            signer_private_key_hex=authority_priv,
+        )
+        root_policy = RootPolicy.from_camada0_snapshot(
+            camada0_snapshot,
+            key_registry=internal_registry,
             policy_authority_id="p0-governance-authority",
             allowed_scopes=("bounded_operational_execution",),
             allowed_environments=("sandbox-qualified",),
-            allowed_actions=("record_agi_def_01_evidence",),
             max_token_ttl_s=3600,
+            now=now,
         )
         envelope = OperationalEnvelope(
             envelope_id=f"env-{valid_spec.experiment_id}",
