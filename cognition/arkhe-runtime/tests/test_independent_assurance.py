@@ -8908,4 +8908,3 @@ def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> No
     assert verify_conflict_out["passed"] is False
     assert verify_conflict_out["global_agi_validated"] is False
     assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
-
