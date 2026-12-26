@@ -14,7 +14,6 @@ import math
 import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -61,8 +60,6 @@ from arkhe_runtime.embodiment import (
 )
 from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
-    AsmPolicyProtocol,
-    WorkingMemoryAsmEngine,
     keccak256_hex,
 )
 from arkhe_runtime.ethics import EthicsModule
@@ -472,82 +469,6 @@ def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
     }
 
 
-@dataclass
-class AutonomousStateSlot:
-    """Slot de working memory governado pelo AsmSlotStateManager (sem deleção destrutiva)."""
-
-    slot_id: str
-    content: str
-    weight: float = 1.0
-    retained: bool = True
-    compressed: bool = False
-    retired: bool = False
-    last_receipt_hash: str | None = None
-    last_proposal_digest_jcs: str | None = None
-    history: list[dict[str, Any]] = field(default_factory=list)
-
-
-class AsmSlotStateManager:
-    """Gerenciador de estado de working memory do ASM com mutação exclusivamente mediada por recibo."""
-
-    def __init__(self) -> None:
-        self._slots: dict[str, AutonomousStateSlot] = {}
-
-    def put_slot(self, slot_id: str, content: str, *, weight: float = 1.0) -> AutonomousStateSlot:
-        slot = AutonomousStateSlot(
-            slot_id=slot_id,
-            content=content,
-            weight=max(0.0, min(1.0, float(weight))),
-        )
-        self._slots[slot_id] = slot
-        return slot
-
-    def get_slot(self, slot_id: str) -> AutonomousStateSlot | None:
-        return self._slots.get(slot_id)
-
-    def apply_verified_transition(
-        self,
-        act: AsmSlotCandidateAct,
-        receipt: AsmActionReceipt,
-    ) -> AutonomousStateSlot:
-        """Aplica transição ASM somente após validar fail-closed o `AsmActionReceipt`."""
-        if not receipt.is_valid_allow_for(act):
-            raise PermissionError(
-                f"Transição ASM bloqueada (fail-closed): recibo inválido para {act.op} em {act.target_slot_id}."
-            )
-        slot = self._slots.get(act.target_slot_id)
-        if slot is None:
-            raise KeyError(f"Slot ASM inexistente: {act.target_slot_id!r}")
-
-        if act.op == "ASM_RETAIN":
-            slot.retained = True
-            slot.retired = False
-        elif act.op == "ASM_COMPRESS":
-            slot.compressed = True
-            if act.compressed_summary is not None:
-                slot.content = act.compressed_summary
-        elif act.op == "ASM_RETIRE":
-            # Aposentadoria não destrutiva: preserva slot e conteúdo histórico.
-            slot.retired = True
-            slot.retained = False
-        elif act.op == "ASM_RETRO_REWEIGHT":
-            delta = float(act.weight_delta) if act.weight_delta is not None else 0.0
-            slot.weight = max(0.0, min(1.0, slot.weight + delta))
-
-        slot.last_receipt_hash = receipt.receipt_hash
-        slot.last_proposal_digest_jcs = act.proposal_digest_jcs
-        slot.history.append(
-            {
-                "op": act.op,
-                "decision_id": receipt.decision_id,
-                "receipt_hash": receipt.receipt_hash,
-                "proposal_digest_jcs": act.proposal_digest_jcs,
-                "rationale_tau": act.rationale_tau,
-            }
-        )
-        return slot
-
-
 _ASM_DECISION_TO_TRANSITION_KIND: dict[AsmDecisionKind, AsmTransitionKind] = {
     AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
     AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
@@ -605,9 +526,7 @@ class AgenticCognitiveCycle:
         trusted_self_mod_pubkey_hex: str | None = None,
         kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
         memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
-        asm: AsmSlotStateManager | None = None,
-        asm_controller: AutonomousStateController | AsmPolicyProtocol | None = None,
-        working_memory_asm: AsmPolicyProtocol | None = None,
+        asm_controller: AutonomousStateController | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -666,21 +585,11 @@ class AgenticCognitiveCycle:
         self._asm_gate_step_seq: int = 0
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
-        self.asm: AsmSlotStateManager = asm if asm is not None else AsmSlotStateManager()
         self.asm_rejection_events: list[dict[str, Any]] = []
         self.asm_receipt_history: list[AsmActionReceipt] = []
-        if isinstance(asm_controller, AsmPolicyProtocol):
-            self.working_memory_asm: AsmPolicyProtocol = (
-                working_memory_asm if working_memory_asm is not None else asm_controller
-            )
-            self.asm_controller: AutonomousStateController = AutonomousStateManager()
-        else:
-            self.asm_controller = (
-                asm_controller if asm_controller is not None else AutonomousStateManager()
-            )
-            self.working_memory_asm = (
-                working_memory_asm if working_memory_asm is not None else WorkingMemoryAsmEngine()
-            )
+        self.asm_controller: AutonomousStateController = (
+            asm_controller if asm_controller is not None else AutonomousStateManager()
+        )
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
@@ -1081,6 +990,74 @@ class AgenticCognitiveCycle:
         if self.action_gate_client is None:
             return _reject("ACTION_GATE_UNAVAILABLE")
 
+        existing_slot = self.asm_controller.get_slot(act.target_slot_id)
+        if existing_slot is None and act.op != "ASM_RETAIN":
+            return _reject(f"ASM_SLOT_NOT_FOUND:{act.target_slot_id}")
+
+        if act.op == "ASM_RETAIN":
+            decision_kind = AsmDecisionKind.RETAIN
+            to_status = AsmStateStatus.ACTIVE
+            content_digest = (
+                existing_slot.content_digest
+                if existing_slot is not None
+                else keccak256_hex(f"slot:{act.target_slot_id}".encode())
+            )
+            uncertainty = existing_slot.uncertainty if existing_slot is not None else 0.1
+            relevance_score = existing_slot.relevance_score if existing_slot is not None else 1.0
+            retired_pointer = None
+        elif act.op == "ASM_COMPRESS":
+            assert existing_slot is not None
+            decision_kind = AsmDecisionKind.COMPRESS
+            to_status = AsmStateStatus.COMPRESSED
+            content_digest = (
+                keccak256_hex(act.compressed_summary.encode("utf-8"))
+                if act.compressed_summary is not None
+                else existing_slot.content_digest
+            )
+            uncertainty = existing_slot.uncertainty
+            relevance_score = existing_slot.relevance_score
+            retired_pointer = None
+        elif act.op == "ASM_RETIRE":
+            assert existing_slot is not None
+            decision_kind = AsmDecisionKind.RETIRE
+            to_status = AsmStateStatus.RETIRED
+            content_digest = existing_slot.content_digest
+            uncertainty = existing_slot.uncertainty
+            relevance_score = existing_slot.relevance_score
+            retired_pointer = f"asm://retired/gate/{act.target_slot_id}/{expected_digest[:16]}"
+        elif act.op == "ASM_RETRO_REWEIGHT":
+            assert existing_slot is not None
+            decision_kind = AsmDecisionKind.RETRO_REWEIGHT
+            to_status = existing_slot.status
+            content_digest = existing_slot.content_digest
+            uncertainty = existing_slot.uncertainty
+            delta = float(act.weight_delta) if act.weight_delta is not None else 0.0
+            relevance_score = max(0.0, min(1.0, existing_slot.relevance_score + delta))
+            retired_pointer = existing_slot.retired_pointer
+        else:
+            return _reject(f"ASM_UNSUPPORTED_OP:{act.op}")
+
+        base_refs = (
+            existing_slot.provenance_refs
+            if existing_slot is not None
+            else (f"slot:{act.target_slot_id}",)
+        )
+        proposal = AsmTransitionProposal(
+            proposal_id=f"asm-act-{self.step_index}-{act.op.lower()}-{act.target_slot_id}",
+            slot_id=act.target_slot_id,
+            decision=decision_kind,
+            from_status=None if existing_slot is None else existing_slot.status,
+            to_status=to_status,
+            content_digest=content_digest,
+            uncertainty=uncertainty,
+            relevance_score=relevance_score,
+            provenance_refs=(*base_refs, f"proposal_jcs:{expected_digest}"),
+            retired_pointer=retired_pointer,
+            tau_tag=act.rationale_tau,
+            reason=act.rationale_tau,
+        )
+        candidate_act = _asm_proposal_to_candidate_act(proposal, action_scope=act.action_scope)
+
         raw_result: ActionGateReceipt | ActionGateExecutionResult | None = None
         try:
             submit_fn = getattr(self.action_gate_client, "submit_asm_candidate_act", None)
@@ -1090,9 +1067,8 @@ class AgenticCognitiveCycle:
                 raw_receipt_hash = getattr(raw_result, "receipt_hash", None)
                 reason_code = str(getattr(raw_result, "reason_code", "ACTION_GATE_DENIED"))
             else:
-                gate_approved, gate_payload, _receipt_dict, raw_result, _grant = _dispatch_action_gate(
-                    self.action_gate_client,
-                    action=f"asm:{act.op}",
+                gate_outcome = self.propose_asm_state_transition(
+                    candidate_act,
                     goal="ASM_STATE_TRANSITION",
                     anchor=act.target_slot_id,
                     telemetry={
@@ -1101,13 +1077,20 @@ class AgenticCognitiveCycle:
                         "target_slot_id": act.target_slot_id,
                         "proposal_digest_jcs": expected_digest,
                         "rationale_tau": act.rationale_tau,
-                        "action_type": "TOOL_CALL",
                     },
                     step_index=self.step_index,
-                    strict_onchain_finality=self.strict_onchain_finality,
                 )
-                raw_receipt_hash = gate_payload.get("receipt_hash")
-                reason_code = str(gate_payload.get("reason_code", "ACTION_GATE_DENIED"))
+                gate_approved = bool(gate_outcome.get("approved", False))
+                receipt_dict = gate_outcome.get("receipt") or {}
+                raw_receipt_hash = (
+                    receipt_dict.get("receipt_hash") if isinstance(receipt_dict, Mapping) else None
+                )
+                gate_payload = gate_outcome.get("action_gate") or {}
+                reason_code = str(
+                    gate_payload.get("reason_code", "ACTION_GATE_DENIED")
+                    if isinstance(gate_payload, Mapping)
+                    else "ACTION_GATE_DENIED"
+                )
         except Exception as exc:
             return _reject(f"ACTION_GATE_ERROR:{type(exc).__name__}")
 
@@ -1129,7 +1112,20 @@ class AgenticCognitiveCycle:
             target_slot_id=act.target_slot_id,
             global_agi_validated=False,
         )
-        self.asm.apply_verified_transition(act, asm_receipt)
+        if not asm_receipt.is_valid_allow_for(act):
+            return _reject("ASM_RECEIPT_INVALID", raw_receipt=raw_result)
+
+        verified_gate_receipt = {
+            "approved": True,
+            "action_type": int(ActionType.STATE_TRANSITION),
+            "receipt_hash": str(raw_receipt_hash),
+            "asm_candidate_digest": candidate_act.digest(),
+        }
+        self.asm_controller.apply_approved_proposal(
+            proposal,
+            verified_gate_receipt,
+            expected_candidate_digest=candidate_act.digest(),
+        )
         self.asm_receipt_history.append(asm_receipt)
         return True, asm_receipt, raw_result
 
@@ -1877,14 +1873,6 @@ class AgenticCognitiveCycle:
             memory_isolation_decisions = self.enforce_retrieved_memories(retrieved_memories)
 
         anchor = cognitive_anchor(telemetry)
-        # ASM-G1..G3: gerenciamento autônomo de working memory em tempo real sem deleção destrutiva.
-        asm_working_memory = self.working_memory_asm.evaluate_cycle(
-            anchor=anchor,
-            telemetry=telemetry,
-            step_index=self.step_index,
-            retrieved_memories=retrieved_memories,
-            mutate=mutate,
-        )
         if task_embedding is None:
             source_obs = raw if raw is not None else telemetry
             task_embedding = self.projector.encode_state(source_obs, encoder=task_encoder)
@@ -2176,8 +2164,6 @@ class AgenticCognitiveCycle:
             "memory_isolation_decisions": memory_isolation_decisions,
             "tenant_switch_receipt": tenant_switch_receipt,
             "kv_retrieval_report": kv_retrieval_report,
-            "asm_working_memory": asm_working_memory,
-            "asm_candidate_acts": asm_working_memory.candidate_acts,
             "asm_report": asm_report,
             "asm_proposals": asm_report.proposals,
         }
