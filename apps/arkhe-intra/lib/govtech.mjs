@@ -149,7 +149,8 @@ export function govEventIntegrity(connection = db()) {
   return checkGovEventsIntegrity(connection);
 }
 export function govRead(user, id) {
-  fail(false, 501, 'govRead não implementado.');
+  init();
+  return read(user, id);
 }
 export function govState(user, { caseLimit = GOV_STATE_CASE_LIMIT, journalLimit = GOV_STATE_JOURNAL_LIMIT, beforeRowid = null } = {}) {
   const parsedCaseLimit = parsePositiveIntOption(caseLimit, 'caseLimit', GOV_STATE_CASE_LIMIT);

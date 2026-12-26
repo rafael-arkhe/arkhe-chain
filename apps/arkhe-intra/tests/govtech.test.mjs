@@ -11,6 +11,7 @@ process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-govtech-test-'
 const cwd=fileURLToPath(new URL('..',import.meta.url));
 execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
 const {handle}=await import('../lib/http.mjs');
+const {resetAuthProtection}=await import('../lib/auth-protection.mjs');
 const {accounts,publicUser}=await import('../lib/auth.mjs');
 const {db,transaction}=await import('../lib/store.mjs');
 const {govState,govRead,govCreate,govSettings,govChallenge,govAction,govEventIntegrity,GOV_STATE_EVENT_LIMIT,GOV_STATE_CASE_LIMIT,GOV_STATE_JOURNAL_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
@@ -668,6 +669,7 @@ test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases
 });
 
 test('GovTech: GET govtech/cases/:id retorna processo paginado com isolamento de autor e 404 fail-closed',async()=>{
+ resetAuthProtection();
  for(const role of ['owner','author','reviewer']){
   if(!cookies[role]){
    const login=await request('login',role,credentials.find(c=>c.email.startsWith(role+'@')));
