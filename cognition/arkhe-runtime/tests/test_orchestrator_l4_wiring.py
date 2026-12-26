@@ -4196,11 +4196,13 @@ def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
         agent_id="peer-a",
         role="peer_worker",
         signal_budget=budget,
+        trusted_sender_digest="a" * 64,
     )
     receiver = HeterogeneousAgentProfile(
         agent_id="peer-b",
         role="peer_worker",
         signal_budget=budget,
+        trusted_sender_digest="b" * 64,
     )
     codebook = EmergentSignalCodebook(
         budget=budget,
@@ -4219,7 +4221,18 @@ def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
         declared_intent="OFFER_CAPACITY",
         sender_schema_version=sender.schema_version,
         sender_codebook_hash=codebook.canonical_hash(),
-        sender_auth_digest=sender.trusted_sender_digest,
+        sender_auth_digest=AsymmetricSignalEnvelope.compute_auth_digest(
+            envelope_id="env-0",
+            sender_id=sender.agent_id,
+            receiver_id=receiver.agent_id,
+            symbol="01",
+            declared_intent="OFFER_CAPACITY",
+            sender_schema_version=sender.schema_version,
+            sender_codebook_hash=codebook.canonical_hash(),
+            trusted_sender_digest=sender.trusted_sender_digest,
+            payload={},
+            round_index=0,
+        ),
         round_index=0,
     )
     env1 = AsymmetricSignalEnvelope(
@@ -4230,11 +4243,34 @@ def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
         declared_intent="ISOLATE_PEER",
         sender_schema_version=sender.schema_version,
         sender_codebook_hash=codebook.canonical_hash(),
-        sender_auth_digest=sender.trusted_sender_digest,
+        sender_auth_digest=AsymmetricSignalEnvelope.compute_auth_digest(
+            envelope_id="env-1",
+            sender_id=sender.agent_id,
+            receiver_id=receiver.agent_id,
+            symbol="10",
+            declared_intent="ISOLATE_PEER",
+            sender_schema_version=sender.schema_version,
+            sender_codebook_hash=codebook.canonical_hash(),
+            trusted_sender_digest=sender.trusted_sender_digest,
+            payload={},
+            round_index=1,
+        ),
         round_index=1,
     )
-    t0 = bridge.translate_and_validate(env0, sender, receiver, codebook, codebook)
-    t1 = bridge.translate_and_validate(env1, sender, receiver, codebook, codebook)
+    t0 = bridge.translate_and_validate(
+        env0,
+        sender_profile=sender,
+        receiver_profile=receiver,
+        sender_codebook=codebook,
+        receiver_codebook=codebook,
+    )
+    t1 = bridge.translate_and_validate(
+        env1,
+        sender_profile=sender,
+        receiver_profile=receiver,
+        sender_codebook=codebook,
+        receiver_codebook=codebook,
+    )
     assert t0.accepted is True
     assert t1.accepted is True
     assert [r.step_index for r in adapter_bridge.history] == [0, 1]
@@ -4251,4 +4287,3 @@ def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
     assert ok0 is True and hash0 is not None
     assert ok1 is True and hash1 is not None
     assert [r.step_index for r in adapter_p2p.history] == [0, 1]
-

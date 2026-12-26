@@ -253,14 +253,14 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             goal="COMPETENCE",
             anchor="NOMINAL_ACTIVE",
             telemetry=NOMINAL,
-            step_index=1,
+            step_index=0,
         )
         r2 = client.execute_action(
             action="OPTIMIZE_CONGESTION",
             goal="COMPETENCE",
             anchor="NOMINAL_ACTIVE",
             telemetry=NOMINAL,
-            step_index=2,
+            step_index=1,
         )
         self.assertTrue(r1.approved and r2.approved)
         self.assertEqual(r2.parent_hash, r1.receipt_hash)
@@ -915,6 +915,24 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         )
         adapter = EvmActionGateAdapter(client, episodic_memory=memory)
 
+        step0 = adapter.execute_action(
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="COLLECT_METRICS",
+            telemetry=NOMINAL,
+            step_index=0,
+        )
+        self.assertTrue(step0.approved)
+        step1 = adapter.execute_action(
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="MAINTAIN_STEADY_STATE",
+            telemetry=NOMINAL,
+            step_index=1,
+            causal_parents=(step0.receipt_hash,) if step0.receipt_hash else (),
+        )
+        self.assertTrue(step1.approved)
+
         res = adapter.execute_action(
             goal="COMPETENCE",
             anchor_state="NOMINAL_ACTIVE",
@@ -1042,7 +1060,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             )
             seam_s6_addr = deployed.get("SeamS6AxiomaticCore")
             if seam_s6_addr:
-                proposal_hash = keccak256_hex(b"COMPETENCE:NOMINAL_ACTIVE:COLLECT_METRICS:1:1")
+                proposal_hash = keccak256_hex(b"COMPETENCE:NOMINAL_ACTIVE:COLLECT_METRICS:0:1")
                 subprocess.run(
                     [
                         cast_bin,
@@ -1080,7 +1098,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
                 goal="COMPETENCE",
                 anchor="NOMINAL_ACTIVE",
                 telemetry=NOMINAL,
-                step_index=1,
+                step_index=0,
             )
             self.assertFalse(bad_receipt.approved)
             self.assertEqual(
@@ -1103,7 +1121,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
                 goal="COMPETENCE",
                 anchor="NOMINAL_ACTIVE",
                 telemetry=NOMINAL,
-                step_index=1,
+                step_index=0,
             )
             self.assertTrue(ok_receipt.approved)
             self.assertEqual(ok_receipt.sequence, 1)
@@ -1163,7 +1181,7 @@ def test_recall_for_planning_blocks_untrusted_l2_context_poisoning_and_emits_tw5
         goal="COMPETENCE",
         anchor="NOMINAL_ACTIVE",
         telemetry=NOMINAL,
-        step_index=1,
+        step_index=0,
     )
     assert anchored.approved
     memory._local_metadata[anchored.receipt_hash] = {

@@ -1982,7 +1982,7 @@ class HeterogeneousSignalBridge:
                 resolved_action=resolved_action,
             )
 
-        self._step_counter += 1
+        step_index = self._step_counter
         try:
             gate_raw = self.action_gate.execute_action(
                 goal="heterogeneous_signal_translation",
@@ -1995,7 +1995,7 @@ class HeterogeneousSignalBridge:
                     "resolved_action": resolved_action,
                     "payload_bytes": payload_bytes,
                 },
-                step_index=self._step_counter,
+                step_index=step_index,
             )
         except Exception:
             return self._reject(envelope, "action_gate_rejected", resolved_action=resolved_action)
@@ -2003,6 +2003,8 @@ class HeterogeneousSignalBridge:
         approved, receipt_hash = _verify_action_gate_payload(gate_raw)
         if not approved or receipt_hash is None:
             return self._reject(envelope, "action_gate_rejected", resolved_action=resolved_action)
+
+        self._step_counter += 1
 
         return SignalTranslationResult(
             accepted=True,
@@ -2155,20 +2157,21 @@ class PeerToPeerCooperationNetwork(DecentralizedCooperationProtocol):
     def _execute_gate(
         self, *, goal: str, action: str, telemetry: dict[str, Any]
     ) -> tuple[bool, str | None]:
-        self._gate_step += 1
+        step_index = self._gate_step
         try:
             raw = self.action_gate.execute_action(
                 goal=goal,
                 anchor_state="NOMINAL_ACTIVE",
                 action=action,
                 telemetry=telemetry,
-                step_index=self._gate_step,
+                step_index=step_index,
             )
         except Exception:
             self.gate_rejections += 1
             return (False, None)
         approved, receipt_hash = _verify_action_gate_payload(raw)
         if approved and receipt_hash is not None:
+            self._gate_step += 1
             self.gate_approvals += 1
             return (True, receipt_hash)
         self.gate_rejections += 1

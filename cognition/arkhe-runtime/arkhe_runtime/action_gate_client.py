@@ -4273,7 +4273,31 @@ class ActionGateTrajectorySession:
 
     def validate_step_index(self, step_index: int) -> int:
         """Valida o contrato 0-based contíguo para `step_index` nesta sessão."""
-        raise NotImplementedError("Validação de sessão 0-based pendente de implementação.")
+        expected = self._state.next_step_index
+        if isinstance(step_index, bool) or not isinstance(step_index, int) or step_index < 0:
+            raise ActionGateTrajectorySessionError(
+                f"FAIL_CLOSED: step_index inválido para plan_id='{self.plan_id}' "
+                f"(esperado inteiro 0-based {expected}, recebido {step_index!r}).",
+                plan_id=self.plan_id,
+                expected_step_index=expected,
+                received_step_index=step_index,
+                reason_code=REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX,
+            )
+        if step_index != expected:
+            reason_code = (
+                REASON_REJECTED_TRAJECTORY_HOLD_HEX
+                if step_index > expected
+                else REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+            )
+            raise ActionGateTrajectorySessionError(
+                f"FAIL_CLOSED: lacuna ou regressão de step_index na sessão do plan_id='{self.plan_id}' "
+                f"(esperado {expected}, recebido {step_index}).",
+                plan_id=self.plan_id,
+                expected_step_index=expected,
+                received_step_index=step_index,
+                reason_code=reason_code,
+            )
+        return step_index
 
     def advance(
         self,
@@ -4282,7 +4306,12 @@ class ActionGateTrajectorySession:
         receipt_hash: str,
     ) -> TrajectoryState:
         """Avança o `TrajectoryState` da sessão após aprovação do passo."""
-        raise NotImplementedError("Propagação de TrajectoryState pendente de implementação.")
+        self.validate_step_index(step_record.step_index)
+        self._state = self._state.advance(
+            step_record=step_record,
+            receipt_hash=receipt_hash,
+        )
+        return self._state
 
     def execute_action(
         self,
@@ -4305,7 +4334,32 @@ class ActionGateTrajectorySession:
         risk_weight: float | None = None,
     ) -> ActionGateExecutionResult:
         """Executa uma ação vinculada ao `plan_id` e ao `TrajectoryState` desta sessão."""
-        raise NotImplementedError("Execução por sessão pendente de implementação.")
+        if self._adapter is None:
+            raise RuntimeError(
+                "FAIL_CLOSED: ActionGateTrajectorySession não está vinculada a um EvmActionGateAdapter."
+            )
+        resolved_step_index = (
+            self.expected_step_index if step_index is None else self.validate_step_index(step_index)
+        )
+        return self._adapter.execute_action(
+            goal=goal,
+            anchor_state=anchor_state,
+            action=action,
+            telemetry=telemetry,
+            step_index=resolved_step_index,
+            causal_parents=causal_parents,
+            action_scope=action_scope,
+            plan_id=self.plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            aaca_competence_receipt=aaca_competence_receipt,
+            containment_level=containment_level,
+            verbalized_caution=verbalized_caution,
+            session_id=session_id,
+            reasoning=reasoning,
+            trajectory_steps=trajectory_steps,
+            capability_tags=capability_tags,
+            risk_weight=risk_weight,
+        )
 
 
 class EvmActionGateAdapter:
@@ -4335,7 +4389,24 @@ class EvmActionGateAdapter:
         existing = self._trajectory_sessions.get(resolved_plan_id)
         if existing is not None:
             return existing
-        session = ActionGateTrajectorySession(resolved_plan_id, adapter=self)
+        existing_history = self.client.get_trajectory_history(resolved_plan_id)
+        if existing_history:
+            initial_state = TrajectoryState(
+                trajectory_id=resolved_plan_id,
+                next_step_index=existing_history[-1].step_index + 1,
+                steps=existing_history,
+                cumulative_risk=round(sum(float(rec.risk_weight) for rec in existing_history), 6),
+            )
+        else:
+            initial_state = TrajectoryState(
+                trajectory_id=resolved_plan_id,
+                next_step_index=TRAJECTORY_STEP_ORIGIN,
+            )
+        session = ActionGateTrajectorySession(
+            resolved_plan_id,
+            adapter=self,
+            initial_state=initial_state,
+        )
         self._trajectory_sessions[resolved_plan_id] = session
         return session
 
@@ -4398,6 +4469,24 @@ class EvmActionGateAdapter:
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
     ) -> ActionGateExecutionResult:
+        resolved_plan_id = _normalize_bytes32_hex(
+            plan_id if plan_id is not None else self.client.plan_id
+        )
+        active_session: ActionGateTrajectorySession | None = (
+            self.open_trajectory_session(resolved_plan_id)
+            if self.trajectory_session_mode
+            else self._trajectory_sessions.get(resolved_plan_id)
+        )
+        effective_parent_receipt_hash = parent_receipt_hash
+        if active_session is not None:
+            active_session.validate_step_index(step_index)
+            if (
+                effective_parent_receipt_hash is None
+                and not causal_parents
+                and active_session.last_receipt_hash is not None
+            ):
+                effective_parent_receipt_hash = active_session.last_receipt_hash
+
         prior_tripwire_count = len(self.client.trajectory_tripwires)
         receipt = self.client.execute_action(
             action=action,
@@ -4407,8 +4496,8 @@ class EvmActionGateAdapter:
             step_index=step_index,
             causal_parents=causal_parents,
             action_scope=action_scope,
-            plan_id=plan_id,
-            parent_receipt_hash=parent_receipt_hash,
+            plan_id=resolved_plan_id if active_session is not None else plan_id,
+            parent_receipt_hash=effective_parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
             verbalized_caution=verbalized_caution,
@@ -4419,6 +4508,30 @@ class EvmActionGateAdapter:
             risk_weight=risk_weight,
         )
         self.history.append(receipt)
+        if active_session is not None and receipt.approved:
+            client_history = self.client.get_trajectory_history(resolved_plan_id)
+            if client_history and client_history[-1].step_index == step_index:
+                step_record = client_history[-1]
+            else:
+                resolved_tags = (
+                    tuple(capability_tags)
+                    if capability_tags is not None
+                    else infer_capability_tags(action, goal)
+                )
+                resolved_risk = (
+                    float(risk_weight) if risk_weight is not None else DEFAULT_STEP_RISK_WEIGHT
+                )
+                step_record = TrajectoryStepRecord(
+                    plan_id=resolved_plan_id,
+                    step_index=step_index,
+                    action=action,
+                    capability_tags=resolved_tags,
+                    risk_weight=resolved_risk,
+                )
+            active_session.advance(
+                step_record=step_record,
+                receipt_hash=receipt.receipt_hash,
+            )
         new_tripwires = self.client.trajectory_tripwires[prior_tripwire_count:]
         if new_tripwires and self.episodic_memory is not None:
             self.episodic_memory._record_tripwires_to_v1(new_tripwires)
@@ -4439,6 +4552,9 @@ class EvmActionGateAdapter:
                 anchor_state=anchor_state,
                 outcome="APPROVED",
             )
+        receipt_metadata = receipt.to_dict()
+        if active_session is not None:
+            receipt_metadata["trajectory_state"] = active_session.state.to_dict()
         return ActionGateExecutionResult(
             approved=bool(receipt.approved),
             reason_code=receipt.reason_code,
@@ -4446,7 +4562,7 @@ class EvmActionGateAdapter:
             chat_seed=receipt.chat_seed if receipt.approved else None,
             reply_hash=receipt.reply_hash if receipt.approved else None,
             reply=("0x" + receipt.reply.hex()) if receipt.approved else "",
-            metadata=receipt.to_dict(),
+            metadata=receipt_metadata,
         )
 
     def execute_state_candidate_act(

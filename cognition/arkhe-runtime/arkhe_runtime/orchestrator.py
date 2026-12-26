@@ -227,6 +227,14 @@ def _dispatch_action_gate(
     Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
     em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).
     """
+    if (
+        isinstance(step_index, bool)
+        or not isinstance(step_index, int)
+        or step_index < ACTION_GATE_STEP_ORIGIN
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: step_index deve ser inteiro >= {ACTION_GATE_STEP_ORIGIN} (recebido {step_index!r})."
+        )
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
     accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
@@ -2339,6 +2347,7 @@ class AgenticCognitiveCycle:
 
         decision: dict | None = None
         try:
+            gate_step_index = max(ACTION_GATE_STEP_ORIGIN, int(self.step_index))
             self.step_index += 1
             decision = self.decide(
                 telemetry,
@@ -2616,7 +2625,7 @@ class AgenticCognitiveCycle:
                     goal=drive["goal"],
                     anchor=anchor,
                     telemetry=telemetry,
-                    step_index=self.step_index,
+                    step_index=gate_step_index,
                     causal_parents=causal_parents,
                     strict_onchain_finality=self.strict_onchain_finality,
                 )
@@ -2860,7 +2869,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=topo_telemetry,
-                            step_index=self.step_index,
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
@@ -2940,7 +2949,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=sig_telemetry,
-                            step_index=self.step_index,
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
