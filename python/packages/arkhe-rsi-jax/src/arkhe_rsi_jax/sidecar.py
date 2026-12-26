@@ -90,6 +90,16 @@ FORBIDDEN_ENV_PREFIXES = (
     "ZEROX_",
     "SOLANA_",
 )
+ALLOWED_CONTROL_KEYS = frozenset({"op"})
+ALLOWED_PROPOSE_KEYS = frozenset({"op", "telemetry", "external_goal"})
+ALLOWED_TELEMETRY_KEYS = frozenset(
+    {
+        "cpu_usage",
+        "network_latency",
+        "active_connections",
+        "memory_usage",
+    }
+)
 
 
 def sanitize_environment(env: dict[str, str] | None = None) -> dict[str, str]:
@@ -171,6 +181,18 @@ def current_rss_bytes() -> int:
 def _fallback_hex64(domain: bytes, payload: bytes) -> str:
     """Hash determinístico de 64 chars hex usado apenas quando o módulo ``blake3`` está ausente."""
     return hashlib.blake2b(domain + payload, digest_size=32).hexdigest()
+
+
+def _validate_closed_mapping(
+    mapping: Any,
+    *,
+    allowed_keys: frozenset[str],
+    context: str,
+) -> Mapping[str, Any]:
+    """Contrato fail-closed (F0.1) para validar objetos JSON com conjunto fechado de chaves."""
+    raise NotImplementedError(
+        f"validação de conjunto fechado pendente para {context} ({sorted(allowed_keys)})"
+    )
 
 
 def _validate_finite_metric(name: str, value: Any) -> float:
