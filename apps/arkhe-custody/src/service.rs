@@ -49,56 +49,25 @@ pub const MAX_TSA_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Teto máximo de bytes lidos por resposta HTTP de serviços KMS/TSA (1 MiB).
 pub const MAX_CUSTODY_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 
-fn is_metadata_hostname(host_lower: &str) -> bool {
-    matches!(
-        host_lower,
-        "metadata"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "instance-data"
-            | "metadata.aws.internal"
-            | "metadata.azure.internal"
-    )
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>()
+        .is_ok_and(arkhe_core::egress::is_loopback_ip)
 }
 
 fn validate_custody_service_ip(ip: IpAddr) -> Result<(), CustodyError> {
-    match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
-                return Err(CustodyError::InvalidRequest(format!(
-                    "IP não roteável bloqueado em URL de serviço de custódia: {v4}"
-                )));
-            }
-            if v4.is_link_local() {
-                return Err(CustodyError::InvalidRequest(format!(
-                    "IP link-local/metadata bloqueado em URL de serviço de custódia: {v4}"
-                )));
-            }
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return validate_custody_service_ip(IpAddr::V4(mapped));
-            }
-            if v6.is_unspecified() || v6.is_multicast() {
-                return Err(CustodyError::InvalidRequest(format!(
-                    "IPv6 não roteável bloqueado em URL de serviço de custódia: {v6}"
-                )));
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_aws_ec2_metadata = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if is_link_local || is_aws_ec2_metadata {
-                return Err(CustodyError::InvalidRequest(format!(
-                    "IPv6 link-local/metadata bloqueado em URL de serviço de custódia: {v6}"
-                )));
-            }
-        }
-    }
-    Ok(())
+    arkhe_core::egress::validate_outbound_ip(ip, true)
+        .map_err(|msg| CustodyError::InvalidRequest(format!("URL de serviço de custódia: {msg}")))
 }
 
 /// Valida a URL de um serviço de custódia (KMS/TSA) contra credenciais embutidas (`user:pass@`),
-/// esquemas inválidos e endereços de metadados/link-local/não roteáveis.
+/// esquemas inválidos e endereços privados/RFC1918/CGNAT/ULA/metadados/link-local/não roteáveis.
 pub fn validate_custody_service_url(raw: &str) -> Result<reqwest::Url, CustodyError> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|e| CustodyError::InvalidRequest(format!("URL de serviço inválida: {e}")))?;
@@ -117,7 +86,7 @@ pub fn validate_custody_service_url(raw: &str) -> Result<reqwest::Url, CustodyEr
         CustodyError::InvalidRequest("URL de serviço de custódia sem host".into())
     })?;
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
+    if host_lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&host_lower) {
         return Err(CustodyError::InvalidRequest(format!(
             "host de metadata bloqueado em URL de serviço de custódia: {host_lower}"
         )));
@@ -138,15 +107,12 @@ fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilde
 
 fn build_hardened_http_client(
     timeout: Duration,
+    allow_loopback: bool,
     label: &str,
     err_ctor: fn(String) -> CustodyError,
 ) -> Result<reqwest::Client, CustodyError> {
     let connect_timeout = DEFAULT_HTTP_CONNECT_TIMEOUT.min(timeout);
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .build()
+    arkhe_core::egress::build_hardened_http_client(timeout, connect_timeout, allow_loopback)
         .map_err(|e| err_ctor(format!("{label} HTTP client error: {e}")))
 }
 
@@ -221,7 +187,8 @@ impl HttpKmsCheckpointSigner {
         let endpoint = endpoint.into();
         let validated = validate_custody_service_url(&endpoint)
             .map_err(|e| CustodyError::Kms(format!("KMS endpoint rejected: {e}")))?;
-        let client = build_hardened_http_client(timeout, "KMS", CustodyError::Kms)?;
+        let allow_loopback = validated.host_str().is_some_and(is_loopback_host);
+        let client = build_hardened_http_client(timeout, allow_loopback, "KMS", CustodyError::Kms)?;
         Ok(Self {
             endpoint: validated.to_string(),
             bearer_token: bearer_token.into(),
@@ -314,7 +281,8 @@ impl HttpTsaClient {
         let endpoint = endpoint.into();
         let validated = validate_custody_service_url(&endpoint)
             .map_err(|e| CustodyError::Tsa(format!("TSA endpoint rejected: {e}")))?;
-        let client = build_hardened_http_client(timeout, "TSA", CustodyError::Tsa)?;
+        let allow_loopback = validated.host_str().is_some_and(is_loopback_host);
+        let client = build_hardened_http_client(timeout, allow_loopback, "TSA", CustodyError::Tsa)?;
         Ok(Self {
             endpoint: validated.to_string(),
             bearer_token,

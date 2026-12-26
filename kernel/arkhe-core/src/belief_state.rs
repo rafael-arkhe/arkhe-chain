@@ -1,8 +1,9 @@
-//! Contrato canônico somente leitura `M1 BeliefState` (`arkhe.belief-state.v1`).
+//! Contrato canônico puro (Level 0) somente leitura de `M1 BeliefState` (`arkhe.belief-state.v1`).
 //!
 //! Define exclusivamente tipos puros de dados, invariantes de validação fail-closed
 //! e verificação de integridade SHA-256 canônica — sem autoridade de escrita,
-//! persistência ou assinatura.
+//! persistência ou assinatura, permitindo que camadas `evidence/` e `cognition/`
+//! compartilhem o mesmo contrato sem violar a fronteira `cognition-proposes`.
 
 use crate::Digest32;
 use serde::{Deserialize, Serialize};
@@ -138,7 +139,8 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn is_empty_or_zero_hex_ref(value: &str) -> bool {
+/// Verifica se uma referência textual ou hexadecimal está vazia ou zerada (fail-closed).
+pub fn is_empty_or_zero_hex_ref(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return true;
@@ -357,6 +359,7 @@ mod tests {
         snapshot.verify_canonical_integrity().expect("valid");
         assert!(snapshot.is_admissible_fact_premise("fact-core-1"));
         assert_eq!(snapshot.verified_facts().len(), 1);
+        assert_ne!(snapshot.snapshot_digest_32(), Digest32::ZERO);
         assert_eq!(
             snapshot.snapshot_digest_32().to_hex(),
             snapshot.snapshot_digest
@@ -367,7 +370,10 @@ mod tests {
         assert_eq!(parsed, snapshot);
 
         let tampered = json.replace("fact-core-1", "fact-tampered");
-        assert!(verify_belief_state_snapshot_json(&tampered).is_err());
+        assert!(matches!(
+            verify_belief_state_snapshot_json(&tampered),
+            Err(BeliefStateError::SnapshotIntegrityError(_))
+        ));
     }
 
     #[test]
