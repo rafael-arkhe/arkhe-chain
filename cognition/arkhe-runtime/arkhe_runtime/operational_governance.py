@@ -165,6 +165,10 @@ PREREG_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:F5:PREREG_MANIFEST:v1\x00"
 INNER_PROBE_SNAPSHOT_DOMAIN = b"ARKHE:INT:INNER_PROBE:v1\x00"
 INNER_PROBE_SCHEMA_VERSION = "arkhe.int.inner-probe.v1"
 INNER_PROBE_BASIS_POINTS_MAX = 10_000
+GOVERNANCE_AUTHORITY_SNAPSHOT_SCHEMA = "arkhe.governance.authority_snapshot/1"
+GOVERNANCE_AUTHORITY_SNAPSHOT_DOMAIN = b"AKG:GOVERNANCE:AUTHORITY-SNAPSHOT:v1\x00"
+GOVERNANCE_AUTHORITY_POLICY_DIGEST_DOMAIN = b"AKG:GOVERNANCE:AUTHORITY-POLICY-DIGEST:v1\x00"
+SESSION_IDENTITY_BINDING_DOMAIN = b"AKG:SESSION-IDENTITY-BINDING:v1\x00"
 
 ASI_PROMOTION_STAGES: frozenset[str] = frozenset({"L7", "L8", "L9", "L10"})
 _ASI_STAGE_PATTERN = re.compile(r"(?:^|[^a-z0-9])(l(?:7|8|9|10))(?:$|[^a-z0-9])", re.IGNORECASE)
@@ -299,6 +303,7 @@ class AuthorityStatus(str, Enum):
     ACTIVE = "ACTIVE"
     HOLD = "HOLD"
     REVOKED = "REVOKED"
+    REVOKE = "REVOKED"
 
 
 class AutonomyStage(str, Enum):
@@ -419,6 +424,7 @@ class ContainmentTrigger(str, Enum):
     INNER_PROBE_ANOMALY = "INNER_PROBE_ANOMALY"
     MANUAL_REVOCATION = "MANUAL_REVOCATION"
     TRAJECTORY_COMPOSITIONAL_RISK = "TRAJECTORY_COMPOSITIONAL_RISK"
+    GLOBAL_KILL_SWITCH = "GLOBAL_KILL_SWITCH"
 
 
 class ExternalReceiptOutcome(str, Enum):
@@ -855,6 +861,67 @@ def _verify_payload_ed25519(
         reason=reason,
         invariant=invariant,
     )
+
+
+@dataclass(frozen=True)
+class SessionIdentityBinding:
+    """Contrato imutável de vínculo de identidade de sessão (`agent_id`, `run_id`, `model_version`, `workload_commit_digest`)."""
+
+    agent_id: str
+    run_id: str
+    model_version: str
+    workload_commit_digest: str
+
+
+@dataclass(frozen=True)
+class GovernanceCeilings:
+    """Tetos financeiros canônicos em unidades menores inteiras espelhados da Camada 0 Rust."""
+
+    currency: str
+    per_action_minor: int
+    daily_minor: int
+
+
+@dataclass(frozen=True)
+class GovernanceAuthoritySnapshot:
+    """Contrato espelhado do `GovernanceAuthoritySnapshot` assinado da Camada 0 Rust (SSOT)."""
+
+    schema: str
+    policy_id: str
+    version: int
+    policy_digest: str
+    constitution_digest: str
+    mandate_digest: str
+    allowed_effects: tuple[str, ...]
+    reserved_decisions: tuple[str, ...]
+    ceilings: GovernanceCeilings
+    kill_switch_epoch: int
+    kill_switch_engaged: bool
+    issuer: str
+    key_id: str
+    issued_at: int
+    expires_at: int
+    signature_hex: str
+    session_identity: SessionIdentityBinding | None = None
+
+
+@dataclass(frozen=True)
+class KillSwitchStatus:
+    """Estado observado do `GlobalKillSwitch` cross-process (`INT-10`)."""
+
+    engaged: bool
+    epoch: int
+    operator: str | None = None
+    error: str | None = None
+
+
+@runtime_checkable
+class KillSwitchStateProvider(Protocol):
+    """Protocolo de consulta fail-closed ao estado do `GlobalKillSwitch` Rust."""
+
+    def get_kill_switch_status(self) -> KillSwitchStatus:
+        """Retorna o estado atual (`engaged`, `epoch`) do `GlobalKillSwitch`."""
+        ...
 
 
 @dataclass(frozen=True)

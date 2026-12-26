@@ -85,6 +85,7 @@ pub enum ContextKind {
     SourceReport,
     AnalysisRecord,
     Policy,
+    SessionIdentity,
     Named(String),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

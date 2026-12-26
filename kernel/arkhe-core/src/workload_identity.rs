@@ -19,6 +19,13 @@ pub const WORKLOAD_IDENTITY_DOMAIN_V1: &[u8] = b"AKG:WORKLOAD-IDENTITY:v1\0";
 /// Prefixo canônico de separação de domínio para o digest de compromisso de [`WorkloadIdentity`].
 pub const WORKLOAD_IDENTITY_COMMIT_DOMAIN_V1: &[u8] = b"AKG:WORKLOAD-IDENTITY:COMMIT:v1\0";
 
+/// Prefixo canônico de separação de domínio para serialização determinística de [`SessionIdentityBinding`].
+pub const SESSION_IDENTITY_BINDING_DOMAIN_V1: &[u8] = b"AKG:SESSION-IDENTITY-BINDING:v1\0";
+
+/// Prefixo canônico de separação de domínio para o digest de compromisso de [`SessionIdentityBinding`].
+pub const SESSION_IDENTITY_BINDING_COMMIT_DOMAIN_V1: &[u8] =
+    b"AKG:SESSION-IDENTITY-BINDING:COMMIT:v1\0";
+
 /// Mecanismo criptográfico de atestação aceito para vincular um workload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +71,28 @@ pub enum WorkloadIdentityError {
     ZeroModelDigest,
     #[error("FAIL_CLOSED: attestation_quote_digest do workload não pode ser zero")]
     ZeroAttestationQuoteDigest,
+    #[error("FAIL_CLOSED: agent_id ausente ou vazio")]
+    EmptyAgentId,
+    #[error("FAIL_CLOSED: agent_id malformado (espaços nas bordas ou caracteres de controle)")]
+    MalformedAgentId,
+    #[error("FAIL_CLOSED: run_id ausente ou vazio")]
+    EmptyRunId,
+    #[error("FAIL_CLOSED: run_id malformado (espaços nas bordas ou caracteres de controle)")]
+    MalformedRunId,
+    #[error("FAIL_CLOSED: model_version ausente ou vazio")]
+    EmptyModelVersion,
+    #[error(
+        "FAIL_CLOSED: model_version malformado (espaços nas bordas ou caracteres de controle)"
+    )]
+    MalformedModelVersion,
+    #[error("FAIL_CLOSED: workload_commit_digest não pode ser zero")]
+    ZeroWorkloadCommitDigest,
+    #[error("FAIL_CLOSED: workload_commit_digest diverge do compromisso de WorkloadIdentity")]
+    WorkloadCommitMismatch { expected: Digest32, found: Digest32 },
+    #[error("FAIL_CLOSED: vínculo SessionIdentityBinding ausente ou duplicado no WorkIntent")]
+    MissingSessionIdentityBinding,
+    #[error("FAIL_CLOSED: digest de SessionIdentityBinding diverge do vínculo esperado")]
+    SessionIdentityMismatch { expected: Digest32, found: Digest32 },
 }
 
 /// Identidade criptográfica canônica de um workload em execução.
@@ -162,6 +191,22 @@ impl WorkloadIdentity {
     pub fn commitment_digest(&self) -> Digest32 {
         Digest32::blake3(WORKLOAD_IDENTITY_COMMIT_DOMAIN_V1, &self.canonical_bytes())
     }
+}
+
+/// Vínculo imutável do ciclo de vida de identidade de sessão (`agent_id` + `run_id` +
+/// `model_version` + `workload_commit_digest`), propagado entre Camada 0 Rust (`WorkIntent`)
+/// e `OperationalEnvelope` Python para impedir perda de identidade ou reabilitação silenciosa.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionIdentityBinding {
+    /// Identificador canônico não-vazio do agente em execução.
+    pub agent_id: String,
+    /// Identificador canônico não-vazio da execução/sessão atual.
+    pub run_id: String,
+    /// Versão imutável do modelo vinculado à sessão.
+    pub model_version: String,
+    /// Digest BLAKE3 de compromisso derivado de [`WorkloadIdentity::commitment_digest`].
+    pub workload_commit_digest: Digest32,
 }
 
 #[cfg(test)]
