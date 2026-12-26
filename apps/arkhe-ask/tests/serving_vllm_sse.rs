@@ -947,3 +947,215 @@ async fn local_serving_streaming_propagates_w3c_trace_headers_to_ollama_and_vllm
 
     tracer_provider.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn ollama_and_vllm_non_streaming_answer_propagate_w3c_traceparent() {
+    use arkhe_ask::providers::local_serving::OllamaLlmProvider;
+    use arkhe_ollama::Config as OllamaConfig;
+    use opentelemetry::{global, trace::TracerProvider as _};
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter)
+        .build();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("local-serving-answer")),
+    );
+
+    let expected_trace_id = "11223344556677889900aabbccddeeff";
+    let expected_tracestate = "arkhe=serving-nonstream-w3c";
+    let answer_json = r#"{"answer":"Canberra is the capital.","claims":[{"text":"Canberra is the capital.","evidence_id":"e1"}]}"#;
+    let chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "Canberra is the capital.".into(),
+    }];
+
+    type CapturedW3cHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    // 1. Mock Ollama não-streaming capturando cabeçalhos W3C em /api/tags e /api/chat.
+    let ollama_tags_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let ollama_tags_state = Arc::clone(&ollama_tags_headers);
+    let ollama_chat_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let ollama_chat_state = Arc::clone(&ollama_chat_headers);
+    let ollama_answer = answer_json.to_string();
+    let ollama_app = Router::new()
+        .route(
+            "/api/tags",
+            get(move |headers: HeaderMap| {
+                let captured = Arc::clone(&ollama_tags_state);
+                async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    captured.lock().unwrap().push((tp, ts));
+                    Json(json!({
+                        "models": [{
+                            "name": "llama3.2:3b",
+                            "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let captured = Arc::clone(&ollama_chat_state);
+                let content = ollama_answer.clone();
+                async move {
+                    assert_eq!(body["stream"], false);
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    captured.lock().unwrap().push((tp, ts));
+                    Json(json!({
+                        "model": "llama3.2:3b",
+                        "done": true,
+                        "done_reason": "stop",
+                        "message": { "role": "assistant", "content": content }
+                    }))
+                }
+            }),
+        );
+    let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_addr = ollama_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(ollama_listener, ollama_app).await.unwrap() });
+
+    // 2. Mock vLLM OpenAI-compatible não-streaming capturando cabeçalhos W3C em /v1/chat/completions.
+    let vllm_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let vllm_headers_state = Arc::clone(&vllm_headers);
+    let vllm_answer = answer_json.to_string();
+    let vllm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let captured = Arc::clone(&vllm_headers_state);
+            let content = vllm_answer.clone();
+            async move {
+                assert_eq!(body["stream"], false);
+                let tp = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let ts = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                captured.lock().unwrap().push((tp, ts));
+                Json(json!({
+                    "model": "qwen2.5-7b-instruct",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": content }
+                    }]
+                }))
+            }
+        }),
+    );
+    let vllm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vllm_addr = vllm_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(vllm_listener, vllm_app).await.unwrap() });
+
+    let ollama_provider = OllamaLlmProvider::new(OllamaConfig {
+        base_url: format!("http://{ollama_addr}"),
+        model: "llama3.2:3b".into(),
+        model_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 512,
+    })
+    .unwrap();
+    let vllm_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("vllm-w3c-nonstream-token").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_base_url(format!("http://{vllm_addr}/v1"))
+    .unwrap();
+    let vllm_provider = VllmOpenAiCompatibleProvider::new(vllm_cfg).unwrap();
+
+    async {
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("ask.local_serving.answer");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        async {
+            let res1 = ollama_provider.answer("capital?", &chunks).await.unwrap();
+            assert_eq!(res1.answer, "Canberra is the capital.");
+
+            let res2 = vllm_provider.answer("capital?", &chunks).await.unwrap();
+            assert_eq!(res2.answer, "Canberra is the capital.");
+        }
+        .instrument(span)
+        .await;
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let expected_prefix = format!("00-{expected_trace_id}-");
+
+    let tags_seen = ollama_tags_headers.lock().unwrap().clone();
+    assert_eq!(
+        tags_seen.len(),
+        2,
+        "Ollama::answer deve validar /api/tags antes e depois de /api/chat"
+    );
+    for (idx, (tp, ts)) in tags_seen.iter().enumerate() {
+        assert!(
+            tp.as_deref()
+                .is_some_and(|v| v.starts_with(&expected_prefix)),
+            "Ollama /api/tags[{idx}] deve propagar trace_id W3C, obtido {tp:?}"
+        );
+        assert_eq!(ts.as_deref(), Some(expected_tracestate));
+    }
+
+    let chat_seen = ollama_chat_headers.lock().unwrap().clone();
+    assert_eq!(chat_seen.len(), 1);
+    assert!(
+        chat_seen[0]
+            .0
+            .as_deref()
+            .is_some_and(|v| v.starts_with(&expected_prefix)),
+        "Ollama::answer deve propagar trace_id W3C em /api/chat, obtido {:?}",
+        chat_seen[0].0
+    );
+    assert_eq!(chat_seen[0].1.as_deref(), Some(expected_tracestate));
+
+    let vllm_seen = vllm_headers.lock().unwrap().clone();
+    assert_eq!(vllm_seen.len(), 1);
+    assert!(
+        vllm_seen[0]
+            .0
+            .as_deref()
+            .is_some_and(|v| v.starts_with(&expected_prefix)),
+        "vLLM::answer deve propagar trace_id W3C em /v1/chat/completions, obtido {:?}",
+        vllm_seen[0].0
+    );
+    assert_eq!(vllm_seen[0].1.as_deref(), Some(expected_tracestate));
+
+    tracer_provider.shutdown().unwrap();
+}

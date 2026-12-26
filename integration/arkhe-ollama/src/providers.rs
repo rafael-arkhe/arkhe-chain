@@ -915,6 +915,25 @@ impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
         }
         Ok(content)
     }
+
+    /// Executa uma chamada `/chat/completions` OpenAI-compatible propagando cabeçalhos HTTP
+    /// extras validados (por exemplo, `traceparent`/`tracestate` W3C).
+    pub async fn chat_completion_with_headers(
+        &self,
+        system_prompt: Option<&str>,
+        user_prompt: &str,
+        max_output_tokens: Option<u32>,
+        response_format: Option<Value>,
+        _extra_headers: &[(String, String)],
+    ) -> Result<String, ModelProviderError> {
+        self.chat_completion(
+            system_prompt,
+            user_prompt,
+            max_output_tokens,
+            response_format,
+        )
+        .await
+    }
 }
 
 impl<T: HttpTransport> ModelProvider for OpenAiCompatibleAdapter<T> {

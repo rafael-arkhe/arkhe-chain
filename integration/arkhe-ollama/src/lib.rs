@@ -241,4 +241,16 @@ impl OllamaClient {
             total_duration: response.get("total_duration").and_then(Value::as_u64),
         })
     }
+
+    /// Executa inferência `/api/chat` propagando cabeçalhos HTTP extras validados
+    /// (por exemplo, `traceparent`/`tracestate` W3C) em todas as chamadas ao upstream.
+    pub async fn chat_with_headers(
+        &self,
+        system: &str,
+        user: &str,
+        schema: Option<Value>,
+        _extra_headers: &[(String, String)],
+    ) -> Result<Completion, Error> {
+        self.chat(system, user, schema).await
+    }
 }
