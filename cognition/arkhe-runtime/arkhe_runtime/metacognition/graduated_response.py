@@ -38,6 +38,8 @@ DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
 AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE = "authority_token_stage_insufficient"
 AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
 AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = "authority_token_cascade_sla_digest_missing"
+AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE = "authority_token_asi3_rsi_digest_missing"
+AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISMATCH_CODE = "authority_token_asi3_rsi_digest_mismatch"
 
 _DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
@@ -641,6 +643,7 @@ class AuthorityToken:
     autonomy_stage: str | None = None
     requested_c2_level: int | None = None
     cascade_revocation_sla_digest: str | None = None
+    asi3_supervised_rsi_evidence_digest: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -700,6 +703,7 @@ class AuthorityToken:
         autonomy_stage: Any | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: Any | None = None,
+        asi3_supervised_rsi_evidence: Any | None = None,
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> AuthorityToken:
@@ -929,6 +933,7 @@ class AuthorityToken:
         required_min_autonomy_stage: Any | None = None,
         required_min_c2_level: int | None = None,
         max_c2_level: int | None = None,
+        expected_asi3_supervised_rsi_evidence_digest: str | None = None,
     ) -> None:
         if not isinstance(self.token_id, str) or not self.token_id.strip():
             raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")
