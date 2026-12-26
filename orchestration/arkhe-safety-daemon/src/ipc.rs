@@ -2371,7 +2371,7 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
         return Ok(());
     }
 
-    let parsed = serde_json::from_str::<SafetyIpcCommand>(line.trim());
+    let parsed = arkhe_safety_protocol::decode_json_line::<SafetyIpcCommand>(&line);
     if matches!(parsed, Ok(SafetyIpcCommand::Health)) {
         let report = engine.health_report();
         let safety_resp = engine.handle_command(uid, pid, SafetyIpcCommand::Health);
@@ -2424,7 +2424,8 @@ pub async fn send_ipc_command(
         .read_line(&mut line)
         .await
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("invalid safety response: {e}"))
+    arkhe_safety_protocol::decode_json_line(&line)
+        .map_err(|e| format!("invalid safety response: {e}"))
 }
 
 /// Consulta estruturada de saúde (`{"command":"health"}`) sobre o socket Unix autenticado.
@@ -2447,7 +2448,8 @@ pub async fn send_health_probe(
         .read_line(&mut line)
         .await
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("invalid safety health response: {e}"))
+    arkhe_safety_protocol::decode_json_line(&line)
+        .map_err(|e| format!("invalid safety health response: {e}"))
 }
 
 #[cfg(test)]

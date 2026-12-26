@@ -7,8 +7,9 @@
 //! daemon Rust, com verificação externa de `BarrierQualification` e `ChannelPolicyBinding`.
 
 use arkhe_ethercat_types::{
-    AuthorizationRequest, AuthorizedStepRequest, BusTelemetrySnapshot, IpcRequest, IpcResponse,
-    PreemptionSummary, SafeStopMode, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    decode_ethercat_ipc_json, AuthorizationRequest, AuthorizedStepRequest, BusTelemetrySnapshot,
+    IpcRequest, IpcResponse, PreemptionSummary, SafeStopMode, DEFAULT_SOCKET_PATH,
+    MAX_IPC_FRAME_BYTES,
 };
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Write};
@@ -67,7 +68,7 @@ impl EtherCatBridgeSession {
         if n > MAX_IPC_FRAME_BYTES {
             return Err("resposta IPC excede limite máximo".into());
         }
-        serde_json::from_str::<IpcResponse>(line.trim())
+        decode_ethercat_ipc_json::<IpcResponse>(line.trim())
             .map_err(|err| format!("resposta IPC malformada: {err}"))
     }
 
@@ -89,7 +90,7 @@ impl EtherCatBridgeSession {
     /// Envia uma ação cognitiva autorizada (`AuthorizedStepRequest` em JSON com `ProceedToken`)
     /// ao daemon RT e retorna o snapshot de 33 DOF pós-ciclo.
     pub fn step_cognitive_action(&mut self, action: &str) -> Result<BusTelemetrySnapshot, String> {
-        let request: AuthorizedStepRequest = serde_json::from_str(action).map_err(|err| {
+        let request: AuthorizedStepRequest = decode_ethercat_ipc_json(action).map_err(|err| {
             format!("FAIL_CLOSED: AuthorizedStepRequest JSON inválido para StepAction: {err}")
         })?;
         match self.exchange(&IpcRequest::StepAction {
@@ -239,7 +240,10 @@ pub unsafe extern "C" fn arkhe_ethercat_authorize_json(
         return -2;
     }
     let slice = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
-    let Ok(payload) = serde_json::from_slice::<AuthorizationRequest>(slice) else {
+    let Ok(payload_str) = std::str::from_utf8(slice) else {
+        return -3;
+    };
+    let Ok(payload) = decode_ethercat_ipc_json::<AuthorizationRequest>(payload_str) else {
         return -3;
     };
     match session.authorize(payload) {
@@ -557,7 +561,7 @@ mod tests {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
-                let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
+                let resp = match decode_ethercat_ipc_json::<IpcRequest>(line.trim()) {
                     Ok(IpcRequest::GetSnapshot) => IpcResponse::Telemetry {
                         telemetry: Box::new(fail_closed_snapshot(energized, barrier_permitted)),
                     },
