@@ -6865,6 +6865,7 @@ class OperationalGovernanceController:
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
         if effective_status == AuthorityStatus.REVOKED:
+            self._autonomy_stage = AutonomyStage.ASI_0
             self._revoked_token_ids.update(revoked)
         self._event_seq += 1
         event = ContainmentEvent(
@@ -8304,6 +8305,8 @@ class OperationalGovernanceController:
         caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
         `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
         """
+        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        self.enforce_kill_switch(now=decided_at)
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Promoção de estágio bloqueada: autoridade em '{self._authority_status.value}'.",
@@ -8332,7 +8335,6 @@ class OperationalGovernanceController:
                 "authority_token_invalid: non_shadow_authority_token deve ser bool ou AuthorityToken."
             )
         require_non_shadow = bool(non_shadow_authority_token)
-        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         detected_autonomy = _detect_autonomy_stage(
             autonomy_stage=autonomy_stage,
             target_stage=target_stage,
