@@ -1019,9 +1019,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Exporta um [`PhotonicH5BundleV1`] canônico (`arkhe-photonic-h5-bundle/v1`) assinado com
-    /// Ed25519 para verificação independente pelo verificador externo canônico em Rust
-    /// (`verification/crates/photonic-h5-verifier`) e pelo verificador standalone em Python
-    /// (`scripts/verify_photonic_receipt_v1_h5.py`).
+    /// Ed25519 para verificação independente pelo verificador externo TCB
+    /// `verification/crates/photonic-h5-verifier`.
     pub fn export_photonic_h5_bundle(
         &self,
         act: &OpticalCandidateAct,
