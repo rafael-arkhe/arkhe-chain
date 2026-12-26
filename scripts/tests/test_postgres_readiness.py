@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -6,10 +8,21 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import backup_restore_verify
-from live_runtime import wait_ready
-from postgres_conformance import SECURITY_GATES, discover_sql_files
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for _extra_dir in (
+    REPO_ROOT / "scripts",
+    REPO_ROOT / "ops" / "multicloud" / "scripts",
+    REPO_ROOT / "packaging" / "core" / "deploy" / "cloud",
+):
+    _extra_str = str(_extra_dir)
+    if _extra_str not in sys.path:
+        sys.path.insert(0, _extra_str)
+
+import backup_restore_verify  # noqa: E402
+import strict_io  # noqa: E402
+import validate_cloud_manifests  # noqa: E402
+from live_runtime import wait_ready  # noqa: E402
+from postgres_conformance import SECURITY_GATES, discover_sql_files  # noqa: E402
 
 
 class PostgresReadinessTests(unittest.TestCase):
@@ -267,6 +280,190 @@ class BackupRestoreVerificationTests(unittest.TestCase):
                     )
             self.assertEqual(ctx.exception.code, "CHECKSUM_MISMATCH")
             self.assertEqual(invocations, [])
+
+    def test_load_manifest_rejects_duplicate_keys_nfc_nan_unknown_fields_and_nonhex_sha256(self):
+        self.assertEqual(
+            backup_restore_verify.TABLE_SNAPSHOT_ALLOWED_KEYS,
+            frozenset({"name", "row_count", "content_sha256"}),
+        )
+        self.assertEqual(
+            backup_restore_verify.BACKUP_MANIFEST_ALLOWED_KEYS,
+            frozenset(
+                {
+                    "schema",
+                    "engine",
+                    "created_at_utc",
+                    "backup_filename",
+                    "backup_format",
+                    "backup_bytes",
+                    "checksum_algorithm",
+                    "backup_sha256",
+                    "source_target",
+                    "total_rows",
+                    "tables",
+                }
+            ),
+        )
+        self.assertEqual(backup_restore_verify.SHA256_HEX_RE.pattern, r"^[0-9a-fA-F]{64}$")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_file = root / "snapshot.sqlite"
+            manifest_file = root / "manifest.json"
+            backup_restore_verify.run_sqlite_verify(
+                source_path=root / "source.sqlite",
+                backup_path=backup_file,
+                manifest_path=manifest_file,
+                work_dir=root / "work",
+                min_rows=5,
+                seed_smoke=True,
+            )
+            valid_text = manifest_file.read_text(encoding="utf-8")
+            valid_dict = json.loads(valid_text)
+
+            # 1. Chave duplicada literal em campo válido
+            dup_literal_file = root / "dup-literal.json"
+            dup_literal_text = valid_text.replace(
+                '"engine": "sqlite",',
+                '"engine": "postgres",\n  "engine": "sqlite",',
+                1,
+            )
+            self.assertNotEqual(dup_literal_text, valid_text)
+            dup_literal_file.write_text(dup_literal_text, encoding="utf-8")
+            with self.assertRaises(backup_restore_verify.FailClosedVerificationError) as ctx_dup:
+                backup_restore_verify.load_manifest(dup_literal_file)
+            self.assertEqual(ctx_dup.exception.code, "INVALID_MANIFEST")
+            self.assertIsInstance(ctx_dup.exception.__cause__, strict_io.StrictDuplicateKeyError)
+
+            # 2. Chave duplicada equivalente em normalização Unicode NFC
+            dup_nfc_file = root / "dup-nfc.json"
+            dup_nfc_text = valid_text.replace(
+                '"engine": "sqlite",',
+                '"engine": "sqlite",\n  "caf\\u00e9": 1,\n  "cafe\\u0301": 2,',
+                1,
+            )
+            dup_nfc_file.write_text(dup_nfc_text, encoding="utf-8")
+            with self.assertRaises(backup_restore_verify.FailClosedVerificationError) as ctx_nfc:
+                backup_restore_verify.load_manifest(dup_nfc_file)
+            self.assertEqual(ctx_nfc.exception.code, "INVALID_MANIFEST")
+            self.assertIsInstance(ctx_nfc.exception.__cause__, strict_io.StrictDuplicateKeyError)
+
+            # 3. Constantes numéricas não finitas (NaN e Infinity)
+            for constant in ("NaN", "Infinity"):
+                nonfinite_file = root / f"nonfinite-{constant.lower()}.json"
+                nonfinite_text = valid_text.replace(
+                    '"total_rows": 5,',
+                    f'"total_rows": {constant},',
+                    1,
+                )
+                self.assertNotEqual(nonfinite_text, valid_text)
+                nonfinite_file.write_text(nonfinite_text, encoding="utf-8")
+                with self.assertRaises(backup_restore_verify.FailClosedVerificationError) as ctx_nf:
+                    backup_restore_verify.load_manifest(nonfinite_file)
+                self.assertEqual(ctx_nf.exception.code, "INVALID_MANIFEST")
+                self.assertIsInstance(
+                    ctx_nf.exception.__cause__, strict_io.StrictNonFiniteNumberError
+                )
+
+            # 4. Campo extra desconhecido na raiz do manifesto (additionalProperties: false)
+            extra_root_file = root / "extra-root.json"
+            extra_root_dict = json.loads(valid_text)
+            extra_root_dict["unexpected_field"] = "forbidden"
+            extra_root_file.write_text(json.dumps(extra_root_dict, indent=2), encoding="utf-8")
+            with self.assertRaises(backup_restore_verify.FailClosedVerificationError) as ctx_root:
+                backup_restore_verify.load_manifest(extra_root_file)
+            self.assertEqual(ctx_root.exception.code, "INVALID_MANIFEST")
+
+            # 5. Campo extra desconhecido em entrada de tabela (additionalProperties: false)
+            extra_table_file = root / "extra-table.json"
+            extra_table_dict = json.loads(valid_text)
+            extra_table_dict["tables"][0]["unexpected_table_field"] = True
+            extra_table_file.write_text(json.dumps(extra_table_dict, indent=2), encoding="utf-8")
+            with self.assertRaises(backup_restore_verify.FailClosedVerificationError) as ctx_tbl:
+                backup_restore_verify.load_manifest(extra_table_file)
+            self.assertEqual(ctx_tbl.exception.code, "INVALID_MANIFEST")
+
+            # 6. Digest de 64 caracteres não hexadecimais em backup_sha256 e content_sha256
+            nonhex_backup_file = root / "nonhex-backup.json"
+            nonhex_backup_dict = json.loads(valid_text)
+            nonhex_backup_dict["backup_sha256"] = "g" * 64
+            nonhex_backup_file.write_text(
+                json.dumps(nonhex_backup_dict, indent=2), encoding="utf-8"
+            )
+            with self.assertRaises(backup_restore_verify.FailClosedVerificationError) as ctx_bhex:
+                backup_restore_verify.load_manifest(nonhex_backup_file)
+            self.assertEqual(ctx_bhex.exception.code, "INVALID_MANIFEST")
+
+            nonhex_table_file = root / "nonhex-table.json"
+            nonhex_table_dict = json.loads(valid_text)
+            nonhex_table_dict["tables"][0]["content_sha256"] = "z" * 64
+            nonhex_table_file.write_text(json.dumps(nonhex_table_dict, indent=2), encoding="utf-8")
+            with self.assertRaises(backup_restore_verify.FailClosedVerificationError) as ctx_thex:
+                backup_restore_verify.load_manifest(nonhex_table_file)
+            self.assertEqual(ctx_thex.exception.code, "INVALID_MANIFEST")
+
+            # 7. Digest hexadecimal válido em maiúsculas deve ser aceito e normalizado
+            upper_hex_file = root / "upper-hex.json"
+            upper_hex_dict = json.loads(valid_text)
+            upper_hex_dict["backup_sha256"] = valid_dict["backup_sha256"].upper()
+            upper_hex_dict["tables"][0]["content_sha256"] = valid_dict["tables"][0][
+                "content_sha256"
+            ].upper()
+            upper_hex_file.write_text(json.dumps(upper_hex_dict, indent=2), encoding="utf-8")
+            loaded_upper = backup_restore_verify.load_manifest(upper_hex_file)
+            self.assertEqual(loaded_upper.backup_sha256, valid_dict["backup_sha256"].lower())
+            self.assertEqual(
+                loaded_upper.tables[0].content_sha256,
+                valid_dict["tables"][0]["content_sha256"].lower(),
+            )
+
+    def test_validate_cloud_manifests_rejects_duplicate_keys_and_nan_in_migrations_lock(self):
+        real_lock_text = (REPO_ROOT / "config" / "migrations.lock.json").read_text(encoding="utf-8")
+        self.assertIn('"schema_version": 2,', real_lock_text)
+
+        adversarial_cases = (
+            (
+                "duplicate_key",
+                real_lock_text.replace(
+                    '"schema_version": 2,',
+                    '"schema_version": 1,\n  "schema_version": 2,',
+                    1,
+                ),
+            ),
+            (
+                "nan_constant",
+                real_lock_text.replace(
+                    '"schema_version": 2,',
+                    '"schema_version": 2,\n  "nan_probe": NaN,',
+                    1,
+                ),
+            ),
+        )
+
+        for label, mutated_text in adversarial_cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_root = Path(tmp)
+                    lock_path = tmp_root / "config" / "migrations.lock.json"
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock_path.write_text(mutated_text, encoding="utf-8")
+
+                    stderr_buf = io.StringIO()
+                    stdout_buf = io.StringIO()
+                    with (
+                        patch.object(validate_cloud_manifests, "REPO_ROOT", tmp_root),
+                        patch.object(
+                            validate_cloud_manifests,
+                            "check_container_rust_toolchain_parity",
+                            return_value=[],
+                        ),
+                        contextlib.redirect_stderr(stderr_buf),
+                        contextlib.redirect_stdout(stdout_buf),
+                    ):
+                        rc = validate_cloud_manifests.main()
+
+                    self.assertEqual(rc, 1, msg=f"Caso {label} deveria falhar fechado.")
+                    self.assertIn("invalid config/migrations.lock.json:", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -31,6 +31,23 @@ from urllib.parse import urlsplit, urlunsplit
 MANIFEST_SCHEMA = "arkhe-backup-restore-manifest/v1"
 REPORT_SCHEMA = "arkhe-backup-restore-report/v1"
 CHECKSUM_ALGORITHM = "sha256"
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+TABLE_SNAPSHOT_ALLOWED_KEYS = frozenset({"name", "row_count", "content_sha256"})
+BACKUP_MANIFEST_ALLOWED_KEYS = frozenset(
+    {
+        "schema",
+        "engine",
+        "created_at_utc",
+        "backup_filename",
+        "backup_format",
+        "backup_bytes",
+        "checksum_algorithm",
+        "backup_sha256",
+        "source_target",
+        "total_rows",
+        "tables",
+    }
+)
 
 EngineName = Literal["postgres", "sqlite"]
 ModeName = Literal["verify", "restore-only", "self-test"]
