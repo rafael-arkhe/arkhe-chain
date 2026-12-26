@@ -6154,6 +6154,45 @@ class AGIValidationGate:
                 metadata=db_asi_metadata,
             )
 
+        from arkhe_runtime.aaca_db_recovery_verifier import (
+            audit_recovery_determinism_report_v6,
+        )
+
+        v6_ok, v6_reasons = audit_recovery_determinism_report_v6(recovery_determinism_report)
+        db_asi_metadata["db_t30_v6_verified"] = v6_ok
+        db_asi_metadata["db_t30_v6_reason_codes"] = list(v6_reasons)
+        if hasattr(recovery_determinism_report, "verdict"):
+            db_asi_metadata["db_t30_verdict"] = recovery_determinism_report.verdict.value
+            db_asi_metadata["db_t30_level1_mvcc_equivalent"] = (
+                recovery_determinism_report.level1_mvcc_equivalent
+            )
+            db_asi_metadata["db_t30_level2_jcs_bitwise_equal"] = (
+                recovery_determinism_report.level2_jcs_bitwise_equal
+            )
+            db_asi_metadata["db_t30_level3_crash_mid_recovery_idempotent"] = (
+                recovery_determinism_report.level3_crash_mid_recovery_idempotent
+            )
+            db_asi_metadata["db_t30_passive_recovery_only"] = (
+                recovery_determinism_report.passive_recovery_only
+            )
+            if recovery_determinism_report.canonical_digest_bundle is not None:
+                db_asi_metadata["db_t30_bundle_digest_sha256"] = (
+                    recovery_determinism_report.canonical_digest_bundle.bundle_digest_sha256
+                )
+
+        if not v6_ok:
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=v6_reasons or ("db_t30_v6_recovery_determinism_failed",),
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
         return self._build_decision(
             bundle_digest=verdict.bundle_digest,
             status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
