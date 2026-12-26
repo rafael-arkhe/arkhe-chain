@@ -25,6 +25,7 @@ const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 
 const GNMI_MAX_CADENCE_MS: u64 = 100;
 const GNMI_MAX_AGE_NS: u64 = 100_000_000;
+const MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS: u64 = 5_000_000_000;
 const PHOT_I12_SECONDS_PER_DAY: u128 = 86_400;
 
 const ZERO_DIGEST_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -1215,6 +1216,16 @@ pub fn verify_bundle_json_text(raw_json: &str, trusted_pubkey_hex: &str) -> Valu
                     "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
                 );
                 gnmi_policy_ok = false;
+            } else if (now - desc_freshness_ns) > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS {
+                add_rejection(
+                    &mut rejection_codes,
+                    &mut errors,
+                    REJECTION_FRESHNESS_EXPIRED,
+                    &format!(
+                        "descriptor.freshness_ns excede o teto máximo de idade ({MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS} ns)"
+                    ),
+                );
+                gnmi_policy_ok = false;
             } else {
                 checks_passed.push("descriptor_freshness_valid".to_string());
             }
@@ -2034,6 +2045,21 @@ mod tests {
             verify_bundle_json_text(&serde_json::to_string(&expired).unwrap(), &pubkey_hex);
         assert_eq!(v_fresh["status"], "FAIL_CLOSED");
         assert!(v_fresh["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_FRESHNESS_EXPIRED));
+
+        // Freshness antiga (> MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS)
+        let (mut aged, _, _) = build_valid_canonical_bundle("IETF-204");
+        let observed_now = aged["gnmi_evidence"]["observed_at_now_ns"]
+            .as_u64()
+            .unwrap();
+        aged["descriptor"]["freshness_ns"] =
+            Value::from(observed_now - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1);
+        let v_aged = verify_bundle_json_text(&serde_json::to_string(&aged).unwrap(), &pubkey_hex);
+        assert_eq!(v_aged["status"], "FAIL_CLOSED");
+        assert!(v_aged["rejection_codes"]
             .as_array()
             .unwrap()
             .iter()

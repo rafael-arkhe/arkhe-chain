@@ -65,6 +65,8 @@ from arkhe_runtime.episodic_memory import (
     WorkingMemoryAsmEngine,
     keccak256_hex,
 )
+from arkhe_runtime.episodic_memory import AsmCandidateAct as WorkingMemoryAsmCandidateAct
+from arkhe_runtime.episodic_memory import AsmTransitionKind as WorkingMemoryAsmTransitionKind
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import (
@@ -174,7 +176,13 @@ if TYPE_CHECKING:
 
 
 class ActionGateProtocol(Protocol):
-    """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate."""
+    """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate.
+
+    Contrato de indexação: o parâmetro `step_index` encaminhado ao `ActionGateClient`
+    deve ser estritamente 0-based (`0, 1, 2, ...`) e contíguo por `plan_id`, conforme
+    exigido por `TrajectorySafetyEvaluator.evaluate_next_step` sob
+    `enforce_trajectory_safety=True`.
+    """
 
     def execute_action(self, **kwargs: Any) -> ActionGateReceipt | ActionGateExecutionResult: ...
 
@@ -201,6 +209,9 @@ def _is_empty_or_zero_hex(value: Any) -> bool:
     return not body or set(body) == {"0"}
 
 
+ACTION_GATE_STEP_ORIGIN: int = 0
+
+
 def _dispatch_action_gate(
     client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
     *,
@@ -210,6 +221,7 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
+    plan_id: str | None = None,
     strict_onchain_finality: bool = True,
 ) -> tuple[
     bool,
@@ -218,23 +230,37 @@ def _dispatch_action_gate(
     ActionGateReceipt | ActionGateExecutionResult,
     ActuationGrant | None,
 ]:
-    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph.
+    """Despacha exatamente uma chamada `execute_action` sob contrato 0-based (`step_index >= 0`), adaptando clientes EVM e WormGraph.
+
+    O parâmetro `step_index` deve ser estritamente 0-based (`0, 1, 2, ...`) e contíguo
+    por `plan_id` para conformidade com `TrajectorySafetyEvaluator.evaluate_next_step`.
 
     Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
     em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).
     """
+    if (
+        isinstance(step_index, bool)
+        or not isinstance(step_index, int)
+        or step_index < ACTION_GATE_STEP_ORIGIN
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: step_index deve ser inteiro >= {ACTION_GATE_STEP_ORIGIN} (recebido {step_index!r})."
+        )
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
     accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
     if accepts_anchor_state and not isinstance(client, EvmActionGateClient):
-        result = client.execute_action(
-            goal=goal,
-            anchor_state=anchor,
-            action=action,
-            telemetry=telemetry,
-            step_index=step_index,
-            causal_parents=causal_parents,
-        )
+        adapter_kwargs: dict[str, Any] = {
+            "goal": goal,
+            "anchor_state": anchor,
+            "action": action,
+            "telemetry": telemetry,
+            "step_index": step_index,
+            "causal_parents": causal_parents,
+        }
+        if plan_id is not None and "plan_id" in params:
+            adapter_kwargs["plan_id"] = plan_id
+        result = client.execute_action(**adapter_kwargs)
     else:
         call_kwargs: dict[str, Any] = {
             "action": action,
@@ -245,6 +271,8 @@ def _dispatch_action_gate(
         }
         if "causal_parents" in params:
             call_kwargs["causal_parents"] = causal_parents
+        if plan_id is not None and "plan_id" in params:
+            call_kwargs["plan_id"] = plan_id
         result = client.execute_action(**call_kwargs)
 
     s3_approved = bool(result.approved)
@@ -664,6 +692,7 @@ class AgenticCognitiveCycle:
         self.action_gate_client = action_gate_client
         self.asm_state_transition_receipts: list[dict[str, Any]] = []
         self._asm_gate_step_seq: int = 0
+        self._working_memory_asm_gate_step_seq: int = 0
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
         self.asm: AsmSlotStateManager = asm if asm is not None else AsmSlotStateManager()
@@ -1090,21 +1119,23 @@ class AgenticCognitiveCycle:
                 raw_receipt_hash = getattr(raw_result, "receipt_hash", None)
                 reason_code = str(getattr(raw_result, "reason_code", "ACTION_GATE_DENIED"))
             else:
-                gate_approved, gate_payload, _receipt_dict, raw_result, _grant = _dispatch_action_gate(
-                    self.action_gate_client,
-                    action=f"asm:{act.op}",
-                    goal="ASM_STATE_TRANSITION",
-                    anchor=act.target_slot_id,
-                    telemetry={
-                        "action_scope": act.action_scope,
-                        "op": act.op,
-                        "target_slot_id": act.target_slot_id,
-                        "proposal_digest_jcs": expected_digest,
-                        "rationale_tau": act.rationale_tau,
-                        "action_type": "TOOL_CALL",
-                    },
-                    step_index=self.step_index,
-                    strict_onchain_finality=self.strict_onchain_finality,
+                gate_approved, gate_payload, _receipt_dict, raw_result, _grant = (
+                    _dispatch_action_gate(
+                        self.action_gate_client,
+                        action=f"asm:{act.op}",
+                        goal="ASM_STATE_TRANSITION",
+                        anchor=act.target_slot_id,
+                        telemetry={
+                            "action_scope": act.action_scope,
+                            "op": act.op,
+                            "target_slot_id": act.target_slot_id,
+                            "proposal_digest_jcs": expected_digest,
+                            "rationale_tau": act.rationale_tau,
+                            "action_type": "TOOL_CALL",
+                        },
+                        step_index=self.step_index,
+                        strict_onchain_finality=self.strict_onchain_finality,
+                    )
                 )
                 raw_receipt_hash = gate_payload.get("receipt_hash")
                 reason_code = str(gate_payload.get("reason_code", "ACTION_GATE_DENIED"))
@@ -1877,13 +1908,20 @@ class AgenticCognitiveCycle:
             memory_isolation_decisions = self.enforce_retrieved_memories(retrieved_memories)
 
         anchor = cognitive_anchor(telemetry)
-        # ASM-G1..G3: gerenciamento autônomo de working memory em tempo real sem deleção destrutiva.
+        # ASM-G1..G3: gerenciamento autônomo de working memory em tempo real sem deleção destrutiva,
+        # mediado em modo fail-closed pelo ActionGate via propose_asm_state_transition().
+        can_mutate_working_memory = (
+            bool(mutate) and not defer_asm_commit and self.action_gate_client is not None
+        )
         asm_working_memory = self.working_memory_asm.evaluate_cycle(
             anchor=anchor,
             telemetry=telemetry,
             step_index=self.step_index,
             retrieved_memories=retrieved_memories,
-            mutate=mutate,
+            mutate=can_mutate_working_memory,
+            action_gate_mediator=(
+                _WorkingMemoryActionGateMediator(self) if can_mutate_working_memory else None
+            ),
         )
         if task_embedding is None:
             source_obs = raw if raw is not None else telemetry
@@ -2330,6 +2368,7 @@ class AgenticCognitiveCycle:
 
         decision: dict | None = None
         try:
+            gate_step_index = max(ACTION_GATE_STEP_ORIGIN, int(self.step_index))
             self.step_index += 1
             decision = self.decide(
                 telemetry,
@@ -2607,7 +2646,7 @@ class AgenticCognitiveCycle:
                     goal=drive["goal"],
                     anchor=anchor,
                     telemetry=telemetry,
-                    step_index=self.step_index,
+                    step_index=gate_step_index,
                     causal_parents=causal_parents,
                     strict_onchain_finality=self.strict_onchain_finality,
                 )
@@ -2851,7 +2890,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=topo_telemetry,
-                            step_index=self.step_index,
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
@@ -2931,7 +2970,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=sig_telemetry,
-                            step_index=self.step_index,
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
@@ -3322,3 +3361,73 @@ class AgenticCognitiveCycle:
             "action_gate": action_gate_payload,
             "receipt": receipt_dict,
         }
+
+
+def _working_memory_act_to_gate_candidate(
+    act: WorkingMemoryAsmCandidateAct,
+) -> AsmCandidateAct:
+    """Converte `episodic_memory.AsmCandidateAct` para `action_gate_client.AsmCandidateAct`."""
+    transition_map = {
+        WorkingMemoryAsmTransitionKind.ADMIT: AsmTransitionKind.ASM_RETAIN,
+        WorkingMemoryAsmTransitionKind.RETAIN_UNCERTAIN: AsmTransitionKind.ASM_RETAIN,
+        WorkingMemoryAsmTransitionKind.BACKPROPAGATE_RELEVANCE: AsmTransitionKind.ASM_RETRO_REWEIGHT,
+        WorkingMemoryAsmTransitionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
+        WorkingMemoryAsmTransitionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
+    }
+    target_keys = tuple(str(sid) for sid in act.target_slot_ids if str(sid).strip())
+    if not target_keys and act.resulting_slot_id:
+        target_keys = (str(act.resulting_slot_id),)
+    rationale_hex = act.receipt_hash.removeprefix("0x")
+    if len(rationale_hex) != 64:
+        rationale_hex = keccak256_hex(act.reason.encode("utf-8")).removeprefix("0x")
+    return AsmCandidateAct(
+        transition_kind=transition_map[act.transition],
+        target_keys=target_keys,
+        rationale_digest=rationale_hex,
+        action_scope=f"scope:asm:working-memory:{act.transition.value}:v1",
+    )
+
+
+class _WorkingMemoryActionGateMediator:
+    """Mediador fail-closed que submete `WorkingMemoryAsmEngine` ao `ActionGate` via `propose_asm_state_transition`."""
+
+    def __init__(self, cycle: AgenticCognitiveCycle) -> None:
+        self._cycle = cycle
+
+    def authorize_working_memory_acts(
+        self,
+        candidate_acts: Sequence[WorkingMemoryAsmCandidateAct],
+        *,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+    ) -> tuple[bool, tuple[dict[str, Any], ...]]:
+        _ = step_index
+        if not candidate_acts or self._cycle.action_gate_client is None:
+            return False, ()
+        receipts: list[dict[str, Any]] = []
+        telemetry_dict = dict(telemetry) if isinstance(telemetry, Mapping) else {}
+        for act in candidate_acts:
+            gate_candidate = _working_memory_act_to_gate_candidate(act)
+            asm_step_index = self._cycle._working_memory_asm_gate_step_seq
+            try:
+                gate_outcome = self._cycle.propose_asm_state_transition(
+                    gate_candidate,
+                    goal="asm:working_memory",
+                    anchor=anchor,
+                    telemetry=telemetry_dict,
+                    step_index=asm_step_index,
+                )
+            except Exception:
+                return False, tuple(receipts)
+            receipt = gate_outcome.get("receipt")
+            if (
+                gate_outcome.get("approved") is not True
+                or not isinstance(receipt, Mapping)
+                or _is_empty_or_zero_hex(receipt.get("receipt_hash"))
+                or receipt.get("asm_candidate_digest") != gate_candidate.digest()
+            ):
+                return False, tuple(receipts)
+            self._cycle._working_memory_asm_gate_step_seq += 1
+            receipts.append(dict(receipt))
+        return True, tuple(receipts)

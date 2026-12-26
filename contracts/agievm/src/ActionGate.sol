@@ -55,7 +55,11 @@ contract ActionGate {
         STATE_TRANSITION
     }
 
-    /// @notice Fronteira de agência entre chamadas puramente epistêmicas e ações infraestruturais executáveis.
+    /// @notice Fronteira de agência entre chamadas puramente epistêmicas (`EPISTEMIC_ADVISORY`) e ações
+    ///         infraestruturais executáveis (`INFRASTRUCTURAL_EXECUTABLE`, cobrindo `TOOL_CALL` e
+    ///         `STATE_TRANSITION`). Toda `ActionType` classificada em `INFRASTRUCTURAL_EXECUTABLE` exige
+    ///         obrigatoriamente OW-G2 (atestação TEE/prova) e OW-G3 (ancoragem probatória atestada) para
+    ///         modelos open-weight em modo estritamente fail-closed.
     enum AgencyThreshold {
         EPISTEMIC_ADVISORY,
         INFRASTRUCTURAL_EXECUTABLE
@@ -926,9 +930,9 @@ contract ActionGate {
         );
     }
 
-    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL`) vinculada a um recibo BitLLM
-    ///         com atestação TEE e política de microkernel, ancorando `AttestedEvidentiaryAnchoring` no
-    ///         `WormGraphReceiptAnchor` em modo estritamente fail-closed.
+    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`)
+    ///         vinculada a um recibo BitLLM com atestação TEE e política de microkernel, ancorando
+    ///         `AttestedEvidentiaryAnchoring` no `WormGraphReceiptAnchor` em modo estritamente fail-closed.
     function executeRequestV2WithBitLlmReceipt(
         ActionRequestV2 calldata req,
         IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
@@ -1112,7 +1116,8 @@ contract ActionGate {
 
         // 6a. G4: Validação fail-closed do recibo de inferência BitLLM e exigência de ancoragem probatória atestada
         bool hasV2ProofAttestation = digests.hasProofEnvelope || digests.hasDualFactor;
-        bool requiresAttestedAnchoring = req.actionType == ActionType.TOOL_CALL
+        bool requiresAttestedAnchoring = classifyAgencyThreshold(req.actionType)
+                == AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE
             && (hasBitLlmReceipt || (_isOpenWeightModel(req.modelId) && !hasV2ProofAttestation));
         if (requiresAttestedAnchoring && (!hasBitLlmReceipt || address(receiptAnchor) == address(0))) {
             revert MissingAttestedEvidentiaryAnchor();
@@ -1212,8 +1217,8 @@ contract ActionGate {
 
         if (requiresAttestedAnchoring) {
             if (
-                address(receiptAnchor) == address(0) || !hasBitLlmReceipt
-                    || bitLlmReceipt.teeQuoteHash == bytes32(0) || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
+                address(receiptAnchor) == address(0) || !hasBitLlmReceipt || bitLlmReceipt.teeQuoteHash == bytes32(0)
+                    || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
             ) {
                 revert MissingAttestedEvidentiaryAnchor();
             }
@@ -1258,13 +1263,25 @@ contract ActionGate {
         });
     }
 
-    /// @dev Indica se `modelId` possui hash de pesos open-weight registrado no `ModelRegistry`.
+    /// @dev Indica se `modelId` é classificado como modelo open-weight no `ModelRegistry`
+    ///      (via `modelWeightsHash`, `openWeightSpec.isOpenWeight` ou `isOpenWeightAdvisoryOnly`).
     function _isOpenWeightModel(bytes32 modelId) internal view returns (bool) {
         try modelRegistry.modelWeightsHash(modelId) returns (bytes32 weightsHash) {
-            return weightsHash != bytes32(0);
-        } catch {
-            return false;
-        }
+            if (weightsHash != bytes32(0)) {
+                return true;
+            }
+        } catch {}
+        try modelRegistry.openWeightSpec(modelId) returns (ModelRegistry.OpenWeightSpec memory spec) {
+            if (spec.isOpenWeight) {
+                return true;
+            }
+        } catch {}
+        try modelRegistry.isOpenWeightAdvisoryOnly(modelId) returns (bool advisoryOnly) {
+            if (advisoryOnly) {
+                return true;
+            }
+        } catch {}
+        return false;
     }
 
     /// @dev Valida o recibo BitLLM na camada G4 em modo estritamente fail-closed.
@@ -1325,6 +1342,13 @@ contract ActionGate {
     }
 
     /// @notice Classifica `ActionType` na fronteira de agência (`AgencyThreshold`) em modo fail-closed.
+    /// @dev Invariante canônica de interface (OW-G2 / OW-G3):
+    ///      - Apenas `ActionType.CHAT` é classificado como `AgencyThreshold.EPISTEMIC_ADVISORY`.
+    ///      - Toda outra `ActionType` (incluindo `ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`)
+    ///        é classificada como `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` e DEVE exigir
+    ///        obrigatoriamente OW-G2 (`CAP_PROOF_ENVELOPE`, `CAP_DUAL_FACTOR_BN254_TEE` ou recibo
+    ///        BitLLM/TEE válido) e OW-G3 (`AttestedEvidentiaryAnchoring` via `WormGraphReceiptAnchor`)
+    ///        para modelos open-weight, sem filtros ad-hoc por variante.
     function classifyAgencyThreshold(ActionType actionType) public pure returns (AgencyThreshold) {
         if (actionType == ActionType.CHAT) {
             return AgencyThreshold.EPISTEMIC_ADVISORY;
@@ -1333,9 +1357,10 @@ contract ActionGate {
     }
 
     /// @dev Enforcement fail-closed da fronteira `AgencyThreshold` para modelos open-weight.
-    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita `ActionType.TOOL_CALL`
-    ///      quando `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE +
-    ///      recibo probatório válido (independentemente de `capabilityFlags` opt-in).
+    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita toda ação classificada em
+    ///      `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` (`TOOL_CALL` e `STATE_TRANSITION`) quando
+    ///      `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE + recibo
+    ///      probatório válido (independentemente de `capabilityFlags` opt-in).
     function _enforceAgencyThreshold(
         ActionRequestV2 memory req,
         bytes32 messageHash,
@@ -1696,9 +1721,10 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED);
     }
 
-    /// @dev Enforça o `AgencyThreshold` em modo fail-closed: modelos registrados como open-weight
-    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em `ActionType.TOOL_CALL`
-    ///      exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`.
+    /// @dev Enforça o `AgencyThreshold` (OW-G2) em modo fail-closed: modelos registrados como open-weight
+    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em qualquer `ActionType` classificada
+    ///      como `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` (`TOOL_CALL` e `STATE_TRANSITION`) exigem
+    ///      obrigatoriamente `CAP_PROOF_ENVELOPE`, `CAP_DUAL_FACTOR_BN254_TEE` ou recibo BitLLM/TEE.
     function _checkAgencyThreshold(
         bytes32 modelId,
         ActionType actionType,
@@ -1707,7 +1733,10 @@ contract ActionGate {
         bool hasDualFactor,
         bool hasBitLlmReceipt
     ) internal view returns (bool ok, bytes32 reasonCode) {
-        if (!isV2 || actionType != ActionType.TOOL_CALL || hasBitLlmReceipt) {
+        if (
+            !isV2 || classifyAgencyThreshold(actionType) != AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE
+                || hasBitLlmReceipt
+        ) {
             return (true, ReasonCodes.APPROVED);
         }
         bytes32 weightsHash;
