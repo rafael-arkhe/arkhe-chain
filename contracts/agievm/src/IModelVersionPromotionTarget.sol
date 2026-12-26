@@ -31,6 +31,7 @@ interface IModelVersionPromotionTarget {
     error OpenWeightRequiresAdvisoryOnly();
     error OpenWeightBundleAlreadyBound(bytes32 modelId);
     error OpenWeightSpecAlreadyBound(bytes32 modelId);
+    error OpenWeightBundleRequired(bytes32 modelId);
     error MissingProvenanceOrIntegrity(bytes32 modelId);
     error InvalidArchExpressivityDigest();
     error ModelArchExpressivityDigestAlreadyBound(bytes32 modelId);
