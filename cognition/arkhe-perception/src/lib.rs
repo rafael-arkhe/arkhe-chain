@@ -238,8 +238,10 @@ pub fn parse_and_extract(input: &[u8]) -> Result<StructuredObservation, &'static
     }
 
     if trimmed.starts_with('{') {
-        let value: Value =
-            serde_json::from_str(trimmed).map_err(|_| "malformed observation JSON")?;
+        let value: Value = parse_json_str_strict(trimmed).map_err(|err| match err {
+            StrictJsonError::DuplicateKey(_) => "duplicate JSON key in observation payload",
+            StrictJsonError::InvalidJson(_) => "malformed observation JSON",
+        })?;
         let obj = value
             .as_object()
             .ok_or("observation JSON root must be an object")?;

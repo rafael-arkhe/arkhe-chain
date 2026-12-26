@@ -43,6 +43,7 @@ use tokio::{
 /// Entrada serializável de capacidade convertida em [`arkhe_gate::Capability`],
 /// alinhada ao formato de configuração do `arkhe-broker-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilitySpec {
     pub principal: String,
     pub action: String,
@@ -63,15 +64,16 @@ impl From<&CapabilitySpec> for Capability {
 
 /// Contrato de entrada do arquivo JSON de capacidades (`Vec<CapabilitySpec>` ou `{"capabilities": [...]}`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum CapabilitiesFile {
     List(Vec<CapabilitySpec>),
     Wrapped { capabilities: Vec<CapabilitySpec> },
 }
 
-/// Interpreta o JSON de capacidades retornando a lista tipada de [`CapabilitySpec`].
+/// Interpreta o JSON de capacidades em modo fail-closed (rejeitando chaves JSON duplicadas
+/// e campos desconhecidos) e retorna a lista tipada de [`CapabilitySpec`].
 pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String> {
-    let parsed: CapabilitiesFile = serde_json::from_str(raw)
+    let parsed: CapabilitiesFile = decode_json_line(raw)
         .map_err(|e| format!("falha ao interpretar JSON de capacidades: {e}"))?;
     Ok(match parsed {
         CapabilitiesFile::List(caps) => caps,
