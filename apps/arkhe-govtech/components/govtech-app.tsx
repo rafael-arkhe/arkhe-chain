@@ -46,7 +46,7 @@ export function GovtechApp({ initialTab = DEFAULT_GOVTECH_TAB }: { initialTab?: 
     await copyLinkText(canonicalUrl);
   }
   if (q.isPending) return <div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">Preparando o ambiente GovTech…</div>;
-  if (!data) return <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true"><h1>Arkhe GovTech</h1><p>{q.error?.message || 'Não foi possível carregar o ambiente.'}</p><button onClick={() => q.refetch()}>Tentar novamente</button></div>;
+  if (!data) return <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true"><h1>Arkhe GovTech</h1><p>{q.error?.message || 'Não foi possível carregar o ambiente.'}</p><button type="button" disabled={q.isFetching} onClick={() => void q.refetch()}>Tentar novamente</button></div>;
   const cases = data.cases.filter(c => (agency === DEFAULT_GOVTECH_FILTER_ALL || c.agency === agency) && (status === DEFAULT_GOVTECH_FILTER_ALL || c.status === status) && `${c.title} ${c.reference}`.toLowerCase().includes(filter.toLowerCase()));
   const evidenceActions = Array.from(new Set(data.events.map(e => e.event.action)));
   const filteredEvents = filterGovEvidenceEvents(data.events, { q: evidenceQuery, action: evidenceAction });
