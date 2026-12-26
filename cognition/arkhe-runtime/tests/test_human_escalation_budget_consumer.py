@@ -359,7 +359,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
     l8_priv, l8_pub = generate_authority_keypair()
     l8_registry = AuthorityKeyRegistry(trusted_pubkeys=(l8_pub,))
     controller = OperationalGovernanceController(
-        root_policy=RootPolicy(
+        root_policy=RootPolicy.test_only_fixture(
             policy_id="root-policy-asi2-budget-v1",
             policy_authority_id="p0-governance-authority",
             allowed_scopes=("asi2.actuate",),

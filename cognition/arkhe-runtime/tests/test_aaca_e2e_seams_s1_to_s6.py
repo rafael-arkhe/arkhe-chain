@@ -525,7 +525,7 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
             gate_id="A-G8",
         )
 
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-aaca-e2e-v1",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("bounded_operational_execution",),
