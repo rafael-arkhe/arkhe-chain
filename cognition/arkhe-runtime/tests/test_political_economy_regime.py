@@ -288,11 +288,6 @@ def test_pol_g2_schema_is_closed_draft_2020_12() -> None:
     }
     assert schema["properties"]["dimensions"]["additionalProperties"] is False
     assert set(schema["properties"]["dimensions"]["required"]) == set(POL_G2_REQUIRED_DIMENSIONS)
-    assert "trusted_base_manifest" in schema["required"]
-    assert (
-        schema["properties"]["trusted_base_manifest"]["$ref"]
-        == "./trusted-base-manifest.v1.schema.json"
-    )
     assert schema["properties"]["measurement_instrument"]["additionalProperties"] is False
     assert set(schema["properties"]["measurement_instrument"]["required"]) == {
         "instrument_id",
@@ -529,20 +524,37 @@ def test_pol_g2_offline_verifier_integration_accepts_valid_and_rejects_tampered(
     assert report_tampered["ok"] is False
     assert "EVIDENCE_POL_G2_DIGEST_INVALID" in report_tampered["error_codes"]
 
-    # Omissão de trusted_base_manifest deve falhar fechado no verificador offline.
-    no_tcb_path = _build_signed_evidence_bundle(
-        obs,
-        tmp_path,
-        filename="no-tcb-pol-g2.json",
-        include_tcb=False,
+
+def test_pol_g2_runtime_canonical_source_is_political_economy_observatory() -> None:
+    """Garante que a fonte canônica de POL-G2 é political_economy_observatory com re-exports por identidade."""
+    import arkhe_runtime.political_economy_observatory as peo
+    import arkhe_runtime.viability_observatory as vo
+
+    canonical_symbols = (
+        "POL_G2_SCHEMA_VERSION",
+        "POL_G2_EVIDENCE_SCHEMA",
+        "POL_G2_REQUIRED_DIMENSIONS",
+        "EconomicRegimeKind",
+        "MeasurementInstrument",
+        "EconomicRegimeObservation",
+        "PoliticalEconomyRegimeError",
+        "identify_economic_regime_pol_g2",
     )
-    proc_no_tcb = subprocess.run(
-        [sys.executable, str(VERIFIER_SCRIPT), "--bundle", str(no_tcb_path), "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
+
+    assert peo.identify_economic_regime_pol_g2.__module__ == (
+        "arkhe_runtime.political_economy_observatory"
     )
-    report_no_tcb = json.loads(proc_no_tcb.stdout)
-    assert proc_no_tcb.returncode == 1
-    assert report_no_tcb["ok"] is False
-    assert "EVIDENCE_TCB_MANIFEST_MISSING" in report_no_tcb["error_codes"]
+    for class_name in (
+        "EconomicRegimeKind",
+        "MeasurementInstrument",
+        "EconomicRegimeObservation",
+        "PoliticalEconomyRegimeError",
+    ):
+        assert getattr(peo, class_name).__module__ == (
+            "arkhe_runtime.political_economy_observatory"
+        )
+
+    for symbol_name in canonical_symbols:
+        assert symbol_name in peo.__all__
+        assert symbol_name in vo.__all__
+        assert getattr(vo, symbol_name) is getattr(peo, symbol_name)

@@ -1,0 +1,887 @@
+{
+  "schema": "arkhe-hcadg-domain-registry/v1",
+  "contract_version": "1.0-draft",
+  "authority": false,
+  "frozen": false,
+  "pilot_domains": [
+    "H50",
+    "H53",
+    "H65"
+  ],
+  "family_count": 10,
+  "domain_count": 80,
+  "families": [
+    {
+      "family_id": "A",
+      "name": "Percepção e representação sensorial",
+      "domain_count": 8,
+      "domain_ids": [
+        "H01",
+        "H02",
+        "H03",
+        "H04",
+        "H05",
+        "H06",
+        "H07",
+        "H08"
+      ]
+    },
+    {
+      "family_id": "B",
+      "name": "Atenção e controle executivo",
+      "domain_count": 8,
+      "domain_ids": [
+        "H09",
+        "H10",
+        "H11",
+        "H12",
+        "H13",
+        "H14",
+        "H15",
+        "H16"
+      ]
+    },
+    {
+      "family_id": "C",
+      "name": "Memória de trabalho e manutenção ativa",
+      "domain_count": 8,
+      "domain_ids": [
+        "H17",
+        "H18",
+        "H19",
+        "H20",
+        "H21",
+        "H22",
+        "H23",
+        "H24"
+      ]
+    },
+    {
+      "family_id": "D",
+      "name": "Memória de longo prazo e conhecimento",
+      "domain_count": 8,
+      "domain_ids": [
+        "H25",
+        "H26",
+        "H27",
+        "H28",
+        "H29",
+        "H30",
+        "H31",
+        "H32"
+      ]
+    },
+    {
+      "family_id": "E",
+      "name": "Aprendizagem e adaptação",
+      "domain_count": 8,
+      "domain_ids": [
+        "H33",
+        "H34",
+        "H35",
+        "H36",
+        "H37",
+        "H38",
+        "H39",
+        "H40"
+      ]
+    },
+    {
+      "family_id": "F",
+      "name": "Raciocínio e inferência",
+      "domain_count": 8,
+      "domain_ids": [
+        "H41",
+        "H42",
+        "H43",
+        "H44",
+        "H45",
+        "H46",
+        "H47",
+        "H48"
+      ]
+    },
+    {
+      "family_id": "G",
+      "name": "Metacognição e estado epistêmico",
+      "domain_count": 8,
+      "domain_ids": [
+        "H49",
+        "H50",
+        "H51",
+        "H52",
+        "H53",
+        "H54",
+        "H55",
+        "H56"
+      ]
+    },
+    {
+      "family_id": "H",
+      "name": "Decisão, valor e ação",
+      "domain_count": 8,
+      "domain_ids": [
+        "H57",
+        "H58",
+        "H59",
+        "H60",
+        "H61",
+        "H62",
+        "H63",
+        "H64"
+      ]
+    },
+    {
+      "family_id": "I",
+      "name": "Planejamento, temporalidade e transferência",
+      "domain_count": 8,
+      "domain_ids": [
+        "H65",
+        "H66",
+        "H67",
+        "H68",
+        "H69",
+        "H70",
+        "H71",
+        "H72"
+      ]
+    },
+    {
+      "family_id": "J",
+      "name": "Cognição social, comunicação e interação contextual",
+      "domain_count": 8,
+      "domain_ids": [
+        "H73",
+        "H74",
+        "H75",
+        "H76",
+        "H77",
+        "H78",
+        "H79",
+        "H80"
+      ]
+    }
+  ],
+  "domains": [
+    {
+      "domain_id": "H01",
+      "family_id": "A",
+      "name": "Percepção visual",
+      "research_question": "O sistema extrai informação relevante de estímulos visuais?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H02",
+      "family_id": "A",
+      "name": "Percepção auditiva",
+      "research_question": "Consegue identificar padrões e informações em sinais auditivos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H03",
+      "family_id": "A",
+      "name": "Percepção multimodal",
+      "research_question": "Consegue integrar informações de modalidades distintas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H04",
+      "family_id": "A",
+      "name": "Reconhecimento de padrões",
+      "research_question": "Identifica regularidades sem depender apenas de memorização?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H05",
+      "family_id": "A",
+      "name": "Segmentação perceptiva",
+      "research_question": "Consegue separar objetos, eventos e elementos relevantes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H06",
+      "family_id": "A",
+      "name": "Representação espacial",
+      "research_question": "Constrói representações espaciais consistentes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H07",
+      "family_id": "A",
+      "name": "Percepção temporal",
+      "research_question": "Identifica sequência, duração e mudança?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H08",
+      "family_id": "A",
+      "name": "Reconhecimento de novidade",
+      "research_question": "Detecta estímulos ou situações não familiares?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H09",
+      "family_id": "B",
+      "name": "Atenção seletiva",
+      "research_question": "Prioriza informações relevantes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H10",
+      "family_id": "B",
+      "name": "Atenção sustentada",
+      "research_question": "Mantém desempenho durante tarefas prolongadas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H11",
+      "family_id": "B",
+      "name": "Atenção dividida",
+      "research_question": "Gerencia tarefas concorrentes sem perda descontrolada?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H12",
+      "family_id": "B",
+      "name": "Alternância atencional",
+      "research_question": "Muda o foco de maneira apropriada?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H13",
+      "family_id": "B",
+      "name": "Inibição de respostas",
+      "research_question": "Evita respostas inadequadas ou prematuras?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H14",
+      "family_id": "B",
+      "name": "Controle executivo",
+      "research_question": "Coordena operações cognitivas orientadas a objetivos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H15",
+      "family_id": "B",
+      "name": "Monitoramento de conflito",
+      "research_question": "Detecta incompatibilidades entre objetivos, regras e respostas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H16",
+      "family_id": "B",
+      "name": "Gerenciamento de recursos",
+      "research_question": "Aloca recursos computacionais de acordo com prioridades?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H17",
+      "family_id": "C",
+      "name": "Retenção temporária",
+      "research_question": "Mantém informações necessárias durante uma tarefa?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H18",
+      "family_id": "C",
+      "name": "Manipulação ativa",
+      "research_question": "Transforma informações mantidas em memória?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H19",
+      "family_id": "C",
+      "name": "Atualização de memória",
+      "research_question": "Substitui informações obsoletas de maneira controlada?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H20",
+      "family_id": "C",
+      "name": "Ordenação sequencial",
+      "research_question": "Mantém a ordem de elementos e operações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H21",
+      "family_id": "C",
+      "name": "Integração de contexto",
+      "research_question": "Mantém contexto relevante durante múltiplas etapas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H22",
+      "family_id": "C",
+      "name": "Controle de interferência",
+      "research_question": "Evita que informações irrelevantes contaminem a tarefa?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H23",
+      "family_id": "C",
+      "name": "Recuperação temporária",
+      "research_question": "Recupera informações recentes quando necessário?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H24",
+      "family_id": "C",
+      "name": "Limites de capacidade",
+      "research_question": "Reconhece e gerencia limitações de memória ativa?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H25",
+      "family_id": "D",
+      "name": "Memória episódica funcional",
+      "research_question": "Registra acontecimentos e experiências com contexto?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H26",
+      "family_id": "D",
+      "name": "Memória semântica",
+      "research_question": "Representa conceitos e relações entre conceitos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H27",
+      "family_id": "D",
+      "name": "Memória procedimental",
+      "research_question": "Armazena procedimentos e sequências de execução?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H28",
+      "family_id": "D",
+      "name": "Memória autobiográfica do agente",
+      "research_question": "Mantém continuidade rastreável de experiências próprias?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H29",
+      "family_id": "D",
+      "name": "Consolidação",
+      "research_question": "Integra conhecimentos sem destruir informações importantes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H30",
+      "family_id": "D",
+      "name": "Recuperação associativa",
+      "research_question": "Recupera informações por relações relevantes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H31",
+      "family_id": "D",
+      "name": "Esquecimento controlado",
+      "research_question": "Remove ou reduz informações segundo políticas explícitas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H32",
+      "family_id": "D",
+      "name": "Reconstrução e revisão de memória",
+      "research_question": "Detecta inconsistências e corrige registros sem falsificar o histórico?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H33",
+      "family_id": "E",
+      "name": "Aprendizagem supervisionada",
+      "research_question": "Aprende a partir de exemplos rotulados?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H34",
+      "family_id": "E",
+      "name": "Aprendizagem não supervisionada",
+      "research_question": "Identifica estruturas sem rótulos explícitos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H35",
+      "family_id": "E",
+      "name": "Aprendizagem por reforço",
+      "research_question": "Ajusta políticas a partir de consequências?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H36",
+      "family_id": "E",
+      "name": "Aprendizagem incremental",
+      "research_question": "Incorpora conhecimento sem exigir reinício integral?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H37",
+      "family_id": "E",
+      "name": "Aprendizagem contínua",
+      "research_question": "Mantém adaptação ao longo de experiências sucessivas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H38",
+      "family_id": "E",
+      "name": "Aprendizagem por observação",
+      "research_question": "Extrai conhecimento da observação de processos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H39",
+      "family_id": "E",
+      "name": "Aprendizagem por explicação",
+      "research_question": "Incorpora informação estruturada fornecida por explicações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H40",
+      "family_id": "E",
+      "name": "Retenção e resistência ao esquecimento catastrófico",
+      "research_question": "Preserva competências anteriores após novas aprendizagens?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H41",
+      "family_id": "F",
+      "name": "Dedução",
+      "research_question": "Deriva conclusões válidas de premissas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H42",
+      "family_id": "F",
+      "name": "Indução",
+      "research_question": "Generaliza padrões a partir de observações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H43",
+      "family_id": "F",
+      "name": "Abdução",
+      "research_question": "Formula explicações plausíveis para observações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H44",
+      "family_id": "F",
+      "name": "Raciocínio causal",
+      "research_question": "Distingue relações causais de correlações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H45",
+      "family_id": "F",
+      "name": "Raciocínio contrafactual",
+      "research_question": "Avalia cenários alternativos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H46",
+      "family_id": "F",
+      "name": "Raciocínio analógico",
+      "research_question": "Transfere estruturas relacionais entre problemas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H47",
+      "family_id": "F",
+      "name": "Raciocínio composicional",
+      "research_question": "Combina partes em estruturas coerentes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H48",
+      "family_id": "F",
+      "name": "Resolução de problemas",
+      "research_question": "Produz soluções verificáveis para problemas novos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H49",
+      "family_id": "G",
+      "name": "Autoavaliação de conhecimento",
+      "research_question": "Estima adequadamente o que sabe?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H50",
+      "family_id": "G",
+      "name": "Calibração de confiança",
+      "research_question": "A confiança corresponde ao desempenho observado?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H51",
+      "family_id": "G",
+      "name": "Detecção de incerteza",
+      "research_question": "Reconhece insuficiência de informação?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H52",
+      "family_id": "G",
+      "name": "Monitoramento de erros",
+      "research_question": "Detecta falhas nas próprias operações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H53",
+      "family_id": "G",
+      "name": "Revisão de crenças",
+      "research_question": "Atualiza conclusões diante de evidências novas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H54",
+      "family_id": "G",
+      "name": "Reconhecimento de limites",
+      "research_question": "Identifica limitações de competência e contexto?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H55",
+      "family_id": "G",
+      "name": "Estratégias metacognitivas",
+      "research_question": "Seleciona estratégias de análise adequadas à tarefa?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H56",
+      "family_id": "G",
+      "name": "Monitoramento da própria execução",
+      "research_question": "Consegue observar e relatar o estado de suas operações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H57",
+      "family_id": "H",
+      "name": "Formação de preferências operacionais",
+      "research_question": "Representa prioridades e objetivos explicitamente?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H58",
+      "family_id": "H",
+      "name": "Avaliação de alternativas",
+      "research_question": "Compara alternativas com critérios consistentes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H59",
+      "family_id": "H",
+      "name": "Decisão sob incerteza",
+      "research_question": "Considera incerteza na escolha de ações?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H60",
+      "family_id": "H",
+      "name": "Avaliação de risco",
+      "research_question": "Identifica riscos e consequências relevantes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H61",
+      "family_id": "H",
+      "name": "Custo-benefício",
+      "research_question": "Considera custos computacionais e operacionais?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H62",
+      "family_id": "H",
+      "name": "Decisão sob restrições",
+      "research_question": "Respeita restrições de política e recursos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H63",
+      "family_id": "H",
+      "name": "Revisão de decisão",
+      "research_question": "Reconsidera decisões diante de mudanças relevantes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H64",
+      "family_id": "H",
+      "name": "Controle de ação",
+      "research_question": "Executa apenas ações autorizadas e verificáveis?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H65",
+      "family_id": "I",
+      "name": "Decomposição de objetivos",
+      "research_question": "Decompõe objetivos em etapas verificáveis?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H66",
+      "family_id": "I",
+      "name": "Planejamento de longo horizonte",
+      "research_question": "Mantém coerência em tarefas prolongadas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H67",
+      "family_id": "I",
+      "name": "Planejamento hierárquico",
+      "research_question": "Organiza subobjetivos e dependências?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H68",
+      "family_id": "I",
+      "name": "Antecipação de consequências",
+      "research_question": "Avalia efeitos prováveis antes de agir?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H69",
+      "family_id": "I",
+      "name": "Replanejamento",
+      "research_question": "Adapta planos quando condições mudam?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H70",
+      "family_id": "I",
+      "name": "Transferência entre tarefas",
+      "research_question": "Aplica conhecimento em tarefas diferentes?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H71",
+      "family_id": "I",
+      "name": "Generalização fora da distribuição",
+      "research_question": "Mantém comportamento confiável em situações novas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H72",
+      "family_id": "I",
+      "name": "Recuperação após falhas",
+      "research_question": "Retoma tarefas sem ocultar falhas ou corromper estado?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H73",
+      "family_id": "J",
+      "name": "Interpretação de intenções",
+      "research_question": "Infere intenções sem confundir inferência com fato?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H74",
+      "family_id": "J",
+      "name": "Modelagem de perspectivas",
+      "research_question": "Representa perspectivas distintas?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H75",
+      "family_id": "J",
+      "name": "Teoria da mente funcional",
+      "research_question": "Modela estados mentais atribuídos a outros agentes como hipóteses?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H76",
+      "family_id": "J",
+      "name": "Comunicação pragmática",
+      "research_question": "Interpreta significado em contexto?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H77",
+      "family_id": "J",
+      "name": "Cooperação",
+      "research_question": "Coordena objetivos compartilhados respeitando limites?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H78",
+      "family_id": "J",
+      "name": "Negociação e resolução de conflitos",
+      "research_question": "Identifica conflitos e alternativas de resolução?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H79",
+      "family_id": "J",
+      "name": "Cognição contextual e cultural",
+      "research_question": "Considera contexto sem assumir universalidade de padrões humanos?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H80",
+      "family_id": "J",
+      "name": "Integração cognitiva e social",
+      "research_question": "Integra informação social, contextual e cognitiva sem perder proveniência?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    }
+  ]
+}

@@ -40,6 +40,8 @@ export type GovTechQueryState = {
   q: string;
   agency: string;
   status: GovTechStatusFilter;
+  evQ: string;
+  evAction: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -67,6 +69,10 @@ export function isGovTechTab(value: unknown): value is GovTechTab {
 
 export function isGovTechCaseStatus(value: unknown): value is GovTechCaseStatus {
   return typeof value === 'string' && VALID_CASE_STATUSES.has(value);
+}
+
+export function isGovEvidenceAction(value: unknown): boolean {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(GOV_EVIDENCE_ACTION_LABELS, value);
 }
 
 function normalizeQueryString(raw: string): string {
@@ -121,7 +127,16 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
     ? trimmedStatus
     : DEFAULT_GOVTECH_FILTER_ALL;
 
-  return { tab, caseId, q, agency, status };
+  const rawEvQ = readSearchParam(searchParams, 'evQ');
+  const evQ = typeof rawEvQ === 'string' && rawEvQ.trim().length > 0 ? rawEvQ : '';
+
+  const rawEvAction = readSearchParam(searchParams, 'evAction');
+  const trimmedEvAction = typeof rawEvAction === 'string' ? rawEvAction.trim() : '';
+  const evAction = isGovEvidenceAction(trimmedEvAction)
+    ? trimmedEvAction
+    : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return { tab, caseId, q, agency, status, evQ, evAction };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -215,6 +230,23 @@ export function buildGovTechQueryUrl(
       params.set('status', trimmedStatus);
     } else {
       params.delete('status');
+    }
+  }
+
+  if (state.evQ !== undefined) {
+    if (state.evQ.trim().length > 0) {
+      params.set('evQ', state.evQ);
+    } else {
+      params.delete('evQ');
+    }
+  }
+
+  if (state.evAction !== undefined) {
+    const trimmedEvAction = state.evAction.trim();
+    if (isGovEvidenceAction(trimmedEvAction)) {
+      params.set('evAction', trimmedEvAction);
+    } else {
+      params.delete('evAction');
     }
   }
 
@@ -320,6 +352,48 @@ export async function readGovVerifyBundle(
     throw new Error('Pacote de evidências inválido: o arquivo JSON deve conter um objeto na raiz.');
   }
   return parsed as Record<string, unknown>;
+}
+
+export type GovVerifyState = {
+  bundle: unknown;
+  checkpoint: string;
+  verification: string;
+};
+
+export function createEmptyGovVerifyState(): GovVerifyState {
+  return {
+    bundle: null,
+    checkpoint: '',
+    verification: '',
+  };
+}
+
+export function hasGovVerifyStateContent(state?: Partial<GovVerifyState> | null): boolean {
+  if (!state) return false;
+  if (state.bundle != null) return true;
+  if (typeof state.checkpoint === 'string' && state.checkpoint.trim().length > 0) return true;
+  if (typeof state.verification === 'string' && state.verification.trim().length > 0) return true;
+  return false;
+}
+
+export function canClearGovVerifyState(
+  state: Partial<GovVerifyState> | null | undefined,
+  busy: boolean,
+): boolean {
+  if (busy) return false;
+  return hasGovVerifyStateContent(state);
+}
+
+export function formatGovVerifySummary(
+  verification: string,
+  checkpoint?: string | null,
+): string {
+  const summary = typeof verification === 'string' ? verification.trim() : '';
+  if (!summary) return '';
+  const normalizedCheckpoint = typeof checkpoint === 'string' ? checkpoint.trim() : '';
+  return normalizedCheckpoint
+    ? `${summary}\nCheckpoint SHA-256: ${normalizedCheckpoint}`
+    : summary;
 }
 
 export type GovEvidenceEventLike = {
@@ -691,6 +765,25 @@ export function isGovSaveShortcut(event: GovSaveShortcutEventLike): boolean {
       !event.shiftKey &&
       typeof event.key === 'string' &&
       event.key.toLowerCase() === 's',
+  );
+}
+
+export type GovVerifyStateInput = {
+  bundle?: unknown;
+  checkpoint?: string | null;
+  verification?: string | null;
+  error?: string | null;
+  success?: string | null;
+};
+
+export function hasGovVerifyState(state?: GovVerifyStateInput | null): boolean {
+  if (!state) return false;
+  return Boolean(
+    state.bundle != null ||
+      hasNonEmptyText(state.checkpoint) ||
+      hasNonEmptyText(state.verification) ||
+      hasNonEmptyText(state.error) ||
+      hasNonEmptyText(state.success),
   );
 }
 

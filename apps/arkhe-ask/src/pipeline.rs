@@ -26,6 +26,7 @@ use tracing::Instrument;
 pub use arkhe_rag::citation::CitationError;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoredChunk {
     pub tenant_id: String,
     pub id: String,
@@ -127,6 +128,7 @@ impl<T: LlmProvider + ?Sized> LlmProvider for Box<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CitationProof {
     pub tenant_id: String,
     /// Evidence ids the returned claims cite, in first-citation order.
@@ -136,6 +138,7 @@ pub struct CitationProof {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AskResponse {
     pub answer: String,
     pub claims: Vec<ClaimData>,

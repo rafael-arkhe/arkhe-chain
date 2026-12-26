@@ -24,6 +24,7 @@ import {
   GOV_EMPTY_BUNDLE_ERROR,
   GOV_EMPTY_PEM_ERROR,
   GOV_EMPTY_SOURCE_ERROR,
+  GOV_EVIDENCE_ACTION_LABELS,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -31,11 +32,17 @@ import {
   GOVTECH_TABS,
   buildGovTechQueryUrl,
   buildGovTechUrl,
+  canClearGovVerifyState,
   clearGovCaseDraft,
+  createEmptyGovVerifyState,
   filterGovEvidenceEvents,
   formatGovDraftSavedTime,
   formatGovEvidenceCsv,
+  formatGovVerifySummary,
   hasGovCaseDraftContent,
+  hasGovVerifyState,
+  hasGovVerifyStateContent,
+  isGovEvidenceAction,
   isGovSaveShortcut,
   parseGovTechQueryState,
   parseGovTechTab,
@@ -161,6 +168,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: 'contrato merenda',
     agency: 'semed',
     status: 'review',
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   };
 
   const builtUrl = buildGovTechQueryUrl(fullState);
@@ -201,6 +210,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: 'contrato merenda',
     agency: 'semed',
     status: 'review',
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Clearing queue filters removes q, agency, and status from URL
@@ -215,6 +226,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Safe fallback for invalid or missing parameters
@@ -224,6 +237,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
   assert.deepEqual(
     parseGovTechQueryState('?tab=cases&case=%20%20&q=%20%20&agency=all&status=invalido'),
@@ -233,6 +248,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
       q: '',
       agency: DEFAULT_GOVTECH_FILTER_ALL,
       status: DEFAULT_GOVTECH_FILTER_ALL,
+      evQ: '',
+      evAction: DEFAULT_GOVTECH_FILTER_ALL,
     },
   );
   assert.deepEqual(parseGovTechQueryState('?tab=overview&case=case-2026-001'), {
@@ -241,6 +258,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Canonical case share link omits unrelated filters when built without currentParams
@@ -1798,5 +1817,257 @@ test('GovtechShell: logout fail-closed via useLogoutAction e retry travado com i
     appSrc,
     /if\s*\(\s*!data\s*\)\s*return\s*<div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">[\s\S]*?<button\s+type="button"\s+disabled=\{q\.isFetching\}\s+onClick=\{\(\)\s*=>\s*void\s+q\.refetch\(\)\}>\{q\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}<\/button>/,
     'botão Tentar novamente no erro de carregamento de components/govtech-app.tsx deve declarar type="button", disabled={q.isFetching} e label condicional "Tentando novamente…"',
+  );
+});
+
+test('GovtechApp consome caseCount, nextCursor e paginação explícita por beforeRowid sem truncamento silencioso', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.ok(appSrc.includes('data.caseCount'), 'GovtechApp deve exibir data.caseCount como total de processos');
+  assert.ok(appSrc.includes('data?.nextCursor'), 'GovtechApp deve consumir nextCursor retornado por /api/govtech');
+  assert.ok(
+    appSrc.includes('govtech?beforeRowid=${encodeURIComponent(effectiveNextCursor)}'),
+    'GovtechApp deve solicitar a página seguinte via beforeRowid',
+  );
+  assert.ok(
+    appSrc.includes('Carregar mais processos') && appSrc.includes('disabled={loadingMore || busy}'),
+    'GovtechApp deve oferecer botão explícito para carregar mais processos sem reentrância',
+  );
+});
+
+test('test_govtech_verify_clear_and_copy_summary_controls', () => {
+  // 1. Contrato puro dos helpers de estado do verificador
+  const empty = createEmptyGovVerifyState();
+  assert.deepEqual(empty, { bundle: null, checkpoint: '', verification: '' });
+  assert.equal(hasGovVerifyStateContent(null), false);
+  assert.equal(hasGovVerifyStateContent(undefined), false);
+  assert.equal(hasGovVerifyStateContent(empty), false);
+  assert.equal(hasGovVerifyStateContent({ bundle: null, checkpoint: '   ', verification: '  ' }), false);
+
+  assert.equal(hasGovVerifyStateContent({ bundle: {} }), true);
+  assert.equal(hasGovVerifyStateContent({ checkpoint: 'a'.repeat(64) }), true);
+  assert.equal(hasGovVerifyStateContent({ verification: '3 eventos verificados.' }), true);
+
+  // Guarda fail-closed de limpeza: exige conteúdo e busy === false
+  assert.equal(canClearGovVerifyState(empty, false), false);
+  assert.equal(canClearGovVerifyState({ bundle: {} }, true), false);
+  assert.equal(canClearGovVerifyState({ checkpoint: 'a'.repeat(64) }, true), false);
+  assert.equal(canClearGovVerifyState({ verification: '3 eventos verificados.' }, true), false);
+  assert.equal(canClearGovVerifyState({ bundle: {} }, false), true);
+  assert.equal(canClearGovVerifyState({ checkpoint: 'a'.repeat(64) }, false), true);
+  assert.equal(canClearGovVerifyState({ verification: '3 eventos verificados.' }, false), true);
+
+  // Formatação do resumo copiável
+  assert.equal(formatGovVerifySummary(''), '');
+  assert.equal(formatGovVerifySummary('   ', 'a'.repeat(64)), '');
+  assert.equal(
+    formatGovVerifySummary('  4 eventos verificados · Executado.  '),
+    '4 eventos verificados · Executado.',
+  );
+  assert.equal(
+    formatGovVerifySummary('4 eventos verificados · Executado.', '  abcd1234  '),
+    '4 eventos verificados · Executado.\nCheckpoint SHA-256: abcd1234',
+  );
+
+  // 2. Teste consumidor na aba verify de components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(
+    verifyStart !== -1 && queueStart > verifyStart,
+    "Aba 'verify' deve existir antes de 'queue' em components/govtech-app.tsx",
+  );
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  // Hook useClipboardCopy dedicado para o resumo da verificação (sem navigator.clipboard direto)
+  assert.match(
+    appSrc,
+    /const\s*\{[^}]*\bverifyCopyStatus\b[^}]*\bverifyCopyAnnouncement\b[^}]*\bcopyVerifyText\b[^}]*\bresetVerifyCopy\b[^}]*\bverifyCopyLiveRegionProps\b[^}]*\}\s*=\s*useClipboardCopy\(\s*\{[\s\S]*?copiedAnnouncement:\s*'Resumo da verificação copiado\.'[\s\S]*?errorAnnouncement:\s*'Não foi possível copiar o resumo da verificação\.'/,
+    'GovtechApp deve instanciar useClipboardCopy dedicado para o resumo da verificação em pt-BR',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /navigator\.clipboard\.writeText/,
+    'GovtechApp não deve chamar navigator.clipboard.writeText diretamente',
+  );
+
+  // Handler clearVerifyState com trava busy fail-closed e uso de createEmptyGovVerifyState()
+  assert.match(
+    appSrc,
+    /function\s+clearVerifyState\s*\(\)\s*\{[\s\S]*?if\s*\(\s*busy\s*\)\s*return;[\s\S]*?createEmptyGovVerifyState\(\)[\s\S]*?resetVerifyCopy\(\{\s*clearAnnouncement:\s*true\s*\}\)/,
+    'GovtechApp deve declarar clearVerifyState() com trava fail-closed if (busy) return e createEmptyGovVerifyState()',
+  );
+
+  // Handler copyVerifySummary usando formatGovVerifySummary e copyVerifyText
+  assert.match(
+    appSrc,
+    /async\s+function\s+copyVerifySummary\s*\(\)\s*\{[\s\S]*?if\s*\(\s*busy\s*\)\s*return;[\s\S]*?formatGovVerifySummary\(\s*verification\s*,\s*checkpoint\s*\)[\s\S]*?copyVerifyText\(/,
+    'GovtechApp deve declarar copyVerifySummary() usando formatGovVerifySummary(verification, checkpoint) e copyVerifyText()',
+  );
+
+  // Botão "Limpar" na aba verify com trava busy via canClearGovVerifyState
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{!canClearGovVerifyState\(\{\s*bundle\s*,\s*checkpoint\s*,\s*verification\s*\},\s*busy\)\}[^>]*onClick=\{clearVerifyState\}[^>]*>[\s\S]*?Limpar<\/button>/,
+    'Aba verify deve expor botão "Limpar" travado por canClearGovVerifyState({ bundle, checkpoint, verification }, busy)',
+  );
+
+  // Botão "Copiar resumo" na aba verify via useClipboardCopy + live region
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{busy\}[^>]*onClick=\{\(\)\s*=>\s*void\s+copyVerifySummary\(\)\}[^>]*>[\s\S]*?'Resumo copiado'\s*:\s*'Copiar resumo'[\s\S]*?<\/button>/,
+    'Aba verify deve expor botão "Copiar resumo" (alternando para "Resumo copiado") via copyVerifySummary()',
+  );
+  assert.match(
+    verifyTabSrc,
+    /\{\.\.\.verifyCopyLiveRegionProps\}>\{verifyCopyAnnouncement\}/,
+    'Aba verify deve expor live region acessível para o status de cópia do resumo',
+  );
+});
+
+test('test_govtech_evidence_url_sync_and_verify_state_contract', () => {
+  // Round-trip de evQ e todas as ações válidas de evidência
+  for (const action of Object.keys(GOV_EVIDENCE_ACTION_LABELS)) {
+    assert.equal(isGovEvidenceAction(action), true);
+    const url = buildGovTechQueryUrl({ tab: 'evidence', evQ: 'Ana Silva', evAction: action });
+    assert.equal(url, `/?tab=evidence&evQ=Ana+Silva&evAction=${encodeURIComponent(action)}`);
+    const parsed = parseGovTechQueryState(url);
+    assert.equal(parsed.tab, 'evidence');
+    assert.equal(parsed.evQ, 'Ana Silva');
+    assert.equal(parsed.evAction, action);
+  }
+
+  // Sanitização fail-closed para evAction inválido ou chave de protótipo -> fallback 'all'
+  for (const invalidAction of ['invalida', 'all', '  ', 'toString', '__proto__', 'constructor']) {
+    assert.equal(isGovEvidenceAction(invalidAction), false);
+    const parsed = parseGovTechQueryState(`?tab=evidence&evQ=%20%20&evAction=${encodeURIComponent(invalidAction)}`);
+    assert.equal(parsed.evQ, '');
+    assert.equal(parsed.evAction, DEFAULT_GOVTECH_FILTER_ALL);
+
+    const built = buildGovTechQueryUrl({ tab: 'evidence', evQ: '   ', evAction: invalidAction });
+    assert.equal(built, '/?tab=evidence');
+  }
+
+  // Limpeza de evQ e evAction remove ambos os parâmetros da URL preservando tab=evidence
+  const activeEvidenceUrl = buildGovTechQueryUrl({ tab: 'evidence', evQ: 'hash-42', evAction: 'approve' });
+  assert.equal(activeEvidenceUrl, '/?tab=evidence&evQ=hash-42&evAction=approve');
+  const clearedEvidenceUrl = buildGovTechQueryUrl(
+    { tab: 'evidence', evQ: '', evAction: DEFAULT_GOVTECH_FILTER_ALL },
+    new URLSearchParams(activeEvidenceUrl.slice(2)),
+  );
+  assert.equal(clearedEvidenceUrl, '/?tab=evidence');
+
+  // Helper puro hasGovVerifyState
+  assert.equal(hasGovVerifyState(undefined), false);
+  assert.equal(hasGovVerifyState(null), false);
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: '', success: '' }),
+    false,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: undefined, checkpoint: '   ', verification: '  ', error: ' ', success: '' }),
+    false,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: { events: [] }, checkpoint: '', verification: '', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: 'a'.repeat(64), verification: '', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '2 eventos verificados', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: 'Pacote JSON inválido.', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: '', success: 'Pacote carregado.' }),
+    true,
+  );
+});
+
+test('test_govtech_app_consumer_evidence_url_sync_and_verify_actions', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  // 1. Aba evidence: sem useState local para evidenceQuery/evidenceAction; sincronizada via queryState + updateQuery(..., 'replace')
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*evidenceQuery\s*,\s*setEvidenceQuery\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter useState local para evidenceQuery',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*evidenceAction\s*,\s*setEvidenceAction\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter useState local para evidenceAction',
+  );
+  assert.match(appSrc, /evidenceQuery\s*=\s*queryState\.evQ/, 'govtech-app.tsx deve derivar evidenceQuery de queryState.evQ');
+  assert.match(appSrc, /evidenceAction\s*=\s*queryState\.evAction/, 'govtech-app.tsx deve derivar evidenceAction de queryState.evAction');
+
+  const evidenceStart = appSrc.indexOf("tab === 'evidence'");
+  const connectorsStart = appSrc.indexOf("tab === 'connectors'");
+  assert.ok(evidenceStart !== -1 && connectorsStart > evidenceStart);
+  const evidenceTabSrc = appSrc.slice(evidenceStart, connectorsStart);
+
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*e\.target\.value\s*\},\s*'replace'\)/,
+    'Input de busca na aba evidence deve atualizar evQ na URL com replace',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evAction:\s*e\.target\.value\s*\},\s*'replace'\)/,
+    'Select de ação na aba evidence deve atualizar evAction na URL com replace',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*'',\s*evAction:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\)/,
+    'Botão Limpar na aba evidence deve resetar evQ e evAction na URL com replace',
+  );
+
+  // 2. Aba verify: botão Limpar travado por canClearGovVerifyState e botão Copiar resumo conectado a useClipboardCopy
+  assert.match(
+    appSrc,
+    /copiedAnnouncement:\s*'Resumo da verificação copiado\.'/,
+    'govtech-app.tsx deve configurar useClipboardCopy dedicado para resumo da verificação',
+  );
+  assert.match(
+    appSrc,
+    /errorAnnouncement:\s*'Não foi possível copiar o resumo da verificação\.'/,
+    'govtech-app.tsx deve configurar anúncio de erro para cópia do resumo da verificação',
+  );
+
+  const clearMatch = appSrc.match(/function clearVerifyState\(\) \{[\s\S]*?\n  \}/);
+  assert.ok(clearMatch, 'clearVerifyState deve existir em components/govtech-app.tsx');
+  const clearSrc = clearMatch[0];
+  assert.match(clearSrc, /if\s*\(\s*busy\s*\)\s*return;/, 'clearVerifyState deve respeitar busy');
+  assert.match(clearSrc, /setBundle\(empty\.bundle\)/, 'clearVerifyState deve limpar bundle');
+  assert.match(clearSrc, /setCheckpoint\(empty\.checkpoint\)/, 'clearVerifyState deve limpar checkpoint');
+  assert.match(clearSrc, /setVerification\(empty\.verification\)/, 'clearVerifyState deve limpar verification');
+  assert.match(clearSrc, /setError\(''\)/, 'clearVerifyState deve limpar error');
+  assert.match(clearSrc, /setSuccess\(''\)/, 'clearVerifyState deve limpar success');
+  assert.match(clearSrc, /resetVerifyCopy\(\{\s*clearAnnouncement:\s*true\s*\}\)/, 'clearVerifyState deve limpar estado de cópia');
+
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(verifyStart !== -1 && queueStart > verifyStart);
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{!canClearGovVerifyState\(\{\s*bundle,\s*checkpoint,\s*verification\s*\},\s*busy\)\}[^>]*onClick=\{clearVerifyState\}[^>]*>[\s\S]*?Limpar<\/button>/,
+    'Aba verify deve renderizar botão Limpar travado por canClearGovVerifyState',
+  );
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{busy\}[^>]*onClick=\{\(\)\s*=>\s*void\s+copyVerifySummary\(\)\}[^>]*>[\s\S]*Copiar resumo[\s\S]*<\/button>/,
+    'Aba verify deve renderizar botão Copiar resumo conectado a copyVerifySummary()',
+  );
+  assert.match(
+    verifyTabSrc,
+    /\{\.\.\.verifyCopyLiveRegionProps\}>\{verifyCopyAnnouncement\}/,
+    'Aba verify deve expor live region aria-live="polite" via verifyCopyLiveRegionProps',
   );
 });

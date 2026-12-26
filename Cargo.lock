@@ -498,6 +498,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "pyo3",
+ "serde",
  "serde_json",
 ]
 
@@ -825,6 +826,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -947,6 +949,7 @@ dependencies = [
  "arkhe-barrier",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-protocol",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -1346,7 +1349,9 @@ dependencies = [
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
+ "hex",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -2026,10 +2031,12 @@ dependencies = [
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-health",
+ "arkhe-inference-router",
  "arkhe-kernel",
  "arkhe-l10n",
  "arkhe-learning",
  "arkhe-lease-distributor",
+ "arkhe-memory",
  "arkhe-metacognition",
  "arkhe-observability",
  "arkhe-onchain-client",

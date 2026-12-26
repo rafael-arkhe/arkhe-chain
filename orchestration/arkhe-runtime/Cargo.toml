@@ -19,6 +19,7 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent", optional = true }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk", optional = true }
+arkhe-inference-router = { workspace = true, optional = true }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
 arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 arkhe-health = { path = "../arkhe-health", features = ["axum"] }
@@ -35,6 +36,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
+arkhe-memory = { path = "../../evidence/arkhe-memory" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -62,6 +64,7 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 default = ["sqlite-dispatch", "cognition-full"]
 cognition-full = [
     "dep:arkhe-cognition-sdk",
+    "dep:arkhe-inference-router",
     "dep:arkhe-metacognition",
     "dep:arkhe-perception",
     "dep:arkhe-rag",

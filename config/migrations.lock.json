@@ -2,6 +2,20 @@
   "schema_version": 2,
   "default_suite": "storage-sql",
   "suites": {
+    "aaca-evidence-api": {
+      "directory": "evidence/aaca-evidence-api/migrations",
+      "rls_roles": [
+        "arkhe_aaca_evidence_api"
+      ],
+      "rls_tables": [
+        "aaca_evidences"
+      ],
+      "rls_exempt_tables": [],
+      "append_only_roles": [],
+      "migrations": {
+        "20261225000001_aaca_evidences_rls.sql": "7e98a99a7893e2114ee835153d8e3b82dace6ea02bdd7eec7571a6824084de39"
+      }
+    },
     "arkhe-ask": {
       "directory": "apps/arkhe-ask/migrations",
       "rls_roles": [

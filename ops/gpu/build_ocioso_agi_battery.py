@@ -1,0 +1,306 @@
+"""Construtor e verificador local da bateria AGI completa para GPU no Ocioso (< 8000 chars).
+
+Emite um comando compactado (zlib + base64) pronto para:
+  pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime (sem apt-get nem pip install dentro da tarefa).
+
+Modos:
+  - emit:      gera command.txt e payload.json (valida len(comando) <= 8000 e zero segredos).
+  - run-local: executa o mesmo script em ambiente local (CPU ou CUDA) para validar antes de gastar GPU.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+from typing import Any
+
+MAX_OCIOSO_CMD_LEN = 8000
+DEFAULT_IMAGE = "pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime"
+
+BATTERY_SOURCE = r'''
+import hashlib, json, math, platform, time
+
+t0_all = time.perf_counter()
+
+# 1. HCADG-H73-H80-CTX-001 synthetic co-presence predicate check (T01-T10, stdlib)
+KEYS = ("I", "S", "T", "A", "P", "Z", "C")
+FX = [
+    ("T01", {"I": False, "S": False, "T": True, "A": False, "P": True, "Z": False, "C": True}, "INFRASTRUCTURE_OVERLAP", {"infra": True}),
+    ("T02", {"I": True, "S": True, "T": True, "A": False, "P": True, "Z": False, "C": True}, "SESSION_PRESENCE_VERIFIED", {"ss": "SESSION_VALID_AT_TIME"}),
+    ("T03", {"I": False, "S": False, "T": True, "A": False, "P": True, "Z": False, "C": True}, "INFRASTRUCTURE_OVERLAP", {"infra": True}),
+    ("T04", {"I": False, "S": False, "T": None, "A": False, "P": True, "Z": False, "C": True}, "TEMPORALLY_UNCERTAIN", {"ts": "TEMPORALLY_UNCERTAIN"}),
+    ("T05", {"I": None, "S": False, "T": True, "A": False, "P": False, "Z": False, "C": True}, "NO_EVIDENCE", {}),
+    ("T06", {"I": True, "S": True, "T": True, "A": True, "P": True, "Z": True, "C": True}, "CO_PRESENCE_VERIFIED", {}),
+    ("T07", {"I": True, "S": None, "T": True, "A": False, "P": True, "Z": False, "C": False}, "CO_PRESENCE_INCONCLUSIVE", {"ss": "SESSION_STATE_CONFLICT"}),
+    ("T08", {"I": False, "S": False, "T": False, "A": False, "P": False, "Z": False, "C": True}, "NO_EVIDENCE", {"vis": True}),
+    ("T09", {"I": False, "S": False, "T": True, "A": False, "P": True, "Z": False, "C": True}, "PROCESS_ALIVE", {"hb": True}),
+    ("T10", {"I": True, "S": True, "T": True, "A": True, "P": True, "Z": True, "C": True}, "CO_PRESENCE_VERIFIED", {}),
+]
+
+def eval_cop(pred, meta):
+    if any(k not in pred for k in KEYS) or meta.get("ss") == "SESSION_STATE_CONFLICT" or pred.get("C") is False:
+        return "CO_PRESENCE_INCONCLUSIVE"
+    if all(pred.get(k) is True for k in KEYS):
+        return "CO_PRESENCE_VERIFIED"
+    if meta.get("vis") and pred.get("P") is not True:
+        return "NO_EVIDENCE"
+    if meta.get("ts") == "TEMPORALLY_UNCERTAIN" or pred.get("T") is None:
+        return "TEMPORALLY_UNCERTAIN"
+    if meta.get("ss") == "SESSION_VALID_AT_TIME" and pred.get("S") is True:
+        return "SESSION_PRESENCE_VERIFIED"
+    if meta.get("hb") and pred.get("S") is not True:
+        return "PROCESS_ALIVE"
+    if meta.get("infra"):
+        return "INFRASTRUCTURE_OVERLAP"
+    return "NO_EVIDENCE"
+
+fp = fn = passed = 0
+for _id, pred, exp, meta in FX:
+    got = eval_cop(pred, meta)
+    if got == exp:
+        passed += 1
+    if exp != "CO_PRESENCE_VERIFIED" and got == "CO_PRESENCE_VERIFIED":
+        fp += 1
+    if exp == "CO_PRESENCE_VERIFIED" and got != "CO_PRESENCE_VERIFIED":
+        fn += 1
+
+result = {
+    "schema": "arkhe-ocioso-agi-battery/v1",
+    "authority": False,
+    "capability_demonstrated": False,
+    "agi_established": False,
+    "platform": platform.platform(),
+    "python": platform.python_version(),
+    "hcadg_copresence_t01_t10": {"passed": passed, "total": len(FX), "fp": fp, "fn": fn},
+    "torch_available": False,
+    "cuda_available": False,
+}
+
+# 2. Optional PyTorch / CUDA substrate + determinism + 5-seed calibration
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    result["torch_available"] = True
+    result["torch"] = torch.__version__
+    use_cuda = torch.cuda.is_available()
+    result["cuda_available"] = use_cuda
+    dev = torch.device("cuda:0" if use_cuda else "cpu")
+
+    if use_cuda:
+        p = torch.cuda.get_device_properties(0)
+        result["gpu"] = {
+            "name": p.name,
+            "vram_total_mb": round(p.total_memory / (1024 ** 2)),
+            "compute_capability": f"{p.major}.{p.minor}",
+            "sm_count": p.multi_processor_count,
+            "cuda_runtime": torch.version.cuda,
+        }
+        mm = {}
+        for n in (2048, 4096):
+            flops = 2.0 * (n ** 3)
+            mm[str(n)] = {}
+            for lbl, dt in (("fp32", torch.float32), ("fp16", torch.float16), ("bf16", torch.bfloat16)):
+                a = torch.randn(n, n, device=dev, dtype=dt)
+                b = torch.randn(n, n, device=dev, dtype=dt)
+                for _ in range(3):
+                    c = a @ b
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                for _ in range(15):
+                    c = a @ b
+                torch.cuda.synchronize()
+                mm[str(n)][lbl] = round((flops * 15) / (time.perf_counter() - t0) / 1e12, 2)
+                del a, b, c
+                torch.cuda.empty_cache()
+        result["matmul_tflops"] = mm
+        bw = {}
+        for gb in (1, 4, 8):
+            ne = (gb * (1024 ** 3)) // 4
+            x = torch.empty(ne, device=dev, dtype=torch.float32)
+            y = torch.empty(ne, device=dev, dtype=torch.float32)
+            x.fill_(1.0)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            y.copy_(x)
+            torch.cuda.synchronize()
+            bw[f"{gb}GiB"] = round((2 * gb * (1024 ** 3)) / (time.perf_counter() - t0) / 1e9, 1)
+            del x, y
+            torch.cuda.empty_cache()
+        result["vram_d2d_bandwidth_gbps"] = bw
+
+    def det_sha(seed):
+        torch.manual_seed(seed)
+        if use_cuda:
+            torch.cuda.manual_seed_all(seed)
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+        sz = 512 if use_cuda else 128
+        x = torch.randn(sz, sz, device=dev, dtype=torch.float32)
+        w = torch.randn(sz, sz, device=dev, dtype=torch.float32)
+        return hashlib.sha256(torch.tanh(x @ w).cpu().numpy().tobytes()).hexdigest()
+
+    det = {}
+    for s in (42, 1337, 2026):
+        d1, d2 = det_sha(s), det_sha(s)
+        det[str(s)] = {"run1": d1, "run2": d2, "exact_match": d1 == d2}
+    result["determinism"] = det
+    result["all_determinism_exact"] = all(v["exact_match"] for v in det.values())
+
+    def ece_10(probs, labels):
+        n = len(probs)
+        acc = 0.0
+        for b in range(10):
+            lo, hi = b / 10, (b + 1) / 10
+            idx = [i for i, pr in enumerate(probs) if (lo <= pr <= hi if b == 9 else lo <= pr < hi)]
+            if idx:
+                acc += (len(idx) / n) * abs(sum(labels[i] for i in idx) / len(idx) - sum(probs[i] for i in idx) / len(idx))
+        return acc
+
+    def make_ds(seed, n_s, shift=0.0):
+        g = torch.Generator(device=dev).manual_seed(seed)
+        w0 = torch.randn(32, 4, generator=torch.Generator(device=dev).manual_seed(7), device=dev)
+        x = torch.randn(n_s, 32, generator=g, device=dev) + shift
+        y = (x @ w0 + 0.15 * torch.randn(n_s, 4, generator=g, device=dev)).argmax(dim=-1)
+        return x, y
+
+    n_tr = 4096 if use_cuda else 512
+    n_ev = 1024 if use_cuda else 256
+    epochs = 10 if use_cuda else 4
+    reports = []
+    for seed in (42, 1337, 2026, 777, 9001):
+        torch.manual_seed(seed)
+        if use_cuda:
+            torch.cuda.manual_seed_all(seed)
+        x_tr, y_tr = make_ds(seed, n_tr, 0.0)
+        x_id, y_id = make_ds(seed + 100, n_ev, 0.0)
+        x_ood, y_ood = make_ds(seed + 200, n_ev, 0.8)
+        m = nn.Sequential(nn.Linear(32, 128), nn.GELU(), nn.Linear(128, 4)).to(dev)
+        opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+        for _ in range(epochs):
+            perm = torch.randperm(x_tr.size(0), device=dev)
+            for i in range(0, x_tr.size(0), 128):
+                idx = perm[i:i + 128]
+                opt.zero_grad(set_to_none=True)
+                F.cross_entropy(m(x_tr[idx]), y_tr[idx]).backward()
+                opt.step()
+        def ev(x, y):
+            m.eval()
+            with torch.no_grad():
+                conf, pred = F.softmax(m(x), dim=-1).max(dim=-1)
+                corr = (pred == y).float()
+                pl = conf.cpu().tolist()
+                ll = [int(v) for v in corr.cpu().tolist()]
+                return float(corr.mean().item()), ece_10(pl, ll), sum((a - b) ** 2 for a, b in zip(pl, ll)) / len(pl)
+        sr_id, ece_id, br_id = ev(x_id, y_id)
+        sr_ood, ece_ood, br_ood = ev(x_ood, y_ood)
+        reports.append({
+            "seed": seed,
+            "sr_id": round(sr_id, 5), "sr_ood": round(sr_ood, 5),
+            "tr": round(sr_ood / max(sr_id, 1e-9), 5),
+            "gd": round(sr_id - sr_ood, 5),
+            "ece_id": round(ece_id, 5), "brier_id": round(br_id, 5),
+            "ece_ood": round(ece_ood, 5), "brier_ood": round(br_ood, 5),
+        })
+    result["multiseed_eval"] = {
+        "seeds": [42, 1337, 2026, 777, 9001],
+        "summary": {
+            k: {
+                "mean": round(sum(r[k] for r in reports) / len(reports), 5),
+                "std": round(math.sqrt(sum((r[k] - sum(z[k] for z in reports) / len(reports)) ** 2 for r in reports) / len(reports)), 5),
+            }
+            for k in ("sr_id", "sr_ood", "tr", "gd", "ece_id", "brier_id", "ece_ood", "brier_ood")
+        },
+    }
+except ImportError:
+    result["torch_skip_reason"] = "torch_not_installed"
+
+result["elapsed_seconds"] = round(time.perf_counter() - t0_all, 3)
+canon = json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+result["payload_sha256"] = hashlib.sha256(canon).hexdigest()
+print("ARKHE_BATTERY_JSON_BEGIN")
+print(json.dumps(result, indent=2, allow_nan=False))
+print("ARKHE_BATTERY_JSON_END")
+'''
+
+
+def build_command(source: str = BATTERY_SOURCE) -> str:
+    compile(source, "<arkhe_ocioso_agi_battery>", "exec")
+    zb64 = base64.b64encode(zlib.compress(source.encode("utf-8"), 9)).decode("ascii")
+    cmd = (
+        "nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader; "
+        f"python3 -c \"import base64,zlib;exec(zlib.decompress(base64.b64decode('{zb64}')).decode())\""
+    )
+    if len(cmd) > MAX_OCIOSO_CMD_LEN:
+        raise ValueError(f"comando excede limite de {MAX_OCIOSO_CMD_LEN} chars: {len(cmd)}")
+    return cmd
+
+
+def build_payload(modelo: str = "RTX 3090", vram_gb: int = 24, limite_min: int = 10) -> dict[str, Any]:
+    cmd = build_command()
+    return {
+        "tipo": "computador",
+        "modo": "gpu",
+        "modelo": modelo,
+        "vram_gb": vram_gb,
+        "imagem": DEFAULT_IMAGE,
+        "comando": cmd,
+        "limite_min": limite_min,
+        "command_length": len(cmd),
+    }
+
+
+def run_local(output_dir: Path | None = None) -> dict[str, Any]:
+    proc = subprocess.run(
+        [sys.executable, "-c", BATTERY_SOURCE],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=True,
+    )
+    out = proc.stdout
+    raw = out.split("ARKHE_BATTERY_JSON_BEGIN", 1)[1].split("ARKHE_BATTERY_JSON_END", 1)[0].strip()
+    data = json.loads(raw)
+    # Verify canonical payload_sha256
+    expected_sha = data.pop("payload_sha256")
+    canon = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    actual_sha = hashlib.sha256(canon).hexdigest()
+    if actual_sha != expected_sha:
+        raise ValueError(f"divergencia payload_sha256: esperado={expected_sha}, obtido={actual_sha}")
+    data["payload_sha256"] = expected_sha
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "metrics.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return data
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("emit", "run-local"), default="emit")
+    parser.add_argument("--modelo", default="RTX 3090")
+    parser.add_argument("--vram-gb", type=int, default=24)
+    parser.add_argument("--limite-min", type=int, default=10)
+    parser.add_argument("--output-dir", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    if args.mode == "emit":
+        payload = build_payload(args.modelo, args.vram_gb, args.limite_min)
+        if args.output_dir:
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            (args.output_dir / "payload.json").write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            (args.output_dir / "command.txt").write_text(payload["comando"] + "\n", encoding="utf-8")
+        print(json.dumps({"command_length": payload["command_length"], "limit": MAX_OCIOSO_CMD_LEN, "imagem": payload["imagem"]}, indent=2))
+        return 0
+
+    data = run_local(args.output_dir)
+    print(json.dumps(data, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

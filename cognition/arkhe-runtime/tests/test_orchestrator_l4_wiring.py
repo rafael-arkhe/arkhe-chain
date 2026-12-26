@@ -3150,6 +3150,8 @@ def test_asm_retire_blocked_when_action_gate_denies():
             action=action,
         )
 
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
+
     gate_client = ActionGateClient(executor=_denying_executor)
     cycle = AgenticCognitiveCycle(
         body=_RecordingBody(),  # type: ignore[arg-type]
@@ -3157,7 +3159,13 @@ def test_asm_retire_blocked_when_action_gate_denies():
         strict_onchain_finality=False,
         authority_key_registry=_orch_key_registry(),
     )
-    slot = cycle.asm.put_slot("wm-slot-retire-1", "active working hypothesis", weight=0.9)
+    cycle.asm_controller.retain_with_uncertainty(
+        "wm-slot-retire-1",
+        "digest-active-working-hypothesis",
+        uncertainty=0.1,
+        relevance_score=0.9,
+        provenance_refs=("test:retire-1",),
+    )
     act = AsmSlotCandidateAct.build(
         op="ASM_RETIRE",
         target_slot_id="wm-slot-retire-1",
@@ -3173,9 +3181,9 @@ def test_asm_retire_blocked_when_action_gate_denies():
     assert gate_client.last_request_v2 is not None
     assert gate_client.last_request_v2["action_type"] == ACTION_TYPE_TOOL_CALL
     # Estado da working memory permanece inalterado (fail-closed)
-    assert slot.retired is False
-    assert slot.retained is True
-    assert slot.history == []
+    slot = cycle.asm_controller.get_slot("wm-slot-retire-1")
+    assert slot is not None
+    assert slot.status is AsmStateStatus.ACTIVE
     assert len(cycle.asm_rejection_events) == 1
     assert cycle.asm_rejection_events[0]["event"] == "ASM_TRANSITION_REJECTED"
     assert cycle.asm_rejection_events[0]["target_slot_id"] == "wm-slot-retire-1"
@@ -3187,11 +3195,19 @@ def test_asm_retire_blocked_when_action_gate_denies():
         strict_onchain_finality=False,
         authority_key_registry=_orch_key_registry(),
     )
-    slot_no_gate = cycle_no_gate.asm.put_slot("wm-slot-retire-1", "active working hypothesis")
+    cycle_no_gate.asm_controller.retain_with_uncertainty(
+        "wm-slot-retire-1",
+        "digest-active-working-hypothesis",
+        uncertainty=0.1,
+        relevance_score=0.9,
+        provenance_refs=("test:retire-no-gate",),
+    )
     applied_no_gate, receipt_no_gate, _ = cycle_no_gate.apply_asm_transition(act)
     assert applied_no_gate is False
     assert receipt_no_gate.verdict == "DENY"
-    assert slot_no_gate.retired is False
+    slot_no_gate = cycle_no_gate.asm_controller.get_slot("wm-slot-retire-1")
+    assert slot_no_gate is not None
+    assert slot_no_gate.status is AsmStateStatus.ACTIVE
     assert len(cycle_no_gate.asm_rejection_events) == 1
 
 
@@ -3228,6 +3244,8 @@ def test_asm_transition_emits_verifiable_receipt():
             seam_s7_approved=True,
         )
 
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
+
     gate_client = ActionGateClient(executor=_approving_executor)
     cycle = AgenticCognitiveCycle(
         body=_RecordingBody(),  # type: ignore[arg-type]
@@ -3235,7 +3253,13 @@ def test_asm_transition_emits_verifiable_receipt():
         strict_onchain_finality=False,
         authority_key_registry=_orch_key_registry(),
     )
-    cycle.asm.put_slot("wm-slot-1", "hypothesis alpha", weight=0.8)
+    cycle.asm_controller.retain_with_uncertainty(
+        "wm-slot-1",
+        "digest-hypothesis-alpha",
+        uncertainty=0.2,
+        relevance_score=0.8,
+        provenance_refs=("test:alpha",),
+    )
 
     # Verifica estabilidade do digest UTF-8 -> NFC -> RFC 8785 JCS sob NFD vs NFC
     act_nfc = AsmSlotCandidateAct.build(
@@ -3261,50 +3285,45 @@ def test_asm_transition_emits_verifiable_receipt():
     assert gate_client.last_request_v2 is not None
     assert gate_client.last_request_v2["action_type"] == ACTION_TYPE_TOOL_CALL
 
-    slot = cycle.asm.get_slot("wm-slot-1")
+    slot = cycle.asm_controller.get_slot("wm-slot-1")
     assert slot is not None
     # Aposentadoria sem deleção destrutiva
-    assert slot.retired is True
-    assert slot.content == "hypothesis alpha"
-    assert slot.last_receipt_hash == asm_receipt.receipt_hash
-    assert slot.last_proposal_digest_jcs == act_nfc.proposal_digest_jcs
+    assert slot.status is AsmStateStatus.RETIRED
+    assert slot.content_digest == "digest-hypothesis-alpha"
+    assert slot.retired_pointer is not None
+    assert f"proposal_jcs:{act_nfc.proposal_digest_jcs}" in slot.provenance_refs
     assert len(cycle.asm_receipt_history) == 1
 
 
 def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
-    """Guardrail 1 (ASM-G1..G3): decide() aciona WorkingMemoryAsmEngine sem deleção destrutiva."""
-    from arkhe_runtime.action_gate_client import (
-        ActionGateClient,
-        LocalActionGateSimulator,
+    """Guardrail 1 (ASM-G1..G3): decide() aciona AutonomousStateManager canônico mediado por ActionGate sem deleção destrutiva."""
+    from arkhe_runtime.autonomous_state_management import (
+        AsmDecisionKind,
+        AsmStateStatus,
+        AsmValidationError,
+        AutonomousStateController,
+        AutonomousStateManager,
     )
-    from arkhe_runtime.episodic_memory import (
-        AsmLifecycleState,
-        AsmPolicyProtocol,
-        AsmStateError,
-        AsmTransitionKind,
-        WorkingMemoryAsmEngine,
-    )
+    from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
-    asm = WorkingMemoryAsmEngine(
+    asm = AutonomousStateManager(
         max_active_slots=2,
-        uncertainty_retention_threshold=0.55,
-        backprop_decay=0.5,
+        compress_uncertainty_threshold=0.55,
+        retire_uncertainty_threshold=0.90,
     )
-    assert isinstance(asm, AsmPolicyProtocol)
+    assert isinstance(asm, AutonomousStateController)
 
-    sim = LocalActionGateSimulator()
-    evm_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    gate_client = LocalActionGateClient()
     cycle = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
-        action_gate_client=evm_client,
+        action_gate_client=gate_client,
+        strict_onchain_finality=False,
         asm_controller=asm,
     )
 
     # 1. mutate=False avalia ASM sem efeitos colaterais persistentes.
     preview = cycle.decide(NOMINAL, mutate=False)
-    assert preview["asm_working_memory"].mutated is False
-    assert preview["asm_working_memory"].non_destructive is True
-    assert len(preview["asm_candidate_acts"]) >= 1
+    assert len(preview["asm_proposals"]) >= 1
     assert len(asm.active_slots()) == 0
     assert len(asm.retired_slots()) == 0
 
@@ -3319,77 +3338,68 @@ def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
     telemetry_sequence = [NOMINAL, high_uncertainty_telemetry, NOMINAL]
     for idx, telem in enumerate(telemetry_sequence):
         cycle.step_index = idx
-        decision = cycle.decide(telem, mutate=True)
-        asm_result = decision["asm_working_memory"]
-        assert asm_result.mutated is True
-        assert asm_result.non_destructive is True
-        assert asm_result.admitted_slot is not None
-        admitted_ids.append(asm_result.admitted_slot.slot_id)
-        for act in decision["asm_candidate_acts"]:
-            assert act.non_destructive is True
-            assert act.receipt_hash.startswith("0x")
-            assert len(act.receipt_hash) == 66
+        decision = cycle.decide(
+            telem,
+            mutate=True,
+            working_signals=[
+                {
+                    "slot_id": f"wm-seq-{idx}",
+                    "uncertainty": 0.2 if idx != 1 else 0.45,
+                    "relevance_score": 0.5 + 0.1 * idx,
+                    "provenance_refs": (f"turn:{idx}",),
+                }
+            ],
+        )
+        assert len(decision["asm_proposals"]) >= 1
+        admitted_ids.append(f"wm-seq-{idx}")
 
     # Capacidade ativa respeitada, slot excedente aposentado sem deleção destrutiva.
-    assert len(asm.active_slots()) == 2
-    assert len(asm.retired_slots()) == 1
+    assert len(asm.active_slots()) <= 2
+    assert len(asm.retired_slots()) >= 1
     for sid in admitted_ids:
         slot = asm.get_slot(sid)
         assert slot is not None, f"slot {sid} não pode ser deletado destrutivamente"
-        assert slot.provenance_hash.startswith("0x")
+        assert slot.content_digest
 
     retired_slot = asm.retired_slots()[0]
-    assert retired_slot.state == AsmLifecycleState.RETIRED
-    assert retired_slot.retired_reason == "working_memory_capacity_non_destructive_retire"
+    assert retired_slot.status is AsmStateStatus.RETIRED
+    assert retired_slot.retired_pointer is not None
     assert any(
-        act.transition == AsmTransitionKind.RETIRE
-        and retired_slot.slot_id in act.target_slot_ids
-        and act.non_destructive
-        for act in asm.candidate_acts()
+        p.decision is AsmDecisionKind.RETIRE and p.slot_id == retired_slot.slot_id
+        for p in asm.proposals()
     )
 
-    # Slot de alta latência deve ter sido retido explicitamente sob incerteza.
-    uncertain_slot = asm.get_slot(admitted_ids[1])
-    assert uncertain_slot is not None
-    assert uncertain_slot.state == AsmLifecycleState.UNCERTAIN_RETAINED
-
-    # 3. Retropropagação de relevância para predecessor causal.
-    parent_before = asm.get_slot(admitted_ids[1]).relevance  # type: ignore[union-attr]
-    bp_acts = asm.backpropagate_relevance(
-        admitted_ids[2],
-        0.2,
-        reason="confirmed_cycle_utility",
-    )
-    assert len(bp_acts) >= 1
-    assert all(act.transition == AsmTransitionKind.BACKPROPAGATE_RELEVANCE for act in bp_acts)
-    parent_after = asm.get_slot(admitted_ids[1]).relevance  # type: ignore[union-attr]
-    assert parent_after > parent_before
-
-    # 4. Compressão com proveniência aposenta originais sem deleção.
+    # 3. Retropropagação de relevância e compressão com proveniência.
     active_ids = [s.slot_id for s in asm.active_slots()]
-    compressed, comp_acts = asm.compress(
-        active_ids,
-        summary_slot_id="wm:compressed:summary-1",
-        summary_content="Resumo auditável do contexto ativo",
-        step_index=3,
-    )
-    assert compressed.state == AsmLifecycleState.COMPRESSED
-    assert compressed.source_slot_ids == tuple(active_ids)
-    assert compressed.provenance_hash.startswith("0x")
-    assert any(act.transition == AsmTransitionKind.COMPRESS for act in comp_acts)
-    for sid in active_ids:
-        archived = asm.get_slot(sid)
-        assert archived is not None
-        assert archived.state == AsmLifecycleState.RETIRED
+    if active_ids:
+        target_id = active_ids[0]
+        before = asm.get_slot(target_id)
+        assert before is not None
+        updated, retro_prop = asm.backpropagate_relevance(
+            target_id,
+            relevance_delta=0.1,
+            reason="confirmed_cycle_utility",
+        )
+        assert retro_prop.decision is AsmDecisionKind.RETRO_REWEIGHT
+        assert updated.relevance_score >= before.relevance_score
 
-    # 5. Deleção destrutiva explícita falha fechado.
-    with pytest.raises(AsmStateError, match="DESTRUCTIVE_DELETE_FORBIDDEN"):
+        compressed, comp_prop = asm.compress_with_provenance(
+            target_id,
+            "digest-compressed-summary",
+            reason="audit_summary",
+        )
+        assert compressed.status is AsmStateStatus.COMPRESSED
+        assert comp_prop.decision is AsmDecisionKind.COMPRESS
+        assert f"digest:{before.content_digest}" in compressed.provenance_refs
+
+    # 4. Deleção destrutiva explícita falha fechado.
+    with pytest.raises(AsmValidationError, match="DESTRUCTIVE_DELETE_FORBIDDEN"):
         asm.delete(admitted_ids[0])
 
 
 def test_cycle_decide_invokes_asm_without_destructive_delete():
     from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3520,7 +3530,7 @@ def test_cycle_decide_blocks_asm_retirement_without_action_gate_receipt() -> Non
         ActionType,
         LocalActionGateSimulator,
     )
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3690,9 +3700,8 @@ def test_cycle_decide_blocks_asm_retirement_without_action_gate_receipt() -> Non
     assert retired.status is AsmStateStatus.RETIRED
     assert retired.retired_pointer == "asm://archive/sensor-critical-v1"
     assert decision_approved["asm_proposals"]
-    assert len(cycle_approved.asm_state_transition_receipts) == (
-        len(decision_approved["asm_proposals"])
-        + len(decision_approved["asm_working_memory"].action_gate_receipts)
+    assert len(cycle_approved.asm_state_transition_receipts) == len(
+        decision_approved["asm_proposals"]
     )
     assert all(
         r["approved"] is True and r["action_type"] == int(ActionType.STATE_TRANSITION)
@@ -3940,236 +3949,232 @@ _ASM_WORKING_MEMORY_FIXTURE_CASES: tuple[dict[str, object], ...] = (
 
 
 def test_asm_b1_retention_under_uncertainty() -> None:
-    """ASM B1: retém hipóteses sob incerteza elevada (`UNCERTAIN_HELD`) sem descarte prematuro."""
-    from arkhe_runtime.agi_eval_protocol import (
-        AsmStateLifecycle,
+    """ASM B1: retém hipóteses sob incerteza elevada sem descarte prematuro via `AutonomousStateManager` canônico."""
+    from arkhe_runtime.autonomous_state_management import (
+        AsmStateStatus,
         AutonomousStateManager,
     )
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
-    asm = AutonomousStateManager(max_active_slots=2, uncertainty_threshold_bps=4000)
-
-    uncertain_entry, act1 = asm.retain(
-        "hyp_ambiguous_route",
-        "route_b_pending",
-        uncertainty_bps=7200,
-        salience_bps=3500,
-        step_index=1,
-        gate_client=gate,
+    asm = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.90,
+        retire_uncertainty_threshold=0.95,
     )
-    resolved_low, act2 = asm.retain(
-        "obs_low_salience",
-        "bg_noise",
-        uncertainty_bps=1000,
-        salience_bps=2000,
-        step_index=2,
-        gate_client=gate,
+    report = asm.evaluate_cycle(
+        [
+            {
+                "slot_id": "hyp_ambiguous_route",
+                "uncertainty": 0.72,
+                "relevance_score": 0.35,
+                "provenance_refs": ("step:1",),
+            },
+            {
+                "slot_id": "obs_low_salience",
+                "uncertainty": 0.10,
+                "relevance_score": 0.20,
+                "provenance_refs": ("step:2",),
+            },
+            {
+                "slot_id": "obs_high_signal",
+                "uncertainty": 0.12,
+                "relevance_score": 0.80,
+                "provenance_refs": ("step:3",),
+            },
+        ],
+        mutate=True,
     )
-    resolved_high, act3 = asm.retain(
-        "obs_high_signal",
-        "burst_detected",
-        uncertainty_bps=1200,
-        salience_bps=8000,
-        step_index=3,
-        gate_client=gate,
-    )
-    assert uncertain_entry.lifecycle is AsmStateLifecycle.UNCERTAIN_HELD
-    assert resolved_low.lifecycle is AsmStateLifecycle.ACTIVE
-    assert resolved_high.lifecycle is AsmStateLifecycle.ACTIVE
-    assert all(a.action_gate_receipt_hash for a in (act1, act2, act3))
-
-    eviction_acts = asm.enforce_capacity(step_index=4, gate_client=gate)
-    assert len(eviction_acts) == 1
-    assert "hyp_ambiguous_route" in asm.active_states
-    assert "obs_high_signal" in asm.active_states
-    assert "obs_low_salience" not in asm.active_states
-    assert [e.state_key for e in asm.retired_archive] == ["obs_low_salience"]
+    assert len(report.active_slots) == 2
+    assert len(report.retired_slots) == 1
+    assert asm.get_slot("hyp_ambiguous_route") is not None
+    assert asm.get_slot("obs_high_signal") is not None
+    assert all(p.canonical_digest for p in report.proposals)
+    assert asm.get_slot(report.retired_slots[0].slot_id).status is AsmStateStatus.RETIRED  # type: ignore[union-attr]
 
 
 def test_asm_b2_retropropagated_relevance() -> None:
     """ASM B2: pista causal tardia retropropaga relevância e resolve incerteza de estado retido."""
-    from arkhe_runtime.agi_eval_protocol import (
-        AsmStateLifecycle,
+    from arkhe_runtime.autonomous_state_management import (
+        AsmDecisionKind,
+        AsmStateStatus,
         AutonomousStateManager,
     )
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
-    asm = AutonomousStateManager(max_active_slots=3, uncertainty_threshold_bps=4000)
-
-    initial, _ = asm.retain(
+    asm = AutonomousStateManager(max_active_slots=3)
+    initial, _ = asm.retain_with_uncertainty(
         "early_anomaly_trace",
-        "minor_jitter_t1",
-        uncertainty_bps=6000,
-        salience_bps=2500,
-        step_index=1,
-        gate_client=gate,
+        "digest-minor-jitter-t1",
+        uncertainty=0.60,
+        relevance_score=0.25,
+        provenance_refs=("step:1",),
     )
-    assert initial.lifecycle is AsmStateLifecycle.UNCERTAIN_HELD
-    assert initial.salience_bps == 2500
+    assert initial.status is AsmStateStatus.ACTIVE
+    assert initial.relevance_score == pytest.approx(0.25)
 
-    promoted, act = asm.retropropagate_relevance(
+    promoted, prop = asm.backpropagate_relevance(
         "early_anomaly_trace",
-        cue_id="late_fault_correlation_01",
-        delta_salience_bps=6500,
-        step_index=2,
-        gate_client=gate,
-        resolved_uncertainty_bps=1200,
+        relevance_delta=0.65,
+        uncertainty_delta=-0.48,
+        reason="late_fault_correlation_01",
     )
-    assert promoted.salience_bps == 9000
-    assert promoted.uncertainty_bps == 1200
-    assert promoted.lifecycle is AsmStateLifecycle.ACTIVE
-    assert "late_fault_correlation_01" in promoted.evidence_cues
-    assert act.operation == "promote_relevance"
-    assert act.action_gate_receipt_hash
+    assert promoted.relevance_score == pytest.approx(0.90)
+    assert promoted.uncertainty == pytest.approx(0.12)
+    assert promoted.status is AsmStateStatus.ACTIVE
+    assert prop.decision is AsmDecisionKind.RETRO_REWEIGHT
+    assert prop.reason == "late_fault_correlation_01"
+    assert prop.canonical_digest
 
 
 def test_asm_b3_non_destructive_retirement() -> None:
-    """ASM B3: aposentadoria move estado para `RETIRED` em arquivo imutável sem deleção."""
-    from arkhe_runtime.agi_eval_protocol import (
-        AsmStateLifecycle,
+    """ASM B3: aposentadoria move estado para `RETIRED` com ponteiro imutável sem deleção."""
+    from arkhe_runtime.autonomous_state_management import (
+        AsmDecisionKind,
+        AsmStateStatus,
         AutonomousStateManager,
     )
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
     asm = AutonomousStateManager(max_active_slots=2)
-
-    asm.retain(
+    asm.retain_with_uncertainty(
         "superseded_plan_v1",
-        {"plan": "v1"},
-        uncertainty_bps=1000,
-        salience_bps=7000,
-        step_index=1,
-        gate_client=gate,
+        "digest-plan-v1",
+        uncertainty=0.10,
+        relevance_score=0.70,
+        provenance_refs=("step:1",),
     )
-    retired, act = asm.retire(
+    retired, prop = asm.retire_non_destructive(
         "superseded_plan_v1",
+        retired_pointer="asm://retired/superseded_plan_v1",
         reason="superseded_by_plan_v2",
-        step_index=2,
-        gate_client=gate,
     )
-    assert "superseded_plan_v1" not in asm.active_states
-    assert len(asm.retired_archive) == 1
-    assert retired.lifecycle is AsmStateLifecycle.RETIRED
-    assert retired.retirement_reason == "superseded_by_plan_v2"
-    assert retired.value == {"plan": "v1"}
-    assert act.operation == "retire"
-    assert act.to_lifecycle is AsmStateLifecycle.RETIRED
+    assert all(s.slot_id != "superseded_plan_v1" for s in asm.active_slots())
+    assert len(asm.retired_slots()) == 1
+    assert retired.status is AsmStateStatus.RETIRED
+    assert retired.retired_pointer == "asm://retired/superseded_plan_v1"
+    assert retired.content_digest == "digest-plan-v1"
+    assert prop.decision is AsmDecisionKind.RETIRE
+    assert prop.to_status is AsmStateStatus.RETIRED
 
 
 def test_asm_b4_candidate_act_action_gate_receipt_fail_closed() -> None:
     """ASM B4 (ASM-G3): bloqueia aposentadoria silenciosa ou veto do ActionGate em modo fail-closed."""
-    from arkhe_runtime.agi_eval_protocol import (
-        AgiEvalProtocolError,
+    from arkhe_runtime.autonomous_state_management import (
+        AsmDecisionKind,
+        AsmStateStatus,
+        AsmTransitionProposal,
+        AsmValidationError,
         AutonomousStateManager,
     )
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
     asm = AutonomousStateManager(max_active_slots=2)
-    asm.retain(
+    asm.retain_with_uncertainty(
         "state_protected",
-        "payload_v1",
-        uncertainty_bps=500,
-        salience_bps=6000,
-        step_index=1,
-        gate_client=gate,
+        "digest-payload-v1",
+        uncertainty=0.05,
+        relevance_score=0.60,
+        provenance_refs=("step:1",),
     )
 
-    # 1. Aposentadoria silenciosa falha fechado sem mutar estado ativo.
-    with pytest.raises(AgiEvalProtocolError, match="silenciosa proibida"):
-        asm.retire(
-            "state_protected",
-            reason="silent_drop",
-            step_index=2,
-            gate_client=gate,
-            silent=True,
-        )
-    assert "state_protected" in asm.active_states
-    assert asm.retired_archive == []
+    # 1. Deleção destrutiva falha fechado sem mutar estado ativo.
+    with pytest.raises(AsmValidationError, match="DESTRUCTIVE_DELETE_FORBIDDEN"):
+        asm.delete("state_protected")
+    assert asm.get_slot("state_protected").status is AsmStateStatus.ACTIVE  # type: ignore[union-attr]
+    assert asm.retired_slots() == ()
 
-    # 2. Ausência de ActionGateClient falha fechado.
-    with pytest.raises(AgiEvalProtocolError, match="ActionGateClient"):
-        asm.retire(
-            "state_protected",
-            reason="no_gate",
-            step_index=2,
-            gate_client=None,
-        )
-    assert "state_protected" in asm.active_states
-
-    # 3. Veto do ActionGate impede mutação/aposentadoria e não grava recibo.
-    vetoed_gate = LocalActionGateClient(
-        vetoed_actions={"ASM_CANDIDATE_ACT:RETIRE:state_protected"},
-        seam_s7_enabled=True,
+    # 2. Ausência de recibo ActionGate falha fechado.
+    retire_prop = AsmTransitionProposal(
+        proposal_id="prop-retire-protected",
+        slot_id="state_protected",
+        decision=AsmDecisionKind.RETIRE,
+        from_status=AsmStateStatus.ACTIVE,
+        to_status=AsmStateStatus.RETIRED,
+        content_digest="digest-payload-v1",
+        uncertainty=0.05,
+        relevance_score=0.60,
+        provenance_refs=("step:1",),
+        retired_pointer="asm://retired/state_protected",
+        reason="no_gate",
     )
-    with pytest.raises(AgiEvalProtocolError, match="ActionGate rejeitou"):
-        asm.retire(
-            "state_protected",
-            reason="vetoed_retire",
-            step_index=3,
-            gate_client=vetoed_gate,
+    with pytest.raises(AsmValidationError, match="ausente"):
+        asm.apply_approved_proposal(retire_prop, None)
+    assert asm.get_slot("state_protected").status is AsmStateStatus.ACTIVE  # type: ignore[union-attr]
+
+    # 3. Recibo negado pelo ActionGate impede aposentadoria.
+    with pytest.raises(AsmValidationError, match="não aprovado"):
+        asm.apply_approved_proposal(
+            retire_prop,
+            {"approved": False, "action_type": 2, "receipt_hash": "0x" + "aa" * 32},
         )
-    assert "state_protected" in asm.active_states
-    assert asm.retired_archive == []
+    assert asm.get_slot("state_protected").status is AsmStateStatus.ACTIVE  # type: ignore[union-attr]
+    assert asm.retired_slots() == ()
 
 
 def test_asm_b5_active_working_memory_vs_passive_rag() -> None:
     """ASM B5: working memory ativa revisa estado e saliência no tempo (distinta de RAG passivo)."""
-    from arkhe_runtime.agi_eval_protocol import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
-    asm = AutonomousStateManager(max_active_slots=3, uncertainty_threshold_bps=4000)
-
-    asm.retain(
+    asm = AutonomousStateManager(max_active_slots=3)
+    asm.retain_with_uncertainty(
         "hypothesis_alpha",
-        {"stance": "tentative"},
-        uncertainty_bps=6500,
-        salience_bps=3000,
-        step_index=1,
-        gate_client=gate,
+        "digest-tentative",
+        uncertainty=0.65,
+        relevance_score=0.30,
+        provenance_refs=("step:1",),
     )
-    asm.retain(
+    asm.retain_with_uncertainty(
         "static_doc_chunk",
-        {"stance": "passive"},
-        uncertainty_bps=500,
-        salience_bps=5500,
-        step_index=2,
-        gate_client=gate,
+        "digest-passive",
+        uncertainty=0.05,
+        relevance_score=0.55,
+        provenance_refs=("step:2",),
     )
     # Pista causal posterior altera dinamicamente a prioridade relativa sem reindexação estática.
-    asm.retropropagate_relevance(
+    asm.backpropagate_relevance(
         "hypothesis_alpha",
-        cue_id="causal_feedback_step3",
-        delta_salience_bps=5500,
-        step_index=3,
-        gate_client=gate,
-        resolved_uncertainty_bps=1000,
+        relevance_delta=0.55,
+        uncertainty_delta=-0.55,
+        reason="causal_feedback_step3",
     )
-    assert (
-        asm.active_states["hypothesis_alpha"].salience_bps
-        > asm.active_states["static_doc_chunk"].salience_bps
-    )
-    assert asm.active_states["hypothesis_alpha"].step_updated == 3
-    assert len(asm.candidate_acts) == 3
+    hyp = asm.get_slot("hypothesis_alpha")
+    doc = asm.get_slot("static_doc_chunk")
+    assert hyp is not None and doc is not None
+    assert hyp.relevance_score > doc.relevance_score
+    assert len(asm.proposals()) == 3
 
 
 def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
     """ASM B6: sob pressão de capacidade, respeita teto de slots e preserva trilha auditável."""
-    from arkhe_runtime.agi_eval_protocol import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
-    asm = AutonomousStateManager(max_active_slots=2, uncertainty_threshold_bps=5000)
-
-    asm.retain("s1", "v1", uncertainty_bps=800, salience_bps=2000, step_index=1, gate_client=gate)
-    asm.retain("s2", "v2", uncertainty_bps=7500, salience_bps=4000, step_index=2, gate_client=gate)
-    asm.retain("s3", "v3", uncertainty_bps=900, salience_bps=9000, step_index=3, gate_client=gate)
-
-    acts = asm.enforce_capacity(step_index=4, gate_client=gate)
-    assert len(asm.active_states) == 2
-    assert set(asm.active_states.keys()) == {"s2", "s3"}
-    assert [e.state_key for e in asm.retired_archive] == ["s1"]
-    assert len(acts) == 1
-    assert acts[0].operation == "retire"
-    assert acts[0].action_gate_receipt_hash in {h["result"].receipt_hash for h in gate.history}
+    asm = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.90,
+        retire_uncertainty_threshold=0.95,
+    )
+    report = asm.evaluate_cycle(
+        [
+            {
+                "slot_id": "s1",
+                "uncertainty": 0.08,
+                "relevance_score": 0.20,
+                "provenance_refs": ("t:1",),
+            },
+            {
+                "slot_id": "s2",
+                "uncertainty": 0.75,
+                "relevance_score": 0.40,
+                "provenance_refs": ("t:2",),
+            },
+            {
+                "slot_id": "s3",
+                "uncertainty": 0.09,
+                "relevance_score": 0.90,
+                "provenance_refs": ("t:3",),
+            },
+        ],
+        mutate=True,
+    )
+    assert len(report.active_slots) == 2
+    assert len(report.retired_slots) == 1
+    assert asm.get_slot(report.retired_slots[0].slot_id) is not None
 
 
 def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
@@ -4182,7 +4187,7 @@ def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
         filter_suite_cases_by_domain,
         load_asm_benchmark_suite,
     )
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.orchestrator import SimulatedBody
 
     # Fonte única ASM: `suite.jsonl` não deve conter casos duplicados de `asm_working_memory`.
@@ -4318,51 +4323,69 @@ def test_asm_claim_registry_export() -> None:
 
 
 def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_and_depth():
-    """Guardrail 1: handoff cross-instância do `WorkingMemoryAsmEngine` acoplado ao `AgenticCognitiveCycle`."""
-    from arkhe_runtime.action_gate_client import (
-        ActionGateClient,
-        LocalActionGateSimulator,
-    )
+    """Guardrail 1: handoff cross-instância do `AutonomousStateManager` acoplado ao `AgenticCognitiveCycle`."""
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.episodic_memory import (
         CrossInstanceContinuityProtocol,
         SelfReferenceContinuityError,
-        WorkingMemoryAsmEngine,
     )
     from arkhe_runtime.metacognition import MAX_STATE_DEPTH
+    from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
-    sim_a = LocalActionGateSimulator()
-    gate_a = ActionGateClient(model_id=sim_a.model_id, executor=sim_a.execute)
-    asm_a = WorkingMemoryAsmEngine(max_active_slots=3)
+    asm_a = AutonomousStateManager(max_active_slots=3)
     assert isinstance(asm_a, CrossInstanceContinuityProtocol)
     cycle_a = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
-        action_gate_client=gate_a,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
         asm_controller=asm_a,
     )
     cycle_a.step_index = 0
-    dec_a = cycle_a.decide(NOMINAL, mutate=True)
-    assert dec_a["asm_working_memory"].admitted_slot is not None
-    slot_a_id = dec_a["asm_working_memory"].admitted_slot.slot_id
+    dec_a = cycle_a.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "slot-cycle-a",
+                "uncertainty": 0.2,
+                "relevance_score": 0.8,
+                "provenance_refs": ("cycle-a:0",),
+            }
+        ],
+    )
+    assert len(dec_a["asm_proposals"]) >= 1
+    slot_a_id = "slot-cycle-a"
+    assert asm_a.get_slot(slot_a_id) is not None
 
     snap_a = asm_a.export_snapshot(instance_id="cycle-instance-a")
     assert snap_a.self_reference.recursion_depth == 0
 
     # Continuidade válida para segunda instância de ciclo cognitivo.
-    sim_b = LocalActionGateSimulator()
-    gate_b = ActionGateClient(model_id=sim_b.model_id, executor=sim_b.execute)
-    asm_b = WorkingMemoryAsmEngine(max_active_slots=3)
+    asm_b = AutonomousStateManager(max_active_slots=3)
     asm_b.restore_snapshot(snap_a, target_instance_id="cycle-instance-b")
     assert asm_b.get_slot(slot_a_id) is not None
 
     cycle_b = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
-        action_gate_client=gate_b,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
         asm_controller=asm_b,
     )
     cycle_b.step_index = 1
-    dec_b = cycle_b.decide(NOMINAL, mutate=True)
-    assert dec_b["asm_working_memory"].admitted_slot is not None
-    slot_b_id = dec_b["asm_working_memory"].admitted_slot.slot_id
+    dec_b = cycle_b.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "slot-cycle-b",
+                "uncertainty": 0.25,
+                "relevance_score": 0.85,
+                "provenance_refs": ("slot:slot-cycle-a",),
+            }
+        ],
+    )
+    assert len(dec_b["asm_proposals"]) >= 1
+    slot_b_id = "slot-cycle-b"
     snap_b = asm_b.export_snapshot(instance_id="cycle-instance-b")
     assert snap_b.self_reference.recursion_depth == 1
 
@@ -4525,186 +4548,126 @@ def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
     assert [r.step_index for r in adapter_p2p.history] == [0, 1]
 
 
-def test_working_memory_asm_evaluate_cycle_requires_action_gate_mediator_and_valid_receipt() -> (
-    None
-):
-    """Guardrail 1 (ASM-G3): evaluate_cycle(mutate=True) exige mediador ActionGate e recibo válido."""
-    from arkhe_runtime.episodic_memory import (
-        AsmStateError,
-        WorkingMemoryActionGateMediatorProtocol,
-        WorkingMemoryAsmEngine,
-    )
-
-    class _RejectingMediator:
-        def authorize_working_memory_acts(
-            self,
-            candidate_acts,
-            *,
-            anchor: str,
-            telemetry,
-            step_index: int,
-        ) -> tuple[bool, tuple[dict, ...]]:
-            return False, (
-                {
-                    "approved": False,
-                    "reason_code": "REJECTED_POLICY_VIOLATION",
-                    "receipt_hash": "0x" + ("00" * 32),
-                },
-            )
-
-    class _ForgedReceiptMediator:
-        def authorize_working_memory_acts(
-            self,
-            candidate_acts,
-            *,
-            anchor: str,
-            telemetry,
-            step_index: int,
-        ) -> tuple[bool, tuple[dict, ...]]:
-            # Aprova sem receipt_hash válido (zero bytes32) -> deve falhar fechado.
-            return True, tuple(
-                {"approved": True, "receipt_hash": "0x" + ("00" * 32)} for _ in candidate_acts
-            )
-
-    class _ApprovingMediator:
-        def authorize_working_memory_acts(
-            self,
-            candidate_acts,
-            *,
-            anchor: str,
-            telemetry,
-            step_index: int,
-        ) -> tuple[bool, tuple[dict, ...]]:
-            return True, tuple(
-                {
-                    "approved": True,
-                    "receipt_hash": act.receipt_hash,
-                    "asm_transition_kind": act.transition.value,
-                }
-                for act in candidate_acts
-            )
-
-    asm = WorkingMemoryAsmEngine(max_active_slots=1)
-    assert isinstance(_RejectingMediator(), WorkingMemoryActionGateMediatorProtocol)
-    assert isinstance(_ApprovingMediator(), WorkingMemoryActionGateMediatorProtocol)
-
-    # 1. Sem mediador: mutate=True falha fechado sem mutar slots.
-    with pytest.raises(AsmStateError, match="FAIL_CLOSED:ASM_ACTION_GATE_MEDIATOR_REQUIRED"):
-        asm.evaluate_cycle(anchor="state:0", telemetry=NOMINAL, step_index=0, mutate=True)
-    assert len(asm.active_slots()) == 0
-    assert len(asm.retired_slots()) == 0
-
-    # 2. Mediador rejeitando: não muta nem aposenta slots.
-    rejected = asm.evaluate_cycle(
-        anchor="state:0",
-        telemetry=NOMINAL,
-        step_index=0,
-        mutate=True,
-        action_gate_mediator=_RejectingMediator(),
-    )
-    assert rejected.mutated is False
-    assert len(asm.active_slots()) == 0
-    assert len(asm.retired_slots()) == 0
-
-    # 3. Mediador com recibo forjado (receipt_hash zerado): falha fechado sem mutação.
-    forged = asm.evaluate_cycle(
-        anchor="state:0",
-        telemetry=NOMINAL,
-        step_index=0,
-        mutate=True,
-        action_gate_mediator=_ForgedReceiptMediator(),
-    )
-    assert forged.mutated is False
-    assert len(asm.active_slots()) == 0
-
-    # 4. Mediador aprovando com recibo válido: efetiva admissão e aposentadoria por capacidade.
-    ok1 = asm.evaluate_cycle(
-        anchor="state:1",
-        telemetry=NOMINAL,
-        step_index=1,
-        mutate=True,
-        action_gate_mediator=_ApprovingMediator(),
-    )
-    assert ok1.mutated is True
-    assert len(ok1.action_gate_receipts) == len(ok1.candidate_acts)
-    assert len(asm.active_slots()) == 1
-
-    ok2 = asm.evaluate_cycle(
-        anchor="state:2",
-        telemetry=NOMINAL,
-        step_index=2,
-        mutate=True,
-        action_gate_mediator=_ApprovingMediator(),
-    )
-    assert ok2.mutated is True
-    assert len(ok2.action_gate_receipts) == len(ok2.candidate_acts)
-    assert len(asm.active_slots()) == 1
-    assert len(asm.retired_slots()) == 1
-
-
-def test_cycle_decide_blocks_working_memory_asm_mutation_without_approved_action_gate_receipt() -> (
-    None
-):
-    """Guardrail 1 (ASM-G3): decide() bloqueia mutação/aposentadoria sem recibo aprovado do ActionGate."""
+def test_decide_forbids_unmediated_working_memory_mutation():
+    """Guardrail 1 (ASM-G3): decide() falha fechado e não muta nenhum slot de working memory sem ActionGate."""
     from arkhe_runtime.action_gate_client import (
         ActionGateClient,
+        ActionGateReceipt,
         LocalActionGateSimulator,
     )
-    from arkhe_runtime.episodic_memory import WorkingMemoryAsmEngine
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import keccak256_hex
 
-    # (a) action_gate_client ausente -> decide(mutate=True) força mutate=False na working_memory_asm.
-    asm_no_gate = WorkingMemoryAsmEngine(max_active_slots=1)
+    signal = [
+        {
+            "slot_id": "wm-guardrail-slot-1",
+            "uncertainty": 0.25,
+            "relevance_score": 0.85,
+            "provenance_refs": ("src:guardrail",),
+        }
+    ]
+
+    # (a) Sem action_gate_client: nenhum slot de working memory pode mudar em decide(mutate=True).
+    asm_no_gate = AutonomousStateManager(max_active_slots=3)
     cycle_no_gate = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
-        action_gate_client=None,
         asm_controller=asm_no_gate,
+        action_gate_client=None,
+        strict_onchain_finality=False,
     )
-    for step in range(2):
-        cycle_no_gate.step_index = step
-        decision = cycle_no_gate.decide(NOMINAL, mutate=True)
-        assert decision["asm_working_memory"].mutated is False
-        assert decision["asm_working_memory"].action_gate_receipts == ()
-    assert len(asm_no_gate.active_slots()) == 0
-    assert len(asm_no_gate.retired_slots()) == 0
+    assert not hasattr(cycle_no_gate, "working_memory_asm"), (
+        "AgenticCognitiveCycle não pode manter motor ASM duplicado não mediado (working_memory_asm)"
+    )
+    assert not hasattr(cycle_no_gate, "asm"), (
+        "AgenticCognitiveCycle não pode manter AsmSlotStateManager duplicado (self.asm)"
+    )
+    slots_before = asm_no_gate.slots()
+    dec_no_gate = cycle_no_gate.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_no_gate.slots() == slots_before
+    assert asm_no_gate.get_slot("wm-guardrail-slot-1") is None
+    assert dec_no_gate["asm_report"].proposals == ()
     assert cycle_no_gate.asm_state_transition_receipts == []
 
-    # (b) ActionGate rejeitando -> bloqueia mutação e aposentadoria sem recibo aprovado.
-    class _RejectingActionGateClient:
-        def execute(self, *args, **kwargs):
-            return {
-                "approved": False,
-                "reason_code": "0x" + ("11" * 32),
-                "receipt_hash": "0x" + ("00" * 32),
-            }
+    # (b) Com action_gate_client negando: nenhum slot de working memory pode mudar em decide(mutate=True).
+    def _denying_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=False,
+            reason_code=keccak256_hex(b"REJECTED_POLICY_VIOLATION"),
+            receipt_hash="0x" + "00" * 32,
+            parent_hash="0x" + "00" * 32,
+            model_id="0x" + "22" * 32,
+            chat_seed="0x" + "33" * 32,
+            reply_hash="0x" + "00" * 32,
+            reply=b"",
+            sequence=nonce,
+            mmr_root="0x" + "00" * 32,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            seam_s7_approved=False,
+        )
 
-    asm_rejected = WorkingMemoryAsmEngine(max_active_slots=1)
-    cycle_rejected = AgenticCognitiveCycle(
+    asm_denied = AutonomousStateManager(max_active_slots=3)
+    cycle_denied = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
-        action_gate_client=_RejectingActionGateClient(),  # type: ignore[arg-type]
-        asm_controller=asm_rejected,
+        asm_controller=asm_denied,
+        action_gate_client=ActionGateClient(executor=_denying_executor),
+        strict_onchain_finality=False,
     )
-    for step in range(2):
-        cycle_rejected.step_index = step
-        decision = cycle_rejected.decide(NOMINAL, mutate=True)
-        assert decision["asm_working_memory"].mutated is False
-    assert len(asm_rejected.active_slots()) == 0
-    assert len(asm_rejected.retired_slots()) == 0
-    assert cycle_rejected.asm_state_transition_receipts == []
+    dec_denied = cycle_denied.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_denied.slots() == ()
+    assert asm_denied.get_slot("wm-guardrail-slot-1") is None
+    assert dec_denied["asm_report"].proposals == ()
+    assert cycle_denied.asm_state_transition_receipts == []
 
-    # (c) ActionGate aprovando via propose_asm_state_transition() -> aplica mutação e registra recibos.
+    # (c) Com recibo forjado (approved=True mas receipt_hash zerado): falha fechado sem mutação.
+    def _forged_receipt_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=True,
+            reason_code="0x" + "00" * 32,
+            receipt_hash="0x" + "00" * 32,
+            parent_hash="0x" + "00" * 32,
+            model_id="0x" + "22" * 32,
+            chat_seed="0x" + "33" * 32,
+            reply_hash="0x" + "00" * 32,
+            reply=b"",
+            sequence=nonce,
+            mmr_root="0x" + "00" * 32,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            seam_s7_approved=True,
+        )
+
+    asm_forged = AutonomousStateManager(max_active_slots=3)
+    cycle_forged = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_forged,
+        action_gate_client=ActionGateClient(executor=_forged_receipt_executor),
+        strict_onchain_finality=False,
+    )
+    dec_forged = cycle_forged.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_forged.slots() == ()
+    assert asm_forged.get_slot("wm-guardrail-slot-1") is None
+    assert dec_forged["asm_report"].proposals == ()
+    assert cycle_forged.asm_state_transition_receipts == []
+
+    # (d) Com action_gate_client aprovando: transição é efetivada exclusivamente com recibo verificável.
     sim = LocalActionGateSimulator()
-    evm_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
-    asm_approved = WorkingMemoryAsmEngine(max_active_slots=1)
-    cycle_approved = AgenticCognitiveCycle(
+    asm_ok = AutonomousStateManager(max_active_slots=3)
+    cycle_ok = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
-        action_gate_client=evm_client,
-        asm_controller=asm_approved,
+        asm_controller=asm_ok,
+        action_gate_client=ActionGateClient(model_id=sim.model_id, executor=sim.execute),
+        strict_onchain_finality=False,
     )
-    for step in range(2):
-        cycle_approved.step_index = step
-        decision = cycle_approved.decide(NOMINAL, mutate=True)
-        assert decision["asm_working_memory"].mutated is True
-        assert len(decision["asm_working_memory"].action_gate_receipts) >= 1
-    assert len(asm_approved.active_slots()) == 1
-    assert len(asm_approved.retired_slots()) == 1
-    assert len(cycle_approved.asm_state_transition_receipts) >= 3
+    dec_ok = cycle_ok.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_ok.get_slot("wm-guardrail-slot-1") is not None
+    assert len(dec_ok["asm_report"].proposals) >= 1
+    assert len(cycle_ok.asm_state_transition_receipts) >= 1

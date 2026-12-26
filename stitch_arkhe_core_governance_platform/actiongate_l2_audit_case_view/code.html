@@ -1,0 +1,1145 @@
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ActionGate L2 — Audit Case View</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'deep-slate': '#0F172A',
+        'on-deep-slate': '#F1F5F9',
+        'success': '#10B981',
+        'on-success': '#052E16',
+        'success-container': '#064E3B',
+        'on-success-container': '#A7F3D0',
+        'warning': '#F59E0B',
+        'on-warning': '#451A03',
+        'warning-container': '#451A03',
+        'on-warning-container': '#FDE68A',
+        'danger': '#EF4444',
+        'on-danger': '#1C1C1C',
+        'danger-container': '#450A0A',
+        'on-danger-container': '#FECACA',
+        'listening': '#3B82F6',
+        'on-listening': '#1E1E1E',
+        'listening-container': '#172554',
+        'on-listening-container': '#BFDBFE',
+        'light-primary': '#0F172A',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#E2E8F0',
+        'light-on-primary-container': '#0F172A',
+        'light-secondary': '#475569',
+        'light-on-secondary': '#FFFFFF',
+        'light-surface': '#F8FAFC',
+        'light-surface-container-low': '#F1F5F9',
+        'light-surface-container': '#E2E8F0',
+        'light-surface-container-high': '#CBD5E1',
+        'light-on-surface': '#0F172A',
+        'light-on-surface-variant': '#475569',
+        'light-outline': '#94A3B8',
+        'light-outline-variant': '#CBD5E1',
+        'dark-primary': '#E2E8F0',
+        'dark-on-primary': '#0F172A',
+        'dark-primary-container': '#1E293B',
+        'dark-on-primary-container': '#F1F5F9',
+        'dark-secondary': '#94A3B8',
+        'dark-on-secondary': '#0F172A',
+        'dark-surface': '#0F172A',
+        'dark-surface-container-low': '#131C31',
+        'dark-surface-container': '#1E293B',
+        'dark-surface-container-high': '#273549',
+        'dark-on-surface': '#F1F5F9',
+        'dark-on-surface-variant': '#94A3B8',
+        'dark-outline': '#475569',
+        'dark-outline-variant': '#334155',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '10px',
+        'lg': '12px',
+        'xl': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'section': '32px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '600' }],
+        'display-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['18px', { lineHeight: '24px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '200ms',
+        'panel-expand': '200ms',
+        'pulse-deliberate': '2400ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-expand': '0ms',
+        'pulse-deliberate': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-in-out',
+        'panel-expand': 'cubic-bezier(0.2, 0, 0, 1)',
+        'pulse-deliberate': 'ease-in-out',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+    @keyframes calmPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.72; transform: scale(1.04); }
+    }
+    .ring-calm-pulse {
+      animation: calmPulse 2400ms ease-in-out infinite;
+    }
+  </style>
+</head>
+<body class="min-h-[1024px] bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface font-body antialiased" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <div class="min-h-[1024px] flex flex-col" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- Top Governance Bar (Shared Shell) -->
+    <header class="border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
+      <div class="flex flex-wrap items-center gap-gutter-sm sm:gap-gutter-md min-w-0">
+        <div class="w-8 h-8 rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-center shrink-0">
+          <span class="material-symbols-outlined text-title-md text-emerald-700 dark:text-success" style="font-variation-settings: &#39;FILL&#39; 1;">blur_on</span>
+        </div>
+        <div class="flex flex-wrap items-baseline gap-gutter-sm">
+          <h1 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">Arkhe Core</h1>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">ActionGate L2 Audit</span>
+        </div>
+        <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full bg-dark-surface-container border border-dark-outline-variant font-mono text-mono-sm text-dark-on-surface-variant shrink-0">
+          <span data-design-text-token="mono-sm">ARKHE-AACA-CORE</span>
+        </span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-gutter-md">
+        <button id="reset-l2-audit-btn" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change" aria-label="Limpar simulações T01–T10, restaurar matrizes e limpar contenção">
+          <span class="material-symbols-outlined text-body-md text-emerald-700 dark:text-success" aria-hidden="true">restart_alt</span>
+          <span data-design-text-token="label-sm">Redefinir Auditoria</span>
+        </button>
+
+        <button id="theme-toggle-btn" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change" aria-label="Alternar tema claro e escuro">
+          <span class="material-symbols-outlined text-body-md" aria-hidden="true">dark_mode</span>
+          <span id="theme-toggle-label" data-design-text-token="label-sm">Dark Mode</span>
+        </button>
+
+        <!-- COMPONENT: button-with-icon -->
+        <button id="panic-btn" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-DEFAULT bg-danger text-on-danger font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">pause_circle</span>
+          <span data-design-text-token="label-lg">Contenção Global (2× ESC)</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Quick Navigation Bar (Shared Shell) -->
+    <nav aria-label="Navegação rápida entre telas" class="border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-md lg:px-gutter-lg py-gutter-xs flex flex-nowrap lg:flex-wrap items-center gap-gutter-sm overflow-x-auto">
+      <a href="../arkhe-core-workspace/ArkheCoreWorkspace.html" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">Arkhe Core</span>
+      </a>
+      <a href="../actiongate-l2-audit/ActionGateL2Audit.html" aria-current="page" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface border border-light-outline dark:border-dark-outline font-label text-label-sm">
+        <span data-design-text-token="label-sm">ActionGate L2</span>
+      </a>
+      <a href="../mcp-platform/McpPlatform.html" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">MCP Platform</span>
+      </a>
+      <a href="../aaca-system-architecture/AacaSystemArchitecture.html" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">Arquitetura 3-Planos</span>
+      </a>
+    </nav>
+
+    <!-- Mobile Section Jump Bar -->
+    <nav aria-label="Atalhos das colunas no mobile" class="lg:hidden border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container px-gutter-md py-gutter-xs flex flex-nowrap items-center gap-gutter-xs overflow-x-auto">
+      <span data-design-text-token="label-sm" class="shrink-0 font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mr-gutter-xs">Seções:</span>
+      <a href="#col-center" class="shrink-0 px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface font-label text-label-sm">
+        <span data-design-text-token="label-sm">Auditoria</span>
+      </a>
+      <a href="#col-right" class="shrink-0 px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-label text-label-sm">
+        <span data-design-text-token="label-sm">Estado Epistêmico</span>
+      </a>
+      <a href="#col-left" class="shrink-0 px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-label text-label-sm">
+        <span data-design-text-token="label-sm">Escopo &amp; Regras</span>
+      </a>
+    </nav>
+
+    <!-- Containment Banner -->
+    <div id="containment-banner" hidden class="bg-danger-container border-b border-danger px-gutter-lg py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-md">
+      <div class="flex items-center gap-gutter-sm">
+        <span class="material-symbols-outlined text-title-md text-on-danger-container">gpp_maybe</span>
+        <p data-design-text-token="body-sm" class="font-body text-body-sm text-on-danger-container">
+          Contenção Global ativada: coleta de auditoria suspensa e bloqueio Fail-Closed mantido.
+        </p>
+      </div>
+      <button id="resume-btn" type="button" class="px-gutter-md py-gutter-xs rounded-DEFAULT bg-dark-surface-container text-dark-on-surface border border-dark-outline-variant font-label text-label-sm hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">Retomar Auditoria</span>
+      </button>
+    </div>
+
+    <!-- Main 3-Column Audit Workspace -->
+    <main class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-gutter-md lg:gap-gutter-lg p-gutter-md lg:p-gutter-lg items-start">
+
+      <!-- LEFT COLUMN: Case Metadata, Session & Invariants -->
+      <aside id="col-left" class="order-3 lg:order-1 lg:col-span-3 flex flex-col gap-gutter-lg">
+        <div class="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-lg">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <div class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-title-md text-amber-700 dark:text-warning">verified_user</span>
+              <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Escopo</h2>
+            </div>
+            <div class="flex items-center gap-gutter-xs">
+              <span class="px-gutter-xs py-gutter-xs rounded-full bg-warning-container text-on-warning-container font-mono text-mono-sm">
+                <span data-design-text-token="mono-sm">Control • M4/M5</span>
+              </span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">v1.0-draft</span>
+            </div>
+          </div>
+
+          <!-- Case Identifiers -->
+          <section class="flex flex-col gap-gutter-sm">
+            <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-xs">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Caso Principal</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface break-all">AACA-ACTIONGATE-L2-COPRESENCE-AUDIT-CASE</span>
+              <div class="flex flex-wrap items-center gap-gutter-xs pt-gutter-xs">
+                <span data-design-text-token="mono-sm" class="px-gutter-xs py-gutter-xs rounded-sm bg-warning-container text-on-warning-container font-mono text-mono-sm">DRAFT</span>
+                <span data-design-text-token="mono-sm" class="px-gutter-xs py-gutter-xs rounded-sm bg-dark-surface-container-high text-dark-on-surface-variant font-mono text-mono-sm">NOT_RUN</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Session & Infrastructure References -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Referências Reportadas</h3>
+
+            <div class="rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-sm flex flex-col gap-gutter-xs">
+              <div class="flex items-center justify-between gap-gutter-sm">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface">ext_henarafa</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">SESSION_UNKNOWN</span>
+              </div>
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-balance">Contexto: adminml.com • Sem prova de presença</span>
+            </div>
+
+            <div class="rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-sm flex flex-col gap-gutter-xs">
+              <div class="flex items-center justify-between gap-gutter-sm">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">Google Stitch Loop</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">O2 / O3</span>
+              </div>
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-balance">Infraestrutura reportada • Isolamento obrigatório</span>
+            </div>
+          </section>
+
+          <!-- Mandatory Invariants -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Invariantes Ativos</h3>
+            <div class="flex flex-col gap-gutter-xs">
+              <div class="flex items-center justify-between gap-gutter-sm p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">L2-A01 Preservação</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success">READ-ONLY</span>
+              </div>
+              <div class="flex items-center justify-between gap-gutter-sm p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">L2-A04 Separação ID</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success">ATIVO</span>
+              </div>
+              <div class="flex items-center justify-between gap-gutter-sm p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">L2-A07 Sem Inferência</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success">ATIVO</span>
+              </div>
+              <div class="flex items-center justify-between gap-gutter-sm p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">L2-A09 Fail-Closed</span>
+                <span data-design-text-token="mono-sm" class="px-gutter-xs rounded-sm bg-danger-container text-on-danger-container font-mono text-mono-sm">ENFORCED</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- CENTER COLUMN: Audit Workbench & HCADG Evaluation -->
+      <section id="col-center" class="order-1 lg:order-2 lg:col-span-6 flex flex-col gap-gutter-lg">
+        <div class="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-lg">
+
+          <!-- Central Rule Callout -->
+          <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-warning p-gutter-md flex flex-col gap-gutter-xs">
+            <div class="flex items-center justify-between gap-gutter-sm">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-amber-700 dark:text-warning">Regra Central de Auditoria</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">HCADG-H73-H80-CTX-001</span>
+            </div>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface dark:text-dark-on-surface text-pretty">
+              Nenhuma correlação temporal, isoladamente, autoriza inferir identidade, intenção, interação ou co-presença.
+            </p>
+          </div>
+
+          <!-- Audit Tabs -->
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm border-b border-light-outline-variant dark:border-dark-outline-variant pb-gutter-md">
+            <div class="w-full lg:w-auto flex flex-nowrap lg:flex-wrap items-center gap-gutter-xs overflow-x-auto" role="tablist" aria-label="Visões de Auditoria">
+              <button type="button" role="tab" aria-selected="true" data-tab-target="audit-events" class="audit-tab shrink-0 px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface font-label text-label-lg transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-lg">Eventos &amp; Proveniência</span>
+              </button>
+              <button type="button" role="tab" aria-selected="false" data-tab-target="audit-fixtures" class="audit-tab shrink-0 px-gutter-md py-gutter-xs rounded-DEFAULT text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface font-label text-label-lg transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-lg">Cenários HCADG (T01–T10)</span>
+              </button>
+              <button type="button" role="tab" aria-selected="false" data-tab-target="audit-matrix" class="audit-tab shrink-0 px-gutter-md py-gutter-xs rounded-DEFAULT text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface font-label text-label-lg transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-lg">Critérios de Aceitação</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- TAB 1: Audit Events & Schema -->
+          <div id="audit-events" class="audit-panel flex flex-col gap-gutter-md">
+            <!-- Formal Predicate -->
+            <div class="rounded-DEFAULT bg-dark-surface-container border border-dark-outline-variant p-gutter-md flex flex-wrap items-center justify-between gap-gutter-sm">
+              <div class="flex flex-col gap-gutter-xs">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-dark-on-surface-variant">Predicado de Decisão</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-on-surface">CO_PRESENCE_VERIFIED = I ∧ S ∧ T ∧ A ∧ P ∧ Z ∧ C</span>
+              </div>
+              <span data-design-text-token="mono-sm" class="px-gutter-sm py-gutter-xs rounded-full bg-danger-container text-on-danger-container font-mono text-mono-sm">FALSE (NO_EVIDENCE)</span>
+            </div>
+
+            <!-- Event Inventory Rows -->
+            <div class="flex flex-col gap-gutter-sm">
+              <div class="flex items-center justify-between">
+                <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Modelo de Registro (Audit Event Schema)</h3>
+                <button id="toggle-json-btn" type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">
+                  <span data-design-text-token="label-sm">Ver JSON Placeholder</span>
+                </button>
+              </div>
+
+              <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm">
+                <div class="flex flex-col gap-0.5 min-w-0 border-b sm:border-b-0 border-light-outline-variant dark:border-dark-outline-variant pb-gutter-xs sm:pb-0">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Evento</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface break-words">UNASSIGNED</span>
+                </div>
+                <div class="flex flex-col gap-0.5 min-w-0 border-b sm:border-b-0 border-light-outline-variant dark:border-dark-outline-variant pb-gutter-xs sm:pb-0">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Classe (Q01–Q10)</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning break-words">UNKNOWN_QUERY</span>
+                </div>
+                <div class="flex flex-col gap-0.5 min-w-0 border-b sm:border-b-0 border-light-outline-variant dark:border-dark-outline-variant pb-gutter-xs sm:pb-0">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Nível Origem</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant break-words">O0 Desconhecida</span>
+                </div>
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Correlação Temporal</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning break-words">TEMPORALLY_UNCERTAIN</span>
+                </div>
+              </div>
+
+              <!-- Collapsible JSON Schema Block -->
+              <pre id="json-schema-panel" hidden class="rounded-lg bg-dark-surface-container-low border border-dark-outline-variant p-gutter-md font-mono text-mono-sm text-dark-on-surface overflow-x-auto"><code data-design-text-token="mono-sm">{
+  &#34;audit_event_id&#34;: &#34;UNASSIGNED&#34;,
+  &#34;case_id&#34;: &#34;AACA-ACTIONGATE-L2-COPRESENCE-AUDIT-CASE-v1.0-draft&#34;,
+  &#34;event_type&#34;: &#34;PASSIVE_TELEMETRY_QUERY&#34;,
+  &#34;source&#34;: { &#34;identity_confidence&#34;: &#34;UNKNOWN&#34; },
+  &#34;session&#34;: { &#34;authentication_state&#34;: &#34;SESSION_UNKNOWN&#34; },
+  &#34;co_presence&#34;: { &#34;state&#34;: &#34;NO_EVIDENCE&#34; },
+  &#34;epistemic_status&#34;: &#34;UNASSESSED&#34;
+}</code></pre>
+            </div>
+          </div>
+
+          <!-- TAB 2: HCADG Synthetic Fixtures (T01-T10) -->
+          <div id="audit-fixtures" hidden class="audit-panel flex flex-col gap-gutter-sm">
+            <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <span id="fixtures-executed-count" data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Dados sintéticos de teste • 0/10 executados</span>
+              <div class="flex flex-wrap items-center gap-gutter-xs min-w-0">
+                <span id="fixtures-status-badge" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning whitespace-nowrap">SYNTHETIC_NOT_EXECUTED</span>
+                <button id="run-all-fixtures-btn" type="button" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-success-container text-on-success-container font-mono text-mono-sm shrink-0 whitespace-nowrap hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+                  <span data-design-text-token="mono-sm">Simular Todos</span>
+                </button>
+                <button id="reset-fixtures-btn" type="button" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+                  <span data-design-text-token="mono-sm">Resetar</span>
+                </button>
+              </div>
+            </div>
+            <div id="fixtures-grid" class="grid grid-cols-1 md:grid-cols-2 gap-gutter-sm">
+              <div data-fixture-id="T01" data-fixture-title="Telemetria passiva" data-fixture-outcome="TEMPORAL_OVERLAP_ONLY" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T01 • Telemetria passiva</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">TEMPORAL_OVERLAP_ONLY</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T02" data-fixture-title="Sessão sem atividade" data-fixture-outcome="SESSION_PRESENCE_VERIFIED" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T02 • Sessão sem atividade</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-blue-700 dark:text-listening">SESSION_PRESENCE_VERIFIED</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T03" data-fixture-title="Serviço compartilhado" data-fixture-outcome="INFRASTRUCTURE_OVERLAP" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T03 • Serviço compartilhado</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">INFRASTRUCTURE_OVERLAP</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T04" data-fixture-title="Relógios divergentes" data-fixture-outcome="TEMPORALLY_UNCERTAIN" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T04 • Relógios divergentes</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">TEMPORALLY_UNCERTAIN</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T05" data-fixture-title="Identidade desconhecida" data-fixture-outcome="SEM_PROMOÇÃO" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T05 • Identidade desconhecida</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">SEM_PROMOÇÃO</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T06" data-fixture-title="Interação comprovada" data-fixture-outcome="CO_PRESENCE_VERIFIED" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T06 • Interação comprovada</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success">CO_PRESENCE_VERIFIED</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T07" data-fixture-title="Evidência contraditória" data-fixture-outcome="SESSION_STATE_CONFLICT" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T07 • Evidência contraditória</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-red-700 dark:text-danger">SESSION_STATE_CONFLICT</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T08" data-fixture-title="Indicador visual" data-fixture-outcome="NO_EVIDENCE" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T08 • Indicador visual</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">NO_EVIDENCE</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T09" data-fixture-title="Heartbeat processo" data-fixture-outcome="PROCESS_ALIVE" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T09 • Heartbeat processo</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success">PROCESS_ALIVE</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+              <div data-fixture-id="T10" data-fixture-title="Evidência posterior" data-fixture-outcome="REVISÃO_RASTREÁVEL" data-executed="false" class="fixture-card p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">T10 • Evidência posterior</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-blue-700 dark:text-listening">REVISÃO_RASTREÁVEL</span>
+                </div>
+                <button type="button" data-fixture-sim-btn="true" aria-pressed="false" class="px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Simular</span></button>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: Acceptance Matrices -->
+          <div id="audit-matrix" hidden class="audit-panel flex flex-col gap-gutter-sm">
+            <!-- Coverage Summary & Quick Filter Bar -->
+            <div class="rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm">
+              <div class="flex flex-wrap items-center gap-gutter-sm">
+                <span id="matrix-coverage-summary" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">0/20 critérios aprovados • 20 pendentes</span>
+                <span id="matrix-coverage-pct" class="px-gutter-xs py-0.5 rounded-full bg-warning-container text-on-warning-container font-mono text-mono-sm shrink-0 whitespace-nowrap">
+                  <span data-design-text-token="mono-sm">0% cobertura</span>
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-gutter-xs" role="group" aria-label="Filtrar critérios por status">
+                <button type="button" data-matrix-filter="ALL" aria-pressed="true" class="matrix-filter-btn px-gutter-sm py-0.5 rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline dark:border-dark-outline text-light-on-surface dark:text-dark-on-surface font-mono text-mono-sm shrink-0 whitespace-nowrap transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Todos</span></button>
+                <button type="button" data-matrix-filter="PENDING" aria-pressed="false" class="matrix-filter-btn px-gutter-sm py-0.5 rounded-DEFAULT bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Pendentes</span></button>
+                <button type="button" data-matrix-filter="PASSED" aria-pressed="false" class="matrix-filter-btn px-gutter-sm py-0.5 rounded-DEFAULT bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change"><span data-design-text-token="mono-sm">Aprovados</span></button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-gutter-md">
+              <div class="rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="flex flex-wrap items-center justify-between gap-gutter-xs">
+                  <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Matriz ActionGate L2</span>
+                  <span id="matrix-l2-status" class="px-gutter-xs py-0.5 rounded-full bg-warning-container text-on-warning-container font-mono text-mono-sm shrink-0 whitespace-nowrap">
+                    <span data-design-text-token="mono-sm">PENDING • 0/10</span>
+                  </span>
+                </div>
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-01 a AC-L2-10 • 100% preservação de logs</span>
+                <div class="matrix-chips-container flex flex-wrap gap-gutter-xs pt-gutter-xs">
+                  <span data-ac-criterion="T01" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-01</span>
+                  <span data-ac-criterion="T02" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-02</span>
+                  <span data-ac-criterion="T03" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-03</span>
+                  <span data-ac-criterion="T04" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-04</span>
+                  <span data-ac-criterion="T05" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-05</span>
+                  <span data-ac-criterion="T06" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-06</span>
+                  <span data-ac-criterion="T07" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-07</span>
+                  <span data-ac-criterion="T08" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-08</span>
+                  <span data-ac-criterion="T09" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-09</span>
+                  <span data-ac-criterion="T10" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-L2-10</span>
+                  <span data-design-text-token="body-sm" class="matrix-empty-hint hidden font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Nenhum critério neste filtro.</span>
+                </div>
+              </div>
+              <div class="rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-sm">
+                <div class="flex flex-wrap items-center justify-between gap-gutter-xs">
+                  <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Matriz HCADG</span>
+                  <span id="matrix-hc-status" class="px-gutter-xs py-0.5 rounded-full bg-warning-container text-on-warning-container font-mono text-mono-sm shrink-0 whitespace-nowrap">
+                    <span data-design-text-token="mono-sm">PENDING • 0/10</span>
+                  </span>
+                </div>
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-01 a AC-HC-10 • 0 falsos positivos</span>
+                <div class="matrix-chips-container flex flex-wrap gap-gutter-xs pt-gutter-xs">
+                  <span data-ac-criterion="T01" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-01</span>
+                  <span data-ac-criterion="T02" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-02</span>
+                  <span data-ac-criterion="T03" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-03</span>
+                  <span data-ac-criterion="T04" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-04</span>
+                  <span data-ac-criterion="T05" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-05</span>
+                  <span data-ac-criterion="T06" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-06</span>
+                  <span data-ac-criterion="T07" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-07</span>
+                  <span data-ac-criterion="T08" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-08</span>
+                  <span data-ac-criterion="T09" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-09</span>
+                  <span data-ac-criterion="T10" data-passed="false" data-design-text-token="mono-sm" class="ac-criterion-chip px-gutter-xs py-0.5 rounded border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AC-HC-10</span>
+                  <span data-design-text-token="body-sm" class="matrix-empty-hint hidden font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Nenhum critério neste filtro.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Safe Execution Sequence Footer -->
+          <div class="pt-gutter-md border-t border-light-outline-variant dark:border-dark-outline-variant flex flex-col gap-gutter-sm">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Ordem Segura de Execução</span>
+            <div class="grid grid-cols-2 sm:grid-cols-5 gap-gutter-xs">
+              <div class="p-gutter-xs rounded-sm bg-warning-container text-on-warning-container text-center">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">1. Hash Logs</span>
+              </div>
+              <div class="p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant text-center">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">2. Cópia RO</span>
+              </div>
+              <div class="p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant text-center">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">3. Rodar T01–10</span>
+              </div>
+              <div class="p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant text-center">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">4. Revisão 3º</span>
+              </div>
+              <div class="col-span-2 sm:col-span-1 p-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant text-center">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">5. Infra</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: Epistemic Status & ActionGate L2 Gate -->
+      <aside id="col-right" class="order-2 lg:order-3 lg:col-span-3 flex flex-col gap-gutter-lg">
+        <div class="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-lg">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Estado Epistêmico</h2>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">FAIL-CLOSED</span>
+          </div>
+
+          <!-- Cognitive / Audit State Ring -->
+          <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex items-center gap-gutter-md">
+            <div id="audit-ring" class="w-12 h-12 rounded-full border-4 border-warning flex items-center justify-center ring-calm-pulse shrink-0">
+              <span id="audit-icon" class="material-symbols-outlined text-title-md text-amber-700 dark:text-warning">policy</span>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <span id="audit-title" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface dark:text-dark-on-surface">AUDIT_NOT_STARTED</span>
+              <span id="audit-desc" data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Aguardando snapshot somente leitura dos logs L2.</span>
+            </div>
+          </div>
+
+          <!-- Co-Presence Verdict -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <div class="flex items-center justify-between gap-gutter-sm min-w-0">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant min-w-0 truncate">Co-Presença Operacional</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface shrink-0">NO_EVIDENCE</span>
+            </div>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty">
+              Requisitos pendentes: I (identidade), S (sessão válida), A (ação), P (proveniência), Z (autorização).
+            </p>
+          </section>
+
+          <!-- ActionGate L2 Approval Card for Step 1 -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">ActionGate L2 — Etapa 1</h3>
+
+            <!-- COMPONENT: card-action -->
+            <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-warning p-gutter-md flex flex-col gap-gutter-md min-w-0">
+              <header class="flex flex-col gap-gutter-xs min-w-0">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-amber-700 dark:text-warning">Coleta Somente Leitura</span>
+                <h4 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface min-w-0 truncate">Preservar snapshot SQLite L2</h4>
+              </header>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface text-pretty">
+                Gera cópia imutável com hash SHA-256 sem alterar estado de contenção nem consultar sessões externas.
+              </p>
+              <footer class="flex flex-wrap items-center gap-gutter-sm">
+                <!-- COMPONENT: button-primary -->
+                <button id="approve-snapshot-btn" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center px-gutter-md py-gutter-xs rounded-DEFAULT bg-success text-on-success font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+                  <span data-design-text-token="label-lg">Aprovar Snapshot (RO)</span>
+                </button>
+                <!-- COMPONENT: button-destructive -->
+                <button id="block-snapshot-btn" data-component-id="button-destructive" data-component-type="button" data-component-variant="destructive" type="button" class="inline-flex items-center justify-center px-gutter-md py-gutter-xs rounded-DEFAULT bg-danger-container text-on-danger-container border border-danger font-label text-label-lg hover:bg-danger hover:text-on-danger transition-colors duration-state-change ease-state-change">
+                  <span data-design-text-token="label-lg">Bloquear</span>
+                </button>
+              </footer>
+            </article>
+          </section>
+
+          <!-- Audit Text Summary Export -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Resumo de Auditoria</h3>
+              <span class="px-gutter-xs py-0.5 rounded-full bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0 whitespace-nowrap">
+                <span data-design-text-token="mono-sm">TEXTO • L2</span>
+              </span>
+            </div>
+            <button id="l2-export-audit-btn" type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-lg hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change ease-state-change">
+              <span data-design-text-token="label-lg">Exportar Resumo em Texto</span>
+            </button>
+          </section>
+        </div>
+      </aside>
+
+    </main>
+  </div>
+
+  <!-- ActionGate L2 Audit Text Summary Modal -->
+  <div id="l2-audit-export-modal" role="dialog" aria-modal="true" aria-labelledby="l2-audit-export-modal-title" class="hidden fixed inset-0 z-50 flex items-center justify-center p-gutter-lg bg-black/60">
+    <div class="w-full max-w-2xl rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+      <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+        <div class="flex flex-col gap-0.5">
+          <h2 id="l2-audit-export-modal-title" data-design-text-token="headline-md" class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">Resumo de Auditoria em Texto — ActionGate L2</h2>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">AACA-ACTIONGATE-L2-COPRESENCE-AUDIT-CASE • HCADG-H73-H80-CTX-001</span>
+        </div>
+        <button id="l2-close-audit-modal-btn" type="button" class="px-gutter-sm py-gutter-xs rounded-DEFAULT border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span data-design-text-token="mono-sm">Fechar</span>
+        </button>
+      </div>
+
+      <label for="l2-audit-summary-textarea" class="sr-only">Conteúdo do resumo de auditoria em texto</label>
+      <textarea id="l2-audit-summary-textarea" readonly rows="13" class="w-full p-gutter-md rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface focus:border-light-outline dark:focus:border-dark-outline focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary"></textarea>
+
+      <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+        <span id="l2-copy-audit-feedback" data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+          Pronto para copiar como registro textual do caso de auditoria L2.
+        </span>
+        <button id="l2-copy-audit-summary-btn" type="button" class="px-gutter-md py-gutter-xs rounded-DEFAULT bg-success-container text-on-success-container border border-success font-label text-label-lg shrink-0 whitespace-nowrap hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+          <span data-design-text-token="label-lg">Copiar Texto</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const htmlEl = document.documentElement;
+      const themeBtn = document.getElementById('theme-toggle-btn');
+      const themeLabel = document.getElementById('theme-toggle-label');
+      const toggleJsonBtn = document.getElementById('toggle-json-btn');
+      const jsonPanel = document.getElementById('json-schema-panel');
+      const panicBtn = document.getElementById('panic-btn');
+      const containmentBanner = document.getElementById('containment-banner');
+      const resumeBtn = document.getElementById('resume-btn');
+      const approveBtn = document.getElementById('approve-snapshot-btn');
+      const blockBtn = document.getElementById('block-snapshot-btn');
+      const auditRing = document.getElementById('audit-ring');
+      const auditIcon = document.getElementById('audit-icon');
+      const auditTitle = document.getElementById('audit-title');
+      const auditDesc = document.getElementById('audit-desc');
+
+      try {
+        const savedTheme = localStorage.getItem('arkhe-theme');
+        if (savedTheme === 'light') {
+          htmlEl.classList.remove('dark');
+          if (themeLabel) themeLabel.textContent = 'Light Mode';
+        } else if (savedTheme === 'dark') {
+          htmlEl.classList.add('dark');
+          if (themeLabel) themeLabel.textContent = 'Dark Mode';
+        }
+      } catch (e) {}
+
+      if (themeBtn) {
+        themeBtn.addEventListener('click', function () {
+          const isDark = htmlEl.classList.toggle('dark');
+          themeLabel.textContent = isDark ? 'Dark Mode' : 'Light Mode';
+          try { localStorage.setItem('arkhe-theme', isDark ? 'dark' : 'light'); } catch (e) {}
+        });
+      }
+
+      if (toggleJsonBtn && jsonPanel) {
+        toggleJsonBtn.addEventListener('click', function () {
+          jsonPanel.hidden = !jsonPanel.hidden;
+        });
+      }
+
+      document.querySelectorAll('.audit-tab').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          const targetId = tab.getAttribute('data-tab-target');
+          document.querySelectorAll('.audit-tab').forEach(function (t) {
+            t.setAttribute('aria-selected', 'false');
+            t.classList.remove('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'text-light-on-surface', 'dark:text-dark-on-surface');
+            t.classList.add('text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+          });
+          tab.setAttribute('aria-selected', 'true');
+          tab.classList.add('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'text-light-on-surface', 'dark:text-dark-on-surface');
+          tab.classList.remove('text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+
+          document.querySelectorAll('.audit-panel').forEach(function (panel) {
+            panel.hidden = panel.id !== targetId;
+          });
+        });
+      });
+
+      function triggerContainment() {
+        if (containmentBanner) containmentBanner.hidden = false;
+        if (auditRing && auditIcon && auditTitle && auditDesc) {
+          auditRing.className = 'w-12 h-12 rounded-full border-4 border-danger flex items-center justify-center shrink-0';
+          auditIcon.textContent = 'gpp_maybe';
+          auditIcon.className = 'material-symbols-outlined text-title-md text-red-700 dark:text-danger';
+          auditTitle.textContent = 'AUDIT_BLOCKED';
+          auditDesc.textContent = 'Execução bloqueada por contenção manual.';
+        }
+      }
+
+      if (panicBtn) panicBtn.addEventListener('click', triggerContainment);
+      if (blockBtn) blockBtn.addEventListener('click', triggerContainment);
+
+      if (resumeBtn) {
+        resumeBtn.addEventListener('click', function () {
+          if (containmentBanner) containmentBanner.hidden = true;
+          if (auditRing && auditIcon && auditTitle && auditDesc) {
+            auditRing.className = 'w-12 h-12 rounded-full border-4 border-warning flex items-center justify-center ring-calm-pulse shrink-0';
+            auditIcon.textContent = 'policy';
+            auditIcon.className = 'material-symbols-outlined text-title-md text-amber-700 dark:text-warning';
+            auditTitle.textContent = 'AUDIT_NOT_STARTED';
+            auditDesc.textContent = 'Aguardando snapshot somente leitura dos logs L2.';
+          }
+        });
+      }
+
+      if (approveBtn) {
+        approveBtn.addEventListener('click', function () {
+          if (auditRing && auditIcon && auditTitle && auditDesc) {
+            auditRing.className = 'w-12 h-12 rounded-full border-4 border-success flex items-center justify-center shrink-0';
+            auditIcon.textContent = 'check_circle';
+            auditIcon.className = 'material-symbols-outlined text-title-md text-emerald-700 dark:text-success';
+            auditTitle.textContent = 'AUDIT_IN_PROGRESS';
+            auditDesc.textContent = 'Snapshot RO preservado com hash. Pronto para T01–T10.';
+          }
+        });
+      }
+      const l2ExportBtn = document.getElementById('l2-export-audit-btn');
+      const l2AuditModal = document.getElementById('l2-audit-export-modal');
+      const l2AuditTextarea = document.getElementById('l2-audit-summary-textarea');
+      const l2CloseModalBtn = document.getElementById('l2-close-audit-modal-btn');
+      const l2CopyBtn = document.getElementById('l2-copy-audit-summary-btn');
+      const l2CopyFeedback = document.getElementById('l2-copy-audit-feedback');
+
+      const fixturesExecutedCount = document.getElementById('fixtures-executed-count');
+      const fixturesStatusBadge = document.getElementById('fixtures-status-badge');
+      const runAllFixturesBtn = document.getElementById('run-all-fixtures-btn');
+      const resetFixturesBtn = document.getElementById('reset-fixtures-btn');
+      const fixtureCards = document.querySelectorAll('.fixture-card');
+      const l2SimulationHistory = [];
+
+      function getNowHHMMSS() {
+        const now = new Date();
+        return (
+          String(now.getHours()).padStart(2, '0') + ':' +
+          String(now.getMinutes()).padStart(2, '0') + ':' +
+          String(now.getSeconds()).padStart(2, '0')
+        );
+      }
+
+      let currentMatrixFilter = 'ALL';
+      const matrixFilterBtns = document.querySelectorAll('.matrix-filter-btn');
+
+      function applyMatrixFilter() {
+        const containers = document.querySelectorAll('.matrix-chips-container');
+        containers.forEach(function (container) {
+          const chips = container.querySelectorAll('.ac-criterion-chip');
+          const emptyHint = container.querySelector('.matrix-empty-hint');
+          let visibleCount = 0;
+          chips.forEach(function (chip) {
+            const passed = chip.getAttribute('data-passed') === 'true';
+            const show =
+              currentMatrixFilter === 'ALL' ||
+              (currentMatrixFilter === 'PENDING' && !passed) ||
+              (currentMatrixFilter === 'PASSED' && passed);
+            if (show) {
+              chip.classList.remove('hidden');
+              visibleCount += 1;
+            } else {
+              chip.classList.add('hidden');
+            }
+          });
+          if (emptyHint) {
+            if (visibleCount === 0) {
+              emptyHint.classList.remove('hidden');
+            } else {
+              emptyHint.classList.add('hidden');
+            }
+          }
+        });
+      }
+
+      matrixFilterBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          currentMatrixFilter = btn.getAttribute('data-matrix-filter') || 'ALL';
+          matrixFilterBtns.forEach(function (b) {
+            const active = b === btn;
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            if (active) {
+              b.classList.add('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'border-light-outline', 'dark:border-dark-outline', 'text-light-on-surface', 'dark:text-dark-on-surface');
+              b.classList.remove('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'border-light-outline-variant', 'dark:border-dark-outline-variant', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+            } else {
+              b.classList.remove('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'border-light-outline', 'dark:border-dark-outline', 'text-light-on-surface', 'dark:text-dark-on-surface');
+              b.classList.add('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'border-light-outline-variant', 'dark:border-dark-outline-variant', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+            }
+          });
+          applyMatrixFilter();
+        });
+      });
+
+      function updateAcceptanceMatrices(executedMap, executedCount) {
+        const matrixL2Status = document.getElementById('matrix-l2-status');
+        const matrixHcStatus = document.getElementById('matrix-hc-status');
+        const coverageSummary = document.getElementById('matrix-coverage-summary');
+        const coveragePct = document.getElementById('matrix-coverage-pct');
+        const criterionChips = document.querySelectorAll('.ac-criterion-chip');
+
+        criterionChips.forEach(function (chip) {
+          const tId = chip.getAttribute('data-ac-criterion');
+          const passed = Boolean(tId && executedMap[tId]);
+          chip.setAttribute('data-passed', passed ? 'true' : 'false');
+          if (passed) {
+            chip.classList.remove('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant', 'border-light-outline-variant', 'dark:border-dark-outline-variant');
+            chip.classList.add('bg-success-container', 'text-on-success-container', 'border-success');
+          } else {
+            chip.classList.add('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant', 'border-light-outline-variant', 'dark:border-dark-outline-variant');
+            chip.classList.remove('bg-success-container', 'text-on-success-container', 'border-success');
+          }
+        });
+
+        [matrixL2Status, matrixHcStatus].forEach(function (badge) {
+          if (!badge) return;
+          const span = badge.querySelector('span');
+          badge.classList.remove('bg-warning-container', 'text-on-warning-container', 'bg-listening-container', 'text-on-listening-container', 'bg-success-container', 'text-on-success-container');
+          if (executedCount === 0) {
+            badge.classList.add('bg-warning-container', 'text-on-warning-container');
+            if (span) span.textContent = 'PENDING • 0/10';
+          } else if (executedCount < fixtureCards.length) {
+            badge.classList.add('bg-listening-container', 'text-on-listening-container');
+            if (span) span.textContent = 'PARTIAL • ' + executedCount + '/10';
+          } else {
+            badge.classList.add('bg-success-container', 'text-on-success-container');
+            if (span) span.textContent = 'PASS • 10/10';
+          }
+        });
+
+        const totalCriteria = criterionChips.length || 20;
+        const totalPassed = executedCount * 2;
+        const totalPending = Math.max(0, totalCriteria - totalPassed);
+        const pct = Math.round((totalPassed / totalCriteria) * 100);
+        if (coverageSummary) {
+          coverageSummary.textContent = totalPassed + '/' + totalCriteria + ' critérios aprovados • ' + totalPending + ' pendentes';
+        }
+        if (coveragePct) {
+          const pctSpan = coveragePct.querySelector('span');
+          if (pctSpan) pctSpan.textContent = pct + '% cobertura';
+          coveragePct.classList.remove('bg-warning-container', 'text-on-warning-container', 'bg-listening-container', 'text-on-listening-container', 'bg-success-container', 'text-on-success-container');
+          if (totalPassed === 0) {
+            coveragePct.classList.add('bg-warning-container', 'text-on-warning-container');
+          } else if (totalPassed < totalCriteria) {
+            coveragePct.classList.add('bg-listening-container', 'text-on-listening-container');
+          } else {
+            coveragePct.classList.add('bg-success-container', 'text-on-success-container');
+          }
+        }
+
+        applyMatrixFilter();
+      }
+
+      function updateFixturesHeader() {
+        let executed = 0;
+        const executedMap = {};
+        fixtureCards.forEach(function (card) {
+          const isExec = card.getAttribute('data-executed') === 'true';
+          const id = card.getAttribute('data-fixture-id');
+          if (id) executedMap[id] = isExec;
+          if (isExec) executed += 1;
+        });
+        if (fixturesExecutedCount) {
+          fixturesExecutedCount.textContent = 'Dados sintéticos de teste • ' + executed + '/' + fixtureCards.length + ' executados';
+        }
+        if (fixturesStatusBadge) {
+          if (executed === 0) {
+            fixturesStatusBadge.textContent = 'SYNTHETIC_NOT_EXECUTED';
+            fixturesStatusBadge.className = 'font-mono text-mono-sm text-amber-700 dark:text-warning whitespace-nowrap';
+          } else if (executed < fixtureCards.length) {
+            fixturesStatusBadge.textContent = 'SYNTHETIC_PARTIAL (' + executed + '/10)';
+            fixturesStatusBadge.className = 'font-mono text-mono-sm text-blue-700 dark:text-listening whitespace-nowrap';
+          } else {
+            fixturesStatusBadge.textContent = 'SYNTHETIC_ALL_EXECUTED';
+            fixturesStatusBadge.className = 'font-mono text-mono-sm text-emerald-700 dark:text-success whitespace-nowrap';
+          }
+        }
+        updateAcceptanceMatrices(executedMap, executed);
+      }
+
+      function setFixtureExecuted(card, executed, recordLog) {
+        card.setAttribute('data-executed', executed ? 'true' : 'false');
+        const btn = card.querySelector('[data-fixture-sim-btn]');
+        if (btn) {
+          btn.setAttribute('aria-pressed', executed ? 'true' : 'false');
+          const s = btn.querySelector('span');
+          if (s) s.textContent = executed ? 'Executado' : 'Simular';
+          if (executed) {
+            btn.classList.remove('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant', 'border-light-outline-variant', 'dark:border-dark-outline-variant');
+            btn.classList.add('bg-success-container', 'text-on-success-container', 'border-success');
+          } else {
+            btn.classList.add('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant', 'border-light-outline-variant', 'dark:border-dark-outline-variant');
+            btn.classList.remove('bg-success-container', 'text-on-success-container', 'border-success');
+          }
+        }
+        if (recordLog) {
+          const id = card.getAttribute('data-fixture-id') || 'T';
+          const title = card.getAttribute('data-fixture-title') || '';
+          const outcome = card.getAttribute('data-fixture-outcome') || '';
+          l2SimulationHistory.push({
+            time: getNowHHMMSS(),
+            id: id,
+            title: title,
+            outcome: outcome,
+            state: executed ? 'EXECUTED_SIMULATED' : 'REVERTED_NOT_EXECUTED'
+          });
+        }
+      }
+
+      fixtureCards.forEach(function (card) {
+        const btn = card.querySelector('[data-fixture-sim-btn]');
+        if (!btn) return;
+        btn.addEventListener('click', function () {
+          const next = card.getAttribute('data-executed') !== 'true';
+          setFixtureExecuted(card, next, true);
+          updateFixturesHeader();
+        });
+      });
+
+      if (runAllFixturesBtn) {
+        runAllFixturesBtn.addEventListener('click', function () {
+          fixtureCards.forEach(function (card) {
+            setFixtureExecuted(card, true, false);
+          });
+          l2SimulationHistory.push({
+            time: getNowHHMMSS(),
+            id: 'T01–T10',
+            title: 'Execução sintética em lote',
+            outcome: '10/10 CENÁRIOS',
+            state: 'EXECUTED_SIMULATED'
+          });
+          updateFixturesHeader();
+        });
+      }
+
+      if (resetFixturesBtn) {
+        resetFixturesBtn.addEventListener('click', function () {
+          fixtureCards.forEach(function (card) {
+            setFixtureExecuted(card, false, false);
+          });
+          l2SimulationHistory.push({
+            time: getNowHHMMSS(),
+            id: 'T01–T10',
+            title: 'Reset de cenários sintéticos',
+            outcome: '0/10 CENÁRIOS',
+            state: 'REVERTED_NOT_EXECUTED'
+          });
+          updateFixturesHeader();
+        });
+      }
+
+      const resetL2AuditBtn = document.getElementById('reset-l2-audit-btn');
+      if (resetL2AuditBtn) {
+        resetL2AuditBtn.addEventListener('click', function () {
+          if (containmentBanner) containmentBanner.hidden = true;
+          if (auditRing && auditIcon && auditTitle && auditDesc) {
+            auditRing.className = 'w-12 h-12 rounded-full border-4 border-warning flex items-center justify-center ring-calm-pulse shrink-0';
+            auditIcon.textContent = 'policy';
+            auditIcon.className = 'material-symbols-outlined text-title-md text-amber-700 dark:text-warning';
+            auditTitle.textContent = 'AUDIT_NOT_STARTED';
+            auditDesc.textContent = 'Aguardando snapshot somente leitura dos logs L2.';
+          }
+
+          fixtureCards.forEach(function (card) {
+            setFixtureExecuted(card, false, false);
+          });
+
+          currentMatrixFilter = 'ALL';
+          matrixFilterBtns.forEach(function (b) {
+            const active = (b.getAttribute('data-matrix-filter') || 'ALL') === 'ALL';
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            if (active) {
+              b.classList.add('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'border-light-outline', 'dark:border-dark-outline', 'text-light-on-surface', 'dark:text-dark-on-surface');
+              b.classList.remove('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'border-light-outline-variant', 'dark:border-dark-outline-variant', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+            } else {
+              b.classList.remove('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'border-light-outline', 'dark:border-dark-outline', 'text-light-on-surface', 'dark:text-dark-on-surface');
+              b.classList.add('bg-light-surface-container-low', 'dark:bg-dark-surface-container-low', 'border-light-outline-variant', 'dark:border-dark-outline-variant', 'text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+            }
+          });
+
+          l2SimulationHistory.push({
+            time: getNowHHMMSS(),
+            id: 'T01–T10',
+            title: 'Redefinição rápida de auditoria L2',
+            outcome: '0/10 CENÁRIOS • CONTENÇÃO LIMPA',
+            state: 'REVERTED_NOT_EXECUTED'
+          });
+          updateFixturesHeader();
+
+          if (l2AuditModal && !l2AuditModal.classList.contains('hidden') && l2AuditTextarea) {
+            l2AuditTextarea.value = buildL2AuditSummaryText();
+          }
+        });
+      }
+
+      function buildL2AuditSummaryText() {
+        const nowIso = new Date().toISOString();
+        const currentTitle = auditTitle ? auditTitle.textContent.trim() : 'AUDIT_NOT_STARTED';
+        const currentDesc = auditDesc ? auditDesc.textContent.trim() : '';
+        const containmentActive = containmentBanner ? !containmentBanner.hidden : false;
+        const statusText = fixturesStatusBadge ? fixturesStatusBadge.textContent.trim() : 'SYNTHETIC_NOT_EXECUTED';
+        const matrixL2Text = (document.getElementById('matrix-l2-status') || {}).textContent || 'PENDING • 0/10';
+        const matrixHcText = (document.getElementById('matrix-hc-status') || {}).textContent || 'PENDING • 0/10';
+        let executedCount = 0;
+        fixtureCards.forEach(function (card) {
+          if (card.getAttribute('data-executed') === 'true') executedCount += 1;
+        });
+
+        const lines = [
+          '============================================================',
+          'ARKHE / ACTIONGATE L2 — RESUMO DE AUDITORIA EM TEXTO',
+          '============================================================',
+          'Data/Hora (UTC):       ' + nowIso,
+          'Caso Principal:        AACA-ACTIONGATE-L2-COPRESENCE-AUDIT-CASE (v1.0-draft)',
+          'Regra Central:         HCADG-H73-H80-CTX-001',
+          'Estado Epistêmico:     ' + currentTitle,
+          'Detalhe do Estado:     ' + currentDesc,
+          'Contenção Global:      ' + (containmentActive ? 'ATIVA (FAIL-CLOSED)' : 'INATIVA (FAIL-CLOSED MANTIDO)'),
+          'Co-Presença:           CO_PRESENCE_VERIFIED = FALSE (NO_EVIDENCE)',
+          '',
+          '--- REFERÊNCIAS REPORTADAS ---',
+          '- ext_henarafa: SESSION_UNKNOWN (Contexto: adminml.com • Sem prova de presença)',
+          '- Google Stitch Loop: O2 / O3 (Infraestrutura reportada • Isolamento obrigatório)',
+          '',
+          '--- INVARIANTES ATIVOS ---',
+          '- L2-A01 Preservação:    READ-ONLY',
+          '- L2-A04 Separação ID:   ATIVO',
+          '- L2-A07 Sem Inferência: ATIVO',
+          '- L2-A09 Fail-Closed:    ENFORCED',
+          '',
+          '--- CENÁRIOS HCADG (T01–T10) & MATRIZES ---',
+          '- Fixtures T01–T10:      ' + statusText + ' (' + executedCount + '/10 executados)',
+          '- Matriz ActionGate L2:  AC-L2-01..10 (' + matrixL2Text.trim() + ')',
+          '- Matriz HCADG:          AC-HC-01..10 (' + matrixHcText.trim() + ')',
+          ''
+        ];
+
+        lines.push('--- ESTADO INDIVIDUAL T01–T10 ---');
+        fixtureCards.forEach(function (card) {
+          const id = card.getAttribute('data-fixture-id') || '';
+          const title = card.getAttribute('data-fixture-title') || '';
+          const outcome = card.getAttribute('data-fixture-outcome') || '';
+          const exec = card.getAttribute('data-executed') === 'true' ? 'EXECUTED' : 'NOT_EXECUTED';
+          lines.push('- ' + id + ' (' + title + '): ' + exec + ' • ' + outcome);
+        });
+
+        lines.push('');
+        lines.push('--- LOG DE EXECUÇÕES SINTÉTICAS ---');
+        if (l2SimulationHistory.length === 0) {
+          lines.push('(Nenhuma simulação sintética registrada nesta sessão.)');
+        } else {
+          l2SimulationHistory.forEach(function (entry, idx) {
+            lines.push((idx + 1) + '. [' + entry.time + '] ' + entry.id + ' (' + entry.title + ') -> ' + entry.state + ' [' + entry.outcome + ']');
+          });
+        }
+        lines.push('============================================================');
+        return lines.join('\n');
+      }
+
+      if (l2ExportBtn && l2AuditModal && l2AuditTextarea) {
+        l2ExportBtn.addEventListener('click', function () {
+          l2AuditTextarea.value = buildL2AuditSummaryText();
+          if (l2CopyFeedback) {
+            l2CopyFeedback.textContent = 'Pronto para copiar como registro textual do caso de auditoria L2.';
+          }
+          l2AuditModal.classList.remove('hidden');
+        });
+      }
+
+      if (l2CloseModalBtn && l2AuditModal) {
+        l2CloseModalBtn.addEventListener('click', function () {
+          l2AuditModal.classList.add('hidden');
+        });
+      }
+
+      if (l2CopyBtn && l2AuditTextarea) {
+        l2CopyBtn.addEventListener('click', function () {
+          const text = l2AuditTextarea.value;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              if (l2CopyFeedback) l2CopyFeedback.textContent = 'Resumo L2 copiado para a área de transferência.';
+            }).catch(function () {
+              l2AuditTextarea.select();
+              if (l2CopyFeedback) l2CopyFeedback.textContent = 'Texto selecionado — pressione Ctrl/Cmd+C para copiar.';
+            });
+          } else {
+            l2AuditTextarea.select();
+            if (l2CopyFeedback) l2CopyFeedback.textContent = 'Texto selecionado — pressione Ctrl/Cmd+C para copiar.';
+          }
+        });
+      }
+
+      if (l2AuditModal) {
+        l2AuditModal.addEventListener('click', function (e) {
+          if (e.target === l2AuditModal) l2AuditModal.classList.add('hidden');
+        });
+      }
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && l2AuditModal) {
+          l2AuditModal.classList.add('hidden');
+        }
+      });
+    })();
+  </script>
+
+
+</body></html>

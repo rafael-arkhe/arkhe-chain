@@ -21,10 +21,12 @@ validate: verify-static check-contracts fmt
 compile: validate
 	$(CARGO_COMPILE_CMD)
 	pnpm build:adapters
+	(cd evidence/aaca-evidence-api && go vet ./...)
 
 test: compile
 	cargo test --workspace --locked
 	python3 -m unittest discover -s scripts/tests -v
+	(cd evidence/aaca-evidence-api && go test -race -count=1 ./...)
 
 package: test node-build
 	cargo package $(CARGO_PACKAGE_ARGS)

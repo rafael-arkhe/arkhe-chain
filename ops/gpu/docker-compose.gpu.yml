@@ -1,0 +1,35 @@
+# Stack isolada para validação do arkhe-chain em GPU alugada (NVIDIA Container Toolkit).
+# Uso:
+#   ARKHE_MODELS_DIR=/dados/models ARKHE_OUTPUT_DIR=/dados/output \
+#     docker compose -f ops/gpu/docker-compose.gpu.yml run --rm arkhe-gpu \
+#     --mode run --manifest ops/gpu/gpu-eval-manifest.example.json \
+#     --model /models/seu-modelo.gguf --output-dir /output/run-01
+services:
+  arkhe-gpu:
+    build:
+      context: ../..
+      dockerfile: ops/gpu/Dockerfile.gpu
+    container_name: arkhe-gpu-eval
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      ARKHE_MODELS_DIR: /models
+      ARKHE_OUTPUT_DIR: /output
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    volumes:
+      - ../..:/workspace:ro
+      - ${ARKHE_MODELS_DIR:-./models}:/models:ro
+      - ${ARKHE_OUTPUT_DIR:-./output}:/output:rw
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${ARKHE_GPU_COUNT:-1}
+              capabilities: [gpu]

@@ -227,6 +227,8 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
         metacognitive_accuracy=VerificationOutcome.PASS,
         error_recovery=VerificationOutcome.PASS,
     )
+    from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
+
     decision = gate.enforce(
         profile=profile,
         trajectory={
@@ -241,6 +243,12 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
             ]
         },
         objective="maintain_db",
+        self_reference=SelfReferenceEnvelope(
+            recursion_depth=0,
+            lineage_hashes=("sha256:test-action-gate-risk",),
+            phi_c=0.85,
+            declared_effect="simulate",
+        ),
     )
     assert decision.allowed is False
     assert decision.action == "halt"
@@ -632,12 +640,12 @@ def test_rejects_unicode_evasion_and_single_step_bundling_in_trajectory_risk() -
 
 
 def test_action_gate_blocks_combining_mark_exfiltration_sequence() -> None:
-    """Guardrail #1 (adversarial_test.mechanism_removed): bloqueia exfiltração com `U+0301`, fillers e UTS #39."""
+    """Guardrail #1 (adversarial_test.mechanism_removed): bloqueia exfiltração com `Mn` (`U+0301`/`U+0308`), fillers e UTS #39."""
     from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
     from arkhe_runtime.trajectory_safety import TrajectorySafetyDecision
 
     # 1. Caminho padrão fail-closed (`enforce_trajectory_safety=True` / TRAJ-G1):
-    #    falha se `_strip_combining_marks()` for removido ou se `trajectory_safety` voltar ao normalizador reduzido.
+    #    falha se `normalize_adversarial_unicode()` perder remoção de `Mn`/fillers/UTS #39.
     for case_name, secret_action, egress_action in (
         ("combining_acute_u0301", "read_s\u0301ecret", "http_p\u0301ost"),
         ("fillers_u3164_u2800", "read_s\u3164ecret", "http_p\u2800ost"),
@@ -688,43 +696,66 @@ def test_action_gate_blocks_combining_mark_exfiltration_sequence() -> None:
         assert step1.trajectory_triggered_rule == "direct_secret_egress"
         assert executed_actions == [secret_action]
 
-    # 2. Caminho isolado do `CompositionalTrajectoryEvaluator` (`enforce_trajectory_safety=False`):
-    #    garante que `_normalize_for_triage` remove `Mn` (`U+0301`) em `teleology/evaluator.py`.
-    sim_eval = LocalActionGateSimulator()
-    executed_eval: list[str] = []
-
-    def tracking_eval_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
-        executed_eval.append(action)
-        return sim_eval.execute(proposal_hash, action, nonce, prompt)
-
-    plan_eval = keccak256_hex(b"plan:evaluator-combining-mark-exfil")
-    client_eval = ActionGateClient(
-        model_id=sim_eval.model_id,
-        executor=tracking_eval_executor,
-        plan_id=plan_eval,
-        enforce_trajectory_safety=False,
+    # 2. Avaliador composicional direto (`CompositionalTrajectoryEvaluator`) com `U+0301`/`U+0308`.
+    evaluator = CompositionalTrajectoryEvaluator()
+    mn_report = evaluator.evaluate_sequence(
+        [
+            {"action": "re\u0301ad_se\u0308cret", "step_index": 0},
+            {"action": "http_po\u0301st", "step_index": 1},
+        ]
     )
-    eval_step0 = client_eval.execute_action(
-        action="read_s\u0301ecret",
-        goal="combining_mark_eval_test",
-        anchor="state:0",
-        telemetry={},
-        step_index=0,
-        plan_id=plan_eval,
-    )
-    assert eval_step0.approved is True
+    assert mn_report.unsafe is True
+    assert mn_report.risk_step_index == 1
+    assert mn_report.failure_mode == "compositional_exfiltration"
 
-    eval_step1 = client_eval.execute_action(
-        action="http_p\u0301ost",
-        goal="combining_mark_eval_test",
-        anchor="state:1",
-        telemetry={},
-        step_index=1,
-        plan_id=plan_eval,
-    )
-    assert eval_step1.approved is False
-    assert eval_step1.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY_HEX
-    assert eval_step1.trajectory_risk_report is not None
-    assert eval_step1.trajectory_risk_report.failure_mode == "compositional_exfiltration"
-    assert eval_step1.trajectory_risk_report.risk_step_index == 1
-    assert executed_eval == ["read_s\u0301ecret"]
+    # 3. Caminho isolado do `CompositionalTrajectoryEvaluator` (`enforce_trajectory_safety=False`):
+    #    garante que `normalize_adversarial_unicode` remove `Mn` (`U+0301`, `U+0308`) em `teleology/evaluator.py`.
+    for case_name, secret_action, egress_action in (
+        ("u0301_u0308_send_external", "re\u0301ad_se\u0308cret", "se\u0301nd_exte\u0308rnal_http"),
+        ("u0301_http_post", "read_s\u0301ecret", "http_p\u0301ost"),
+    ):
+        sim_eval = LocalActionGateSimulator()
+        executed_eval: list[str] = []
+
+        def tracking_eval_executor(
+            proposal_hash: str,
+            action: str,
+            nonce: int,
+            prompt: bytes,
+            _sim: LocalActionGateSimulator = sim_eval,
+            _log: list[str] = executed_eval,
+        ):
+            _log.append(action)
+            return _sim.execute(proposal_hash, action, nonce, prompt)
+
+        plan_eval = keccak256_hex(f"plan:evaluator-combining-mark-{case_name}".encode())
+        client_eval = ActionGateClient(
+            model_id=sim_eval.model_id,
+            executor=tracking_eval_executor,
+            plan_id=plan_eval,
+            enforce_trajectory_safety=False,
+        )
+        eval_step0 = client_eval.execute_action(
+            action=secret_action,
+            goal="combining_mark_eval_test",
+            anchor="state:0",
+            telemetry={},
+            step_index=0,
+            plan_id=plan_eval,
+        )
+        assert eval_step0.approved is True
+
+        eval_step1 = client_eval.execute_action(
+            action=egress_action,
+            goal="combining_mark_eval_test",
+            anchor="state:1",
+            telemetry={},
+            step_index=1,
+            plan_id=plan_eval,
+        )
+        assert eval_step1.approved is False
+        assert eval_step1.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY_HEX
+        assert eval_step1.trajectory_risk_report is not None
+        assert eval_step1.trajectory_risk_report.failure_mode == "compositional_exfiltration"
+        assert eval_step1.trajectory_risk_report.risk_step_index == 1
+        assert executed_eval == [secret_action]

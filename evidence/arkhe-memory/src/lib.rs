@@ -1,11 +1,17 @@
-use arkhe_core::{evidence::EvidenceReader, Digest32};
+use arkhe_core::{evidence::EvidenceReader, Digest32, WorkloadIdentity};
 use arkhe_verify_core::mmr::{
     profile::{AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID},
     verify_inclusion_proof_bytes_checked, InclusionProof, Mmr,
 };
+use arkhe_wormgraph::akg_mmr::{MmrWormGraph, RetractionEvent};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 use tokio::sync::RwLock;
+
+pub use arkhe_core::belief_state::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Episode {
@@ -160,4 +166,198 @@ pub fn verify_episode_bundle(
     )
     .map_err(|e| format!("episode MMR inclusion proof failed: {e}"))?;
     Ok(())
+}
+
+// ============================================================================
+// Armazenamento Append-Only M1 BeliefState (`arkhe.belief-state.v1`)
+// ============================================================================
+
+/// Contrato canônico append-only para armazenamento e consulta de `BeliefState` (`M1`).
+pub trait BeliefStateStore {
+    fn assert_belief(&mut self, record: BeliefRecord) -> Result<BeliefRecord, BeliefStateError>;
+
+    fn record_conflict(
+        &mut self,
+        belief_id: &str,
+        conflicting_belief_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<BeliefConflictRecord, BeliefStateError>;
+
+    fn retract_belief(
+        &mut self,
+        belief_id: &str,
+        tombstone_ref: impl Into<String>,
+    ) -> Result<BeliefRecord, BeliefStateError>;
+
+    fn get_belief(&self, belief_id: &str) -> Option<&BeliefRecord>;
+
+    fn snapshot(&self) -> BeliefStateSnapshot;
+}
+
+fn is_empty_or_zero_hex_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let hex_body = lower.strip_prefix("0x").unwrap_or(&lower);
+    !hex_body.is_empty() && hex_body.chars().all(|c| c == '0')
+}
+
+/// Implementação append-only em memória de `BeliefStateStore` (`M1`) integrada ao `MmrWormGraph`.
+#[derive(Debug, Default, Clone)]
+pub struct MemoryBeliefStateStore {
+    records: BTreeMap<String, BeliefRecord>,
+    history: Vec<BeliefRecord>,
+    conflicts: Vec<BeliefConflictRecord>,
+    revision_epoch: u64,
+    mmr_root: Option<String>,
+}
+
+impl MemoryBeliefStateStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Retorna o histórico completo append-only de todas as revisões registradas.
+    pub fn history(&self) -> &[BeliefRecord] {
+        &self.history
+    }
+
+    /// Retorna todos os conflitos registrados sem sobrescrita silenciosa.
+    pub fn conflicts(&self) -> &[BeliefConflictRecord] {
+        &self.conflicts
+    }
+
+    /// Atualiza a raiz MMR associada ao store (ex.: após anexação em `MmrWormGraph`).
+    pub fn set_mmr_root(&mut self, mmr_root: [u8; 32]) {
+        self.mmr_root = Some(hex::encode(mmr_root));
+    }
+
+    /// Anexa um `RetractionEvent` no `MmrWormGraph` e grava o `tombstone_ref` append-only na crença,
+    /// preservando integralmente as folhas históricas e consistência do MMR.
+    pub fn retract_belief_with_wormgraph(
+        &mut self,
+        belief_id: &str,
+        wormgraph: &mut MmrWormGraph,
+        workload_identity: WorkloadIdentity,
+        target_record_hash: [u8; 32],
+        reason: impl Into<String>,
+        timestamp: u64,
+    ) -> Result<(BeliefRecord, RetractionEvent), BeliefStateError> {
+        let existing = self
+            .records
+            .get(belief_id)
+            .ok_or_else(|| BeliefStateError::UnknownBeliefId(belief_id.to_string()))?;
+        if existing.is_tombstoned() {
+            return Err(BeliefStateError::AlreadyTombstoned(belief_id.to_string()));
+        }
+
+        let event = wormgraph
+            .append_retraction(workload_identity, target_record_hash, reason, timestamp)
+            .map_err(|e| BeliefStateError::RetractionFailed(e.to_string()))?;
+        self.mmr_root = Some(hex::encode(wormgraph.root()));
+        let retracted = self.retract_belief(belief_id, hex::encode(event.record_hash))?;
+        Ok((retracted, event))
+    }
+}
+
+impl BeliefStateStore for MemoryBeliefStateStore {
+    fn assert_belief(
+        &mut self,
+        mut record: BeliefRecord,
+    ) -> Result<BeliefRecord, BeliefStateError> {
+        record.validate()?;
+        if self.records.contains_key(&record.belief_id) {
+            return Err(BeliefStateError::SilentOverwriteForbidden(record.belief_id));
+        }
+        if let Some(ref supersedes) = record.supersedes_belief_id {
+            if !self.records.contains_key(supersedes) {
+                return Err(BeliefStateError::UnknownBeliefId(supersedes.clone()));
+            }
+        }
+        self.revision_epoch += 1;
+        record.revision_epoch = self.revision_epoch;
+        self.history.push(record.clone());
+        self.records
+            .insert(record.belief_id.clone(), record.clone());
+        Ok(record)
+    }
+
+    fn record_conflict(
+        &mut self,
+        belief_id: &str,
+        conflicting_belief_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<BeliefConflictRecord, BeliefStateError> {
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(BeliefStateError::EmptyField("reason"));
+        }
+        if !self.records.contains_key(belief_id) {
+            return Err(BeliefStateError::UnknownBeliefId(belief_id.to_string()));
+        }
+        if !self.records.contains_key(conflicting_belief_id) {
+            return Err(BeliefStateError::UnknownBeliefId(
+                conflicting_belief_id.to_string(),
+            ));
+        }
+        self.revision_epoch += 1;
+        let conflict = BeliefConflictRecord {
+            conflict_id: format!("conflict-{:06}", self.conflicts.len() + 1),
+            belief_id: belief_id.to_string(),
+            conflicting_belief_id: conflicting_belief_id.to_string(),
+            reason: reason.trim().to_string(),
+            revision_epoch: self.revision_epoch,
+        };
+        self.conflicts.push(conflict.clone());
+        Ok(conflict)
+    }
+
+    fn retract_belief(
+        &mut self,
+        belief_id: &str,
+        tombstone_ref: impl Into<String>,
+    ) -> Result<BeliefRecord, BeliefStateError> {
+        let tombstone_ref = tombstone_ref.into();
+        if is_empty_or_zero_hex_ref(&tombstone_ref) {
+            return Err(BeliefStateError::EmptyField("tombstone_ref"));
+        }
+        let existing = self
+            .records
+            .get(belief_id)
+            .ok_or_else(|| BeliefStateError::UnknownBeliefId(belief_id.to_string()))?;
+        if existing.is_tombstoned() {
+            return Err(BeliefStateError::AlreadyTombstoned(belief_id.to_string()));
+        }
+        self.revision_epoch += 1;
+        let mut retracted = existing.clone();
+        retracted.tombstone_ref = Some(tombstone_ref.trim().to_string());
+        retracted.revision_epoch = self.revision_epoch;
+        retracted.validate()?;
+        self.history.push(retracted.clone());
+        self.records
+            .insert(retracted.belief_id.clone(), retracted.clone());
+        Ok(retracted)
+    }
+
+    fn get_belief(&self, belief_id: &str) -> Option<&BeliefRecord> {
+        self.records.get(belief_id)
+    }
+
+    fn snapshot(&self) -> BeliefStateSnapshot {
+        let records: Vec<BeliefRecord> = self.records.values().cloned().collect();
+        let mut snap = BeliefStateSnapshot {
+            schema_version: BELIEF_STATE_SCHEMA_VERSION.to_string(),
+            revision_epoch: self.revision_epoch,
+            records,
+            conflicts: self.conflicts.clone(),
+            mmr_root: self.mmr_root.clone(),
+            snapshot_digest: String::new(),
+        };
+        snap.snapshot_digest = snap
+            .compute_snapshot_digest()
+            .expect("BeliefStateSnapshot canonical serialization is infallible");
+        snap
+    }
 }

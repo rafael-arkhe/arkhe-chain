@@ -277,6 +277,7 @@ struct AppState {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AskRequest {
     query: String,
 }
