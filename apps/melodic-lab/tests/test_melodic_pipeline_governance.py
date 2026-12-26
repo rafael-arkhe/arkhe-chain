@@ -641,6 +641,32 @@ def test_content_cache_rejects_non_finite_ttl_and_enforces_purge_expired(tmp_pat
         cache.conn.commit()
         assert cache._is_expired("2000-01-01T00:00:00+00:00", now) is True
         assert cache.purge_expired(now_utc=now) == 1
+
+        # ContentCache.get() deve falhar fechado (ValueError) sob F0.1 em JSON com NaN/Infinity,
+        # chaves duplicadas, colisão pós-NFC ou raiz não-objeto.
+        fresh_ts = (now - timedelta(seconds=5)).isoformat()
+        nfc_key = unicodedata.normalize("NFC", "título")
+        nfd_key = unicodedata.normalize("NFD", "título")
+        assert nfc_key != nfd_key
+
+        malicious_cache_payloads = [
+            ("nan_payload", '{"score": NaN, "a": 1}'),
+            ("inf_payload", '{"score": Infinity}'),
+            ("neg_inf_payload", '{"score": -Infinity}'),
+            ("overflow_payload", '{"score": 1e400}'),
+            ("dup_key_payload", '{"score": 0.5, "a": 1, "a": 2}'),
+            ("nan_and_dup_payload", '{"score": NaN, "a": 1, "a": 2}'),
+            ("nfc_collision_payload", f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'),
+            ("non_dict_payload", "[1, 2, 3]"),
+        ]
+        for entry_key, raw_json in malicious_cache_payloads:
+            cache.conn.execute(
+                "INSERT OR REPLACE INTO cache (key, value, created_at) VALUES (?, ?, ?)",
+                (entry_key, raw_json, fresh_ts),
+            )
+            cache.conn.commit()
+            with pytest.raises(ValueError):
+                cache.get(entry_key, now_utc=now)
     finally:
         cache.close()
 
@@ -721,6 +747,35 @@ def test_calibrate_threshold_rejects_nfc_nfd_work_group_leakage_and_unknown_keys
     rejected = pipeline.calibrate_threshold(raw_nfc_nfd_pairs, cache=None, alpha=0.05, seed=0)
     assert rejected["calibration_valid"] is False
     assert rejected["reason"] == "REJECTED_LEAKAGE: obras compartilhadas impedem split disjunto"
+
+    # 4. Carregador JSON estrito F0.1 para calibration_pairs rejeita chaves duplicadas,
+    # colisões pós-NFC e constantes não finitas antes de validate_calibration_pairs().
+    raw_duplicate_label_json = (
+        '[{"label":"negative","label":"positive","midi_a":"a.mid","midi_b":"b.mid"}]'
+    )
+    nfc_label_key = unicodedata.normalize("NFC", "título")
+    nfd_label_key = unicodedata.normalize("NFD", "título")
+    malicious_calibration_json_inputs = [
+        raw_duplicate_label_json,
+        '[{"label":"negative","midi_a":"a.mid","midi_a":"b.mid","midi_b":"c.mid"}]',
+        f'[{{"label":"negative","midi_a":"a.mid","midi_b":"b.mid","{nfc_label_key}":"x","{nfd_label_key}":"y"}}]',
+        '[{"label":"negative","midi_a":"a.mid","midi_b":"b.mid","score":NaN}]',
+        '[{"label":"negative","midi_a":"a.mid","midi_b":"b.mid","score":Infinity}]',
+    ]
+    for bad_raw_json in malicious_calibration_json_inputs:
+        with pytest.raises(ValueError):
+            pipeline.load_calibration_pairs_json(bad_raw_json)
+
+    real_raw_json = (MELODIC_LAB_DIR / "calibration_pairs.json").read_text(encoding="utf-8")
+    loaded_real = pipeline.load_calibration_pairs_json(real_raw_json)
+    assert len(loaded_real) == len(json.loads(real_raw_json))
+
+    valid_nfd_json = json.dumps(
+        [{"label": "negative", "midi_a": work_nfd, "midi_b": "obra_2.mid"}],
+        ensure_ascii=False,
+    )
+    loaded_nfd = pipeline.load_calibration_pairs_json(valid_nfd_json)
+    assert loaded_nfd[0]["midi_a"] == work_nfc
 
 
 def test_lookup_deezer_isrc_blocks_ssrf_invalid_isrc_redirects_and_oversized_response(
@@ -858,3 +913,94 @@ def test_lookup_deezer_isrc_blocks_ssrf_invalid_isrc_redirects_and_oversized_res
         "isrc": "USRC17607839",
     }
     assert ok_resp.closed is True
+
+    # 7. Resposta Deezer com NaN ou chave duplicada falha fechado (retorna None) sob F0.1
+    for bad_body in (
+        b'{"id": 1, "score": NaN, "title": "X"}',
+        b'{"id": 1, "id": 2, "title": "X"}',
+    ):
+        bad_resp = _FakeResponse(200, [bad_body])
+        fake_holder["resp"] = bad_resp
+        assert pipeline.lookup_deezer_isrc("USRC17607839", cache=None) is None
+        assert bad_resp.closed is True
+
+
+def test_strict_f01_json_blocks_nan_and_duplicate_keys_in_progress_and_acrcloud(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Falha se _emit_progress ou parsers ACRCloud voltarem a usar json.loads/dumps permissivos."""
+    pipeline = _load_pipeline_module()
+
+    # 1. _emit_progress deve rejeitar float não finito (allow_nan=False) e normalizar NFC.
+    with pytest.raises(ValueError):
+        pipeline._emit_progress(True, "smith_waterman", "running", score=float("nan"))  # type: ignore[arg-type]
+
+    nfd_detail = unicodedata.normalize("NFD", "Concluído")
+    nfc_detail = unicodedata.normalize("NFC", "Concluído")
+    assert nfd_detail != nfc_detail
+    pipeline._emit_progress(True, "smith_waterman", "completed", 100, nfd_detail)
+    captured = capsys.readouterr().err.strip()
+    assert captured.startswith("ARKHE_PROGRESS:")
+    emitted = pipeline._loads_strict_json(captured.removeprefix("ARKHE_PROGRESS:"))
+    assert emitted["detail"] == nfc_detail
+
+    sample_wav = tmp_path / "sample_f01.wav"
+    sample_wav.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_token", "SECRET_TOKEN_TEST")
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_access_key", "")
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_access_secret", "")
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "api.acrcloud.com")
+
+    # 2. Caminho SDK ACRCloudRecognizer falha fechado em JSON com NaN ou chave duplicada.
+    sdk_payload_holder = {"raw": '{"status":{"code":0},"score":NaN}'}
+
+    class _FakeRecognizer:
+        def __init__(self, _cfg):
+            pass
+
+        def recognize_by_file(self, _path, start_seconds: int = 0) -> str:
+            return sdk_payload_holder["raw"]
+
+    monkeypatch.setattr(pipeline, "ACRCloudRecognizer", _FakeRecognizer)
+    for bad_sdk_json in (
+        '{"status":{"code":0},"score":NaN}',
+        '{"status":{"code":1,"code":0}}',
+    ):
+        sdk_payload_holder["raw"] = bad_sdk_json
+        res = pipeline.acrcloud_identify(sample_wav, cache=None)
+        assert res.status == "error"
+
+    # 3. Caminho fallback HTTP _post_acrcloud_json falha fechado em NaN ou chave duplicada.
+    monkeypatch.setattr(pipeline, "ACRCloudRecognizer", None)
+    monkeypatch.setattr(pipeline.LIMITER, "wait", lambda _host: None)
+
+    class _FakeResponse:
+        def __init__(self, body: bytes):
+            self.status_code = 200
+            self._body = body
+            self.closed = False
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield self._body
+
+        def close(self):
+            self.closed = True
+
+    resp_holder = {"resp": _FakeResponse(b'{"status":{"code":0},"score":NaN}')}
+
+    class _FakeRequests:
+        @staticmethod
+        def post(_url, **_kwargs):
+            return resp_holder["resp"]
+
+    monkeypatch.setattr(pipeline, "requests", _FakeRequests)
+    for bad_http_json in (
+        b'{"status":{"code":0},"score":NaN}',
+        b'{"status":{"code":1,"code":0}}',
+    ):
+        resp_holder["resp"] = _FakeResponse(bad_http_json)
+        res = pipeline.acrcloud_identify(sample_wav, cache=None)
+        assert res.status == "error"
+        assert resp_holder["resp"].closed is True
