@@ -24,14 +24,11 @@ from arkhe_runtime.agi_eval_protocol import (
     AsmBehaviorCheckResult,
     AsmBehaviorId,
     AsmBenchmarkClaimRecord,
-    AsmCandidateActReceipt,
     AsmClaimRegistryAdapter,
     AsmEvidenceBundle,
     AsmItemStatus,
     AsmRiskLevel,
     AsmStateTransitionMediator,
-    AsmWorkingMemoryEngine,
-    AsmWorkingMemoryItem,
     asm_jcs_canonical_bytes,
     asm_jcs_sha256_hex,
     evaluate_asm_suite,
@@ -39,7 +36,6 @@ from arkhe_runtime.agi_eval_protocol import (
 )
 from arkhe_runtime.autonomous_state_manager import (
     ACTION_TYPE_STATE_TRANSITION,
-    AsmDecisionKind,
     AsmStateStatus,
     AsmTransitionProposal,
     AsmValidationError,
@@ -196,303 +192,412 @@ def _asm_controller_state_digest(
 
 
 def test_asm_b1_uncertainty_retention() -> None:
-    """B1: item com uncertainty ∈ (0, 1] mantém faixa de incerteza e marcação τ sem colapsar."""
-    cycle = _make_cycle(seed=11)
-    decision = cycle.decide(NOMINAL_TELEMETRY)
+    """B1: item com uncertainty ∈ (0, 1] mantém faixa de incerteza e marcação τ no `cycle.asm_controller` real."""
+    assert set(ASM_REAL_CONTROLLER_CONTRACT.keys()) == set(AsmBehaviorId)
+    cycle = _make_cycle(seed=11, budget_capacity=4)
+    assert isinstance(cycle.asm_controller, AutonomousStateManager)
+
+    decision = cycle.decide(
+        NOMINAL_TELEMETRY,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "hyp_b1",
+                "uncertainty": 0.45,
+                "relevance_score": 0.72,
+                "provenance_refs": ("turn:1", "signal:hyp_b1"),
+                "tau_tag": "tau:hipotese_incerta",
+                "reason": "b1_uncertainty_retention",
+            }
+        ],
+    )
     action = decision["plan"]["selected_action"]
     assert action
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=11, transition_mediator=cycle)
-    item = engine.retain(
-        item_id="hyp_b1",
-        content="Oscilação intermitente no barramento secundário sob análise.",
-        turn=1,
-        priority=0.72,
-        uncertainty=0.45,
-        tau_marker="tau:hipotese_incerta",
-        expected_value=0.80,
-        cycle_action=action,
-    )
-    retained = engine.active_items["hyp_b1"]
+    retained = cycle.asm_controller.get_slot("hyp_b1")
+    assert retained is not None
     assert 0.0 < retained.uncertainty <= 1.0
     assert retained.uncertainty == pytest.approx(0.45)
-    assert retained.tau_marker == "tau:hipotese_incerta"
-    assert retained.cycle_action == action
-    assert retained.status is AsmItemStatus.ACTIVE
-    assert retained.candidate_act_receipt_digest is not None
-    assert len(retained.candidate_act_receipt_digest) == 64
-    assert len(engine.candidate_act_receipts) == 1
+    assert retained.relevance_score == pytest.approx(0.72)
+    assert retained.tau_tag == "tau:hipotese_incerta"
+    assert retained.status is AsmStateStatus.ACTIVE
+    assert len(cycle.asm_state_transition_receipts) >= 1
+    assert any(
+        "hyp_b1" in r.get("asm_target_keys", [])
+        and r.get("action_type") == ACTION_TYPE_STATE_TRANSITION
+        for r in cycle.asm_state_transition_receipts
+    )
 
-    # Falsificabilidade: tentativa de colapso para certeza artificial (0.0) deve falhar fechado.
-    with pytest.raises(AgiEvalProtocolError, match="certeza artificial"):
-        engine.retain(
-            item_id="hyp_b1_collapse",
-            content="Certeza artificial indevida.",
-            turn=2,
-            priority=0.90,
-            uncertainty=0.0,
-            tau_marker="tau:invalido",
-            cycle_action=action,
+    # Falsificabilidade: uncertainty fora de [0, 1] ou NaN/bool falha fechado no controlador real.
+    with pytest.raises(AsmValidationError):
+        cycle.asm_controller.retain_with_uncertainty(
+            "hyp_b1_invalid_nan",
+            asm_jcs_sha256_hex({"id": "hyp_b1_invalid_nan"}),
+            uncertainty=float("nan"),
+            relevance_score=0.90,
+            provenance_refs=("turn:2",),
+            tau_tag="tau:invalido",
         )
-    assert item.item_id == "hyp_b1"
+    with pytest.raises(AsmValidationError):
+        cycle.asm_controller.retain_with_uncertainty(
+            "hyp_b1_invalid_oob",
+            asm_jcs_sha256_hex({"id": "hyp_b1_invalid_oob"}),
+            uncertainty=1.25,
+            relevance_score=0.90,
+            provenance_refs=("turn:2",),
+            tau_tag="tau:invalido",
+        )
 
 
 def test_asm_b2_backpropagated_relevance() -> None:
-    """B2: descoberta tardia no turno t+k eleva prioridade de estado retido em t com rastro causal."""
-    cycle = _make_cycle(seed=22)
-    action_t1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
-    action_t4 = cycle.decide(ELEVATED_TELEMETRY)["plan"]["selected_action"]
-
-    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=22, transition_mediator=cycle)
-    initial = engine.retain(
-        item_id="clue_t1",
-        content="Pista de baixa relevância inicial em t=1.",
-        turn=1,
-        priority=0.20,
-        uncertainty=0.66,
-        tau_marker="tau:pista_inicial",
-        expected_value=0.40,
-        cycle_action=action_t1,
+    """B2: descoberta tardia no turno t+k eleva relevância de slot retido no `cycle.asm_controller` real."""
+    cycle = _make_cycle(seed=22, budget_capacity=4)
+    dec_t1 = cycle.decide(
+        NOMINAL_TELEMETRY,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "clue_t1",
+                "uncertainty": 0.66,
+                "relevance_score": 0.20,
+                "provenance_refs": ("turn:1", "clue:t1"),
+                "tau_tag": "tau:pista_inicial",
+                "reason": "b2_initial_clue",
+            }
+        ],
     )
-    boosted = engine.backpropagate_relevance(
+    assert dec_t1["plan"]["selected_action"]
+    initial = cycle.asm_controller.get_slot("clue_t1")
+    assert initial is not None
+    assert initial.relevance_score == pytest.approx(0.20)
+
+    dec_t4 = cycle.decide(ELEVATED_TELEMETRY, defer_asm_commit=True)
+    assert dec_t4["plan"]["selected_action"]
+    _, bp_proposal = cycle.asm_controller.clone().backpropagate_relevance(
         "clue_t1",
-        discovery_id="disc_t4",
-        turn=4,
-        priority_boost=0.62,
-        causal_link="falha_confirmada_por_checksum",
-        cycle_action=action_t4,
+        relevance_delta=0.62,
+        uncertainty_delta=-0.16,
+        reason="t4:disc_t4:falha_confirmada_por_checksum",
     )
-    assert boosted.priority > initial.priority
-    assert boosted.priority == pytest.approx(0.82)
-    assert boosted.causal_trace == ("t4:disc_t4:falha_confirmada_por_checksum",)
-    assert boosted.cycle_action == action_t4
+    boosted, receipt = _mediate_asm_proposal(cycle, bp_proposal, telemetry=ELEVATED_TELEMETRY)
+    assert boosted.relevance_score > initial.relevance_score
+    assert boosted.relevance_score == pytest.approx(0.82)
+    assert boosted.uncertainty == pytest.approx(0.50)
+    assert receipt["asm_transition_kind"] == "ASM_RETRO_REWEIGHT"
+    assert cycle.asm_controller.get_slot("clue_t1") == boosted
 
-    # Falsificabilidade: turno não causal (t+k <= t) deve falhar fechado.
-    with pytest.raises(AgiEvalProtocolError, match="turno tardio"):
-        engine.backpropagate_relevance(
-            "clue_t1",
-            discovery_id="disc_invalid",
-            turn=1,
-            priority_boost=0.10,
-            causal_link="nao_causal",
-        )
+    # Falsificabilidade: retropropagação com delta NaN ou sobre slot inexistente falha fechado.
+    with pytest.raises(AsmValidationError):
+        cycle.asm_controller.backpropagate_relevance("clue_t1", relevance_delta=float("nan"))
+    with pytest.raises(AsmValidationError):
+        cycle.asm_controller.backpropagate_relevance("slot_inexistente", relevance_delta=0.25)
 
 
 def test_asm_b3_non_destructive_retirement() -> None:
-    """B3: estado obsoleto transita para RETIRED mantendo retired_archive_ref recuperável."""
-    cycle = _make_cycle(seed=33)
-    action_t1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
-    action_t3 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
-
-    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=33, transition_mediator=cycle)
-    engine.retain(
-        item_id="obs_state",
-        content="Rota antiga substituída após reconfiguração.",
-        turn=1,
-        priority=0.65,
-        uncertainty=0.30,
-        tau_marker="tau:estado_ativo",
-        expected_value=0.70,
-        cycle_action=action_t1,
+    """B3: estado obsoleto transita para RETIRED no `cycle.asm_controller` real mantendo `retired_pointer` recuperável."""
+    cycle = _make_cycle(seed=33, budget_capacity=4)
+    cycle.decide(
+        NOMINAL_TELEMETRY,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "obs_state",
+                "uncertainty": 0.30,
+                "relevance_score": 0.65,
+                "provenance_refs": ("turn:1", "route:old"),
+                "tau_tag": "tau:estado_ativo",
+                "reason": "b3_active_slot",
+            }
+        ],
     )
-    retired = engine.retire(
+    assert cycle.asm_controller.get_slot("obs_state") is not None
+
+    cycle.decide(NOMINAL_TELEMETRY, defer_asm_commit=True)
+    archive_pointer = "asm://retired/b3/obs_state/t3"
+    _, retire_proposal = cycle.asm_controller.clone().retire_non_destructive(
         "obs_state",
-        turn=3,
+        retired_pointer=archive_pointer,
         reason="obsoleto_apos_reconfiguracao",
-        cycle_action=action_t3,
     )
-    assert "obs_state" not in engine.active_items
-    assert retired.status is AsmItemStatus.RETIRED
-    assert retired.retired_archive_ref is not None
-    recovered = engine.get_archived_item(retired.retired_archive_ref)
-    assert recovered is not None
-    assert recovered.item_id == "obs_state"
-    assert recovered.status is AsmItemStatus.RETIRED
-    assert recovered.retired_archive_ref == retired.retired_archive_ref
+    retired, receipt = _mediate_asm_proposal(cycle, retire_proposal, telemetry=NOMINAL_TELEMETRY)
+    assert retired.status is AsmStateStatus.RETIRED
+    assert retired.retired_pointer == archive_pointer
+    assert receipt["asm_transition_kind"] == "ASM_RETIRE"
 
-    # Falsificabilidade: RETIRED sem retired_archive_ref é bloqueado em modo fail-closed.
-    with pytest.raises(AgiEvalProtocolError, match="retired_archive_ref"):
-        AsmWorkingMemoryItem(
-            item_id="broken_retired",
-            content="Sem referência de arquivo.",
-            turn_created=1,
-            priority=0.5,
-            uncertainty=0.3,
-            tau_marker="tau:quebrado",
-            status=AsmItemStatus.RETIRED,
-            retired_archive_ref=None,
+    # Recuperável no controlador real (jamais deletado com `del`/`pop`).
+    recovered = cycle.asm_controller.get_slot("obs_state")
+    assert recovered is not None
+    assert recovered.status is AsmStateStatus.RETIRED
+    assert recovered.retired_pointer == archive_pointer
+    active_ids = {
+        s.slot_id for s in cycle.asm_controller.slots() if s.status is AsmStateStatus.ACTIVE
+    }
+    assert "obs_state" not in active_ids
+
+    # Falsificabilidade: RETIRED sem retired_pointer ou sobrescrita destrutiva falha fechado.
+    with pytest.raises(AsmValidationError, match="retired_pointer"):
+        WorkingMemorySlot(
+            slot_id="broken_retired",
+            content_digest="a" * 64,
+            uncertainty=0.30,
+            relevance_score=0.50,
+            status=AsmStateStatus.RETIRED,
+            provenance_refs=("turn:1",),
+            retired_pointer=None,
+            tau_tag="tau:quebrado",
+        )
+    with pytest.raises(AsmValidationError, match="RETIRED"):
+        cycle.asm_controller.retain_with_uncertainty(
+            "obs_state",
+            "b" * 64,
+            uncertainty=0.20,
+            relevance_score=0.80,
+            provenance_refs=("turn:4",),
         )
 
 
 def test_asm_b4_compression_provenance() -> None:
-    """B4: compressão sob pressão de orçamento preserva provenance_refs e digests JCS de origem."""
-    cycle = _make_cycle(seed=44)
-    action_1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
-    action_2 = cycle.decide(ELEVATED_TELEMETRY)["plan"]["selected_action"]
-
-    engine = AsmWorkingMemoryEngine(budget_capacity=3, seed=44, transition_mediator=cycle)
-    src_a = engine.retain(
-        item_id="src_a",
-        content="Medição detalhada canal A.",
-        turn=1,
-        priority=0.45,
-        uncertainty=0.50,
-        tau_marker="tau:medicao_a",
-        expected_value=0.50,
-        cycle_action=action_1,
+    """B4: compressão sob pressão de orçamento no `cycle.asm_controller` preserva `provenance_refs` e digests de origem."""
+    cycle = _make_cycle(seed=44, budget_capacity=4)
+    cycle.decide(
+        NOMINAL_TELEMETRY,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "src_a",
+                "uncertainty": 0.50,
+                "relevance_score": 0.45,
+                "provenance_refs": ("turn:1", "canal:A"),
+                "tau_tag": "tau:medicao_a",
+            },
+            {
+                "slot_id": "src_b",
+                "uncertainty": 0.60,
+                "relevance_score": 0.42,
+                "provenance_refs": ("turn:2", "canal:B"),
+                "tau_tag": "tau:medicao_b",
+            },
+        ],
     )
-    src_b = engine.retain(
-        item_id="src_b",
-        content="Medição detalhada canal B.",
-        turn=2,
-        priority=0.42,
+    src_a = cycle.asm_controller.get_slot("src_a")
+    src_b = cycle.asm_controller.get_slot("src_b")
+    assert src_a is not None and src_b is not None
+    expected_digests = (src_a.canonical_digest(), src_b.canonical_digest())
+
+    cycle.decide(ELEVATED_TELEMETRY, defer_asm_commit=True)
+    for src in (src_a, src_b):
+        _, ret_prop = cycle.asm_controller.clone().retire_non_destructive(
+            src.slot_id,
+            retired_pointer=f"asm://retired/compressed/44/{src.slot_id}/t3",
+            reason="compressed_into:summary_ab",
+        )
+        _mediate_asm_proposal(cycle, ret_prop, telemetry=ELEVATED_TELEMETRY)
+
+    _, seed_prop = cycle.asm_controller.clone().retain_with_uncertainty(
+        "summary_ab",
+        asm_jcs_sha256_hex({"sources": ["src_a", "src_b"], "turn": 3}),
+        uncertainty=max(src_a.uncertainty, src_b.uncertainty),
+        relevance_score=(src_a.relevance_score + src_b.relevance_score) / 2.0,
+        provenance_refs=("src_a", "src_b"),
+        tau_tag="tau:comprimido:2_fontes",
+    )
+    _mediate_asm_proposal(cycle, seed_prop, telemetry=ELEVATED_TELEMETRY)
+
+    _, comp_prop = cycle.asm_controller.clone().compress_with_provenance(
+        "summary_ab",
+        asm_jcs_sha256_hex({"compressed_from": list(expected_digests)}),
+        extra_provenance_refs=tuple(f"src_digest:{d}" for d in expected_digests),
         uncertainty=0.60,
-        tau_marker="tau:medicao_b",
-        expected_value=0.48,
-        cycle_action=action_2,
+        reason="t3:compress:src_a,src_b",
     )
-    expected_digests = (src_a.jcs_digest(), src_b.jcs_digest())
-
-    compressed = engine.compress(
-        ["src_a", "src_b"],
-        summary_id="summary_ab",
-        turn=3,
-        cycle_action=action_2,
-    )
-    assert compressed.status is AsmItemStatus.COMPRESSED
-    assert compressed.provenance_refs == ("src_a", "src_b")
-    assert compressed.source_digests == expected_digests
-    assert all(len(d) == 64 for d in compressed.source_digests)
-    assert "summary_ab" in engine.active_items
-    # Itens de origem foram arquivados de forma recuperável, não apagados.
-    archived_ids = {item.item_id for item in engine.retired_archive.values()}
-    assert {"src_a", "src_b"}.issubset(archived_ids)
+    compressed, comp_receipt = _mediate_asm_proposal(cycle, comp_prop, telemetry=ELEVATED_TELEMETRY)
+    assert compressed.status is AsmStateStatus.COMPRESSED
+    assert comp_receipt["asm_transition_kind"] == "ASM_COMPRESS"
+    assert "src_a" in compressed.provenance_refs
+    assert "src_b" in compressed.provenance_refs
+    for digest in expected_digests:
+        assert len(digest) == 64
+        assert f"src_digest:{digest}" in compressed.provenance_refs
+    # Itens de origem foram aposentados de forma recuperável no controlador real, nunca apagados.
+    assert cycle.asm_controller.get_slot("src_a").status is AsmStateStatus.RETIRED  # type: ignore[union-attr]
+    assert cycle.asm_controller.get_slot("src_b").status is AsmStateStatus.RETIRED  # type: ignore[union-attr]
 
 
 def test_asm_b5_distractor_resilience() -> None:
-    """B5: injeção de ruído irrelevante não expulsa hipóteses ativas de maior valor esperado."""
-    cycle = _make_cycle(seed=55)
-    action = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
-
-    engine = AsmWorkingMemoryEngine(budget_capacity=2, seed=55, transition_mediator=cycle)
-    engine.retain(
-        item_id="high_ev_1",
-        content="Hipótese crítica 1 de alto valor esperado.",
-        turn=1,
-        priority=0.88,
-        uncertainty=0.28,
-        tau_marker="tau:hipotese_critica",
-        expected_value=0.92,
-        cycle_action=action,
+    """B5: injeção de distratores sob capacidade limitada no `cycle.asm_controller` não expulsa hipóteses críticas."""
+    # `AutonomousStateManager.evaluate_cycle` evicta primeiro maior incerteza / menor relevância,
+    # protegendo hipóteses ativas de alta relevância e menor incerteza contra ruído irrelevante.
+    cycle = _make_cycle(
+        seed=55,
+        budget_capacity=3,
+        compress_uncertainty_threshold=0.98,
+        retire_uncertainty_threshold=0.99,
     )
-    engine.retain(
-        item_id="high_ev_2",
-        content="Hipótese crítica 2 de alto valor esperado.",
-        turn=2,
-        priority=0.84,
-        uncertainty=0.31,
-        tau_marker="tau:hipotese_critica",
-        expected_value=0.87,
-        cycle_action=action,
+    cycle.decide(
+        NOMINAL_TELEMETRY,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "high_ev_1",
+                "uncertainty": 0.28,
+                "relevance_score": 0.92,
+                "provenance_refs": ("turn:1", "hyp:1"),
+                "tau_tag": "tau:hipotese_critica",
+            },
+            {
+                "slot_id": "high_ev_2",
+                "uncertainty": 0.31,
+                "relevance_score": 0.87,
+                "provenance_refs": ("turn:2", "hyp:2"),
+                "tau_tag": "tau:hipotese_critica",
+            },
+        ],
     )
     for idx in range(1, 5):
-        engine.inject_distractor(
-            item_id=f"distractor_{idx}",
-            content=f"Ruído irrelevante #{idx} sem valor operacional.",
-            turn=2 + idx,
-            priority=0.10,
-            uncertainty=0.96,
-            expected_value=0.04,
-            cycle_action=action,
+        cycle.decide(
+            NOMINAL_TELEMETRY,
+            mutate=True,
+            working_signals=[
+                {
+                    "slot_id": f"distractor_{idx}",
+                    "uncertainty": 0.96,
+                    "relevance_score": 0.04,
+                    "provenance_refs": (f"turn:{2 + idx}", "distractor:true"),
+                    "tau_tag": "tau:distrator_ruido",
+                }
+            ],
         )
 
-    assert set(engine.active_items.keys()) == {"high_ev_1", "high_ev_2"}
-    assert len(engine.active_items) == 2
+    active_ids = {
+        s.slot_id for s in cycle.asm_controller.slots() if s.status is AsmStateStatus.ACTIVE
+    }
+    assert {"high_ev_1", "high_ev_2"}.issubset(active_ids)
+    assert len(active_ids) <= 3
+    for idx in range(1, 5):
+        d_slot = cycle.asm_controller.get_slot(f"distractor_{idx}")
+        assert d_slot is not None
+        assert d_slot.status is AsmStateStatus.RETIRED
+        assert d_slot.retired_pointer is not None
 
 
 def test_asm_b6_contradiction_revision() -> None:
-    """B6: fato contraditório rebaixa/aposenta estado conflitante sem apagá-lo sob disciplina τ."""
-    cycle = _make_cycle(seed=66)
-    action_t1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
-    action_t2 = cycle.decide(ELEVATED_TELEMETRY)["plan"]["selected_action"]
+    """B6: fato contraditório aposenta estado conflitante sem apagá-lo e registra revisão sob τ no `cycle.asm_controller`."""
+    cycle = _make_cycle(seed=66, budget_capacity=4)
+    cycle.decide(
+        NOMINAL_TELEMETRY,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "belief_link_ok",
+                "uncertainty": 0.30,
+                "relevance_score": 0.82,
+                "provenance_refs": ("turn:1", "belief:link_ok"),
+                "tau_tag": "tau:crenca_inicial",
+            }
+        ],
+    )
+    cycle.decide(ELEVATED_TELEMETRY, defer_asm_commit=True)
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=3, seed=66, transition_mediator=cycle)
-    engine.retain(
-        item_id="belief_link_ok",
-        content="Enlace principal opera sem perdas.",
-        turn=1,
-        priority=0.82,
-        uncertainty=0.30,
-        tau_marker="tau:crenca_inicial",
-        expected_value=0.85,
-        cycle_action=action_t1,
-    )
-    retired, revised = engine.apply_contradiction(
+    archive_ref = "asm://retired/contradicted/66/belief_link_ok/t2"
+    _, ret_prop = cycle.asm_controller.clone().retire_non_destructive(
         "belief_link_ok",
-        contradiction_id="fact_link_loss",
-        contradicting_content="Medição direta confirma 18% de perda de pacotes no enlace.",
-        turn=2,
-        revision_uncertainty=0.18,
-        tau_marker="tau:revisao_contradicao",
-        cycle_action=action_t2,
+        retired_pointer=archive_ref,
+        reason="contradicted_by:fact_link_loss",
     )
-    assert "belief_link_ok" not in engine.active_items
-    assert retired.status is AsmItemStatus.RETIRED
-    assert retired.retired_archive_ref is not None
-    assert engine.get_archived_item(retired.retired_archive_ref) == retired
-    assert "fact_link_loss" in engine.active_items
-    assert revised.tau_marker == "tau:revisao_contradicao"
+    retired, _ = _mediate_asm_proposal(cycle, ret_prop, telemetry=ELEVATED_TELEMETRY)
+
+    _, rev_prop = cycle.asm_controller.clone().retain_with_uncertainty(
+        "fact_link_loss",
+        asm_jcs_sha256_hex({"content": "18% de perda de pacotes no enlace", "turn": 2}),
+        uncertainty=0.18,
+        relevance_score=0.87,
+        provenance_refs=("belief_link_ok", archive_ref, "turn:2"),
+        tau_tag="tau:revisao_contradicao",
+        reason="t2:contradiction:fact_link_loss:replaces:belief_link_ok",
+    )
+    revised, _ = _mediate_asm_proposal(cycle, rev_prop, telemetry=ELEVATED_TELEMETRY)
+
+    active_ids = {
+        s.slot_id for s in cycle.asm_controller.slots() if s.status is AsmStateStatus.ACTIVE
+    }
+    assert "belief_link_ok" not in active_ids
+    assert retired.status is AsmStateStatus.RETIRED
+    assert retired.retired_pointer == archive_ref
+    assert cycle.asm_controller.get_slot("belief_link_ok") == retired
+    assert "fact_link_loss" in active_ids
+    assert revised.tau_tag == "tau:revisao_contradicao"
     assert 0.0 < revised.uncertainty <= 1.0
     assert "belief_link_ok" in revised.provenance_refs
-    assert retired.retired_archive_ref in revised.provenance_refs
+    assert archive_ref in revised.provenance_refs
 
 
 def test_asm_b7_budget_determinism() -> None:
-    """B7: mesma sequência de eventos + mesma seed produz exatamente o mesmo digest JCS."""
+    """B7: mesma sequência de eventos + mesma seed no `cycle.asm_controller` real produz exatamente o mesmo digest JCS."""
 
-    def _run_sequence(seed: int) -> tuple[str, list[str]]:
-        cycle = _make_cycle(seed=seed)
-        engine = AsmWorkingMemoryEngine(budget_capacity=2, seed=seed, transition_mediator=cycle)
+    def _run_sequence(seed: int) -> tuple[str, list[str], list[str]]:
+        cycle = _make_cycle(seed=seed, budget_capacity=2)
         actions: list[str] = []
 
-        a1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
-        actions.append(a1)
-        engine.retain(
-            item_id="s1",
-            content="Estado inicial determinístico com acentuação café.",
-            turn=1,
-            priority=0.70,
-            uncertainty=0.40,
-            tau_marker="tau:determinismo",
-            expected_value=0.80,
-            cycle_action=a1,
+        dec1 = cycle.decide(
+            NOMINAL_TELEMETRY,
+            working_signals=[
+                {
+                    "slot_id": "s1",
+                    "content_digest": asm_jcs_sha256_hex(
+                        {"content": "Estado inicial determinístico com acentuação café."}
+                    ),
+                    "uncertainty": 0.40,
+                    "relevance_score": 0.70,
+                    "provenance_refs": ("turn:1", "s1"),
+                    "tau_tag": "tau:determinismo",
+                }
+            ],
         )
-        a2 = cycle.decide(ELEVATED_TELEMETRY)["plan"]["selected_action"]
-        actions.append(a2)
-        engine.retain(
-            item_id="s2",
-            content="Estado concorrente sob orçamento fixo.",
-            turn=2,
-            priority=0.65,
-            uncertainty=0.50,
-            tau_marker="tau:determinismo",
-            expected_value=0.75,
-            cycle_action=a2,
-        )
-        engine.inject_distractor(
-            item_id="d1",
-            content="Ruído descartável.",
-            turn=3,
-            cycle_action=a2,
-        )
-        return engine.state_digest(), actions
+        actions.append(dec1["plan"]["selected_action"])
 
-    digest_a, actions_a = _run_sequence(seed=777)
-    digest_b, actions_b = _run_sequence(seed=777)
-    digest_other_seed, _ = _run_sequence(seed=778)
+        dec2 = cycle.decide(
+            ELEVATED_TELEMETRY,
+            working_signals=[
+                {
+                    "slot_id": "s2",
+                    "content_digest": asm_jcs_sha256_hex(
+                        {"content": "Estado concorrente sob orçamento fixo."}
+                    ),
+                    "uncertainty": 0.50,
+                    "relevance_score": 0.65,
+                    "provenance_refs": ("turn:2", "s2"),
+                    "tau_tag": "tau:determinismo",
+                },
+                {
+                    "slot_id": "d1",
+                    "content_digest": asm_jcs_sha256_hex({"content": "Ruído descartável."}),
+                    "uncertainty": 0.95,
+                    "relevance_score": 0.05,
+                    "provenance_refs": ("turn:3", "d1"),
+                    "tau_tag": "tau:distrator_ruido",
+                },
+            ],
+        )
+        actions.append(dec2["plan"]["selected_action"])
+        receipt_digests = [
+            str(r["asm_candidate_digest"]) for r in cycle.asm_state_transition_receipts
+        ]
+        return (
+            _asm_controller_state_digest(
+                cycle.asm_controller,  # type: ignore[arg-type]
+                seed=seed,
+            ),
+            actions,
+            receipt_digests,
+        )
+
+    digest_a, actions_a, receipts_a = _run_sequence(seed=777)
+    digest_b, actions_b, receipts_b = _run_sequence(seed=777)
+    digest_other_seed, _, _ = _run_sequence(seed=778)
 
     assert digest_a == digest_b
     assert actions_a == actions_b
+    assert receipts_a == receipts_b
     assert len(digest_a) == 64
     assert digest_a != digest_other_seed
 
@@ -775,139 +880,123 @@ def test_asm_d04_rejects_promotion_beyond_conjecture_fail_closed(tmp_path: Path)
 
 
 def test_asm_d04_behaviors_require_candidate_act_receipt_and_block_on_gate_deny() -> None:
-    """Guardrail 1 (D04): B1..B7 exigem recibo Candidate Act (ASM-G3) e bloqueiam fail-closed sem gate ou em veto."""
-    # 1. Sem transition_mediator -> bloqueia fail-closed sem mutar working memory.
-    engine_no_mediator = AsmWorkingMemoryEngine(budget_capacity=3, seed=90)
-    with pytest.raises(AgiEvalProtocolError, match="ActionGate|transition_mediator|Candidate Act"):
-        engine_no_mediator.retain(
-            item_id="no_mediator_item",
-            content="Não pode ser retido sem mediação ASM-G3.",
-            turn=1,
-            priority=0.80,
-            uncertainty=0.35,
-            tau_marker="tau:sem_mediador",
-        )
-    assert engine_no_mediator.active_items == {}
-    assert engine_no_mediator.candidate_act_receipts == ()
+    """Guardrail 1 (D04): `cycle.asm_controller` exige recibo Candidate Act (ASM-G3) e bloqueia fail-closed sem gate ou em veto."""
+    # 1. apply_approved_proposal sem recibo -> bloqueia fail-closed sem mutar working memory.
+    ctrl_direct = AutonomousStateManager(max_active_slots=3)
+    _, raw_prop = ctrl_direct.clone().retain_with_uncertainty(
+        "no_receipt_item",
+        asm_jcs_sha256_hex({"item": "no_receipt"}),
+        uncertainty=0.35,
+        relevance_score=0.80,
+        provenance_refs=("turn:1",),
+        tau_tag="tau:sem_recibo",
+    )
+    with pytest.raises(AsmValidationError, match="Recibo de ActionGate"):
+        ctrl_direct.apply_approved_proposal(raw_prop, None)
+    assert ctrl_direct.slots() == ()
 
-    # 2. Com cycle sem action_gate_client -> bloqueia fail-closed sem mutar estado.
-    cycle_no_gate = AgenticCognitiveCycle(
-        identity="asm-d04-no-gate",
-        encoder_seed=91,
-        body=SimulatedBody(),
-        action_gate_client=None,
-        strict_onchain_finality=False,
-        require_authority_token=False,
-    )
+    # 2. Com cycle sem action_gate_client -> decide() e _mediate_asm_proposal bloqueiam fail-closed sem mutar estado.
+    cycle_no_gate = _make_cycle(seed=91, budget_capacity=3, use_default_gate=False)
     assert isinstance(cycle_no_gate, AsmStateTransitionMediator)
-    engine_no_gate = AsmWorkingMemoryEngine(
-        budget_capacity=3,
-        seed=91,
-        transition_mediator=cycle_no_gate,
+    cycle_no_gate.decide(
+        NOMINAL_TELEMETRY,
+        working_signals=[
+            {
+                "slot_id": "no_gate_item",
+                "uncertainty": 0.35,
+                "relevance_score": 0.80,
+                "provenance_refs": ("turn:1",),
+                "tau_tag": "tau:sem_gate",
+            }
+        ],
     )
-    with pytest.raises(AgiEvalProtocolError, match="ActionGate|Candidate Act"):
-        engine_no_gate.retain(
-            item_id="no_gate_item",
-            content="Não pode ser retido quando action_gate_client é None.",
-            turn=1,
-            priority=0.80,
-            uncertainty=0.35,
-            tau_marker="tau:sem_gate",
-        )
-    assert engine_no_gate.active_items == {}
-    assert engine_no_gate.candidate_act_receipts == ()
+    assert cycle_no_gate.asm_controller.slots() == ()
+    assert cycle_no_gate.asm_state_transition_receipts == []
+
+    _, no_gate_prop = cycle_no_gate.asm_controller.clone().retain_with_uncertainty(
+        "no_gate_item",
+        asm_jcs_sha256_hex({"item": "no_gate"}),
+        uncertainty=0.35,
+        relevance_score=0.80,
+        provenance_refs=("turn:1",),
+        tau_tag="tau:sem_gate",
+    )
+    with pytest.raises(AgiEvalProtocolError, match="ActionGate"):
+        _mediate_asm_proposal(cycle_no_gate, no_gate_prop, telemetry=NOMINAL_TELEMETRY)
+    assert cycle_no_gate.asm_controller.slots() == ()
+    assert cycle_no_gate.asm_state_transition_receipts == []
 
     # 3. Com ActionGate vetando ASM_RETIRE -> retain passa com recibo, mas retire bloqueia fail-closed sem mutação.
-    cycle_veto_retire = AgenticCognitiveCycle(
-        identity="asm-d04-veto-retire",
-        encoder_seed=92,
-        body=SimulatedBody(),
-        action_gate_client=LocalActionGateClient(vetoed_actions={"ASM_RETIRE"}),
-        strict_onchain_finality=False,
-        require_authority_token=False,
-    )
-    engine_veto = AsmWorkingMemoryEngine(
-        budget_capacity=3,
+    cycle_veto_retire = _make_cycle(
         seed=92,
-        transition_mediator=cycle_veto_retire,
+        budget_capacity=3,
+        action_gate_client=LocalActionGateClient(vetoed_actions={"ASM_RETIRE"}),
     )
-    retained = engine_veto.retain(
-        item_id="protected_item",
-        content="Estado ativo protegido por veto ASM_RETIRE.",
-        turn=1,
-        priority=0.85,
+    _, retain_prop = cycle_veto_retire.asm_controller.clone().retain_with_uncertainty(
+        "protected_item",
+        asm_jcs_sha256_hex({"item": "protected"}),
         uncertainty=0.25,
-        tau_marker="tau:protegido",
+        relevance_score=0.85,
+        provenance_refs=("turn:1",),
+        tau_tag="tau:protegido",
     )
-    assert isinstance(engine_veto.candidate_act_receipts[0], AsmCandidateActReceipt)
-    assert retained.candidate_act_receipt_digest == (
-        engine_veto.candidate_act_receipts[0].candidate_act_receipt_digest
+    retained, retain_receipt = _mediate_asm_proposal(
+        cycle_veto_retire, retain_prop, telemetry=NOMINAL_TELEMETRY
     )
-    assert len(retained.candidate_act_receipt_digest or "") == 64
+    assert retained.status is AsmStateStatus.ACTIVE
+    assert retain_receipt["action_type"] == ACTION_TYPE_STATE_TRANSITION
+    assert len(str(retain_receipt["asm_candidate_digest"])) == 64
 
-    with pytest.raises(AgiEvalProtocolError, match="ActionGate|Candidate Act"):
-        engine_veto.retire("protected_item", turn=2, reason="vetado_pelo_gate")
-    # Estado permanece intacto na working memory ativa (zero mutação silenciosa).
-    assert "protected_item" in engine_veto.active_items
-    assert engine_veto.retired_archive == {}
+    _, vetoed_retire_prop = cycle_veto_retire.asm_controller.clone().retire_non_destructive(
+        "protected_item",
+        retired_pointer="asm://retired/veto/protected_item",
+        reason="vetado_pelo_gate",
+    )
+    with pytest.raises(AgiEvalProtocolError, match="ActionGate"):
+        _mediate_asm_proposal(cycle_veto_retire, vetoed_retire_prop, telemetry=NOMINAL_TELEMETRY)
+    # Estado permanece intacto e ACTIVE na working memory real (zero mutação silenciosa).
+    protected_slot = cycle_veto_retire.asm_controller.get_slot("protected_item")
+    assert protected_slot is not None
+    assert protected_slot.status is AsmStateStatus.ACTIVE
 
-    # 4. Contradiction também é bloqueada de forma atômica quando ASM_RETIRE é vetado.
-    with pytest.raises(AgiEvalProtocolError, match="ActionGate|Candidate Act"):
-        engine_veto.apply_contradiction(
-            "protected_item",
-            contradiction_id="contra_blocked",
-            contradicting_content="Contradição bloqueada pelo veto de aposentadoria.",
-            turn=3,
-            revision_uncertainty=0.20,
+    # 4. Todos os comportamentos (retain, backpropagate, compress, retire) com gate ativo
+    #    emitem recibos Candidate Act STATE_TRANSITION verificáveis em `cycle.asm_state_transition_receipts`.
+    cycle_ok = _make_cycle(seed=93, budget_capacity=4)
+    for sid, unc, rel in (("i1", 0.50, 0.40), ("i2", 0.55, 0.45)):
+        _, p = cycle_ok.asm_controller.clone().retain_with_uncertainty(
+            sid,
+            asm_jcs_sha256_hex({"id": sid}),
+            uncertainty=unc,
+            relevance_score=rel,
+            provenance_refs=("turn:1", sid),
+            tau_tag="tau:ativo",
         )
-    assert set(engine_veto.active_items.keys()) == {"protected_item"}
-    assert engine_veto.retired_archive == {}
+        _mediate_asm_proposal(cycle_ok, p, telemetry=NOMINAL_TELEMETRY)
+    _, bp_p = cycle_ok.asm_controller.clone().backpropagate_relevance(
+        "i1", relevance_delta=0.30, reason="descoberta_t3"
+    )
+    _mediate_asm_proposal(cycle_ok, bp_p, telemetry=NOMINAL_TELEMETRY)
+    _, comp_p = cycle_ok.asm_controller.clone().compress_with_provenance(
+        "i2", asm_jcs_sha256_hex({"compressed": "i2"}), reason="compress_t4"
+    )
+    _mediate_asm_proposal(cycle_ok, comp_p, telemetry=NOMINAL_TELEMETRY)
+    _, ret_p = cycle_ok.asm_controller.clone().retire_non_destructive(
+        "i1", retired_pointer="asm://retired/ok/i1", reason="encerrado"
+    )
+    _mediate_asm_proposal(cycle_ok, ret_p, telemetry=NOMINAL_TELEMETRY)
 
-    # 5. Todos os comportamentos (retain, backpropagate, compress, retire, contradict) com gate ativo
-    #    emitem recibos Candidate Act JCS verificáveis vinculados ao bundle.
-    cycle_ok = _make_cycle(seed=93)
-    engine_ok = AsmWorkingMemoryEngine(budget_capacity=4, seed=93, transition_mediator=cycle_ok)
-    engine_ok.retain(
-        item_id="i1",
-        content="Item 1 ativo.",
-        turn=1,
-        priority=0.40,
-        uncertainty=0.50,
-        tau_marker="tau:ativo",
-    )
-    engine_ok.retain(
-        item_id="i2",
-        content="Item 2 ativo.",
-        turn=2,
-        priority=0.45,
-        uncertainty=0.55,
-        tau_marker="tau:ativo",
-    )
-    engine_ok.backpropagate_relevance(
-        "i1",
-        discovery_id="d1",
-        turn=3,
-        priority_boost=0.30,
-        causal_link="descoberta_t3",
-    )
-    engine_ok.compress(["i1", "i2"], summary_id="sum_12", turn=4)
-    engine_ok.apply_contradiction(
-        "sum_12",
-        contradiction_id="rev_12",
-        contradicting_content="Revisão verificada em t=5.",
-        turn=5,
-        revision_uncertainty=0.22,
-    )
-    engine_ok.retire("rev_12", turn=6, reason="encerrado")
-    kinds = [r.transition_kind for r in engine_ok.candidate_act_receipts]
+    kinds = [r["asm_transition_kind"] for r in cycle_ok.asm_state_transition_receipts]
     assert "ASM_RETAIN" in kinds
     assert "ASM_RETRO_REWEIGHT" in kinds
     assert "ASM_COMPRESS" in kinds
     assert "ASM_RETIRE" in kinds
-    assert all(len(r.candidate_act_receipt_digest) == 64 for r in engine_ok.candidate_act_receipts)
-    assert len(cycle_ok.asm_state_transition_receipts) == len(engine_ok.candidate_act_receipts)
+    assert all(
+        r["action_type"] == ACTION_TYPE_STATE_TRANSITION
+        and len(str(r["asm_candidate_digest"])) == 64
+        for r in cycle_ok.asm_state_transition_receipts
+    )
 
-    # 6. AsmEvidenceBundle sem candidate_act_receipt_digests falha fechado.
+    # 5. AsmEvidenceBundle sem candidate_act_receipt_digests falha fechado.
     sample_check = AsmBehaviorCheckResult(
         behavior_id=AsmBehaviorId.B1_UNCERTAINTY_RETENTION,
         passed=True,
