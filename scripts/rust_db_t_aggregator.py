@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agregador leve e fail-closed de testes Rust mapeados para protocolos DB-T01..DB-T32.
+"""Agregador leve e fail-closed de testes Rust mapeados para protocolos DB-T01..DB-T31 + DB-T14b.
 
 Valida o manifesto declarativo (`config/rust-db-t-mapping.json`) contra os arquivos de
 teste Rust reais no repositório e agrega os resultados de execução via `cargo test`,
@@ -26,8 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "1.0"
 DEFAULT_MANIFEST_REL = "config/rust-db-t-mapping.json"
 EXPECTED_TOTAL_PROTOCOLS = 32
-EXPECTED_PROTOCOL_IDS: tuple[str, ...] = tuple(
-    f"DB-T{idx:02d}" for idx in range(1, EXPECTED_TOTAL_PROTOCOLS + 1)
+EXPECTED_PROTOCOL_IDS: tuple[str, ...] = (
+    *(f"DB-T{idx:02d}" for idx in range(1, 15)),
+    "DB-T14b",
+    *(f"DB-T{idx:02d}" for idx in range(15, 32)),
 )
 ALLOWED_MANIFEST_STATUSES: frozenset[str] = frozenset({"MAPPED", "NOT_RUN"})
 
@@ -568,7 +570,7 @@ def validate_manifest(
                 protocol_id="MANIFEST",
                 code=ERR_PROTOCOL_SET_MISMATCH,
                 message=(
-                    f"FAIL_CLOSED: conjunto de protocolos divergente de DB-T01..DB-T32 "
+                    f"FAIL_CLOSED: conjunto de protocolos divergente de DB-T01..DB-T31 + DB-T14b "
                     f"(ausentes={missing}, inesperados={unexpected})."
                 ),
                 file=manifest_rel,
@@ -634,7 +636,7 @@ def collect_results(
     selected_protocols: Sequence[str] | None = None,
     runner: CommandRunner = _default_command_runner,
 ) -> dict[str, Any]:
-    """Valida o manifesto e agrega resultados dos protocolos DB-T01..DB-T32."""
+    """Valida o manifesto e agrega resultados dos protocolos DB-T01..DB-T31 + DB-T14b."""
     resolved_root = repo_root.resolve()
     resolved_manifest = (
         manifest_path.resolve()
