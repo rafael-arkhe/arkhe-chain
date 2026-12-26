@@ -124,6 +124,7 @@ export type ApiResponseLike = {
 
 export type ApiRequestOptions = {
   signal?: AbortSignal;
+  cache?: RequestCache;
 };
 
 export function isAbortError(error: unknown): boolean {
@@ -180,8 +181,9 @@ export async function api<T = any>(
   options: ApiRequestOptions = {},
 ): Promise<T> {
   const signal = options?.signal;
+  const cacheMode: RequestCache = options?.cache ?? 'no-store';
   const baseInit: RequestInit = data === undefined
-    ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
+    ? (method === 'DELETE' ? { method: 'DELETE', cache: cacheMode, headers } : { cache: cacheMode, headers })
     : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
   const init: RequestInit = signal ? { ...baseInit, signal } : baseInit;
   const response = await fetch('/api/' + path, init);
