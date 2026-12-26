@@ -456,6 +456,7 @@ dependencies = [
 name = "arkhe-anchor-gateway"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-health",
  "arkhe-observability",
  "arkhe-telemetry",
@@ -1590,6 +1591,7 @@ name = "arkhe-p2p"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "arkhe-core",
  "arkhe-openclaw",
  "bao",
  "bech32",
