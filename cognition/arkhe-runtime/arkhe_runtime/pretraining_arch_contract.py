@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -400,6 +401,8 @@ def validate_expressivity_class_arch_g1(
     expressivity_class: Any,
     uses_external_tools: bool = False,
     uses_external_memory: bool = False,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
     architecture_family: str | None = None,
 ) -> ExpressivityClass:
     """Enforça a regra anti-disfarce ARCH-G1 em modo fail-closed.
@@ -434,6 +437,8 @@ def compute_arch_g1_digest(
     expressivity_class: ExpressivityClass | str,
     uses_external_tools: bool = False,
     uses_external_memory: bool = False,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
     architecture_family: str | None = None,
 ) -> str:
     """Calcula o digest SHA-256 canônico JCS (RFC 8785) da classificação ARCH-G1."""

@@ -3721,6 +3721,158 @@ def test_model_registry_rejects_missing_expressivity_and_tc0_permutation_claim()
     assert persisted_hybrid.report_digest == promo_hybrid.negative_benchmark_digest
 
 
+def test_promote_rejects_external_capabilities_drift_against_pinned_manifest() -> None:
+    """Teste de integração ARCH-G1: PretrainingModelRegistry.promote() rejeita drift em external_capabilities ou uses_explicit_state_scratchpad contra manifesto pinado."""
+    from arkhe_runtime.pretraining_arch_contract import REASON_ARCH_G1_DIGEST_MISMATCH
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-arch-g1-caps-drift",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-caps-01",
+        seed=20260421,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
+    base_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=valid_card,
+        derived_epistemic_state=valid_state,
+        epistemic_derivation_digest=valid_deriv_digest,
+    )
+
+    pinned_arch = replace(
+        artifact_1b.manifest.architecture,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+        architecture_family="hybrid_rag_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("web_search", "python_sandbox"),
+    )
+    pinned_manifest = sign_model_artifact_manifest(
+        replace(
+            artifact_1b.manifest,
+            model_id="arkhe-arch-g1-hybrid-caps-1b",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+            architecture=pinned_arch,
+            provenance=None,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-caps-01",
+        signed_at=FIXED_NOW + 1,
+    )
+    registry.pin(
+        pinned_manifest,
+        actor_id="arch-pinner-caps-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 2,
+    )
+    pinned_aibom = _make_valid_aibom_document(pinned_manifest.model_id, artifact_1b.weights_sha256)
+    pinned_digest = pinned_manifest.architecture.arch_g1_digest()
+    hybrid_report = _make_valid_negative_benchmark_report(
+        benchmark_id="neg-bench-hybrid-caps-drift-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        measured_accuracy=0.94,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_latency_budget_exceeded_at_seq_len_4096",),
+    )
+
+    # 1. Drift em external_capabilities (capacidade extra não declarada no manifesto pinado) -> bloqueado
+    drifted_caps_bundle = replace(
+        base_bundle,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("web_search", "python_sandbox", "shell_exec"),
+        arch_g1_digest=pinned_digest,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_caps_drift:
+        registry.promote(
+            pinned_manifest.model_id,
+            promotion_bundle=drifted_caps_bundle,
+            actor_id="arch-promoter-caps-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=pinned_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=hybrid_report,
+            now=FIXED_NOW + 10,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_caps_drift.value.reasons
+    assert registry.active_model_id is None
+
+    # 2. Drift em uses_explicit_state_scratchpad (True -> False) -> bloqueado
+    drifted_scratchpad_bundle = replace(
+        base_bundle,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("web_search", "python_sandbox"),
+        arch_g1_digest=pinned_digest,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_scratchpad_drift:
+        registry.promote(
+            pinned_manifest.model_id,
+            promotion_bundle=drifted_scratchpad_bundle,
+            actor_id="arch-promoter-caps-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=pinned_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=hybrid_report,
+            now=FIXED_NOW + 11,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_scratchpad_drift.value.reasons
+    assert registry.active_model_id is None
+
+    # 3. Mesmos campos com external_capabilities fora de ordem/caixa diferente -> normalizado e promovido
+    aligned_bundle = replace(
+        base_bundle,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("PYTHON_SANDBOX", " web_search "),
+        arch_g1_digest=pinned_digest,
+    )
+    promo = registry.promote(
+        pinned_manifest.model_id,
+        promotion_bundle=aligned_bundle,
+        actor_id="arch-promoter-caps-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        aibom_document=pinned_aibom,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        negative_benchmark_report=hybrid_report,
+        now=FIXED_NOW + 12,
+    )
+    assert promo.model_id == pinned_manifest.model_id
+    assert registry.active_model_id == pinned_manifest.model_id
+
+
 def test_promote_rejects_missing_generalization_hypothesis_or_failed_gen_gates() -> None:
     """Teste consumidor obrigatório (GEN-G1..G3): bloqueia promote() sem hipótese pré-registrada ou com gate de generalização reprovado."""
     priv_hex, pub_hex = generate_evaluator_keypair()
