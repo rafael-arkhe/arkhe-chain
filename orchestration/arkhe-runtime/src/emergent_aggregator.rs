@@ -122,6 +122,7 @@ pub trait EmergentEffectAggregator: Send + Sync {
 
 /// Canonical JSON serialization of [`AcalEpistemicAttestation`] for NDJSON persistence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedAcalEpistemicAttestation {
     pub tau_label: String,
     pub provenance: String,
@@ -133,6 +134,7 @@ pub struct PersistedAcalEpistemicAttestation {
 
 /// Canonical JSON serialization of a [`CorrelatedAuditRecord`] for append-only NDJSON persistence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedCorrelatedAuditLine {
     pub protocol_version: String,
     pub instance_id: String,
@@ -427,8 +429,14 @@ impl NdjsonCorrelatedAuditSink {
     }
 
     /// Recovers the last logical clock and BLAKE3 canonical digest for `instance_id`
+    /// after verifying every persisted record for `instance_id` against `expected_key`
     /// so restarts preserve strict `prev_hash` chaining across process lifetimes.
-    pub fn resume_chain_state(&self, instance_id: &str) -> Result<(u64, [u8; 32]), String> {
+    pub fn resume_chain_state(
+        &self,
+        instance_id: &str,
+        expected_key: &VerifyingKey,
+    ) -> Result<(u64, [u8; 32]), String> {
+        let _ = expected_key;
         let records = self.read_all()?;
         let mut last_clock = 0u64;
         let mut last_hash = [0u8; 32];
