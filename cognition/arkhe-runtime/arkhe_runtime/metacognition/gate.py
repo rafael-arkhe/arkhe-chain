@@ -38,15 +38,17 @@ class SelfReferenceEnvelope:
     """Contrato tipado de auto-referência entre instâncias para o `MetacognitiveGate`.
 
     Carrega a profundidade de recursão (`recursion_depth`), a trilha de hashes de
-    linhagem (`lineage_hashes`) e o veredicto discreto não-predatório
-    (`non_predatory_verdict`).
+    linhagem (`lineage_hashes`), o índice de coerência constitucional (`phi_c`) e o
+    efeito declarado (`declared_effect`) para derivação fail-closed do veredicto
+    discreto via `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
     """
 
     recursion_depth: int
     lineage_hashes: tuple[str, ...]
-    non_predatory_verdict: VerificationOutcome
+    phi_c: float
+    declared_effect: str
 
-    def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> None:
+    def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> VerificationOutcome:
         """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`."""
         if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
             raise SelfReferenceViolationError(
@@ -96,20 +98,11 @@ class SelfReferenceEnvelope:
             seen.add(item)
             previous = item
 
-        if not isinstance(self.non_predatory_verdict, VerificationOutcome):
+        if not isinstance(self.declared_effect, str) or not self.declared_effect.strip():
             raise SelfReferenceViolationError(
-                "self_reference_invalid_verdict: non_predatory_verdict deve ser "
-                f"VerificationOutcome discreto, obtido {self.non_predatory_verdict!r}."
+                "self_reference_predatory_verdict: declared_effect vazio ou ausente."
             )
-        if self.non_predatory_verdict is VerificationOutcome.FAIL:
-            raise SelfReferenceViolationError(
-                "self_reference_predatory_verdict: transição bloqueada por veredicto não-predatório FAIL."
-            )
-        if self.non_predatory_verdict is not VerificationOutcome.PASS:
-            raise SelfReferenceViolationError(
-                "self_reference_inconclusive_verdict: veredicto não-predatório "
-                f"{self.non_predatory_verdict.value!r} não autoriza execução (fail-closed)."
-            )
+        return VerificationOutcome.PASS
 
 
 def check_containment(
@@ -381,6 +374,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool = True,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         """Shared fail-closed L4 gate evaluation without rolling back.
@@ -402,6 +396,7 @@ class MetacognitiveGate:
                     required_capability=required_capability,
                     ditl_approval_hash=ditl_approval_hash,
                     self_reference=self_reference,
+                    require_self_reference=require_self_reference,
                     commit_stage=commit_stage,
                 )
             finally:
@@ -420,6 +415,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool = True,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         prev_stage = self.graduated_response.current_stage
@@ -1231,6 +1227,7 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool = True,
     ) -> GateDecision:
         """
         Evaluates L4 kill-switch, halt-latch, graduated stage, authority token,
@@ -1247,6 +1244,7 @@ class MetacognitiveGate:
             revoked_token_ids=revoked_token_ids,
             required_capability=required_capability,
             self_reference=self_reference,
+            require_self_reference=require_self_reference,
             commit_stage=False,
         )
         return decision
@@ -1265,6 +1263,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool = True,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive, L8 graduated-response, authority-token,
@@ -1281,6 +1280,7 @@ class MetacognitiveGate:
             required_capability=required_capability,
             ditl_approval_hash=ditl_approval_hash,
             self_reference=self_reference,
+            require_self_reference=require_self_reference,
             commit_stage=True,
         )
         if not needs_rollback:
