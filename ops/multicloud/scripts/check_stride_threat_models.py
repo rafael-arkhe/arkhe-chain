@@ -41,95 +41,61 @@ STRIDE_SYMBOL_NOT_FOUND = "STRIDE_SYMBOL_NOT_FOUND"
 STRIDE_EXTERNAL_REF_NOT_FOUND = "STRIDE_EXTERNAL_REF_NOT_FOUND"
 STRIDE_REQUIRED_SURFACE_MISSING = "STRIDE_REQUIRED_SURFACE_MISSING"
 STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING = "STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING"
+SECURITY_BOUNDARIES_MANIFEST_REL_PATH = "docs/security/security-boundaries.manifest.json"
+SECURITY_BOUNDARIES_MANIFEST_MISSING = "SECURITY_BOUNDARIES_MANIFEST_MISSING"
+SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON = "SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON"
+SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID = "SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID"
 
 REQUIRED_THREAT_MODELS: tuple[str, ...] = (
     "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
 )
 
-# Contrato canônico de superfícies Ring 0–6 e agênticas obrigatórias em `arkhe-chain`.
-# Cada âncora deve constar em `threats[*].mitigation_ref` do threat model correspondente
-# e existir fisicamente no repositório (caminho + `::simbolo`).
-REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
-    "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
-        "ops/multicloud/charts/arkhe-service/templates/cilium-network-policy.yaml",
-        "ops/multicloud/charts/arkhe-service/templates/service-mesh-mtls.yaml",
-        "scripts/verify_charge_receipt_v1_h5.py::verify_receipt_dict",
-        "scripts/verify_photonic_receipt_v1_h5.py::verify_bundle_dict",
-        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::EgressDlpScanner",
-        "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::_TenantQuotaGuard",
-        "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
-        "cognition/arkhe-rag/src/retrieval.rs::RetrievalSecurityContext",
-        "cognition/arkhe-rag/src/lgpd_retention.rs::LgpdTombstoneStore",
-        "cognition/arkhe-rag/src/lgpd_retention.rs::ChunkRetentionMetadata",
-        "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
-        "cognition/arkhe-runtime/arkhe_runtime/aaca_operational_seams.py::DefaultSeamS5ActionGateBinder",
-        "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::AgiToAsiTransitionGate",
-        "cognition/arkhe-runtime/arkhe_runtime/self_modification.py::DefaultCorrigibilityPostEvaluator",
-        "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
-        "orchestration/arkhe-broker-daemon/src/temporal_guard.rs::DefaultTemporalReconciliationGuard",
-        "p2p/services/governance-sidecar/src/ipc.rs::SidecarIpcClient",
-    ),
-    "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
-        "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
-        "p2p/crates/common/arkhe-p2p-core/src/canonical/mod.rs::from_strict_json_slice",
-        "p2p/crates/common/arkhe-tee/src/compute_attestation.rs::WindowClosingAlert",
-        "p2p/crates/common/arkhe-tee/src/compute_attestation.rs::evaluate_window_closing_alert",
-        "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs::PaymentChannel",
-        "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
-        "p2p/services/hyperspace-node/src/bootstrap.rs::CommitteeManifest",
-        "p2p/services/hyperspace-node/src/consensus.rs::open_with_key_providers_and_validators",
-        "p2p/services/l4-governance-gateway/src/http.rs::StrictJson",
-        "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
-        "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
-        "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex",
-        "p2p/services/omninode/src/router_config.rs::OmniNodeRouterConfig",
-        "orchestration/arkhe-attestation-daemon/src/verifier.rs::IsolatedAttestationService",
-        "orchestration/arkhe-runtime/src/federation.rs::try_new_production",
-        "orchestration/arkhe-runtime/src/federation.rs::with_local_workload_identity",
-        "orchestration/arkhe-runtime/src/federation.rs::cascade_revoke_seam_s7_authorities",
-        "orchestration/arkhe-runtime/src/federation.rs::SeamS7RevocationSlaExceeded",
-        "orchestration/arkhe-runtime/src/federation_wal.rs::WalSeamS7AuthorityStore",
-        "integration/arkhe-federation-proto/src/lib.rs::PersistentHubClientRegistry",
-        "kernel/arkhe-kernel/src/constitutional.rs::GovernanceGateVerifier",
-        "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
-        "ops/multicloud/policies/terraform.rego::has_forbidden_cidr",
-    ),
-}
-
-# Contrato canônico de superfícies cross-repo obrigatórias em `rafael-arkhe/quadratic-agi`.
-# A presença em `external_refs` é sempre exigida em modo fail-closed; quando `--quadratic-agi-root`
-# é informado, cada caminho e `::simbolo` também é validado fisicamente no checkout externo.
-REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
-    "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
-        "quadratic-agi/packages/agi-core/src/agi_core/browser_dom.py::BrowserDomTool",
-        "quadratic-agi/packages/agi-core/src/agi_core/code_interpreter.py::LandlockCodeInterpreter",
-        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::CodeInterpreterLimits",
-        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::strict_json_loads",
-        "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop.rs::DesktopAction",
-        "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop_mcp.rs::DesktopSandboxPolicy",
-        "quadratic-agi/packages/agi-core/src/agi_core/runtime_client.py::VisionGatewayClient",
-        "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::GovernanceMandate",
-        "quadratic-agi/packages/agi-core/src/agi_core/copilot/propose.py::ActionGateCopilotClient",
-        "quadratic-agi/packages/agi-core/src/agi_core/copilot/effect_ledger.py::SqliteProposalEffectLedger",
-        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::AibomDocument",
-        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::ModelVersionRegistryClient",
-        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::verify_aibom_document",
-        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/anti_pickle_guard.py::assert_not_pickle_artifact",
-    ),
-    "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
-        "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::WorkloadAttestedReceipt",
-        "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::verify_workload_receipt",
-        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/transport.py::_validate_rpc_url",
-        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::HttpMcpTransport",
-        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::strict_json_loads",
-        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/uni7_client.py::UrllibUni7HttpTransport",
-        "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::_validate_rpc_url",
-        "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/l10_audit_store.rs::PersistedWorkloadIdentityBinding",
-        "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/kms.rs::validate_kms_endpoint_url",
-        "quadratic-agi/arkhe-jules/crates/arkhe-jules-client/src/lib.rs::validate_jules_base_url",
-    ),
-}
+VALID_BOUNDARY_RINGS: tuple[str, ...] = (
+    "ring-0",
+    "ring-1",
+    "ring-2",
+    "ring-3",
+    "ring-4",
+    "ring-5",
+    "ring-6",
+)
+VALID_BOUNDARY_REPOS: tuple[str, ...] = (
+    "arkhe-chain",
+    "quadratic-agi",
+)
+VALID_BOUNDARY_SYMBOL_KINDS: tuple[str, ...] = (
+    "function",
+    "type",
+    "constant",
+    "rego_rule",
+    "manifest_file",
+)
+VALID_ZERO_TRUST_BOUNDARIES: tuple[str, ...] = (
+    "Ingress Edge",
+    "Data Plane HTTP/API",
+    "IPC/Unix Socket & MCP",
+    "RAG & Cognition Boundary",
+    "Evidence Plane & WormGraph",
+    "P2P/Consensus & Signers",
+    "On-Chain EVM/CosmWasm & Relayers",
+)
+_SYMBOL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BOUNDARY_ID_RE = re.compile(r"^SB-[0-9]{3,}$")
+_FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "fixme",
+        "placeholder",
+        "changeme",
+        "example",
+        "dummy",
+        "xxx",
+        "none",
+        "null",
+    }
+)
 
 REQUIRED_STRIDE_CATEGORIES: tuple[str, ...] = (
     "Spoofing",
@@ -171,6 +137,309 @@ def _rel(path: Path, base: Path) -> str:
         return str(path.relative_to(base))
     except ValueError:
         return str(path)
+
+
+def _is_placeholder(value: str) -> bool:
+    return value.strip().lower() in _FORBIDDEN_PLACEHOLDERS or "..." in value
+
+
+def load_security_boundaries_manifest(
+    repo_root: Path = ROOT,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]], list[Finding]]:
+    """Carrega e valida em modo fail-closed o manifesto `docs/security/security-boundaries.manifest.json`."""
+    manifest_path = repo_root / SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+    rel_manifest = _rel(manifest_path, repo_root)
+    if not manifest_path.is_file():
+        return (
+            {},
+            {},
+            [
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_MISSING,
+                    path=rel_manifest,
+                    message=(
+                        "Manifesto declarativo obrigatório de fronteiras de segurança ausente: "
+                        f"`{rel_manifest}`."
+                    ),
+                )
+            ],
+        )
+
+    try:
+        raw_bytes = manifest_path.read_bytes()
+        payload = strict_json_loads(raw_bytes, source=rel_manifest)
+    except (OSError, StrictParseError) as exc:
+        return (
+            {},
+            {},
+            [
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON,
+                    path=rel_manifest,
+                    message=f"JSON estrito inválido em `{rel_manifest}`: {exc}",
+                )
+            ],
+        )
+
+    findings: list[Finding] = []
+    if not isinstance(payload, dict):
+        return (
+            {},
+            {},
+            [
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message="Raiz do manifesto de fronteiras deve ser um objeto JSON.",
+                )
+            ],
+        )
+
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        findings.append(
+            Finding(
+                code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                path=rel_manifest,
+                message=(
+                    f"`schema_version` deve ser `{SCHEMA_VERSION}` "
+                    f"(obtido: `{payload.get('schema_version')}`)."
+                ),
+            )
+        )
+
+    enums = payload.get("enums")
+    expected_enums: dict[str, tuple[str, ...]] = {
+        "ring": VALID_BOUNDARY_RINGS,
+        "repo": VALID_BOUNDARY_REPOS,
+        "surface": REQUIRED_THREAT_MODELS,
+        "zero_trust_boundary": VALID_ZERO_TRUST_BOUNDARIES,
+        "symbol_kind": VALID_BOUNDARY_SYMBOL_KINDS,
+    }
+    if not isinstance(enums, dict):
+        findings.append(
+            Finding(
+                code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                path=rel_manifest,
+                message="Campo obrigatório `enums` deve ser um objeto JSON.",
+            )
+        )
+    else:
+        for enum_name, expected_vals in expected_enums.items():
+            actual_vals = enums.get(enum_name)
+            if actual_vals != list(expected_vals):
+                findings.append(
+                    Finding(
+                        code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                        path=rel_manifest,
+                        message=(
+                            f"`enums.{enum_name}` diverge do contrato canônico "
+                            f"(esperado: {list(expected_vals)}, obtido: {actual_vals})."
+                        ),
+                    )
+                )
+
+    boundaries = payload.get("boundaries")
+    if not isinstance(boundaries, list) or not boundaries:
+        findings.append(
+            Finding(
+                code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                path=rel_manifest,
+                message="Campo obrigatório `boundaries` deve ser uma lista não vazia.",
+            )
+        )
+        return {}, {}, findings
+
+    local_by_doc: dict[str, list[str]] = {doc: [] for doc in REQUIRED_THREAT_MODELS}
+    external_by_doc: dict[str, list[str]] = {doc: [] for doc in REQUIRED_THREAT_MODELS}
+    seen_ids: set[str] = set()
+    seen_anchors: set[tuple[str, str]] = set()
+    covered_rings: set[str] = set()
+
+    valid_rings = set(VALID_BOUNDARY_RINGS)
+    valid_repos = set(VALID_BOUNDARY_REPOS)
+    valid_surfaces = set(REQUIRED_THREAT_MODELS)
+    valid_zt = set(VALID_ZERO_TRUST_BOUNDARIES)
+    valid_kinds = set(VALID_BOUNDARY_SYMBOL_KINDS)
+
+    for idx, entry in enumerate(boundaries):
+        if not isinstance(entry, dict):
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"boundaries[{idx}] deve ser um objeto JSON.",
+                )
+            )
+            continue
+
+        entry_id = entry.get("id")
+        if not isinstance(entry_id, str) or not _BOUNDARY_ID_RE.match(entry_id):
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"boundaries[{idx}].id inválido (`{entry_id}`); esperado formato `SB-NNN`.",
+                )
+            )
+            label = f"boundaries[{idx}]"
+        else:
+            label = entry_id
+            if entry_id in seen_ids:
+                findings.append(
+                    Finding(
+                        code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                        path=rel_manifest,
+                        message=f"ID duplicado no manifesto de fronteiras: `{entry_id}`.",
+                    )
+                )
+            seen_ids.add(entry_id)
+
+        ring = entry.get("ring")
+        if not isinstance(ring, str) or ring not in valid_rings:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: `ring` inválido (`{ring}`).",
+                )
+            )
+        else:
+            covered_rings.add(ring)
+
+        repo = entry.get("repo")
+        if not isinstance(repo, str) or repo not in valid_repos:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: `repo` inválido (`{repo}`).",
+                )
+            )
+
+        surface = entry.get("surface")
+        if not isinstance(surface, str) or surface not in valid_surfaces:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: `surface` inválido (`{surface}`).",
+                )
+            )
+
+        zt_boundary = entry.get("zero_trust_boundary")
+        if not isinstance(zt_boundary, str) or zt_boundary not in valid_zt:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: `zero_trust_boundary` inválido (`{zt_boundary}`).",
+                )
+            )
+
+        path_val = entry.get("path")
+        if (
+            not isinstance(path_val, str)
+            or not path_val.strip()
+            or path_val != path_val.strip()
+            or path_val.startswith("/")
+            or ".." in Path(path_val).parts
+            or "::" in path_val
+            or _is_placeholder(path_val)
+        ):
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: `path` inválido ou placeholder (`{path_val}`).",
+                )
+            )
+            continue
+
+        symbol_kind = entry.get("symbol_kind")
+        if not isinstance(symbol_kind, str) or symbol_kind not in valid_kinds:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: `symbol_kind` inválido (`{symbol_kind}`).",
+                )
+            )
+            continue
+
+        symbol = entry.get("symbol")
+        if symbol_kind == "manifest_file":
+            if symbol is not None:
+                findings.append(
+                    Finding(
+                        code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                        path=rel_manifest,
+                        message=f"{label}: `symbol` deve ser `null` quando `symbol_kind` é `manifest_file`.",
+                    )
+                )
+                continue
+        else:
+            if (
+                not isinstance(symbol, str)
+                or not _SYMBOL_IDENTIFIER_RE.match(symbol)
+                or _is_placeholder(symbol)
+            ):
+                findings.append(
+                    Finding(
+                        code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                        path=rel_manifest,
+                        message=f"{label}: `symbol` inválido ou placeholder (`{symbol}`).",
+                    )
+                )
+                continue
+
+        if repo not in valid_repos or surface not in valid_surfaces:
+            continue
+
+        base_ref = f"{path_val}::{symbol}" if symbol is not None else path_val
+        anchor = f"{repo}/{base_ref}" if repo == "quadratic-agi" else base_ref
+        anchor_key = (surface, anchor)
+        if anchor_key in seen_anchors:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: âncora duplicada `{anchor}` em `{surface}`.",
+                )
+            )
+            continue
+        seen_anchors.add(anchor_key)
+
+        if repo == "arkhe-chain":
+            local_by_doc[surface].append(anchor)
+        else:
+            external_by_doc[surface].append(anchor)
+
+    missing_rings = sorted(valid_rings - covered_rings)
+    if missing_rings:
+        findings.append(
+            Finding(
+                code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                path=rel_manifest,
+                message=f"Manifesto deve cobrir todos os anéis Ring 0–6 (ausentes: {missing_rings}).",
+            )
+        )
+
+    return (
+        {doc: tuple(refs) for doc, refs in local_by_doc.items()},
+        {doc: tuple(refs) for doc, refs in external_by_doc.items()},
+        findings,
+    )
+
+
+def load_required_surface_anchors(
+    repo_root: Path = ROOT,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Retorna `(local_anchors, external_anchors)` do manifesto canônico ou falha em modo fail-closed."""
+    local_anchors, external_anchors, findings = load_security_boundaries_manifest(repo_root)
+    if findings:
+        details = "; ".join(f"[{f.code}] {f.message}" for f in findings)
+        raise ValueError(f"Manifesto de fronteiras inválido: {details}")
+    return local_anchors, external_anchors
 
 
 def _normalize_ref_list(value: Any) -> list[str] | None:
@@ -241,16 +510,29 @@ def audit_stride_threat_model(
     *,
     repo_root: Path = ROOT,
     quadratic_agi_root: Path | None = None,
+    required_local_anchors: dict[str, tuple[str, ...]] | None = None,
+    required_external_anchors: dict[str, tuple[str, ...]] | None = None,
 ) -> list[Finding]:
     """Audita um único documento de threat model STRIDE em modo fail-closed."""
     rel_doc = _rel(doc_path, repo_root)
+    manifest_findings: list[Finding] = []
+    if required_local_anchors is None or required_external_anchors is None:
+        loaded_local, loaded_external, manifest_findings = load_security_boundaries_manifest(
+            repo_root
+        )
+        if required_local_anchors is None:
+            required_local_anchors = loaded_local
+        if required_external_anchors is None:
+            required_external_anchors = loaded_external
+
     if not doc_path.is_file():
         return [
+            *manifest_findings,
             Finding(
                 code="STRIDE_DOC_MISSING",
                 path=rel_doc,
                 message=f"Documento obrigatório de threat model STRIDE ausente: `{rel_doc}`.",
-            )
+            ),
         ]
 
     text = doc_path.read_text(encoding="utf-8")
@@ -289,14 +571,15 @@ def audit_stride_threat_model(
 
     if not isinstance(payload, dict):
         return [
+            *manifest_findings,
             Finding(
                 code="STRIDE_SCHEMA_INVALID_ROOT",
                 path=rel_doc,
                 message="O bloco stride-threat-model deve ser um objeto JSON.",
-            )
+            ),
         ]
 
-    findings: list[Finding] = []
+    findings: list[Finding] = list(manifest_findings)
 
     if payload.get("schema_version") != SCHEMA_VERSION:
         findings.append(
@@ -452,7 +735,7 @@ def audit_stride_threat_model(
                         )
                     )
 
-    for required_anchor in REQUIRED_SURFACE_ANCHORS.get(rel_doc, ()):
+    for required_anchor in required_local_anchors.get(rel_doc, ()):
         if required_anchor not in declared_mitigation_refs:
             findings.append(
                 Finding(
@@ -495,7 +778,7 @@ def audit_stride_threat_model(
                                 )
                             )
 
-    for required_ext_anchor in REQUIRED_EXTERNAL_SURFACE_ANCHORS.get(rel_doc, ()):
+    for required_ext_anchor in required_external_anchors.get(rel_doc, ()):
         if required_ext_anchor not in declared_external_refs:
             findings.append(
                 Finding(
@@ -527,13 +810,15 @@ def audit_stride_threat_models(
     quadratic_agi_root: Path | None = None,
 ) -> list[Finding]:
     """Audita todos os threat models STRIDE obrigatórios no repositório."""
-    findings: list[Finding] = []
+    local_anchors, external_anchors, findings = load_security_boundaries_manifest(repo_root)
     for rel_path in REQUIRED_THREAT_MODELS:
         findings.extend(
             audit_stride_threat_model(
                 repo_root / rel_path,
                 repo_root=repo_root,
                 quadratic_agi_root=quadratic_agi_root,
+                required_local_anchors=local_anchors,
+                required_external_anchors=external_anchors,
             )
         )
     return findings
