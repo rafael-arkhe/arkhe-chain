@@ -8,6 +8,7 @@ mod agi_test_gate;
 #[path = "../tests/support/safety_test_client.rs"]
 mod safety_test_client;
 
+use agi_test_gate::nominal_constitutional_signals;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
