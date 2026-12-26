@@ -2526,6 +2526,12 @@ class ActionGateClient:
             capability_flags |= CAP_TYPED_ACTION
             if not dapp_name:
                 dapp_name = "asm.working_memory"
+        htn_step_active = bool(capability_flags & CAP_HTN_STEP)
+        onchain_step_index = (
+            self.map_onchain_step_index(resolved_step_index, enable_htn_step=htn_step_active)
+            if resolved_step_index >= TRAJECTORY_STEP_ORIGIN
+            else resolved_step_index
+        )
         asm_transition_kind = (
             asm_candidate_act.transition_kind.value if asm_candidate_act is not None else None
         )
@@ -2801,6 +2807,7 @@ class ActionGateClient:
             "action_scope": resolved_scope,
             "plan_id": resolved_plan_id,
             "step_index": resolved_step_index,
+            "onchain_step_index": onchain_step_index,
             "parent_receipt_hash": resolved_parent_receipt,
             "causal_parents": resolved_parents,
             "cumulative_risk_bps": trajectory_summary.cumulative_risk_bps,
@@ -2954,7 +2961,7 @@ class ActionGateClient:
             dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
-            step_index=resolved_step_index,
+            step_index=onchain_step_index,
             parent_receipt_hash=resolved_parent_receipt,
         )
         digest_hex = _json_rpc(
@@ -2980,7 +2987,7 @@ class ActionGateClient:
             dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
-            step_index=resolved_step_index,
+            step_index=onchain_step_index,
             parent_receipt_hash=resolved_parent_receipt,
         )
         from_addr = self.sender_address or ("0x" + pubkey.hex())

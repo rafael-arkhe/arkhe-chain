@@ -182,6 +182,24 @@ class CompositionalTrajectoryGuard:
         self.policy = policy if policy is not None else CompositionalTrajectoryPolicy()
         self._plans: dict[str, _PlanTrajectoryRecord] = {}
 
+    @staticmethod
+    def _lookup_normalized_profile(
+        profiles: Mapping[str, CompositionalStepProfile],
+        raw_key: str,
+    ) -> CompositionalStepProfile | None:
+        if not raw_key or not profiles:
+            return None
+        normalized_key = normalize_adversarial_unicode(raw_key)
+        if not normalized_key:
+            return None
+        direct = profiles.get(normalized_key)
+        if direct is not None:
+            return direct
+        for candidate_key, profile in profiles.items():
+            if normalize_adversarial_unicode(candidate_key) == normalized_key:
+                return profile
+        return None
+
     def _resolve_profile(
         self,
         *,
@@ -191,9 +209,9 @@ class CompositionalTrajectoryGuard:
         step_capability_mask: int | None,
     ) -> tuple[int, int, bool]:
         """Resolve `(risk_bps, capability_mask, found_explicit_profile)` para o passo."""
-        profile = self.policy.action_profiles.get(action)
+        profile = self._lookup_normalized_profile(self.policy.action_profiles, action)
         if profile is None and action_scope:
-            profile = self.policy.scope_profiles.get(action_scope)
+            profile = self._lookup_normalized_profile(self.policy.scope_profiles, action_scope)
         has_explicit = (
             profile is not None or step_risk_bps is not None or step_capability_mask is not None
         )
