@@ -80,11 +80,18 @@ class TestAsiCF45V101Adjudication(unittest.TestCase):
         self.assertIn("reconciled_decisions", dv3)
         self.assertNotIn("draft_decision_proposals_pending_signature", dv3)
         self.assertEqual(len(dv3["reconciled_decisions"]), 10)
+        sync_fields = (
+            "decision_id",
+            "selected_option",
+            "decision_status",
+            "author",
+            "authority",
+            "signature_status",
+            "limitations",
+        )
         for rec, canon in zip(dv3["reconciled_decisions"], self.doc["decisions"]):
-            self.assertEqual(rec["decision_id"], canon["decision_id"])
-            self.assertEqual(rec["selected_option"], canon["selected_option"])
-            self.assertEqual(rec["decision_status"], canon["decision_status"])
-            self.assertEqual(rec["author"], canon["author"])
+            for field in sync_fields:
+                self.assertEqual(rec[field], canon[field], f"mismatch on {rec['decision_id']}.{field}")
             self.assertEqual(rec["signature_status"], "NOT_CAPTURED")
         # Confirm D02 no longer contains the stale "(ou A se sincrono)" alternative
         d02 = dv3["reconciled_decisions"][1]
