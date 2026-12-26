@@ -143,7 +143,9 @@ impl CustodyAnchorBatchColumns {
     }
 }
 
-enum BatchCandidate {
+/// Candidato classificado para commit em lote a partir do pré-carregamento de outbox e âncoras.
+#[derive(Debug, Clone)]
+pub enum BatchCandidate {
     AlreadyAnchored {
         envelope: EvidenceEnvelope,
     },
@@ -1691,6 +1693,107 @@ impl ProofJournal for PgProofJournal {
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// Consulta SQL vetorizada para pré-carregar admissão de eventos em `ask_verified_outbox` por tenant.
+pub const SELECT_OUTBOX_BATCH_SQL: &str =
+    "SELECT event_id, tenant_id, payload FROM ask_verified_outbox WHERE event_id = ANY($1::text[])";
+
+/// Consulta SQL vetorizada para pré-carregar âncoras existentes em `ask_proof_anchors` no modo custódia.
+pub const SELECT_PROOF_ANCHORS_BATCH_SQL: &str =
+    "SELECT event_id, payload, envelope, policy_digest \
+     FROM ask_proof_anchors WHERE event_id = ANY($1::text[])";
+
+/// Linha retornada pelo pré-carregamento em lote de `ask_verified_outbox`.
+pub type OutboxBatchLookupRow = (String, String, serde_json::Value);
+
+/// Linha retornada pelo pré-carregamento em lote de `ask_proof_anchors`.
+pub type ProofAnchorBatchLookupRow = (String, serde_json::Value, serde_json::Value, Option<String>);
+
+/// Cache em memória do pré-carregamento em lote de `ask_verified_outbox` e `ask_proof_anchors`,
+/// indexado por `(tenant_id, event_id)`.
+#[derive(Debug, Default, Clone)]
+pub struct PreparedBatchLookup {
+    outbox: HashMap<(String, String), (String, serde_json::Value)>,
+    anchors: HashMap<(String, String), (serde_json::Value, serde_json::Value, Option<String>)>,
+}
+
+impl PreparedBatchLookup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_outbox_rows(&mut self, tenant_id: &str, rows: Vec<OutboxBatchLookupRow>) {
+        for (event_id, row_tenant_id, payload) in rows {
+            self.outbox
+                .insert((tenant_id.to_owned(), event_id), (row_tenant_id, payload));
+        }
+    }
+
+    pub fn insert_anchor_rows(&mut self, tenant_id: &str, rows: Vec<ProofAnchorBatchLookupRow>) {
+        for (event_id, payload, envelope, policy_digest) in rows {
+            self.anchors.insert(
+                (tenant_id.to_owned(), event_id),
+                (payload, envelope, policy_digest),
+            );
+        }
+    }
+
+    pub fn record_committed_anchor(
+        &mut self,
+        tenant_id: &str,
+        event_id: String,
+        payload: serde_json::Value,
+        envelope: serde_json::Value,
+        policy_digest: Option<String>,
+    ) {
+        self.anchors.insert(
+            (tenant_id.to_owned(), event_id),
+            (payload, envelope, policy_digest),
+        );
+    }
+
+    pub fn get_outbox(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+    ) -> Option<&(String, serde_json::Value)> {
+        self.outbox
+            .get(&(tenant_id.to_owned(), event_id.to_owned()))
+    }
+
+    pub fn get_anchor(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+    ) -> Option<&(serde_json::Value, serde_json::Value, Option<String>)> {
+        self.anchors
+            .get(&(tenant_id.to_owned(), event_id.to_owned()))
+    }
+
+    pub fn outbox_len(&self) -> usize {
+        self.outbox.len()
+    }
+
+    pub fn anchors_len(&self) -> usize {
+        self.anchors.len()
+    }
+}
+
+/// Contrato de execução SQL para pré-carregamento em lote de admissão de outbox
+/// e âncoras existentes por tenant único via `WHERE event_id = ANY($1::text[])`.
+#[async_trait]
+pub trait BatchPrepareSqlExecutor: Send {
+    /// Executa o pré-carregamento para um único `tenant_id` em uma única transação RLS
+    /// (`begin_tenant`), disparando 1 query (`outbox_sql`) em modo simples ou 2 queries
+    /// (`outbox_sql` + `anchors_sql`) em modo custódia.
+    async fn fetch_tenant_prepare_batch(
+        &mut self,
+        tenant_id: &str,
+        outbox_sql: &'static str,
+        anchors_sql: Option<&'static str>,
+        event_ids: &[String],
+    ) -> Result<(Vec<OutboxBatchLookupRow>, Vec<ProofAnchorBatchLookupRow>), String>;
 }
 
 /// Linha retornada pela inserção em lote em `ask_proof_anchors`.
