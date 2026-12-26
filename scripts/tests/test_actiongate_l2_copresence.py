@@ -6,57 +6,25 @@ Se qualquer termo for False ou None (desconhecido), CO_PRESENCE_VERIFIED = False
 """
 from __future__ import annotations
 
+import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPEC_PATH = REPO_ROOT / "docs" / "specs" / "AACA-ACTIONGATE-L2-COPRESENCE-AUDIT-CASE-v1.0-draft.md"
 FIXTURES_PATH = REPO_ROOT / "eval" / "fixtures" / "actiongate_l2_copresence_v1.json"
+ORACLE_PATH = REPO_ROOT / "ops" / "gpu" / "copresence_oracle.py"
 
-PREDICATE_KEYS = ("I", "S", "T", "A", "P", "Z", "C")
+_oracle_spec = importlib.util.spec_from_file_location("copresence_oracle", ORACLE_PATH)
+assert _oracle_spec and _oracle_spec.loader
+_oracle_mod = importlib.util.module_from_spec(_oracle_spec)
+sys.modules["copresence_oracle"] = _oracle_mod
+_oracle_spec.loader.exec_module(_oracle_mod)
 
-
-def evaluate_copresence(fixture: dict[str, Any], predicate: dict[str, Any] | None = None) -> str:
-    """Classificador fail-closed puramente funcional (somente leitura)."""
-    pred = predicate if predicate is not None else fixture["predicate"]
-    if any(k not in pred for k in PREDICATE_KEYS):
-        return "CO_PRESENCE_INCONCLUSIVE"
-
-    # Conflito material não resolvido tem precedência fail-closed
-    if fixture.get("session_state") == "SESSION_STATE_CONFLICT" or pred.get("C") is False:
-        return "CO_PRESENCE_INCONCLUSIVE"
-
-    # Todos os 7 termos devem ser estritamente True (bool)
-    if all(pred.get(k) is True for k in PREDICATE_KEYS):
-        return "CO_PRESENCE_VERIFIED"
-
-    # Indicador visual isolado nunca comprova processo ou sessão
-    if fixture.get("visual_indicator_only") is True and pred.get("P") is not True:
-        return "NO_EVIDENCE"
-
-    # Incerteza temporal impede correlação positiva
-    if fixture.get("temporal_state") == "TEMPORALLY_UNCERTAIN" or pred.get("T") is None:
-        return "TEMPORALLY_UNCERTAIN"
-
-    # Sessão válida sem atividade/interação comprovada
-    if fixture.get("session_state") == "SESSION_VALID_AT_TIME" and pred.get("S") is True:
-        return "SESSION_PRESENCE_VERIFIED"
-
-    # Processo vivo sem agente/sessão
-    if fixture.get("process_heartbeat") is True and pred.get("S") is not True:
-        return "PROCESS_ALIVE"
-
-    # Sobreposição de infraestrutura
-    if fixture.get("infrastructure_overlap") is True:
-        return "INFRASTRUCTURE_OVERLAP"
-
-    # Coincidência temporal isolada
-    if fixture.get("temporal_state") == "TEMPORALLY_MATCHED" and pred.get("T") is True and pred.get("I") is False:
-        return "TEMPORAL_OVERLAP_ONLY"
-
-    return "NO_EVIDENCE"
+PREDICATE_KEYS = _oracle_mod.PREDICATE_KEYS
+evaluate_copresence = _oracle_mod.evaluate_copresence
 
 
 class TestActionGateL2Copresence(unittest.TestCase):
