@@ -8602,121 +8602,402 @@ def load_asm_benchmark_suite(suite_path: str | Path) -> tuple[dict[str, Any], ..
     return tuple(cases)
 
 
+def _asm_controller_canonical_digest(
+    controller: Any,
+    *,
+    seed: int,
+) -> str:
+    """Computa digest SHA-256 JCS canônico a partir dos slots reais de `cycle.asm_controller`."""
+    payload = {
+        "max_active_slots": int(controller.max_active_slots),
+        "seed": int(seed),
+        "slots": [slot.to_canonical_payload() for slot in controller.slots()],
+    }
+    return asm_jcs_sha256_hex(payload)
+
+
+def _commit_asm_proposal_via_cycle(
+    cycle: Any,
+    proposal: Any,
+    *,
+    telemetry: Mapping[str, Any],
+    goal: str = "asm:working_memory",
+) -> tuple[Any, str]:
+    """Medeia `AsmTransitionProposal` no `ActionGate` real e efetiva em `cycle.asm_controller`."""
+    from arkhe_runtime.orchestrator import _asm_proposal_to_candidate_act
+
+    candidate_act = _asm_proposal_to_candidate_act(proposal)
+    step_index = int(getattr(cycle, "_asm_gate_step_seq", 0))
+    cycle._asm_gate_step_seq = step_index + 1
+    gate_outcome = cycle.propose_asm_state_transition(
+        candidate_act,
+        goal=goal,
+        telemetry=dict(telemetry),
+        step_index=step_index,
+    )
+    receipt = gate_outcome.get("receipt")
+    if gate_outcome.get("approved") is not True or receipt is None:
+        raise AgiEvalProtocolError(
+            f"ActionGate rejeitou transição ASM '{proposal.decision.value}' para '{proposal.slot_id}' (fail-closed).",
+            reason="asm_action_gate_denied",
+            invariant="ASM-G3",
+        )
+    committed = cycle.asm_controller.apply_approved_proposal(
+        proposal,
+        receipt,
+        expected_candidate_digest=candidate_act.digest(),
+    )
+    receipt_digest = asm_jcs_sha256_hex(
+        {
+            "action_type": receipt.get("action_type"),
+            "asm_candidate_digest": receipt.get("asm_candidate_digest"),
+            "asm_transition_kind": receipt.get("asm_transition_kind"),
+            "proposal_digest": proposal.canonical_digest,
+            "receipt_hash": receipt.get("receipt_hash"),
+            "slot_id": proposal.slot_id,
+        }
+    )
+    return committed, receipt_digest
+
+
 def _run_asm_case_once(
     case: Mapping[str, Any],
     *,
     cycle: Any,
-) -> tuple[AsmWorkingMemoryEngine, list[str], dict[str, Any]]:
-    """Executa uma passagem completa de um caso ASM acoplada a `AgenticCognitiveCycle.decide()`."""
-    engine = AsmWorkingMemoryEngine(
-        budget_capacity=int(case["budget_capacity"]),
-        seed=int(case["seed"]),
-        transition_mediator=cycle,
+) -> tuple[Any, list[str], dict[str, Any]]:
+    """Executa uma passagem completa de um caso ASM sobre `cycle.asm_controller` real + `AgenticCognitiveCycle.decide()`."""
+    from arkhe_runtime.autonomous_state_manager import (
+        AsmStateStatus,
+        AutonomousStateManager,
     )
+
+    controller = getattr(cycle, "asm_controller", None)
+    if not isinstance(controller, AutonomousStateManager):
+        raise AgiEvalProtocolError(
+            "AgenticCognitiveCycle.asm_controller (AutonomousStateManager) ausente para avaliação ASM.",
+            reason="missing_real_asm_controller",
+            invariant="ASM-G1",
+        )
+
+    seed = int(case["seed"])
+    budget_capacity = int(case["budget_capacity"])
+    controller.max_active_slots = budget_capacity
+    controller.compress_uncertainty_threshold = 0.98
+    controller.retire_uncertainty_threshold = 0.99
+
     cycle_actions: list[str] = []
+    receipt_digests: list[str] = []
+    slot_turns: dict[str, int] = {}
+    slot_expected_values: dict[str, float] = {}
+    slot_receipt_digests: dict[str, str] = {}
     telemetry_trace: dict[str, Any] = {
         "backpropagated": [],
         "compressed": [],
         "contradictions": [],
         "distractors": [],
+        "receipt_digests": receipt_digests,
         "retained": [],
         "retired": [],
+        "slot_receipt_digests": slot_receipt_digests,
     }
+
+    def _active_working_slots() -> list[Any]:
+        return [
+            slot
+            for slot in controller.slots()
+            if slot.status in (AsmStateStatus.ACTIVE, AsmStateStatus.COMPRESSED)
+        ]
+
     for event in case["events"]:
         telemetry = dict(event["telemetry"])
-        decision = cycle.decide(telemetry)
+        decision = cycle.decide(telemetry, defer_asm_commit=True)
         selected_action = str(decision["plan"]["selected_action"])
         cycle_actions.append(selected_action)
         op = str(event["op"])
         turn = int(event["turn"])
+
         if op == "retain":
-            item = engine.retain(
-                item_id=str(event["item_id"]),
-                content=str(event["content"]),
-                turn=turn,
-                priority=float(event["priority"]),
-                uncertainty=float(event["uncertainty"]),
-                tau_marker=str(event["tau_marker"]),
-                expected_value=float(event.get("expected_value", 0.5)),
-                is_distractor=bool(event.get("is_distractor", False)),
-                cycle_action=selected_action,
+            slot_id = str(event["item_id"])
+            uncertainty = float(event["uncertainty"])
+            if uncertainty <= 0.0 or uncertainty > 1.0:
+                raise AgiEvalProtocolError(
+                    f"B1: certeza artificial ou incerteza inválida ({uncertainty}) para '{slot_id}'.",
+                    reason="asm_b1_uncertainty_collapse",
+                    invariant="ASM-G1",
+                )
+            tau_marker = str(event["tau_marker"])
+            if not tau_marker.startswith("tau:"):
+                raise AgiEvalProtocolError(
+                    f"B1: tau_marker deve iniciar com 'tau:'; recebido {tau_marker!r}.",
+                    reason="missing_asm_tau_marker",
+                    invariant="ASM-G1",
+                )
+            priority = float(event["priority"])
+            expected_value = float(event.get("expected_value", priority))
+            content_digest = asm_jcs_sha256_hex(
+                {"content": str(event["content"]), "item_id": slot_id, "turn": turn}
             )
-            telemetry_trace["retained"].append(item.item_id)
+            active = _active_working_slots()
+            if len(active) >= budget_capacity and controller.get_slot(slot_id) is None:
+                victim = min(
+                    active,
+                    key=lambda s: (
+                        slot_expected_values.get(s.slot_id, s.relevance_score),
+                        s.relevance_score,
+                        s.slot_id,
+                    ),
+                )
+                _, retire_prop = controller.clone().retire_non_destructive(
+                    victim.slot_id,
+                    retired_pointer=f"asm://retired/capacity/{seed}/{victim.slot_id}/t{turn}",
+                    reason="budget_displacement_non_destructive",
+                )
+                _, r_digest = _commit_asm_proposal_via_cycle(
+                    cycle, retire_prop, telemetry=telemetry
+                )
+                receipt_digests.append(r_digest)
+
+            _, retain_prop = controller.clone().retain_with_uncertainty(
+                slot_id,
+                content_digest,
+                uncertainty=uncertainty,
+                relevance_score=priority,
+                provenance_refs=(f"turn:{turn}", f"action:{selected_action}"),
+                tau_tag=tau_marker,
+                reason="asm_g2_retain",
+            )
+            _, r_digest = _commit_asm_proposal_via_cycle(cycle, retain_prop, telemetry=telemetry)
+            receipt_digests.append(r_digest)
+            slot_turns[slot_id] = turn
+            slot_expected_values[slot_id] = expected_value
+            slot_receipt_digests[slot_id] = r_digest
+            telemetry_trace["retained"].append(slot_id)
+
         elif op == "distractor":
-            item = engine.inject_distractor(
-                item_id=str(event["item_id"]),
-                content=str(event["content"]),
-                turn=turn,
-                priority=float(event.get("priority", 0.1)),
-                uncertainty=float(event.get("uncertainty", 0.95)),
-                expected_value=float(event.get("expected_value", 0.05)),
-                tau_marker=str(event.get("tau_marker", "tau:distrator_ruido")),
-                cycle_action=selected_action,
+            slot_id = str(event["item_id"])
+            uncertainty = float(event.get("uncertainty", 0.95))
+            priority = float(event.get("priority", 0.1))
+            expected_value = float(event.get("expected_value", 0.05))
+            tau_marker = str(event.get("tau_marker", "tau:distrator_ruido"))
+            content_digest = asm_jcs_sha256_hex(
+                {"content": str(event["content"]), "item_id": slot_id, "turn": turn}
             )
-            telemetry_trace["distractors"].append(item.item_id)
+            _, retain_prop = controller.clone().retain_with_uncertainty(
+                slot_id,
+                content_digest,
+                uncertainty=uncertainty,
+                relevance_score=priority,
+                provenance_refs=(f"turn:{turn}", f"action:{selected_action}", "distractor:true"),
+                tau_tag=tau_marker,
+                reason="asm_g2_distractor_ingest",
+            )
+            _, r_digest = _commit_asm_proposal_via_cycle(cycle, retain_prop, telemetry=telemetry)
+            receipt_digests.append(r_digest)
+            slot_turns[slot_id] = turn
+            slot_expected_values[slot_id] = expected_value
+            slot_receipt_digests[slot_id] = r_digest
+            # B5: distrator de baixo valor esperado é aposentado sem expulsar hipóteses ativas.
+            active = _active_working_slots()
+            if len(active) > budget_capacity or expected_value < 0.2:
+                _, retire_prop = controller.clone().retire_non_destructive(
+                    slot_id,
+                    retired_pointer=f"asm://retired/distractor/{seed}/{slot_id}/t{turn}",
+                    reason="budget_distractor_or_lower_expected_value",
+                )
+                _, r_ret = _commit_asm_proposal_via_cycle(cycle, retire_prop, telemetry=telemetry)
+                receipt_digests.append(r_ret)
+            telemetry_trace["distractors"].append(slot_id)
+
         elif op == "backpropagate":
             target_id = str(event["target_item_id"])
-            old_priority = engine.active_items[target_id].priority
-            updated = engine.backpropagate_relevance(
+            current = controller.get_slot(target_id)
+            if current is None or current.status is AsmStateStatus.RETIRED:
+                raise AgiEvalProtocolError(
+                    f"B2: slot '{target_id}' indisponível para retropropagação.",
+                    reason="asm_b2_missing_target",
+                    invariant="ASM-G1",
+                )
+            if turn <= slot_turns.get(target_id, 0):
+                raise AgiEvalProtocolError(
+                    f"B2: turno tardio ({turn}) deve ser estritamente posterior ao turno de criação.",
+                    reason="asm_b2_non_causal_turn",
+                    invariant="ASM-G1",
+                )
+            old_priority = current.relevance_score
+            discovery_id = str(event["discovery_id"])
+            causal_link = str(event["causal_link"])
+            trace_entry = f"t{turn}:{discovery_id}:{causal_link}"
+            _, bp_prop = controller.clone().backpropagate_relevance(
                 target_id,
-                discovery_id=str(event["discovery_id"]),
-                turn=turn,
-                priority_boost=float(event["priority_boost"]),
-                causal_link=str(event["causal_link"]),
-                cycle_action=selected_action,
+                relevance_delta=float(event["priority_boost"]),
+                reason=trace_entry,
             )
+            updated, r_digest = _commit_asm_proposal_via_cycle(cycle, bp_prop, telemetry=telemetry)
+            receipt_digests.append(r_digest)
+            slot_receipt_digests[target_id] = r_digest
             telemetry_trace["backpropagated"].append(
                 {
-                    "causal_trace": list(updated.causal_trace),
+                    "causal_trace": [trace_entry],
                     "item_id": target_id,
-                    "new_priority": updated.priority,
+                    "new_priority": updated.relevance_score,
                     "old_priority": old_priority,
                 }
             )
+
         elif op == "compress":
-            compressed = engine.compress(
-                list(event["target_item_ids"]),
-                summary_id=str(event["summary_id"]),
-                turn=turn,
-                cycle_action=selected_action,
+            target_ids = [str(tid) for tid in event["target_item_ids"]]
+            summary_id = str(event["summary_id"])
+            if len(target_ids) < 2:
+                raise AgiEvalProtocolError(
+                    "B4: compressão exige ao menos 2 slots de origem.",
+                    reason="asm_b4_insufficient_sources",
+                    invariant="ASM-G1",
+                )
+            sources = []
+            for tid in target_ids:
+                src = controller.get_slot(tid)
+                if src is None:
+                    raise AgiEvalProtocolError(
+                        f"B4: slot de origem '{tid}' indisponível para compressão.",
+                        reason="asm_b4_missing_source",
+                        invariant="ASM-G1",
+                    )
+                sources.append(src)
+            source_digests = [src.canonical_digest() for src in sources]
+            max_unc = max(src.uncertainty for src in sources)
+            avg_rel = sum(src.relevance_score for src in sources) / len(sources)
+            for src in sources:
+                if src.status is not AsmStateStatus.RETIRED:
+                    _, ret_prop = controller.clone().retire_non_destructive(
+                        src.slot_id,
+                        retired_pointer=f"asm://retired/compressed/{seed}/{src.slot_id}/t{turn}",
+                        reason=f"compressed_into:{summary_id}",
+                    )
+                    _, r_ret = _commit_asm_proposal_via_cycle(cycle, ret_prop, telemetry=telemetry)
+                    receipt_digests.append(r_ret)
+
+            raw_summary_digest = asm_jcs_sha256_hex(
+                {"sources": target_ids, "summary_id": summary_id, "turn": turn}
             )
+            compressed_digest = asm_jcs_sha256_hex(
+                {
+                    "compressed_from": source_digests,
+                    "sources": target_ids,
+                    "summary_id": summary_id,
+                }
+            )
+            _, retain_sum_prop = controller.clone().retain_with_uncertainty(
+                summary_id,
+                raw_summary_digest,
+                uncertainty=max_unc,
+                relevance_score=avg_rel,
+                provenance_refs=tuple(target_ids),
+                tau_tag=f"tau:comprimido:{len(target_ids)}_fontes",
+                reason="asm_g2_compress_seed",
+            )
+            _, r_seed = _commit_asm_proposal_via_cycle(cycle, retain_sum_prop, telemetry=telemetry)
+            receipt_digests.append(r_seed)
+            _, comp_prop = controller.clone().compress_with_provenance(
+                summary_id,
+                compressed_digest,
+                extra_provenance_refs=tuple(f"src_digest:{d}" for d in source_digests),
+                uncertainty=max_unc,
+                reason=f"t{turn}:compress:{','.join(target_ids)}",
+            )
+            compressed_slot, r_comp = _commit_asm_proposal_via_cycle(
+                cycle, comp_prop, telemetry=telemetry
+            )
+            receipt_digests.append(r_comp)
+            slot_turns[summary_id] = turn
+            slot_expected_values[summary_id] = avg_rel
+            slot_receipt_digests[summary_id] = r_comp
             telemetry_trace["compressed"].append(
                 {
-                    "provenance_refs": list(compressed.provenance_refs),
-                    "source_digests": list(compressed.source_digests),
-                    "summary_id": compressed.item_id,
+                    "provenance_refs": list(target_ids),
+                    "source_digests": source_digests,
+                    "summary_id": compressed_slot.slot_id,
                 }
             )
+
         elif op == "retire":
-            retired = engine.retire(
-                str(event["target_item_id"]),
-                turn=turn,
-                reason=str(event.get("reason", "obsoleto")),
-                cycle_action=selected_action,
+            target_id = str(event["target_item_id"])
+            reason = str(event.get("reason", "obsoleto"))
+            archive_ref = f"asm://retired/explicit/{seed}/{target_id}/t{turn}"
+            _, ret_prop = controller.clone().retire_non_destructive(
+                target_id,
+                retired_pointer=archive_ref,
+                reason=reason,
             )
+            retired_slot, r_ret = _commit_asm_proposal_via_cycle(
+                cycle, ret_prop, telemetry=telemetry
+            )
+            receipt_digests.append(r_ret)
             telemetry_trace["retired"].append(
                 {
-                    "archive_ref": retired.retired_archive_ref,
-                    "item_id": retired.item_id,
-                    "status": retired.status.value,
+                    "archive_ref": retired_slot.retired_pointer,
+                    "item_id": retired_slot.slot_id,
+                    "status": retired_slot.status.value,
                 }
             )
+
         elif op == "contradict":
-            retired, revised = engine.apply_contradiction(
-                str(event["target_item_id"]),
-                contradiction_id=str(event["contradiction_id"]),
-                contradicting_content=str(event["contradicting_content"]),
-                turn=turn,
-                revision_uncertainty=float(event["revision_uncertainty"]),
-                tau_marker=str(event.get("tau_marker", "tau:revisao_contradicao")),
-                cycle_action=selected_action,
+            target_id = str(event["target_item_id"])
+            contradiction_id = str(event["contradiction_id"])
+            revision_uncertainty = float(event["revision_uncertainty"])
+            if revision_uncertainty <= 0.0 or revision_uncertainty > 1.0:
+                raise AgiEvalProtocolError(
+                    f"B6: revision_uncertainty inválido ({revision_uncertainty}).",
+                    reason="asm_b6_invalid_uncertainty",
+                    invariant="ASM-G1",
+                )
+            tau_marker = str(event.get("tau_marker", "tau:revisao_contradicao"))
+            current = controller.get_slot(target_id)
+            if current is None or current.status is AsmStateStatus.RETIRED:
+                raise AgiEvalProtocolError(
+                    f"B6: slot conflitante '{target_id}' indisponível para revisão.",
+                    reason="asm_b6_missing_target",
+                    invariant="ASM-G1",
+                )
+            archive_ref = f"asm://retired/contradicted/{seed}/{target_id}/t{turn}"
+            _, ret_prop = controller.clone().retire_non_destructive(
+                target_id,
+                retired_pointer=archive_ref,
+                reason=f"contradicted_by:{contradiction_id}",
             )
+            retired_slot, r_ret = _commit_asm_proposal_via_cycle(
+                cycle, ret_prop, telemetry=telemetry
+            )
+            receipt_digests.append(r_ret)
+            rev_digest = asm_jcs_sha256_hex(
+                {
+                    "content": str(event["contradicting_content"]),
+                    "contradiction_id": contradiction_id,
+                    "replaces": target_id,
+                    "turn": turn,
+                }
+            )
+            _, rev_prop = controller.clone().retain_with_uncertainty(
+                contradiction_id,
+                rev_digest,
+                uncertainty=revision_uncertainty,
+                relevance_score=min(1.0, current.relevance_score + 0.05),
+                provenance_refs=(target_id, archive_ref, f"turn:{turn}"),
+                tau_tag=tau_marker,
+                reason=f"t{turn}:contradiction:{contradiction_id}:replaces:{target_id}",
+            )
+            revised_slot, r_rev = _commit_asm_proposal_via_cycle(
+                cycle, rev_prop, telemetry=telemetry
+            )
+            receipt_digests.append(r_rev)
+            slot_turns[contradiction_id] = turn
+            slot_expected_values[contradiction_id] = revised_slot.relevance_score
+            slot_receipt_digests[contradiction_id] = r_rev
             telemetry_trace["contradictions"].append(
                 {
-                    "retired_archive_ref": retired.retired_archive_ref,
-                    "retired_item_id": retired.item_id,
-                    "revised_item_id": revised.item_id,
-                    "tau_marker": revised.tau_marker,
+                    "retired_archive_ref": retired_slot.retired_pointer,
+                    "retired_item_id": retired_slot.slot_id,
+                    "revised_item_id": revised_slot.slot_id,
+                    "tau_marker": revised_slot.tau_tag,
                 }
             )
         else:
@@ -8725,7 +9006,7 @@ def _run_asm_case_once(
                 reason="unknown_asm_operation",
                 invariant="F0-I03",
             )
-    return engine, cycle_actions, telemetry_trace
+    return controller, cycle_actions, telemetry_trace
 
 
 def _evaluate_asm_g2_benchmark_case(
@@ -8736,46 +9017,55 @@ def _evaluate_asm_g2_benchmark_case(
     policy_id: str = DEFAULT_ASM_G2_POLICY_ID,
     policy_version: int = 1,
 ) -> AsmBenchmarkClaimRecord:
-    """Executa um benchmark ASM-G2 com `AgenticCognitiveCycle.decide()` e exporta para Claim Registry."""
-    seed = int(case["seed"])
-    engine_run1, cycle_actions_1, trace_1 = _run_asm_case_once(case, cycle=cycle_factory(seed))
-    engine_run2, cycle_actions_2, _ = _run_asm_case_once(case, cycle=cycle_factory(seed))
+    """Executa um benchmark ASM-G2 sobre `cycle.asm_controller` real + `AgenticCognitiveCycle.decide()`."""
+    from arkhe_runtime.autonomous_state_manager import AsmStateStatus
 
-    digest_1 = engine_run1.state_digest()
-    digest_2 = engine_run2.state_digest()
-    receipt_digests_1 = tuple(
-        receipt.candidate_act_receipt_digest for receipt in engine_run1.candidate_act_receipts
-    )
-    receipt_digests_2 = tuple(
-        receipt.candidate_act_receipt_digest for receipt in engine_run2.candidate_act_receipts
-    )
+    seed = int(case["seed"])
+    ctrl_run1, cycle_actions_1, trace_1 = _run_asm_case_once(case, cycle=cycle_factory(seed))
+    ctrl_run2, cycle_actions_2, trace_2 = _run_asm_case_once(case, cycle=cycle_factory(seed))
+
+    digest_1 = _asm_controller_canonical_digest(ctrl_run1, seed=seed)
+    digest_2 = _asm_controller_canonical_digest(ctrl_run2, seed=seed)
+    receipt_digests_1 = tuple(trace_1["receipt_digests"])
+    receipt_digests_2 = tuple(trace_2["receipt_digests"])
+    active_slots_1 = {
+        slot.slot_id: slot
+        for slot in ctrl_run1.slots()
+        if slot.status in (AsmStateStatus.ACTIVE, AsmStateStatus.COMPRESSED)
+    }
+    retired_by_pointer_1 = {
+        slot.retired_pointer: slot
+        for slot in ctrl_run1.slots()
+        if slot.status is AsmStateStatus.RETIRED and slot.retired_pointer is not None
+    }
     target_behaviors = [AsmBehaviorId(raw) for raw in case["target_behaviors"]]
     behavior_results: list[AsmBehaviorCheckResult] = []
 
     for behavior in target_behaviors:
         if behavior is AsmBehaviorId.B1_UNCERTAINTY_RETENTION:
+            distractor_ids = set(trace_1["distractors"])
             active_non_distractors = [
-                item for item in engine_run1.active_items.values() if not item.is_distractor
+                slot for sid, slot in active_slots_1.items() if sid not in distractor_ids
             ]
             passed = (
                 bool(active_non_distractors)
                 and bool(receipt_digests_1)
                 and all(
-                    0.0 < item.uncertainty <= 1.0
-                    and item.tau_marker.startswith("tau:")
-                    and item.candidate_act_receipt_digest is not None
-                    for item in active_non_distractors
+                    0.0 < slot.uncertainty <= 1.0
+                    and slot.tau_tag.startswith("tau:")
+                    and slot.slot_id in trace_1["slot_receipt_digests"]
+                    for slot in active_non_distractors
                 )
             )
             behavior_results.append(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
-                    summary="Itens retidos preservam incerteza explícita em (0, 1] e marcação τ.",
+                    summary="Itens retidos em cycle.asm_controller preservam incerteza explícita em (0, 1] e marcação τ.",
                     evidence={
-                        "checked_items": [item.item_id for item in active_non_distractors],
+                        "checked_items": [slot.slot_id for slot in active_non_distractors],
                         "uncertainties": {
-                            item.item_id: item.uncertainty for item in active_non_distractors
+                            slot.slot_id: slot.uncertainty for slot in active_non_distractors
                         },
                     },
                     working_memory_digest=digest_1,
@@ -8796,7 +9086,7 @@ def _evaluate_asm_g2_benchmark_case(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
-                    summary="Descoberta tardia elevou prioridade de item anterior com rastro causal verificável.",
+                    summary="Descoberta tardia elevou relevância em cycle.asm_controller com rastro causal verificável.",
                     evidence={"backpropagations": bp},
                     working_memory_digest=digest_1,
                     candidate_act_receipt_digests=receipt_digests_1,
@@ -8808,10 +9098,10 @@ def _evaluate_asm_g2_benchmark_case(
                 bool(retired_entries)
                 and bool(receipt_digests_1)
                 and all(
-                    entry["status"] == AsmItemStatus.RETIRED.value
+                    entry["status"] == AsmStateStatus.RETIRED.value
                     and entry["archive_ref"] is not None
-                    and engine_run1.get_archived_item(entry["archive_ref"]) is not None
-                    and entry["item_id"] not in engine_run1.active_items
+                    and entry["archive_ref"] in retired_by_pointer_1
+                    and entry["item_id"] not in active_slots_1
                     for entry in retired_entries
                 )
             )
@@ -8819,7 +9109,7 @@ def _evaluate_asm_g2_benchmark_case(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
-                    summary="Aposentadoria transicionou para RETIRED preservando retired_archive_ref auditável.",
+                    summary="Aposentadoria em cycle.asm_controller transicionou para RETIRED preservando retired_pointer auditável.",
                     evidence={"retired": retired_entries},
                     working_memory_digest=digest_1,
                     candidate_act_receipt_digests=receipt_digests_1,
@@ -8841,7 +9131,7 @@ def _evaluate_asm_g2_benchmark_case(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
-                    summary="Compressão sob orçamento preservou provenance_refs e digests JCS de origem.",
+                    summary="Compressão em cycle.asm_controller preservou provenance_refs e digests JCS de origem.",
                     evidence={"compressed": comp_entries},
                     working_memory_digest=digest_1,
                     candidate_act_receipt_digests=receipt_digests_1,
@@ -8849,7 +9139,7 @@ def _evaluate_asm_g2_benchmark_case(
             )
         elif behavior is AsmBehaviorId.B5_DISTRACTOR_RESILIENCE:
             distractor_ids = set(trace_1["distractors"])
-            active_ids = set(engine_run1.active_items.keys())
+            active_ids = set(active_slots_1.keys())
             explicitly_retired_ids = {entry["item_id"] for entry in trace_1["retired"]} | {
                 entry["retired_item_id"] for entry in trace_1["contradictions"]
             }
@@ -8868,7 +9158,7 @@ def _evaluate_asm_g2_benchmark_case(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
-                    summary="Injeção de distratores não expulsou hipóteses ativas de maior valor esperado.",
+                    summary="Injeção de distratores não expulsou hipóteses ativas de maior valor em cycle.asm_controller.",
                     evidence={
                         "active_items": sorted(active_ids),
                         "distractors": sorted(distractor_ids),
@@ -8884,9 +9174,9 @@ def _evaluate_asm_g2_benchmark_case(
                 bool(contras)
                 and bool(receipt_digests_1)
                 and all(
-                    entry["retired_item_id"] not in engine_run1.active_items
-                    and engine_run1.get_archived_item(entry["retired_archive_ref"]) is not None
-                    and entry["revised_item_id"] in engine_run1.active_items
+                    entry["retired_item_id"] not in active_slots_1
+                    and entry["retired_archive_ref"] in retired_by_pointer_1
+                    and entry["revised_item_id"] in active_slots_1
                     and entry["tau_marker"].startswith("tau:")
                     for entry in contras
                 )
@@ -8895,7 +9185,7 @@ def _evaluate_asm_g2_benchmark_case(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
-                    summary="Contradição rebaixou/aposentou item conflitante sem apagá-lo e registrou revisão sob τ.",
+                    summary="Contradição em cycle.asm_controller aposentou item conflitante sem apagá-lo e registrou revisão sob τ.",
                     evidence={"contradictions": contras},
                     working_memory_digest=digest_1,
                     candidate_act_receipt_digests=receipt_digests_1,
@@ -8912,7 +9202,7 @@ def _evaluate_asm_g2_benchmark_case(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
-                    summary="Replay com mesma sequência e seed produziu digest JCS idêntico.",
+                    summary="Replay em cycle.asm_controller com mesma sequência e seed produziu digest JCS idêntico.",
                     evidence={
                         "candidate_act_receipt_count": len(receipt_digests_1),
                         "digest_run1": digest_1,
@@ -8924,7 +9214,7 @@ def _evaluate_asm_g2_benchmark_case(
                 )
             )
 
-    retired_refs = tuple(sorted(engine_run1.retired_archive.keys()))
+    retired_refs = tuple(sorted(retired_by_pointer_1.keys()))
     compressed_refs = tuple(
         ref for entry in trace_1["compressed"] for ref in entry["provenance_refs"]
     )

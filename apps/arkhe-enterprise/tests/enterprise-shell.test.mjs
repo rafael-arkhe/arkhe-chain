@@ -1307,31 +1307,37 @@ test('no generic <div>/<span> with aria-label or aria-labelledby without explici
   );
 });
 
-test('EnterpriseProvider bloqueia reentrância no logout e no retry isFetching', () => {
+test('EnterpriseProvider: logout fail-closed via useLogoutAction e retry travado com isFetching', () => {
   const ctxSrc = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
 
-  // 1. Estado explícito logoutBusy e handler extraído handleLogout com guarda fail-closed
   assert.match(
     ctxSrc,
-    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState\(\s*false\s*\)/,
-    'components/enterprise-context.tsx deve declarar estado booleano explícito logoutBusy',
+    /import\s*\{[^}]*\buseLogoutAction\b[^}]*\}\s*from\s*['"]@arkhe\/ui['"]/,
+    'components/enterprise-context.tsx deve importar useLogoutAction de @arkhe/ui',
+  );
+  assert.doesNotMatch(
+    ctxSrc,
+    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState/,
+    'components/enterprise-context.tsx não deve duplicar estado local logoutBusy',
+  );
+  assert.doesNotMatch(
+    ctxSrc,
+    /\[\s*logoutError\s*,\s*setLogoutError\s*\]\s*=\s*useState/,
+    'components/enterprise-context.tsx não deve duplicar estado local logoutError',
   );
   assert.match(
     ctxSrc,
-    /async function handleLogout\(\)\s*\{[\s\S]*?if\s*\(\s*logoutBusy\s*\)\s*return;[\s\S]*?try\s*\{[\s\S]*?setLogoutBusy\(\s*true\s*\);[\s\S]*?setLogoutError\(\s*''\s*\);[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\);[\s\S]*?clearOnboardingDraft\(\);[\s\S]*?queryClient\.clear\(\);[\s\S]*?\}\s*catch\s*\{[\s\S]*?\}\s*finally\s*\{[\s\S]*?setLogoutBusy\(\s*false\s*\);[\s\S]*?\}/,
-    'handleLogout() em components/enterprise-context.tsx deve retornar cedo se logoutBusy, ativar logoutBusy e limpar logoutError no try, e liberar logoutBusy no finally',
+    /const\s*\{[^}]*\blogoutBusy\b[^}]*\blogoutError\b[^}]*\bhandleLogout\b[^}]*\}\s*=\s*useLogoutAction\(\s*\{[\s\S]*?onLogout:\s*async\s*\(\)\s*=>\s*\{[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\)[\s\S]*?clearOnboardingDraft\(\)[\s\S]*?queryClient\.clear\(\)[\s\S]*?window\.location\.href\s*=/,
+    'components/enterprise-context.tsx deve delegar logout fail-closed para useLogoutAction de @arkhe/ui',
   );
   assert.match(
     ctxSrc,
-    /<button[\s\S]*?type="button"[\s\S]*?aria-label="Sair da conta"[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+handleLogout\(\)\}[\s\S]*?>/,
-    'botão "Sair da conta" em components/enterprise-context.tsx deve usar handleLogout() com disabled={logoutBusy} e aria-busy={logoutBusy}',
+    /<button[\s\S]*?type="button"[\s\S]*?aria-label="Sair da conta"[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy \|\| undefined\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+handleLogout\(\)\}/,
+    'botão Sair da conta em components/enterprise-context.tsx deve expor type="button", disabled={logoutBusy}, aria-busy={logoutBusy || undefined} e chamar handleLogout()',
   );
-
-  // 2. Botão "Tentar novamente" no ramo enterpriseQuery.isError com type="button", disabled={enterpriseQuery.isFetching} e label condicional
   assert.match(
     ctxSrc,
-    /if\s*\(\s*enterpriseQuery\.isError\s*\)[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{enterpriseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*(?:void\s+)?enterpriseQuery\.refetch\(\)\}[\s\S]*?>\s*\{enterpriseQuery\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
-    'botão de retry em components/enterprise-context.tsx deve declarar type="button", disabled={enterpriseQuery.isFetching} e label condicional "Tentando novamente…"',
+    /if\s*\(\s*enterpriseQuery\.isError\s*\)[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{enterpriseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+enterpriseQuery\.refetch\(\)\}[\s\S]*?>\s*\{enterpriseQuery\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
+    'botão Tentar novamente no erro do portal em components/enterprise-context.tsx deve declarar type="button", disabled={enterpriseQuery.isFetching} e label condicional "Tentando novamente…"',
   );
 });
-
