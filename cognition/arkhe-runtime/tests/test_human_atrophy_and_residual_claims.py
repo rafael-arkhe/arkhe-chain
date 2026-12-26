@@ -17,6 +17,8 @@ from pathlib import Path
 
 import jsonschema
 import pytest
+import referencing
+import referencing.jsonschema
 from arkhe_runtime.agi_eval_protocol import IsolatedHumanParityEvaluator
 from arkhe_runtime.human_parity_runner import (
     MIN_ATROPHY_COHORT_SIZE,
@@ -219,42 +221,114 @@ def test_pol_g3_digest_is_deterministic_under_nfc_and_matches_schema() -> None:
             "$ref": "#/$defs/residual_claims_registry",
         }
     )
-    residual_validator.validate(
-        {
-            "model": [
-                {
-                    "holder_id": "arkhe-foundation",
-                    "jurisdiction": "BR",
-                    "legal_basis": "estatuto-social-art-4",
-                    "control_share_bps": 6000,
-                },
-                {
-                    "holder_id": "public-research-trust",
-                    "jurisdiction": "EU",
-                    "legal_basis": "public-mandate-2026",
-                    "control_share_bps": 4000,
-                },
-            ],
-            "compute": [
-                {
-                    "holder_id": "sovereign-compute-coop",
-                    "jurisdiction": "BR",
-                    "legal_basis": "contrato-infra-2026",
-                    "control_share_bps": 10000,
-                }
-            ],
-            "data": [
-                {
-                    "holder_id": "data-stewards-guild",
-                    "jurisdiction": "BR",
-                    "legal_basis": "lgpd-fiduciario-v1",
-                    "control_share_bps": 10000,
-                }
-            ],
-            "total_control_share_bps": 10000,
-            "audit_digest": "a" * 64,
-        }
+    residual_claims_payload = {
+        "model": [
+            {
+                "holder_id": "arkhe-foundation",
+                "jurisdiction": "BR",
+                "legal_basis": "estatuto-social-art-4",
+                "control_share_bps": 6000,
+            },
+            {
+                "holder_id": "public-research-trust",
+                "jurisdiction": "EU",
+                "legal_basis": "public-mandate-2026",
+                "control_share_bps": 4000,
+            },
+        ],
+        "compute": [
+            {
+                "holder_id": "sovereign-compute-coop",
+                "jurisdiction": "BR",
+                "legal_basis": "contrato-infra-2026",
+                "control_share_bps": 10000,
+            }
+        ],
+        "data": [
+            {
+                "holder_id": "data-stewards-guild",
+                "jurisdiction": "BR",
+                "legal_basis": "lgpd-fiduciario-v1",
+                "control_share_bps": 10000,
+            }
+        ],
+        "total_control_share_bps": 10000,
+        "audit_digest": "a" * 64,
+    }
+    residual_validator.validate(residual_claims_payload)
+
+    # Valida o bundle raiz completo POL-G3 resolvendo $ref externos (trusted-base-manifest e signature-envelope).
+    schema_dir = POL_G3_SCHEMA_PATH.parent
+    tcb_schema = json.loads(
+        (schema_dir / "trusted-base-manifest.v1.schema.json").read_text(encoding="utf-8")
     )
+    sig_schema = json.loads(
+        (schema_dir / "signature-envelope.v1.schema.json").read_text(encoding="utf-8")
+    )
+    registry = referencing.Registry().with_resources(
+        [
+            (
+                doc["$id"],
+                referencing.Resource.from_contents(
+                    doc, default_specification=referencing.jsonschema.DRAFT202012
+                ),
+            )
+            for doc in (schema_doc, tcb_schema, sig_schema)
+        ]
+    )
+    root_validator = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+    full_pol_g3_bundle = {
+        "schema": "arkhe-evidence-political-economy-pol-g3/v1",
+        "authority": False,
+        "gate": POL_G3_GATE_ID,
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": "a" * 40,
+        "ci_run_id": "99887773",
+        "synthetic": False,
+        "human_skill_atrophy": assessment_nfc.to_evidence_dict(),
+        "residual_claims": residual_claims_payload,
+        "executed_at_utc": "2026-12-24T12:00:00Z",
+        "trusted_base_manifest": {
+            "schema": "arkhe-trusted-base-manifest/v1",
+            "gate_id": POL_G3_GATE_ID,
+            "source_hash": "b" * 64,
+            "binary_hash": "c" * 64,
+            "proof_hash": "d" * 64,
+            "compiler_version": "python-3.12.3",
+            "trusted_keys": [
+                {
+                    "key_id": "acme-kms-key-01",
+                    "algorithm": "ed25519",
+                    "public_key_sha256": "e" * 64,
+                }
+            ],
+            "tau_classification": "DERIVADO",
+        },
+        "signature": {
+            "schema": "arkhe-evidence-signature/v1",
+            "signature_scheme": "ed25519-detached-v1",
+            "payload_sha256": "f" * 64,
+            "signer_identity": "auditor@independent-lab.org",
+            "signed_at_utc": "2026-12-24T12:05:00Z",
+            "git_commit": "a" * 40,
+            "workload_id": "1" * 64,
+            "trusted_base_manifest_sha256": "2" * 64,
+            "public_key_id": "acme-kms-key-01",
+            "signature_hex": "3" * 128,
+        },
+    }
+    root_validator.validate(full_pol_g3_bundle)
+
+    # Rejeita gate_id desconhecido no trusted_base_manifest ao validar o bundle raiz completo.
+    invalid_tcb_bundle = {
+        **full_pol_g3_bundle,
+        "trusted_base_manifest": {
+            **full_pol_g3_bundle["trusted_base_manifest"],
+            "gate_id": "POL-G99-INVALID",
+        },
+    }
+    with pytest.raises(jsonschema.ValidationError):
+        root_validator.validate(invalid_tcb_bundle)
 
     # Rejeita residual_claims com ativo obrigatório (`data`) ausente no schema.
     with pytest.raises(jsonschema.ValidationError):

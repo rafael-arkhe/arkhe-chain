@@ -1261,6 +1261,8 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -3155,6 +3157,8 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -4091,6 +4095,8 @@ def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
 
@@ -5014,6 +5020,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         negative_boundary_digest=canonical_passed.negative_boundary_digest,
         generalization_hypothesis_digest=_hex64("a"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
 
@@ -8820,6 +8828,103 @@ def test_arch_g1_digest_rejects_mutated_scratchpad_or_external_capabilities() ->
     )
     assert promo_ok.expressivity_class == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
     assert promo_ok.global_agi_validated is False
+
+
+def test_pretraining_promotion_gate_rejects_missing_data_g1_g3_digests_without_expected_args() -> (
+    None
+):
+    """Teste consumidor negativo: PretrainingPromotionGate bloqueia DATA-G1..G3 ausentes mesmo sem expected_*."""
+    from dataclasses import replace
+
+    from arkhe_runtime.independent_assurance import (
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+    )
+
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("1"),
+        isoflop_forecast_id="isoflop-fc-data-g-unconditional-001",
+        f2_independent_eval_digest=_hex64("2"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("3"),
+        shard_report_digest=_hex64("4"),
+        mup_evidence_digest=_hex64("5"),
+        tokenizer_digest=_hex64("6"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("8"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    # 1. Ambos os digests DATA-G1..G3 ausentes sem expected_* -> bloqueado fail-closed
+    bundle_missing_both = replace(
+        valid_bundle,
+        training_data_provenance_digest=None,
+        versioned_data_card_digest=None,
+    )
+    dec_missing_both = gate.evaluate(
+        bundle_missing_both,
+        expected_weights_sha256=weights_sha256,
+        now=NOW,
+    )
+    assert dec_missing_both.eligible is False
+    assert dec_missing_both.status is AssuranceGateStatus.FAILED
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_missing_both.reasons
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_missing_both.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_missing_both:
+        gate.assert_eligible(
+            bundle_missing_both,
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in exc_missing_both.value.reasons
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in exc_missing_both.value.reasons
+
+    # 2. Apenas training_data_provenance_digest ausente ou zerado -> bloqueado fail-closed
+    for bad_prov in (None, "0" * 64):
+        dec_no_prov = gate.evaluate(
+            replace(valid_bundle, training_data_provenance_digest=bad_prov),
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_no_prov.eligible is False
+        assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_no_prov.reasons
+        assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION not in dec_no_prov.reasons
+
+    # 3. Apenas versioned_data_card_digest ausente ou zerado -> bloqueado fail-closed
+    for bad_card in (None, "0" * 64):
+        dec_no_card = gate.evaluate(
+            replace(valid_bundle, versioned_data_card_digest=bad_card),
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_no_card.eligible is False
+        assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_no_card.reasons
+        assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION not in dec_no_card.reasons
+
+    # 4. Controle positivo: digests DATA-G1..G3 presentes -> elegível mesmo sem expected_*
+    dec_ok = gate.assert_eligible(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.global_agi_validated is False
 
 
 def test_verify_patchwork_level4_accepts_receipts_manifest_and_aaca_bundles(tmp_path) -> None:

@@ -109,6 +109,13 @@ class AgencyThreshold(str, Enum):
     GATED_EXECUTION = "GATED_EXECUTION"
 
 
+def is_executable_threshold(threshold: AgencyThreshold) -> bool:
+    """Indica se o `AgencyThreshold` representa efeito executável (não consultivo)."""
+    if not isinstance(threshold, AgencyThreshold):
+        threshold = AgencyThreshold(str(threshold).strip())
+    return threshold not in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY)
+
+
 ALLOWED_AGENCY_THRESHOLDS: frozenset[str] = frozenset(
     {
         AgencyThreshold.ADVISORY_ONLY.value,
@@ -181,7 +188,7 @@ class AllowedInterface(str, Enum):
 
     def permits(self, threshold: AgencyThreshold) -> bool:
         """Indica se esta interface autoriza o limiar de agência solicitado."""
-        if threshold in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY):
+        if not is_executable_threshold(threshold):
             return True
         return self == AllowedInterface.EXECUTABLE_WITH_TEE
 
