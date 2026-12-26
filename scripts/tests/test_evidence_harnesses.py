@@ -21,11 +21,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "ops" / "multicloud" / "scripts"))
 
 import export_ledger_bundle as exporter  # noqa: E402
+import strict_io  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
@@ -416,6 +419,232 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 out_bundle, trusted_pubkeys={"acme-ops-kms-01": pubkey_hex}
             )
             self.assertTrue(res["ok"], msg=res["errors"])
+
+    def test_onprem_rehearsal_harness_rejects_duplicate_keys_and_non_finite_json(self) -> None:
+        """Contrato AACA/F0.1: rejeita chaves duplicadas (literais/NFC) e NaN/Infinity em todas as fronteiras JSON."""
+        harness = _load_module(
+            "_test_onprem_harness_strict", ROOT / "packaging/core/deploy/run_onprem_rehearsals.py"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_ci_pg = {
+                "passed": True,
+                "zero_skips": True,
+                "ci_run_id": "12345678",
+                "executed_at_utc": "2026-12-13T08:00:00Z",
+            }
+            valid_kms = {
+                "passed": True,
+                "receipt_overall": "PASS",
+                "zero_private_seeds": True,
+                "trust_root_purpose": "acme-prod-kms-v1",
+                "executed_at_utc": "2026-12-13T08:15:00Z",
+            }
+            valid_rot = {
+                "passed": True,
+                "postgres_password_rotated": True,
+                "caller_token_rotated": True,
+                "health_verified": True,
+                "executed_at_utc": "2026-12-13T08:30:00Z",
+            }
+            valid_prom = {
+                "passed": True,
+                "rules_loaded": True,
+                "test_alert_fired": True,
+                "executed_at_utc": "2026-12-13T08:45:00Z",
+            }
+            valid_pg = {
+                "schema": "arkhe-pg-restore-rehearsal/v1",
+                "executed_at_utc": "20261213T090000Z",
+                "project": "acme-prod",
+                "dump_bytes": 4096,
+                "source_rows": 512,
+                "restored_rows": 512,
+                "duration_seconds": 85,
+                "ok": True,
+            }
+            valid_rec = {"ok": True, "exit_code": 0, "executed_at_utc": "2026-12-13T09:15:00Z"}
+            valid_sig = {
+                "schema": ev.SIGNATURE_SCHEMA,
+                "signature_scheme": "ed25519-detached-v1",
+                "signer_identity": "ops-lead@acme.org",
+                "signed_at_utc": "2026-12-13T09:20:00Z",
+                "git_commit": COMMIT_SHA,
+                "workload_id": VALID_WORKLOAD_ID,
+                "trusted_base_manifest_sha256": VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                "public_key_id": "acme-ops-kms-01",
+                "signature_hex": "cd" * 64,
+            }
+
+            def _write_base_files() -> dict[str, Path]:
+                files = {
+                    "ci_pg": root / "ci_pg.json",
+                    "kms": root / "kms.json",
+                    "rot": root / "rot.json",
+                    "prom": root / "prom.json",
+                    "pg": root / "pg_restore.json",
+                    "rec": root / "reconcile.json",
+                    "sig": root / "sig.json",
+                }
+                files["ci_pg"].write_text(json.dumps(valid_ci_pg), encoding="utf-8")
+                files["kms"].write_text(json.dumps(valid_kms), encoding="utf-8")
+                files["rot"].write_text(json.dumps(valid_rot), encoding="utf-8")
+                files["prom"].write_text(json.dumps(valid_prom), encoding="utf-8")
+                files["pg"].write_text(json.dumps(valid_pg), encoding="utf-8")
+                files["rec"].write_text(json.dumps(valid_rec), encoding="utf-8")
+                files["sig"].write_text(json.dumps(valid_sig), encoding="utf-8")
+                return files
+
+            def _base_argv(
+                files: dict[str, Path],
+                out_path: Path,
+                *,
+                use_reconcile_cmd: list[str] | None = None,
+            ) -> list[str]:
+                argv = [
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--host-id",
+                    "acme-prod-host-01",
+                    "--operator",
+                    "ops-lead@acme.org",
+                    "--ci-postgres-json",
+                    str(files["ci_pg"]),
+                    "--kms-custody-json",
+                    str(files["kms"]),
+                    "--secret-rotation-json",
+                    str(files["rot"]),
+                    "--prometheus-alert-json",
+                    str(files["prom"]),
+                    "--pg-restore-json",
+                    str(files["pg"]),
+                    "--signature-json",
+                    str(files["sig"]),
+                    "--out",
+                    str(out_path),
+                ]
+                if use_reconcile_cmd is not None:
+                    argv.extend(["--run-reconcile-cmd", *use_reconcile_cmd])
+                else:
+                    argv.extend(["--reconcile-json", str(files["rec"])])
+                return argv
+
+            # 1. Evidência (_load_json_evidence): chave duplicada literal ("passed": false seguido de "passed": true)
+            files = _write_base_files()
+            files["ci_pg"].write_text(
+                '{"passed": false, "passed": true, "zero_skips": true, "ci_run_id": "12345678", '
+                '"executed_at_utc": "2026-12-13T08:00:00Z"}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_dup:
+                harness.main(_base_argv(files, root / "out-dup.json"))
+            self.assertIsInstance(ctx_dup.exception.__cause__, strict_io.StrictDuplicateKeyError)
+
+            # 2. Evidência (_load_json_evidence): chave duplicada equivalente em Unicode NFC
+            files = _write_base_files()
+            files["ci_pg"].write_text(
+                '{"passed": true, "zero_skips": true, "caf\\u00e9": 1, "cafe\\u0301": 2, '
+                '"executed_at_utc": "2026-12-13T08:00:00Z"}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_nfc:
+                harness.main(_base_argv(files, root / "out-nfc.json"))
+            self.assertIsInstance(ctx_nfc.exception.__cause__, strict_io.StrictDuplicateKeyError)
+
+            # 3. Evidência (_load_json_evidence): constantes não finitas (NaN / Infinity / -Infinity)
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                files = _write_base_files()
+                files["ci_pg"].write_text(
+                    '{"passed": true, "zero_skips": true, "latency_ms": '
+                    + constant
+                    + ', "executed_at_utc": "2026-12-13T08:00:00Z"}',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError) as ctx_nf:
+                    harness.main(_base_argv(files, root / f"out-nf-{constant}.json"))
+                self.assertIsInstance(
+                    ctx_nf.exception.__cause__, strict_io.StrictNonFiniteNumberError
+                )
+
+            # 4. Saída de comando (_run_command_capture_json): chave duplicada literal, NFC e NaN/Infinity
+            cmd_cases = [
+                (
+                    '{"ok": false, "ok": true, "exit_code": 0, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    '{"ok": true, "exit_code": 0, "caf\\u00e9": 1, "cafe\\u0301": 2, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    '{"ok": true, "exit_code": 0, "drift": NaN, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+                (
+                    '{"ok": true, "exit_code": 0, "drift": Infinity, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+            ]
+            for idx, (payload_json, expected_cause) in enumerate(cmd_cases):
+                files = _write_base_files()
+                emit_script = root / f"emit_reconcile_{idx}.py"
+                emit_script.write_text(f"print({payload_json!r})\n", encoding="utf-8")
+                cmd = [sys.executable, str(emit_script)]
+                with self.assertRaises(ValueError) as ctx_cmd:
+                    harness.main(
+                        _base_argv(files, root / f"out-cmd-{idx}.json", use_reconcile_cmd=cmd)
+                    )
+                self.assertIsInstance(ctx_cmd.exception.__cause__, expected_cause)
+
+            # 5. Leitura de --signature-json: chave duplicada literal, NFC e NaN/Infinity
+            sig_cases = [
+                (
+                    json.dumps(valid_sig).replace(
+                        '"public_key_id": "acme-ops-kms-01"',
+                        '"public_key_id": "spoofed-key", "public_key_id": "acme-ops-kms-01"',
+                        1,
+                    ),
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    json.dumps(valid_sig)[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    json.dumps(valid_sig)[:-1] + ', "score": NaN}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+                (
+                    json.dumps(valid_sig)[:-1] + ', "score": Infinity}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+            ]
+            for idx, (sig_raw, expected_cause) in enumerate(sig_cases):
+                files = _write_base_files()
+                files["sig"].write_text(sig_raw, encoding="utf-8")
+                with self.assertRaises(ValueError) as ctx_sig:
+                    harness.main(_base_argv(files, root / f"out-sig-{idx}.json"))
+                self.assertIsInstance(ctx_sig.exception.__cause__, expected_cause)
+
+            # 6. Serialização canônica (compute_canonical_payload_sha256): rejeita NaN/Infinity (allow_nan=False)
+            for non_finite in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError):
+                    harness.compute_canonical_payload_sha256(
+                        {"schema": harness.SCHEMA_ONPREM, "metric": non_finite}
+                    )
+
+            # 7. Serialização final em main(): rejeita NaN no bundle (allow_nan=False em json.dumps)
+            files = _write_base_files()
+            nan_sig_bundle = {
+                "schema": harness.SCHEMA_ONPREM,
+                "authority": False,
+                "signature": {"score": float("nan")},
+            }
+            with mock.patch.object(
+                harness, "build_onprem_rehearsals_bundle", return_value=nan_sig_bundle
+            ):
+                with self.assertRaises(ValueError):
+                    harness.main(_base_argv(files, root / "out-nan-dump.json"))
 
     def test_export_ledger_bundle_for_salesforce_windows_and_podman(self) -> None:
         with tempfile.TemporaryDirectory() as td:
