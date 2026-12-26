@@ -364,7 +364,13 @@ def _thaw_value(
 
 
 def _canonical_json_bytes(value: Any, *, max_depth: int = MAX_STATE_DEPTH) -> bytes:
-    """Serializes value to canonical UTF-8 JSON (strictly rejecting NaN/Inf, cycles, and deep nesting)."""
+    """Serializa valor segundo o contrato F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`).
+
+    Rejeita fail-closed `NaN`/`Inf`, UTF-8 inválido, colisões de chave após
+    normalização NFC, tipos não suportados, referências cíclicas e aninhamento
+    acima de `max_depth`, normalizando `-0.0 -> 0` e ordenando chaves por
+    unidades de código `UTF-16-BE`.
+    """
     return json.dumps(
         _thaw_value(value, max_depth=max_depth),
         sort_keys=True,
@@ -431,7 +437,7 @@ def _diagnostic_canonicalize(
 
 
 def _compute_diagnostic_live_digest(layer_states: Mapping[str, Any]) -> str:
-    """Computes a diagnostic canonical digest over live layer states containing NaN/Inf/cycles."""
+    """Computa digest diagnóstico canônico F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`) sobre estados vivos com NaN/Inf/ciclos."""
     payload = json.dumps(
         _diagnostic_canonicalize(layer_states),
         sort_keys=True,
