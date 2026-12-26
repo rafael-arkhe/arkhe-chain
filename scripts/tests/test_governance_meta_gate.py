@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
@@ -77,6 +79,20 @@ class StaticUndefinedNamesTests(unittest.TestCase):
             bad.write_text("def f():\n    return MISSING_SYMBOL_XYZ\n", encoding="utf-8")
             findings = cpun.check_file_undefined_names(bad)
             self.assertEqual(findings, [(2, "MISSING_SYMBOL_XYZ")])
+
+    def test_rejects_utf8_bom_in_governance_python_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            bom_script = td_path / "bom_script.py"
+            bom_script.write_bytes(b"\xef\xbb\xbfx = 1\n")
+            with self.assertRaises(SyntaxError) as ctx:
+                cpun.check_file_undefined_names(bom_script)
+            self.assertIn("U+FEFF", str(ctx.exception))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                exit_code = cpun.main(["--root", str(td_path), "bom_script.py"])
+            self.assertEqual(exit_code, 1)
+            self.assertIn("U+FEFF", stderr.getvalue())
 
 
 class FormalVerificationHardeningTests(unittest.TestCase):
