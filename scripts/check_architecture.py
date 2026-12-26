@@ -41,9 +41,100 @@ KNOWN_WAIVER_RULES = frozenset(
 CONNECTOR_BLUEPRINTS_CONTRACT = "ConnectorBlueprintContractV1"
 CONNECTOR_BLUEPRINTS_SCHEMA_VERSION = 1
 CONNECTOR_BLUEPRINTS_REL_PATH = "docs/architecture/connectors-blueprints.json"
+CONNECTOR_BLUEPRINTS_ROOT_ALLOWED_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "required_connectors",
+        "schema",
+        "connectors",
+    }
+)
+CONNECTOR_BLUEPRINTS_SCHEMA_ALLOWED_KEYS = frozenset(
+    {
+        "required_connector_fields",
+        "required_sla_fields",
+    }
+)
+CONNECTOR_BLUEPRINT_ENTRY_ALLOWED_KEYS = frozenset(
+    {
+        "diagram_ref",
+        "sla",
+        "multi_endpoint_failover",
+        "fail_closed_modes",
+        "integration_test_refs",
+    }
+)
+CONNECTOR_BLUEPRINT_FAILOVER_ALLOWED_KEYS = frozenset(
+    {
+        "supported",
+        "status",
+        "config_field",
+    }
+)
 SLO_BUDGETS_CONTRACT = "SloBudgetsContractV1"
 SLO_BUDGETS_SCHEMA_VERSION = 1
 SLO_BUDGETS_REL_PATH = "scripts/load/slo-budgets.json"
+SLO_BUDGETS_ROOT_ALLOWED_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "source_blueprints",
+        "connectors",
+        "services",
+        "profiles",
+    }
+)
+SLO_BUDGET_CONNECTOR_ALLOWED_KEYS = frozenset(
+    {
+        "p95_ms",
+        "p99_ms",
+        "timeout_ms",
+        "max_error_rate",
+    }
+)
+SLO_BUDGET_SERVICE_ALLOWED_KEYS = frozenset(
+    {
+        "blueprint_ref",
+        "default_base_url",
+        "p95_ms",
+        "p99_ms",
+        "timeout_ms",
+        "max_error_rate",
+        "routes",
+    }
+)
+SLO_BUDGET_ROUTE_ALLOWED_KEYS = frozenset(
+    {
+        "name",
+        "method",
+        "path",
+        "expected_status",
+        "requires_auth",
+        "auth_mode",
+        "origin_header",
+        "requires_signed_body",
+        "body_env",
+        "headers",
+        "body",
+        "body_schema_example",
+    }
+)
+SLO_BUDGET_PROFILE_ALLOWED_KEYS = frozenset(
+    {
+        "vus",
+        "duration",
+        "stages",
+        "sleep_s",
+        "fail_on_missing_auth",
+    }
+)
+SLO_BUDGET_PROFILE_STAGE_ALLOWED_KEYS = frozenset(
+    {
+        "duration",
+        "target",
+    }
+)
 SLO_K6_SCRIPT_REL_PATH = "scripts/load/http-slo.k6.js"
 REQUIRED_SLO_SERVICES = (
     "arkhe-ask",
@@ -65,6 +156,7 @@ REQUIRED_CONNECTOR_SLA_FIELDS = (
     "rto_seconds",
     "max_retries",
 )
+CONNECTOR_BLUEPRINT_SLA_ALLOWED_KEYS = frozenset(REQUIRED_CONNECTOR_SLA_FIELDS)
 CONNECTOR_MAX_TIMEOUT_MS = {
     "agievm": 5000,
     "juno": 10000,
