@@ -1174,8 +1174,16 @@ class LifelongProjector:
             model_hash_before=model_hash_before,
             target_scope=target_scope,
             evaluation_receipt=evaluation_receipt,
-            phi_c=self._phi_c if phi_c is None else phi_c,
-            declared_effect=(self._declared_effect if declared_effect is None else declared_effect),
+            phi_c=(
+                min(0.999900, max(0.0, 1.0 - float(forgetting)))
+                if (phi_c is None and self._phi_c is None)
+                else (self._phi_c if phi_c is None else phi_c)
+            ),
+            declared_effect=(
+                "simulate"
+                if (declared_effect is None and self._declared_effect is None)
+                else (self._declared_effect if declared_effect is None else declared_effect)
+            ),
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None

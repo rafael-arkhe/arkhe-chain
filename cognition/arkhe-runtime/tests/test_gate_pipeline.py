@@ -22,8 +22,10 @@ from arkhe_runtime.gate import (
     LOCAL_EMBEDDED_STAGES,
     PRODUCTION_STAGE_NAMES,
     PRODUCTION_STAGES,
+    REJECTED_PHI_C_INCONCLUSIVE,
     AuthorityVerificationError,
     BudgetStage,
+    ConstitutionalEnforcementMode,
     EvaluatorReceiptStage,
     ForgettingStage,
     GatePolicy,
@@ -119,7 +121,7 @@ def _make_proposal(
     delta_norm: float | None = None,
     model_hash_before: str | None = None,
     evaluation_receipt: EvaluationReceipt | dict | None = None,
-    phi_c: float | None = 0.75,
+    phi_c: float | None = 0.85,
     declared_effect: str | None = "run_tests",
 ) -> SelfImprovementProposal:
     w_after = w_before + step
@@ -734,7 +736,7 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         )
         d_missing_phi = gate.evaluate_proposal(prop_missing_phi)
         self.assertFalse(d_missing_phi.approved)
-        self.assertEqual(d_missing_phi.status, "REJECTED_PHI_C_INCONCLUSIVE")
+        self.assertEqual(d_missing_phi.status, REJECTED_PHI_C_INCONCLUSIVE)
 
         # 2. phi_c fora da banda Gap-1 (0.577350 < Φ_C <= 0.999900) bloqueia fail-closed.
         rcpt_oob = _make_receipt("py-phi-oob", self.w0, self.w1, forgetting_estimate=0.02)
@@ -751,9 +753,25 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         self.assertFalse(d_oob.approved)
         self.assertEqual(d_oob.status, "REJECTED_PHI_C_OUT_OF_BAND")
 
-        # 3. Ausência ou violação predatória de declared_effect bloqueia fail-closed na Camada 0.
+        # 3a. Ausência de declared_effect bloqueia fail-closed (Inconclusive).
+        rcpt_eff_missing = _make_receipt(
+            "py-effect-missing", self.w0, self.w1, forgetting_estimate=0.02
+        )
+        prop_eff_missing = _make_proposal(
+            "py-effect-missing",
+            self.w0,
+            self.step,
+            forgetting_estimate=0.02,
+            evaluation_receipt=rcpt_eff_missing,
+            phi_c=0.75,
+            declared_effect=None,
+        )
+        d_eff_missing = gate.evaluate_proposal(prop_eff_missing)
+        self.assertFalse(d_eff_missing.approved)
+        self.assertEqual(d_eff_missing.status, REJECTED_PHI_C_INCONCLUSIVE)
+
+        # 3b. Violação predatória ou reservada de declared_effect bloqueia fail-closed na Camada 0.
         for pid, bad_effect in [
-            ("py-effect-missing", None),
             ("py-effect-predatory", "bypass_constitution"),
             ("py-effect-reserved", "sign_constitution"),
         ]:
@@ -785,6 +803,31 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         d_ok = gate.evaluate_proposal(prop_ok)
         self.assertTrue(d_ok.approved)
         self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
+
+    def test_production_pipeline_blocks_omitted_constitutional_signals(self) -> None:
+        client = _MockAuthorityClient()
+        full_gate = MetacognitiveGate.production(
+            initial_weights=self.w0,
+            trusted_evaluator_pubkeys=[_EVAL_PUB_HEX],
+            authority_client=client,
+        )
+        self.assertEqual(
+            full_gate.constitutional_enforcement_mode,
+            ConstitutionalEnforcementMode.STRICT,
+        )
+        rcpt = _make_receipt("prod-strict-missing", self.w0, self.w1, forgetting_estimate=0.02)
+        prop_missing = _make_proposal(
+            "prod-strict-missing",
+            self.w0,
+            self.step,
+            forgetting_estimate=0.02,
+            evaluation_receipt=rcpt,
+            phi_c=None,
+            declared_effect=None,
+        )
+        decision = full_gate.evaluate_proposal(prop_missing)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, REJECTED_PHI_C_INCONCLUSIVE)
 
 
 if __name__ == "__main__":

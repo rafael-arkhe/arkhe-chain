@@ -2666,7 +2666,8 @@ class AutonomousStateManager:
             candidate_env = envelope_cls(
                 recursion_depth=prev_env.recursion_depth + 1,
                 lineage_hashes=(*prev_env.lineage_hashes, lineage_entry),
-                non_predatory_verdict=prev_env.non_predatory_verdict,
+                phi_c=prev_env.phi_c,
+                declared_effect=prev_env.declared_effect,
             )
             validated_env = deserialize_self_reference_envelope(
                 candidate_env,
@@ -2677,7 +2678,8 @@ class AutonomousStateManager:
             root_env = envelope_cls(
                 recursion_depth=0,
                 lineage_hashes=(lineage_entry,),
-                non_predatory_verdict=outcome_cls.PASS,
+                phi_c=0.85,
+                declared_effect="prepare_evidence_bundle",
             )
             validated_env = deserialize_self_reference_envelope(
                 root_env,

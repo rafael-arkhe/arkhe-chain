@@ -23,17 +23,24 @@ export OCIOSO_API_KEY="oc_..."
 # 1. Listar GPUs verificadas (ex.: >= 12 GB VRAM)
 python3 ops/gpu/ocioso_runner.py gpus --min-vram-gb 12
 
-# 2. Orçar sem cobrar
+# 2. Orçar sem cobrar (modo gpu com modelo e vram_gb)
 python3 ops/gpu/ocioso_runner.py quote \
+  --modo gpu \
+  --modelo "RTX 3090" \
+  --vram-gb 24 \
   --comando "nvidia-smi" \
   --limite-min 5 \
   --output-dir ./output/ocioso-quote
 
-# 3. Enviar apenas após revisar o preço (exige --confirm-price e teto em centavos)
+# 3. Enviar apenas após revisar o preço (separa teto de computação da reserva reembolsável de dados)
 python3 ops/gpu/ocioso_runner.py submit \
+  --modo gpu \
+  --modelo "RTX 3090" \
+  --vram-gb 24 \
   --comando "nvidia-smi" \
   --limite-min 5 \
-  --max-total-cent 200 \
+  --max-tempo-cent 10 \
+  --max-total-cent 100 \
   --confirm-price \
   --poll \
   --output-dir ./output/ocioso-run-01

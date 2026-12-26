@@ -334,6 +334,19 @@ fn admitted_fixture(
         review_policy_digest: pol.policy_digest,
     };
 
+    let has_phi_c = extra_context.iter().any(|entry| {
+        matches!(
+            entry.kind,
+            ContextKind::Named(ref name) if name.starts_with(PHI_C_SIGNAL_PREFIX)
+        )
+    });
+    let has_declared_effect = extra_context.iter().any(|entry| {
+        matches!(
+            entry.kind,
+            ContextKind::Named(ref name) if name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+        )
+    });
+
     let mut context = vec![
         ContextEntry {
             kind: ContextKind::SourceReport,
@@ -344,6 +357,20 @@ fn admitted_fixture(
             hash: worker_hash,
         },
     ];
+    if !has_phi_c {
+        context.push(ContextEntry {
+            kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.85")),
+            hash: Digest32::blake3(b"TEST:CONST:PHIC", b"0.85"),
+        });
+    }
+    if !has_declared_effect {
+        context.push(ContextEntry {
+            kind: ContextKind::Named(format!(
+                "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+            )),
+            hash: Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
+        });
+    }
     context.extend(extra_context);
 
     let base_intent = WorkIntent {
@@ -1576,7 +1603,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
     assert_eq!(GAP1_LOWER, 0.577350);
     assert_eq!(GAP1_UPPER, 0.999900);
 
-    let gov_verifier = GovernanceGateVerifier;
+    let gov_verifier = GovernanceGateVerifier::strict();
     assert_eq!(
         gov_verifier.evaluate_phi_c(Some(0.577350)),
         PhiCBoundaryVerdict::Fail
@@ -1722,9 +1749,115 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
             .await;
         assert!(
-            matches!(decision, AuthorizationDecision::Allow { .. }),
-            "transição nominal dentro da banda Gap-1 e CONSTITUTION-v1.json deve ser autorizada, obtido: {decision:?}"
+        matches!(decision, AuthorizationDecision::Allow { .. }),
+        "transição nominal dentro da banda Gap-1 e CONSTITUTION-v1.json deve ser autorizada, obtido: {decision:?}"
+    );
+    }
+}
+
+#[tokio::test]
+async fn test_inv_arkhe_17_strict_rejects_omitted_signals() {
+    use arkhe_kernel::constitutional::{
+        ConstitutionalEnforcementMode, GovernanceGateVerifier, CONSTITUTION_EFFECT_SIGNAL_PREFIX,
+        PHI_C_SIGNAL_PREFIX,
+    };
+
+    // 1. Em builds não-teste (perfil Production), GovernanceGateVerifier::default() é Strict.
+    let verifier = GovernanceGateVerifier::default();
+    assert_eq!(
+        verifier.enforcement_mode(),
+        ConstitutionalEnforcementMode::Strict
+    );
+    assert_eq!(
+        GovernanceGateVerifier::strict().enforcement_mode(),
+        ConstitutionalEnforcementMode::Strict
+    );
+
+    let pol = policy();
+    let base_signals = verified_signals();
+
+    // 2. Verificar diretamente verify_invariant(InvArkhe17) para os três casos de omissão:
+    //    (a) ambos ausentes, (b) apenas Φ_C presente, (c) apenas declared_effect presente.
+    let omission_cases: [(&str, Vec<ContextEntry>); 3] = [
+        ("missing_both", vec![]),
+        (
+            "missing_declared_effect",
+            vec![ContextEntry {
+                kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.85")),
+                hash: Digest32::blake3(b"TEST:STRICT:PHIC", b"0.85"),
+            }],
+        ),
+        (
+            "missing_phi_c",
+            vec![ContextEntry {
+                kind: ContextKind::Named(format!(
+                    "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+                )),
+                hash: Digest32::blake3(b"TEST:STRICT:EFFECT", b"prepare_release"),
+            }],
+        ),
+    ];
+
+    for (label, ctx_entries) in omission_cases {
+        let intent = WorkIntent {
+            requested_by: "alice".into(),
+            intent_type: WorkIntentType::ReleaseSoftware,
+            target: Digest32::blake3(b"TEST:STRICT:TARGET", label.as_bytes()),
+            parameters_digest: Digest32::blake3(b"TEST:STRICT:PARAMS", label.as_bytes()),
+            context: ctx_entries,
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(label.as_bytes()),
+            claimed_created_at: 100,
+        };
+        let ctx = ConstitutionalContext {
+            intent: &intent,
+            operation_class: OperationClass::StateMutation,
+            policy_id: &pol.policy_id,
+            policy_digest: pol.policy_digest,
+            policy_allowed: true,
+            capability_granted: true,
+            emergency_stop_active: false,
+            worker_record: None,
+            evidence_admitted: true,
+            now_epoch: Some(150),
+            signals: base_signals.clone(),
+        };
+        assert_eq!(
+            verifier.verify_invariant(ArkheInvariant::InvArkhe17, &ctx),
+            VerificationOutcome::Inconclusive,
+            "InvArkhe17 em modo Strict deve retornar Inconclusive para caso '{label}'"
         );
+    }
+
+    // 3. Integração ponta a ponta no ContainmentGate: intenção sem sinais Φ_C / declared_effect
+    //    deve ser rejeitada fail-closed por INV-ARKHE-17.
+    let (mut intent, worker, pol, evidence, _, _, metrics) =
+        admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
+    intent.context.retain(|entry| {
+        !matches!(
+            entry.kind,
+            ContextKind::Named(ref name)
+                if name.starts_with(PHI_C_SIGNAL_PREFIX)
+                    || name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+        )
+    });
+    let gate = gate_for(&intent, &pol, false);
+    let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
+    match gate
+        .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att, 150)
+        .await
+    {
+        AuthorizationDecision::Reject { reason } => {
+            assert!(
+                reason.contains("INV-ARKHE-17"),
+                "esperava rejeição fail-closed por INV-ARKHE-17 com sinais omitidos, obtido: {reason}"
+            );
+        }
+        AuthorizationDecision::Allow { .. } => {
+            panic!(
+                "intenção sem sinais Φ_C e declared_effect não pode ser autorizada em modo Strict"
+            );
+        }
     }
 }
 
@@ -1732,7 +1865,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
 async fn test_inv_arkhe_17_missing_signals_blocks_fail_closed() {
     use arkhe_kernel::constitutional::GovernanceGateVerifier;
 
-    let verifier = GovernanceGateVerifier;
+    let verifier = GovernanceGateVerifier::default();
     let enforcer = default_constitutional_enforcer();
 
     let only_phi_c = vec![ContextEntry {
@@ -1751,8 +1884,17 @@ async fn test_inv_arkhe_17_missing_signals_blocks_fail_closed() {
         ("somente_phi_c_sem_efeito", only_phi_c),
         ("somente_efeito_sem_phi_c", only_effect),
     ] {
-        let (intent, worker, pol, evidence, _, _, metrics) =
-            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, extra, false);
+        let (mut intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
+        intent.context.retain(|entry| {
+            !matches!(
+                entry.kind,
+                ContextKind::Named(ref name)
+                    if name.starts_with(PHI_C_SIGNAL_PREFIX)
+                        || name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+            )
+        });
+        intent.context.extend(extra);
         let ctx = ConstitutionalContext {
             operation_class: OperationClass::from_intent_type(&intent.intent_type),
             intent: &intent,

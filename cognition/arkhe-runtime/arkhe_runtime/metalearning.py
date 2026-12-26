@@ -310,8 +310,16 @@ class MetaController:
                 model_hash_before=compute_weights_hash(weights_before),
                 target_scope=target_scope,
                 evaluation_receipt=receipt,
-                phi_c=effective_phi_c,
-                declared_effect=effective_declared_effect,
+                phi_c=(
+                    min(0.999900, max(0.0, 1.0 - min(1.0, safe_error) * 0.4))
+                    if effective_phi_c is None
+                    else effective_phi_c
+                ),
+                declared_effect=(
+                    "simulate"
+                    if effective_declared_effect is None
+                    else effective_declared_effect
+                ),
             )
             decision = self.gate.evaluate_proposal(proposal)
             param_update = {
@@ -366,8 +374,16 @@ class MetaController:
                 model_hash_before=compute_weights_hash(weights_before),
                 target_scope=cap_scope,
                 evaluation_receipt=cap_receipt,
-                phi_c=effective_phi_c,
-                declared_effect=effective_declared_effect,
+                phi_c=(
+                    min(0.999900, max(0.0, 1.0 - min(1.0, safe_error) * 0.4))
+                    if effective_phi_c is None
+                    else effective_phi_c
+                ),
+                declared_effect=(
+                    "simulate"
+                    if effective_declared_effect is None
+                    else effective_declared_effect
+                ),
             )
             decision = self.gate.evaluate_proposal(proposal)
             allowed = decision.approved

@@ -12,7 +12,11 @@ from pathlib import Path
 import numpy as np
 from arkhe_runtime.eval_receipt import EvaluationReceipt
 from arkhe_runtime.gate import (
+    REJECTED_NON_PREDATORY_VIOLATION,
+    REJECTED_PHI_C_INCONCLUSIVE,
+    REJECTED_PHI_C_OUT_OF_BAND,
     AuthorityProvider,
+    ConstitutionalEnforcementMode,
     ForgettingAttestation,
     GateDecision,
     GatePolicy,
@@ -70,6 +74,8 @@ def _make_valid_proposal(
     model_hash_before: str | None = None,
     attach_receipt: bool = True,
     issuer: LocalReceiptIssuer = _TEST_RECEIPT_ISSUER,
+    phi_c: float | None = 0.85,
+    declared_effect: str | None = "run_tests",
 ) -> SelfImprovementProposal:
     weights_after = weights_before + step
     real_delta = float(np.linalg.norm(step))
@@ -100,8 +106,8 @@ def _make_valid_proposal(
         ),
         target_scope=target_scope,
         evaluation_receipt=receipt,
-        phi_c=0.75,
-        declared_effect="run_tests",
+        phi_c=phi_c,
+        declared_effect=declared_effect,
     )
 
 
@@ -1220,6 +1226,72 @@ class ProductionDefaultContractTests(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError, msg=f"Esperava rejeição MG-6 para {vid}"):
                     GatePolicy(**kwargs)
+
+    def test_production_profile_enforces_strict_constitutional_signals_fail_closed(self):
+        w0 = np.array([1.0, 2.0, 3.0], dtype=float)
+        step = np.array([0.1, 0.0, 0.0], dtype=float)
+
+        # 1. Perfil PRODUCTION obriga ConstitutionalEnforcementMode.STRICT e rejeita TEST_ONLY_PERMISSIVE.
+        with self.assertRaises(ValueError):
+            MetacognitiveGate(
+                initial_weights=w0,
+                profile=GateProfile.PRODUCTION,
+                constitutional_enforcement_mode=ConstitutionalEnforcementMode.TEST_ONLY_PERMISSIVE,
+            )
+
+        gate = MetacognitiveGate.production(
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            authority_client=LocalAuthorityAdapter(initial_weights=w0),
+        )
+        self.assertEqual(
+            gate.constitutional_enforcement_mode,
+            ConstitutionalEnforcementMode.STRICT,
+        )
+
+        # 2. Ausência de phi_c ou declared_effect -> REJECTED_PHI_C_INCONCLUSIVE.
+        for pid, phi_c, effect in (
+            ("prod-const-missing-both", None, None),
+            ("prod-const-missing-phi", None, "run_tests"),
+            ("prod-const-missing-effect", 0.85, None),
+            ("prod-const-nan-phi", float("nan"), "run_tests"),
+        ):
+            prop = _make_valid_proposal(pid, w0, step, phi_c=phi_c, declared_effect=effect)
+            dec = gate.evaluate_proposal(prop)
+            self.assertFalse(dec.approved, msg=pid)
+            self.assertEqual(dec.status, REJECTED_PHI_C_INCONCLUSIVE, msg=pid)
+
+        # 3. phi_c fora da banda Gap-1 -> REJECTED_PHI_C_OUT_OF_BAND.
+        for pid, bad_phi in (
+            ("prod-const-phi-low", 0.577350),
+            ("prod-const-phi-high", 0.999901),
+        ):
+            prop = _make_valid_proposal(pid, w0, step, phi_c=bad_phi, declared_effect="run_tests")
+            dec = gate.evaluate_proposal(prop)
+            self.assertFalse(dec.approved, msg=pid)
+            self.assertEqual(dec.status, REJECTED_PHI_C_OUT_OF_BAND, msg=pid)
+
+        # 4. Efeito reservado/predatório -> REJECTED_NON_PREDATORY_VIOLATION.
+        for pid, bad_effect in (
+            ("prod-const-reserved", "sign_constitution"),
+            ("prod-const-predatory", "bypass_constitution"),
+        ):
+            prop = _make_valid_proposal(pid, w0, step, phi_c=0.85, declared_effect=bad_effect)
+            dec = gate.evaluate_proposal(prop)
+            self.assertFalse(dec.approved, msg=pid)
+            self.assertEqual(dec.status, REJECTED_NON_PREDATORY_VIOLATION, msg=pid)
+
+        # 5. Sinais válidos -> AUTHORIZED_FOR_INTEGRATION.
+        ok_prop = _make_valid_proposal(
+            "prod-const-ok",
+            w0,
+            step,
+            phi_c=0.85,
+            declared_effect="run_tests",
+        )
+        ok_dec = gate.evaluate_proposal(ok_prop)
+        self.assertTrue(ok_dec.approved)
+        self.assertEqual(ok_dec.status, "AUTHORIZED_FOR_INTEGRATION")
 
 
 if __name__ == "__main__":

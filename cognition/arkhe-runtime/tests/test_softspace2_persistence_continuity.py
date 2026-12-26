@@ -665,7 +665,8 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
     too_deep_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
         lineage_hashes=tuple(f"sha256:hop-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
     )
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
         asm_b.export_snapshot(instance_id="instance-beta", self_reference=too_deep_env)
@@ -674,17 +675,25 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
     cyclic_env = SelfReferenceEnvelope(
         recursion_depth=3,
         lineage_hashes=("sha256:a", "sha256:b", "sha256:a"),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
     )
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_lineage_cycle"):
         asm_b.export_snapshot(instance_id="instance-beta", self_reference=cyclic_env)
 
-    # Veredictos não-PASS / contínuos em float (INV-ARKHE-02) falham fechado.
-    for bad_verdict in (VerificationOutcome.FAIL, VerificationOutcome.INCONCLUSIVE, 0.99, "pass"):
+    # phi_c fora de Gap-1 / não-finito ou efeito predatório/reservado falham fechado.
+    for bad_phi_c, bad_effect in (
+        (0.577350, "prepare_evidence_bundle"),
+        (0.999901, "prepare_evidence_bundle"),
+        (float("nan"), "prepare_evidence_bundle"),
+        (0.85, "rotate_master_key"),
+        (0.85, ""),
+    ):
         bad_env = SelfReferenceEnvelope(
             recursion_depth=1,
             lineage_hashes=("sha256:root",),
-            non_predatory_verdict=bad_verdict,  # type: ignore[arg-type]
+            phi_c=bad_phi_c,
+            declared_effect=bad_effect,
         )
         with pytest.raises(SelfReferenceContinuityError):
             asm_b.export_snapshot(instance_id="instance-beta", self_reference=bad_env)
@@ -810,7 +819,6 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
         MAX_SELF_REFERENCE_DEPTH,
         MAX_STATE_DEPTH,
         SelfReferenceEnvelope,
-        VerificationOutcome,
     )
 
     storage_dir = tmp_path / "softspace2_self_ref"
@@ -837,7 +845,8 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     bad_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
         lineage_hashes=tuple(f"sha256:h-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
     )
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
         wg_s1.commit_atomic_snapshot(timestamp_unix=1_000, self_reference=bad_env)
@@ -847,7 +856,9 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     anchor_1 = wg_s1.commit_atomic_snapshot(timestamp_unix=1_000, working_memory=wm_s1)
     assert anchor_1.self_reference is not None
     assert anchor_1.self_reference["recursion_depth"] == 0
-    assert anchor_1.self_reference["non_predatory_verdict"] == "pass"
+    assert anchor_1.self_reference["phi_c"] == 0.85
+    assert anchor_1.self_reference["declared_effect"] == "prepare_evidence_bundle"
+    assert "non_predatory_verdict" not in anchor_1.self_reference
 
     # Token de continuidade avança recursion_depth automaticamente e vincula ao MAC.
     token_1_to_2 = wg_s1.issue_continuity_replay_token(
@@ -906,7 +917,8 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     at_limit_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH,
         lineage_hashes=tuple(f"sha256:lim-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH)),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
     )
     wg_s2.commit_atomic_snapshot(timestamp_unix=1_100, self_reference=at_limit_env)
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
@@ -943,7 +955,6 @@ def test_softspace2_recovery_rejects_corrupted_envelope_and_deep_nesting_above_m
     from arkhe_runtime.metacognition import (
         MAX_STATE_DEPTH,
         SelfReferenceEnvelope,
-        VerificationOutcome,
     )
 
     storage_dir = tmp_path / "softspace2_corrupt_recovery"
@@ -960,14 +971,15 @@ def test_softspace2_recovery_rejects_corrupted_envelope_and_deep_nesting_above_m
     root_env = SelfReferenceEnvelope(
         recursion_depth=1,
         lineage_hashes=("sha256:root-rec",),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
     )
     anchor_good = wg.commit_atomic_snapshot(timestamp_unix=2_000, self_reference=root_env)
     good_anchor_bytes = (storage_dir / "commit.anchor").read_bytes()
 
-    # 1. Envelope corrompido em commit.anchor (veredicto FAIL) falha fechado e preserva estado em memória.
+    # 1. Envelope corrompido em commit.anchor (efeito reservado/predatório) falha fechado e preserva estado em memória.
     corrupt_anchor = json.loads(good_anchor_bytes.decode("utf-8"))
-    corrupt_anchor["self_reference"]["non_predatory_verdict"] = "fail"
+    corrupt_anchor["self_reference"]["declared_effect"] = "rotate_master_key"
     (storage_dir / "commit.anchor").write_text(json.dumps(corrupt_anchor), encoding="utf-8")
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_predatory_verdict"):
         wg.recover_from_crash()
@@ -1124,3 +1136,39 @@ def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mm
         required_verified_beliefs=("fact-estavel",),
     )
     assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest
+
+
+def test_deserialize_self_reference_rejects_unknown_keys() -> None:
+    """Guardrail 1: falha se `deserialize_self_reference_envelope` aceitar chaves desconhecidas (schema aberto)."""
+    from arkhe_runtime.episodic_memory import (
+        ALLOWED_SELF_REFERENCE_KEYS,
+        SelfReferenceContinuityError,
+        deserialize_self_reference_envelope,
+    )
+
+    assert ALLOWED_SELF_REFERENCE_KEYS == frozenset(
+        {"recursion_depth", "lineage_hashes", "phi_c", "declared_effect"}
+    )
+
+    valid_payload = {
+        "recursion_depth": 1,
+        "lineage_hashes": ["sha256:root"],
+        "phi_c": 0.85,
+        "declared_effect": "simulate",
+    }
+    envelope = deserialize_self_reference_envelope(valid_payload)
+    assert envelope.recursion_depth == 1
+    assert envelope.phi_c == 0.85
+    assert envelope.declared_effect == "simulate"
+
+    # Chave desconhecida genérica deve falhar fechado.
+    with pytest.raises(
+        SelfReferenceContinuityError, match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS"
+    ):
+        deserialize_self_reference_envelope({**valid_payload, "extra_field": "bypass"})
+
+    # Campo legado auto-atestado `non_predatory_verdict` também deve ser rejeitado como chave desconhecida.
+    with pytest.raises(
+        SelfReferenceContinuityError, match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS"
+    ):
+        deserialize_self_reference_envelope({**valid_payload, "non_predatory_verdict": "pass"})

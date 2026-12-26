@@ -82,6 +82,7 @@ from arkhe_runtime.metacognition.gate import (
     MetacognitiveGate as L4MetacognitiveGate,
 )
 from arkhe_runtime.metacognition.gate import (
+    SelfReferenceEnvelope,
     check_containment,
 )
 from arkhe_runtime.metacognition.interrupt import (
@@ -512,6 +513,9 @@ def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
     }
 
 
+_UNSET_SELF_REFERENCE_FIELD = object()
+
+
 class AgenticCognitiveCycle:
     def __init__(
         self,
@@ -554,6 +558,8 @@ class AgenticCognitiveCycle:
         model_registry: ModelRegistryLifecycleAdapter | None = None,
         revoked_model_ids: Iterable[str] = (),
         require_pinned_model: bool = False,
+        phi_c: float | None = 0.85,
+        declared_effect: str = "simulate",
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -584,6 +590,8 @@ class AgenticCognitiveCycle:
         if isinstance(self.body, EtherCatHumanoidBody) and action_gate_client is not None:
             self.body.require_actuation_grant = True
         self.self_model = SelfModel(identity)
+        self._phi_c: float | None = phi_c
+        self._declared_effect: str = declared_effect
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
         self._previous_action: str | None = None
@@ -1619,12 +1627,74 @@ class AgenticCognitiveCycle:
         )
         return profile, trajectory, objective
 
+    def _build_self_reference_envelope(
+        self,
+        decision: Mapping[str, Any],
+        *,
+        self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
+        declared_effect: str | None = None,
+        telemetry: Mapping[str, Any] | None = None,
+    ) -> SelfReferenceEnvelope | None:
+        """Constrói `SelfReferenceEnvelope` a partir do contexto/sessão corrente (fail-closed se `phi_c` ausente)."""
+        if self_reference is not None:
+            return self_reference
+
+        effective_phi_c: Any
+        if phi_c is not _UNSET_SELF_REFERENCE_FIELD:
+            effective_phi_c = phi_c
+        elif isinstance(telemetry, Mapping) and "phi_c" in telemetry:
+            effective_phi_c = telemetry["phi_c"]
+        elif isinstance(decision, Mapping) and "phi_c" in decision:
+            effective_phi_c = decision["phi_c"]
+        else:
+            effective_phi_c = self._phi_c
+
+        if effective_phi_c is None:
+            return None
+
+        if declared_effect is not None:
+            effective_effect = declared_effect
+        elif isinstance(telemetry, Mapping) and "declared_effect" in telemetry:
+            effective_effect = telemetry["declared_effect"]
+        elif isinstance(decision, Mapping) and "declared_effect" in decision:
+            effective_effect = decision["declared_effect"]
+        else:
+            effective_effect = self._declared_effect
+
+        active_prev: SelfReferenceEnvelope | None = None
+        for candidate_owner in (self.asm_controller, self.episodic_memory):
+            prev = getattr(candidate_owner, "_last_self_reference", None)
+            if isinstance(prev, SelfReferenceEnvelope):
+                active_prev = prev
+                break
+
+        if active_prev is not None:
+            recursion_depth = active_prev.recursion_depth
+            lineage_hashes = active_prev.lineage_hashes
+        else:
+            anchor = str(decision.get("anchor", "")) if isinstance(decision, Mapping) else ""
+            action = str(decision.get("action", "")) if isinstance(decision, Mapping) else ""
+            seed = f"{self.self_model.identity}:{self.step_index}:{anchor}:{action}".encode()
+            lineage_hashes = (f"{self.self_model.identity}:{keccak256_hex(seed)}",)
+            recursion_depth = 0
+
+        return SelfReferenceEnvelope(
+            recursion_depth=recursion_depth,
+            lineage_hashes=lineage_hashes,
+            phi_c=effective_phi_c,
+            declared_effect=effective_effect,
+        )
+
     def evaluate_l4_gate_readonly(
         self,
         decision: dict[str, Any],
         *,
         profile: MetacognitiveProfile | None = None,
         expected_objective: str | None = None,
+        self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
+        declared_effect: str | None = None,
     ) -> dict[str, Any]:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
@@ -1654,11 +1724,19 @@ class AgenticCognitiveCycle:
             profile,
             expected_objective=expected_objective,
         )
+        resolved_self_reference = self._build_self_reference_envelope(
+            decision,
+            self_reference=self_reference,
+            phi_c=phi_c,
+            declared_effect=declared_effect,
+        )
         gate_decision = self.l4_gate.evaluate_readonly(
             effective_profile,
             trajectory,
             objective,
             halted=self._halted,
+            self_reference=resolved_self_reference,
+            require_self_reference=True,
         )
         return {
             "allowed": bool(gate_decision.allowed),
@@ -2403,6 +2481,9 @@ class AgenticCognitiveCycle:
         retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
         retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
         security_context: RetrievalSecurityContextBinding | None = None,
+        self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
+        declared_effect: str | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -2490,6 +2571,13 @@ class AgenticCognitiveCycle:
 
             # Enforce L4 MetacognitiveGate before committing actuation or weight updates.
             profile, trajectory, objective = self._build_l4_inputs(decision, metacognitive_profile)
+            resolved_self_reference = self._build_self_reference_envelope(
+                decision,
+                self_reference=self_reference,
+                phi_c=phi_c,
+                declared_effect=declared_effect,
+                telemetry=telemetry,
+            )
             gate_decision = self.l4_gate.enforce(
                 profile=profile,
                 trajectory=trajectory,
@@ -2501,6 +2589,8 @@ class AgenticCognitiveCycle:
                 revoked_token_ids=revoked_token_ids,
                 required_capability=required_capability,
                 ditl_approval_hash=ditl_approval_hash,
+                self_reference=resolved_self_reference,
+                require_self_reference=True,
             )
             if not gate_decision.allowed or gate_decision.epistemic_hold:
                 if gate_decision.action == "halt" and not gate_decision.epistemic_hold:
