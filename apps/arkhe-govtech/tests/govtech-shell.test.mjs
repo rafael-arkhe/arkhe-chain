@@ -2071,3 +2071,98 @@ test('test_govtech_app_consumer_evidence_url_sync_and_verify_actions', () => {
     'Aba verify deve expor live region aria-live="polite" via verifyCopyLiveRegionProps',
   );
 });
+
+test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // 1. GovtechApp consulta GET govtech/cases/:id via useQuery antes de anunciar missingCaseNotice
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\s*=\s*useQuery<Case>\(\{\s*queryKey:\s*\['govtech-case',\s*selected\],\s*queryFn:\s*\(\)\s*=>\s*api<Case>\(`govtech\/cases\/\$\{selected\}`\),\s*enabled:\s*Boolean\(data\s*&&\s*tab\s*===\s*'cases'\s*&&\s*selected\s*&&\s*!c\),\s*retry:\s*false\s*,?\s*\}\)/,
+    'GovtechApp deve consultar govtech/cases/${selected} via useQuery<Case> com retry: false quando !c',
+  );
+  assert.match(
+    appSrc,
+    /activeCase\s*=\s*c\s*\?\?\s*selectedCaseQuery\.data\s*\?\?\s*null/,
+    'GovtechApp deve unificar activeCase = c ?? selectedCaseQuery.data ?? null',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*\n\s*setMissingCaseNotice/,
+    'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem verificar selectedCaseQuery.isError',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isError[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
+    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError for verdadeiro',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isPending[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
+    'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseQuery.isPending',
+  );
+
+  // 2. GovtechApp expõe inspectReceipt(caseId: string) com cache, fallback GET govtech/cases/:id, trava busy e setError
+  const inspectReceiptMatch = appSrc.match(/async\s+function\s+inspectReceipt\s*\(\s*caseId:\s*string\s*\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(inspectReceiptMatch, 'GovtechApp deve declarar async function inspectReceipt(caseId: string)');
+  const inspectReceiptSrc = inspectReceiptMatch[0];
+  assert.match(inspectReceiptSrc, /if\s*\(\s*busy\s*\)\s*return;/, 'inspectReceipt deve respeitar trava busy');
+  assert.match(inspectReceiptSrc, /loadedCases\.find\(/, 'inspectReceipt deve tentar cache em loadedCases antes da rede');
+  assert.match(inspectReceiptSrc, /api<Case>\(`govtech\/cases\/\$\{caseId\}`\)/, 'inspectReceipt deve buscar govtech/cases/${caseId} quando fora do cache');
+  assert.match(inspectReceiptSrc, /setError\(/, 'inspectReceipt deve tratar falhas explicitamente com setError(...)');
+
+  assert.match(
+    appSrc,
+    /<GovExecution\s+data=\{mergedData!\}\s+open=\{openCase\}\s+inspect=\{inspectReceipt\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar inspect={inspectReceipt} e busy={busy} para GovExecution',
+  );
+  assert.match(
+    appSrc,
+    /<GovQueue\s+data=\{mergedData!\}\s+open=\{openCase\}\s+loadMore=\{loadMoreCases\}\s+loadingMore=\{loadingMore\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar loadMore={loadMoreCases}, loadingMore={loadingMore} e busy={busy} para GovQueue',
+  );
+
+  // 3. GovExecution remove o guard silencioso if (c) inspect(c) e aplica fallback determinístico de título
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const controlsStart = operationsSrc.indexOf('const controls =');
+  assert.ok(execStart !== -1 && controlsStart > execStart, 'GovExecution deve existir em govtech-operations.tsx');
+  const govExecSrc = operationsSrc.slice(execStart, controlsStart);
+
+  assert.doesNotMatch(
+    govExecSrc,
+    /if\s*\(\s*c\s*\)\s*inspect\(\s*c\s*\)/,
+    'GovExecution não pode conter o guard silencioso if (c) inspect(c)',
+  );
+  assert.match(
+    govExecSrc,
+    /inspect\(\s*r\.caseId\s*\)/,
+    'GovExecution deve invocar inspect(r.caseId) ao clicar em "Inspecionar recibo"',
+  );
+  assert.match(
+    govExecSrc,
+    /<strong>\{data\.cases\.find\(c => c\.id === r\.caseId\)\?\.title\s*\|\|\s*`Processo \$\{r\.caseId\.slice\(0,\s*8\)\}`\}<\/strong>/,
+    'GovExecution deve aplicar fallback determinístico `Processo ${r.caseId.slice(0, 8)}` para não renderizar <strong> vazio',
+  );
+
+  // 4. GovQueue exibe nota de escopo carregado e botão "Carregar mais processos" quando data.nextCursor está presente
+  const queueStart = operationsSrc.indexOf('export function GovQueue');
+  assert.ok(queueStart !== -1 && execStart > queueStart, 'GovQueue deve existir antes de GovExecution em govtech-operations.tsx');
+  const govQueueSrc = operationsSrc.slice(queueStart, execStart);
+
+  assert.match(
+    govQueueSrc,
+    /data\.nextCursor/,
+    'GovQueue deve verificar data.nextCursor para sinalizar paginação pendente',
+  );
+  assert.match(
+    govQueueSrc,
+    /data\.cases\.length[\s\S]*?data\.caseCount/,
+    'GovQueue deve exibir nota de escopo carregado (data.cases.length / data.caseCount)',
+  );
+  assert.match(
+    govQueueSrc,
+    /Carregar mais processos/,
+    'GovQueue deve expor botão "Carregar mais processos" quando data.nextCursor está presente',
+  );
+});
