@@ -34,23 +34,35 @@ EXPECTED_EXACT_SCOPE: dict[str, tuple[str, str]] = {
     "C1-I08": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
     "C1-I09": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
     "C1-I10": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
-    "C1-I12": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
-    "C1-I14": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
+    "C1-I12": ("AACA-ASI-C-C1-D03-DECISION-RECONCILIATION-v0.1-draft", "0.1-draft"),
+    "C1-I14": ("AACA-ASI-C-C1-D03-UNIT-ACCEPTANCE-MATRIX-v0.1-draft", "0.1-draft"),
     "I-01a": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
     "I-01b": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
     "I-03": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
     "I-04": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
-    "I-05": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
-    "I-07": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-05": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.3-draft", "0.3-draft"),
+    "I-07": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.3-draft", "0.3-draft"),
     "I-09": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
     "I-12": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
-    "I-13": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
-    "I-15": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
-    "I-16": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+    "I-13": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft", "0.2-draft"),
+    "I-15": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft", "0.2-draft"),
+    "I-16": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft", "0.2-draft"),
     "I-18": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
     "I-19": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
     "I-20": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
 }
+
+NORMATIVE_D10_SOURCES: frozenset[str] = frozenset({
+    "F4.5-D01 (2.1)",
+    "F4.5-D02 (2.2)",
+    "F4.5-D03 (2.3)",
+    "F4.5-D04 (2.4)",
+    "F4.5-D05 (2.5)",
+    "F4.5-D06 (2.6)",
+    "F4.5-D07 (2.7)",
+    "F4.5-D08 (2.8)",
+    "F4.5-D09 (2.9)",
+})
 
 NORMATIVE_CORE_EDGES: frozenset[tuple[str, str]] = frozenset({
     ("F4.5-D01 (2.1)", "F4.5-D03 (2.3)"),
@@ -198,7 +210,7 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
         cyclic = edges + [{"from": "F4.5-D10 (2.10)", "to": "F4.5-D01 (2.1)", "reason": "synthetic cycle"}]
         self.assertEqual(is_dag(nodes_list, cyclic)[1], "CYCLE_DETECTED")
         actual_edges = {(e["from"], e["to"]) for e in edges}
-        expected_edges = NORMATIVE_CORE_EDGES | {(n, "F4.5-D10 (2.10)") for n in nodes_list[:-1]}
+        expected_edges = NORMATIVE_CORE_EDGES | {(n, "F4.5-D10 (2.10)") for n in NORMATIVE_D10_SOURCES}
         self.assertEqual(actual_edges, expected_edges)
         self.assertEqual(len(edges), 15)
 

@@ -29,15 +29,15 @@
     },
     {
       "invariant_id": "C1-I12",
-      "artifact_id": "AACA-ASI-C-C1-RECONCILIATION-v0.2-draft",
-      "version": "0.2-draft",
-      "definition_ref": "AACA-ASI-C-C1-RECONCILIATION-v0.2-draft#C1-I12"
+      "artifact_id": "AACA-ASI-C-C1-D03-DECISION-RECONCILIATION-v0.1-draft",
+      "version": "0.1-draft",
+      "definition_ref": "AACA-ASI-C-C1-D03-DECISION-RECONCILIATION-v0.1-draft#C1-I12"
     },
     {
       "invariant_id": "C1-I14",
-      "artifact_id": "AACA-ASI-C-C1-RECONCILIATION-v0.2-draft",
-      "version": "0.2-draft",
-      "definition_ref": "AACA-ASI-C-C1-RECONCILIATION-v0.2-draft#C1-I14"
+      "artifact_id": "AACA-ASI-C-C1-D03-UNIT-ACCEPTANCE-MATRIX-v0.1-draft",
+      "version": "0.1-draft",
+      "definition_ref": "AACA-ASI-C-C1-D03-UNIT-ACCEPTANCE-MATRIX-v0.1-draft#C1-I14"
     },
     {
       "invariant_id": "I-01a",
@@ -65,15 +65,15 @@
     },
     {
       "invariant_id": "I-05",
-      "artifact_id": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft",
-      "version": "0.4-draft",
-      "definition_ref": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft#I-05"
+      "artifact_id": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.3-draft",
+      "version": "0.3-draft",
+      "definition_ref": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.3-draft#I-05"
     },
     {
       "invariant_id": "I-07",
-      "artifact_id": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft",
-      "version": "0.4-draft",
-      "definition_ref": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft#I-07"
+      "artifact_id": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.3-draft",
+      "version": "0.3-draft",
+      "definition_ref": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.3-draft#I-07"
     },
     {
       "invariant_id": "I-09",
@@ -89,21 +89,21 @@
     },
     {
       "invariant_id": "I-13",
-      "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft",
-      "version": "0.3-draft",
-      "definition_ref": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft#I-13"
+      "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft",
+      "version": "0.2-draft",
+      "definition_ref": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft#I-13"
     },
     {
       "invariant_id": "I-15",
-      "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft",
-      "version": "0.3-draft",
-      "definition_ref": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft#I-15"
+      "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft",
+      "version": "0.2-draft",
+      "definition_ref": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft#I-15"
     },
     {
       "invariant_id": "I-16",
-      "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft",
-      "version": "0.3-draft",
-      "definition_ref": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft#I-16"
+      "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft",
+      "version": "0.2-draft",
+      "definition_ref": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft#I-16"
     },
     {
       "invariant_id": "I-18",
