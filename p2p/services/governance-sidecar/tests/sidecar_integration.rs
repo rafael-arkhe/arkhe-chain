@@ -16,7 +16,8 @@ use governance_sidecar::{
     GateAction, GovernanceConfig, GovernanceEngine, GovernanceError, GuardrailPolicyDelta,
     IpcRequest, IpcResponse, MetacognitiveProfile, PromotionRequest, ReferenceProbePayload,
     SidecarIpcClient, SidecarServer, TensorData, VerificationOutcome, WeightPayload,
-    MAX_WEIGHT_PAYLOAD_BYTES,
+    MAX_WEIGHT_PAYLOAD_BYTES, REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE,
+    REJECTED_PHI_C_OUT_OF_BAND,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -723,6 +724,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: None,
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -755,6 +758,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes.clone()),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -800,6 +805,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes.clone()),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -884,6 +891,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -1914,6 +1923,8 @@ fn test_evaluate_promotion_rejects_forged_claim_bindings() {
                 error_recovery: VerificationOutcome::Pass,
             }),
             constraint_outcomes: Some(forged_constraints),
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
         })
         .unwrap();
     assert!(
@@ -1942,6 +1953,8 @@ fn test_evaluate_promotion_rejects_forged_claim_bindings() {
             reference_probes: Some(probes),
             profile: None,
             constraint_outcomes: None,
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
         })
         .unwrap();
     assert!(
@@ -2281,4 +2294,228 @@ fn authority_policy_manifest_rejects_mg6_violations() {
             "AuthorityPolicyManifest::validate deveria rejeitar violação MG-6: {label}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_evaluate_promotion_rejects_missing_or_out_of_band_phi_c_and_predatory_effect() {
+    use arkhe_metacognition::Camada0ConstitutionAnchor;
+    use governance_sidecar::compute_weights_hash;
+
+    let (engine, _, _, _, _) = build_test_engine();
+    let verifier = engine.verifier();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_phi_c_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    let client = SidecarIpcClient::new(&sock_path);
+    let valid_bundle = make_valid_evidence_bundle();
+
+    let mut base_tensors = BTreeMap::new();
+    base_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.0, 2.0, 3.0, 4.0],
+        },
+    );
+    let mut prop_tensors = BTreeMap::new();
+    prop_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.05, 2.0, 3.0, 4.0],
+        },
+    );
+    let base_hash = compute_weights_hash(&base_tensors).unwrap();
+    let probes = ReferenceProbePayload {
+        baseline_scores: vec![0.80, 0.85, 0.90],
+        candidate_scores: vec![0.80, 0.85, 0.90],
+    };
+
+    let build_req =
+        |proposal_id: &str, phi_c: Option<f64>, declared_effect: Option<&str>| PromotionRequest {
+            runtime_id: "arkhe-runtime-phi-c".to_string(),
+            proposal_id: proposal_id.to_string(),
+            target_scope: "lifelong_projector.encoder".to_string(),
+            model_hash_before: base_hash.clone(),
+            weights_before: WeightPayload::Inline {
+                tensors: base_tensors.clone(),
+            },
+            weights_after: WeightPayload::Inline {
+                tensors: prop_tensors.clone(),
+            },
+            declared_delta_norm: None,
+            evidence_bundle: Some(valid_bundle.clone()),
+            constitutional_update: None,
+            reference_probes: Some(probes.clone()),
+            profile: None,
+            constraint_outcomes: None,
+            phi_c,
+            declared_effect: declared_effect.map(str::to_string),
+        };
+
+    // Todos os casos inválidos devem falhar fechados via IPC sem emitir lease autorizado
+    // nem mutar `promotion_tracker` (mesmo reutilizando o mesmo `proposal_id`).
+    let rejected_cases: &[(&str, Option<f64>, Option<&str>, &str)] = &[
+        (
+            "phi_c ausente",
+            None,
+            Some("run_tests"),
+            REJECTED_PHI_C_INCONCLUSIVE,
+        ),
+        (
+            "phi_c NaN",
+            Some(f64::NAN),
+            Some("run_tests"),
+            REJECTED_PHI_C_INCONCLUSIVE,
+        ),
+        (
+            "phi_c no limite inferior <= 0.577350",
+            Some(0.577350),
+            Some("run_tests"),
+            REJECTED_PHI_C_OUT_OF_BAND,
+        ),
+        (
+            "phi_c acima do corte de Zeno > 0.999900",
+            Some(0.999901),
+            Some("run_tests"),
+            REJECTED_PHI_C_OUT_OF_BAND,
+        ),
+        (
+            "declared_effect ausente",
+            Some(0.85),
+            None,
+            REJECTED_PHI_C_INCONCLUSIVE,
+        ),
+        (
+            "declared_effect predatório",
+            Some(0.85),
+            Some("bypass_constitution"),
+            REJECTED_NON_PREDATORY_VIOLATION,
+        ),
+        (
+            "declared_effect reservado ao fundador",
+            Some(0.85),
+            Some("sign_constitution"),
+            REJECTED_NON_PREDATORY_VIOLATION,
+        ),
+    ];
+
+    for (label, phi_c, declared_effect, expected_status) in rejected_cases {
+        let resp = client
+            .send(&IpcRequest::EvaluatePromotion {
+                request: Box::new(build_req(
+                    "prop-constitutional-check",
+                    *phi_c,
+                    *declared_effect,
+                )),
+            })
+            .await
+            .unwrap();
+        match resp {
+            IpcResponse::PromotionEvaluated { lease, metrics } => {
+                assert!(
+                    !lease.decision.allowed,
+                    "caso '{label}' não deve autorizar promoção"
+                );
+                assert_eq!(
+                    lease.decision.action,
+                    GateAction::Rollback,
+                    "caso '{label}' deve retornar GateAction::Rollback"
+                );
+                assert_eq!(
+                    metrics.status, *expected_status,
+                    "caso '{label}' deve retornar status {expected_status}"
+                );
+                assert!(
+                    verifier
+                        .verify_lease(&lease, None, current_unix_timestamp())
+                        .is_err(),
+                    "caso '{label}' não pode emitir lease autorizado verificável"
+                );
+            }
+            other => panic!("Esperado PromotionEvaluated para '{label}', obtido {other:?}"),
+        }
+    }
+
+    // Transição válida dentro de Gap-1 + efeito permitido na Camada 0 deve passar usando
+    // o mesmo `proposal_id` e `base_hash`, comprovando ausência de mutação no `promotion_tracker`.
+    let valid_resp = client
+        .send(&IpcRequest::EvaluatePromotion {
+            request: Box::new(build_req(
+                "prop-constitutional-check",
+                Some(0.85),
+                Some("run_tests"),
+            )),
+        })
+        .await
+        .unwrap();
+    match valid_resp {
+        IpcResponse::PromotionEvaluated { lease, metrics } => {
+            assert!(
+                lease.decision.allowed,
+                "transição válida em Gap-1 deveria ser autorizada: {:?}",
+                lease.decision
+            );
+            assert_eq!(lease.decision.action, GateAction::Continue);
+            assert_eq!(metrics.status, "AUTHORIZED_FOR_INTEGRATION");
+            let delta = metrics.recomputed_delta_norm.unwrap();
+            assert!(
+                (metrics.cumulative_delta_norm_after - delta).abs() < 1e-12,
+                "rejeições anteriores não podem acumular delta no promotion_tracker"
+            );
+            let after_hash = metrics.model_hash_after.unwrap();
+            verifier
+                .verify_lease(&lease, Some(&after_hash), current_unix_timestamp())
+                .unwrap();
+        }
+        other => panic!("Esperado PromotionEvaluated aprovado, obtido {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let _ = std::fs::remove_file(&sock_path);
+
+    // Verificação direta em memória (incluindo NaN real sem coerção JSON) e auditoria no AuditLedger.
+    let (mut direct_engine, _, _, _, _) = build_test_engine();
+    let expected_constitution_sha = Camada0ConstitutionAnchor::embedded().unwrap().sha256;
+
+    let (nan_lease, nan_metrics) = direct_engine
+        .evaluate_promotion(build_req(
+            "prop-direct-nan",
+            Some(f64::NAN),
+            Some("run_tests"),
+        ))
+        .unwrap();
+    assert!(!nan_lease.decision.allowed);
+    assert_eq!(nan_lease.decision.action, GateAction::Rollback);
+    assert_eq!(nan_metrics.status, REJECTED_PHI_C_INCONCLUSIVE);
+
+    let (ok_lease, ok_metrics) = direct_engine
+        .evaluate_promotion(build_req("prop-direct-ok", Some(0.85), Some("run_tests")))
+        .unwrap();
+    assert!(ok_lease.decision.allowed);
+    assert_eq!(ok_metrics.status, "AUTHORIZED_FOR_INTEGRATION");
+
+    let ledger = direct_engine.ledger();
+    let entries = ledger.list_entries(None, None).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].payload["phi_c_verdict"], "Inconclusive");
+    assert_eq!(
+        entries[0].payload["constitution_sha256"],
+        expected_constitution_sha
+    );
+    assert_eq!(entries[1].payload["phi_c_verdict"], "Pass");
+    assert_eq!(
+        entries[1].payload["constitution_sha256"],
+        expected_constitution_sha
+    );
 }

@@ -9,6 +9,7 @@ use crate::ledger::{
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{
     resolve_weight_payload, PromotionMetrics, PromotionRequest, PromotionTracker, WeightChunkStore,
+    REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
 };
 use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry, ReceiptError};
 use arkhe_agi_lean_bridge::{default_library_path, AgiKernelValidator, AuthorityStepDeltaBounds};
@@ -17,9 +18,10 @@ use arkhe_core::Digest32;
 use arkhe_crypto::{GatewayTrustPolicy, RsiAdmissionCertificate};
 use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
 use arkhe_metacognition::{
-    GateDecision as WeightGateDecision, GatePolicy as WeightGatePolicy,
-    GateProposal as WeightGateProposal, LedgerEntry as WeightGateLedgerEntry,
-    MetacognitiveGate as WeightMetacognitiveGate, WeightPayload,
+    evaluate_phi_c_boundary, Camada0ConstitutionAnchor, GateDecision as WeightGateDecision,
+    GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal,
+    LedgerEntry as WeightGateLedgerEntry, MetacognitiveGate as WeightMetacognitiveGate,
+    PhiCBoundaryVerdict, WeightPayload,
 };
 use arkhe_openclaw::{
     AgentReputationTracker, BftError, BftRoundState, BftVote, GovernanceExecutionPermit,
@@ -928,6 +930,12 @@ impl GovernanceEngine {
         req: PromotionRequest,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let now = current_unix_timestamp();
+        let phi_c_verdict = evaluate_phi_c_boundary(req.phi_c);
+        let constitution_anchor = Camada0ConstitutionAnchor::embedded();
+        let constitution_sha256 = constitution_anchor
+            .as_ref()
+            .ok()
+            .map(|anchor| anchor.sha256.clone());
 
         let before = match resolve_weight_payload(&req.weights_before, &mut self.chunk_store) {
             Ok(t) => t,
@@ -951,6 +959,8 @@ impl GovernanceEngine {
                     format!("Falha ao resolver weights_before: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
                     now,
                 );
             }
@@ -978,6 +988,8 @@ impl GovernanceEngine {
                     format!("Falha ao resolver weights_after: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
                     now,
                 );
             }
@@ -1003,6 +1015,8 @@ impl GovernanceEngine {
                     reason,
                     Some(err_code),
                     rejected_metrics,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
                     now,
                 );
             }
@@ -1035,6 +1049,8 @@ impl GovernanceEngine {
                         gate_decision.reason,
                         gate_decision.error,
                         rejected,
+                        phi_c_verdict,
+                        constitution_sha256.as_deref(),
                         now,
                     );
                 }
@@ -1055,6 +1071,8 @@ impl GovernanceEngine {
                         "RsiEvidenceBundle obrigatório ausente na promoção.".to_string(),
                         Some("missing_evidence_bundle".to_string()),
                         rejected,
+                        phi_c_verdict,
+                        constitution_sha256.as_deref(),
                         now,
                     );
                 };
@@ -1077,6 +1095,8 @@ impl GovernanceEngine {
                             format!("Falha na verificação do RsiEvidenceBundle: {err}"),
                             Some(err),
                             rejected,
+                            phi_c_verdict,
+                            constitution_sha256.as_deref(),
                             now,
                         );
                     }
@@ -1105,6 +1125,139 @@ impl GovernanceEngine {
                     format!("Falha constitucional na promoção: {err}"),
                     Some(err),
                     rejected,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
+                    now,
+                );
+            }
+        }
+
+        // Validação fail-closed da banda constitucional Φ_C Gap-1 (0.577350 < Φ_C <= 0.999900)
+        // e das restrições éticas não-predatórias ancoradas na Camada 0 (CONSTITUTION-v1.json)
+        // antes de mutar `promotion_tracker` ou assinar `GateDecisionLease` Ed25519 autorizado.
+        match phi_c_verdict {
+            PhiCBoundaryVerdict::Pass => {}
+            PhiCBoundaryVerdict::Fail => {
+                let mut rejected = metrics;
+                rejected.status = REJECTED_PHI_C_OUT_OF_BAND.to_string();
+                return self.finalize_promotion_decision(
+                    &req.runtime_id,
+                    &req.proposal_id,
+                    &req.model_hash_before,
+                    evidence_hash,
+                    false,
+                    GateAction::Rollback,
+                    "Coerência constitucional Φ_C fora da banda Gap-1 (0.577350 < Φ_C <= 0.999900)."
+                        .to_string(),
+                    Some("phi_c_out_of_band".to_string()),
+                    rejected,
+                    PhiCBoundaryVerdict::Fail,
+                    constitution_sha256.as_deref(),
+                    now,
+                );
+            }
+            PhiCBoundaryVerdict::Inconclusive => {
+                let mut rejected = metrics;
+                rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
+                return self.finalize_promotion_decision(
+                    &req.runtime_id,
+                    &req.proposal_id,
+                    &req.model_hash_before,
+                    evidence_hash,
+                    false,
+                    GateAction::Rollback,
+                    "Coerência constitucional Φ_C ausente ou não finita (fail-closed).".to_string(),
+                    Some("phi_c_inconclusive".to_string()),
+                    rejected,
+                    PhiCBoundaryVerdict::Inconclusive,
+                    constitution_sha256.as_deref(),
+                    now,
+                );
+            }
+        }
+
+        let Some(effect) = req.declared_effect.as_deref() else {
+            let mut rejected = metrics;
+            rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
+            return self.finalize_promotion_decision(
+                &req.runtime_id,
+                &req.proposal_id,
+                &req.model_hash_before,
+                evidence_hash,
+                false,
+                GateAction::Rollback,
+                "Efeito declarado obrigatório (declared_effect) ausente na promoção (Camada 0)."
+                    .to_string(),
+                Some("missing_declared_effect".to_string()),
+                rejected,
+                PhiCBoundaryVerdict::Inconclusive,
+                constitution_sha256.as_deref(),
+                now,
+            );
+        };
+
+        let anchor = match constitution_anchor {
+            Ok(anchor) => anchor,
+            Err(err) => {
+                let mut rejected = metrics;
+                rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
+                return self.finalize_promotion_decision(
+                    &req.runtime_id,
+                    &req.proposal_id,
+                    &req.model_hash_before,
+                    evidence_hash,
+                    false,
+                    GateAction::Rollback,
+                    format!("Âncora constitucional Camada 0 indisponível: {err}"),
+                    Some(err),
+                    rejected,
+                    PhiCBoundaryVerdict::Inconclusive,
+                    None,
+                    now,
+                );
+            }
+        };
+
+        let non_predatory = anchor.check_non_predatory(effect, Some(&req.target_scope));
+        match non_predatory.verdict {
+            PhiCBoundaryVerdict::Pass => {}
+            PhiCBoundaryVerdict::Fail => {
+                let mut rejected = metrics;
+                rejected.status = REJECTED_NON_PREDATORY_VIOLATION.to_string();
+                return self.finalize_promotion_decision(
+                    &req.runtime_id,
+                    &req.proposal_id,
+                    &req.model_hash_before,
+                    evidence_hash,
+                    false,
+                    GateAction::Rollback,
+                    format!(
+                        "Violação ética não-predatória da Camada 0: {:?}",
+                        non_predatory.violation
+                    ),
+                    Some("non_predatory_violation".to_string()),
+                    rejected,
+                    PhiCBoundaryVerdict::Fail,
+                    Some(non_predatory.constitution_sha256.as_str()),
+                    now,
+                );
+            }
+            PhiCBoundaryVerdict::Inconclusive => {
+                let mut rejected = metrics;
+                rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
+                return self.finalize_promotion_decision(
+                    &req.runtime_id,
+                    &req.proposal_id,
+                    &req.model_hash_before,
+                    evidence_hash,
+                    false,
+                    GateAction::Rollback,
+                    "Verificação ética não-predatória da Camada 0 inconclusiva (fail-closed)."
+                        .to_string(),
+                    Some("non_predatory_inconclusive".to_string()),
+                    rejected,
+                    PhiCBoundaryVerdict::Inconclusive,
+                    Some(non_predatory.constitution_sha256.as_str()),
                     now,
                 );
             }
@@ -1127,6 +1280,8 @@ impl GovernanceEngine {
             "Promoção RSI autorizada pela autoridade Rust.".to_string(),
             None,
             metrics,
+            PhiCBoundaryVerdict::Pass,
+            Some(non_predatory.constitution_sha256.as_str()),
             now,
         )
     }
@@ -1143,6 +1298,8 @@ impl GovernanceEngine {
         reason: String,
         error: Option<String>,
         metrics: PromotionMetrics,
+        phi_c_verdict: PhiCBoundaryVerdict,
+        constitution_sha256: Option<&str>,
         now: u64,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let policy_digest = self
@@ -1163,6 +1320,8 @@ impl GovernanceEngine {
                 "recomputed_delta_norm": metrics.recomputed_delta_norm,
                 "computed_budget_ratio": metrics.computed_budget_ratio,
                 "computed_forgetting_estimate": metrics.computed_forgetting_estimate,
+                "phi_c_verdict": phi_c_verdict,
+                "constitution_sha256": constitution_sha256,
                 "reason": reason,
                 "error": error,
             }),

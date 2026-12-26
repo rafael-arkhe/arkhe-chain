@@ -830,5 +830,67 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         self.assertEqual(decision.status, REJECTED_PHI_C_INCONCLUSIVE)
 
 
+def test_rust_authority_client_propagates_phi_c_and_declared_effect() -> None:
+    """Falha se RustAuthorityClient.evaluate_promotion deixar de enviar phi_c e declared_effect no payload IPC."""
+    w0 = np.array([1.0, -0.5, 0.25, 0.75], dtype=float)
+    step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
+    captured_requests: list[dict] = []
+
+    client = RustAuthorityClient("/tmp/unused-authority.sock", "a" * 64, runtime_id="rt-prop")
+
+    def _fake_send(request: dict) -> dict:
+        # Garante serialização JSON estrita sem NaN/Inf (paridade com RustAuthorityClient.send)
+        json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        captured_requests.append(dict(request))
+        return {
+            "status": "promotion_evaluated",
+            "lease": {"decision": {"allowed": False, "action": "rollback"}},
+            "metrics": {"status": REJECTED_PHI_C_INCONCLUSIVE},
+        }
+
+    client.send = _fake_send  # type: ignore[method-assign]
+
+    # 1. Propaga phi_c válido dentro de Gap-1 e declared_effect permitido
+    prop_valid = _make_proposal(
+        "ipc-prop-valid",
+        w0,
+        step,
+        phi_c=0.85,
+        declared_effect="run_tests",
+    )
+    client.evaluate_promotion(prop_valid)
+    assert len(captured_requests) == 1
+    req_valid = captured_requests[-1]["request"]
+    assert captured_requests[-1]["type"] == "evaluate_promotion"
+    assert req_valid["phi_c"] == 0.85
+    assert req_valid["declared_effect"] == "run_tests"
+
+    # 2. Propaga ausência explícita (None) sem omitir chaves do contrato
+    prop_missing = _make_proposal(
+        "ipc-prop-missing",
+        w0,
+        step,
+        phi_c=None,
+        declared_effect=None,
+    )
+    client.evaluate_promotion(prop_missing)
+    req_missing = captured_requests[-1]["request"]
+    assert "phi_c" in req_missing and req_missing["phi_c"] is None
+    assert "declared_effect" in req_missing and req_missing["declared_effect"] is None
+
+    # 3. Normaliza phi_c não finito (NaN) para None (JSON estrito + fail-closed no sidecar)
+    prop_nan = _make_proposal(
+        "ipc-prop-nan",
+        w0,
+        step,
+        phi_c=float("nan"),
+        declared_effect="bypass_constitution",
+    )
+    client.evaluate_promotion(prop_nan)
+    req_nan = captured_requests[-1]["request"]
+    assert "phi_c" in req_nan and req_nan["phi_c"] is None
+    assert req_nan["declared_effect"] == "bypass_constitution"
+
+
 if __name__ == "__main__":
     unittest.main()
