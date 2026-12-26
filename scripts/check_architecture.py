@@ -1881,10 +1881,30 @@ def main():
             check(
                 not crossed, member + " crosses " + wall["id"] + ": " + ", ".join(sorted(crossed))
             )
-    client = architecture["unpinned_client"]
+    check(
+        not (ROOT / "models/pins/unpinned.toml").exists(),
+        "models/pins/unpinned.toml must remain removed (INT-04)",
+    )
+    client = architecture["verified_model_pin"]
     pin = tomllib.loads((ROOT / client["path"]).read_text())
-    for key in ["id", "snapshot", "weights_in_git", "may_sign", "authority"]:
-        check(pin.get(key) == client[key], "unpinned client drifted: " + key)
+    for key in [
+        "id",
+        "model_version",
+        "checkpoint_id",
+        "weights_in_git",
+        "may_sign",
+        "authority",
+        "holds_keys",
+        "writes_evidence",
+        "releases_effect",
+    ]:
+        check(pin.get(key) == client[key], "verified model pin drifted: " + key)
+    check(
+        bool(str(pin.get("snapshot", "")).strip())
+        and len(str(pin.get("weights_sha256", ""))) == 64
+        and len(str(pin.get("tokenizer_digest", ""))) == 64,
+        "verified model pin missing cryptographic snapshot/digests",
+    )
     task_spec = architecture["eval_task"]
     task = json.loads((ROOT / task_spec["path"]).read_text())
     check(

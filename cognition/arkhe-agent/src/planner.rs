@@ -4,7 +4,10 @@
 //! Strictly adheres to ADR-001: generated plans are proposals only and carry no
 //! execution or signing authority.
 use crate::{build_plan_record, Plan, PlanStep};
-use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use arkhe_cognition_sdk::{
+    work::WorkIntent, worker::WorkerExecutionRecord, Digest32, ModelPinError, ModelProposal,
+    VerifiedModelPinConfig, WeightPin,
+};
 use arkhe_memory::{BeliefKind, BeliefStateSnapshot};
 use arkhe_metacognition::TauEpistemicStatus;
 use serde::{Deserialize, Serialize};
@@ -90,6 +93,14 @@ pub enum PlanningError {
     },
     /// Premissa marcada como `VERIFIED_FACT` sem `provenance_refs` válidos (fail-closed).
     BeliefPremiseUnprovenanced(String),
+    /// Pinagem do modelo M3 inválida, `unpinned`, com alias mutável ou digest divergente (INT-04).
+    InvalidModelPin(String),
+    /// Substrato M3 tentou violar a barreira de não-autoridade (`holds_keys`, `writes_evidence`, `releases_effect`).
+    ModelAuthorityViolation(String),
+    /// Proposta retornada pelo provedor de modelo foi rejeitada em modo fail-closed.
+    ModelProviderRejected(String),
+    /// Caminho de planejamento aberto exigiu substrato M3 pinado, mas nenhum foi configurado (sem fallback implícito).
+    MissingPinnedModelProvider,
 }
 
 impl fmt::Display for PlanningError {
@@ -140,6 +151,24 @@ impl fmt::Display for PlanningError {
                     "premissa '{id}' não possui provenance_refs válidos para fato verificado"
                 )
             }
+            Self::InvalidModelPin(reason) => {
+                write!(f, "pinagem M3 inválida ou unpinned (INT-04): {reason}")
+            }
+            Self::ModelAuthorityViolation(reason) => {
+                write!(
+                    f,
+                    "violação da barreira de não-autoridade do substrato M3 (INT-04): {reason}"
+                )
+            }
+            Self::ModelProviderRejected(reason) => {
+                write!(f, "proposta do substrato M3 rejeitada em M2: {reason}")
+            }
+            Self::MissingPinnedModelProvider => {
+                write!(
+                    f,
+                    "substrato M3 pinado obrigatório ausente no planejamento aberto (fallback implícito sem modelo proibido)"
+                )
+            }
         }
     }
 }
@@ -171,6 +200,20 @@ pub trait Planner {
         record
             .evidence_refs
             .push(belief_snapshot.snapshot_digest_32());
+        Ok((plan, record))
+    }
+
+    /// Converte uma proposta pinada de `M3` (`ModelProposal` + `VerifiedModelPinConfig`) em
+    /// proposta cognitiva `(Plan, WorkerExecutionRecord)` nunca autorizativa (`INT-04`).
+    fn plan_task_with_pinned_model(
+        &self,
+        intent: &WorkIntent,
+        task: &PlanningTask,
+        model_input: &PinnedModelProposalInput,
+    ) -> Result<(Plan, WorkerExecutionRecord), PlanningError> {
+        let weights_digest = validate_pinned_model_proposal(model_input)?;
+        let (plan, mut record) = self.plan_task(intent, task)?;
+        bind_model_proposal_metadata(&mut record, model_input, weights_digest);
         Ok((plan, record))
     }
 
@@ -453,4 +496,118 @@ pub fn validate_belief_premises_for_planning(
         }
     }
     Ok(())
+}
+
+/// Entrada tipada que vincula uma proposta não-autorizativa de `M3` (`ModelProposal`)
+/// ao seu pin verificável (`VerifiedModelPinConfig`) e raiz opcional verificada pelo
+/// `SemanticInferenceRouter` (`INT-04`).
+#[derive(Debug, Clone)]
+pub struct PinnedModelProposalInput {
+    pub pin_config: VerifiedModelPinConfig,
+    pub proposal: ModelProposal,
+    pub routed_inference_root: Option<Digest32>,
+}
+
+/// Valida fail-closed a aderência entre `VerifiedModelPinConfig`, `ModelProposal` e
+/// barreira de não-autoridade antes de converter a saída M3 em proposta cognitiva M2.
+pub fn validate_pinned_model_proposal(
+    input: &PinnedModelProposalInput,
+) -> Result<Digest32, PlanningError> {
+    let weights_digest = input
+        .pin_config
+        .weights_digest32()
+        .map_err(|err| match err {
+            ModelPinError::AuthorityBoundaryViolation { .. } => {
+                PlanningError::ModelAuthorityViolation(err.to_string())
+            }
+            other => PlanningError::InvalidModelPin(other.to_string()),
+        })?;
+
+    if input.proposal.is_unattested_remote() {
+        return Err(PlanningError::InvalidModelPin(
+            "proposta M3 remota não atestada (RemoteSnapshot) proibida na fronteira pinada INT-04"
+                .into(),
+        ));
+    }
+
+    match input.proposal.weight_pin {
+        WeightPin::LocalDigest(digest) if digest == weights_digest => {}
+        WeightPin::LocalDigest(digest) => {
+            return Err(PlanningError::InvalidModelPin(format!(
+                "weights_sha256 da proposta ({}) diverge do pin verificado ({})",
+                digest.to_hex(),
+                weights_digest.to_hex()
+            )));
+        }
+        WeightPin::RemoteSnapshot { .. } => {
+            return Err(PlanningError::InvalidModelPin(
+                "WeightPin::RemoteSnapshot rejeitado em modo fail-closed (exige LocalDigest)"
+                    .into(),
+            ));
+        }
+    }
+
+    if input.proposal.model_id.trim() != input.pin_config.id.trim() {
+        return Err(PlanningError::InvalidModelPin(format!(
+            "model_id da proposta ('{}') diverge do pin verificado ('{}')",
+            input.proposal.model_id, input.pin_config.id
+        )));
+    }
+
+    if input.proposal.comparable.action_class.trim().is_empty() {
+        return Err(PlanningError::ModelProviderRejected(
+            "ModelProposal sem action_class não vazio".into(),
+        ));
+    }
+
+    if input.routed_inference_root == Some(Digest32::ZERO) {
+        return Err(PlanningError::InvalidModelPin(
+            "routed_inference_root não pode ser Digest32::ZERO".into(),
+        ));
+    }
+
+    Ok(weights_digest)
+}
+
+fn bind_model_proposal_metadata(
+    record: &mut WorkerExecutionRecord,
+    model_input: &PinnedModelProposalInput,
+    weights_digest: Digest32,
+) {
+    if !record.evidence_refs.contains(&weights_digest) {
+        record.evidence_refs.push(weights_digest);
+    }
+    let proposal_digest = model_input.proposal.comparable.proposal_digest;
+    if proposal_digest != Digest32::ZERO && !record.evidence_refs.contains(&proposal_digest) {
+        record.evidence_refs.push(proposal_digest);
+    }
+    if let Some(root) = model_input.routed_inference_root {
+        if !record.evidence_refs.contains(&root) {
+            record.evidence_refs.push(root);
+        }
+    }
+    record.confidence_bps = model_input.proposal.confidence_bps;
+    record.uncertainty_note = Some(format!(
+        "model proposal ({}@{}) is non-authoritative (holds_keys=false, writes_evidence=false, releases_effect=false)",
+        model_input.pin_config.id, model_input.pin_config.model_version
+    ));
+}
+
+/// Converte diretamente uma [`ModelProposal`] validada em proposta cognitiva `(Plan, WorkerExecutionRecord)`
+/// nunca autorizativa para o caminho de planejamento aberto (sem fallback implícito "sem modelo").
+pub fn convert_model_proposal_to_plan_record(
+    intent: &WorkIntent,
+    model_input: &PinnedModelProposalInput,
+    protected: bool,
+) -> Result<(Plan, WorkerExecutionRecord), PlanningError> {
+    let weights_digest = validate_pinned_model_proposal(model_input)?;
+    let normalized = model_input.proposal.comparable.normalized();
+    let step = PlanStep {
+        step_id: "step-1".into(),
+        action: normalized.action_class,
+        protected,
+    };
+    let (plan, mut record) = build_plan_record(intent, vec![step]);
+    bind_model_proposal_metadata(&mut record, model_input, weights_digest);
+    Ok((plan, record))
 }
