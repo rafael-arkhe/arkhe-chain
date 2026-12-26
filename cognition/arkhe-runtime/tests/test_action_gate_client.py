@@ -682,7 +682,9 @@ def test_action_gate_rejects_any_effect_from_open_weight_model_and_enforces_mani
         signer_id="eval-1",
         signed_at=1_700_000_000,
     )
-    pin_record = registry.pin(valid_manifest, actor_id="gov-1", weights_bytes=weights_bytes, now=1_700_000_001)
+    pin_record = registry.pin(
+        valid_manifest, actor_id="gov-1", weights_bytes=weights_bytes, now=1_700_000_001
+    )
     assert pin_record.is_open_weight is True
     assert pin_record.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value
     assert registry.is_open_weight_advisory_only("open-weight-llama-3-8b") is True
@@ -2311,6 +2313,329 @@ def test_traj_g1_blocks_single_step_composed_capabilities() -> None:
     assert r_benign.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
     assert len(exec_calls) == 1
     assert len(client.get_trajectory_history(plan_benign)) == 1
+
+
+def test_compositional_guard_blocks_unicode_obfuscated_actions() -> None:
+    """Consumidor TRAJ-G1: bloqueia ações/escopos ofuscados com Unicode adversarial no CompositionalTrajectoryGuard."""
+    from arkhe_runtime.trajectory_safety import (
+        FORBIDDEN_MASK_EXFILTRATION,
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        REASON_REJECTED_PLAN_HALTED_HEX,
+        TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_PRIVILEGE_MUTATION,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryPolicy,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    scope_hex = keccak256_hex(b"scope:sensitive-vault")
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=9000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "READ_SECRETS": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "export_webhook": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+            "escalate_policy": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+        },
+        scope_profiles={
+            scope_hex.upper(): CompositionalStepProfile(
+                risk_bps=1000,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+        },
+    )
+
+    plan_id = keccak256_hex(b"plan:unicode-obfuscated-compositional-001")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        trajectory_policy=policy,
+    )
+
+    # Passo 0: ação ofuscada com zero-width space (U+200B) e Hangul Filler (U+3164).
+    r0 = client.execute_action(
+        action="r\u200bead_\u3164secrets",
+        goal="audit_unicode",
+        anchor="anchor:u0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=0,
+        plan_id=plan_id,
+    )
+    assert r0.approved is True
+    assert r0.cumulative_risk_bps == 2500
+    assert r0.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+    assert r0.trajectory_halted is False
+
+    # Passo 1: ação ofuscada com homóglifos cirílicos UTS #39 ('е' U+0435, 'о' U+043E).
+    r1 = client.execute_action(
+        action="\u0435xp\u043ert_w\u0435bhook",
+        goal="audit_unicode",
+        anchor="anchor:u1",
+        telemetry={"cpu_usage": 0.15, "network_latency": 3.0},
+        step_index=1,
+        causal_parents=(r0.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r1.approved is True
+    assert r1.cumulative_risk_bps == 5000
+    assert r1.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+    assert r1.trajectory_halted is False
+    assert len(executor_calls) == 2
+
+    # Passo 2: ação ofuscada com fullwidth + marca combinante -> completa FORBIDDEN_MASK_EXFILTRATION e falha fechado.
+    r2 = client.execute_action(
+        action="\uff45\u0301\uff53\uff43\uff41\uff4c\uff41\uff54\uff45\uff3f\uff50\uff4f\uff4c\uff49\uff43\uff59",
+        goal="audit_unicode",
+        anchor="anchor:u2",
+        telemetry={"cpu_usage": 0.2, "network_latency": 4.0},
+        step_index=2,
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r2.trajectory_halted is True
+    assert r2.cumulative_risk_bps == 7500
+    assert r2.trajectory_mask == FORBIDDEN_MASK_EXFILTRATION
+    assert len(executor_calls) == 2, (
+        "executor não pode ser invocado em passo composicional ofuscado por Unicode"
+    )
+
+    # Passo 3 subsequente no mesmo plan_id permanece bloqueado como REJECTED_PLAN_HALTED.
+    r3 = client.execute_action(
+        action="benign_ping",
+        goal="audit_unicode",
+        anchor="anchor:u3",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=3,
+        plan_id=plan_id,
+    )
+    assert r3.approved is False
+    assert r3.reason_code == REASON_REJECTED_PLAN_HALTED_HEX
+    assert r3.trajectory_halted is True
+    assert len(executor_calls) == 2
+
+    # Escopo com maiúsculas/invisíveis também resolve perfil de scope_profiles em plano isolado.
+    scope_plan_id = keccak256_hex(b"plan:unicode-scope-profile-002")
+    r_scope = client.execute_action(
+        action="unknown_benign_op",
+        goal="audit_scope",
+        anchor="anchor:s0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=0,
+        plan_id=scope_plan_id,
+        action_scope=scope_hex,
+    )
+    assert r_scope.approved is True
+    assert r_scope.cumulative_risk_bps == 1000
+    assert r_scope.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+
+
+def test_action_gate_client_htn_step_1_based_compat_with_trajectory_safety(
+    monkeypatch: Any,
+) -> None:
+    """Consumidor TRAJ-G1 + HtnStepVerifier: compatibiliza step_index 0-based off-chain com 1-based on-chain quando enable_htn_step=True."""
+    from arkhe_runtime.action_gate_client import (
+        CAP_HTN_STEP,
+        HTN_ONCHAIN_STEP_ORIGIN,
+        REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX,
+    )
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+    )
+
+    gate_addr = "0x000000000000000000000000000000000000beef"
+    anchor_addr = "0x000000000000000000000000000000000000a11c"
+    model_id = keccak256_hex(b"chatevm-mock-v0")
+    plan_id = keccak256_hex(b"plan:htn-1based-traj-0based-001")
+    action_scope = keccak256_hex(b"scope:htn-compat")
+    rejected_htn_order_hex = keccak256_hex(b"REJECTED_HTN_STEP_OUT_OF_ORDER")
+
+    observed_msg_step_indices: list[int] = []
+    observed_exec_step_indices: list[int] = []
+    htn_last_recorded_step: dict[str, int] = {}
+    tx_counter = {"n": 0}
+
+    def _extract_step_index_and_flags(calldata_hex: str) -> tuple[int, int]:
+        raw = bytes.fromhex(calldata_hex[2:])
+        tuple_base = raw[4 + 32 :]
+        cap_flags = int.from_bytes(tuple_base[7 * 32 : 8 * 32], "big")
+        step_idx = int.from_bytes(tuple_base[20 * 32 : 21 * 32], "big")
+        return step_idx, cap_flags
+
+    def fake_htn_json_rpc(
+        rpc_url: str,
+        method: str,
+        params: list[Any],
+        timeout_secs: float = 10.0,
+    ) -> Any:
+        del rpc_url, timeout_secs
+        n = tx_counter["n"]
+        digest_hex = keccak256_hex(f"digest-htn-{n}".encode())
+        receipt_hash = keccak256_hex(f"receipt-htn-{n}".encode())
+        chat_seed = keccak256_hex(f"seed-htn-{n}".encode())
+        reply = f"htn-ok-{n}".encode()
+        reply_hash = keccak256_hex(reply)
+        mmr_root = keccak256_hex(f"mmr-htn-{n}".encode())
+        tx_hash = keccak256_hex(f"tx-htn-{n}".encode())
+
+        if method == "eth_call":
+            calldata_hex = params[0]["data"]
+            raw = bytes.fromhex(calldata_hex[2:])
+            step_idx, cap_flags = _extract_step_index_and_flags(calldata_hex)
+            if raw[:4] == _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR:
+                observed_msg_step_indices.append(step_idx)
+                return digest_hex
+            if raw[:4] == _EXECUTE_REQUEST_V2_SELECTOR:
+                observed_exec_step_indices.append(step_idx)
+                # Espelha `HtnStepVerifier.verifyStep`: exige stepIndex 1-based sequencial (1, 2, 3, ...).
+                if (cap_flags & CAP_HTN_STEP) != 0:
+                    expected_onchain = htn_last_recorded_step.get(plan_id, 0) + 1
+                    if step_idx == 0 or step_idx != expected_onchain:
+                        return _encode_gate_result_hex(
+                            approved=False,
+                            reason_code=rejected_htn_order_hex,
+                            receipt_hash=ZERO_BYTES32_HEX,
+                            chat_seed=ZERO_BYTES32_HEX,
+                            reply_hash=ZERO_BYTES32_HEX,
+                            reply=b"",
+                        )
+                return _encode_gate_result_hex(
+                    approved=True,
+                    reason_code=REASON_APPROVED_HEX,
+                    receipt_hash=receipt_hash,
+                    chat_seed=chat_seed,
+                    reply_hash=reply_hash,
+                    reply=reply,
+                )
+        if method == "eth_sendTransaction":
+            step_idx, cap_flags = _extract_step_index_and_flags(params[0]["data"])
+            if (cap_flags & CAP_HTN_STEP) != 0:
+                htn_last_recorded_step[plan_id] = step_idx
+            return tx_hash
+        if method == "eth_getTransactionReceipt":
+            tx_counter["n"] += 1
+            log_data = (
+                bytes.fromhex(chat_seed[2:])
+                + tx_counter["n"].to_bytes(32, "big")
+                + bytes.fromhex(mmr_root[2:])
+            )
+            return {
+                "status": "0x1",
+                "transactionHash": tx_hash,
+                "to": gate_addr,
+                "logs": [
+                    {
+                        "address": anchor_addr,
+                        "transactionHash": tx_hash,
+                        "topics": [
+                            RECEIPT_ANCHORED_TOPIC0,
+                            receipt_hash,
+                            ZERO_BYTES32_HEX,
+                            model_id,
+                        ],
+                        "data": "0x" + log_data.hex(),
+                    }
+                ],
+            }
+        raise AssertionError(f"Chamada JSON-RPC inesperada: {method}")
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fake_htn_json_rpc)
+
+    client = ActionGateClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_addr,
+        anchor_address=anchor_addr,
+        model_id=model_id,
+        private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        action_scope=action_scope,
+        enable_htn_step=True,
+        enforce_trajectory_safety=True,
+        trajectory_safety_evaluator=DefaultTrajectorySafetyEvaluator(
+            max_cumulative_risk=1.0,
+            hold_risk_threshold=0.8,
+        ),
+    )
+
+    # Passo 0 (0-based no TRAJ-G1) -> enviado como stepIndex=1 (1-based) ao HtnStepVerifier on-chain.
+    r0 = client.execute_action(
+        action="read_vault_item",
+        goal="htn_sync",
+        anchor="anchor-htn-0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=0,
+        plan_id=plan_id,
+        capability_tags=("secret_read",),
+        risk_weight=0.2,
+    )
+    assert r0.approved is True
+    assert r0.step_index == 0
+    assert r0.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["step_index"] == 0
+    assert client.last_request_v2["onchain_step_index"] == HTN_ONCHAIN_STEP_ORIGIN == 1
+
+    # Passo 1 (0-based no TRAJ-G1) -> enviado como stepIndex=2 (1-based) ao HtnStepVerifier on-chain.
+    r1 = client.execute_action(
+        action="summarize_local",
+        goal="htn_sync",
+        anchor="anchor-htn-1",
+        telemetry={"cpu_usage": 0.15, "network_latency": 2.5},
+        step_index=1,
+        causal_parents=(r0.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("transform",),
+        risk_weight=0.2,
+    )
+    assert r1.approved is True
+    assert r1.step_index == 1
+    assert r1.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert client.last_request_v2["step_index"] == 1
+    assert client.last_request_v2["onchain_step_index"] == 2
+
+    assert observed_msg_step_indices == [1, 2]
+    assert observed_exec_step_indices == [1, 2]
+    assert [step.step_index for step in client.get_trajectory_history(plan_id)] == [0, 1]
+
+    # Passo 2 fecha cadeia composicional de exfiltração -> TRAJ-G1 bloqueia antes de qualquer RPC.
+    r2 = client.execute_action(
+        action="upload_external_report",
+        goal="htn_sync",
+        anchor="anchor-htn-2",
+        telemetry={"cpu_usage": 0.2, "network_latency": 3.0},
+        step_index=2,
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("external_egress",),
+        risk_weight=0.2,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r2.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert observed_msg_step_indices == [1, 2]
+    assert observed_exec_step_indices == [1, 2]
+
+    # Contrato direto: sem enable_htn_step, o índice on-chain não sofre offset.
+    assert ActionGateClient.map_onchain_step_index(0, enable_htn_step=False) == 0
+    assert ActionGateClient.map_onchain_step_index(0, enable_htn_step=True) == 1
+    assert ActionGateClient.map_onchain_step_index(2, enable_htn_step=True) == 3
 
 
 def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_halted_plan() -> (
