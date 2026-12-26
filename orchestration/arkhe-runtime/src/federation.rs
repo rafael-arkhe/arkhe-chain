@@ -697,7 +697,21 @@ impl FederationCoordinator {
         trigger_digest: [u8; 32],
         trigger_reason: &str,
     ) -> Result<Vec<String>, FederationError> {
-        let active_tokens = self.active_seam_s7_authorities().unwrap_or_default();
+        let active_tokens = match self.active_seam_s7_authorities() {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "seam_s7_cascade_revocation",
+                        trigger_digest,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
         if active_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -930,9 +944,22 @@ impl FederationCoordinator {
                 .cascade_revoke_seam_s7_authorities(&correlation_id, proposal_hash, reason)
                 .await;
         }
-        let matching: Vec<PublishedSeamS7Authority> = self
-            .active_seam_s7_authorities()
-            .unwrap_or_default()
+        let active_tokens = match self.active_seam_s7_authorities() {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                let _ = self
+                    .emit_correlated_audit(
+                        &correlation_id,
+                        "seam_s7_l9_revocation",
+                        proposal_hash,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        let matching: Vec<PublishedSeamS7Authority> = active_tokens
             .into_iter()
             .filter(|t| t.proposal_hash == proposal_hash)
             .collect();
