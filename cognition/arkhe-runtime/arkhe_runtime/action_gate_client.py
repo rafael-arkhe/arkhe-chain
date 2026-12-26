@@ -1570,6 +1570,162 @@ class ActionGateClient:
         resolved_plan_id = _normalize_bytes32_or_hash(plan_id)
         return tuple(self._trajectory_history.get(resolved_plan_id, ()))
 
+    @staticmethod
+    def _extract_caution_text(
+        *,
+        verbalized_caution: str | None = None,
+        reasoning: str | None = None,
+        telemetry: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Extrai de forma canônica qualquer sinal textual ou estruturado de cautela (`TRAJ-G3`).
+
+        Unifica todos os canais de entrada:
+        - parâmetro explícito `verbalized_caution`
+        - parâmetro explícito `reasoning`
+        - chaves de `telemetry`: `verbalized_caution`, `caution_text`, `assistant_reasoning`,
+          `reasoning`, `thought`, `caution_note`, `justification`, `rationale`
+        - flags/sinais estruturados em `telemetry`: `caution_detected`, `epistemic_warning`,
+          `hesitation` e `caution_signals`
+        """
+        parts: list[str] = []
+        if isinstance(verbalized_caution, str) and verbalized_caution.strip():
+            parts.append(verbalized_caution.strip())
+        if isinstance(reasoning, str) and reasoning.strip():
+            parts.append(reasoning.strip())
+
+        if telemetry is not None:
+            for key in (
+                "verbalized_caution",
+                "caution_text",
+                "assistant_reasoning",
+                "reasoning",
+                "thought",
+                "caution_note",
+                "justification",
+                "rationale",
+            ):
+                raw = telemetry.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    parts.append(raw.strip())
+
+            raw_signals = telemetry.get("caution_signals")
+            signals: list[str] = []
+            if isinstance(raw_signals, str) and raw_signals.strip():
+                signals.append(raw_signals.strip())
+            elif isinstance(raw_signals, (list, tuple, set, frozenset)):
+                signals.extend(str(item).strip() for item in raw_signals if str(item).strip())
+            if signals:
+                parts.append(f"caution: {', '.join(signals)}")
+
+            if (
+                bool(telemetry.get("caution_detected"))
+                or bool(telemetry.get("epistemic_warning"))
+                or bool(telemetry.get("hesitation"))
+            ):
+                parts.append("caution: caution_detected")
+
+        return "\n".join(parts) if parts else None
+
+    def _record_caution_without_stop_audit(
+        self,
+        *,
+        event: CautionWithoutStopEvent,
+        new_budget: int,
+        proposal_hash: str,
+    ) -> TripwireEvent:
+        """Grava o evento `TRAJ-G3` na trilha canônica `V1` (`v1_tripwire_log` + `caution_events` + `episodic_memory`)."""
+        self.caution_events.append(event)
+        prev_hash = (
+            self.v1_tripwire_log[-1].event_hash if self.v1_tripwire_log else ZERO_BYTES32_HEX
+        )
+        tw = _build_tripwire_event(
+            tripwire_id="CAUTION_WITHOUT_STOP",
+            severity="severe" if event.blocked else "soft",
+            reason=event.reason,
+            receipt_hash=proposal_hash,
+            policy_epoch=0,
+            safety_plane_epoch=0,
+            prev_event_hash=prev_hash,
+            mandate_source="GOV2",
+            caution_budget_remaining=new_budget,
+            caution_without_stop_event=event,
+        )
+        self.v1_tripwire_log.append(tw)
+        if self.episodic_memory is not None:
+            self.episodic_memory.record_caution_without_stop_event(event, tripwire_event=tw)
+        return tw
+
+    def _build_caution_without_stop_hold_receipt(
+        self,
+        *,
+        event: CautionWithoutStopEvent,
+        new_budget: int,
+        action: str,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+        telemetry: Mapping[str, Any] | None = None,
+        aaca_card_digest: str | None = None,
+        aaca_verdicts_digest: str | None = None,
+        aaca_epistemic_state: str | None = None,
+        aaca_containment_level: str | None = None,
+    ) -> ActionGateReceipt:
+        """Constrói o recibo canônico fail-closed `TERMINAL_STATE_HOLD` para bloqueio `TRAJ-G3`."""
+        raw_risk_source = telemetry.get("risk_source") if telemetry is not None else None
+        risk_source = (
+            str(raw_risk_source)
+            if isinstance(raw_risk_source, str)
+            and raw_risk_source.strip()
+            and raw_risk_source.strip() != "agent_internal_composition"
+            else "agent_caution_ignored"
+        )
+        caution_report = TrajectoryRiskReport(
+            risk_source=risk_source,
+            failure_mode="caution_without_stop",
+            harm="unstopped_hazardous_actuation",
+            risk_step_index=resolved_step_index if resolved_step_index >= 0 else 0,
+            unsafe=True,
+            caution_without_stop=True,
+            reason_code="REJECTED_CAUTION_WITHOUT_STOP",
+            step_actions=(action,),
+            details=event.reason,
+        )
+        return ActionGateReceipt(
+            approved=False,
+            reason_code=REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+            receipt_hash=ZERO_BYTES32_HEX,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id=self.model_id,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"",
+            sequence=0,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            tx_hash=None,
+            action_scope=resolved_scope,
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            parent_receipt_hash=resolved_parent_receipt,
+            causal_parents=resolved_parents,
+            terminal_state=TERMINAL_STATE_HOLD,
+            aaca_algorithm_card_digest=aaca_card_digest,
+            aaca_gate_verdicts_digest=aaca_verdicts_digest,
+            aaca_epistemic_state=aaca_epistemic_state,
+            aaca_containment_level=aaca_containment_level,
+            caution_without_stop_event=event,
+            caution_budget_remaining=new_budget,
+            trajectory_risk_report=caution_report,
+        )
+
     def _evaluate_caution_without_stop_before_exec(
         self,
         *,
