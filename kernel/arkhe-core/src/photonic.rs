@@ -98,6 +98,10 @@ pub const GNMI_TELEMETRY_CADENCE_MS: u64 = 100;
 /// Idade máxima permitida para a última amostra gNMI (100 ms em nanossegundos).
 pub const GNMI_MAX_AGE_NS: u64 = 100_000_000;
 
+/// Janela máxima permitida (teto absoluto fail-closed) para a idade de `freshness_ns`
+/// do descritor [`OpticalCandidateAct`] em relação ao instante observado (5 s em nanossegundos).
+pub const MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS: u64 = 5_000_000_000;
+
 /// Segundos em 24 horas para normalização determinística de `PHOT-I12` (`pre-FEC BER`).
 pub const PHOT_I12_SECONDS_PER_DAY: u128 = 86_400;
 
