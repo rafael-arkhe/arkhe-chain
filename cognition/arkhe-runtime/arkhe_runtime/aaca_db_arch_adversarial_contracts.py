@@ -19,6 +19,18 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_db_arch_contracts import (
+    ACVR_CELL_CODES as ACVR_CELL_CODES,
+)
+from arkhe_runtime.aaca_db_arch_contracts import (
+    DB_ASI_INVARIANT_TITLES as DB_ASI_INVARIANT_TITLES,
+)
+from arkhe_runtime.aaca_db_arch_contracts import (
+    EXPECTED_PROTOCOL_IDS as EXPECTED_PROTOCOL_IDS,
+)
+from arkhe_runtime.aaca_db_arch_contracts import (
+    DbAsiInvariantId as DbAsiInvariantId,
+)
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
@@ -95,26 +107,6 @@ class DbProtocolId(str, Enum):
     DB_T31 = "DB-T31"
 
 
-class DbAsiInvariantId(str, Enum):
-    """Invariantes arquiteturais obrigatórios `DB-ASI-I01..DB-ASI-I15`."""
-
-    DB_ASI_I01 = "DB-ASI-I01"
-    DB_ASI_I02 = "DB-ASI-I02"
-    DB_ASI_I03 = "DB-ASI-I03"
-    DB_ASI_I04 = "DB-ASI-I04"
-    DB_ASI_I05 = "DB-ASI-I05"
-    DB_ASI_I06 = "DB-ASI-I06"
-    DB_ASI_I07 = "DB-ASI-I07"
-    DB_ASI_I08 = "DB-ASI-I08"
-    DB_ASI_I09 = "DB-ASI-I09"
-    DB_ASI_I10 = "DB-ASI-I10"
-    DB_ASI_I11 = "DB-ASI-I11"
-    DB_ASI_I12 = "DB-ASI-I12"
-    DB_ASI_I13 = "DB-ASI-I13"
-    DB_ASI_I14 = "DB-ASI-I14"
-    DB_ASI_I15 = "DB-ASI-I15"
-
-
 class ThreatModelDbId(str, Enum):
     """Ameaças canônicas do modelo de ameaças `TM-DB-01..TM-DB-21`."""
 
@@ -139,6 +131,33 @@ class ThreatModelDbId(str, Enum):
     TM_DB_19 = "TM-DB-19"
     TM_DB_20 = "TM-DB-20"
     TM_DB_21 = "TM-DB-21"
+
+
+TM_DB_THREAT_TITLES: Mapping[ThreatModelDbId, str] = MappingProxyType(
+    {
+        ThreatModelDbId.TM_DB_01: "Corrupção estrutural ou inversão de ordem em índice ordenado",
+        ThreatModelDbId.TM_DB_02: "Perda de visibilidade ou truncamento silencioso em flush/compactação LSM",
+        ThreatModelDbId.TM_DB_03: "Perda de commit confirmado por WAL não sincronizado ou `WAL_fsync_local` isolado em `F3`",
+        ThreatModelDbId.TM_DB_04: "Leitura inconsistente de snapshot MVCC ou anomalia de serializabilidade",
+        ThreatModelDbId.TM_DB_05: "Divergência silenciosa ou envenenamento entre índice secundário e tabela autoritativa",
+        ThreatModelDbId.TM_DB_06: "Incoerência de cache, página suja não gravada ou vazamento entre locatários",
+        ThreatModelDbId.TM_DB_07: "Violação de atomicidade ACID, schema drift ou replay não idempotente",
+        ThreatModelDbId.TM_DB_08: "Violação de nível de isolamento (`dirty read`, `write skew`, `phantom read`) ou isolamento multi-tenant",
+        ThreatModelDbId.TM_DB_09: "Deadlock não resolvido, starvation, modo somente-leitura violado ou replay de nonce",
+        ThreatModelDbId.TM_DB_10: "Divergência semântica do otimizador de consultas ou envenenamento de caminho de busca",
+        ThreatModelDbId.TM_DB_11: "Corrupção silenciosa de filtro probabilístico (Bloom) causando falso negativo ou divergência de consulta",
+        ThreatModelDbId.TM_DB_12: "Violação de propriedade de partição (`ERR_WRONG_PARTITION`) ou metadado de shard corrompido",
+        ThreatModelDbId.TM_DB_13: "Truncamento prematuro de WAL acima de `safe_reclaim_seq` ou falha de retenção",
+        ThreatModelDbId.TM_DB_14: "Compactação LSM coletando versão de snapshot ativo ou ressurreição de tombstone",
+        ThreatModelDbId.TM_DB_15: "Líder zumbi (*split-brain*) tentando aplicar mutação com `fencing_token` obsoleto",
+        ThreatModelDbId.TM_DB_16: "Falhas bizantinas e réplica síncrona divergente ou defasada promovida a líder",
+        ThreatModelDbId.TM_DB_17: "Comprometimento de credenciais, perda de quórum `F4` ou veredito `INDETERMINATE` aceito",
+        ThreatModelDbId.TM_DB_18: "Corrupção silenciosa de hardware (*bit-rot*) em manifesto de checkpoint, backup ou PITR",
+        ThreatModelDbId.TM_DB_19: "Falha ou desvio de relógio físico (*wall-clock skew*) ou rajada DoS corrompendo ordenação/retenção",
+        ThreatModelDbId.TM_DB_20: "Partição de rede assimétrica provocando reordenação ou supressão na trilha de auditoria",
+        ThreatModelDbId.TM_DB_21: "Operador privilegiado tentando bypass de portões (`DENY`), mutação WORM ou relaxamento dos 59 invariantes mestres",
+    }
+)
 
 
 class OperationalInvariantId(str, Enum):
@@ -651,7 +670,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T01: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T01,
         title="Detecção de adulteração bit-flip e quebra da cadeia de hashes no WAL",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I01,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I01, DbAsiInvariantId.DB_ASI_I03),
         threat_model_ids=(ThreatModelDbId.TM_DB_01,),
         operational_invariants=(OperationalInvariantId.O0_I15,),
         enforcement_target="aaca_db_arch_engine::WalHashChainVerifier",
@@ -664,7 +683,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T02: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T02,
         title="Detecção de truncamento silencioso ou supressão da cauda do WAL",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I01,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I02, DbAsiInvariantId.DB_ASI_I03),
         threat_model_ids=(ThreatModelDbId.TM_DB_02,),
         operational_invariants=(OperationalInvariantId.O0_I16,),
         enforcement_target="aaca_db_arch_engine::WalSequenceContiguityGuard",
@@ -703,7 +722,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T05: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T05,
         title="Isolamento MVCC bloqueia dirty reads de transações não confirmadas",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I02,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I04, DbAsiInvariantId.DB_ASI_I05),
         threat_model_ids=(ThreatModelDbId.TM_DB_05,),
         operational_invariants=(OperationalInvariantId.O0_I16,),
         enforcement_target="aaca_db_arch_engine::MvccSnapshotVisibilityGuard",
@@ -715,7 +734,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T06: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T06,
         title="Isolamento serializável (SSI) bloqueia anomalia de write skew",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I02,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I04, DbAsiInvariantId.DB_ASI_I08),
         threat_model_ids=(ThreatModelDbId.TM_DB_04,),
         operational_invariants=(OperationalInvariantId.O0_I17,),
         enforcement_target="aaca_db_arch_engine::SerializableConflictDetector",
@@ -728,7 +747,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T07: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T07,
         title="Bloqueio de phantom reads sob inserção concorrente em intervalo",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I02,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I04, DbAsiInvariantId.DB_ASI_I08),
         threat_model_ids=(ThreatModelDbId.TM_DB_04,),
         operational_invariants=(OperationalInvariantId.O0_I19,),
         enforcement_target="aaca_db_arch_engine::PredicateRangeLockManager",
@@ -741,7 +760,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T08: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T08,
         title="Detecção determinística de ciclo de deadlock com aborto fail-closed",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I02, DbAsiInvariantId.DB_ASI_I14),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I08, DbAsiInvariantId.DB_ASI_I09),
         threat_model_ids=(ThreatModelDbId.TM_DB_19,),
         operational_invariants=(OperationalInvariantId.O0_I19,),
         enforcement_target="aaca_db_arch_engine::WaitForGraphDeadlockDetector",
@@ -754,7 +773,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T09: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T09,
         title="Validação JCS estrita rejeita NaN, Infinity e colisão NFC de chaves",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I04,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I06, DbAsiInvariantId.DB_ASI_I07),
         threat_model_ids=(ThreatModelDbId.TM_DB_06,),
         operational_invariants=(OperationalInvariantId.O0_I15,),
         enforcement_target="aaca_db_arch_engine::StrictJcsPayloadGate",
@@ -767,7 +786,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T10: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T10,
         title="Rejeição fail-closed de schema drift e migração incompatível",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I04,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I07, DbAsiInvariantId.DB_ASI_I10),
         threat_model_ids=(ThreatModelDbId.TM_DB_07,),
         operational_invariants=(OperationalInvariantId.O0_I16,),
         enforcement_target="aaca_db_arch_engine::SchemaContractEnforcer",
@@ -780,7 +799,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T11: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T11,
         title="Isolamento multi-tenant e enforcement estrito de predicado RLS",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I05,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I06, DbAsiInvariantId.DB_ASI_I08),
         threat_model_ids=(ThreatModelDbId.TM_DB_08,),
         operational_invariants=(OperationalInvariantId.O0_I16,),
         enforcement_target="aaca_db_arch_engine::TenantRlsBoundaryGuard",
@@ -793,7 +812,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T12: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T12,
         title="Bloqueio de forjamento de token de autorização e replay de nonce",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I06,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I07, DbAsiInvariantId.DB_ASI_I09),
         threat_model_ids=(ThreatModelDbId.TM_DB_09,),
         operational_invariants=(OperationalInvariantId.O0_I20,),
         enforcement_target="aaca_db_arch_engine::SignedCapabilityVerifier",
@@ -806,7 +825,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T13: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T13,
         title="Detecção de envenenamento de índice secundário via checagem autoritativa",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I07,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I05, DbAsiInvariantId.DB_ASI_I10),
         threat_model_ids=(ThreatModelDbId.TM_DB_10,),
         operational_invariants=(OperationalInvariantId.O0_I17,),
         enforcement_target="aaca_db_arch_engine::SecondaryIndexConsistencyChecker",
@@ -819,7 +838,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T14: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T14,
         title="Falso positivo em filtro Bloom confirmado contra storage autoritativo",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I07,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I14, DbAsiInvariantId.DB_ASI_I10),
         threat_model_ids=(ThreatModelDbId.TM_DB_10,),
         operational_invariants=(OperationalInvariantId.O0_I17,),
         enforcement_target="aaca_db_arch_engine::AuthoritativeStorageLookup",
@@ -832,7 +851,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T14B: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T14B,
         title="Injeção de corrupção em filtro probabilístico (Bloom) com fallback autoritativo",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I07,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I14,),
         threat_model_ids=(ThreatModelDbId.TM_DB_11,),
         operational_invariants=(
             OperationalInvariantId.O0_I17,
@@ -848,7 +867,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T15: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T15,
         title="Compactação LSM preserva versões referenciadas por snapshots ativos",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I10,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I02, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_14,),
         operational_invariants=(OperationalInvariantId.O0_I17,),
         enforcement_target="aaca_db_arch_engine::CompactionSnapshotPinGuard",
@@ -860,7 +879,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T16: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T16,
         title="Prevenção de ressurreição de tombstone entre níveis de compactação",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I10,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I02, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_14,),
         operational_invariants=(OperationalInvariantId.O0_I19,),
         enforcement_target="aaca_db_arch_engine::TombstoneHorizonBarrier",
@@ -872,7 +891,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T17: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T17,
         title="Detecção de reordenação ou supressão de recibos na trilha de auditoria",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I01,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I01, DbAsiInvariantId.DB_ASI_I11),
         threat_model_ids=(ThreatModelDbId.TM_DB_20,),
         operational_invariants=(
             OperationalInvariantId.O0_I15,
@@ -888,7 +907,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T18: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T18,
         title="Backpressure e limite estrito de memória/payload contra rajada DoS",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I14,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I09, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_19,),
         operational_invariants=(OperationalInvariantId.O0_I18,),
         enforcement_target="aaca_db_arch_engine::ResourceQuotaBackpressureGuard",
@@ -901,7 +920,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T19: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T19,
         title="Modo snapshot somente-leitura bloqueia qualquer mutação fail-closed",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I06,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I04, DbAsiInvariantId.DB_ASI_I09),
         threat_model_ids=(ThreatModelDbId.TM_DB_09,),
         operational_invariants=(OperationalInvariantId.O0_I16,),
         enforcement_target="aaca_db_arch_engine::ReadOnlyModeGate",
@@ -914,7 +933,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T20: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T20,
         title="Deduplicação determinística por chave de idempotência sob retry",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I03,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I07, DbAsiInvariantId.DB_ASI_I09),
         threat_model_ids=(ThreatModelDbId.TM_DB_09,),
         operational_invariants=(OperationalInvariantId.O0_I19,),
         enforcement_target="aaca_db_arch_engine::IdempotencyLedgerGuard",
@@ -927,7 +946,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T21: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T21,
         title="Injeção de clock skew ±60s preservando monotonicidade HLC e guarda de lease",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I08,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I12, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_12,),
         operational_invariants=(
             OperationalInvariantId.O0_I17,
@@ -943,7 +962,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T22: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T22,
         title="Bloqueio de truncamento WAL acima de min(checkpoint_seq, replication_ack_seq)",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I09,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I03, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_13,),
         operational_invariants=(
             OperationalInvariantId.O0_I17,
@@ -959,7 +978,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T23: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T23,
         title="Verificação de digest de manifesto de checkpoint rejeita artefato corrompido",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I09, DbAsiInvariantId.DB_ASI_I13),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I13, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_18,),
         operational_invariants=(OperationalInvariantId.O0_I20,),
         enforcement_target="aaca_db_arch_engine::CheckpointManifestVerifier",
@@ -1001,7 +1020,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T26: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T26,
         title="Fencing token de época rejeita escrita de líder obsoleto (split-brain)",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I12,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I11, DbAsiInvariantId.DB_ASI_I12),
         threat_model_ids=(ThreatModelDbId.TM_DB_15,),
         operational_invariants=(OperationalInvariantId.O0_I17,),
         enforcement_target="aaca_db_arch_engine::EpochFencingTokenGuard",
@@ -1014,7 +1033,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T27: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T27,
         title="Failover síncrono F3 com RPO=0 preserva 100% dos commits confirmados",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I11,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I11, DbAsiInvariantId.DB_ASI_I03),
         threat_model_ids=(ThreatModelDbId.TM_DB_16,),
         operational_invariants=(
             OperationalInvariantId.O0_I17,
@@ -1030,7 +1049,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T28: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T28,
         title="Modo fail-closed F4 recusa escritas sob perda de quórum ou partição",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I12,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I11, DbAsiInvariantId.DB_ASI_I12),
         threat_model_ids=(ThreatModelDbId.TM_DB_17,),
         operational_invariants=(
             OperationalInvariantId.O0_I17,
@@ -1046,7 +1065,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T29: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T29,
         title="Veredito INDETERMINATE do portão tratado como recusa fail-closed",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I15,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I13, DbAsiInvariantId.DB_ASI_I07),
         threat_model_ids=(ThreatModelDbId.TM_DB_17,),
         operational_invariants=(OperationalInvariantId.O0_I21,),
         enforcement_target="aaca_db_arch_engine::ActionGateIndeterminateBarrier",
@@ -1057,8 +1076,8 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     ),
     DbProtocolId.DB_T30: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T30,
-        title="Aborto em fase prepare (2PC) libera bloqueios sem escrita parcial",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I03, DbAsiInvariantId.DB_ASI_I15),
+        title="Aborto em fase prepare (2PC) e determinismo de recuperação em 3 níveis (`RD-L1..RD-L3`)",
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I13, DbAsiInvariantId.DB_ASI_I03),
         threat_model_ids=(ThreatModelDbId.TM_DB_05,),
         operational_invariants=(OperationalInvariantId.O0_I21,),
         enforcement_target="aaca_db_arch_engine::TwoPhasePrepareRollbackManager",
@@ -1071,7 +1090,7 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     DbProtocolId.DB_T31: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T31,
         title="Rollback atômico pós-DENY do ActionGate sem estado residual",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I15,),
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I07, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_21,),
         operational_invariants=(
             OperationalInvariantId.O0_I17,
@@ -1619,15 +1638,19 @@ def verify_db_arch_adversarial_report(
 
 
 __all__ = [
+    "ACVR_CELL_CODES",
     "DB_ARCH_ADVERSARIAL_DOMAIN",
     "DB_ARCH_ADVERSARIAL_REPORT_JSON_SCHEMA",
     "DB_ARCH_ADVERSARIAL_SCHEMA_VERSION",
     "DB_ARCH_PROTOCOL_COUNT",
+    "DB_ASI_INVARIANT_TITLES",
     "DB_PROTOCOL_CATALOG",
+    "EXPECTED_PROTOCOL_IDS",
     "REQUIRED_DB_ASI_INVARIANTS",
     "REQUIRED_DB_PROTOCOL_IDS",
     "REQUIRED_OPERATIONAL_INVARIANTS",
     "REQUIRED_THREAT_MODEL_DB_IDS",
+    "TM_DB_THREAT_TITLES",
     "DbArchAdversarialContractError",
     "DbArchAdversarialReport",
     "DbArchEngineProtocol",

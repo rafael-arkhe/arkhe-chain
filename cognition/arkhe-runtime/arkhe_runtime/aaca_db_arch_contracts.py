@@ -22,13 +22,14 @@ import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 # =============================================================================
 # Constantes Canônicas AACA DB-ASI
 # =============================================================================
 
-AACA_DB_ARCH_VERSION: str = "1.0.0-draft"
+AACA_DB_ARCH_VERSION: str = "1.2.0-draft"
 JSON_SCHEMA_DRAFT_2020_12: str = "https://json-schema.org/draft/2020-12/schema"
 AACA_DB_ARCH_SCHEMA_BASE_URI: str = "https://arkhe.io/schemas/aaca-db-arch"
 
@@ -170,6 +171,35 @@ class DbAsiInvariantId(str, Enum):
     DB_ASI_I13 = "DB-ASI-I13"
     DB_ASI_I14 = "DB-ASI-I14"
     DB_ASI_I15 = "DB-ASI-I15"
+
+
+DB_ASI_INVARIANT_TITLES: Mapping[DbAsiInvariantId, str] = MappingProxyType(
+    {
+        DbAsiInvariantId.DB_ASI_I01: "Ordered Index Integrity",
+        DbAsiInvariantId.DB_ASI_I02: "LSM Visibility Integrity",
+        DbAsiInvariantId.DB_ASI_I03: "WAL Durability",
+        DbAsiInvariantId.DB_ASI_I04: "Snapshot Consistency",
+        DbAsiInvariantId.DB_ASI_I05: "Index–Table Equivalence",
+        DbAsiInvariantId.DB_ASI_I06: "Cache Coherence",
+        DbAsiInvariantId.DB_ASI_I07: "ACID Contract",
+        DbAsiInvariantId.DB_ASI_I08: "Isolation Correctness",
+        DbAsiInvariantId.DB_ASI_I09: "Lock Safety",
+        DbAsiInvariantId.DB_ASI_I10: "Query Semantic Integrity",
+        DbAsiInvariantId.DB_ASI_I11: "Replication Consistency",
+        DbAsiInvariantId.DB_ASI_I12: "Partition Ownership",
+        DbAsiInvariantId.DB_ASI_I13: "Recovery Correctness",
+        DbAsiInvariantId.DB_ASI_I14: "Probabilistic Filter Safety",
+        DbAsiInvariantId.DB_ASI_I15: "Reclamation Safety",
+    }
+)
+
+EXPECTED_PROTOCOL_IDS: tuple[str, ...] = (
+    *(f"DB-T{idx:02d}" for idx in range(1, 15)),
+    "DB-T14b",
+    *(f"DB-T{idx:02d}" for idx in range(15, 32)),
+)
+
+ACVR_CELL_CODES: frozenset[str] = frozenset({"P", "S", "—"})
 
 
 class O0ReconciliationClass(str, Enum):
@@ -825,12 +855,15 @@ __all__ = [
     "AACA_DB_ARCH_SCHEMA_BASE_URI",
     "AACA_DB_ARCH_SCHEMA_FILENAMES",
     "AACA_DB_ARCH_VERSION",
+    "ACVR_CELL_CODES",
     "COMMIT_RECEIPT_SCHEMA",
     "DB_ASI_BUNDLE_HASH_DOMAIN",
     "DB_ASI_ENFORCEMENT_VERDICT_SCHEMA",
+    "DB_ASI_INVARIANT_TITLES",
     "DB_ASI_MATURITY_VECTOR_SCHEMA",
     "DB_ASI_RECEIPT_HASH_DOMAIN",
     "DB_ASI_VERDICT_HASH_DOMAIN",
+    "EXPECTED_PROTOCOL_IDS",
     "F3_CAPABLE_MECHANISMS",
     "F_COVERED_BY_PROFILE",
     "JSON_SCHEMA_DRAFT_2020_12",
