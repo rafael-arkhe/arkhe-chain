@@ -2635,3 +2635,205 @@ def test_rollback_recovers_cleanly_from_cyclic_live_state_and_preserves_hydratio
     assert hydrated_handle == saved
     assert hydrated_live["layer1"] == {"status": "healthy", "step": 1}
     assert next_instance.kill_switch_engaged is False
+
+
+def test_ditl_approval_rejects_duplicate_keys_nan_and_unknown_fields_under_halt():
+    import time
+
+    from arkhe_runtime.metacognition import (
+        HALT_RECOVERY_OPERATION_ID,
+        AuthorityKeyRegistry,
+        DitlApprovalEnvelope,
+        DitlReplayRegistry,
+        GraduatedStage,
+        ProvisionalPermissionState,
+        ProvisionalPermissionToken,
+        generate_authority_keypair,
+    )
+
+    priv_hex, pub_hex = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    now = time.time()
+    epoch_id = 17
+
+    pass_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    def _make_pending_and_signed(nonce: str) -> tuple[ProvisionalPermissionToken, str, dict]:
+        pending = ProvisionalPermissionToken(
+            token_id=f"ephold-strict-{nonce}",
+            operation_id=HALT_RECOVERY_OPERATION_ID,
+            state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+            issued_at_unix_secs=now - 1.0,
+            ttl_secs=60.0,
+            stage=GraduatedStage.HALT,
+            epoch_id=epoch_id,
+        )
+        signed = DitlApprovalEnvelope.sign(
+            token_id=pending.token_id,
+            operation_id=pending.operation_id,
+            epoch_id=epoch_id,
+            nonce=nonce,
+            issued_at_unix_secs=now - 1.0,
+            ttl_secs=60.0,
+            private_key_hex=priv_hex,
+        )
+        return pending, signed.to_json(), signed.to_dict()
+
+    # (a) Chave duplicada "operation_id" com assinatura válida no segundo valor (last-wins)
+    pending_dup, valid_json_dup, _ = _make_pending_and_signed("dup-op")
+    poisoned_dup = '{"operation_id":"rogue_operation",' + valid_json_dup[1:]
+
+    # (b) Constantes não finitas NaN e Infinity em campo sombra
+    pending_nan, valid_json_nan, _ = _make_pending_and_signed("shadow-nan")
+    poisoned_nan = valid_json_nan[:-1] + ',"shadow_field":NaN}'
+
+    pending_inf, valid_json_inf, _ = _make_pending_and_signed("shadow-inf")
+    poisoned_inf = valid_json_inf[:-1] + ',"shadow_field":Infinity}'
+
+    # (c) Colisão de chave após normalização Unicode NFC ("caf\u00e9" vs "cafe\u0301")
+    pending_nfc, valid_json_nfc, _ = _make_pending_and_signed("nfc-collision")
+    poisoned_nfc = valid_json_nfc[:-1] + ',"caf\\u00e9":1,"cafe\\u0301":2}'
+
+    # (d) Campo extra não tipado (JSON e Mapping direto)
+    pending_extra_json, valid_json_extra, _ = _make_pending_and_signed("extra-json")
+    poisoned_extra_json = valid_json_extra[:-1] + ',"untyped_override":true}'
+
+    pending_extra_map, _, valid_dict_extra = _make_pending_and_signed("extra-map")
+    poisoned_extra_map = {**valid_dict_extra, "untyped_override": True}
+
+    cases: list[tuple[str, ProvisionalPermissionToken, object]] = [
+        ("duplicate_key", pending_dup, poisoned_dup),
+        ("shadow_nan", pending_nan, poisoned_nan),
+        ("shadow_infinity", pending_inf, poisoned_inf),
+        ("nfc_key_collision", pending_nfc, poisoned_nfc),
+        ("extra_field_json", pending_extra_json, poisoned_extra_json),
+        ("extra_field_mapping", pending_extra_map, poisoned_extra_map),
+    ]
+
+    for label, pending, poisoned_payload in cases:
+        replay_registry = DitlReplayRegistry()
+        authority = InterruptAuthority(
+            initial_stage=GraduatedStage.HALT,
+            epoch_id=epoch_id,
+            replay_registry=replay_registry,
+        )
+
+        approved_token: ProvisionalPermissionToken | None = None
+        with pytest.raises(ValueError, match="invalid_ditl_approval"):
+            approved_token = pending.approve_ditl(
+                poisoned_payload,  # type: ignore[arg-type]
+                key_registry=registry,
+                expected_epoch_id=epoch_id,
+                replay_registry=replay_registry,
+                now_unix_secs=now,
+            )
+
+        assert approved_token is None, f"Envelope envenenado ({label}) não deve aprovar DITL"
+        signal = authority.analyze_profile(
+            pass_profile,
+            ditl_token=pending,
+            trusted_keys=registry,
+            now_unix_secs=now,
+        )
+        assert signal.requires_interrupt is True, f"HALT não deve ser liberado para {label}"
+        assert signal.stage is GraduatedStage.HALT
+        assert authority.graduated_response.current_stage is GraduatedStage.HALT
+        assert replay_registry.consumed_count == 0
+
+
+def test_rollback_verify_checkpoint_row_rejects_duplicate_keys_and_nan():
+    from arkhe_runtime.metacognition.rollback import (
+        _CHECKPOINT_SCHEMA_V2,
+        _compute_digest_v2,
+        _compute_handle_token,
+        _compute_live_digest,
+        _parse_payload_layer_states,
+        _validate_layer_names_metadata,
+        _verify_checkpoint_row,
+    )
+
+    state_id = "cp-strict-json"
+    names_json = '["layer1"]'
+
+    # Monta digests válidos para o resultado "last-wins" de json.loads permissivo,
+    # garantindo que apenas o parser estrito bloqueia chave duplicada e colisão NFC.
+    dup_last_wins = {"layer1": {"x": 1}}
+    dup_payload_json = '{"layer1":{"x":0},"layer1":{"x":1}}'
+    dup_digest = _compute_digest_v2(state_id, ["layer1"], dup_last_wins)
+    dup_live_digest = _compute_live_digest(dup_last_wins)
+    dup_token = _compute_handle_token(state_id, dup_digest)
+
+    nfc_last_wins = {"layer1": {"caf\u00e9": 1, "cafe\u0301": 2}}
+    nfc_payload_json = '{"layer1":{"caf\\u00e9":1,"cafe\\u0301":2}}'
+    nfc_digest = _compute_digest_v2(state_id, ["layer1"], nfc_last_wins)
+    nfc_live_digest = _compute_live_digest(nfc_last_wins)
+    nfc_token = _compute_handle_token(state_id, nfc_digest)
+
+    nan_payload_json = '{"layer1":{"x":NaN}}'
+    inf_payload_json = '{"layer1":{"x":Infinity}}'
+
+    # 1. _parse_payload_layer_states rejeita chaves duplicadas, colisão NFC e NaN/Infinity
+    for bad_payload in (dup_payload_json, nfc_payload_json, nan_payload_json, inf_payload_json):
+        with pytest.raises(RollbackVerificationError):
+            _parse_payload_layer_states(state_id, bad_payload)
+
+    # 2. _validate_layer_names_metadata rejeita NaN, Infinity e objetos com chave duplicada/NFC
+    for bad_names in (
+        "[NaN]",
+        "[Infinity]",
+        '[{"a":1,"a":2}]',
+        '[{"caf\\u00e9":1,"cafe\\u0301":2}]',
+    ):
+        with pytest.raises(RollbackVerificationError, match="malformed layer_names_json"):
+            _validate_layer_names_metadata(state_id, bad_names, ("layer1",))
+
+    # 3. _verify_checkpoint_row rejeita payload_json com chave duplicada, colisão NFC e NaN/Infinity
+    with pytest.raises(RollbackVerificationError, match="malformed JSON"):
+        _verify_checkpoint_row(
+            state_id,
+            dup_token,
+            names_json,
+            dup_payload_json,
+            dup_digest,
+            dup_live_digest,
+            _CHECKPOINT_SCHEMA_V2,
+        )
+
+    with pytest.raises(RollbackVerificationError, match="malformed JSON"):
+        _verify_checkpoint_row(
+            state_id,
+            nfc_token,
+            names_json,
+            nfc_payload_json,
+            nfc_digest,
+            nfc_live_digest,
+            _CHECKPOINT_SCHEMA_V2,
+        )
+
+    for bad_payload in (nan_payload_json, inf_payload_json):
+        with pytest.raises(RollbackVerificationError, match="malformed JSON"):
+            _verify_checkpoint_row(
+                state_id,
+                dup_token,
+                names_json,
+                bad_payload,
+                dup_digest,
+                dup_live_digest,
+                _CHECKPOINT_SCHEMA_V2,
+            )
+
+    # 4. _verify_checkpoint_row rejeita layer_names_json com NaN/Infinity ou chave duplicada
+    for bad_names in ("[NaN]", "[Infinity]", '[{"a":1,"a":2}]'):
+        with pytest.raises(RollbackVerificationError, match="malformed JSON"):
+            _verify_checkpoint_row(
+                state_id,
+                dup_token,
+                bad_names,
+                '{"layer1":{"x":1}}',
+                dup_digest,
+                dup_live_digest,
+                _CHECKPOINT_SCHEMA_V2,
+            )

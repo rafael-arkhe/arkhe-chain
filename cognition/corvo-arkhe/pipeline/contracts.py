@@ -26,6 +26,22 @@ JCS_MAX_SAFE_INT = (1 << 53) - 1
 VALID_VERDICTS = frozenset({"Allow", "Reject"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
+# Variantes Unicode de hífen/travessão normalizadas para '-' antes da redação LGPD.
+_PII_DASH_TRANSLATION = str.maketrans(
+    {
+        "\u2010": "-",  # HYPHEN
+        "\u2011": "-",  # NON-BREAKING HYPHEN
+        "\u2012": "-",  # FIGURE DASH
+        "\u2013": "-",  # EN DASH
+        "\u2014": "-",  # EM DASH
+        "\u2015": "-",  # HORIZONTAL BAR
+        "\u2212": "-",  # MINUS SIGN
+        "\ufe58": "-",  # SMALL EM DASH
+        "\ufe63": "-",  # SMALL HYPHEN-MINUS
+        "\uff0d": "-",  # FULLWIDTH HYPHEN-MINUS
+    }
+)
+
 # Redação LGPD determinística (ordem evita colisões entre padrões numéricos).
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _CNPJ_FMT_RE = re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")
@@ -138,6 +154,114 @@ def canonical_jcs_bytes(payload: Any) -> bytes:
     return _jcs_encode_value(payload).encode("utf-8")
 
 
+def _reject_json_constant(constant: str) -> Any:
+    """Rejeita fail-closed constantes numéricas não finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise SchemaValidationError(
+        f"constante numérica JSON não finita proibida sob F0.1: {constant!r}"
+    )
+
+
+def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Valida chaves JSON com normalização NFC e rejeição fail-closed de duplicatas/colisões."""
+    obj: dict[str, Any] = {}
+    for raw_key, value in pairs:
+        norm_key = _jcs_normalize_utf8_nfc(raw_key)
+        if norm_key in obj:
+            raise SchemaValidationError(
+                f"chave JSON duplicada ou colisão pós-NFC proibida sob F0.1: {norm_key!r}"
+            )
+        obj[norm_key] = value
+    return obj
+
+
+def _validate_strict_utf8_value(value: Any) -> None:
+    """Garante UTF-8 estrito em todas as strings decodificadas (rejeita surrogates isolados)."""
+    if isinstance(value, str):
+        _jcs_normalize_utf8_nfc(value)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_strict_utf8_value(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _validate_strict_utf8_value(item)
+
+
+def _prepare_strict_json_value(value: Any) -> Any:
+    """Valida e normaliza payload sob disciplina F0.1 antes da serialização JSON estrita."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SchemaValidationError(
+                f"valor numérico não finito (NaN/Inf) proibido sob F0.1: {value!r}"
+            )
+        return value
+    if isinstance(value, str):
+        return _jcs_normalize_utf8_nfc(value)
+    if isinstance(value, (list, tuple)):
+        return [_prepare_strict_json_value(item) for item in value]
+    if isinstance(value, Mapping):
+        normalized_obj: dict[str, Any] = {}
+        for raw_key, item_value in value.items():
+            if not isinstance(raw_key, str):
+                raise SchemaValidationError(f"chave de objeto JSON deve ser string: {raw_key!r}")
+            norm_key = _jcs_normalize_utf8_nfc(raw_key)
+            if norm_key in normalized_obj:
+                raise SchemaValidationError(
+                    f"colisão de chaves após normalização NFC proibida sob F0.1: {norm_key!r}"
+                )
+            normalized_obj[norm_key] = _prepare_strict_json_value(item_value)
+        return normalized_obj
+    raise SchemaValidationError(
+        f"tipo não suportado para serialização JSON estrita sob F0.1: {type(value).__name__}"
+    )
+
+
+def loads_strict_json(raw: str) -> Any:
+    """Decodifica JSON sob disciplina F0.1: UTF-8 estrito, sem NaN/Inf e sem chaves duplicadas/colisões NFC."""
+    if not isinstance(raw, str):
+        raise SchemaValidationError("entrada de loads_strict_json deve ser string")
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise SchemaValidationError(f"entrada JSON inválida em UTF-8: {exc}") from exc
+    try:
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_strict_object_pairs_hook,
+        )
+    except json.JSONDecodeError as exc:
+        raise SchemaValidationError(f"JSON inválido: {exc}") from exc
+    _validate_strict_utf8_value(parsed)
+    return parsed
+
+
+def dumps_strict_json(
+    payload: Any,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = False,
+    separators: tuple[str, str] | None = None,
+    ensure_ascii: bool = False,
+) -> str:
+    """Serializa payload em JSON estrito (`allow_nan=False`, UTF-8 -> NFC, anti-colisão)."""
+    prepared = _prepare_strict_json_value(payload)
+    try:
+        return json.dumps(
+            prepared,
+            ensure_ascii=ensure_ascii,
+            allow_nan=False,
+            indent=indent,
+            sort_keys=sort_keys,
+            separators=separators,
+        )
+    except (TypeError, ValueError) as exc:
+        raise SchemaValidationError(f"falha na serialização JSON estrita sob F0.1: {exc}") from exc
+
+
 def _reject_unknown_keys(
     data: Mapping[str, Any],
     allowed_keys: frozenset[str],
@@ -197,16 +321,43 @@ def _require_sha256(value: Any, field: str) -> str:
     return value
 
 
+def normalize_for_pii_redaction(text: str) -> str:
+    """Normaliza texto para redação LGPD anti-bypass sob F0.1 (`UTF-8 -> NFC`).
+
+    Remove caracteres Unicode invisíveis de categoria `Cf` (como `\\u200b`,
+    `\\u200c`, `\\u200d`, `\\u2060`, `\\ufeff`, `\\u00ad`), converte variantes de
+    hífen/travessão (`\\u2013`, `\\u2014`, etc.) para `-` e converte espaços
+    Unicode `Zs` (como NBSP `\\u00a0`) para espaço ASCII.
+    """
+    if not isinstance(text, str):
+        raise SchemaValidationError("entrada de normalize_for_pii_redaction deve ser string")
+    nfc = _jcs_normalize_utf8_nfc(text)
+    cleaned_chars: list[str] = []
+    for ch in nfc:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Zs":
+            cleaned_chars.append(" ")
+        else:
+            cleaned_chars.append(ch)
+    return "".join(cleaned_chars).translate(_PII_DASH_TRANSLATION)
+
+
 def redact_pii_line(text: str) -> tuple[str, int]:
     """Redige PII (e-mail, CNPJ, CPF e telefone) de forma determinística.
 
+    Normaliza previamente o texto com `normalize_for_pii_redaction` para impedir
+    bypass por caracteres `Cf`, variantes de travessão e NBSP.
     Retorna `(texto_redigido, total_redacoes)`.
     """
     if not isinstance(text, str):
         raise SchemaValidationError("entrada de redact_pii_line deve ser string")
 
+    normalized = normalize_for_pii_redaction(text)
+
     total = 0
-    redacted, count = _EMAIL_RE.subn("[REDACTED_EMAIL]", text)
+    redacted, count = _EMAIL_RE.subn("[REDACTED_EMAIL]", normalized)
     total += count
 
     redacted, count = _CNPJ_FMT_RE.subn("[REDACTED_CNPJ]", redacted)
@@ -373,6 +524,14 @@ class AtomRecord:
             if not _is_strict_int(ln) or ln < 1:
                 raise SchemaValidationError(f"campo 'support[{idx}]' deve ser inteiro >= 1")
             support_vals.append(ln)
+        if "salience" in data:
+            sal = data["salience"]
+            if isinstance(sal, bool) or not isinstance(sal, (int, float)):
+                raise SchemaValidationError(f"campo 'salience' deve ser número finito: {sal!r}")
+            if not math.isfinite(sal):
+                raise SchemaValidationError(
+                    f"campo 'salience' não finito (NaN/Inf) proibido sob F0.1: {sal!r}"
+                )
         return cls(
             atom_id=atom_id,
             kind=kind,

@@ -34,10 +34,12 @@ from arkhe_runtime.action_gate_client import (
 from arkhe_runtime.action_gate_client import (
     ActionGateClient as EvmActionGateClient,
 )
+from arkhe_runtime.action_gate_client import (
+    asm_proposal_to_candidate_act as _asm_proposal_to_candidate_act,
+)
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.autonomous_state_manager import (
     AsmCycleReport,
-    AsmDecisionKind,
     AsmStateStatus,
     AsmTransitionProposal,
     AsmValidationError,
@@ -574,28 +576,6 @@ class AsmSlotStateManager:
             }
         )
         return slot
-
-
-_ASM_DECISION_TO_TRANSITION_KIND: dict[AsmDecisionKind, AsmTransitionKind] = {
-    AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
-    AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
-    AsmDecisionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
-    AsmDecisionKind.RETRO_REWEIGHT: AsmTransitionKind.ASM_RETRO_REWEIGHT,
-}
-
-
-def _asm_proposal_to_candidate_act(
-    proposal: AsmTransitionProposal,
-    *,
-    action_scope: str = "scope:asm:working-memory:v1",
-) -> AsmCandidateAct:
-    return AsmCandidateAct(
-        transition_kind=_ASM_DECISION_TO_TRANSITION_KIND[proposal.decision],
-        target_keys=(proposal.slot_id,),
-        rationale_digest=proposal.canonical_digest,
-        action_scope=action_scope,
-        causal_parents=proposal.provenance_refs,
-    )
 
 
 class AgenticCognitiveCycle:

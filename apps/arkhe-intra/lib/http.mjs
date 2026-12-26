@@ -332,7 +332,20 @@ async function dispatch(request, segments = []) {
       }
       return json({ alerts: listSecurityAlerts(user, { limit }) });
     }
-    if (path === 'govtech' && method === 'GET') return json(govState(user));
+    if (path === 'govtech' && method === 'GET') {
+      const searchParams = new URL(request.url).searchParams;
+      const rawCaseLimit = searchParams.get('caseLimit') ?? searchParams.get('limit');
+      const rawJournalLimit = searchParams.get('journalLimit');
+      const rawBeforeRowid = searchParams.get('beforeRowid');
+      const options = {};
+      if (rawCaseLimit !== null) options.caseLimit = rawCaseLimit;
+      if (rawJournalLimit !== null) options.journalLimit = rawJournalLimit;
+      if (rawBeforeRowid !== null) {
+        demand(/^\d+$/.test(rawBeforeRowid), 400, 'Parâmetro beforeRowid inválido.');
+        options.beforeRowid = rawBeforeRowid;
+      }
+      return json(govState(user, options));
+    }
     if (path === 'govtech/cases' && method === 'POST') return json(govCreate(user, await body(request)), 201);
     if (path === 'govtech/settings' && method === 'POST') return json(govSettings(user, await body(request)));
     if (path === 'govtech/pilot' && method === 'POST') return json(govPilot(user, await body(request)));

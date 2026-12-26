@@ -15,7 +15,6 @@ O corpus nao tem timestamp. A ordem das linhas e cronologica ascendente
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from collections import Counter
@@ -135,7 +134,7 @@ def run(corpus_path, out_dir):
                     "fp": fp,
                 }
             ).to_dict()
-            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            out.write(C.dumps_strict_json(rec) + "\n")
 
     # Palavras: remove o que sobrou de emote em minuscula.
     words = Counter({w: c for w, c in words.items() if w not in emote_lower})
@@ -160,7 +159,7 @@ def run(corpus_path, out_dir):
         "words_distinct": len(words),
     }
     with open(os.path.join(corpus_dir, "stats.json"), "w", encoding="utf-8") as fh:
-        json.dump(stats, fh, ensure_ascii=False, indent=2)
+        fh.write(C.dumps_strict_json(stats, indent=2))
 
     print(f"[normalize] {total} linhas -> {kept} de sinal ({kept / max(total, 1):.1%})")
     print(f"[normalize] primeira pessoa: {fp_count} | redacoes PII: {pii_redacted_count}")

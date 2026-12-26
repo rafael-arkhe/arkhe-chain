@@ -239,7 +239,7 @@ impl<'de> Deserialize<'de> for IpcRequest {
     where
         D: serde::Deserializer<'de>,
     {
-        IpcRequestWire::deserialize(deserializer).map(Into::into)
+        IpcRequestWire::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -304,7 +304,7 @@ impl<'de> Deserialize<'de> for IpcResponse {
     where
         D: serde::Deserializer<'de>,
     {
-        IpcResponseWire::deserialize(deserializer).map(Into::into)
+        IpcResponseWire::deserialize(deserializer).map(Self::from)
     }
 }
 

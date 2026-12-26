@@ -810,4 +810,115 @@ mod tests {
         daemon.shutdown();
         let _ = std::fs::remove_file(&sock);
     }
+
+    #[test]
+    fn bridge_session_rejects_unknown_fields_and_duplicate_json_keys_fail_closed() {
+        let sock = temp_socket_path("strict-json");
+        let signer = SigningKey::from_bytes(&[43u8; 32]);
+        let pubkey = signer.verifying_key().to_bytes();
+        let server = spawn_seam_ipc_server(sock.clone(), pubkey, 4);
+
+        let mut session = EtherCatBridgeSession::connect(&sock).expect("conectar ao socket Unix");
+
+        // 1. AuthorizedStepRequest com campo desconhecido no topo e em JointCommand deve falhar fechado no cliente
+        let step_unknown_top = r#"{"sequence":1,"intent_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"policy_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"nonce":1,"issued_at_ms":1,"expires_at_ms":2,"signature_hex":"","commands":[],"extra":1}"#;
+        let err_top = session.step_cognitive_action(step_unknown_top).unwrap_err();
+        assert!(
+            err_top.contains("FAIL_CLOSED"),
+            "campo desconhecido em AuthorizedStepRequest deve falhar fechado antes do IPC: {err_top}"
+        );
+
+        let step_dup_key = r#"{"sequence":1,"intent_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"policy_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"nonce":1,"nonce":2,"issued_at_ms":1,"expires_at_ms":2,"signature_hex":"","commands":[]}"#;
+        let err_dup = session.step_cognitive_action(step_dup_key).unwrap_err();
+        assert!(
+            err_dup.contains("FAIL_CLOSED"),
+            "chave duplicada em AuthorizedStepRequest deve falhar fechado antes do IPC: {err_dup}"
+        );
+
+        // 2. AuthorizationRequest com campo desconhecido ou chave duplicada deve falhar fechado no cliente (código -3)
+        let sock_str = sock.to_str().expect("caminho UTF-8");
+        let ptr = unsafe { arkhe_ethercat_connect(sock_str.as_ptr(), sock_str.len()) };
+        assert!(!ptr.is_null());
+        let mut out_buf = vec![0u8; 65_536];
+
+        let valid = build_signed_authorization(&sock, &signer, 5_000);
+        let mut valid_val = serde_json::to_value(&valid).unwrap();
+        valid_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra_field".to_string(), serde_json::json!(true));
+        let auth_unknown_bytes = serde_json::to_vec(&valid_val).unwrap();
+        let rc_unknown = unsafe {
+            arkhe_ethercat_authorize_json(
+                ptr,
+                auth_unknown_bytes.as_ptr(),
+                auth_unknown_bytes.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+            )
+        };
+        assert_eq!(
+            rc_unknown, -3,
+            "campo desconhecido em AuthorizationRequest deve retornar -3"
+        );
+
+        let valid_json = serde_json::to_string(&valid).unwrap();
+        let auth_dup_json = format!("{},\"now\":9999}}", &valid_json[..valid_json.len() - 1]);
+        let rc_dup = unsafe {
+            arkhe_ethercat_authorize_json(
+                ptr,
+                auth_dup_json.as_ptr(),
+                auth_dup_json.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+            )
+        };
+        assert_eq!(
+            rc_dup, -3,
+            "chave duplicada em AuthorizationRequest deve retornar -3"
+        );
+
+        unsafe { arkhe_ethercat_session_free(ptr) };
+        drop(session);
+        server.join().expect("encerrar servidor seam IPC");
+
+        // 3. Resposta IpcResponse malformada com campo desconhecido ou chave duplicada deve falhar fechado no cliente
+        let bad_resp_sock = temp_socket_path("strict-resp");
+        let _ = std::fs::remove_file(&bad_resp_sock);
+        let listener = UnixListener::bind(&bad_resp_sock).expect("vincular socket de resposta");
+        let bad_resp_sock_server = bad_resp_sock.clone();
+        let bad_server = thread::spawn(move || {
+            let responses = [
+                "{\"status\":\"reconciled\",\"extra\":1}\n",
+                "{\"status\":\"ok\",\"status\":\"reconciled\"}\n",
+            ];
+            for raw_resp in responses {
+                let (mut stream, _) = listener.accept().expect("aceitar cliente");
+                let mut reader = BufReader::new(stream.try_clone().expect("clonar stream"));
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let _ = stream.write_all(raw_resp.as_bytes());
+                let _ = stream.flush();
+            }
+            let _ = std::fs::remove_file(&bad_resp_sock_server);
+        });
+
+        let mut s1 =
+            EtherCatBridgeSession::connect(&bad_resp_sock).expect("conectar para resp unknown");
+        assert!(
+            s1.acknowledge_reconciliation().is_err(),
+            "IpcResponse com campo desconhecido deve ser rejeitada fail-closed"
+        );
+        drop(s1);
+
+        let mut s2 =
+            EtherCatBridgeSession::connect(&bad_resp_sock).expect("conectar para resp dup");
+        assert!(
+            s2.acknowledge_reconciliation().is_err(),
+            "IpcResponse com chave duplicada deve ser rejeitada fail-closed"
+        );
+        drop(s2);
+
+        bad_server.join().expect("encerrar servidor de resposta");
+    }
 }

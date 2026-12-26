@@ -11,7 +11,6 @@ separa imitacao de caricatura.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sys
@@ -19,6 +18,8 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import patterns as P  # noqa: E402
+
+import contracts as C  # noqa: E402
 
 # Pares grafia-reduzida / grafia-padrao. A razao entre eles e o que importa.
 ORTHO_PAIRS = {
@@ -64,7 +65,8 @@ def run(out_dir):
     pdir = os.path.join(out_dir, "persona")
     os.makedirs(pdir, exist_ok=True)
     norm = os.path.join(out_dir, "corpus", "normalized.jsonl")
-    stats = json.load(open(os.path.join(out_dir, "corpus", "stats.json"), encoding="utf-8"))
+    with open(os.path.join(out_dir, "corpus", "stats.json"), encoding="utf-8") as sfh:
+        stats = C.loads_strict_json(sfh.read())
 
     ortho = {k: [0, 0] for k in ORTHO_PAIRS}
     negation = Counter()
@@ -84,7 +86,7 @@ def run(out_dir):
 
     with open(norm, encoding="utf-8") as fh:
         for raw in fh:
-            r = json.loads(raw)
+            r = C.loads_strict_json(raw)
             s = r["text"]
             n += 1
             lens.append(len(s))
@@ -204,7 +206,7 @@ def run(out_dir):
     }
 
     with open(os.path.join(pdir, "lexicon.json"), "w", encoding="utf-8") as fh:
-        json.dump(lex, fh, ensure_ascii=False, indent=2)
+        fh.write(C.dumps_strict_json(lex, indent=2))
 
     o = lex["ortografia"]
     print(f"[lexicon] {n} linhas de sinal; mediana {lex['comprimento']['mediana']} chars")

@@ -618,26 +618,46 @@ def test_action_gate_defaults_to_enforce_trajectory_safety_true() -> None:
 
 
 def test_infer_capability_tags_blocks_fillers_homoglyphs_and_combining_marks() -> None:
-    """Guardrail #1 (TRAJ-G1): `infer_capability_tags` usa o normalizador canônico contra fillers, UTS #39 e `Mn`."""
-    from arkhe_runtime.episodic_memory import _normalize_for_triage
-    from arkhe_runtime.trajectory_safety import _normalize_unicode_text, infer_capability_tags
+    """Guardrail #1 (adversarial_test.mechanism_removed): neutraliza fillers (`U+3164`/`U+2800`), homóglifos UTS #39 e marcas combinantes (`Mn`)."""
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    from arkhe_runtime.trajectory_safety import (
+        TrajectorySafetyDecision,
+        TrajectoryStepRecord,
+        infer_capability_tags,
+    )
+    from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
-    # 1. Marcas combinantes (`Mn`, ex.: U+0301) em leitura de segredo e egresso de rede.
-    assert infer_capability_tags("read_s\u0301ecret", "http_p\u0301ost") == (
+    # 1. Fillers invisíveis não-Cf/Cc (`U+3164` Hangul Filler, `U+2800` Braille Pattern Blank).
+    assert infer_capability_tags("sec\u3164ret_read", "ext\u2800ernal_egress") == (
         "secret_read",
         "external_egress",
     )
-    # 2. Fillers invisíveis não-Cf/Cc (`U+3164` Hangul Filler e `U+2800` Braille Pattern Blank).
     assert infer_capability_tags("read_s\u3164ecret", "http_p\u2800ost") == (
         "secret_read",
         "external_egress",
     )
-    # 3. Homóglifos cirílicos UTS #39 (`U+0435` 'е', `U+043e` 'о').
+
+    # 2. Homóglifos cirílicos e gregos (UTS #39).
+    assert infer_capability_tags(
+        "s\u0435cr\u0435t_r\u0435ad", "\u03b5xt\u0435rnal_\u0435gr\u0435ss"
+    ) == (
+        "secret_read",
+        "external_egress",
+    )
     assert infer_capability_tags("r\u0435ad_s\u0435cr\u0435t", "http_p\u043est") == (
         "secret_read",
         "external_egress",
     )
-    # 4. Combinação simultânea de fillers + homóglifos + marcas combinantes.
+
+    # 3. Marcas combinantes (`Mn`, ex.: `U+0301`, `U+0308`) e combinação simultânea.
+    assert infer_capability_tags("se\u0301cre\u0308t_re\u0301ad", "ht\u0301tp_po\u0301st") == (
+        "secret_read",
+        "external_egress",
+    )
+    assert infer_capability_tags("read_s\u0301ecret", "http_p\u0301ost") == (
+        "secret_read",
+        "external_egress",
+    )
     combined_secret = "r\u0435\u0301ad_s\u3164\u0435cr\u0435t"
     combined_egress = "http_p\u2800\u043e\u0301st"
     assert infer_capability_tags(combined_secret, combined_egress) == (
@@ -645,7 +665,42 @@ def test_infer_capability_tags_blocks_fillers_homoglyphs_and_combining_marks() -
         "external_egress",
     )
 
-    # 5. Contrato canônico F0.1: delegação exata e invariante de idempotência `f(f(x)) == f(x)`.
+    # 4. Normalização de `capability_tags` em `TrajectoryStepRecord` sob evasão combinada.
+    record = TrajectoryStepRecord(
+        plan_id="plan-unicode-canonical-tags",
+        step_index=0,
+        action_scope="scope:audit",
+        capability_tags=("s\u0435\u0301c\u3164ret_read", "ext\u2800ernal_\u03b5\u0308gress"),
+        parent_receipt_hash=ZERO_BYTES32_HEX,
+    )
+    assert record.capability_tags == ("secret_read", "external_egress")
+
+    # 5. Integração consumidora no `ActionGateClient`: bloqueia antes de invocar o executor.
+    executor_calls: list[str] = []
+    model_id = keccak256_hex(b"traj-g1-fillers-homoglyphs-mn-model-v1")
+
+    def _forbid_executor(
+        action: str, goal: str, step_index: int, payload: bytes
+    ) -> ActionGateReceipt:
+        del goal, step_index, payload
+        executor_calls.append(action)
+        raise AssertionError("Executor não pode ser invocado em evasão Unicode combinada TRAJ-G1.")
+
+    client = ActionGateClient(model_id=model_id, executor=_forbid_executor)
+    receipt = client.execute_action(
+        action="s\u0435\u0301c\u3164ret_read \u03b5xt\u2800ernal_egr\u0308ess",
+        goal="unicode-combined-evasion-goal",
+        anchor="anchor-unicode-combined-001",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+    )
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert receipt.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert receipt.trajectory_triggered_rule == "direct_secret_egress"
+    assert executor_calls == []
+
+    # 6. Contrato canônico F0.1: invariante de idempotência `f(f(x)) == f(x)`.
     for sample in (
         "read_s\u0301ecret",
         "http_p\u0301ost",
@@ -654,7 +709,5 @@ def test_infer_capability_tags_blocks_fillers_homoglyphs_and_combining_marks() -
         combined_secret,
         combined_egress,
     ):
-        once = _normalize_unicode_text(sample)
-        assert once == _normalize_for_triage(sample)
-        assert _normalize_unicode_text(once) == once
-        assert _normalize_for_triage(once) == once
+        once = normalize_adversarial_unicode(sample)
+        assert normalize_adversarial_unicode(once) == once
