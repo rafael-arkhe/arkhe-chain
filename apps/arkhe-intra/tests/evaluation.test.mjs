@@ -1778,3 +1778,46 @@ test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
     },
   }),/variação de harness detectada entre splits \(held_out\)/);
 });
+
+test('test_avaliacoes_session_guard_and_format_ui_error',()=>{
+  const pageSource=readFileSync(new URL('../app/avaliacoes/page.tsx',import.meta.url),'utf8');
+
+  // Contrato de estados da tela /avaliacoes:
+  // 1. Sessão `user` deve ser envolvida por QueryPanelState (isPending, isError, error, retry) antes de avaliar !owner
+  assert.match(
+    pageSource,
+    /<QueryPanelState\b[^>]*isPending=\{user\.isPending\}[^>]*isError=\{Boolean\(user\.error\)\}[^>]*error=\{user\.error\}[^>]*errorMessage="[^"]+"[^>]*onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*retryDisabled=\{user\.isFetching\}>[\s\S]*?\{!owner\s*\?\s*<Notice>Esta avaliação exige uma credencial de governança\.<\/Notice>\s*:\s*<QueryPanelState\b[^>]*isPending=\{rootQueryState\.isPending\}[\s\S]*?<\/QueryPanelState>\}[\s\S]*?<\/QueryPanelState>/,
+    'app/avaliacoes/page.tsx deve envolver a checagem !owner com QueryPanelState tratando user.isPending, user.error, user.refetch() e user.isFetching antes de exibir acesso negado',
+  );
+
+  // 2. Importação de formatUiError de @/lib/client
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/avaliacoes/page.tsx deve importar formatUiError de @/lib/client',
+  );
+
+  // 3. Mutações operation e executeConfirmDecision devem usar formatUiError(..., 'Operação indisponível.')
+  const operationMatch=pageSource.match(/async function operation\([^\n]+/);
+  assert.ok(operationMatch,'app/avaliacoes/page.tsx deve declarar async function operation');
+  assert.match(
+    operationMatch[0],
+    /formatUiError\(\s*\w+\s*,\s*'Operação indisponível\.'\s*\)/,
+    'operation em app/avaliacoes/page.tsx deve usar formatUiError com fallback "Operação indisponível."',
+  );
+
+  const confirmMatch=pageSource.match(/async function executeConfirmDecision\([^\n]+/);
+  assert.ok(confirmMatch,'app/avaliacoes/page.tsx deve declarar async function executeConfirmDecision');
+  assert.match(
+    confirmMatch[0],
+    /formatUiError\(\s*\w+\s*,\s*'Operação indisponível\.'\s*\)/,
+    'executeConfirmDecision em app/avaliacoes/page.tsx deve usar formatUiError com fallback "Operação indisponível."',
+  );
+
+  // 4. Nenhum catch manual com `instanceof Error ? ... : 'Operação indisponível.'` pode permanecer
+  assert.doesNotMatch(
+    pageSource,
+    /instanceof\s+Error\s*\?[^:]+:\s*'Operação indisponível\.'/,
+    'app/avaliacoes/page.tsx não deve usar catch manual com instanceof Error no lugar de formatUiError',
+  );
+});
