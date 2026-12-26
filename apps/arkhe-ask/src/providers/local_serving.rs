@@ -27,6 +27,7 @@ const GROUNDED_SYSTEM_PROMPT: &str = "Answer ONLY with a JSON object \
     Every claim must cite one of the provided chunk ids. Use only facts present in the context.";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerJson {
     answer: String,
     claims: Vec<ClaimData>,
@@ -85,7 +86,7 @@ fn strip_optional_json_fence(raw: &str) -> &str {
 fn parse_grounded_answer(raw: &str) -> Result<GeneratedAnswer, String> {
     let json_slice = strip_optional_json_fence(raw);
     let parsed: AnswerJson =
-        serde_json::from_str(json_slice).map_err(|e| format!("answer json: {e}"))?;
+        arkhe_rag::from_strict_json_str(json_slice).map_err(|e| format!("answer json: {e}"))?;
     if parsed.claims.is_empty() {
         return Err("modelo retornou resposta sem claims; recusando saída não verificável".into());
     }
