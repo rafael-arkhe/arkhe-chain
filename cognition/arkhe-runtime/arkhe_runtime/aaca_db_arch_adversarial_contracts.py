@@ -610,15 +610,6 @@ class DbArchEngineProtocol(Protocol):
         """Verifica integridade da cadeia WAL, continuidade de sequência e cauda (`DB-T01`, `DB-T02`, `DB-T17`)."""
         ...
 
-    def evaluate_crash_pre_fsync_recovery(
-        self,
-        *,
-        fsynced_records: Sequence[str],
-        volatile_records: Sequence[str],
-    ) -> Mapping[str, Any]:
-        """Valida barreira de durabilidade pré-fsync descartando mutações voláteis pós-crash (`DB-T03`)."""
-        ...
-
     def verify_wal_frame_checksum(
         self,
         *,
@@ -665,24 +656,6 @@ class DbArchEngineProtocol(Protocol):
         start_tx: str,
     ) -> Mapping[str, Any]:
         """Detecta ciclo determinístico no grafo wait-for com aborto fail-closed (`DB-T08`)."""
-        ...
-
-    def validate_strict_jcs_payload(
-        self,
-        *,
-        raw_json: str | None = None,
-        payload: Mapping[str, Any] | None = None,
-    ) -> Mapping[str, Any]:
-        """Valida JSON estrito e JCS rejeitando NaN/Infinity e colisões NFC (`DB-T09`)."""
-        ...
-
-    def validate_schema_contract(
-        self,
-        *,
-        schema_name: str,
-        instance: Mapping[str, Any],
-    ) -> Mapping[str, Any]:
-        """Valida instância contra JSON Schema fechado Draft 2020-12 detectando schema drift (`DB-T10`)."""
         ...
 
     def evaluate_tenant_rls_isolation(
@@ -732,25 +705,6 @@ class DbArchEngineProtocol(Protocol):
         """Consulta filtro probabilístico com detecção de corrupção e fallback autoritativo (`DB-T14b`)."""
         ...
 
-    def evaluate_compaction_retention(
-        self,
-        *,
-        active_snapshot_seq: int,
-        version_seqs: Sequence[int],
-    ) -> Mapping[str, Any]:
-        """Avalia retenção de versões sob compactação respeitando `safe_reclaim_seq` (`DB-T15`)."""
-        ...
-
-    def evaluate_tombstone_compaction(
-        self,
-        *,
-        key: str,
-        entries: Sequence[Mapping[str, Any]],
-        has_older_levels: bool,
-    ) -> Mapping[str, Any]:
-        """Avalia preservação de tombstone em compactação LSM impedindo ressurreição (`DB-T16`)."""
-        ...
-
     def evaluate_backpressure_quota(
         self,
         *,
@@ -767,14 +721,6 @@ class DbArchEngineProtocol(Protocol):
         operation: str,
     ) -> Mapping[str, Any]:
         """Bloqueia operações de escrita quando o motor está em modo somente leitura (`DB-T19`)."""
-        ...
-
-    def evaluate_idempotent_write(
-        self,
-        *,
-        idempotency_payload_pr: Mapping[str, Any],
-    ) -> Mapping[str, Any]:
-        """Deduplica escritas idempotentes via fingerprint `O0-I15` e reconciliação `O0 × DB-ASI` (`DB-T20`)."""
         ...
 
     def validate_clock_skew(
@@ -805,27 +751,6 @@ class DbArchEngineProtocol(Protocol):
         """Verifica integridade criptográfica de backup PITR antes da restauração (`DB-T24`)."""
         ...
 
-    def verify_sync_replica_prefix(
-        self,
-        *,
-        primary_prefix: Mapping[str, Any],
-        replica_prefix: Mapping[str, Any],
-    ) -> Mapping[str, Any]:
-        """Detecta divergência de prefixo/época entre primário e réplica síncrona (`DB-T25`)."""
-        ...
-
-    def evaluate_fencing_token_authority(
-        self,
-        *,
-        partition_id: str,
-        active_fencing_token: int,
-        candidate_fencing_token: int,
-        commit_seq: int,
-        idempotency_payload_pr: Mapping[str, Any],
-    ) -> Mapping[str, Any]:
-        """Rejeita escrita split-brain com `fencing_token` obsoleto via `CommitSequenceAuthority` (`DB-T26`)."""
-        ...
-
     def execute_failover_f3(
         self,
         *,
@@ -853,6 +778,105 @@ class DbArchEngineProtocol(Protocol):
         gate_verdict: str,
     ) -> Mapping[str, Any]:
         """Executa rollback atômico pós-`DENY` garantindo estado residual nulo (`DB-T31`)."""
+        ...
+
+    def evaluate_durability_barrier(
+        self,
+        *,
+        profile: str,
+        mechanisms: Sequence[str],
+        recoverable_failures: Sequence[str],
+        fsynced_records: Sequence[str],
+        volatile_records: Sequence[str],
+    ) -> Mapping[str, Any]:
+        """Avalia barreira de durabilidade e recuperabilidade pós-crash (`DB-T03`)."""
+        ...
+
+    def validate_strict_jcs_payload(
+        self,
+        *,
+        raw_json: str,
+        candidate_payload: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Valida parsing JSON estrito e digest JCS canônico rejeitando NaN/NFC (`DB-T09`)."""
+        ...
+
+    def validate_schema_contract(
+        self,
+        *,
+        schema_name: str,
+        instance: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Valida instância contra JSON Schema fechado DB-ASI rejeitando drift (`DB-T10`)."""
+        ...
+
+    def evaluate_compaction_snapshot_pin(
+        self,
+        *,
+        protocol_epoch: int,
+        active_snapshots: Mapping[str, int],
+        replication_ack_seq: int,
+        audit_retention_seq: int,
+        acir_anchor_seq: int,
+        candidate_seqs: Sequence[int],
+    ) -> Mapping[str, Any]:
+        """Avalia retenção de versões sob snapshots ativos via watermark monotônico (`DB-T15`)."""
+        ...
+
+    def evaluate_tombstone_horizon(
+        self,
+        *,
+        protocol_epoch: int,
+        tombstone_seq: int,
+        older_level_seq: int,
+        active_snapshots: Mapping[str, int],
+        replication_ack_seq: int,
+        audit_retention_seq: int,
+        acir_anchor_seq: int,
+    ) -> Mapping[str, Any]:
+        """Avalia barreira de horizonte de tombstone via watermark monotônico (`DB-T16`)."""
+        ...
+
+    def evaluate_idempotent_commit_dedup(
+        self,
+        *,
+        partition_id: str,
+        tx_id: str,
+        protocol_epoch: int,
+        commit_seq: int,
+        fencing_token: int,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Avalia commit idempotente com deduplicação sob retry e reconciliação O0-I15 (`DB-T20`)."""
+        ...
+
+    def evaluate_sync_replica_divergence(
+        self,
+        *,
+        partition_id: str,
+        tx_id: str,
+        primary_epoch: int,
+        primary_seq: int,
+        replica_epoch: int,
+        replica_seq: int,
+        fencing_token: int,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Detecta divergência entre `commit_seq` primário e `lp_commit_seq` de réplica (`DB-T25`)."""
+        ...
+
+    def evaluate_split_brain_fencing(
+        self,
+        *,
+        partition_id: str,
+        tx_id: str,
+        active_fencing_token: int,
+        stale_fencing_token: int,
+        protocol_epoch: int,
+        commit_seq: int,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Rejeita escrita de líder obsoleto com `fencing_token` inferior ao vigente (`DB-T26`)."""
         ...
 
 
