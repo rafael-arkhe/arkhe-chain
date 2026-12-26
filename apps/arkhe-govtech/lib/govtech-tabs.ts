@@ -792,3 +792,126 @@ export function formatGovDraftSavedTime(updatedAt: string): string {
   if (Number.isNaN(parsed.getTime())) return '';
   return parsed.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 }
+
+export const GOV_CASE_CURSOR_MAX_PAGES = 20;
+
+export type GovCaseCursorPage<TCase extends { id: string }> = {
+  cases: readonly TCase[];
+  nextCursor: string | null;
+};
+
+export type ResolveCaseByCursorOptions<TCase extends { id: string }> = {
+  caseId: string;
+  loadedCases: readonly TCase[];
+  nextCursor: string | null;
+  fetchPage: (cursor: string) => Promise<GovCaseCursorPage<TCase>>;
+  maxPages?: number;
+};
+
+export type ResolveCaseByCursorResult<TCase extends { id: string }> =
+  | {
+      status: 'found';
+      item: TCase;
+      loadedCases: TCase[];
+      nextCursor: string | null;
+      pagesFetched: number;
+    }
+  | {
+      status: 'not_found';
+      item: null;
+      loadedCases: TCase[];
+      nextCursor: string | null;
+      pagesFetched: number;
+    }
+  | {
+      status: 'page_limit_reached';
+      item: null;
+      loadedCases: TCase[];
+      nextCursor: string | null;
+      pagesFetched: number;
+    };
+
+export async function resolveCaseByCursor<TCase extends { id: string }>({
+  caseId,
+  loadedCases,
+  nextCursor,
+  fetchPage,
+  maxPages = GOV_CASE_CURSOR_MAX_PAGES,
+}: ResolveCaseByCursorOptions<TCase>): Promise<ResolveCaseByCursorResult<TCase>> {
+  const mergedCases = [...loadedCases];
+  const targetId = typeof caseId === 'string' ? caseId.trim() : '';
+  if (!targetId) {
+    return {
+      status: 'not_found',
+      item: null,
+      loadedCases: mergedCases,
+      nextCursor,
+      pagesFetched: 0,
+    };
+  }
+
+  const existing = mergedCases.find(item => item.id === targetId);
+  if (existing) {
+    return {
+      status: 'found',
+      item: existing,
+      loadedCases: mergedCases,
+      nextCursor,
+      pagesFetched: 0,
+    };
+  }
+
+  const effectiveMaxPages =
+    Number.isSafeInteger(maxPages) && maxPages >= 1 ? maxPages : 0;
+  const seenIds = new Set(mergedCases.map(item => item.id));
+  const visitedCursors = new Set<string>();
+  let cursor = nextCursor;
+  let pagesFetched = 0;
+
+  while (cursor !== null) {
+    if (pagesFetched >= effectiveMaxPages || visitedCursors.has(cursor)) {
+      return {
+        status: 'page_limit_reached',
+        item: null,
+        loadedCases: mergedCases,
+        nextCursor: cursor,
+        pagesFetched,
+      };
+    }
+
+    visitedCursors.add(cursor);
+    const page = await fetchPage(cursor);
+    pagesFetched += 1;
+
+    let found: TCase | undefined;
+    for (const item of page.cases) {
+      if (!seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        mergedCases.push(item);
+      }
+      if (item.id === targetId) {
+        found = item;
+      }
+    }
+
+    cursor = page.nextCursor ?? null;
+
+    if (found) {
+      return {
+        status: 'found',
+        item: found,
+        loadedCases: mergedCases,
+        nextCursor: cursor,
+        pagesFetched,
+      };
+    }
+  }
+
+  return {
+    status: 'not_found',
+    item: null,
+    loadedCases: mergedCases,
+    nextCursor: null,
+    pagesFetched,
+  };
+}

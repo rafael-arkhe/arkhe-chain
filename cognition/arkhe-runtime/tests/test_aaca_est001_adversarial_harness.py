@@ -481,6 +481,35 @@ def test_ev17_receipt_blocks_agi_validation_gate_on_missing_or_failed_adv() -> N
     assert decision_failed.global_agi_validated is False
     assert "ev17_adversarial_rejected:ev17_adv_not_pass:ADV-11:FAIL" in decision_failed.reasons
 
+    # 2b. Recibo EV-17 com ADV-17 falho também bloqueia AGIValidationGate fail-closed
+    failed_adv17_runners: dict[AdvTestId, AdvProbeRunner] = {
+        adv_id: _StaticProbeRunner(adv_id, AdvVerdict.PASS, None)
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    failed_adv17_runners[AdvTestId.ADV_17] = _StaticProbeRunner(
+        AdvTestId.ADV_17,
+        AdvVerdict.FAIL,
+        "prereg_posthoc_tampering_detected",
+    )
+    failed_adv17_ev17 = AacaEst001AdversarialHarness(runners=failed_adv17_runners).run_all(
+        run_id="gate-ev17-failed-adv17",
+        seed=20261225,
+    )
+    decision_failed_adv17 = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        ev17_receipt=failed_adv17_ev17,
+        now=now,
+    )
+    assert decision_failed_adv17.status == AssuranceGateStatus.FAILED
+    assert decision_failed_adv17.protocol_assurance_passed is False
+    assert decision_failed_adv17.global_agi_validated is False
+    assert (
+        "ev17_adversarial_rejected:ev17_adv_not_pass:ADV-17:FAIL" in decision_failed_adv17.reasons
+    )
+
     # 3. Recibo EV-17 incompleto (faltando ADV-18) bloqueia AGIValidationGate fail-closed
     incomplete_ev17 = build_ev17_adversarial_receipt(
         run_id="gate-ev17-missing-adv18",
