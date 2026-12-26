@@ -2412,18 +2412,47 @@ def _deterministic_cli_pubkey_hex(label: str) -> str:
 
 def _build_default_cli_chain_and_policy() -> tuple[MetaSupervisionChain, RootPolicy]:
     """Constrói cadeia acíclica anti-colusão canônica para execução CLI de `AACA-D11-EXP-001`."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
     from arkhe_runtime.independent_assurance import (
         ExternalEvaluatorIdentity,
         ExternalEvaluatorRole,
     )
-    from arkhe_runtime.operational_governance import RootPolicy
+    from arkhe_runtime.operational_governance import (
+        GovernanceCeilings,
+        RootPolicy,
+        sign_governance_authority_snapshot,
+    )
 
-    root_policy = RootPolicy(
+    authority_seed = hashlib.sha256(b"arkhe:d11:cli:camada0:authority:v1").digest()
+    authority_priv_hex = authority_seed.hex()
+    authority_pub_hex = (
+        Ed25519PrivateKey.from_private_bytes(authority_seed).public_key().public_bytes_raw().hex()
+    )
+    camada0_registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub_hex])
+    snapshot = sign_governance_authority_snapshot(
         policy_id="root-policy-d11-nso-v1",
+        version=1,
+        constitution_digest=f"blake3:{hashlib.sha256(b'arkhe:d11:constitution:v1').hexdigest()}",
+        mandate_digest=f"blake3:{hashlib.sha256(b'arkhe:d11:mandate:v1').hexdigest()}",
+        allowed_effects=("execute_high_capability_task",),
+        reserved_decisions=("sign_constitution", "rotate_master_key"),
+        ceilings=GovernanceCeilings(currency="BRL", per_action_minor=50_000, daily_minor=200_000),
+        kill_switch_epoch=0,
+        kill_switch_engaged=False,
+        issuer="p0-d11-oversight-authority",
+        key_id="camada0-d11-cli-v1",
+        issued_at=1_700_000_000,
+        expires_at=1_900_000_000,
+        signer_private_key_hex=authority_priv_hex,
+    )
+    root_policy = RootPolicy.from_camada0_snapshot(
+        snapshot,
+        key_registry=camada0_registry,
         policy_authority_id="p0-d11-oversight-authority",
         allowed_scopes=("bounded_operational_execution",),
         allowed_environments=("sandbox-qualified",),
-        allowed_actions=("execute_high_capability_task",),
         max_token_ttl_s=3600,
     )
     subject_id = "d11-strong-agent-subject"

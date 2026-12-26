@@ -209,6 +209,112 @@ pub struct SessionIdentityBinding {
     pub workload_commit_digest: Digest32,
 }
 
+fn validate_non_empty_token(
+    value: &str,
+    empty_err: WorkloadIdentityError,
+    malformed_err: WorkloadIdentityError,
+) -> Result<(), WorkloadIdentityError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(empty_err);
+    }
+    if trimmed.len() != value.len() || value.chars().any(char::is_control) {
+        return Err(malformed_err);
+    }
+    Ok(())
+}
+
+impl SessionIdentityBinding {
+    /// Constrói e valida em modo fail-closed um [`SessionIdentityBinding`] vinculado a [`WorkloadIdentity`].
+    pub fn from_workload(
+        agent_id: impl Into<String>,
+        run_id: impl Into<String>,
+        model_version: impl Into<String>,
+        workload: &WorkloadIdentity,
+    ) -> Result<Self, WorkloadIdentityError> {
+        workload.validate()?;
+        let binding = Self {
+            agent_id: agent_id.into(),
+            run_id: run_id.into(),
+            model_version: model_version.into(),
+            workload_commit_digest: workload.commitment_digest(),
+        };
+        binding.validate()?;
+        Ok(binding)
+    }
+
+    /// Valida todos os invariantes fail-closed do vínculo de identidade de sessão.
+    pub fn validate(&self) -> Result<(), WorkloadIdentityError> {
+        validate_non_empty_token(
+            &self.agent_id,
+            WorkloadIdentityError::EmptyAgentId,
+            WorkloadIdentityError::MalformedAgentId,
+        )?;
+        validate_non_empty_token(
+            &self.run_id,
+            WorkloadIdentityError::EmptyRunId,
+            WorkloadIdentityError::MalformedRunId,
+        )?;
+        validate_non_empty_token(
+            &self.model_version,
+            WorkloadIdentityError::EmptyModelVersion,
+            WorkloadIdentityError::MalformedModelVersion,
+        )?;
+        if self.workload_commit_digest == Digest32::ZERO {
+            return Err(WorkloadIdentityError::ZeroWorkloadCommitDigest);
+        }
+        Ok(())
+    }
+
+    /// Verifica em modo fail-closed se este vínculo corresponde exatamente a [`WorkloadIdentity`].
+    pub fn verify_against_workload(
+        &self,
+        workload: &WorkloadIdentity,
+    ) -> Result<(), WorkloadIdentityError> {
+        workload.validate()?;
+        self.validate()?;
+        let expected = workload.commitment_digest();
+        if self.workload_commit_digest != expected {
+            return Err(WorkloadIdentityError::WorkloadCommitMismatch {
+                expected,
+                found: self.workload_commit_digest,
+            });
+        }
+        Ok(())
+    }
+
+    /// Serialização canônica determinística com separação de domínio e prefixos de comprimento.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            SESSION_IDENTITY_BINDING_DOMAIN_V1.len()
+                + 8
+                + self.agent_id.len()
+                + 8
+                + self.run_id.len()
+                + 8
+                + self.model_version.len()
+                + 32,
+        );
+        out.extend_from_slice(SESSION_IDENTITY_BINDING_DOMAIN_V1);
+        out.extend_from_slice(&(self.agent_id.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.agent_id.as_bytes());
+        out.extend_from_slice(&(self.run_id.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.run_id.as_bytes());
+        out.extend_from_slice(&(self.model_version.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.model_version.as_bytes());
+        out.extend_from_slice(&self.workload_commit_digest.0);
+        out
+    }
+
+    /// Digest BLAKE3 canônico de compromisso deste vínculo de identidade de sessão.
+    pub fn binding_digest(&self) -> Digest32 {
+        Digest32::blake3(
+            SESSION_IDENTITY_BINDING_COMMIT_DOMAIN_V1,
+            &self.canonical_bytes(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

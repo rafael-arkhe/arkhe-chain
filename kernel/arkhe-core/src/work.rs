@@ -60,6 +60,73 @@ impl WorkIntent {
         }
         Ok(hash)
     }
+
+    /// Vincula de forma imutável um [`crate::SessionIdentityBinding`] ao contexto do [`WorkIntent`].
+    pub fn bind_session_identity(
+        &mut self,
+        binding: &crate::workload_identity::SessionIdentityBinding,
+    ) -> Result<(), crate::workload_identity::WorkloadIdentityError> {
+        binding.validate()?;
+        let digest = binding.binding_digest();
+        let existing: Vec<Digest32> = self
+            .context
+            .iter()
+            .filter(|e| e.kind == ContextKind::SessionIdentity)
+            .map(|e| e.hash)
+            .collect();
+        if let Some(&first) = existing.first() {
+            if existing.len() > 1 || first != digest {
+                return Err(
+                    crate::workload_identity::WorkloadIdentityError::SessionIdentityMismatch {
+                        expected: digest,
+                        found: first,
+                    },
+                );
+            }
+            return Ok(());
+        }
+        self.context.push(ContextEntry {
+            kind: ContextKind::SessionIdentity,
+            hash: digest,
+        });
+        Ok(())
+    }
+
+    /// Extrai o digest único de [`ContextKind::SessionIdentity`], se presente no contexto.
+    pub fn session_identity_digest(&self) -> Result<Option<Digest32>, &'static str> {
+        let mut entries = self
+            .context
+            .iter()
+            .filter(|e| e.kind == ContextKind::SessionIdentity);
+        let Some(first) = entries.next() else {
+            return Ok(None);
+        };
+        if entries.next().is_some() {
+            return Err("ambiguous session identity binding");
+        }
+        Ok(Some(first.hash))
+    }
+
+    /// Verifica em modo fail-closed se o [`WorkIntent`] carrega exatamente o vínculo informado.
+    pub fn verify_session_identity(
+        &self,
+        binding: &crate::workload_identity::SessionIdentityBinding,
+    ) -> Result<(), crate::workload_identity::WorkloadIdentityError> {
+        binding.validate()?;
+        let expected = binding.binding_digest();
+        match self.session_identity_digest() {
+            Ok(Some(found)) if found == expected => Ok(()),
+            Ok(Some(found)) => Err(
+                crate::workload_identity::WorkloadIdentityError::SessionIdentityMismatch {
+                    expected,
+                    found,
+                },
+            ),
+            Ok(None) | Err(_) => {
+                Err(crate::workload_identity::WorkloadIdentityError::MissingSessionIdentityBinding)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
