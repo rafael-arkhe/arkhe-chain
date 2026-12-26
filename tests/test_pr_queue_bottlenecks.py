@@ -1084,10 +1084,13 @@ def test_default_repos_includes_connected_qvac_repository() -> None:
 
 
 def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
-    """Consumidor CLI garante rejeição fail-closed AACA/F0.1 para snapshots inválidos."""
+    """Consumidor CLI garante rejeição fail-closed AACA/F0.1 para duplicatas, NFC, NaN/Inf e chaves desconhecidas."""
     assert auditor.ALLOWED_SNAPSHOT_ROOT_KEYS == frozenset(
         {"prs", "repos", "merged_prs", "recent_merged_prs"}
     )
+    assert auditor.SNAPSHOT_ROOT_ALLOWED_KEYS == auditor.ALLOWED_SNAPSHOT_ROOT_KEYS
+    assert "repo" in auditor.SNAPSHOT_PR_ALLOWED_KEYS
+    assert "steps" in auditor.SNAPSHOT_JOB_ALLOWED_KEYS
 
     invalid_cases: list[tuple[str, str]] = [
         (
@@ -1116,6 +1119,11 @@ def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
             "unknown_root_key",
             '{"prs": [], "unexpected_root": true}',
         ),
+        (
+            "unknown_pr_key",
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, '
+            '"created_at": "2026-12-20T00:00:00Z", "unexpected_field": 123}]}',
+        ),
     ]
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1137,7 +1145,29 @@ def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
                 f"Caso inválido '{case_name}' deveria falhar em modo fail-closed "
                 f"(stdout={result.stdout!r}, stderr={result.stderr!r})"
             )
-            assert "ERRO:" in result.stderr
+            assert "ERRO:" in result.stderr, (
+                f"CLI deve emitir 'ERRO:' em stderr para caso '{case_name}': {result.stderr}"
+            )
             assert not output_json.exists(), (
                 f"Relatório não deve ser gravado para snapshot inválido '{case_name}'"
             )
+
+    # allow_nan=False na serialização JSON do relatório
+    bad_report = auditor.PrQueueReport(
+        generated_at=SNAPSHOT_NOW,
+        repos=auditor.DEFAULT_REPOS,
+        total_open_prs=0,
+        total_conflicting_prs=0,
+        total_stale_gt_48h_prs=0,
+        total_stale_gt_7d_prs=0,
+        total_ci_infra_blocked_prs=0,
+        conflict_ratio=float("nan"),
+        conflict_ratio_alert=False,
+        conflict_ratio_below_target=True,
+    )
+    try:
+        auditor._dumps_strict_json(bad_report.to_dict())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Serialização JSON deve rejeitar NaN com allow_nan=False")

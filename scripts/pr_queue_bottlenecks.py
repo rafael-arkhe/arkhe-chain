@@ -71,6 +71,61 @@ SLA_ALERT_CONFLICT_GT_24H: str = "CONFLICT_GT_24H"
 SLA_ALERT_STALE_REVIEW_REQUIRED: str = "STALE_REVIEW_REQUIRED"
 SLA_ALERT_CONFLICT_RATIO_EXCEEDED: str = "CONFLICT_RATIO_EXCEEDED"
 
+# Contratos de chaves fechadas para parsing estrito F0.1 de snapshots offline
+ALLOWED_SNAPSHOT_ROOT_KEYS: frozenset[str] = frozenset(
+    {"prs", "repos", "merged_prs", "recent_merged_prs"}
+)
+SNAPSHOT_ROOT_ALLOWED_KEYS: frozenset[str] = ALLOWED_SNAPSHOT_ROOT_KEYS
+SNAPSHOT_PR_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "repo",
+        "number",
+        "state",
+        "title",
+        "html_url",
+        "url",
+        "author",
+        "user",
+        "created_at",
+        "updated_at",
+        "merged",
+        "merged_at",
+        "mergeable",
+        "mergeable_state",
+        "labels",
+        "jobs",
+        "check_runs",
+        "ci_jobs",
+        "files",
+        "changed_file_paths",
+        "changed_files",
+        "head_ref",
+        "branch",
+        "head",
+    }
+)
+SNAPSHOT_JOB_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"id", "name", "status", "conclusion", "started_at", "completed_at", "steps"}
+)
+
+
+def _dumps_strict_json(payload: Any) -> str:
+    """Serializa JSON em modo estrito rejeitando NaN/Infinity (allow_nan=False)."""
+    return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def _validate_closed_keys(
+    mapping: dict[str, Any],
+    allowed: frozenset[str],
+    *,
+    context: str,
+) -> None:
+    """Rejeita chaves fora do contrato fechado para um objeto de snapshot."""
+    unknown = sorted(set(mapping.keys()) - allowed)
+    if unknown:
+        raise ValueError(f"Chave(s) desconhecida(s) proibida(s) em {context}: {unknown}.")
+
+
 # Os 7 repositórios do ecossistema Arkhe
 DEFAULT_REPOS: tuple[str, ...] = (
     "rafael-arkhe/arkhe",
@@ -84,10 +139,6 @@ DEFAULT_REPOS: tuple[str, ...] = (
 
 _NON_BLOCKING_CI_CONCLUSIONS: frozenset[str] = frozenset({"success", "skipped", "neutral"})
 _CONFLICTING_MERGE_STATES: frozenset[str] = frozenset({"dirty", "conflicting"})
-
-ALLOWED_SNAPSHOT_ROOT_KEYS: frozenset[str] = frozenset(
-    {"prs", "repos", "merged_prs", "recent_merged_prs"}
-)
 _MIN_BRANCH_PREFIX_LEN: int = 10
 _MIN_TITLE_PREFIX_LEN: int = 16
 _MIN_TITLE_PREFIX_TOKENS: int = 3
@@ -1121,6 +1172,23 @@ def render_markdown_summary(report: PrQueueReport) -> str:
     return "\n".join(lines)
 
 
+def _validate_snapshot_pr_list(items: list[Any], *, context: str) -> None:
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"{context}[{idx}] deve ser um objeto JSON (dict).")
+        _validate_closed_keys(item, SNAPSHOT_PR_ALLOWED_KEYS, context=f"{context}[{idx}]")
+        for job_key in ("jobs", "check_runs", "ci_jobs"):
+            jobs = item.get(job_key)
+            if isinstance(jobs, list):
+                for j_idx, job in enumerate(jobs):
+                    if isinstance(job, dict):
+                        _validate_closed_keys(
+                            job,
+                            SNAPSHOT_JOB_ALLOWED_KEYS,
+                            context=f"{context}[{idx}].{job_key}[{j_idx}]",
+                        )
+
+
 def _load_snapshot_file(
     path: Path,
 ) -> tuple[list[dict[str, Any]], list[str] | None, list[dict[str, Any]]]:
@@ -1130,22 +1198,24 @@ def _load_snapshot_file(
         raise ValueError(f"Falha ao carregar snapshot JSON '{path}': {exc}") from exc
 
     if isinstance(raw, list):
+        _validate_snapshot_pr_list(raw, context="snapshot")
         return raw, None, []
     if isinstance(raw, dict):
-        unknown_root_keys = sorted(set(raw.keys()) - ALLOWED_SNAPSHOT_ROOT_KEYS)
-        if unknown_root_keys:
+        _validate_closed_keys(raw, SNAPSHOT_ROOT_ALLOWED_KEYS, context="snapshot raiz")
+        if not isinstance(raw.get("prs"), list):
             raise ValueError(
-                f"Formato de snapshot inválido: chave(s) raiz desconhecida(s): {unknown_root_keys}."
+                "Formato de snapshot inválido: esperado lista de PRs ou objeto com chave 'prs'."
             )
-        if isinstance(raw.get("prs"), list):
-            repos = raw.get("repos")
-            parsed_repos = [str(r) for r in repos] if isinstance(repos, list) else None
-            raw_merged = raw.get("merged_prs")
-            if raw_merged is None:
-                raw_merged = raw.get("recent_merged_prs", [])
-            if not isinstance(raw_merged, list):
-                raise ValueError("Formato de snapshot inválido: 'merged_prs' deve ser uma lista.")
-            return raw["prs"], parsed_repos, raw_merged
+        _validate_snapshot_pr_list(raw["prs"], context="prs")
+        repos = raw.get("repos")
+        parsed_repos = [str(r) for r in repos] if isinstance(repos, list) else None
+        raw_merged = raw.get("merged_prs")
+        if raw_merged is None:
+            raw_merged = raw.get("recent_merged_prs", [])
+        if not isinstance(raw_merged, list):
+            raise ValueError("Formato de snapshot inválido: 'merged_prs' deve ser uma lista.")
+        _validate_snapshot_pr_list(raw_merged, context="merged_prs")
+        return raw["prs"], parsed_repos, raw_merged
     raise ValueError(
         "Formato de snapshot inválido: esperado lista de PRs ou objeto com chave 'prs'."
     )
@@ -1229,7 +1299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             labeled = apply_needs_rebase_labels(report, token=token, dry_run=args.dry_run)
             report = replace(report, labeled_prs=tuple(labeled))
 
-        report_json = json.dumps(report.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
+        report_json = _dumps_strict_json(report.to_dict())
         if args.output_json is not None:
             args.output_json.parent.mkdir(parents=True, exist_ok=True)
             args.output_json.write_text(report_json + "\n", encoding="utf-8")
