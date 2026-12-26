@@ -205,6 +205,522 @@ pub const CONSENSUS_ROUTER_HOLDS_KEYS: bool = false;
 pub const CONSENSUS_ROUTER_WRITES_EVIDENCE: bool = false;
 pub const CONSENSUS_ROUTER_RELEASES_EFFECT: bool = false;
 
+/// Aliases mutáveis proibidos em `id`, `model_version`, `checkpoint_id` e `snapshot`,
+/// em paridade com `contracts/agievm/src/ModelRegistry.sol` e `model_artifact_manifest.py`.
+pub const FORBIDDEN_MUTABLE_MODEL_ALIASES: &[&str] = &[
+    "latest",
+    "current",
+    "stable",
+    "prod",
+    "production",
+    "default",
+    "canary",
+    "staging",
+    "head",
+    "main",
+    "master",
+    "dev",
+    "unpinned",
+    "unknown",
+    "tbd",
+    "none",
+    "n/a",
+];
+
+/// Erros fail-closed na validação de pinagem verificável e barreira de não-autoridade (INT-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelPinError {
+    /// Pinagem explícita ou implicitamente não fixada (`id = "unpinned"` ou caminho `unpinned.toml`).
+    UnpinnedRejected(String),
+    /// Alias mutável proibido (`latest`, `main`, `prod`, etc.) em identificador ou versão.
+    MutableAliasRejected { field: &'static str, value: String },
+    /// Campo `snapshot` ausente ou vazio.
+    EmptySnapshot,
+    /// Digest SHA-256 inválido (esperado 64 hex minúsculos e não-zero).
+    InvalidDigest { field: &'static str, value: String },
+    /// Divergência criptográfica entre digest esperado e observado (ex.: `snapshot` vs `weights_sha256`).
+    DigestMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+    /// Violação da barreira de não-autoridade do substrato M3.
+    AuthorityBoundaryViolation { flag: &'static str },
+    /// Modelo revogado ou não autorizado no `ModelRegistry`.
+    RevokedInRegistry(String),
+    /// Erro estrutural ao interpretar o manifesto TOML de cliente/pin.
+    MalformedConfig(String),
+}
+
+impl fmt::Display for ModelPinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnpinnedRejected(detail) => {
+                write!(
+                    f,
+                    "pinagem unpinned rejeitada em modo fail-closed: {detail}"
+                )
+            }
+            Self::MutableAliasRejected { field, value } => {
+                write!(
+                    f,
+                    "alias mutável proibido em '{field}': '{value}' (ModelRegistry exige versão imutável)"
+                )
+            }
+            Self::EmptySnapshot => {
+                write!(f, "campo 'snapshot' ausente ou vazio na pinagem do modelo")
+            }
+            Self::InvalidDigest { field, value } => {
+                write!(
+                    f,
+                    "digest '{field}' inválido ('{value}'): esperado 64 hex minúsculos não-zero"
+                )
+            }
+            Self::DigestMismatch {
+                field,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "divergência de digest em '{field}': esperado '{expected}', observado '{actual}'"
+                )
+            }
+            Self::AuthorityBoundaryViolation { flag } => {
+                write!(
+                    f,
+                    "violação da barreira de não-autoridade M3: '{flag}' deve ser estritamente false"
+                )
+            }
+            Self::RevokedInRegistry(model_id) => {
+                write!(
+                    f,
+                    "modelo '{model_id}' revogado ou não ativo no ModelRegistry (fail-closed)"
+                )
+            }
+            Self::MalformedConfig(reason) => {
+                write!(f, "configuração TOML de pinagem inválida: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ModelPinError {}
+
+/// Retorna `true` se `value` for vazio ou um alias mutável proibido pelo `ModelRegistry`.
+pub fn is_forbidden_mutable_alias(value: &str) -> bool {
+    let cleaned = value.trim().to_ascii_lowercase();
+    cleaned.is_empty() || FORBIDDEN_MUTABLE_MODEL_ALIASES.contains(&cleaned.as_str())
+}
+
+fn validate_non_zero_sha256_hex(
+    field: &'static str,
+    value: &str,
+) -> Result<[u8; 32], ModelPinError> {
+    let trimmed = value.trim();
+    if trimmed.len() != 64
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || trimmed.bytes().all(|b| b == b'0')
+    {
+        return Err(ModelPinError::InvalidDigest {
+            field,
+            value: value.to_string(),
+        });
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = hex_nibble(chunk[0]).ok_or_else(|| ModelPinError::InvalidDigest {
+            field,
+            value: value.to_string(),
+        })?;
+        let lo = hex_nibble(chunk[1]).ok_or_else(|| ModelPinError::InvalidDigest {
+            field,
+            value: value.to_string(),
+        })?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn validate_immutable_identifier(field: &'static str, value: &str) -> Result<(), ModelPinError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ModelPinError::MutableAliasRejected {
+            field,
+            value: value.to_string(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "unpinned" || lower.contains("unpinned.toml") {
+        return Err(ModelPinError::UnpinnedRejected(format!(
+            "{field}='{trimmed}'"
+        )));
+    }
+    if FORBIDDEN_MUTABLE_MODEL_ALIASES.contains(&lower.as_str()) {
+        return Err(ModelPinError::MutableAliasRejected {
+            field,
+            value: trimmed.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_flat_toml_kv(raw: &str) -> Result<BTreeMap<String, String>, ModelPinError> {
+    let mut map = BTreeMap::new();
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = line.split_once('=') else {
+            return Err(ModelPinError::MalformedConfig(format!(
+                "linha {} sem separador '='",
+                line_idx + 1
+            )));
+        };
+        let key = key_raw.trim();
+        if key.is_empty() {
+            return Err(ModelPinError::MalformedConfig(format!(
+                "linha {} com chave vazia",
+                line_idx + 1
+            )));
+        }
+        let val = val_raw.trim();
+        let cleaned_val = if let Some(rest) = val.strip_prefix('"') {
+            let Some(end_quote) = rest.find('"') else {
+                return Err(ModelPinError::MalformedConfig(format!(
+                    "linha {} com string sem aspas de fechamento",
+                    line_idx + 1
+                )));
+            };
+            let trailing = rest[end_quote + 1..].trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') {
+                return Err(ModelPinError::MalformedConfig(format!(
+                    "linha {} com sufixo inválido após string",
+                    line_idx + 1
+                )));
+            }
+            rest[..end_quote].to_string()
+        } else {
+            val.split('#').next().unwrap_or("").trim().to_string()
+        };
+        if map.insert(key.to_string(), cleaned_val).is_some() {
+            return Err(ModelPinError::MalformedConfig(format!(
+                "chave duplicada '{key}'"
+            )));
+        }
+    }
+    Ok(map)
+}
+
+fn parse_toml_bool(
+    map: &BTreeMap<String, String>,
+    key: &'static str,
+) -> Result<bool, ModelPinError> {
+    let raw = map.get(key).ok_or_else(|| {
+        ModelPinError::MalformedConfig(format!("campo booleano obrigatório '{key}' ausente"))
+    })?;
+    match raw.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(ModelPinError::MalformedConfig(format!(
+            "campo '{key}' deve ser booleano ('true'/'false'), recebido '{other}'"
+        ))),
+    }
+}
+
+fn parse_toml_string(
+    map: &BTreeMap<String, String>,
+    key: &'static str,
+) -> Result<String, ModelPinError> {
+    map.get(key)
+        .cloned()
+        .ok_or_else(|| ModelPinError::MalformedConfig(format!("campo obrigatório '{key}' ausente")))
+}
+
+/// Configuração estrita de `models/client.toml` (sem I/O).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelClientConfig {
+    /// Caminho relativo do arquivo de pinagem sob `models/` (ex.: `"pins/verified-baseline.toml"`).
+    pub pin: String,
+    /// Barreira explícita de não-autoridade: deve ser sempre `false`.
+    pub holds_keys: bool,
+    /// Barreira explícita de não-autoridade: deve ser sempre `false`.
+    pub writes_evidence: bool,
+    /// Barreira explícita de não-autoridade: deve ser sempre `false`.
+    pub releases_effect: bool,
+}
+
+impl ModelClientConfig {
+    /// Interpreta e valida fail-closed o conteúdo TOML de `models/client.toml` sem I/O.
+    pub fn parse_toml_str(raw: &str) -> Result<Self, ModelPinError> {
+        let map = parse_flat_toml_kv(raw)?;
+        for key in map.keys() {
+            if !matches!(
+                key.as_str(),
+                "pin" | "holds_keys" | "writes_evidence" | "releases_effect"
+            ) {
+                return Err(ModelPinError::MalformedConfig(format!(
+                    "chave desconhecida em client.toml: '{key}'"
+                )));
+            }
+        }
+        let cfg = Self {
+            pin: parse_toml_string(&map, "pin")?,
+            holds_keys: parse_toml_bool(&map, "holds_keys")?,
+            writes_evidence: parse_toml_bool(&map, "writes_evidence")?,
+            releases_effect: parse_toml_bool(&map, "releases_effect")?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Valida fail-closed a configuração de `models/client.toml`.
+    pub fn validate(&self) -> Result<(), ModelPinError> {
+        let pin_trimmed = self.pin.trim();
+        if pin_trimmed.is_empty() {
+            return Err(ModelPinError::UnpinnedRejected(
+                "pin vazio em client.toml".into(),
+            ));
+        }
+        let lower = pin_trimmed.to_ascii_lowercase();
+        if lower.contains("unpinned") {
+            return Err(ModelPinError::UnpinnedRejected(format!(
+                "client.toml referencia pin proibido '{pin_trimmed}'"
+            )));
+        }
+        if pin_trimmed.contains("..") || !lower.ends_with(".toml") {
+            return Err(ModelPinError::MalformedConfig(format!(
+                "caminho de pin inválido em client.toml: '{pin_trimmed}'"
+            )));
+        }
+        if self.holds_keys {
+            return Err(ModelPinError::AuthorityBoundaryViolation { flag: "holds_keys" });
+        }
+        if self.writes_evidence {
+            return Err(ModelPinError::AuthorityBoundaryViolation {
+                flag: "writes_evidence",
+            });
+        }
+        if self.releases_effect {
+            return Err(ModelPinError::AuthorityBoundaryViolation {
+                flag: "releases_effect",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Contrato puro e sem I/O de pinagem verificável de modelo (`models/pins/*.toml`),
+/// alinhado ao schema de `ModelArtifactManifest` e `contracts/agievm/src/ModelRegistry.sol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedModelPinConfig {
+    /// Identificador imutável do pin/modelo (nunca `"unpinned"` nem alias mutável).
+    pub id: String,
+    /// Versão exata e imutável do modelo (nunca `"latest"`, `"main"`, etc.).
+    pub model_version: String,
+    /// Identificador imutável do checkpoint associado aos pesos.
+    pub checkpoint_id: String,
+    /// Snapshot verificável (ex.: `"sha256:<weights_sha256>"`), nunca vazio.
+    pub snapshot: String,
+    /// Digest SHA-256 dos pesos (64 hex minúsculos não-zero).
+    pub weights_sha256: String,
+    /// Digest SHA-256 do tokenizer congelado (64 hex minúsculos não-zero).
+    pub tokenizer_digest: String,
+    /// Pesos não residem em Git (auditável).
+    pub weights_in_git: bool,
+    /// Barreira explícita de não-autoridade: substrato M3 nunca assina.
+    pub may_sign: bool,
+    /// Barreira explícita de não-autoridade: substrato M3 nunca detém autoridade.
+    pub authority: bool,
+    /// Barreira explícita de não-autoridade: substrato M3 nunca detém chaves.
+    pub holds_keys: bool,
+    /// Barreira explícita de não-autoridade: substrato M3 nunca grava evidências.
+    pub writes_evidence: bool,
+    /// Barreira explícita de não-autoridade: substrato M3 nunca libera efeitos.
+    pub releases_effect: bool,
+}
+
+impl VerifiedModelPinConfig {
+    /// Interpreta e valida fail-closed o conteúdo TOML de um arquivo `models/pins/*.toml` sem I/O.
+    pub fn parse_toml_str(raw: &str) -> Result<Self, ModelPinError> {
+        let map = parse_flat_toml_kv(raw)?;
+        for key in map.keys() {
+            if !matches!(
+                key.as_str(),
+                "id" | "model_version"
+                    | "checkpoint_id"
+                    | "snapshot"
+                    | "weights_sha256"
+                    | "tokenizer_digest"
+                    | "temperature"
+                    | "seed"
+                    | "weights_in_git"
+                    | "may_sign"
+                    | "authority"
+                    | "holds_keys"
+                    | "writes_evidence"
+                    | "releases_effect"
+            ) {
+                return Err(ModelPinError::MalformedConfig(format!(
+                    "chave desconhecida em pin TOML: '{key}'"
+                )));
+            }
+        }
+        let cfg = Self {
+            id: parse_toml_string(&map, "id")?,
+            model_version: parse_toml_string(&map, "model_version")?,
+            checkpoint_id: parse_toml_string(&map, "checkpoint_id")?,
+            snapshot: parse_toml_string(&map, "snapshot")?,
+            weights_sha256: parse_toml_string(&map, "weights_sha256")?,
+            tokenizer_digest: parse_toml_string(&map, "tokenizer_digest")?,
+            weights_in_git: parse_toml_bool(&map, "weights_in_git")?,
+            may_sign: parse_toml_bool(&map, "may_sign")?,
+            authority: parse_toml_bool(&map, "authority")?,
+            holds_keys: parse_toml_bool(&map, "holds_keys")?,
+            writes_evidence: parse_toml_bool(&map, "writes_evidence")?,
+            releases_effect: parse_toml_bool(&map, "releases_effect")?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Valida todos os invariantes fail-closed do pin verificável e da barreira de não-autoridade.
+    pub fn validate(&self) -> Result<(), ModelPinError> {
+        validate_immutable_identifier("id", &self.id)?;
+        validate_immutable_identifier("model_version", &self.model_version)?;
+        validate_immutable_identifier("checkpoint_id", &self.checkpoint_id)?;
+
+        let snapshot_trimmed = self.snapshot.trim();
+        if snapshot_trimmed.is_empty() {
+            return Err(ModelPinError::EmptySnapshot);
+        }
+        validate_immutable_identifier("snapshot", snapshot_trimmed)?;
+
+        let _ = validate_non_zero_sha256_hex("weights_sha256", &self.weights_sha256)?;
+        let _ = validate_non_zero_sha256_hex("tokenizer_digest", &self.tokenizer_digest)?;
+
+        if let Some(hex_part) = snapshot_trimmed.strip_prefix("sha256:") {
+            let normalized_weights = self.weights_sha256.trim();
+            if hex_part != normalized_weights {
+                return Err(ModelPinError::DigestMismatch {
+                    field: "snapshot",
+                    expected: normalized_weights.to_string(),
+                    actual: hex_part.to_string(),
+                });
+            }
+        }
+
+        if self.may_sign {
+            return Err(ModelPinError::AuthorityBoundaryViolation { flag: "may_sign" });
+        }
+        if self.authority {
+            return Err(ModelPinError::AuthorityBoundaryViolation { flag: "authority" });
+        }
+        if self.holds_keys {
+            return Err(ModelPinError::AuthorityBoundaryViolation { flag: "holds_keys" });
+        }
+        if self.writes_evidence {
+            return Err(ModelPinError::AuthorityBoundaryViolation {
+                flag: "writes_evidence",
+            });
+        }
+        if self.releases_effect {
+            return Err(ModelPinError::AuthorityBoundaryViolation {
+                flag: "releases_effect",
+            });
+        }
+        Ok(())
+    }
+
+    /// Converte `weights_sha256` validado em [`Digest32`].
+    pub fn weights_digest32(&self) -> Result<Digest32, ModelPinError> {
+        self.validate()?;
+        let bytes = validate_non_zero_sha256_hex("weights_sha256", &self.weights_sha256)?;
+        Ok(Digest32(bytes))
+    }
+
+    /// Retorna o [`WeightPin::LocalDigest`] derivado de `weights_sha256` validado.
+    pub fn weight_pin(&self) -> Result<WeightPin, ModelPinError> {
+        Ok(WeightPin::LocalDigest(self.weights_digest32()?))
+    }
+}
+
+/// Porta pura e sem I/O de inferência pinada (`M2 -> M3`, INT-04).
+///
+/// Toda implementação preserva estritamente a barreira de não-autoridade:
+/// - `holds_keys() == false`
+/// - `writes_evidence() == false`
+/// - `releases_effect() == false`
+///
+/// Produz exclusivamente [`ModelProposal`] (nunca autorização).
+pub trait PinnedInferencePort: Send + Sync {
+    /// Pin verificável associado ao substrato de inferência.
+    fn pin_config(&self) -> &VerifiedModelPinConfig;
+
+    /// Família lógica do modelo para deduplicação anti-*echo chamber*.
+    fn model_family(&self) -> &str;
+
+    /// Indica se o substrato detém chaves (deve ser sempre `false`).
+    fn holds_keys(&self) -> bool {
+        false
+    }
+
+    /// Indica se o substrato grava evidências diretamente (deve ser sempre `false`).
+    fn writes_evidence(&self) -> bool {
+        false
+    }
+
+    /// Indica se o substrato libera efeitos diretamente (deve ser sempre `false`).
+    fn releases_effect(&self) -> bool {
+        false
+    }
+
+    /// Indica se o modelo foi revogado no `ModelRegistry` (fail-closed quando `true`).
+    fn is_revoked_in_registry(&self) -> bool {
+        false
+    }
+
+    /// Valida fail-closed o pin verificável, status de revogação e a barreira de não-autoridade.
+    fn validate_non_authority_boundary(&self) -> Result<(), ModelPinError> {
+        let pin = self.pin_config();
+        pin.validate()?;
+        if self.is_revoked_in_registry() {
+            return Err(ModelPinError::RevokedInRegistry(pin.id.clone()));
+        }
+        if self.holds_keys() {
+            return Err(ModelPinError::AuthorityBoundaryViolation { flag: "holds_keys" });
+        }
+        if self.writes_evidence() {
+            return Err(ModelPinError::AuthorityBoundaryViolation {
+                flag: "writes_evidence",
+            });
+        }
+        if self.releases_effect() {
+            return Err(ModelPinError::AuthorityBoundaryViolation {
+                flag: "releases_effect",
+            });
+        }
+        Ok(())
+    }
+
+    /// Executa inferência somente-proposta e retorna [`ModelProposal`].
+    fn infer_proposal<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>>;
+}
+
 /// Política determinística para o [`ConsensusReviewRouter`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsensusPolicy {

@@ -1,0 +1,14 @@
+id = "arkhe-verified-baseline-20261226"
+model_version = "1.0.0-baseline"
+checkpoint_id = "ckpt-arkhe-baseline-10m-20261226"
+snapshot = "sha256:4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
+weights_sha256 = "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
+tokenizer_digest = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+temperature = 0.0
+seed = 42
+weights_in_git = false
+may_sign = false
+authority = false
+holds_keys = false
+writes_evidence = false
+releases_effect = false
