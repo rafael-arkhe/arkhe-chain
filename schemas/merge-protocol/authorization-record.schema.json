@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arkhe:aaca:authorization-record:v1",
+  "title": "AACA Scoped Authorization Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "authorization_id", "authorization_type", "repository", "source_head_sha", "authorized_by", "authorized_at", "expires_at", "explicit_approval", "revoked"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "authorization_id": {"type": "string", "minLength": 1},
+    "authorization_type": {"enum": ["MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED"]},
+    "repository": {"type": "string", "minLength": 3},
+    "source_head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "authorized_by": {"type": "string", "minLength": 1},
+    "authorized_at": {"type": "string", "format": "date-time"},
+    "expires_at": {"type": "string", "format": "date-time"},
+    "explicit_approval": {"type": "boolean"},
+    "revoked": {"type": "boolean"}
+  }
+}
