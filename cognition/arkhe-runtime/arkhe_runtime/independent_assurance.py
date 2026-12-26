@@ -6324,7 +6324,12 @@ def evaluate_model_promotion_assurance_gate(
 
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
-    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`."""
+    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`.
+
+    Contrato ARCH-G2: `permutation_composition_status` (IN_CLASS ou OUT_OF_CLASS) e
+    `permutation_composition_digest` devem ser declarados explicitamente; `None` é rejeitado
+    em modo fail-closed para todas as classes de expressividade (`TC0`, `NC1`, `HYBRID_EXPLICIT_STATE`).
+    """
 
     f1_experiment_hash: str
     isoflop_forecast_id: str
@@ -8144,6 +8149,8 @@ class FineTuningPromotionBundle:
     s5_permutation_verdict: S5PermutationVerdict | None = None
     out_of_class_declared: bool = False
     negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
+    permutation_composition_status: str | None = None
+    permutation_composition_digest: str | None = None
     expressivity_class: ExpressivityClass | str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
@@ -8227,6 +8234,14 @@ class FineTuningPromotionBundle:
                 )
                 for case in self.negative_boundary_cases
             ]
+        if self.permutation_composition_status is not None:
+            payload["permutation_composition_status"] = (
+                str(self.permutation_composition_status).strip().upper()
+            )
+        if self.permutation_composition_digest is not None:
+            payload["permutation_composition_digest"] = (
+                str(self.permutation_composition_digest).strip().lower()
+            )
         if self.expressivity_class is not None:
             payload["expressivity_class"] = (
                 self.expressivity_class.value
@@ -8339,6 +8354,16 @@ class FineTuningPromotionBundle:
             if versioned_data_card_digest is not None
             else self.versioned_data_card_digest
         )
+        resolved_perm_status = (
+            permutation_composition_status
+            if permutation_composition_status is not None
+            else self.permutation_composition_status
+        )
+        resolved_perm_digest = (
+            permutation_composition_digest
+            if permutation_composition_digest is not None
+            else self.permutation_composition_digest
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
             isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
@@ -8359,8 +8384,8 @@ class FineTuningPromotionBundle:
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             arch_g1_digest=arch_g1_digest,
-            permutation_composition_status=permutation_composition_status,
-            permutation_composition_digest=permutation_composition_digest,
+            permutation_composition_status=resolved_perm_status,
+            permutation_composition_digest=resolved_perm_digest,
             negative_boundary_digest=negative_boundary_digest,
             generalization_hypothesis_digest=resolved_gen_digest,
             generalization_gate_passed=resolved_gen_passed,
