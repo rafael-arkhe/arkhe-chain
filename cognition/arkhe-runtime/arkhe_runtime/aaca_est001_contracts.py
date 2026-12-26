@@ -55,6 +55,7 @@ PREDICATE_KEYS: tuple[str, ...] = ("D", "V", "R", "I", "G", "X", "A", "P", "Q")
 SHA256_HEX_PATTERN: str = r"^[a-f0-9]{64}$"
 ITEM_ID_PATTERN: str = r"^(?:B(?:[0-9]|1[0-5])|ASI-[ABC])-[A-Za-z0-9._-]+$"
 ADV_TEST_ID_PATTERN: str = r"^ADV-(?:0[1-9]|1[0-8])$"
+THRESHOLD_PENDING_VALIDATION_MARKER: str = "THRESHOLD_PENDING_VALIDATION"
 
 
 # =============================================================================
@@ -689,6 +690,7 @@ __all__ = [
     "REQUIRED_GATE_COUNT",
     "REQUIRED_INVARIANT_COUNT",
     "SHA256_HEX_PATTERN",
+    "THRESHOLD_PENDING_VALIDATION_MARKER",
     "get_est001_schema",
     "list_est001_schema_names",
 ]

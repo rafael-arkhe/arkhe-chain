@@ -16,17 +16,17 @@ from arkhe_runtime.experiment_contract import (
     ForecastRecord,
     sha256_jcs_canonical,
 )
-from arkhe_runtime.viability_observatory import (
+from arkhe_runtime.political_economy_observatory import (
     POL_G2_EVIDENCE_SCHEMA,
     POL_G2_REQUIRED_DIMENSIONS,
     POL_G2_SCHEMA_VERSION,
     EconomicRegimeKind,
     EconomicRegimeObservation,
-    ForecastMisuseError,
     MeasurementInstrument,
     PoliticalEconomyRegimeError,
     identify_economic_regime_pol_g2,
 )
+from arkhe_runtime.viability_observatory import ForecastMisuseError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_PATH = (

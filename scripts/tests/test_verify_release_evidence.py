@@ -2453,6 +2453,77 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         self.assertFalse(res_self["ok"])
         self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self["error_codes"])
 
+    def test_pol_g3_bundle_validates_against_draft202012_schema(self) -> None:
+        """Valida bundle POL-G3 completo contra Draft 2020-12 resolvendo ./trusted-base-manifest.v1.schema.json."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        pol_g3_schema = json.loads(
+            (schema_dir / "political-economy-pol-g3.v1.schema.json").read_text(encoding="utf-8")
+        )
+        tcb_ref = pol_g3_schema["properties"]["trusted_base_manifest"]["$ref"]
+        sig_ref = pol_g3_schema["properties"]["signature"]["$ref"]
+        self.assertEqual(tcb_ref, "./trusted-base-manifest.v1.schema.json")
+        self.assertEqual(sig_ref, "./signature-envelope.v1.schema.json")
+
+        tcb_schema = json.loads((schema_dir / tcb_ref).resolve().read_text(encoding="utf-8"))
+        sig_schema = json.loads((schema_dir / sig_ref).resolve().read_text(encoding="utf-8"))
+        self.assertEqual(pol_g3_schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertEqual(tcb_schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertEqual(sig_schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+
+        valid_signed, _ = self._sign_pol_g1_ed25519(self._make_pol_g3_payload())
+
+        # Validação completa Draft 2020-12 com resolução offline de $ref quando jsonschema estiver disponível.
+        try:
+            import jsonschema  # type: ignore[import-untyped]
+            from referencing import Registry, Resource  # type: ignore[import-untyped]
+            from referencing.jsonschema import DRAFT202012  # type: ignore[import-untyped]
+        except ImportError:
+            jsonschema = None
+
+        if jsonschema is not None:
+            jsonschema.Draft202012Validator.check_schema(pol_g3_schema)
+            jsonschema.Draft202012Validator.check_schema(tcb_schema)
+            jsonschema.Draft202012Validator.check_schema(sig_schema)
+
+            registry = Registry()
+            for schema_path in sorted(schema_dir.glob("*.json")):
+                doc = json.loads(schema_path.read_text(encoding="utf-8"))
+                resource = Resource.from_contents(doc, default_specification=DRAFT202012)
+                schema_id = doc.get("$id")
+                if isinstance(schema_id, str) and schema_id:
+                    registry = registry.with_resource(schema_id, resource)
+
+            validator = jsonschema.Draft202012Validator(pol_g3_schema, registry=registry)
+            validator.validate(valid_signed)
+
+            # Caso negativo: gate_id fora da enum em trusted-base-manifest.v1.schema.json deve falhar.
+            invalid_gate = copy.deepcopy(valid_signed)
+            invalid_gate["trusted_base_manifest"]["gate_id"] = "POL-G999"
+            with self.assertRaises(jsonschema.ValidationError):
+                validator.validate(invalid_gate)
+
+        # Validação fail-closed independente de biblioteca externa (também ativa em CI stdlib-only).
+        tcb_payload = valid_signed["trusted_base_manifest"]
+        tcb_gate_enum = tcb_schema["properties"]["gate_id"]["enum"]
+        self.assertIn(
+            tcb_payload["gate_id"],
+            tcb_gate_enum,
+            msg=(
+                f"gate_id {tcb_payload['gate_id']!r} ausente na enum de "
+                f"trusted-base-manifest.v1.schema.json: {tcb_gate_enum}"
+            ),
+        )
+        self.assertEqual(tcb_payload["schema"], tcb_schema["properties"]["schema"]["const"])
+        self.assertTrue(set(tcb_schema["required"]).issubset(tcb_payload.keys()))
+        self.assertTrue(set(tcb_payload.keys()).issubset(tcb_schema["properties"].keys()))
+
+        sig_payload = valid_signed["signature"]
+        self.assertEqual(sig_payload["schema"], sig_schema["properties"]["schema"]["const"])
+        self.assertTrue(set(sig_schema["required"]).issubset(sig_payload.keys()))
+        self.assertTrue(set(sig_payload.keys()).issubset(sig_schema["properties"].keys()))
+
     def test_all_ledger_gates_includes_pol_g1_g2_g3(self) -> None:
         self.assertIn(rgc.POL_G1_GATE_CODE, ev.ALL_LEDGER_GATES)
         self.assertIn(rgc.GATE_POL_G2, ev.ALL_LEDGER_GATES)
