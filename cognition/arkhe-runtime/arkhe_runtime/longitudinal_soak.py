@@ -69,6 +69,32 @@ LONGITUDINAL_SOAK_SCHEMA_VERSION = "arkhe.longitudinal.soak.v1"
 LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME = "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
 SOAK_MANIFEST_STATE_SCHEMA_VERSION = "arkhe.longitudinal.soak.manifest.v1"
 SOAK_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:LONGITUDINAL:SOAK:MANIFEST:v1\x00"
+SOAK_MANIFEST_STATE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "checkpoint_db_path",
+        "contract_digest",
+        "contract_id",
+        "cumulative_epochs",
+        "epoch_records",
+        "evaluator_key_id",
+        "evaluator_public_key_hex",
+        "global_agi_validated",
+        "last_checkpoint_digest",
+        "last_checkpoint_id",
+        "last_weights",
+        "manifest_digest",
+        "prior_checkpoints",
+        "schema_version",
+        "signature_hex",
+        "state_digest",
+    }
+)
+CLI_KEYPAIR_FILE_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {"private_key_hex", "public_key_hex"}
+)
+CLI_KEYPAIR_FILE_ALLOWED_KEYS: frozenset[str] = CLI_KEYPAIR_FILE_REQUIRED_KEYS | frozenset(
+    {"key_id"}
+)
 DEFAULT_MIN_SOAK_EPOCHS = 3
 DEFAULT_MIN_LEARNING_GAIN_BPS = 100
 DEFAULT_MAX_EPOCH_REGRESSION_BPS = 0
@@ -1852,6 +1878,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "CLI_KEYPAIR_FILE_ALLOWED_KEYS",
+    "CLI_KEYPAIR_FILE_REQUIRED_KEYS",
     "DEFAULT_MAX_COST_SCALING_RATIO_E6",
     "DEFAULT_MAX_EPOCH_REGRESSION_BPS",
     "DEFAULT_MIN_LEARNING_GAIN_BPS",
@@ -1859,6 +1887,7 @@ __all__ = [
     "LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME",
     "LONGITUDINAL_SOAK_SCHEMA_VERSION",
     "SOAK_MANIFEST_SIGNATURE_DOMAIN",
+    "SOAK_MANIFEST_STATE_ALLOWED_KEYS",
     "SOAK_MANIFEST_STATE_SCHEMA_VERSION",
     "EpochExecutorFn",
     "ILongitudinalSoakRunner",

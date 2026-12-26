@@ -118,6 +118,49 @@ DEFAULT_MIN_TEMPLATE_CONCORDANCE = 0.85
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
 ARCH_G2_S5_PERMUTATION_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_PERMUTATION:v1\x00"
+
+F01_STRICT_JSON_NORMATIVE_EVAL_MODULES: tuple[str, ...] = (
+    "agi_eval_protocol.py",
+    "eval_receipt.py",
+    "longitudinal_soak.py",
+)
+
+OOD_PREREG_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "hypothesis_id",
+        "experiment_id",
+        "hypothesis_statement",
+        "target_domains",
+        "min_ood_floor",
+        "min_transfer_ratio",
+        "seeds",
+        "registered_at",
+        "falsification_criteria",
+    }
+)
+OOD_PREREG_OPTIONAL_FIELDS: frozenset[str] = frozenset({"tau_label"})
+OOD_PREREG_ALLOWED_FIELDS: frozenset[str] = (
+    OOD_PREREG_REQUIRED_FIELDS | OOD_PREREG_OPTIONAL_FIELDS
+)
+
+ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_id",
+        "budget_capacity",
+        "claim_kind",
+        "description",
+        "domain",
+        "epistemic_classification",
+        "events",
+        "global_agi_validated",
+        "risk_level",
+        "seed",
+        "suite_version",
+        "target_behaviors",
+        "tau_status",
+    }
+)
 ARCH_G2_S5_CASES_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_CASES:v1\x00"
 ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN = b"ARKHE:F2:ARCH_G2_NEGATIVE_BOUNDARY:v1\x00"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
@@ -8517,11 +8560,13 @@ __all__ = [
     "ClaimRegistry",
     "CompositionalGeneralizationAuditResult",
     "CompositionalGeneralizationMetric",
+    "ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS",
     "ComputeCostDivergence",
     "ContaminationAuditResult",
     "EvalSplit",
     "ExecutionBudget",
     "ExecutorTaskEnvelope",
+    "F01_STRICT_JSON_NORMATIVE_EVAL_MODULES",
     "FieldDivergence",
     "Forecast",
     "GeneralizationGateError",
@@ -8542,6 +8587,9 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "NegativeBoundaryCase",
+    "OOD_PREREG_ALLOWED_FIELDS",
+    "OOD_PREREG_OPTIONAL_FIELDS",
+    "OOD_PREREG_REQUIRED_FIELDS",
     "OodEvaluationRunResult",
     "OodFailureEvidenceItem",
     "OodHypothesisPreregistration",

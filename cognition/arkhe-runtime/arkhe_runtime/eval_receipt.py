@@ -34,6 +34,9 @@ RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 METRIC_SCALE_E6 = 1_000_000
 VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
+EVALUATOR_KEY_FILE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"trusted_pubkeys", "revoked_pubkeys"}
+)
 
 REASON_EXACT_DIGEST_MISMATCH = "exact_digest_mismatch"
 REASON_INVALID_EXACT_DIGEST = "invalid_exact_digest"
