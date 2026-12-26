@@ -2,7 +2,7 @@
   "schema_version": "1.1",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test. Os 11 protocolos DB-T03, DB-T08, DB-T11, DB-T12, DB-T13, DB-T15, DB-T21, DB-T23, DB-T27, DB-T29 e DB-T30 estão mapeados; os demais 21 cenários permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test. Os 13 protocolos DB-T02, DB-T03, DB-T08, DB-T11, DB-T12, DB-T13, DB-T14b, DB-T15, DB-T21, DB-T23, DB-T27, DB-T29 e DB-T30 estão mapeados; os demais 19 cenários permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -14,10 +14,20 @@
     },
     {
       "protocol_id": "DB-T02",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-1-rust-reuse",
+      "description": "Rejeição fail-closed de commit_seq defasado com HTTP 409 ERR_STALE_COMMIT_SEQ na guarda da tupla (protocol_epoch, commit_seq) sobre HTTP e avanço monotônico de época.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T03",
@@ -160,10 +170,20 @@
     },
     {
       "protocol_id": "DB-T14b",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-1-rust-reuse",
+      "description": "Proibição fail-closed de WAL_fsync_local isolado em tier F3 sob ReplicatedControlPlane no outbox de despacho, nos WALs de federação e na inicialização via ambiente.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T15",

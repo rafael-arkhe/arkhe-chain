@@ -169,6 +169,7 @@ from arkhe_runtime.arch_expressivity_contract import (
 )
 from arkhe_runtime.arch_expressivity_contract import (
     ExpressivityClass,
+    _normalize_external_capabilities,
     validate_expressivity_fields_for_promotion,
 )
 from arkhe_runtime.cognitive_candidate_pipeline import (
@@ -6855,6 +6856,8 @@ def _validate_arch_g1_bundle_fields(
     expressivity_class: ExpressivityClass | str | None,
     uses_external_tools: bool,
     uses_external_memory: bool,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
     arch_g1_digest: str | None,
     expected_expressivity_class: ExpressivityClass | str | None = None,
     expected_arch_g1_digest: str | None = None,
@@ -6869,6 +6872,8 @@ def _validate_arch_g1_bundle_fields(
             expressivity_class=expressivity_class,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=external_capabilities,
         )
     except PretrainingArchContractError as exc:
         arch_reasons.append(exc.reason or REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS)
@@ -6879,6 +6884,8 @@ def _validate_arch_g1_bundle_fields(
             expressivity_class=parsed_class,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=external_capabilities,
         )
 
     norm_bundle_digest: str | None = None
@@ -7072,6 +7079,10 @@ def verify_pretraining_promotion_eligibility(
       `global_agi_validated = True` a partir de ganho de cross-entropy loss).
     - Exige consistência de `f1_experiment_hash`, `isoflop_forecast_id` (F4),
       `f2_independent_eval_digest`, `f6_assurance_verdict` e `weights_sha256`.
+    - Exige incondicionalmente (fail-closed) os digests SHA-256 não-nulos de
+      `DATA-G1..G3` (`training_data_provenance_digest` e `versioned_data_card_digest`,
+      EU AI Act Art. 53) e `GEN-G1..G3` (`generalization_hypothesis_digest` e
+      `generalization_gate_passed=True`), independentemente de `expected_*` ser informado.
     """
     effective_now = int(time.time()) if now is None else now
     if (
@@ -7222,6 +7233,8 @@ def verify_pretraining_promotion_eligibility(
             expressivity_class=bundle.expressivity_class,
             uses_external_tools=bundle.uses_external_tools,
             uses_external_memory=bundle.uses_external_memory,
+            uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
+            external_capabilities=bundle.external_capabilities,
             arch_g1_digest=bundle.arch_g1_digest,
             expected_expressivity_class=expected_expressivity_class,
             expected_arch_g1_digest=expected_arch_g1_digest,
@@ -7240,22 +7253,23 @@ def verify_pretraining_promotion_eligibility(
         ):
             reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
 
-    # Validação DATA-G1..G3: digests canônicos de proveniência GPAI e VersionedDataCard.
+    # Validação DATA-G1..G3 (EU AI Act Art. 53): digests canônicos de proveniência GPAI e VersionedDataCard.
     prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
-    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
-    if expected_training_data_provenance_digest is not None:
+    if prov_digest is None:
+        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+    elif expected_training_data_provenance_digest is not None:
         expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
-        if prov_digest is None:
-            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
-        elif expected_prov_digest is None or not hmac.compare_digest(
+        if expected_prov_digest is None or not hmac.compare_digest(
             prov_digest, expected_prov_digest
         ):
             reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
-    if expected_versioned_data_card_digest is not None:
+
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if card_digest is None:
+        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+    elif expected_versioned_data_card_digest is not None:
         expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
-        if card_digest is None:
-            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
-        elif expected_card_digest is None or not hmac.compare_digest(
+        if expected_card_digest is None or not hmac.compare_digest(
             card_digest, expected_card_digest
         ):
             reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
@@ -7461,8 +7475,19 @@ def verify_pretraining_promotion_eligibility(
                     if f1_arch.expressivity_class is ExpressivityClass.OUT_OF_CLASS:
                         reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
                     if bundle_expressivity_class is not None:
+                        f1_norm_caps = _normalize_external_capabilities(
+                            f1_arch.external_capabilities
+                        )
+                        bundle_norm_caps = _normalize_external_capabilities(
+                            bundle.external_capabilities
+                        )
                         if (
-                            (f1_arch.uses_external_tools or f1_arch.uses_external_memory)
+                            (
+                                f1_arch.uses_external_tools
+                                or f1_arch.uses_external_memory
+                                or f1_arch.uses_explicit_state_scratchpad
+                                or bool(f1_norm_caps)
+                            )
                             and bundle_expressivity_class
                             is not ExpressivityClass.HYBRID_EXPLICIT_STATE
                         ):
@@ -7471,6 +7496,9 @@ def verify_pretraining_promotion_eligibility(
                             f1_arch.expressivity_class is not bundle_expressivity_class
                             or f1_arch.uses_external_tools != bool(bundle.uses_external_tools)
                             or f1_arch.uses_external_memory != bool(bundle.uses_external_memory)
+                            or f1_arch.uses_explicit_state_scratchpad
+                            != bool(bundle.uses_explicit_state_scratchpad)
+                            or f1_norm_caps != bundle_norm_caps
                         ):
                             reasons.append(REASON_ARCH_G1_DIGEST_MISMATCH)
                     if bundle_computed_arch_g1_digest is not None and not hmac.compare_digest(
@@ -8380,6 +8408,8 @@ class FineTuningPromotionBundle:
         expressivity_class: ExpressivityClass | str | None = None,
         uses_external_tools: bool = False,
         uses_external_memory: bool = False,
+        uses_explicit_state_scratchpad: bool = False,
+        external_capabilities: Sequence[str] = (),
         arch_g1_digest: str | None = None,
         permutation_composition_status: str | None = None,
         permutation_composition_digest: str | None = None,
@@ -8434,6 +8464,8 @@ class FineTuningPromotionBundle:
             expressivity_class=resolved_expressivity,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=tuple(external_capabilities),
             arch_g1_digest=arch_g1_digest,
             permutation_composition_status=permutation_composition_status,
             permutation_composition_digest=permutation_composition_digest,

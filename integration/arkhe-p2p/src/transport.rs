@@ -52,6 +52,9 @@ impl OriginHealth {
     }
 }
 
+const DEFAULT_BLOSSOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct BlossomTransport {
     client: reqwest::Client,
     origins: Vec<Url>,
@@ -98,9 +101,11 @@ impl BlossomTransport {
         {
             return Err(Error::InvalidInput);
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = arkhe_core::egress::build_hardened_http_client(
+            DEFAULT_BLOSSOM_TIMEOUT,
+            DEFAULT_BLOSSOM_CONNECT_TIMEOUT,
+            policy.allow_cleartext_loopback,
+        )?;
         let mut health_map = HashMap::with_capacity(origins.len());
         for origin in &origins {
             health_map.insert(origin.to_string(), OriginHealth::default());

@@ -1,5 +1,7 @@
 # AACA Merge Gate Somente Leitura (F1–F5)
 
+> Versão de referência em inglês: [`F1-F5-IMPLEMENTATION.en.md`](./F1-F5-IMPLEMENTATION.en.md).
+
 Status: `DRAFT` / `NOT_FROZEN` / `NOT_IMPLEMENTED_AS_PRODUCTION_CONTROL`.
 
 Este pacote consolida os quatro contratos JSON Schema Draft 2020-12 em

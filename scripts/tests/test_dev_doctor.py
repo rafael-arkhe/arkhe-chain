@@ -467,7 +467,7 @@ def test_doctor_detects_go_mod_and_fails_closed_when_go_missing_or_outdated() ->
 
 
 def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5() -> None:
-    """Exige que `.github/workflows/aaca-merge-gate-tests.yml` execute `test_merge_protocol_f1_f5` e cubra seus schemas."""
+    """Exige que `.github/workflows/aaca-merge-gate-tests.yml` execute a suíte canônica consolidada e cubra seus 4 schemas."""
     workflow_path = REPO_ROOT / ".github" / "workflows" / "aaca-merge-gate-tests.yml"
     assert workflow_path.is_file(), f"Workflow obrigatório ausente: {workflow_path}"
 
@@ -484,6 +484,17 @@ def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5() -> None:
     assert not missing, (
         "Workflow `.github/workflows/aaca-merge-gate-tests.yml` deve cobrir "
         f"`test_merge_protocol_f1_f5` e os 4 schemas canônicos em `schemas/merge-protocol/`; ausentes: {missing}"
+    )
+    forbidden_entries = (
+        "test_aaca_merge_action_gate",
+        "schemas/merge-readiness-manifest-v1.schema.json",
+        "schemas/invariant-impact-matrix-v1.schema.json",
+        "schemas/merge-decision-record-v1.schema.json",
+    )
+    stale = [entry for entry in forbidden_entries if entry in content]
+    assert not stale, (
+        "Workflow `.github/workflows/aaca-merge-gate-tests.yml` não deve referenciar "
+        f"artefatos duplicados removidos na consolidação: {stale}"
     )
 
 
