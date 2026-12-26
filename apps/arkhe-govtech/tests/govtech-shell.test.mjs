@@ -1765,32 +1765,38 @@ test('test_govtech_new_case_persists_draft_guards_unload_and_supports_save_short
   );
 });
 
-test('GovtechShell e GovtechApp bloqueiam reentrância no logout e no retry isFetching', () => {
+test('GovtechShell: logout fail-closed via useLogoutAction e retry travado com isFetching', () => {
   const shellSrc = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
 
-  // 1. GovtechShell: estado explícito logoutBusy, guarda fail-closed, limpeza de logoutError e liberação no finally
   assert.match(
     shellSrc,
-    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState\(\s*false\s*\)/,
-    'components/govtech-shell.tsx deve declarar estado booleano explícito logoutBusy',
+    /import\s*\{[^}]*\buseLogoutAction\b[^}]*\}\s*from\s*['"]@arkhe\/ui['"]/,
+    'components/govtech-shell.tsx deve importar useLogoutAction de @arkhe/ui',
+  );
+  assert.doesNotMatch(
+    shellSrc,
+    /\[\s*logoutBusy\s*,\s*setLogoutBusy\s*\]\s*=\s*useState/,
+    'components/govtech-shell.tsx não deve duplicar estado local logoutBusy',
+  );
+  assert.doesNotMatch(
+    shellSrc,
+    /\[\s*logoutError\s*,\s*setLogoutError\s*\]\s*=\s*useState/,
+    'components/govtech-shell.tsx não deve duplicar estado local logoutError',
   );
   assert.match(
     shellSrc,
-    /async function logout\(\)\s*\{[\s\S]*?if\s*\(\s*logoutBusy\s*\)\s*return;[\s\S]*?try\s*\{[\s\S]*?setLogoutBusy\(\s*true\s*\);[\s\S]*?setLogoutError\(\s*''\s*\);[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\);[\s\S]*?\}\s*catch\s*\{[\s\S]*?\}\s*finally\s*\{[\s\S]*?setLogoutBusy\(\s*false\s*\);[\s\S]*?\}/,
-    'logout() em components/govtech-shell.tsx deve retornar cedo se logoutBusy, ativar logoutBusy e limpar logoutError no try, e liberar logoutBusy no finally',
+    /const\s*\{[^}]*\blogoutBusy\b[^}]*\blogoutError\b[^}]*\bhandleLogout\b[^}]*\}\s*=\s*useLogoutAction\(\s*\{[\s\S]*?onLogout:\s*async\s*\(\)\s*=>\s*\{[\s\S]*?await\s+api\(\s*'logout'\s*,\s*\{\}\s*\)[\s\S]*?queryClient\.clear\(\)[\s\S]*?window\.location\.assign\(/,
+    'components/govtech-shell.tsx deve delegar logout fail-closed para useLogoutAction de @arkhe/ui',
   );
   assert.match(
     shellSrc,
-    /<button[\s\S]*?type="button"[\s\S]*?aria-label="Sair da conta"[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy\}[\s\S]*?>/,
-    'botão "Sair da conta" em components/govtech-shell.tsx deve expor type="button", disabled={logoutBusy} e aria-busy={logoutBusy}',
+    /<button[\s\S]*?type="button"[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+handleLogout\(\)\}[\s\S]*?disabled=\{logoutBusy\}[\s\S]*?aria-busy=\{logoutBusy \|\| undefined\}[\s\S]*?aria-label="Sair da conta"/,
+    'botão Sair da conta em components/govtech-shell.tsx deve expor type="button", disabled={logoutBusy}, aria-busy={logoutBusy || undefined} e chamar handleLogout()',
   );
-
-  // 2. GovtechApp: botão de retry com type="button", trava disabled={q.isFetching} e label condicional
   assert.match(
     appSrc,
-    /if\s*\(\s*!data\s*\)[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{q\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*(?:void\s+)?q\.refetch\(\)\}[\s\S]*?>\s*\{q\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
-    'botão de retry em components/govtech-app.tsx deve declarar type="button", disabled={q.isFetching} e label condicional "Tentando novamente…"',
+    /if\s*\(\s*!data\s*\)\s*return\s*<div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">[\s\S]*?<button\s+type="button"\s+disabled=\{q\.isFetching\}\s+onClick=\{\(\)\s*=>\s*void\s+q\.refetch\(\)\}>\{q\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}<\/button>/,
+    'botão Tentar novamente no erro de carregamento de components/govtech-app.tsx deve declarar type="button", disabled={q.isFetching} e label condicional "Tentando novamente…"',
   );
 });
-
