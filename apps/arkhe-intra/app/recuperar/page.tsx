@@ -150,18 +150,20 @@ export default function Recovery() {
           }}
         >
           <fieldset disabled={isBusy}>
-            <label>
-              Código de recuperação
-              <input
-                name="token"
-                type="password"
-                required
-                maxLength={43}
-                autoComplete="off"
-                value={token}
-                onChange={event => setToken(event.target.value)}
-              />
-            </label>
+            <PasswordField
+              id="recovery-token"
+              label="Código de recuperação"
+              showLabel="Mostrar código de recuperação"
+              hideLabel="Ocultar código de recuperação"
+              inputProps={{
+                name: 'token',
+                required: true,
+                maxLength: 43,
+                autoComplete: 'off',
+                value: token,
+                onChange: event => setToken(event.target.value),
+              }}
+            />
             <PasswordField
               id="recovery-password"
               label="Nova senha"

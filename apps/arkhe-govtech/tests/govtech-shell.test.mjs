@@ -18,6 +18,7 @@ import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
   DEFAULT_GOV_BLOB_REVOKE_DELAY_MS,
+  GOV_CASE_CURSOR_MAX_PAGES,
   GOV_CASE_DRAFT_DEBOUNCE_MS,
   GOV_CASE_DRAFT_STORAGE_KEY,
   GOV_CASE_MAX_ITEMS,
@@ -50,6 +51,7 @@ import {
   readGovSigningPem,
   readGovSourceDigest,
   readGovVerifyBundle,
+  resolveCaseByCursor,
   triggerGovBlobDownload,
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
@@ -2070,4 +2072,224 @@ test('test_govtech_app_consumer_evidence_url_sync_and_verify_actions', () => {
     /\{\.\.\.verifyCopyLiveRegionProps\}>\{verifyCopyAnnouncement\}/,
     'Aba verify deve expor live region aria-live="polite" via verifyCopyLiveRegionProps',
   );
+});
+
+test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // 1. GovtechApp consulta GET govtech/cases/:id via useQuery antes de anunciar missingCaseNotice
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\s*=\s*useQuery<Case>\(\{\s*queryKey:\s*\['govtech-case',\s*selected\],\s*queryFn:\s*\(\)\s*=>\s*api<Case>\(`govtech\/cases\/\$\{selected\}`\),\s*enabled:\s*Boolean\(data\s*&&\s*tab\s*===\s*'cases'\s*&&\s*selected\s*&&\s*!c\),\s*retry:\s*false\s*,?\s*\}\)/,
+    'GovtechApp deve consultar govtech/cases/${selected} via useQuery<Case> com retry: false quando !c',
+  );
+  assert.match(
+    appSrc,
+    /activeCase\s*=\s*c\s*\?\?\s*selectedCaseQuery\.data\s*\?\?\s*null/,
+    'GovtechApp deve unificar activeCase = c ?? selectedCaseQuery.data ?? null',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*\n\s*setMissingCaseNotice/,
+    'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem verificar selectedCaseQuery.isError',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isError[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
+    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError for verdadeiro',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isPending[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
+    'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseQuery.isPending',
+  );
+
+  // 2. GovtechApp expõe inspectReceipt(caseId: string) com cache, fallback GET govtech/cases/:id, trava busy/resolvingCaseId e setError/setExecutionInspectError
+  const inspectReceiptMatch = appSrc.match(/async\s+function\s+inspectReceipt\s*\(\s*caseId:\s*string\s*\)\s*(?::\s*Promise<void>\s*)?\{[\s\S]*?\n  \}/);
+  assert.ok(inspectReceiptMatch, 'GovtechApp deve declarar async function inspectReceipt(caseId: string)');
+  const inspectReceiptSrc = inspectReceiptMatch[0];
+  assert.match(inspectReceiptSrc, /if\s*\(\s*busy\s*\|\|\s*resolvingCaseId\s*\)\s*return;/, 'inspectReceipt deve respeitar trava busy/resolvingCaseId');
+  assert.match(inspectReceiptSrc, /loadedCases\.find\(/, 'inspectReceipt deve tentar cache em loadedCases antes da rede');
+  assert.match(inspectReceiptSrc, /api<Case>\(`govtech\/cases\/\$\{caseId\}`\)/, 'inspectReceipt deve buscar govtech/cases/${caseId} quando fora do cache');
+  assert.match(inspectReceiptSrc, /setExecutionInspectError\(/, 'inspectReceipt deve reportar erro inline em executionInspectError');
+  assert.match(inspectReceiptSrc, /setError\(/, 'inspectReceipt deve tratar falhas explicitamente com setError(...)');
+
+  assert.match(
+    appSrc,
+    /<GovExecution\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onInspectReceipt=\{inspectReceipt\}\s+resolvingCaseId=\{resolvingCaseId\}\s+inspectError=\{executionInspectError\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar onInspectReceipt={inspectReceipt}, resolvingCaseId, inspectError e busy para GovExecution',
+  );
+  assert.match(
+    appSrc,
+    /<GovQueue\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onLoadMore=\{loadMoreCases\}\s+loadingMore=\{loadingMore\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar onLoadMore={loadMoreCases}, loadingMore={loadingMore} e busy={busy} para GovQueue',
+  );
+
+  // 3. GovExecution remove o guard silencioso if (c) inspect(c) e aplica fallback determinístico de título
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const controlsStart = operationsSrc.indexOf('const controls =');
+  assert.ok(execStart !== -1 && controlsStart > execStart, 'GovExecution deve existir em govtech-operations.tsx');
+  const govExecSrc = operationsSrc.slice(execStart, controlsStart);
+
+  assert.doesNotMatch(
+    govExecSrc,
+    /if\s*\(\s*c\s*\)\s*inspect\(\s*c\s*\)/,
+    'GovExecution não pode conter o guard silencioso if (c) inspect(c)',
+  );
+  assert.match(
+    govExecSrc,
+    /void\s+onInspectReceipt\(\s*r\.caseId\s*\)/,
+    'GovExecution deve invocar void onInspectReceipt(r.caseId) ao clicar em "Inspecionar recibo"',
+  );
+  assert.match(
+    govExecSrc,
+    /disabled=\{Boolean\(resolvingCaseId\)\s*\|\|\s*busy\}/,
+    'GovExecution deve desabilitar o botão de inspeção durante o carregamento (resolvingCaseId/busy)',
+  );
+  assert.match(
+    govExecSrc,
+    /role="alert"/,
+    'GovExecution deve exibir erro visível em role="alert" quando processo não for localizado',
+  );
+  assert.match(
+    govExecSrc,
+    /<strong>\{data\.cases\.find\(c => c\.id === r\.caseId\)\?\.title\s*\|\|\s*`Processo \$\{r\.caseId\.slice\(0,\s*8\)\}`\}<\/strong>/,
+    'GovExecution deve aplicar fallback determinístico `Processo ${r.caseId.slice(0, 8)}` para não renderizar <strong> vazio',
+  );
+
+  // 4. GovQueue exibe nota de escopo carregado e botão "Carregar mais processos" quando data.nextCursor !== null
+  const queueStart = operationsSrc.indexOf('export function GovQueue');
+  assert.ok(queueStart !== -1 && execStart > queueStart, 'GovQueue deve existir antes de GovExecution em govtech-operations.tsx');
+  const govQueueSrc = operationsSrc.slice(queueStart, execStart);
+
+  assert.match(
+    govQueueSrc,
+    /data\.nextCursor\s*!==\s*null/,
+    'GovQueue deve condicionar o botão de paginação a data.nextCursor !== null',
+  );
+  assert.match(
+    govQueueSrc,
+    /data\.cases\.length[\s\S]*?data\.caseCount/,
+    'GovQueue deve exibir nota de escopo carregado (data.cases.length / data.caseCount)',
+  );
+  assert.match(
+    govQueueSrc,
+    /Carregar mais processos/,
+    'GovQueue deve expor botão "Carregar mais processos" quando data.nextCursor está presente',
+  );
+});
+
+test('test_govtech_cursor_fallback_resolves_missing_case_and_blocks_silent_inspect', async () => {
+  assert.equal(GOV_CASE_CURSOR_MAX_PAGES, 20);
+
+  // 1. Contrato comportamental de resolveCaseByCursor
+  const page1 = [
+    { id: 'case-300', title: 'Processo 300' },
+    { id: 'case-299', title: 'Processo 299' },
+  ];
+  const pagesByCursor = new Map([
+    [
+      '299',
+      {
+        cases: [
+          { id: 'case-299', title: 'Processo 299 (duplicado)' },
+          { id: 'case-150', title: 'Processo 150' },
+        ],
+        nextCursor: '150',
+      },
+    ],
+    [
+      '150',
+      {
+        cases: [{ id: 'case-042', title: 'Processo 042' }],
+        nextCursor: null,
+      },
+    ],
+  ]);
+
+  // Já carregado localmente -> não chama fetchPage
+  let fetchCount = 0;
+  const localHit = await resolveCaseByCursor({
+    caseId: 'case-300',
+    loadedCases: page1,
+    nextCursor: '299',
+    fetchPage: async () => {
+      fetchCount += 1;
+      return { cases: [], nextCursor: null };
+    },
+  });
+  assert.equal(localHit.status, 'found');
+  assert.equal(localHit.item?.id, 'case-300');
+  assert.equal(localHit.pagesFetched, 0);
+  assert.equal(fetchCount, 0);
+
+  // Avança beforeRowid sob demanda até localizar processo em página posterior sem duplicar IDs
+  const fetchedCursors = [];
+  const remoteHit = await resolveCaseByCursor({
+    caseId: 'case-042',
+    loadedCases: page1,
+    nextCursor: '299',
+    fetchPage: async cursor => {
+      fetchedCursors.push(cursor);
+      return pagesByCursor.get(cursor);
+    },
+  });
+  assert.deepEqual(fetchedCursors, ['299', '150']);
+  assert.equal(remoteHit.status, 'found');
+  assert.equal(remoteHit.item?.id, 'case-042');
+  assert.equal(remoteHit.pagesFetched, 2);
+  assert.equal(remoteHit.nextCursor, null);
+  assert.deepEqual(
+    remoteHit.loadedCases.map(item => item.id),
+    ['case-300', 'case-299', 'case-150', 'case-042'],
+  );
+
+  // Só retorna not_found após esgotar nextCursor === null
+  const exhausted = await resolveCaseByCursor({
+    caseId: 'case-inexistente',
+    loadedCases: page1,
+    nextCursor: '299',
+    fetchPage: async cursor => pagesByCursor.get(cursor),
+  });
+  assert.equal(exhausted.status, 'not_found');
+  assert.equal(exhausted.item, null);
+  assert.equal(exhausted.nextCursor, null);
+  assert.equal(exhausted.pagesFetched, 2);
+
+  // Teto explícito fail-closed (maxPages) interrompe paginação sem emitir falso not_found
+  let ceilingCalls = 0;
+  const ceilingHit = await resolveCaseByCursor({
+    caseId: 'case-distante',
+    loadedCases: page1,
+    nextCursor: 'cursor-1',
+    maxPages: 2,
+    fetchPage: async cursor => {
+      ceilingCalls += 1;
+      return {
+        cases: [{ id: `case-p-${ceilingCalls}`, title: `Página ${ceilingCalls}` }],
+        nextCursor: `cursor-${ceilingCalls + 1}`,
+      };
+    },
+  });
+  assert.equal(ceilingHit.status, 'page_limit_reached');
+  assert.equal(ceilingHit.item, null);
+  assert.equal(ceilingHit.pagesFetched, 2);
+  assert.equal(ceilingHit.nextCursor, 'cursor-3');
+  assert.equal(ceilingCalls, 2);
+
+  // Cursor repetido/preso falha fechado sem loop infinito
+  let stuckCalls = 0;
+  const stuckHit = await resolveCaseByCursor({
+    caseId: 'case-preso',
+    loadedCases: page1,
+    nextCursor: 'same-cursor',
+    maxPages: 5,
+    fetchPage: async () => {
+      stuckCalls += 1;
+      return { cases: [], nextCursor: 'same-cursor' };
+    },
+  });
+  assert.equal(stuckHit.status, 'page_limit_reached');
+  assert.equal(stuckCalls, 1);
 });

@@ -7,6 +7,7 @@ on:
       - 'ops/enterprise/**'
       - 'ops/otel/**'
       - 'ops/prometheus/**'
+      - 'ops/gpu/docker-compose.gpu.yml'
       - 'ops/jobplan/docker-compose.yml'
       - 'ops/mlops/docker-compose.yml'
       - 'ops/solana-swap-firewall/docker-compose.yml'
@@ -100,6 +101,7 @@ jobs:
           set -euo pipefail
           for compose_file in \
             docker-compose.yml \
+            ops/gpu/docker-compose.gpu.yml \
             ops/jobplan/docker-compose.yml \
             deploy/federation/docker-compose.yml \
             ops/solana-swap-firewall/docker-compose.yml \

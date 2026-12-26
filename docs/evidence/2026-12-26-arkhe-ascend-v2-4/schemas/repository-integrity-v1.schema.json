@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.local/schemas/repository-integrity-v1.schema.json",
+  "title": "AACA-EXT-REPOSITORY-INTEGRITY-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["before_commit", "after_commit", "tracked_files_digest_before", "tracked_files_digest_after", "untracked_files_before", "untracked_files_after", "mutation_status"],
+  "properties": {
+    "before_commit": { "type": "string", "minLength": 1 },
+    "after_commit": { "type": "string", "minLength": 1 },
+    "tracked_files_digest_before": { "type": "string", "minLength": 1 },
+    "tracked_files_digest_after": { "type": "string", "minLength": 1 },
+    "untracked_files_before": { "type": "array", "items": { "type": "string" } },
+    "untracked_files_after": { "type": "array", "items": { "type": "string" } },
+    "mutation_status": { "enum": ["NO_CHANGE", "INTEGRITY_CHECK_FAILED", "NOT_ESTABLISHED"] }
+  }
+}

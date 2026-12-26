@@ -1689,7 +1689,8 @@ fn test_mtace_rejects_missing_flops_and_proof_of_training() {
         .expect("avaliação saudável");
     assert!(no_alert.is_none());
 
-    // 9. COMP-G4: política com block_on_window_closing == true bloqueia fail-closed.
+    // 9. COMP-G4: política com block_on_window_closing == true bloqueia fail-closed
+    //    tanto para snapshot atrasado quanto para omissão de fab_snapshot (None).
     let blocking_policy = ComputeAttestationPolicy {
         block_on_window_closing: true,
         ..policy
@@ -1698,6 +1699,17 @@ fn test_mtace_rejects_missing_flops_and_proof_of_training() {
         verify_model_promotion_receipt(&valid_receipt, &blocking_policy, Some(&lagged_snapshot)),
         Err(ComputeAttestationError::WindowClosingBlocked { .. })
     ));
+    assert!(
+        matches!(
+            verify_model_promotion_receipt(&valid_receipt, &blocking_policy, None),
+            Err(ComputeAttestationError::MissingFabConcentrationSnapshot)
+        ),
+        "block_on_window_closing=true deve rejeitar fab_snapshot=None fail-closed (COMP-G4)"
+    );
+    let blocking_healthy =
+        verify_model_promotion_receipt(&valid_receipt, &blocking_policy, Some(&healthy_snapshot))
+            .expect("block_on_window_closing=true com snapshot saudável explícito deve passar");
+    assert!(blocking_healthy.is_none());
 
     // 10. Sensibilidade do digest: alterar flops_consumed altera o digest canônico.
     let mut different_flops = valid_receipt.clone();
