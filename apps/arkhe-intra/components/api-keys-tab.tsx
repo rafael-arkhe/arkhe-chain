@@ -1,5 +1,6 @@
 'use client';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
 import { api, formatUiError } from '@/lib/client';
@@ -7,8 +8,11 @@ import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   DEFAULT_API_KEY_FILTERS,
   filterApiKeys,
+  hasActiveApiKeyFilters,
   loadApiKeyFilters,
+  parseApiKeyFiltersFromSearchParams,
   saveApiKeyFilters,
+  serializeApiKeyFiltersToSearchParams,
   type ApiKeyEnvironmentFilter,
   type ApiKeyFilterState,
   type ApiKeyStatusFilter,
@@ -94,6 +98,9 @@ function statusLabel(status: ApiKeyItem['status']): string {
 
 export function ApiKeysTab() {
   const client = useQueryClient();
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const keysQuery = useQuery({
     queryKey: ['api-keys'],
     queryFn: () => api<{ keys: ApiKeyItem[]; secretProvider?: SecretProviderHealth }>('credentials/api-keys'),
@@ -115,13 +122,38 @@ export function ApiKeysTab() {
   const [rotateGraceSeconds, setRotateGraceSeconds] = useState<number>(
     DEFAULT_ROTATE_GRACE_SECONDS,
   );
-  const [filters, setFilters] = useState<ApiKeyFilterState>(() => loadApiKeyFilters());
+  const [filters, setFilters] = useState<ApiKeyFilterState>(() => {
+    const fromUrl = parseApiKeyFiltersFromSearchParams(searchParams);
+    return hasActiveApiKeyFilters(fromUrl) ? fromUrl : loadApiKeyFilters();
+  });
+  const latestFiltersRef = useRef<ApiKeyFilterState>(filters);
+  latestFiltersRef.current = filters;
+  const prevSearchParamsKeyRef = useRef<string>(searchParams.toString());
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     saveApiKeyFilters(filters);
   }, [filters]);
+
+  useEffect(() => {
+    const currentKey = searchParams.toString();
+    if (currentKey === prevSearchParamsKeyRef.current) return;
+    prevSearchParamsKeyRef.current = currentKey;
+    const parsed = parseApiKeyFiltersFromSearchParams(searchParams);
+    setFilters(prev => {
+      if (
+        prev.query.trim() === parsed.query &&
+        prev.environment === parsed.environment &&
+        prev.status === parsed.status &&
+        prev.hideRevoked === parsed.hideRevoked
+      ) {
+        return prev;
+      }
+      latestFiltersRef.current = parsed;
+      return parsed;
+    });
+  }, [searchParams]);
 
   const secretCopy = useClipboardCopy({
     resetDelayMs: 2000,
@@ -157,8 +189,21 @@ export function ApiKeysTab() {
   const secretProvider = keysQuery.data?.secretProvider;
   const filteredKeys = useMemo(() => filterApiKeys(keys, filters), [keys, filters]);
 
+  function updateFilters(
+    updater: ApiKeyFilterState | ((prev: ApiKeyFilterState) => ApiKeyFilterState),
+  ) {
+    const next = typeof updater === 'function' ? updater(latestFiltersRef.current) : updater;
+    latestFiltersRef.current = next;
+    setFilters(next);
+    const nextParams = serializeApiKeyFiltersToSearchParams(searchParams, next);
+    const nextQuery = nextParams.toString();
+    if (nextQuery === searchParams.toString()) return;
+    const targetPath = pathname || '/credenciais';
+    router.replace(nextQuery ? `${targetPath}?${nextQuery}` : targetPath, { scroll: false });
+  }
+
   function clearFilters() {
-    setFilters({ ...DEFAULT_API_KEY_FILTERS });
+    updateFilters({ ...DEFAULT_API_KEY_FILTERS });
   }
 
   function openActionDialog(
@@ -564,7 +609,7 @@ export function ApiKeysTab() {
                   name="apiKeysSearch"
                   className="api-keys-search"
                   value={filters.query}
-                  onChange={query => setFilters(prev => ({ ...prev, query }))}
+                  onChange={query => updateFilters(prev => ({ ...prev, query }))}
                   placeholder="Buscar por nome, assento, prefixo ou escopo"
                   ariaLabel="Buscar chaves de API"
                   clearLabel="Limpar busca"
@@ -577,7 +622,7 @@ export function ApiKeysTab() {
                     aria-label="Filtrar por ambiente"
                     value={filters.environment}
                     onChange={event =>
-                      setFilters(prev => ({
+                      updateFilters(prev => ({
                         ...prev,
                         environment: event.target.value as ApiKeyEnvironmentFilter,
                       }))
@@ -595,7 +640,7 @@ export function ApiKeysTab() {
                     value={filters.status}
                     onChange={event => {
                       const nextStatus = event.target.value as ApiKeyStatusFilter;
-                      setFilters(prev => ({
+                      updateFilters(prev => ({
                         ...prev,
                         status: nextStatus,
                         hideRevoked: nextStatus === 'revoked' ? false : prev.hideRevoked,
@@ -614,7 +659,7 @@ export function ApiKeysTab() {
                     checked={filters.hideRevoked}
                     onChange={event => {
                       const nextHideRevoked = event.target.checked;
-                      setFilters(prev => ({
+                      updateFilters(prev => ({
                         ...prev,
                         hideRevoked: nextHideRevoked,
                         status: nextHideRevoked && prev.status === 'revoked' ? 'all' : prev.status,

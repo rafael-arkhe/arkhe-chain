@@ -30,6 +30,9 @@
  * @property {(key: string) => string | null} getItem
  * @property {(key: string, value: string) => void} setItem
  * @property {(key: string) => void} removeItem
+ *
+ * @typedef {URLSearchParams | { get: (name: string) => string | null; toString?: () => string } | string | Record<string, string | string[] | null | undefined> | null | undefined} ApiKeySearchParamsInput
+ * @typedef {URLSearchParams | { toString: () => string } | string | null | undefined} ApiKeyBaseSearchParamsInput
  */
 
 /** @type {Readonly<TimerScheduler>} */
@@ -194,6 +197,134 @@ export function saveApiKeyFilters(
   } catch {
     return false;
   }
+}
+
+/**
+ * Lê um parâmetro de consulta a partir de URLSearchParams, string ou objeto simples.
+ * @param {ApiKeySearchParamsInput} params
+ * @param {string} key
+ * @returns {string | null}
+ */
+function readSearchParam(params, key) {
+  if (params == null) return null;
+  if (typeof params === 'string') {
+    return new URLSearchParams(params).get(key);
+  }
+  if (typeof params.get === 'function') {
+    return params.get(key);
+  }
+  if (typeof params === 'object') {
+    const record = /** @type {Record<string, string | string[] | null | undefined>} */ (params);
+    const raw = record[key];
+    if (Array.isArray(raw)) return typeof raw[0] === 'string' ? raw[0] : null;
+    return typeof raw === 'string' ? raw : null;
+  }
+  return null;
+}
+
+/**
+ * Normaliza o filtro de ambiente em modo fail-closed.
+ * @param {unknown} raw
+ * @returns {ApiKeyEnvironmentFilter}
+ */
+function normalizeApiKeyEnvironment(raw) {
+  if (typeof raw !== 'string') return DEFAULT_API_KEY_FILTERS.environment;
+  const value = raw.trim().toLowerCase();
+  if (value === 'live' || value === 'test') return value;
+  return DEFAULT_API_KEY_FILTERS.environment;
+}
+
+/**
+ * Normaliza o filtro de status em modo fail-closed.
+ * @param {unknown} raw
+ * @returns {ApiKeyStatusFilter}
+ */
+function normalizeApiKeyStatus(raw) {
+  if (typeof raw !== 'string') return DEFAULT_API_KEY_FILTERS.status;
+  const value = raw.trim().toLowerCase();
+  if (value === 'active' || value === 'rotating' || value === 'revoked') return value;
+  return DEFAULT_API_KEY_FILTERS.status;
+}
+
+/**
+ * Normaliza o parâmetro booleano `hideRevoked` (`1` | `true`) em modo fail-closed.
+ * @param {unknown} raw
+ * @returns {boolean}
+ */
+function normalizeHideRevokedParam(raw) {
+  if (typeof raw !== 'string') return DEFAULT_API_KEY_FILTERS.hideRevoked;
+  const value = raw.trim().toLowerCase();
+  return value === '1' || value === 'true';
+}
+
+/**
+ * Lê e normaliza em modo fail-closed os filtros de chaves de API a partir da URL.
+ * Garante `hideRevoked: false` sempre que `keyStatus === 'revoked'`.
+ * @param {ApiKeySearchParamsInput} params
+ * @returns {ApiKeyFilterState}
+ */
+export function parseApiKeyFiltersFromSearchParams(params) {
+  const rawQuery = readSearchParam(params, 'keyQ');
+  const query = typeof rawQuery === 'string' ? rawQuery.trim() : DEFAULT_API_KEY_FILTERS.query;
+  const environment = normalizeApiKeyEnvironment(readSearchParam(params, 'keyEnv'));
+  const status = normalizeApiKeyStatus(readSearchParam(params, 'keyStatus'));
+  const hideRevoked =
+    status === 'revoked' ? false : normalizeHideRevokedParam(readSearchParam(params, 'hideRevoked'));
+
+  return {
+    query,
+    environment,
+    status,
+    hideRevoked,
+  };
+}
+
+/**
+ * Clona `URLSearchParams` preservando `tab` e demais parâmetros externos,
+ * escrevendo apenas filtros não-padrão e removendo chaves que retornam ao default.
+ * @param {ApiKeyBaseSearchParamsInput} baseParams
+ * @param {Partial<ApiKeyFilterState> | null | undefined} [filters]
+ * @returns {URLSearchParams}
+ */
+export function serializeApiKeyFiltersToSearchParams(baseParams, filters = DEFAULT_API_KEY_FILTERS) {
+  const params = new URLSearchParams(
+    baseParams == null
+      ? ''
+      : typeof baseParams === 'string'
+        ? baseParams
+        : baseParams.toString(),
+  );
+
+  const query = typeof filters?.query === 'string' ? filters.query.trim() : DEFAULT_API_KEY_FILTERS.query;
+  const environment = normalizeApiKeyEnvironment(filters?.environment);
+  const status = normalizeApiKeyStatus(filters?.status);
+  const hideRevoked = status === 'revoked' ? false : Boolean(filters?.hideRevoked);
+
+  if (query.length > 0) {
+    params.set('keyQ', query);
+  } else {
+    params.delete('keyQ');
+  }
+
+  if (environment !== DEFAULT_API_KEY_FILTERS.environment) {
+    params.set('keyEnv', environment);
+  } else {
+    params.delete('keyEnv');
+  }
+
+  if (status !== DEFAULT_API_KEY_FILTERS.status) {
+    params.set('keyStatus', status);
+  } else {
+    params.delete('keyStatus');
+  }
+
+  if (hideRevoked) {
+    params.set('hideRevoked', '1');
+  } else {
+    params.delete('hideRevoked');
+  }
+
+  return params;
 }
 
 /**
