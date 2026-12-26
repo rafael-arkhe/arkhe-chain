@@ -16,11 +16,14 @@ import {
   X,
 } from 'lucide-react';
 import { resolveSurfaceUrls } from '@arkhe/ui';
+import { CopyButton } from '@intra/components/copy-button';
 import { api } from '@intra/lib/client';
 import type { Dashboard, Document, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
 import {
   describeEvidenceVerdict,
+  formatEnterpriseError,
+  formatEvidenceJson,
   formatProfileStatusNote,
   resolveEvidenceDialogViewState,
   type EvidenceDialogQueryState,
@@ -34,6 +37,7 @@ import { PersonaFocus } from './enterprise-persona-focus';
 
 export {
   describeEvidenceVerdict,
+  formatEvidenceJson,
   formatProfileStatusNote,
   resolveEvidenceDialogViewState,
   type EvidenceDialogQueryState,
@@ -54,6 +58,7 @@ function EvidenceDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const query = useQuery({
     queryKey: ['enterprise-proof', document.id],
     queryFn: () => api<Record<string, unknown>>(`documents/${document.id}/verify`),
@@ -78,6 +83,8 @@ function EvidenceDialog({
   const verdict = describeEvidenceVerdict(
     typeof query.data?.verdict === 'string' ? query.data.verdict : undefined,
   );
+  const digestValue = typeof document.digest === 'string' ? document.digest.trim() : '';
+  const evidenceJson = formatEvidenceJson(query.data);
 
   return (
     <dialog
@@ -122,7 +129,25 @@ function EvidenceDialog({
           <dd>{document.receipt ? 'Disponível para verificação' : 'Ausente'}</dd>
         </div>
       </dl>
-      <p className="ent-label">DIGEST DO DOCUMENTO</p>
+      <div className="ent-section-title">
+        <p className="ent-label">DIGEST DO DOCUMENTO</p>
+        <CopyButton
+          value={digestValue}
+          label="Copiar digest"
+          copiedLabel="Digest copiado"
+          className="ent-button secondary"
+          disabled={!digestValue}
+          onCopySuccess={() => setCopyError(null)}
+          onCopyError={error =>
+            setCopyError(
+              formatEnterpriseError(
+                error,
+                'Não foi possível copiar o digest para a área de transferência.',
+              ),
+            )
+          }
+        />
+      </div>
       <code className="ent-hash">{document.digest}</code>
       {viewState === 'loading' ? (
         <p role="status">Verificando evidências…</p>
@@ -169,10 +194,39 @@ function EvidenceDialog({
           </div>
           <details>
             <summary className="ent-text-link">Resultado técnico JSON</summary>
-            <pre aria-label="Resultado da verificação">{JSON.stringify(query.data, null, 2)}</pre>
+            <div className="ent-actions">
+              <CopyButton
+                value={evidenceJson ?? ''}
+                label="Copiar JSON"
+                copiedLabel="JSON copiado"
+                className="ent-button secondary"
+                disabled={evidenceJson === null}
+                onCopySuccess={() => setCopyError(null)}
+                onCopyError={error =>
+                  setCopyError(
+                    formatEnterpriseError(
+                      error,
+                      'Não foi possível copiar o JSON técnico para a área de transferência.',
+                    ),
+                  )
+                }
+              />
+            </div>
+            {evidenceJson !== null ? (
+              <pre aria-label="Resultado da verificação">{evidenceJson}</pre>
+            ) : (
+              <p role="alert" className="ent-alert">
+                Resultado técnico JSON indisponível para cópia.
+              </p>
+            )}
           </details>
         </>
       )}
+      {copyError ? (
+        <p role="alert" className="ent-alert">
+          {copyError}
+        </p>
+      ) : null}
       <div className="ent-actions">
         <a className="ent-button" href={`/api/documents/${document.id}/export`}>
           <ArrowDownToLine size={16} />
