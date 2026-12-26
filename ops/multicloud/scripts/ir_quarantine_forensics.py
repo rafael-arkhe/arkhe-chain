@@ -50,6 +50,10 @@ from strict_io import (  # noqa: E402
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_RECOVERY_DRILL_SCRIPT = ROOT / "scripts/security_recovery_drill.py"
 SCHEMA_VERSION = "1.0.0"
+QUARANTINE_PLAN_SCHEMA_VERSION = "1.1.0"
+SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS: frozenset[str] = frozenset(
+    {SCHEMA_VERSION, QUARANTINE_PLAN_SCHEMA_VERSION}
+)
 QUARANTINE_LABEL_KEY = "arkhe.io/quarantine"
 QUARANTINE_LABEL_VALUE = "true"
 SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
@@ -76,6 +80,12 @@ V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
+MTTR_CEILING_INFLATED_CODE = "MTTR_CEILING_INFLATED"
+L5_SEVERITY_FLOOR_VIOLATION_CODE = "L5_SEVERITY_FLOOR_VIOLATION"
+NO_FIRING_ALERTS_ERROR_CODE = "NO_FIRING_ALERTS"
+ADDITIONAL_TARGET_INVALID_CODE = "ADDITIONAL_TARGET_INVALID"
+ADDITIONAL_TARGETS_MISSING_CODE = "ADDITIONAL_TARGETS_MISSING"
+QUARANTINE_SCHEMA_VERSION_INVALID_CODE = "QUARANTINE_SCHEMA_VERSION_INVALID"
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
@@ -558,6 +568,7 @@ def _verify_quarantine_plan(
     findings: list[VerificationFinding],
     *,
     alert_meta: dict[str, Any] | None = None,
+    additional_alerts_meta: list[dict[str, Any]] | None = None,
 ) -> None:
     rel = "quarantine-plan.json"
     mode = plan.get("mode")
@@ -914,6 +925,8 @@ def _verify_timeline(
     findings: list[VerificationFinding],
     *,
     max_mttr_seconds: float | None = None,
+    alert_meta: dict[str, Any] | None = None,
+    additional_alerts_meta: list[dict[str, Any]] | None = None,
 ) -> None:
     rel = "timeline.json"
     required_ts = ("detected_at", "alerted_at", "contained_at")
@@ -1307,6 +1320,11 @@ def _validate_tenant_id(value: str) -> str:
             f"Campo 'tenant_id' inválido ou rejeitado contra injeção de caracteres: {value!r}."
         )
     return cleaned
+
+
+def parse_alert_batch(payload: dict[str, Any], *, mode: str = "dry-run") -> list[AlertContext]:
+    """Normaliza lote Alertmanager (webhook ou plano) em alvos ``firing`` distintos (fail-closed)."""
+    return [parse_alert_payload(payload, mode=mode)]
 
 
 def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> AlertContext:
