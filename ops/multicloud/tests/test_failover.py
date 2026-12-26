@@ -94,6 +94,14 @@ def test_failover_rejects_duplicate_and_nan_config(tmp_path: Path) -> None:
     ]
     commands_json = json.dumps({step: touch_cmd for step in STEPS})
 
+    valid_cfg = tmp_path / "valid.json"
+    valid_cfg.write_text(
+        f'{{"environment": "staging", "commands": {commands_json}, "failover_timeout_seconds": 10}}',
+        encoding="utf-8",
+    )
+    loaded = load_failover_config(valid_cfg)
+    assert loaded["environment"] == "staging"
+
     duplicate_env_cfg = tmp_path / "duplicate_env.json"
     duplicate_env_cfg.write_text(
         '{"environment": "production", "environment": "staging", '
