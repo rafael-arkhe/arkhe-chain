@@ -352,6 +352,7 @@ class TestScaffoldCliAndTemplates(unittest.TestCase):
             "cargo": (0, "cargo 1.100.1"),
             "uv": (0, "uv 0.13.10"),
             "pnpm": (0, "11.25.0"),
+            "go": (0, "go version go1.24.3 linux/amd64"),
             "docker": (0, "Docker version 27.0.0"),
             "forge": (127, ""),
             "copier": (127, ""),

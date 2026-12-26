@@ -42,6 +42,7 @@ def _healthy_responses() -> dict[str, tuple[int, str]]:
         "cargo": (0, "cargo 1.100.1 (3acc79c0c 2026-11-05)"),
         "uv": (0, "uv 0.13.10 (x86_64-unknown-linux-gnu)"),
         "pnpm": (0, "11.25.0"),
+        "go": (0, "go version go1.24.3 linux/amd64"),
         "docker": (0, "Docker version 29.10.1, build c48360f"),
         "systemctl": (0, "running"),
     }
@@ -403,6 +404,68 @@ def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
     )
 
 
+def test_doctor_detects_go_mod_and_fails_closed_when_go_missing_or_outdated() -> None:
+    """Detecta `evidence/aaca-evidence-api/go.mod` e falha fail-closed se `go` ausente ou < 1.24."""
+    assert dev_doctor.read_go_min_version(REPO_ROOT) == (1, 24, 0)
+
+    # 1. Ambiente saudável com Go >= 1.24 na categoria `toolchain`
+    healthy = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(_healthy_responses()),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
+    )
+    assert healthy.ok is True
+    by_tool_ok = {c.tool: c for c in healthy.checks}
+    assert "go" in by_tool_ok
+    assert by_tool_ok["go"].required is True
+    assert by_tool_ok["go"].ok is True
+    assert by_tool_ok["go"].category == "toolchain"
+    assert by_tool_ok["go"].expected == ">=1.24.0"
+    assert by_tool_ok["go"].found == "1.24.3"
+
+    # 2. `go` ausente falha fail-closed quando `go.mod` existe no repositório
+    missing_go = _healthy_responses()
+    missing_go.pop("go")
+    report_missing = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(missing_go),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
+    )
+    assert report_missing.ok is False
+    by_tool_missing = {c.tool: c for c in report_missing.checks}
+    assert by_tool_missing["go"].required is True
+    assert by_tool_missing["go"].ok is False
+    assert by_tool_missing["go"].found is None
+    assert by_tool_missing["go"].hint != ""
+
+    # 3. `go` abaixo da versão mínima declarada em `go.mod` (< 1.24) falha fail-closed
+    outdated_go = _healthy_responses()
+    outdated_go["go"] = (0, "go version go1.23.9 linux/amd64")
+    report_outdated = dev_doctor.run_doctor(
+        REPO_ROOT,
+        probe=_make_fake_probe(outdated_go),
+        **_healthy_env_kwargs(),  # type: ignore[arg-type]
+    )
+    assert report_outdated.ok is False
+    by_tool_outdated = {c.tool: c for c in report_outdated.checks}
+    assert by_tool_outdated["go"].required is True
+    assert by_tool_outdated["go"].ok is False
+    assert by_tool_outdated["go"].found == "1.23.9"
+    assert by_tool_outdated["go"].expected == ">=1.24.0"
+
+    # 4. Repositório sem `go.mod` não exige `go`
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        assert dev_doctor.read_go_min_version(tmp_root) is None
+        report_no_go_mod = dev_doctor.run_doctor(
+            tmp_root,
+            probe=_make_fake_probe(missing_go),
+            **_healthy_env_kwargs(),  # type: ignore[arg-type]
+        )
+        assert report_no_go_mod.ok is True
+        assert all(c.tool != "go" for c in report_no_go_mod.checks)
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -411,6 +474,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_doctor_fails_closed_on_missing_toolchain(self) -> None:
         test_doctor_fails_closed_on_missing_toolchain()
+
+    def test_doctor_detects_go_mod_and_fails_closed_when_go_missing_or_outdated(self) -> None:
+        test_doctor_detects_go_mod_and_fails_closed_when_go_missing_or_outdated()
 
     def test_doctor_foundry_optional_by_default_and_required_with_flag(self) -> None:
         test_doctor_foundry_optional_by_default_and_required_with_flag()
