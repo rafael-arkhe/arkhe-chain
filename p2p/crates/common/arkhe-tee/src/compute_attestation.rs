@@ -190,6 +190,13 @@ pub enum ComputeAttestationError {
         value: u16,
     },
 
+    /// A política exige bloqueio em `WINDOW_CLOSING` (`block_on_window_closing = true`),
+    /// mas o cliente omitiu `fab_concentration_snapshot` (`COMP-G4`).
+    #[error(
+        "FAIL_CLOSED: fab_concentration_snapshot obrigatório ausente com block_on_window_closing=true (COMP-G4)"
+    )]
+    MissingFabConcentrationSnapshot,
+
     /// A política bloqueia promoções quando o alerta `WINDOW_CLOSING` é disparado (`COMP-G4`).
     #[error("FAIL_CLOSED: alerta WINDOW_CLOSING bloqueou promoção ({reason})")]
     WindowClosingBlocked {
@@ -574,7 +581,8 @@ pub struct ComputeAttestationPolicy {
     /// Nível TRL mínimo opcional exigido para cada mecanismo de governança.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_trl_for_promotion: Option<u8>,
-    /// Quando `true`, um alerta `WINDOW_CLOSING` também bloqueia a promoção fail-closed.
+    /// Quando `true`, exige `fab_concentration_snapshot` em modo fail-closed e bloqueia a promoção
+    /// se o alerta `WINDOW_CLOSING` for disparado (`COMP-G4`).
     pub block_on_window_closing: bool,
 }
 
@@ -691,6 +699,10 @@ pub fn evaluate_window_closing_alert(
 
 /// Valida um recibo MTACE para promoção de modelo (`COMP-G1..G3`) e avalia a emissão automática
 /// do alerta `WINDOW_CLOSING` (`COMP-G4`).
+///
+/// Em modo bloqueante (`policy.block_on_window_closing == true`), `fab_snapshot: None` é
+/// rejeitado em modo *fail-closed* com [`ComputeAttestationError::MissingFabConcentrationSnapshot`],
+/// impedindo o contorno da avaliação de `WINDOW_CLOSING` por omissão do snapshot.
 pub fn verify_model_promotion_receipt(
     receipt: &ComputeMeteringReceipt,
     policy: &ComputeAttestationPolicy,
