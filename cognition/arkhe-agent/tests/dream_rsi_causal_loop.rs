@@ -1356,3 +1356,174 @@ fn test_verifiable_reward_env_enforces_phi_c_gap1_boundary_and_camada0_non_preda
     assert!(step_ok.admitted);
     assert_eq!(env.admitted_promotions(), 1);
 }
+
+/// Teste consumidor obrigatório (Guardrail 1): falha imediatamente se
+/// `VerifiableRewardEnvironment::evaluate_and_gate_update()` descartar o
+/// `MetaLearningGateOutcome` retornado por `evaluate_meta_learning_ood_gates()`
+/// ou deixar de vincular `meta_ood_record_digest` ao preimage BLAKE3
+/// (`GRPO_EVIDENCE_DOMAIN`) de `GrpoUpdateEvidence::evidence_digest`.
+#[test]
+fn test_verifiable_reward_env_binds_meta_ood_record_digest_in_grpo_evidence() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, EvidenceItem,
+        MetaLearningGateConfig, OodAdaptationRequest, TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    let ok_smt = valid_smt_gate();
+    let ok_bft = valid_bft_gate();
+    let ok_rl_prob = valid_rl_policy_gate(RlPolicyVerificationMode::ProbabilisticBound);
+
+    let mut env = VerifiableRewardEnvironment::new(
+        ExactMatchRlvrVerifier::default(),
+        GrpoUpdateConfig::default(),
+    )
+    .with_constitutional_gate(valid_constitutional_check());
+    let valid_batch = env.generate_deterministic_group(303);
+
+    // 0. Sem meta_ood_gate configurado, meta_ood_record_digest deve ser None.
+    let ev_without_meta = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("atualização válida sem meta_ood_gate deve ser admitida");
+    assert!(ev_without_meta.admitted);
+    assert_eq!(ev_without_meta.meta_ood_record_digest, None);
+
+    let train_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into(), "Z".into()],
+        edges: vec![
+            CausalEdge {
+                from: "X".into(),
+                to: "Y".into(),
+                weight_bps: 8_000,
+            },
+            CausalEdge {
+                from: "Y".into(),
+                to: "Z".into(),
+                weight_bps: 6_000,
+            },
+        ],
+    };
+
+    let train_emb_a =
+        CausalTaskEmbedding::from_causal_graph("bind-train-a", &train_graph, vec![8_000, 2_000])
+            .expect("embedding causal de treino A válido");
+    let train_emb_b =
+        CausalTaskEmbedding::from_causal_graph("bind-train-b", &train_graph, vec![7_600, 2_400])
+            .expect("embedding causal de treino B válido");
+    let aligned_target =
+        CausalTaskEmbedding::from_causal_graph("bind-target-1", &train_graph, vec![7_900, 2_100])
+            .expect("embedding causal alvo válido");
+
+    let training_dist_a =
+        TrainingTaskDistribution::new("bind-train-dist-v1", vec![train_emb_a.clone()])
+            .expect("distribuição de treino A válida");
+    let training_dist_b =
+        TrainingTaskDistribution::new("bind-train-dist-v2", vec![train_emb_b.clone()])
+            .expect("distribuição de treino B válida");
+
+    let expert_evidence_a = EvidenceItem::record_expert_causal_judgment(
+        "ev-bind-expert-a",
+        "expert:causal-auditor-01",
+        &aligned_target.task_id,
+        "DAG causal compatível com o suporte de treino (auditor 01)",
+        aligned_target.causal_graph_digest,
+        vec![train_emb_a.embedding_digest],
+    )
+    .expect("EvidenceItem A válido");
+
+    let expert_evidence_b = EvidenceItem::record_expert_causal_judgment(
+        "ev-bind-expert-b",
+        "expert:causal-auditor-02",
+        &aligned_target.task_id,
+        "DAG causal compatível com o suporte de treino (auditor 02)",
+        aligned_target.causal_graph_digest,
+        vec![train_emb_a.embedding_digest],
+    )
+    .expect("EvidenceItem B válido");
+
+    let meta_cfg = MetaLearningGateConfig::default();
+
+    // 1. Com meta_ood_gate ativo e aprovado, meta_ood_record_digest deve refletir
+    //    exatamente outcome.worker_record_digest e alterar evidence_digest frente ao caso None.
+    let req_a = OodAdaptationRequest {
+        training_distribution: training_dist_a.clone(),
+        target_embedding: aligned_target.clone(),
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 8_300,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_evidence_a.clone()],
+    };
+    let (expected_outcome_a, _) = evaluate_meta_learning_ood_gates(&req_a, &meta_cfg)
+        .expect("gate META-G1..G3 para req_a deve aprovar");
+    env.set_meta_ood_gate(Some((req_a, meta_cfg)));
+
+    let ev_a = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("atualização com req_a deve ser admitida");
+    assert!(ev_a.admitted);
+    assert_eq!(
+        ev_a.meta_ood_record_digest,
+        Some(expected_outcome_a.worker_record_digest)
+    );
+    assert_ne!(ev_a.evidence_digest, ev_without_meta.evidence_digest);
+
+    // 2. Alterar a evidência causal de especialista em duas execuções admitidas
+    //    deve produzir meta_ood_record_digest e evidence_digest distintos.
+    let req_alt_evidence = OodAdaptationRequest {
+        training_distribution: training_dist_a,
+        target_embedding: aligned_target.clone(),
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 8_300,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_evidence_b],
+    };
+    let (expected_outcome_alt_ev, _) =
+        evaluate_meta_learning_ood_gates(&req_alt_evidence, &meta_cfg)
+            .expect("gate META-G1..G3 para req_alt_evidence deve aprovar");
+    assert_ne!(
+        expected_outcome_alt_ev.worker_record_digest,
+        expected_outcome_a.worker_record_digest
+    );
+    env.set_meta_ood_gate(Some((req_alt_evidence, meta_cfg)));
+
+    let ev_alt_evidence = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("atualização com evidência alternativa deve ser admitida");
+    assert!(ev_alt_evidence.admitted);
+    assert_eq!(
+        ev_alt_evidence.meta_ood_record_digest,
+        Some(expected_outcome_alt_ev.worker_record_digest)
+    );
+    assert_ne!(ev_alt_evidence.evidence_digest, ev_a.evidence_digest);
+
+    // 3. Alterar a distribuição de treino em duas execuções admitidas
+    //    deve produzir meta_ood_record_digest e evidence_digest distintos.
+    let req_alt_dist = OodAdaptationRequest {
+        training_distribution: training_dist_b,
+        target_embedding: aligned_target,
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 8_300,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_evidence_a],
+    };
+    let (expected_outcome_alt_dist, _) = evaluate_meta_learning_ood_gates(&req_alt_dist, &meta_cfg)
+        .expect("gate META-G1..G3 para req_alt_dist deve aprovar");
+    assert_ne!(
+        expected_outcome_alt_dist.worker_record_digest,
+        expected_outcome_a.worker_record_digest
+    );
+    env.set_meta_ood_gate(Some((req_alt_dist, meta_cfg)));
+
+    let ev_alt_dist = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("atualização com distribuição alternativa deve ser admitida");
+    assert!(ev_alt_dist.admitted);
+    assert_eq!(
+        ev_alt_dist.meta_ood_record_digest,
+        Some(expected_outcome_alt_dist.worker_record_digest)
+    );
+    assert_ne!(ev_alt_dist.evidence_digest, ev_a.evidence_digest);
+}

@@ -191,17 +191,13 @@ RECEIPT_PROMOTABLE_PATCHWORK_ITEMS: frozenset[str] = frozenset(
         "H4",
     }
 )
-if (
-    not RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
-    or "C2" in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
-    or "C2" in AACA_BOUND_PATCHWORK_ITEMS
-    or (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"})
-    != frozenset(PATCHWORK_V2_ITEM_IDS)
-):
-    raise AssertionError(
-        "RECEIPT_PROMOTABLE_PATCHWORK_ITEMS, AACA_BOUND_PATCHWORK_ITEMS e {'C2'} "
-        "devem formar uma partição disjunta exata dos 36 itens PATCHWORK_V2_ITEM_IDS"
-    )
+assert RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
+assert "C2" not in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
+assert "C2" not in AACA_BOUND_PATCHWORK_ITEMS
+assert (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"}) == frozenset(
+    PATCHWORK_V2_ITEM_IDS
+)
+assert len(PATCHWORK_V2_ITEM_IDS) == 36
 _DEFAULT_AACA_ALGORITHM_BY_ITEM: Mapping[str, str] = MappingProxyType(
     {
         "B2": "A21",
@@ -487,6 +483,11 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
         raise PatchworkAuditError(
             "arquivo de recibos de execução deve conter uma lista JSON ou objeto com chave 'receipts'",
             reason="invalid_execution_receipt_payload",
+        )
+    if not raw_items:
+        raise PatchworkAuditError(
+            f"arquivo de recibos de execução '{path}' não contém recibos verificáveis",
+            reason="missing_or_unverified_execution_receipt",
         )
     return tuple(ExecutionEvidenceReceipt.from_dict(item) for item in raw_items)
 
@@ -2412,7 +2413,7 @@ def build_default_patchwork_scorecard_v2(
         if item_id not in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS:
             raise PatchworkAuditError(
                 f"item {item_id} não pertence a RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
-                reason="item_not_receipt_promotable",
+                reason="invalid_receipt_promotable_item",
                 item_id=item_id,
             )
         bound_level3 = _bind_evidence_to_level3_receipts(evidence_refs, receipts_by_digest)
@@ -3061,6 +3062,17 @@ def _validate_canonical_taxonomy() -> None:
     ):
         raise PatchworkAuditError(
             f"partição taxonômica divergente da especificação {CANONICAL_PATCHWORK_V2_SPEC_ID}",
+            reason="patchwork_taxonomy_mismatch",
+        )
+    if (
+        not RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
+        or "C2" in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
+        or "C2" in AACA_BOUND_PATCHWORK_ITEMS
+        or (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"})
+        != frozenset(expected_ids)
+    ):
+        raise PatchworkAuditError(
+            "partição entre RECEIPT_PROMOTABLE_PATCHWORK_ITEMS, AACA_BOUND_PATCHWORK_ITEMS e C2 não cobre exatamente os 36 itens canônicos",
             reason="patchwork_taxonomy_mismatch",
         )
     for item_id in expected_ids:

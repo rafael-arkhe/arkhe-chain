@@ -7,7 +7,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import {
+  canonicalizeJcs,
+  exportCspTelemetry7d,
+  validateCspTelemetry7dArtifact,
+} from '@arkhe/offline-web-policy';
 import { checkSanitizerWorkspace } from './check-sanitizer-version.mjs';
 import { checkRootLayoutSource } from './check-root-layout-dynamic.mjs';
 import {
@@ -32,11 +38,30 @@ export const TRUSTED_TYPES_PHASES = Object.freeze(['enforce', 'report-only']);
 export const SUPPORTED_FRAMEWORKS = Object.freeze(['nextjs', 'angular-ssr']);
 
 /**
+ * Enum fechado (fail-closed) de backends de telemetria SQLite suportados pelo XSS-Gate.
+ */
+export const TELEMETRY_BACKENDS = Object.freeze(['intra-sqlite', 'offline-web-policy-sqlite']);
+
+/**
+ * Enum fechado (fail-closed) de códigos de erro de exportação de telemetria 7d.
+ */
+export const TELEMETRY_EXPORT_ERROR_CODES = Object.freeze({
+  INVALID_BACKEND: 'TELEMETRY_INVALID_BACKEND',
+  STORE_PATH_MISSING: 'TELEMETRY_STORE_PATH_MISSING',
+  STORE_NOT_FOUND: 'TELEMETRY_STORE_NOT_FOUND',
+  STORE_INCOMPATIBLE_SCHEMA: 'TELEMETRY_STORE_INCOMPATIBLE_SCHEMA',
+  STORE_SCOPE_MISMATCH: 'TELEMETRY_STORE_SCOPE_MISMATCH',
+  BACKEND_NOT_IMPLEMENTED: 'TELEMETRY_BACKEND_NOT_IMPLEMENTED',
+});
+
+/**
  * Mapa fechado (enum fail-closed) de perfis de aplicativos suportados pelo XSS-Gate.
  * Qualquer appScope fora deste mapa é rejeitado de forma determinística.
  * @typedef {{
  *   readonly appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech' | 'melodic-lab' | 'preflight';
  *   readonly framework: 'nextjs' | 'angular-ssr';
+ *   readonly telemetryBackend: 'intra-sqlite' | 'offline-web-policy-sqlite';
+ *   readonly defaultTelemetryDbRelPath?: string;
  *   readonly defaultAppDir: string;
  *   readonly trustedTypesPhase: 'enforce' | 'report-only';
  *   readonly scanDirs: readonly string[];
@@ -53,6 +78,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'arkhe-intra': Object.freeze({
     appScope: 'arkhe-intra',
     framework: 'nextjs',
+    telemetryBackend: 'intra-sqlite',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-intra'),
     trustedTypesPhase: 'enforce',
     scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech']),
@@ -66,6 +92,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'arkhe-enterprise': Object.freeze({
     appScope: 'arkhe-enterprise',
     framework: 'nextjs',
+    telemetryBackend: 'intra-sqlite',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-enterprise'),
     trustedTypesPhase: 'report-only',
     scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline']),
@@ -79,6 +106,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'arkhe-govtech': Object.freeze({
     appScope: 'arkhe-govtech',
     framework: 'nextjs',
+    telemetryBackend: 'intra-sqlite',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-govtech'),
     trustedTypesPhase: 'report-only',
     scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech']),
@@ -92,6 +120,8 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'melodic-lab': Object.freeze({
     appScope: 'melodic-lab',
     framework: 'angular-ssr',
+    telemetryBackend: 'offline-web-policy-sqlite',
+    defaultTelemetryDbRelPath: path.join('.data', 'melodic-lab-csp-reports.sqlite'),
     defaultAppDir: path.join(REPO_APPS_ROOT, 'melodic-lab'),
     trustedTypesPhase: 'report-only',
     scanDirs: Object.freeze(['src']),
@@ -111,6 +141,8 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'preflight': Object.freeze({
     appScope: 'preflight',
     framework: 'angular-ssr',
+    telemetryBackend: 'offline-web-policy-sqlite',
+    defaultTelemetryDbRelPath: path.join('.data', 'preflight-csp-reports.sqlite'),
     defaultAppDir: path.join(REPO_APPS_ROOT, 'preflight'),
     trustedTypesPhase: 'report-only',
     scanDirs: Object.freeze(['src']),
@@ -144,6 +176,24 @@ export function validateAppProfile(profile) {
     throw new Error(
       `FAIL_CLOSED: framework inválido "${String(profile.framework)}" para "${String(profile.appScope)}" (suportados: ${SUPPORTED_FRAMEWORKS.join(', ')})`,
     );
+  }
+  if (!TELEMETRY_BACKENDS.includes(profile.telemetryBackend)) {
+    throw new Error(
+      `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.INVALID_BACKEND}]: telemetryBackend inválido "${String(profile.telemetryBackend)}" para "${String(profile.appScope)}" (suportados: ${TELEMETRY_BACKENDS.join(', ')})`,
+    );
+  }
+  if (profile.telemetryBackend === 'offline-web-policy-sqlite') {
+    const dbRel = profile.defaultTelemetryDbRelPath;
+    if (
+      typeof dbRel !== 'string' ||
+      dbRel.trim().length === 0 ||
+      path.isAbsolute(dbRel) ||
+      dbRel.split(/[\\/]/).includes('..')
+    ) {
+      throw new Error(
+        `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.STORE_PATH_MISSING}]: defaultTelemetryDbRelPath inválido para "${String(profile.appScope)}" (deve ser caminho relativo não vazio sem "..")`,
+      );
+    }
   }
   if (!TRUSTED_TYPES_PHASES.includes(profile.trustedTypesPhase)) {
     throw new Error(
@@ -207,11 +257,12 @@ export function resolveAppProfile(appScope) {
  * @param {string} [cwd]
  * @returns {{
  *   mode: 'gate' | 'export-telemetry';
- *   appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech';
+ *   appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech' | 'melodic-lab' | 'preflight';
  *   profile: AppProfile;
  *   appDir: string;
  *   reportOnly: boolean;
  *   dataDir?: string;
+ *   storePath?: string;
  *   outputPath?: string;
  *   origin?: string;
  *   now?: number;
@@ -263,6 +314,7 @@ export function parseCliArgs(argv = [], cwd = process.cwd()) {
     appDir,
     reportOnly: hasFlag('--report-only'),
     dataDir: readValue('--data-dir'),
+    storePath: readValue('--store-path'),
     outputPath: readValue('--out'),
     origin: readValue('--origin'),
     now,
@@ -417,9 +469,93 @@ export function validateTelemetry7dPayload(raw, options = {}) {
 }
 
 /**
- * Exporta a telemetria persistida de 7 dias particionada por appScope/originFilter.
+ * Verifica em modo somente leitura e fail-closed se o store SQLite de
+ * `@arkhe/offline-web-policy` existe, possui schema compatível (`csp_report_events`
+ * e `csp_report_meta`) e não pertence exclusivamente a outro `appScope`.
+ * @param {string} storePath
+ * @param {string} expectedAppScope
+ * @returns {string}
+ */
+function verifyOfflineWebPolicySqliteStore(storePath, expectedAppScope) {
+  if (typeof storePath !== 'string' || storePath.trim().length === 0 || storePath.trim() === ':memory:') {
+    throw new Error(
+      `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.STORE_PATH_MISSING}]: caminho do store SQLite obrigatório para "${expectedAppScope}"`,
+    );
+  }
+  const resolvedPath = path.resolve(storePath.trim());
+  if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+    throw new Error(
+      `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.STORE_NOT_FOUND}]: banco SQLite de telemetria CSP inexistente em "${resolvedPath}" para "${expectedAppScope}"`,
+    );
+  }
+
+  let db;
+  try {
+    db = new DatabaseSync(resolvedPath, { readOnly: true });
+    const tableRows = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all();
+    const tableNames = new Set(tableRows.map((row) => String(row.name ?? '')));
+    if (!tableNames.has('csp_report_events') || !tableNames.has('csp_report_meta')) {
+      throw new Error(
+        `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.STORE_INCOMPATIBLE_SCHEMA}]: banco SQLite em "${resolvedPath}" não possui tabelas obrigatórias (csp_report_events, csp_report_meta)`,
+      );
+    }
+
+    const eventCols = new Set(
+      db.prepare('PRAGMA table_info(csp_report_events)').all().map((row) => String(row.name ?? '')),
+    );
+    const metaCols = new Set(
+      db.prepare('PRAGMA table_info(csp_report_meta)').all().map((row) => String(row.name ?? '')),
+    );
+    const hasEventCols =
+      eventCols.has('app_scope') && eventCols.has('category') && eventCols.has('received_at_ms');
+    const hasMetaCols =
+      metaCols.has('app_scope') && metaCols.has('key') && metaCols.has('value');
+    if (!hasEventCols || !hasMetaCols) {
+      throw new Error(
+        `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.STORE_INCOMPATIBLE_SCHEMA}]: schema SQLite incompatível em "${resolvedPath}"`,
+      );
+    }
+
+    const scopeRows = db
+      .prepare(
+        `SELECT DISTINCT app_scope FROM csp_report_meta
+         UNION
+         SELECT DISTINCT app_scope FROM csp_report_events`,
+      )
+      .all();
+    const persistedScopes = scopeRows
+      .map((row) => String(row.app_scope ?? '').trim().toLowerCase())
+      .filter(Boolean);
+    if (persistedScopes.length > 0 && !persistedScopes.includes(expectedAppScope)) {
+      throw new Error(
+        `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.STORE_SCOPE_MISMATCH}]: banco SQLite em "${resolvedPath}" pertence a outro appScope (${persistedScopes.join(', ')}), esperado "${expectedAppScope}"`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('FAIL_CLOSED [')) {
+      throw err;
+    }
+    throw new Error(
+      `FAIL_CLOSED [${TELEMETRY_EXPORT_ERROR_CODES.STORE_INCOMPATIBLE_SCHEMA}]: falha ao inspecionar banco SQLite em "${resolvedPath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    if (db) {
+      db.close();
+    }
+  }
+
+  return resolvedPath;
+}
+
+/**
+ * Exporta a telemetria persistida de 7 dias particionada por appScope/originFilter,
+ * roteando de forma fail-closed pelo backend declarado em `profile.telemetryBackend`
+ * (`intra-sqlite` ou `offline-web-policy-sqlite`).
  * @param {{
  *   dataDir?: string;
+ *   storePath?: string;
  *   appDir?: string;
  *   appRoot?: string;
  *   outputPath?: string;
@@ -435,10 +571,45 @@ export function exportTelemetry7d(options = {}) {
   const profile = resolveAppProfile(requestedScope);
   const appRoot = options.appDir ?? options.appRoot ?? profile.defaultAppDir;
   const defaultTelemetryPath = path.join(appRoot, profile.telemetryRelPath);
-  const dataDir = options.dataDir ?? process.env.ARKHE_INTRA_DATA_DIR;
   const outputPath =
     options.outputPath ?? process.env.ARKHE_TT_TELEMETRY_PATH ?? defaultTelemetryPath;
   const appScope = profile.appScope;
+
+  if (profile.telemetryBackend === 'offline-web-policy-sqlite') {
+    const rawStorePath =
+      options.storePath ??
+      (process.env.ARKHE_CSP_REPORT_DB_PATH?.trim() ||
+        (profile.defaultTelemetryDbRelPath
+          ? path.join(appRoot, profile.defaultTelemetryDbRelPath)
+          : ''));
+    const resolvedStorePath = verifyOfflineWebPolicySqliteStore(rawStorePath, appScope);
+    const owpOptions = {
+      appScope,
+      storePath: resolvedStorePath,
+    };
+    if (typeof options.now === 'number' && Number.isFinite(options.now)) {
+      owpOptions.now = options.now;
+    }
+    if (typeof options.windowDays === 'number' && options.windowDays > 0) {
+      owpOptions.windowDays = options.windowDays;
+    }
+
+    const artifact = exportCspTelemetry7d(owpOptions);
+    const payload = validateCspTelemetry7dArtifact(artifact, appScope);
+    const validation = validateTelemetry7dPayload(payload, {
+      expectedAppScope: profile.appScope,
+      expectedSchema: profile.telemetrySchema,
+    });
+    if (!validation.valid) {
+      throw new Error(`FAIL_CLOSED: telemetria exportada falhou na validação de schema: ${validation.reason}`);
+    }
+
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    fs.writeFileSync(outputPath, `${canonicalizeJcs(payload)}\n`, 'utf8');
+    return { outputPath, payload };
+  }
+
+  const dataDir = options.dataDir ?? process.env.ARKHE_INTRA_DATA_DIR;
   const rawOrigin = options.originFilter ?? options.origin;
   const originFilter =
     typeof rawOrigin === 'string' && rawOrigin.trim() ? rawOrigin.trim() : undefined;
@@ -1459,15 +1630,21 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     process.exit(1);
   }
   if (cli.mode === 'export-telemetry') {
-    const { payload } = exportTelemetry7d({
-      dataDir: cli.dataDir,
-      appDir: cli.appDir,
-      outputPath: cli.outputPath,
-      now: cli.now,
-      appScope: cli.appScope,
-      originFilter: cli.origin,
-    });
-    console.log(JSON.stringify(payload, null, 2));
+    try {
+      const { payload } = exportTelemetry7d({
+        dataDir: cli.dataDir,
+        storePath: cli.storePath,
+        appDir: cli.appDir,
+        outputPath: cli.outputPath,
+        now: cli.now,
+        appScope: cli.appScope,
+        originFilter: cli.origin,
+      });
+      console.log(JSON.stringify(payload, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
   } else {
     run({
       appScope: cli.appScope,
