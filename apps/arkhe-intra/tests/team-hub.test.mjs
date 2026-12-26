@@ -1058,3 +1058,134 @@ test('readValidatedBulkCsvFile rejects empty and oversized CSV files before read
   assert.deepEqual(appliedImports, [{ content: 'ana@corp.com,author', role: 'author' }]);
   assert.equal(batchDrawerError, '');
 });
+
+test('EquipePage synchronizes invitation filters with URL, 200ms debounce, Limpar filtros, and differentiated Empty state', () => {
+  const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?\bhasActiveInviteFilters\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
+    'EquipePage must import hasActiveInviteFilters from @/lib/team-hub-view',
+  );
+
+  // Isolated non-URL useState hooks must be removed
+  assert.doesNotMatch(
+    source,
+    /const\s+\[inviteSearch,\s*setInviteSearch\]\s*=\s*useState\(\s*''\s*\)/,
+    'isolated inviteSearch useState must be replaced with URL-synchronized initialQuery.iq',
+  );
+  assert.doesNotMatch(
+    source,
+    /const\s+\[inviteStatus,\s*setInviteStatus\]\s*=\s*useState\(\s*'all'\s*\)/,
+    'isolated inviteStatus useState must be replaced with URL-synchronized initialQuery.istatus',
+  );
+  assert.doesNotMatch(
+    source,
+    /const\s+\[inviteRole,\s*setInviteRole\]\s*=\s*useState\(\s*'all'\s*\)/,
+    'isolated inviteRole useState must be replaced with URL-synchronized initialQuery.irole',
+  );
+  assert.doesNotMatch(
+    source,
+    /const\s+\[invitePage,\s*setInvitePage\]\s*=\s*useState\(\s*1\s*\)/,
+    'isolated invitePage useState must be replaced with URL-synchronized initialQuery.ipage',
+  );
+
+  // Initialized from initialQuery
+  assert.match(source, /useState\(initialQuery\.iq\)/);
+  assert.match(source, /useState<TeamInvitationRoleFilter>\(initialQuery\.irole\)/);
+  assert.match(source, /useState<TeamInvitationStatusFilter>\(\s*initialQuery\.istatus,?\s*\)/);
+  assert.match(source, /useState\(initialQuery\.ipage\)/);
+
+  // 200ms debounce for inviteSearchInput -> debouncedInviteSearch
+  assert.match(
+    source,
+    /const\s+\[debouncedInviteSearch,\s*setDebouncedInviteSearch\]\s*=\s*useState\(initialQuery\.iq\)/,
+    'EquipePage must declare debouncedInviteSearch initialized from initialQuery.iq',
+  );
+  assert.match(
+    source,
+    /setTimeout\(\(\)\s*=>\s*\{\s*setDebouncedInviteSearch\(trimmed\);\s*setInvitePage\(1\);\s*\},\s*200\)/,
+    'EquipePage must debounce inviteSearchInput by 200ms before updating debouncedInviteSearch and resetting invitePage',
+  );
+  assert.match(
+    source,
+    /queryKey:\s*\[\s*'team',\s*'invitations',\s*debouncedInviteSearch,\s*inviteStatus,\s*inviteRole,\s*invitePage,?\s*\]/,
+    'invitationsQuery must key off debouncedInviteSearch',
+  );
+
+  // URL serialization & searchParams synchronization
+  assert.match(source, /iq:\s*debouncedInviteSearch/);
+  assert.match(source, /irole:\s*inviteRole/);
+  assert.match(source, /istatus:\s*inviteStatus/);
+  assert.match(source, /ipage:\s*invitePage/);
+  assert.match(source, /setInviteSearchInput\(parsed\.iq\)/);
+  assert.match(source, /setDebouncedInviteSearch\(parsed\.iq\)/);
+  assert.match(source, /setInviteRole\(parsed\.irole\)/);
+  assert.match(source, /setInviteStatus\(parsed\.istatus\)/);
+  assert.match(source, /setInvitePage\(parsed\.ipage\)/);
+
+  // Deterministic active filter detection, Limpar filtros button, and differentiated Empty state
+  assert.match(
+    source,
+    /const\s+inviteFiltersActive\s*=\s*hasActiveInviteFilters\(/,
+    'EquipePage must compute inviteFiltersActive via hasActiveInviteFilters',
+  );
+  assert.match(
+    source,
+    /<button\s+type="button"\s+className="button secondary"\s+onClick=\{clearInviteFilters\}\s*>\s*Limpar filtros\s*<\/button>/,
+    'EquipePage must render a Limpar filtros button wired to clearInviteFilters',
+  );
+  assert.match(
+    source,
+    /<Empty\s+title="Nenhum convite corresponde aos filtros">/,
+    'EquipePage must render differentiated Empty title when invitation filters are active',
+  );
+  assert.match(
+    source,
+    /<Empty\s+title="Nenhum convite registrado">/,
+    'EquipePage must preserve default Empty title when no invitation filters are active',
+  );
+
+  // Execute extracted clearInviteFilters body to verify all 4 URL filters + input reset in 1 click
+  const clearMatch = source.match(/function\s+clearInviteFilters\(\)\s*\{([\s\S]*?)\r?\n  \}/);
+  assert.ok(clearMatch, 'EquipePage must define clearInviteFilters()');
+  const runClear = new Function(
+    'setInviteSearchInput',
+    'setDebouncedInviteSearch',
+    'setInviteRole',
+    'setInviteStatus',
+    'setInvitePage',
+    clearMatch[1],
+  );
+  const state = {
+    input: 'ana@corp.com',
+    debounced: 'ana@corp.com',
+    role: 'reviewer',
+    status: 'pending',
+    page: 3,
+  };
+  runClear(
+    v => {
+      state.input = v;
+    },
+    v => {
+      state.debounced = v;
+    },
+    v => {
+      state.role = v;
+    },
+    v => {
+      state.status = v;
+    },
+    v => {
+      state.page = v;
+    },
+  );
+  assert.deepEqual(state, {
+    input: '',
+    debounced: '',
+    role: 'all',
+    status: 'all',
+    page: 1,
+  });
+});
