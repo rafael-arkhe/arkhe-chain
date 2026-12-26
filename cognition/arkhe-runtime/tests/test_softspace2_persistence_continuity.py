@@ -592,11 +592,11 @@ def _make_nested_dict(depth: int) -> dict:
 def test_working_memory_asm_cross_instance_handoff_validates_self_reference_envelope_and_rolls_back() -> (
     None
 ):
-    """Guardrail 1: falha se `SelfReferenceEnvelope` ou rollback determinístico em `WorkingMemoryAsmEngine` for removido."""
+    """Guardrail 1: falha se `SelfReferenceEnvelope` ou rollback determinístico em `AutonomousStateManager` for removido."""
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.episodic_memory import (
         CrossInstanceContinuityProtocol,
         SelfReferenceContinuityError,
-        WorkingMemoryAsmEngine,
         WorkingMemorySnapshot,
     )
     from arkhe_runtime.metacognition import (
@@ -605,23 +605,22 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
         VerificationOutcome,
     )
 
-    asm_a = WorkingMemoryAsmEngine(max_active_slots=3)
+    asm_a = AutonomousStateManager(max_active_slots=3)
     assert isinstance(asm_a, CrossInstanceContinuityProtocol)
 
-    asm_a.admit(
+    asm_a.retain_with_uncertainty(
         "slot-root",
-        "contexto-inicial-instancia-a",
-        relevance=0.8,
+        "digest-contexto-inicial-instancia-a",
         uncertainty=0.2,
-        step_index=0,
+        relevance_score=0.8,
+        provenance_refs=("instance-alpha:step:0",),
     )
-    asm_a.admit(
+    asm_a.retain_with_uncertainty(
         "slot-uncertain",
-        "hipotese-incerta",
-        relevance=0.6,
+        "digest-hipotese-incerta",
         uncertainty=0.75,
-        step_index=1,
-        causal_parents=("slot-root",),
+        relevance_score=0.6,
+        provenance_refs=("slot:slot-root",),
     )
 
     snap_a = asm_a.export_snapshot(
@@ -634,7 +633,7 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
     assert len(snap_a.self_reference.lineage_hashes) == 1
 
     # Handoff cross-instância válido: instance-alpha -> instance-beta
-    asm_b = WorkingMemoryAsmEngine(max_active_slots=3)
+    asm_b = AutonomousStateManager(max_active_slots=3)
     restored_b = asm_b.restore_snapshot(
         snap_a.to_dict(),
         target_instance_id="instance-beta",
@@ -644,13 +643,12 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
     assert asm_b.get_slot("slot-root") is not None
     assert asm_b.get_slot("slot-uncertain") is not None
 
-    asm_b.admit(
+    asm_b.retain_with_uncertainty(
         "slot-beta",
-        "continuacao-instancia-b",
-        relevance=0.9,
+        "digest-continuacao-instancia-b",
         uncertainty=0.15,
-        step_index=2,
-        causal_parents=("slot-uncertain",),
+        relevance_score=0.9,
+        provenance_refs=("slot:slot-uncertain",),
     )
     snap_b = asm_b.export_snapshot(instance_id="instance-beta")
     assert snap_b.self_reference.recursion_depth == 1
@@ -692,8 +690,14 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
             asm_b.export_snapshot(instance_id="instance-beta", self_reference=bad_env)
 
     # Envelope malformado/corrompido ou digest adulterado na restauração aciona rollback determinístico.
-    asm_c = WorkingMemoryAsmEngine(max_active_slots=3)
-    asm_c.admit("slot-local-safe", "estado-saudavel", relevance=0.7, uncertainty=0.1, step_index=0)
+    asm_c = AutonomousStateManager(max_active_slots=3)
+    asm_c.retain_with_uncertainty(
+        "slot-local-safe",
+        "digest-estado-saudavel",
+        uncertainty=0.1,
+        relevance_score=0.7,
+        provenance_refs=("instance-gamma:step:0",),
+    )
     corrupted_dict = snap_b.to_dict()
     corrupted_dict["self_reference"] = {"recursion_depth": 1}
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_MALFORMED_ENVELOPE"):
@@ -714,15 +718,19 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
 def test_working_memory_asm_rejects_depth_exceeding_max_state_depth_and_cyclic_state_fail_closed() -> (
     None
 ):
-    """Guardrail 1: falha se a guarda `MAX_STATE_DEPTH` / anti-ciclo for removida de `WorkingMemoryAsmEngine`."""
-    from arkhe_runtime.episodic_memory import (
-        SelfReferenceContinuityError,
-        WorkingMemoryAsmEngine,
-    )
+    """Guardrail 1: falha se a guarda `MAX_STATE_DEPTH` / anti-ciclo for removida de `AutonomousStateManager`."""
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
     from arkhe_runtime.metacognition import MAX_STATE_DEPTH
 
-    asm = WorkingMemoryAsmEngine(max_active_slots=4)
-    asm.admit("slot-ok", "estado-estavel", relevance=0.7, uncertainty=0.2, step_index=0)
+    asm = AutonomousStateManager(max_active_slots=4)
+    asm.retain_with_uncertainty(
+        "slot-ok",
+        "digest-estado-estavel",
+        uncertainty=0.2,
+        relevance_score=0.7,
+        provenance_refs=("inst-clean:step:0",),
+    )
 
     # 1. Profundidade > MAX_STATE_DEPTH (65 e 1500) bloqueada sem RecursionError na exportação.
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
@@ -745,26 +753,34 @@ def test_working_memory_asm_rejects_depth_exceeding_max_state_depth_and_cyclic_s
     valid_snap = asm.export_snapshot(instance_id="inst-clean")
     cyclic_snap_dict = valid_snap.to_dict()
     cyclic_snap_dict["metadata"] = cyclic_meta
-    target_asm = WorkingMemoryAsmEngine(max_active_slots=4)
-    target_asm.admit("slot-target", "preservado", relevance=0.6, uncertainty=0.2, step_index=0)
+    target_asm = AutonomousStateManager(max_active_slots=4)
+    target_asm.retain_with_uncertainty(
+        "slot-target",
+        "digest-preservado",
+        uncertainty=0.2,
+        relevance_score=0.6,
+        provenance_refs=("inst-target:step:0",),
+    )
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_CYCLE"):
         target_asm.restore_snapshot(cyclic_snap_dict, target_instance_id="inst-target")
     assert target_asm.get_slot("slot-target") is not None
     assert target_asm.get_slot("slot-ok") is None
 
-    # 3. Telemetria cíclica ou profunda (> MAX_STATE_DEPTH) bloqueada em evaluate_cycle.
-    cyclic_telem: dict = {"cpu_usage": 20.0, "memory_usage": 30.0, "network_latency": 10.0}
-    cyclic_telem["loop"] = cyclic_telem
+    # 3. Sinal cíclico ou profundo (> MAX_STATE_DEPTH) bloqueado em evaluate_cycle.
+    cyclic_signal: dict = {
+        "slot_id": "slot-cyclic",
+        "uncertainty": 0.2,
+        "relevance_score": 0.5,
+    }
+    cyclic_signal["loop"] = cyclic_signal
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_CYCLE"):
-        target_asm.evaluate_cycle(
-            anchor="NOMINAL", telemetry=cyclic_telem, step_index=1, mutate=True
-        )
+        target_asm.evaluate_cycle([cyclic_signal], mutate=True)
     assert len(target_asm.active_slots()) == 1
 
     # 4. Ciclo causal entre slots em snapshot forjado é bloqueado com rollback determinístico.
     bad_causal_dict = valid_snap.to_dict()
-    bad_causal_dict["slots"][0]["causal_parents"] = ["slot-ok"]
-    bad_causal_dict["snapshot_digest"] = WorkingMemoryAsmEngine._compute_snapshot_digest(
+    bad_causal_dict["slots"][0]["provenance_refs"] = ["slot-ok"]
+    bad_causal_dict["snapshot_digest"] = AutonomousStateManager._compute_snapshot_digest(
         schema_version=bad_causal_dict["schema_version"],
         instance_id=bad_causal_dict["instance_id"],
         max_active_slots=bad_causal_dict["max_active_slots"],
@@ -788,10 +804,8 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     tmp_path: Path,
 ) -> None:
     """Guardrail 1: falha se `Softspace²` (`EpisodicMemoryWormGraphAdapter`) deixar de validar `SelfReferenceEnvelope`."""
-    from arkhe_runtime.episodic_memory import (
-        SelfReferenceContinuityError,
-        WorkingMemoryAsmEngine,
-    )
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
     from arkhe_runtime.metacognition import (
         MAX_SELF_REFERENCE_DEPTH,
         MAX_STATE_DEPTH,
@@ -810,8 +824,14 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
         session_id="session-1",
         replay_secret=replay_secret,
     )
-    wm_s1 = WorkingMemoryAsmEngine(max_active_slots=4)
-    wm_s1.admit("wm-slot-1", "mem-sessao-1", relevance=0.8, uncertainty=0.2, step_index=0)
+    wm_s1 = AutonomousStateManager(max_active_slots=4)
+    wm_s1.retain_with_uncertainty(
+        "wm-slot-1",
+        "digest-mem-sessao-1",
+        uncertainty=0.2,
+        relevance_score=0.8,
+        provenance_refs=("session-1:step:0",),
+    )
 
     # Snapshot com envelope inválido falha fechado ANTES de gravar WAL ou âncora.
     bad_env = SelfReferenceEnvelope(

@@ -27,6 +27,7 @@ RUNTIME_SPEC_REL = "orchestration/arkhe-runtime/openapi.json"
 SOLANA_SWAP_SPEC_REL = "orchestration/arkhe-runtime/config/solana-swap-openapi.json"
 RUNTIME_HTTP_ROUTES_PATH = REPO_ROOT / "orchestration/arkhe-runtime/src/http_routes.rs"
 SERVING_SPEC_REL = "integrations/arkhe-python-runtime/openapi.json"
+AACA_EVIDENCE_SPEC_REL = "schemas/aaca/aaca-evidence-api.openapi.v1.json"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -65,6 +66,7 @@ def _init_openapi_git_fixture(tmp_root: Path) -> tuple[Path, str]:
         RUNTIME_SPEC_REL,
         SOLANA_SWAP_SPEC_REL,
         SERVING_SPEC_REL,
+        AACA_EVIDENCE_SPEC_REL,
     ):
         dst = repo_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -188,7 +190,10 @@ def test_default_specs_include_runtime_and_solana_swap() -> None:
 
 
 def test_all_default_specs_enforce_rfc9457_problem_details() -> None:
-    """Falha se qualquer spec em DEFAULT_OPENAPI_SPECS regredir para HttpApiError ou application/json em 4xx/5xx."""
+    """Falha se qualquer spec em DEFAULT_OPENAPI_SPECS regredir para HttpApiError/ErrorResponse ou application/json em 4xx/5xx."""
+    assert AACA_EVIDENCE_SPEC_REL in openapi_gate.DEFAULT_OPENAPI_SPECS, (
+        f"{AACA_EVIDENCE_SPEC_REL} deve estar registrado em DEFAULT_OPENAPI_SPECS"
+    )
     required_problem_fields = {"type", "title", "status", "detail", "code"}
     solana_domain_error_schemas = {
         "#/components/schemas/EvaluateSwapResponse",
@@ -202,6 +207,9 @@ def test_all_default_specs_enforce_rfc9457_problem_details() -> None:
         schemas = doc.get("components", {}).get("schemas", {})
         assert "HttpApiError" not in schemas, (
             f"{spec_rel} não deve manter o schema legado HttpApiError"
+        )
+        assert "ErrorResponse" not in schemas, (
+            f"{spec_rel} não deve manter o schema legado ErrorResponse"
         )
         assert "ProblemDetails" in schemas, (
             f"{spec_rel} deve declarar components.schemas.ProblemDetails (RFC 9457)"
@@ -362,17 +370,35 @@ def test_openapi_breaking_gate_wired_in_ci_and_precommit() -> None:
     )
     files_match = re.search(r"^\s+files:\s*['\"]?([^'\"\n]+)['\"]?", hook_block, re.MULTILINE)
     assert files_match is not None, (
-        "Hook `openapi-breaking-check` deve declarar filtro `files: openapi\\.json$`."
+        "Hook `openapi-breaking-check` deve declarar filtro `files` cobrindo especificações OpenAPI."
     )
     files_pattern = files_match.group(1).strip()
-    assert r"openapi\.json$" in files_pattern, (
-        f"Filtro `files` de `openapi-breaking-check` deve conter `openapi\\.json$`, obtido: {files_pattern!r}"
-    )
-    assert re.search(files_pattern, ASK_SPEC_REL) and re.search(files_pattern, CUSTODY_SPEC_REL), (
-        f"Filtro `files` ({files_pattern!r}) deve casar com `{ASK_SPEC_REL}` e `{CUSTODY_SPEC_REL}`."
+    for spec_rel in openapi_gate.DEFAULT_OPENAPI_SPECS:
+        assert re.search(files_pattern, spec_rel), (
+            f"Filtro `files` ({files_pattern!r}) de `openapi-breaking-check` deve casar com `{spec_rel}`."
+        )
+    assert not re.search(files_pattern, "schemas/aaca/other.json"), (
+        f"Filtro `files` ({files_pattern!r}) não deve casar com JSON genérico fora do padrão OpenAPI."
     )
     assert re.search(r"^\s+pass_filenames:\s*false\b", hook_block, re.MULTILINE), (
         "Hook `openapi-breaking-check` deve definir `pass_filenames: false`."
+    )
+
+    # 3. Workflow dedicado `.github/workflows/openapi-contracts.yml` deve cobrir `*.openapi.v1.json`.
+    openapi_workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert re.search(
+        r"(?ms)^on:\s*.*?\bpull_request:\s*.*?\bpaths:\s*.*?['\"]?schemas/aaca/\*\.openapi\.v1\.json['\"]?",
+        openapi_workflow_text,
+    ), (
+        "Workflow `.github/workflows/openapi-contracts.yml` deve incluir "
+        "`schemas/aaca/*.openapi.v1.json` em `on.pull_request.paths`."
+    )
+    assert re.search(
+        r"(?ms)^on:\s*.*?\bpush:\s*.*?\bpaths:\s*.*?['\"]?schemas/aaca/\*\.openapi\.v1\.json['\"]?",
+        openapi_workflow_text,
+    ), (
+        "Workflow `.github/workflows/openapi-contracts.yml` deve incluir "
+        "`schemas/aaca/*.openapi.v1.json` em `on.push.paths`."
     )
 
 

@@ -17,12 +17,13 @@ Inclui ainda a adaptação dos 4 benchmarks de ASM (`ASM-BM1..ASM-BM4`) ao
 
 from __future__ import annotations
 
+import hmac
 import inspect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState
 from arkhe_runtime.experiment_contract import (
@@ -34,6 +35,10 @@ from arkhe_runtime.trajectory_safety import (
     TrajectoryStepRecord,
     infer_capability_tags,
 )
+
+if TYPE_CHECKING:
+    from arkhe_runtime.episodic_memory import WorkingMemorySnapshot
+    from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
 
 ASM_SCHEMA_VERSION = "arkhe.asm.state-management.v1"
 ASM_CLAIM_REGISTRY_VERSION = "arkhe.asm.claim-registry.v1"
@@ -2283,6 +2288,26 @@ class AutonomousStateController(Protocol):
 
     def slots(self) -> tuple[WorkingMemorySlot, ...]: ...
 
+    def export_snapshot(
+        self,
+        *,
+        instance_id: str,
+        self_reference: SelfReferenceEnvelope | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot: ...
+
+    def restore_snapshot(
+        self,
+        snapshot: WorkingMemorySnapshot | Mapping[str, Any],
+        *,
+        target_instance_id: str,
+        expected_lineage_prefix: Sequence[str] = (),
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot: ...
+
 
 def _validate_finite_delta(value: object, field_name: str, *, invariant: str = "ASM-G1") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -2313,6 +2338,8 @@ class AutonomousStateManager:
         max_active_slots: int = 8,
         compress_uncertainty_threshold: float = 0.55,
         retire_uncertainty_threshold: float = 0.85,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
     ) -> None:
         if isinstance(max_active_slots, bool) or not isinstance(max_active_slots, int):
             raise AsmValidationError(
@@ -2339,10 +2366,13 @@ class AutonomousStateManager:
         self.max_active_slots = max_active_slots
         self.compress_uncertainty_threshold = compress_thr
         self.retire_uncertainty_threshold = retire_thr
+        self._max_state_depth = max_state_depth
+        self._max_self_reference_depth = max_self_reference_depth
         self._slots: dict[str, WorkingMemorySlot] = {}
         self._order: list[str] = []
         self._proposals: list[AsmTransitionProposal] = []
         self._seq: int = 0
+        self._last_self_reference: SelfReferenceEnvelope | None = None
 
     def clone(self) -> AutonomousStateManager:
         """Retorna cópia isolada para avaliação contrafactual (`mutate=False`)."""
@@ -2350,11 +2380,14 @@ class AutonomousStateManager:
             max_active_slots=self.max_active_slots,
             compress_uncertainty_threshold=self.compress_uncertainty_threshold,
             retire_uncertainty_threshold=self.retire_uncertainty_threshold,
+            max_state_depth=self._max_state_depth,
+            max_self_reference_depth=self._max_self_reference_depth,
         )
         copied._slots = dict(self._slots)
         copied._order = list(self._order)
         copied._proposals = list(self._proposals)
         copied._seq = self._seq
+        copied._last_self_reference = self._last_self_reference
         return copied
 
     def _next_proposal_id(self, decision: AsmDecisionKind, slot_id: str) -> str:
@@ -2367,8 +2400,610 @@ class AutonomousStateManager:
     def slots(self) -> tuple[WorkingMemorySlot, ...]:
         return tuple(self._slots[sid] for sid in self._order if sid in self._slots)
 
+    def active_slots(self) -> tuple[WorkingMemorySlot, ...]:
+        return tuple(s for s in self.slots() if s.status is AsmStateStatus.ACTIVE)
+
+    def compressed_slots(self) -> tuple[WorkingMemorySlot, ...]:
+        return tuple(s for s in self.slots() if s.status is AsmStateStatus.COMPRESSED)
+
+    def retired_slots(self) -> tuple[WorkingMemorySlot, ...]:
+        return tuple(s for s in self.slots() if s.status is AsmStateStatus.RETIRED)
+
     def proposals(self) -> tuple[AsmTransitionProposal, ...]:
         return tuple(self._proposals)
+
+    def delete(self, slot_id: str) -> None:
+        """Fail-closed: deleção destrutiva de slots de working memory é proibida (ASM-G1)."""
+        raise AsmValidationError(
+            f"DESTRUCTIVE_DELETE_FORBIDDEN: deleção destrutiva proibida para slot '{slot_id}'. "
+            "Use aposentadoria não destrutiva (retire_non_destructive).",
+            invariant="ASM-G1",
+        )
+
+    @staticmethod
+    def _validate_causal_graph(
+        slots: Mapping[str, WorkingMemorySlot],
+        *,
+        max_depth: int,
+    ) -> None:
+        """Bloqueia ciclos ou cadeias causais acima de `MAX_STATE_DEPTH` em slots ASM."""
+        from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+
+        visiting: set[str] = set()
+        memo_depth: dict[str, int] = {}
+
+        def _visit(slot_id: str) -> int:
+            if slot_id in memo_depth:
+                return memo_depth[slot_id]
+            if slot_id in visiting:
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_CAUSAL_CYCLE:{slot_id}"
+                )
+            slot = slots.get(slot_id)
+            if slot is None:
+                return 0
+            visiting.add(slot_id)
+            try:
+                depth = 0
+                for raw_ref in slot.provenance_refs:
+                    parent_id = raw_ref[5:] if raw_ref.startswith("slot:") else raw_ref
+                    if parent_id == slot_id:
+                        raise SelfReferenceContinuityError(
+                            f"FAIL_CLOSED:SELF_REFERENCE_CAUSAL_CYCLE:{slot_id}"
+                        )
+                    if parent_id not in slots:
+                        continue
+                    parent_depth = _visit(parent_id) + 1
+                    if parent_depth > max_depth:
+                        raise SelfReferenceContinuityError(
+                            "FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:"
+                            f"causal_parents:depth={parent_depth}>max_depth={max_depth}"
+                        )
+                    if parent_depth > depth:
+                        depth = parent_depth
+                memo_depth[slot_id] = depth
+                return depth
+            finally:
+                visiting.discard(slot_id)
+
+        for sid in slots:
+            _visit(sid)
+
+    @staticmethod
+    def _serialize_slot(slot: WorkingMemorySlot) -> dict[str, Any]:
+        return slot.to_canonical_payload()
+
+    @staticmethod
+    def _deserialize_slot(raw: Mapping[str, Any]) -> WorkingMemorySlot:
+        from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+
+        try:
+            return WorkingMemorySlot(
+                slot_id=str(raw["slot_id"]),
+                content_digest=str(raw["content_digest"]),
+                uncertainty=float(raw["uncertainty"]),
+                relevance_score=float(raw["relevance_score"]),
+                status=AsmStateStatus(str(raw["status"])),
+                provenance_refs=tuple(str(p) for p in (raw.get("provenance_refs") or ())),
+                retired_pointer=(
+                    None if raw.get("retired_pointer") is None else str(raw["retired_pointer"])
+                ),
+                tau_tag=str(raw.get("tau_tag", "epistemic")),
+            )
+        except (KeyError, TypeError, ValueError, AsmValidationError) as exc:
+            raise SelfReferenceContinuityError(
+                f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SLOT:{exc}"
+            ) from exc
+
+    @staticmethod
+    def _serialize_proposal(proposal: AsmTransitionProposal) -> dict[str, Any]:
+        payload = proposal.to_canonical_payload()
+        payload["canonical_digest"] = proposal.canonical_digest
+        return payload
+
+    @staticmethod
+    def _deserialize_proposal(raw: Mapping[str, Any]) -> AsmTransitionProposal:
+        from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+
+        try:
+            raw_from = raw.get("from_status")
+            return AsmTransitionProposal(
+                proposal_id=str(raw["proposal_id"]),
+                slot_id=str(raw["slot_id"]),
+                decision=AsmDecisionKind(str(raw["decision"])),
+                from_status=None if raw_from is None else AsmStateStatus(str(raw_from)),
+                to_status=AsmStateStatus(str(raw["to_status"])),
+                content_digest=str(raw["content_digest"]),
+                uncertainty=float(raw["uncertainty"]),
+                relevance_score=float(raw["relevance_score"]),
+                provenance_refs=tuple(str(p) for p in (raw.get("provenance_refs") or ())),
+                retired_pointer=(
+                    None if raw.get("retired_pointer") is None else str(raw["retired_pointer"])
+                ),
+                tau_tag=str(raw.get("tau_tag", "epistemic")),
+                reason=str(raw.get("reason", "")),
+                canonical_digest=str(raw.get("canonical_digest", "")),
+            )
+        except (KeyError, TypeError, ValueError, AsmValidationError) as exc:
+            raise SelfReferenceContinuityError(
+                f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_CANDIDATE_ACT:{exc}"
+            ) from exc
+
+    @staticmethod
+    def _compute_snapshot_digest(
+        *,
+        schema_version: str,
+        instance_id: str,
+        max_active_slots: int,
+        uncertainty_retention_threshold: float,
+        backprop_decay: float,
+        act_seq: int,
+        cycle_seq: int,
+        insertion_order: Sequence[str],
+        slots: Sequence[Mapping[str, Any]],
+        candidate_acts: Sequence[Mapping[str, Any]],
+        self_reference_serialized: Mapping[str, Any],
+        metadata: Mapping[str, Any],
+    ) -> str:
+        return "0x" + _canonical_digest_jcs(
+            {
+                "schema_version": schema_version,
+                "instance_id": instance_id,
+                "max_active_slots": int(max_active_slots),
+                "uncertainty_retention_threshold": round(float(uncertainty_retention_threshold), 6),
+                "backprop_decay": round(float(backprop_decay), 6),
+                "act_seq": int(act_seq),
+                "cycle_seq": int(cycle_seq),
+                "insertion_order": list(insertion_order),
+                "slots": list(slots),
+                "candidate_acts": list(candidate_acts),
+                "self_reference": dict(self_reference_serialized),
+                "metadata": dict(metadata),
+            },
+            invariant="ASM-G3",
+        )
+
+    def export_snapshot(
+        self,
+        *,
+        instance_id: str,
+        self_reference: SelfReferenceEnvelope | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`."""
+        from arkhe_runtime.episodic_memory import (
+            WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
+            SelfReferenceContinuityError,
+            WorkingMemorySnapshot,
+            _load_self_reference_primitives,
+            deserialize_self_reference_envelope,
+            serialize_self_reference_envelope,
+            validate_state_recursion_guard,
+        )
+
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise SelfReferenceContinuityError(
+                "FAIL_CLOSED:SELF_REFERENCE_INVALID_INSTANCE_ID:empty"
+            )
+        clean_instance = instance_id.strip()
+
+        (
+            default_max_ref_depth,
+            envelope_cls,
+            _ref_err,
+            default_max_state_depth,
+            _cyclic_err,
+            _depth_err,
+            _recursion_err,
+            _thaw_value,
+            outcome_cls,
+        ) = _load_self_reference_primitives()
+
+        eff_state_depth = (
+            default_max_state_depth
+            if max_state_depth is None and self._max_state_depth is None
+            else (self._max_state_depth if max_state_depth is None else max_state_depth)
+        )
+        eff_ref_depth = (
+            default_max_ref_depth
+            if max_self_reference_depth is None and self._max_self_reference_depth is None
+            else (
+                self._max_self_reference_depth
+                if max_self_reference_depth is None
+                else max_self_reference_depth
+            )
+        )
+        if (
+            isinstance(eff_state_depth, bool)
+            or not isinstance(eff_state_depth, int)
+            or eff_state_depth < 0
+        ):
+            raise SelfReferenceContinuityError(
+                f"FAIL_CLOSED:SELF_REFERENCE_INVALID_MAX_STATE_DEPTH:{eff_state_depth!r}"
+            )
+
+        self._validate_causal_graph(self._slots, max_depth=eff_state_depth)
+
+        safe_metadata: dict[str, Any] = {}
+        if metadata is not None:
+            if not isinstance(metadata, Mapping):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_METADATA:expected_mapping"
+                )
+            thawed_meta = validate_state_recursion_guard(
+                metadata,
+                max_depth=eff_state_depth,
+                context="working_memory_metadata",
+            )
+            safe_metadata = dict(thawed_meta)
+
+        serialized_slots = tuple(
+            self._serialize_slot(self._slots[sid]) for sid in self._order if sid in self._slots
+        )
+        serialized_proposals = tuple(self._serialize_proposal(p) for p in self._proposals)
+        state_fingerprint = "0x" + _canonical_digest_jcs(
+            {
+                "instance_id": clean_instance,
+                "insertion_order": list(self._order),
+                "slots": list(serialized_slots),
+                "candidate_acts": list(serialized_proposals),
+                "metadata": safe_metadata,
+            },
+            invariant="ASM-G3",
+        )
+        lineage_entry = f"{clean_instance}:{state_fingerprint}"
+
+        if self_reference is not None:
+            validated_env = deserialize_self_reference_envelope(
+                self_reference,
+                max_depth=eff_ref_depth,
+                max_state_depth=eff_state_depth,
+            )
+        elif self._last_self_reference is not None:
+            prev_env = self._last_self_reference
+            candidate_env = envelope_cls(
+                recursion_depth=prev_env.recursion_depth + 1,
+                lineage_hashes=(*prev_env.lineage_hashes, lineage_entry),
+                non_predatory_verdict=prev_env.non_predatory_verdict,
+            )
+            validated_env = deserialize_self_reference_envelope(
+                candidate_env,
+                max_depth=eff_ref_depth,
+                max_state_depth=eff_state_depth,
+            )
+        else:
+            root_env = envelope_cls(
+                recursion_depth=0,
+                lineage_hashes=(lineage_entry,),
+                non_predatory_verdict=outcome_cls.PASS,
+            )
+            validated_env = deserialize_self_reference_envelope(
+                root_env,
+                max_depth=eff_ref_depth,
+                max_state_depth=eff_state_depth,
+            )
+
+        serialized_env = serialize_self_reference_envelope(
+            validated_env,
+            max_depth=eff_ref_depth,
+        )
+        snapshot_digest = self._compute_snapshot_digest(
+            schema_version=WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
+            instance_id=clean_instance,
+            max_active_slots=self.max_active_slots,
+            uncertainty_retention_threshold=self.retire_uncertainty_threshold,
+            backprop_decay=self.compress_uncertainty_threshold,
+            act_seq=self._seq,
+            cycle_seq=len(self._proposals),
+            insertion_order=self._order,
+            slots=serialized_slots,
+            candidate_acts=serialized_proposals,
+            self_reference_serialized=serialized_env,
+            metadata=safe_metadata,
+        )
+        self._last_self_reference = validated_env
+        return WorkingMemorySnapshot(
+            instance_id=clean_instance,
+            snapshot_digest=snapshot_digest,
+            max_active_slots=self.max_active_slots,
+            uncertainty_retention_threshold=self.retire_uncertainty_threshold,
+            backprop_decay=self.compress_uncertainty_threshold,
+            act_seq=self._seq,
+            cycle_seq=len(self._proposals),
+            insertion_order=tuple(self._order),
+            slots=serialized_slots,
+            candidate_acts=serialized_proposals,
+            self_reference=validated_env,
+            metadata=safe_metadata,
+            schema_version=WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
+        )
+
+    def restore_snapshot(
+        self,
+        snapshot: WorkingMemorySnapshot | Mapping[str, Any],
+        *,
+        target_instance_id: str,
+        expected_lineage_prefix: Sequence[str] = (),
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot:
+        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
+        from arkhe_runtime.episodic_memory import (
+            WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
+            SelfReferenceContinuityError,
+            WorkingMemorySnapshot,
+            _load_self_reference_primitives,
+            deserialize_self_reference_envelope,
+            serialize_self_reference_envelope,
+            validate_state_recursion_guard,
+        )
+
+        backup = self.clone()
+        try:
+            if not isinstance(target_instance_id, str) or not target_instance_id.strip():
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_INSTANCE_ID:empty"
+                )
+            clean_target = target_instance_id.strip()
+
+            (
+                default_max_ref_depth,
+                _envelope_cls,
+                _ref_err,
+                default_max_state_depth,
+                _cyclic_err,
+                _depth_err,
+                _recursion_err,
+                _thaw_value,
+                _outcome_cls,
+            ) = _load_self_reference_primitives()
+
+            eff_state_depth = (
+                default_max_state_depth
+                if max_state_depth is None and self._max_state_depth is None
+                else (self._max_state_depth if max_state_depth is None else max_state_depth)
+            )
+            eff_ref_depth = (
+                default_max_ref_depth
+                if max_self_reference_depth is None and self._max_self_reference_depth is None
+                else (
+                    self._max_self_reference_depth
+                    if max_self_reference_depth is None
+                    else max_self_reference_depth
+                )
+            )
+            if (
+                isinstance(eff_state_depth, bool)
+                or not isinstance(eff_state_depth, int)
+                or eff_state_depth < 0
+            ):
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_INVALID_MAX_STATE_DEPTH:{eff_state_depth!r}"
+                )
+
+            if isinstance(snapshot, WorkingMemorySnapshot):
+                raw_schema = snapshot.schema_version
+                source_instance = snapshot.instance_id
+                claimed_digest = snapshot.snapshot_digest
+                raw_max_active = snapshot.max_active_slots
+                raw_retire_thr = snapshot.uncertainty_retention_threshold
+                raw_compress_thr = snapshot.backprop_decay
+                raw_act_seq = snapshot.act_seq
+                raw_cycle_seq = snapshot.cycle_seq
+                raw_order = validate_state_recursion_guard(
+                    snapshot.insertion_order,
+                    max_depth=eff_state_depth,
+                    context="working_memory_insertion_order",
+                )
+                raw_slots = validate_state_recursion_guard(
+                    snapshot.slots,
+                    max_depth=eff_state_depth,
+                    context="working_memory_slots",
+                )
+                raw_acts = validate_state_recursion_guard(
+                    snapshot.candidate_acts,
+                    max_depth=eff_state_depth,
+                    context="working_memory_candidate_acts",
+                )
+                raw_meta = validate_state_recursion_guard(
+                    snapshot.metadata,
+                    max_depth=eff_state_depth,
+                    context="working_memory_metadata",
+                )
+                validated_env = deserialize_self_reference_envelope(
+                    snapshot.self_reference,
+                    max_depth=eff_ref_depth,
+                    max_state_depth=eff_state_depth,
+                )
+            elif isinstance(snapshot, Mapping):
+                safe_raw = validate_state_recursion_guard(
+                    snapshot,
+                    max_depth=eff_state_depth,
+                    context="working_memory_snapshot",
+                )
+                try:
+                    raw_schema = str(safe_raw["schema_version"])
+                    source_instance = str(safe_raw["instance_id"])
+                    claimed_digest = str(safe_raw["snapshot_digest"])
+                    raw_max_active = safe_raw["max_active_slots"]
+                    raw_retire_thr = safe_raw["uncertainty_retention_threshold"]
+                    raw_compress_thr = safe_raw["backprop_decay"]
+                    raw_act_seq = safe_raw["act_seq"]
+                    raw_cycle_seq = safe_raw["cycle_seq"]
+                    raw_order = safe_raw["insertion_order"]
+                    raw_slots = safe_raw["slots"]
+                    raw_acts = safe_raw["candidate_acts"]
+                    raw_meta = safe_raw.get("metadata", {})
+                    raw_self_ref = safe_raw["self_reference"]
+                except KeyError as exc:
+                    raise SelfReferenceContinuityError(
+                        f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:missing_key={exc}"
+                    ) from exc
+                validated_env = deserialize_self_reference_envelope(
+                    raw_self_ref,
+                    max_depth=eff_ref_depth,
+                    max_state_depth=eff_state_depth,
+                )
+            else:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:"
+                    f"esperado WorkingMemorySnapshot ou Mapping, obtido {type(snapshot).__name__}"
+                )
+
+            if raw_schema != WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION:
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_UNSUPPORTED_SCHEMA:{raw_schema!r}"
+                )
+            if not isinstance(source_instance, str) or not source_instance.strip():
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_INSTANCE_ID:source_empty"
+                )
+            if not isinstance(raw_meta, Mapping):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_INVALID_METADATA:expected_mapping"
+                )
+            if not isinstance(raw_order, (list, tuple)) or not isinstance(raw_slots, (list, tuple)):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:invalid_slot_collection"
+                )
+            if not isinstance(raw_acts, (list, tuple)):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:invalid_acts_collection"
+                )
+
+            if expected_lineage_prefix:
+                prefix_tuple = tuple(str(item) for item in expected_lineage_prefix)
+                if validated_env.lineage_hashes[: len(prefix_tuple)] != prefix_tuple:
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_PREFIX_MISMATCH"
+                    )
+
+            if self._last_self_reference is not None:
+                prior_lineage = set(self._last_self_reference.lineage_hashes)
+                if (
+                    validated_env.lineage_hashes
+                    and validated_env.lineage_hashes[-1] in prior_lineage
+                ):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                        f"target={clean_target}:reentered_lineage={validated_env.lineage_hashes[-1]}"
+                    )
+                if any(
+                    entry.startswith(f"{clean_target}:") for entry in validated_env.lineage_hashes
+                ):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                        f"instance_already_in_lineage:{clean_target}"
+                    )
+
+            serialized_env = serialize_self_reference_envelope(
+                validated_env,
+                max_depth=eff_ref_depth,
+            )
+            expected_digest = self._compute_snapshot_digest(
+                schema_version=raw_schema,
+                instance_id=source_instance.strip(),
+                max_active_slots=int(raw_max_active),
+                uncertainty_retention_threshold=float(raw_retire_thr),
+                backprop_decay=float(raw_compress_thr),
+                act_seq=int(raw_act_seq),
+                cycle_seq=int(raw_cycle_seq),
+                insertion_order=[str(sid) for sid in raw_order],
+                slots=raw_slots,
+                candidate_acts=raw_acts,
+                self_reference_serialized=serialized_env,
+                metadata=raw_meta,
+            )
+            if not isinstance(claimed_digest, str) or not hmac.compare_digest(
+                claimed_digest, expected_digest
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_SNAPSHOT_DIGEST_MISMATCH"
+                )
+
+            if isinstance(raw_max_active, bool) or int(raw_max_active) < 1:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:invalid_max_active_slots"
+                )
+            valid_retire_thr = validate_unit_interval(
+                raw_retire_thr, "retire_uncertainty_threshold"
+            )
+            valid_compress_thr = validate_unit_interval(
+                raw_compress_thr, "compress_uncertainty_threshold"
+            )
+            if valid_compress_thr > valid_retire_thr:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:invalid_thresholds"
+                )
+
+            restored_slots: dict[str, WorkingMemorySlot] = {}
+            for item in raw_slots:
+                if not isinstance(item, Mapping):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SLOT:expected_mapping"
+                    )
+                slot = self._deserialize_slot(item)
+                if slot.slot_id in restored_slots:
+                    raise SelfReferenceContinuityError(
+                        f"FAIL_CLOSED:SELF_REFERENCE_DUPLICATE_SLOT:{slot.slot_id}"
+                    )
+                restored_slots[slot.slot_id] = slot
+
+            restored_order = [str(sid) for sid in raw_order]
+            if len(restored_order) != len(restored_slots) or set(restored_order) != set(
+                restored_slots
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_SNAPSHOT:insertion_order_mismatch"
+                )
+
+            self._validate_causal_graph(restored_slots, max_depth=eff_state_depth)
+
+            restored_proposals: list[AsmTransitionProposal] = []
+            for item in raw_acts:
+                if not isinstance(item, Mapping):
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_CANDIDATE_ACT:expected_mapping"
+                    )
+                restored_proposals.append(self._deserialize_proposal(item))
+
+            # Commit atômico somente após 100% das validações fail-closed.
+            self.max_active_slots = int(raw_max_active)
+            self.retire_uncertainty_threshold = valid_retire_thr
+            self.compress_uncertainty_threshold = valid_compress_thr
+            self._slots = restored_slots
+            self._order = restored_order
+            self._proposals = restored_proposals
+            self._seq = int(raw_act_seq)
+            self._last_self_reference = validated_env
+
+            return WorkingMemorySnapshot(
+                instance_id=source_instance.strip(),
+                snapshot_digest=expected_digest,
+                max_active_slots=self.max_active_slots,
+                uncertainty_retention_threshold=self.retire_uncertainty_threshold,
+                backprop_decay=self.compress_uncertainty_threshold,
+                act_seq=self._seq,
+                cycle_seq=len(self._proposals),
+                insertion_order=tuple(self._order),
+                slots=tuple(dict(item) for item in raw_slots),
+                candidate_acts=tuple(dict(item) for item in raw_acts),
+                self_reference=validated_env,
+                metadata=dict(raw_meta),
+                schema_version=raw_schema,
+            )
+        except Exception:
+            self.max_active_slots = backup.max_active_slots
+            self.compress_uncertainty_threshold = backup.compress_uncertainty_threshold
+            self.retire_uncertainty_threshold = backup.retire_uncertainty_threshold
+            self._slots = backup._slots
+            self._order = backup._order
+            self._proposals = backup._proposals
+            self._seq = backup._seq
+            self._last_self_reference = backup._last_self_reference
+            raise
 
     def retain_with_uncertainty(
         self,
@@ -2707,6 +3342,8 @@ class AutonomousStateManager:
         *,
         mutate: bool = True,
     ) -> AsmCycleReport:
+        from arkhe_runtime.episodic_memory import validate_state_recursion_guard
+
         target = self if mutate else self.clone()
         cycle_proposals: list[AsmTransitionProposal] = []
 
@@ -2716,6 +3353,11 @@ class AutonomousStateManager:
                     f"Sinal ASM #{idx} deve ser Mapping; recebido {type(signal).__name__}.",
                     invariant="ASM-G1",
                 )
+            validate_state_recursion_guard(
+                signal,
+                max_depth=target._max_state_depth,
+                context=f"asm_signal[{idx}]",
+            )
             slot_id = _validate_non_empty_str(signal.get("slot_id"), f"signals[{idx}].slot_id")
             raw_digest = signal.get("content_digest")
             content_digest = (

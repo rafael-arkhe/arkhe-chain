@@ -218,7 +218,7 @@ pub enum SeamS7AuthorityStoreError {
 
 /// Registro append-only NDJSON persistido no WAL de autoridades Seam S7 (`.seam_s7.wal.ndjson`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SeamS7AuthorityWalRecord {
     Published {
         authority: PublishedSeamS7Authority,
@@ -255,7 +255,7 @@ pub trait SeamS7AuthorityStore: Send + Sync {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum QuarantineWalRecord {
     Prepare {
         entry: QuarantineLedgerEntry,

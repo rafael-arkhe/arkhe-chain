@@ -2,13 +2,29 @@
 
 Provider-specific commands are trusted operator configuration, never generated
 from replica data. This program does not implement a distributed writer lock.
+
+Contrato de entrada JSON estrita (AACA/F0.1):
+    O carregamento da configuração via ``load_failover_config`` exige JSON
+    estrito (UTF-8 válido, sem chaves duplicadas literais ou equivalentes em
+    NFC e sem constantes ``NaN``/``Infinity``/``-Infinity``), falhando de forma
+    determinística (fail-closed) com ``StrictParseError`` antes de ``drill()``.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
+from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_load_object  # noqa: E402
 
 STEPS = (
     "assert_primary",
@@ -77,8 +93,19 @@ def drill(config, run=None, clock=time.monotonic, sleep=time.sleep):
         step("restore_fault")
 
 
+def load_failover_config(path: Path) -> dict[str, Any]:
+    """Carrega a configuração JSON do ensaio de failover sob contrato estrito.
+
+    Raises:
+        StrictParseError: Quando o arquivo contém UTF-8 inválido, chaves
+            duplicadas (literais ou NFC), constantes não finitas
+            (``NaN``/``Infinity``/``-Infinity``) ou raiz não-objeto.
+    """
+    return strict_json_load_object(path)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("config", type=Path)
     a = p.parse_args()
-    print(json.dumps(drill(json.loads(a.config.read_text())), indent=2))
+    print(json.dumps(drill(load_failover_config(a.config)), indent=2))

@@ -13,6 +13,7 @@ export const DEFAULT_INTRA_RECOVERY_REQUEST_RETENTION_DAYS = 7;
 export const DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS = 7;
 export const DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS = 90;
 export const DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS = 90;
+export const DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS = 90;
 
 export const PII_TOKENS = Object.freeze({
   cpf: '[REDACTED_CPF]',
@@ -42,6 +43,14 @@ export const ALLOWED_RETENTION_POLICY_KEYS = Object.freeze([
  * Conjunto fechado de chaves aceitas nas opções de `purgeExpiredIntraIdentityRecords()`.
  */
 export const ALLOWED_INTRA_PURGE_OPTIONS_KEYS = Object.freeze([
+  'retentionDays',
+]);
+
+/**
+ * Conjunto fechado de chaves aceitas nas opções de `purgeExpiredBillingOperationalRecords()`.
+ */
+export const ALLOWED_BILLING_PURGE_OPTIONS_KEYS = Object.freeze([
+  'nowMs',
   'retentionDays',
 ]);
 
@@ -257,6 +266,16 @@ const DEFAULT_SKIP_KEYS = new Set([
 
 /**
  * @typedef {Object} IntraIdentityPurgeOptions
+ * @property {number | Record<string, number>} [retentionDays]
+ */
+
+/**
+ * @typedef {RetentionPurgeReceipt & { deletedByTable: Readonly<Record<string, number>> }} IntraBillingOperationalPurgeReceipt
+ */
+
+/**
+ * @typedef {Object} IntraBillingOperationalPurgeOptions
+ * @property {number | string | Date} [nowMs]
  * @property {number | Record<string, number>} [retentionDays]
  */
 
@@ -1052,4 +1071,190 @@ export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now(),
     }
     throw error;
   }
+}
+
+/**
+ * Políticas de retenção LGPD para as tabelas operacionais SQLite de faturamento em
+ * `apps/arkhe-intra/lib/billing.mjs`.
+ *
+ * Preservação fiscal obrigatória: `billing_invoices`, `tenant_billing` e
+ * `billing_usage_events` não integram este expurgo operacional curto.
+ */
+export const INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES = Object.freeze([
+  createRetentionPolicy({
+    id: 'intra-billing-quota-alert-deliveries-ttl',
+    scope: 'intra-billing-operational',
+    table: 'billing_quota_alert_deliveries',
+    column: 'triggered_at',
+    piiFields: ['destination'],
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+    legalBasis:
+      'LGPD art. 15 e art. 16 (eliminação de histórico de entregas de alertas de cota com PII após término da janela operacional)',
+  }),
+  createRetentionPolicy({
+    id: 'intra-billing-events-ttl',
+    scope: 'intra-billing-operational',
+    table: 'billing_events',
+    column: 'processed_at',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+    legalBasis:
+      'LGPD art. 15 e art. 16 (eliminação de log operacional de idempotência de webhooks de faturamento após janela operacional)',
+  }),
+  createRetentionPolicy({
+    id: 'intra-billing-operations-ttl',
+    scope: 'intra-billing-operational',
+    table: 'billing_operations',
+    column: 'created_at',
+    piiFields: ['result'],
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+    legalBasis:
+      'LGPD art. 15 e art. 16 (eliminação de registros operacionais temporários de faturamento após janela operacional)',
+  }),
+]);
+
+function resolveBillingOperationalRetentionOverrides(rawRetentionDays, policyByTable) {
+  const overrides = new Map();
+  if (rawRetentionDays === undefined) {
+    return overrides;
+  }
+  if (typeof rawRetentionDays === 'number') {
+    if (!Number.isFinite(rawRetentionDays) || rawRetentionDays <= 0) {
+      throw new RangeError(
+        'FAIL_CLOSED: retentionDays deve ser um número finito positivo em purgeExpiredBillingOperationalRecords.',
+      );
+    }
+    const ttlMs = Math.trunc(rawRetentionDays * DAY_MS);
+    for (const tableName of policyByTable.keys()) {
+      overrides.set(tableName, ttlMs);
+    }
+    return overrides;
+  }
+  if (isPlainObject(rawRetentionDays)) {
+    assertClosedKeys(
+      rawRetentionDays,
+      policyByTable.keys(),
+      'purgeExpiredBillingOperationalRecords.options.retentionDays',
+    );
+    for (const [rawTable, days] of Object.entries(rawRetentionDays)) {
+      if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) {
+        throw new RangeError(
+          `FAIL_CLOSED: retentionDays inválido para "${rawTable}" em purgeExpiredBillingOperationalRecords; esperado número finito positivo.`,
+        );
+      }
+      overrides.set(rawTable.normalize('NFC'), Math.trunc(days * DAY_MS));
+    }
+    return overrides;
+  }
+  throw new RangeError(
+    'FAIL_CLOSED: retentionDays deve ser um número finito positivo ou mapa por tabela em purgeExpiredBillingOperationalRecords.',
+  );
+}
+
+/**
+ * Expurga registros operacionais expirados de faturamento em SQLite
+ * (`billing_quota_alert_deliveries`, `billing_events` e `billing_operations`) com
+ * recibo canônico `UTF-8 -> NFC -> JCS`, preservando integralmente as tabelas
+ * fiscais/contratuais (`billing_invoices`, `tenant_billing` e `billing_usage_events`).
+ *
+ * Unidades de timestamp respeitadas conforme schema em `billing.mjs`:
+ * - `billing_quota_alert_deliveries.triggered_at`: segundos Unix (`INTEGER`).
+ * - `billing_events.processed_at`: milissegundos Unix (`INTEGER`).
+ * - `billing_operations.created_at`: milissegundos Unix (`INTEGER`).
+ *
+ * @param {import('node:sqlite').DatabaseSync} connection
+ * @param {IntraBillingOperationalPurgeOptions} [options]
+ * @returns {Readonly<IntraBillingOperationalPurgeReceipt>}
+ */
+export function purgeExpiredBillingOperationalRecords(connection, options = {}) {
+  if (!connection || typeof connection.prepare !== 'function') {
+    throw new TypeError(
+      'FAIL_CLOSED: Conexão SQLite válida é obrigatória para purgeExpiredBillingOperationalRecords.',
+    );
+  }
+  const safeOptions = options === undefined ? {} : options;
+  assertClosedKeys(
+    safeOptions,
+    ALLOWED_BILLING_PURGE_OPTIONS_KEYS,
+    'purgeExpiredBillingOperationalRecords.options',
+  );
+
+  const hasNowMs = Object.hasOwn(safeOptions, 'nowMs') && safeOptions.nowMs !== undefined;
+  const now = normalizeNowMs(hasNowMs ? safeOptions.nowMs : Date.now());
+  const policyByTable = new Map(
+    INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES.map((policy) => [policy.table, policy]),
+  );
+  const ttlOverrides = resolveBillingOperationalRetentionOverrides(
+    safeOptions.retentionDays,
+    policyByTable,
+  );
+
+  const defaultTtlMs = DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS * DAY_MS;
+  const deliveriesTtlMs =
+    ttlOverrides.get('billing_quota_alert_deliveries') ??
+    policyByTable.get('billing_quota_alert_deliveries')?.ttlMs ??
+    defaultTtlMs;
+  const eventsTtlMs =
+    ttlOverrides.get('billing_events') ??
+    policyByTable.get('billing_events')?.ttlMs ??
+    defaultTtlMs;
+  const operationsTtlMs =
+    ttlOverrides.get('billing_operations') ??
+    policyByTable.get('billing_operations')?.ttlMs ??
+    defaultTtlMs;
+
+  const deliveriesCutoffMs = Math.max(0, now - deliveriesTtlMs);
+  const deliveriesCutoffSec = Math.floor(deliveriesCutoffMs / 1000);
+  const eventsCutoffMs = Math.max(0, now - eventsTtlMs);
+  const operationsCutoffMs = Math.max(0, now - operationsTtlMs);
+  const effectiveCutoffMs = Math.max(
+    0,
+    now - Math.min(deliveriesTtlMs, eventsTtlMs, operationsTtlMs),
+  );
+  const effectiveCutoffDay = new Date(effectiveCutoffMs).toISOString().slice(0, 10);
+
+  const receipt = purgeExpiredRecords(connection, {
+    scope: 'intra-billing-operational',
+    policyStatus: 'enforced',
+    policyVersion: RETENTION_POLICY_VERSION,
+    nowMs: now,
+    cutoffMs: effectiveCutoffMs,
+    cutoffDay: effectiveCutoffDay,
+    targets: [
+      {
+        table: 'billing_quota_alert_deliveries',
+        strategy: 'delete',
+        whereSql: 'triggered_at < ?',
+        params: [deliveriesCutoffSec],
+        skipIfMissing: true,
+      },
+      {
+        table: 'billing_events',
+        strategy: 'delete',
+        whereSql: 'processed_at < ?',
+        params: [eventsCutoffMs],
+        skipIfMissing: true,
+      },
+      {
+        table: 'billing_operations',
+        strategy: 'delete',
+        whereSql: 'created_at < ?',
+        params: [operationsCutoffMs],
+        skipIfMissing: true,
+      },
+    ],
+  });
+
+  const deletedByTable = Object.freeze(
+    Object.fromEntries(receipt.tables.map((entry) => [entry.table, entry.deleted])),
+  );
+  return Object.freeze({
+    ...receipt,
+    deletedByTable,
+  });
 }

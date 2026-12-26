@@ -8,7 +8,8 @@ use crate::ring::RingDomain;
 use crate::telemetry::BusTelemetrySnapshot;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
 use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame, ProceedToken};
-use serde::{Deserialize, Serialize};
+use arkhe_safety_protocol::{decode_json_line, ProtocolError};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// Caminho padrão do socket Unix restrito definido em `IpcMediation::RestrictedUnixSocket`.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/arkhe-broker/ethercat-bridge.sock";
@@ -16,18 +17,22 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/arkhe-broker/ethercat-bridge.sock";
 /// Tamanho máximo de quadro JSON trocado por requisição/resposta IPC (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 262_144;
 
-/// Desserializa um quadro JSON do protocolo IPC EtherCAT em modo fail-closed:
-/// impõe o limite [`MAX_IPC_FRAME_BYTES`] e delega para [`arkhe_safety_protocol::decode_json_line`]
-/// para rejeitar chaves JSON duplicadas em qualquer nível de aninhamento e campos desconhecidos.
-pub fn decode_ethercat_ipc_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+/// Decodifica um quadro JSON do protocolo IPC EtherCAT em modo estrito (AACA/F0.1),
+/// aplicando o limite [`MAX_IPC_FRAME_BYTES`] e rejeitando fail-closed quadros vazios,
+/// chaves JSON duplicadas em qualquer nível de aninhamento e campos desconhecidos via
+/// [`arkhe_safety_protocol::decode_json_line`].
+pub fn decode_ethercat_ipc_json<T: DeserializeOwned>(raw: &str) -> Result<T, ProtocolError> {
     let trimmed = raw.trim();
-    if trimmed.len() > MAX_IPC_FRAME_BYTES {
-        return Err(format!(
-            "quadro IPC excede limite máximo de {MAX_IPC_FRAME_BYTES} bytes (recebido {})",
-            trimmed.len()
-        ));
+    if trimmed.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
     }
-    arkhe_safety_protocol::decode_json_line(trimmed).map_err(|err| err.to_string())
+    if trimmed.len() > MAX_IPC_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            actual: trimmed.len(),
+            max: MAX_IPC_FRAME_BYTES,
+        });
+    }
+    decode_json_line(trimmed)
 }
 
 /// Payload de autorização enviado pelo chamador para verificação contra a chave pública
@@ -171,9 +176,10 @@ pub enum IpcRequest {
 
 /// Representação wire estrita de [`IpcRequest`] com `deny_unknown_fields`.
 ///
-/// Usa variantes struct vazias (`Heartbeat {}`, `GetSnapshot {}`, `AcknowledgeReconciliation {}`)
-/// para contornar a limitação do `serde` em variantes unitárias de enums com tag interna
-/// (`#[serde(tag = "op")]`), preservando a API pública de [`IpcRequest`].
+/// Usa variantes struct vazias para `Heartbeat {}`, `GetSnapshot {}` e
+/// `AcknowledgeReconciliation {}` para contornar a limitação do `serde` em
+/// variantes unitárias de enums com tag interna (`#[serde(tag = "op")]`),
+/// preservando a API pública de [`IpcRequest`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum IpcRequestWire {
@@ -258,8 +264,8 @@ pub enum IpcResponse {
     },
 }
 
-/// Representação wire estrita de [`IpcResponse`] com `deny_unknown_fields` inclusive nas
-/// variantes unitárias (`Reconciled {}`, `Ok {}`).
+/// Representação wire estrita de [`IpcResponse`] com `deny_unknown_fields`,
+/// cobrindo inclusive variantes unitárias (`Reconciled {}` e `Ok {}`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum IpcResponseWire {
@@ -365,4 +371,61 @@ pub fn dev_build_signed_authorization(
     };
 
     (req, pubkey)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_ethercat_ipc_json_rejects_unknown_fields_and_duplicate_keys() {
+        // Controle positivo
+        assert!(matches!(
+            decode_ethercat_ipc_json::<IpcRequest>(r#"{"op":"get_snapshot"}"#),
+            Ok(IpcRequest::GetSnapshot)
+        ));
+        assert!(matches!(
+            decode_ethercat_ipc_json::<IpcResponse>(r#"{"status":"ok"}"#),
+            Ok(IpcResponse::Ok)
+        ));
+
+        // Campos desconhecidos em IpcRequest e IpcResponse (inclusive variantes unitárias)
+        assert!(
+            decode_ethercat_ipc_json::<IpcRequest>(r#"{"op":"get_snapshot","extra":1}"#).is_err()
+        );
+        assert!(
+            decode_ethercat_ipc_json::<IpcRequest>(r#"{"op":"heartbeat","extra":true}"#).is_err()
+        );
+        assert!(decode_ethercat_ipc_json::<IpcResponse>(r#"{"status":"ok","extra":1}"#).is_err());
+        assert!(decode_ethercat_ipc_json::<IpcResponse>(
+            r#"{"status":"error","code":"x","message":"y","extra":1}"#
+        )
+        .is_err());
+
+        // Chaves JSON duplicadas
+        assert!(matches!(
+            decode_ethercat_ipc_json::<IpcRequest>(r#"{"op":"heartbeat","op":"get_snapshot"}"#),
+            Err(ProtocolError::DuplicateJsonKey(ref k)) if k == "op"
+        ));
+        assert!(matches!(
+            decode_ethercat_ipc_json::<IpcResponse>(r#"{"status":"ok","status":"reconciled"}"#),
+            Err(ProtocolError::DuplicateJsonKey(ref k)) if k == "status"
+        ));
+
+        // Campos desconhecidos e chaves duplicadas em PreemptionSummary e JointCommand
+        assert!(decode_ethercat_ipc_json::<PreemptionSummary>(
+            r#"{"status":"ok","requires_reconciliation":false,"all_drives_safe":true,"target_id":"t","reason":"r","extra":1}"#
+        )
+        .is_err());
+        assert!(decode_ethercat_ipc_json::<JointCommand>(
+            r#"{"target_position_rad":0.0,"target_velocity_rad_s":0.0,"target_torque_nm":0.0,"mode":"CyclicSynchronousPosition","extra":1}"#
+        )
+        .is_err());
+        assert!(matches!(
+            decode_ethercat_ipc_json::<JointCommand>(
+                r#"{"target_position_rad":0.0,"target_position_rad":1.0,"target_velocity_rad_s":0.0,"target_torque_nm":0.0,"mode":"CyclicSynchronousPosition"}"#
+            ),
+            Err(ProtocolError::DuplicateJsonKey(ref k)) if k == "target_position_rad"
+        ));
+    }
 }

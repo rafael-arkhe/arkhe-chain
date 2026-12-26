@@ -201,7 +201,6 @@ V1_ENVELOPE_REQUIRED_KEYS = frozenset(
 )
 
 
-
 # ---------------------------------------------------------------------------
 # Implementação pura em stdlib de BLAKE3 (especificação oficial BLAKE3)
 # ---------------------------------------------------------------------------
@@ -811,6 +810,7 @@ def verify_cbor_h5_bundle_dict(
     bundle: Any,
     *,
     trusted_public_key_hex: str,
+    max_freshness_window_ns: int = MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
 ) -> dict[str, Any]:
     """Verifica de forma independente e fail-closed um pacote ``PhotonicH5BundleV1``."""
     checks_passed: list[str] = []
@@ -835,6 +835,18 @@ def verify_cbor_h5_bundle_dict(
         _add_rejection(
             REJECTION_TRUSTED_PUBKEY_MISSING,
             "âncora externa confiável (trusted_public_key_hex) inválida ou nula (esperados 32 bytes hex)",
+        )
+        return _fail_verdict(errors, checks_passed, rejection_codes=rejection_codes)
+
+    if (
+        not _is_strict_int(max_freshness_window_ns)
+        or max_freshness_window_ns <= 0
+        or max_freshness_window_ns > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS
+    ):
+        _add_rejection(
+            REJECTION_FRESHNESS_EXPIRED,
+            "max_freshness_window_ns inválido ou acima do teto canônico "
+            f"(esperado 1..={MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS})",
         )
         return _fail_verdict(errors, checks_passed, rejection_codes=rejection_codes)
 
@@ -982,15 +994,14 @@ def verify_cbor_h5_bundle_dict(
         or (gnmi["observed_at_now_ns"] - gnmi["sampled_at_ns"]) > GNMI_MAX_AGE_NS
     ):
         errors.append("FAIL_CLOSED: telemetria gNMI ausente ou stale (>100 ms)")
-    elif descriptor["freshness_ns"] > gnmi["observed_at_now_ns"]:
+    elif (
+        descriptor["freshness_ns"] > gnmi["observed_at_now_ns"]
+        or (gnmi["observed_at_now_ns"] - descriptor["freshness_ns"]) > max_freshness_window_ns
+    ):
         _add_rejection(
             REJECTION_FRESHNESS_EXPIRED,
-            "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
-        )
-    elif (gnmi["observed_at_now_ns"] - descriptor["freshness_ns"]) > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS:
-        _add_rejection(
-            REJECTION_FRESHNESS_EXPIRED,
-            f"descriptor.freshness_ns excede o teto máximo de idade ({MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS} ns)",
+            "descriptor.freshness_ns fora da janela de frescor permitida "
+            f"(0 <= observed_at_now_ns - freshness_ns <= {max_freshness_window_ns})",
         )
     else:
         checks_passed.append("descriptor_freshness_valid")
@@ -1213,24 +1224,35 @@ def verify_photonic_bundle(
     bundle: Any,
     *,
     trusted_public_key_hex: str,
+    max_freshness_window_ns: int = MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
 ) -> dict[str, Any]:
     """Verifica em modo fail-closed o contrato canônico único ``arkhe-photonic-h5-bundle/v1``."""
-    return verify_cbor_h5_bundle_dict(bundle, trusted_public_key_hex=trusted_public_key_hex)
+    return verify_cbor_h5_bundle_dict(
+        bundle,
+        trusted_public_key_hex=trusted_public_key_hex,
+        max_freshness_window_ns=max_freshness_window_ns,
+    )
 
 
 def verify_bundle_dict(
     bundle: Any,
     *,
     trusted_public_key_hex: str,
+    max_freshness_window_ns: int = MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
 ) -> dict[str, Any]:
     """Alias compatível para ``verify_photonic_bundle`` exigindo âncora externa confiável."""
-    return verify_photonic_bundle(bundle, trusted_public_key_hex=trusted_public_key_hex)
+    return verify_photonic_bundle(
+        bundle,
+        trusted_public_key_hex=trusted_public_key_hex,
+        max_freshness_window_ns=max_freshness_window_ns,
+    )
 
 
 def verify_bundle_json_text(
     raw_json: str,
     *,
     trusted_public_key_hex: str,
+    max_freshness_window_ns: int = MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
 ) -> dict[str, Any]:
     """Analisa JSON estrito F0.1 (rejeitando chaves duplicadas e NaN/Infinity) e verifica o pacote ``H5``."""
     try:
@@ -1238,7 +1260,11 @@ def verify_bundle_json_text(
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict([f"FAIL_CLOSED: JSON inválido na entrada do pacote H5: {detail}"], [])
-    return verify_photonic_bundle(parsed, trusted_public_key_hex=trusted_public_key_hex)
+    return verify_photonic_bundle(
+        parsed,
+        trusted_public_key_hex=trusted_public_key_hex,
+        max_freshness_window_ns=max_freshness_window_ns,
+    )
 
 
 def _build_valid_self_test_bundle(
@@ -1428,7 +1454,7 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertIn(REJECTION_UNTRUSTED_SIGNER_PUBKEY, verdict["rejection_codes"])
 
     def test_rejects_expired_descriptor_freshness(self) -> None:
-        # Timestamp futuro (> observed_at_now_ns) deve falhar fechado.
+        # 1. Timestamp futuro (freshness_ns > observed_at_now_ns) -> FAIL_CLOSED.
         future_bundle = _build_valid_self_test_bundle(freshness_ns=10_000_000_001)
         verdict_future = verify_photonic_bundle(
             future_bundle, trusted_public_key_hex=future_bundle["public_key_hex"]
@@ -1436,7 +1462,15 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertEqual(verdict_future["status"], "FAIL_CLOSED", verdict_future)
         self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict_future["rejection_codes"])
 
-        # Timestamp antigo (> MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) deve falhar fechado.
+        # 2. Descritor antigo (freshness_ns = 1, idade > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) -> FAIL_CLOSED.
+        stale_bundle = _build_valid_self_test_bundle(freshness_ns=1)
+        verdict_stale = verify_photonic_bundle(
+            stale_bundle, trusted_public_key_hex=stale_bundle["public_key_hex"]
+        )
+        self.assertEqual(verdict_stale["status"], "FAIL_CLOSED", verdict_stale)
+        self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict_stale["rejection_codes"])
+
+        # 3. Timestamp antigo exatamente 1 ns acima do teto (> MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) -> FAIL_CLOSED.
         aged_bundle = _build_valid_self_test_bundle(
             freshness_ns=10_000_000_000 - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1
         )
@@ -1446,7 +1480,7 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertEqual(verdict_aged["status"], "FAIL_CLOSED", verdict_aged)
         self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict_aged["rejection_codes"])
 
-        # Fronteira exata (== MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) deve passar.
+        # 4. Fronteira exata (== MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) deve passar.
         boundary_bundle = _build_valid_self_test_bundle(
             freshness_ns=10_000_000_000 - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS
         )
@@ -1600,6 +1634,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Arquivo contendo a chave pública Ed25519 confiável obrigatória em hex como âncora externa.",
     )
     parser.add_argument(
+        "--max-freshness-window-ns",
+        type=int,
+        default=MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
+        help=(
+            "Janela máxima de idade do descritor em nanossegundos "
+            f"(1..={MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS})."
+        ),
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Executa a suíte interna de autotestes do verificador e encerra.",
@@ -1670,7 +1713,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
         return 1
 
-    verdict = verify_bundle_json_text(raw, trusted_public_key_hex=trusted_pubkey_hex)
+    verdict = verify_bundle_json_text(
+        raw,
+        trusted_public_key_hex=trusted_pubkey_hex,
+        max_freshness_window_ns=args.max_freshness_window_ns,
+    )
     print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
     return 0 if verdict["status"] == "PASS" else 1
 
