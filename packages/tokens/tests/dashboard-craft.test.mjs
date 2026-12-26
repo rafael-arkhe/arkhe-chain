@@ -1374,3 +1374,86 @@ test('apps/arkhe-intra cumpre Shape Lock (<= 3 escalas de raio) e tell_score_raw
     if (existsSync(tmpReport)) unlinkSync(tmpReport);
   }
 });
+
+test('convergência de tokens em apps/arkhe-intra/app/**: 0 hexes não contratados, em_dashes === 0 e ratchet rebaixado em slop_baseline.json', () => {
+  // 1. Coleta todos os hexes contratados na fonte canônica DTCG de @arkhe/tokens
+  const dtcgDir = join(pkgRoot, 'src/dtcg');
+  const contractedHex = new Set();
+  const collectHex = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.$value === 'string' && /^#[0-9a-f]{3,8}$/i.test(node.$value)) {
+      contractedHex.add(node.$value.toLowerCase());
+    }
+    for (const value of Object.values(node)) collectHex(value);
+  };
+  for (const file of ['primitives.tokens.json', 'semantic.tokens.json', 'surfaces.tokens.json']) {
+    collectHex(JSON.parse(readFileSync(join(dtcgDir, file), 'utf8')));
+  }
+
+  // 2. Garante que os aliases semânticos --arkhe-ink e --arkhe-muted existem em tokens.css
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  assert.ok(tokensCss.includes('--arkhe-ink: var(--text-primary);'), 'tokens.css deve expor alias --arkhe-ink');
+  assert.ok(tokensCss.includes('--arkhe-muted: var(--text-muted);'), 'tokens.css deve expor alias --arkhe-muted');
+
+  // 3. Varre apps/arkhe-intra/app/** (.css, .tsx, .ts) exigindo 0 hexes não contratados
+  const intraAppDir = join(repoRoot, 'apps/arkhe-intra/app');
+  const walkApp = (dir, out = []) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walkApp(full, out);
+      else if (/\.(?:css|tsx|ts)$/i.test(entry.name) && !entry.name.endsWith('.d.ts')) out.push(full);
+    }
+    return out;
+  };
+  const violations = [];
+  for (const file of walkApp(intraAppDir)) {
+    const content = readFileSync(file, 'utf8');
+    const relPath = file.replace(repoRoot, '').replace(/^\/+/, '').replace(/\\/g, '/');
+    for (const match of content.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
+      const hex = match[0].toLowerCase();
+      if (!contractedHex.has(hex)) {
+        violations.push(`${relPath}:${hex}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `apps/arkhe-intra/app/** deve conter 0 hexes não contratados (encontrados ${violations.length}): ${violations.slice(0, 10).join(', ')}`,
+  );
+
+  // 4. Exige teto rebaixado no ratchet slop_baseline.json para apps/arkhe-intra (restam apenas artefatos offline em public/)
+  const baseline = JSON.parse(readFileSync(join(pkgRoot, 'slop_baseline.json'), 'utf8'));
+  const intraMetrics = baseline.targets['apps/arkhe-intra'].metrics;
+  assert.ok(
+    intraMetrics.hardcoded <= 88,
+    `slop_baseline.json apps/arkhe-intra.hardcoded deve ser <= 88 (obtido: ${intraMetrics.hardcoded})`,
+  );
+  assert.ok(
+    intraMetrics.distinct_uncontracted_hex <= 45,
+    `slop_baseline.json apps/arkhe-intra.distinct_uncontracted_hex deve ser <= 45 (obtido: ${intraMetrics.distinct_uncontracted_hex})`,
+  );
+  assert.equal(
+    intraMetrics.em_dashes,
+    0,
+    `slop_baseline.json apps/arkhe-intra.em_dashes deve ser 0 (obtido: ${intraMetrics.em_dashes})`,
+  );
+
+  // 5. Confirma slop-gate --strict com tell_score_raw: 0 e distinct_uncontracted_hex <= 45
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const res = spawnSync(
+    process.execPath,
+    [slopGateScript, '--strict', '--skip-build', '--target=apps/arkhe-intra'],
+    { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, SLOP_GATE_IN_G0: '1' } },
+  );
+  assert.equal(res.status, 0, `slop-gate --strict falhou para apps/arkhe-intra: ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /tell_score_raw:\s*0\b/, 'apps/arkhe-intra deve atingir tell_score_raw: 0');
+  assert.match(res.stdout, /em_dashes:\s*0\b/, 'apps/arkhe-intra deve atingir em_dashes: 0');
+  const distinctMatch = res.stdout.match(/distinct_uncontracted_hex:\s*(\d+)/);
+  assert.ok(distinctMatch, 'slop-gate deve reportar distinct_uncontracted_hex');
+  assert.ok(
+    Number(distinctMatch[1]) <= 45,
+    `apps/arkhe-intra deve manter distinct_uncontracted_hex <= 45 (obtido: ${distinctMatch[1]})`,
+  );
+});
