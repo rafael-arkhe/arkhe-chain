@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE};
+use crate::{
+    ConvergenceBounds, NumericalEnvelope, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE,
+};
 use arkhe_core::{hash_blake3, Digest32};
 use k256::schnorr::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,8 @@ struct CanonicalConvergenceBounds {
     max_loss_delta_fp: i64,
     max_weight_norm_fp: u64,
     min_entropy_fp: u64,
+    #[serde(skip_serializing_if = "NumericalEnvelope::is_default")]
+    numerical_envelope: NumericalEnvelope,
 }
 
 #[derive(Serialize)]
@@ -461,6 +465,7 @@ pub fn compute_policy_digest(bounds: &ConvergenceBounds) -> Result<Digest32, Rsi
         max_loss_delta_fp: bounds.max_loss_delta_fp,
         max_weight_norm_fp: bounds.max_weight_norm_fp,
         min_entropy_fp: bounds.min_entropy_fp,
+        numerical_envelope: bounds.numerical_envelope,
     };
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
@@ -1213,6 +1218,95 @@ mod tests {
             "rogue_coupled_field": true
         });
         assert!(serde_json::from_value::<CoupledTrajectoryRecord>(coupled_json).is_err());
+
+        // Injeção de campo desconhecido em convergence_bounds dentro de RsiEvidenceBundle.
+        let clean_bundle_json = serde_json::json!({
+            "convergence_bounds": {
+                "max_weight_norm_fp": 100_000_000,
+                "max_loss_delta_fp": 100_000,
+                "min_entropy_fp": 0,
+                "max_entropy_fp": 100_000_000,
+                "numerical_envelope": {
+                    "max_condition_number_fp": 500_000_000,
+                    "max_iterations": 100,
+                    "max_precision_bits": 64,
+                    "min_precision_bits": 32
+                }
+            },
+            "dim": 16,
+            "final_accumulator_hash": zero_hex,
+            "mode": "sharp",
+            "n_samples": 8,
+            "nostr_event": {
+                "content": "{}",
+                "created_at": 1765423038,
+                "id": zero_hex,
+                "kind": 39000,
+                "pubkey": zero_hex,
+                "sig": "00".repeat(64),
+                "tags": []
+            },
+            "optimizer": "adam",
+            "quasi_periodic_modulus": 1000,
+            "schema_version": RSI_STEP_DELTA_SCHEMA_VERSION,
+            "script_version": "RSI-v3.3",
+            "seed": 42,
+            "steps": []
+        });
+        assert!(serde_json::from_value::<RsiEvidenceBundle>(clean_bundle_json.clone()).is_ok());
+
+        let mut bad_bounds_bundle = clean_bundle_json.clone();
+        bad_bounds_bundle["convergence_bounds"]
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "rogue_bounds_field".to_string(),
+                serde_json::json!("inject"),
+            );
+        assert!(serde_json::from_value::<RsiEvidenceBundle>(bad_bounds_bundle).is_err());
+
+        // Injeção de campo desconhecido em convergence_bounds.numerical_envelope.
+        let mut bad_envelope_bundle = clean_bundle_json;
+        bad_envelope_bundle["convergence_bounds"]["numerical_envelope"]
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_envelope_field".to_string(), serde_json::json!(999));
+        assert!(serde_json::from_value::<RsiEvidenceBundle>(bad_envelope_bundle).is_err());
+    }
+
+    #[test]
+    fn test_policy_digest_binds_non_default_numerical_envelope() {
+        let default_bounds = ConvergenceBounds::default();
+        let default_digest = compute_policy_digest(&default_bounds).unwrap();
+
+        // Compatibilidade retroativa: envelope padrão é omitido no JSON canônico de 4 campos.
+        let expected_default_json = r#"{"max_entropy_fp":100000000,"max_loss_delta_fp":100000,"max_weight_norm_fp":100000000,"min_entropy_fp":0}"#;
+        assert_eq!(
+            default_digest,
+            hash_blake3(expected_default_json.as_bytes())
+        );
+
+        // Envelope não-padrão deve alterar o digest e coincidir com o JSON canônico ordenado.
+        let strict_envelope =
+            crate::NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 250).unwrap();
+        let strict_bounds = default_bounds
+            .with_numerical_envelope(strict_envelope)
+            .unwrap();
+        let strict_digest = compute_policy_digest(&strict_bounds).unwrap();
+        assert_ne!(strict_digest, default_digest);
+
+        let expected_strict_json = r#"{"max_entropy_fp":100000000,"max_loss_delta_fp":100000,"max_weight_norm_fp":100000000,"min_entropy_fp":0,"numerical_envelope":{"max_condition_number_fp":500000000,"max_iterations":250,"max_precision_bits":64,"min_precision_bits":32}}"#;
+        assert_eq!(strict_digest, hash_blake3(expected_strict_json.as_bytes()));
+
+        // Alteração adicional no envelope deve produzir outro digest distinto.
+        let tighter_envelope =
+            crate::NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 251).unwrap();
+        let tighter_bounds = default_bounds
+            .with_numerical_envelope(tighter_envelope)
+            .unwrap();
+        let tighter_digest = compute_policy_digest(&tighter_bounds).unwrap();
+        assert_ne!(tighter_digest, strict_digest);
+        assert_ne!(tighter_digest, default_digest);
     }
 
     #[test]
