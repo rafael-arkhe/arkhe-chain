@@ -810,6 +810,8 @@ class LifelongProjector:
         ablation_contract: AblationContract | None = None,
         ablation_verdict: SignedAblationVerdict | None = None,
         wormgraph_anchorer: WormGraphCheckpointAnchorer | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ):
         if onchain_adapter is not None and attestation_client is not None:
             raise ValueError(
@@ -843,6 +845,8 @@ class LifelongProjector:
         self.stylus_client = stylus_client
         self.stylus_signing_key = stylus_signing_key
         self.target_model_address = target_model_address
+        self._phi_c = phi_c
+        self._declared_effect = declared_effect
         self.ablation_contract = ablation_contract
         self.ablation_verdict = ablation_verdict
         self.wormgraph_anchorer = wormgraph_anchorer
@@ -1116,6 +1120,8 @@ class LifelongProjector:
         target_model_address: str | None = None,
         *,
         encoder: TaskStateEncoder | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ) -> dict:
         embedding = self.encode_state(raw, encoder=encoder)
         next_embedding = (
@@ -1168,8 +1174,16 @@ class LifelongProjector:
             model_hash_before=model_hash_before,
             target_scope=target_scope,
             evaluation_receipt=evaluation_receipt,
-            phi_c=min(0.999900, max(0.0, 1.0 - float(forgetting))),
-            declared_effect="simulate",
+            phi_c=(
+                min(0.999900, max(0.0, 1.0 - float(forgetting)))
+                if (phi_c is None and self._phi_c is None)
+                else (self._phi_c if phi_c is None else phi_c)
+            ),
+            declared_effect=(
+                "simulate"
+                if (declared_effect is None and self._declared_effect is None)
+                else (self._declared_effect if declared_effect is None else declared_effect)
+            ),
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None

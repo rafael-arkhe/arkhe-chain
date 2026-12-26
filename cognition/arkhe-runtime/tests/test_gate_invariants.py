@@ -578,6 +578,8 @@ class GateInvariantsTests(unittest.TestCase):
             seed=7,
             authority_client=LocalAuthorityAdapter(),
             gate_profile=GateProfile.LOCAL_LAB,
+            phi_c=0.75,
+            declared_effect="run_tests",
         )
         result = projector.propose_and_apply(
             np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
@@ -593,6 +595,8 @@ class GateInvariantsTests(unittest.TestCase):
             receipt_issuer=_TEST_RECEIPT_ISSUER,
             authority_client=LocalAuthorityAdapter(),
             gate_profile=GateProfile.PRODUCTION,
+            phi_c=0.75,
+            declared_effect="run_tests",
         )
         approved_increases = 0
         for _ in range(15):
@@ -1109,6 +1113,8 @@ class ProductionDefaultContractTests(unittest.TestCase):
             authority_client=LocalAuthorityAdapter(
                 initial_weights=LifelongProjector(seed=11)._encoder_weights(),
             ),
+            phi_c=0.75,
+            declared_effect="run_tests",
         )
         self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
         res_ok = projector.propose_and_apply(
@@ -1126,6 +1132,8 @@ class ProductionDefaultContractTests(unittest.TestCase):
             authority_client=LocalAuthorityAdapter(
                 initial_weights=MetaController()._state_vector(),
             ),
+            phi_c=0.75,
+            declared_effect="run_tests",
         )
         self.assertEqual(controller.gate.profile, GateProfile.PRODUCTION)
         out_ok = controller.reflect(prediction_error=0.35, action_regret=1.0)

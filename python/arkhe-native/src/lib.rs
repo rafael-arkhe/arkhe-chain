@@ -1307,11 +1307,13 @@ impl PyMetacognitiveGate {
             alignment_metrics: None,
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c,
+            declared_effect,
         };
-        let inner = match declared_effect {
+        let inner = match proposal.declared_effect.as_deref() {
             Some(effect) => self
                 .inner
-                .evaluate_proposal_constitutional(&proposal, phi_c, &effect),
+                .evaluate_proposal_constitutional(&proposal, phi_c, effect),
             None => self.inner.evaluate_proposal(&proposal),
         };
         Ok(PyGateDecision { inner })

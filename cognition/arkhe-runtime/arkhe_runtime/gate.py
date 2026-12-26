@@ -2348,7 +2348,7 @@ class MetacognitiveGate:
                 if const_rejection is not None:
                     return const_rejection
 
-            # Delega validação canônica MG-1..MG-7 e commit de linhagem ao núcleo Rust (PyO3).
+            # Delega validação canônica MG-1..MG-7, Φ_C Gap-1, Camada 0 e commit de linhagem ao núcleo Rust (PyO3).
             if (
                 self._policy.constitutional_enforcement_mode
                 is ConstitutionalEnforcementMode.STRICT
@@ -2379,6 +2379,8 @@ class MetacognitiveGate:
                     model_hash_before=proposal.model_hash_before,
                     target_scope=proposal.target_scope,
                     verified_forgetting_estimate=ctx.verified_forgetting_estimate,
+                    phi_c=resolved_phi_c,
+                    declared_effect=resolved_declared_effect,
                 )
             if not rust_decision.approved:
                 return self._finalize(
