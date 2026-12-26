@@ -337,6 +337,108 @@ def test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spo
     assert followup_res.translated_symbol == "011"
 
 
+def test_e4_heterogeneous_signal_bridge_with_real_action_gate_client_zero_based_steps() -> None:
+    """Consumidor E4: HeterogeneousSignalBridge com ActionGateClient real (enforce_trajectory_safety=True) emite step_index 0-based contíguo."""
+    from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
+
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(executor=sim.execute)
+    assert client.enforce_trajectory_safety is True
+
+    bridge = HeterogeneousSignalBridge(action_gate=client)
+
+    sender_profile = HeterogeneousAgentProfile(
+        agent_id="sensor-real-gate-01",
+        role="narrow_sensor",
+        supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER"),
+        observation_schema=("load", "signal"),
+        signal_budget=EmergentSignalBudget(max_symbols=4, max_bits=2, max_drift_bps=2_500),
+        max_payload_bytes=256,
+    )
+    receiver_profile = HeterogeneousAgentProfile(
+        agent_id="worker-real-gate-02",
+        role="wide_worker",
+        supported_actions=("OFFER_CAPACITY", "ISOLATE_PEER", "NEGOTIATE_TASK"),
+        observation_schema=("load", "signal", "backlog"),
+        signal_budget=EmergentSignalBudget(max_symbols=8, max_bits=3, max_drift_bps=2_500),
+        max_payload_bytes=384,
+    )
+    sender_cb = _make_codebook(offer_symbol="01", isolate_symbol="10", max_symbols=4, max_bits=2)
+    receiver_cb = _make_codebook(
+        offer_symbol="110", isolate_symbol="011", max_symbols=8, max_bits=3
+    )
+
+    env0 = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-real-gate-000",
+        sender_profile=sender_profile,
+        receiver_id=receiver_profile.agent_id,
+        symbol="01",
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        payload={"load": 0.65, "requested_units": 1},
+        round_index=0,
+    )
+    res0 = bridge.translate_and_validate(
+        env0,
+        sender_profile=sender_profile,
+        receiver_profile=receiver_profile,
+        sender_codebook=sender_cb,
+        receiver_codebook=receiver_cb,
+    )
+    assert res0.accepted is True
+    assert res0.gate_approved is True
+    assert res0.terminal_state == "E_EXEC"
+    assert res0.receipt_hash is not None
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["step_index"] == 0
+
+    # Envelope adulterado rejeitado antes do gate não deve abrir lacuna na sequência 0-based.
+    spoofed_env = AsymmetricSignalEnvelope(
+        envelope_id="env-real-gate-spoof",
+        sender_id=sender_profile.agent_id,
+        receiver_id=receiver_profile.agent_id,
+        symbol="01",
+        declared_intent="OFFER_CAPACITY",
+        sender_schema_version=sender_profile.schema_version,
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        sender_auth_digest="0" * 64,
+        payload={"load": 0.99},
+        round_index=1,
+    )
+    spoof_res = bridge.translate_and_validate(
+        spoofed_env,
+        sender_profile=sender_profile,
+        receiver_profile=receiver_profile,
+        sender_codebook=sender_cb,
+        receiver_codebook=receiver_cb,
+    )
+    assert spoof_res.accepted is False
+    assert spoof_res.rejection_reason == "spoofed_sender"
+
+    env1 = AsymmetricSignalEnvelope.create_signed(
+        envelope_id="env-real-gate-001",
+        sender_profile=sender_profile,
+        receiver_id=receiver_profile.agent_id,
+        symbol="10",
+        sender_codebook_hash=sender_cb.canonical_hash(),
+        payload={"load": 0.88},
+        round_index=1,
+    )
+    res1 = bridge.translate_and_validate(
+        env1,
+        sender_profile=sender_profile,
+        receiver_profile=receiver_profile,
+        sender_codebook=sender_cb,
+        receiver_codebook=receiver_cb,
+    )
+    assert res1.accepted is True
+    assert res1.gate_approved is True
+    assert res1.terminal_state == "E_EXEC"
+    assert res1.receipt_hash is not None
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["step_index"] == 1
+    assert len(sim.logs) == 2
+
+
 def test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine(tmp_path: Path) -> None:
     """E3: benchmark determinístico N in {32, 64, 100} (multi-seed) respeita fleet_quarantine.py."""
     run1_dir = tmp_path / "run1"
