@@ -1,8 +1,8 @@
 //! Provedores de prova de carimbo de tempo (RFC 3161 CMS TSA).
 
 use crate::witness::{
-    build_hardened_http_client, read_http_body_bounded, validate_egress_endpoint,
-    MAX_WITNESS_RESPONSE_BYTES,
+    build_hardened_http_client, is_loopback_endpoint, read_http_body_bounded,
+    validate_egress_endpoint, MAX_WITNESS_RESPONSE_BYTES,
 };
 use crate::GatewayError;
 use arkhe_verify_core::anchor_attestation::AnchorTimestampProof;
@@ -53,8 +53,11 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
             .map_err(GatewayError::TimestampProof)?;
         let req_der =
             build_timestamp_req_der(message_imprint, None).map_err(GatewayError::TimestampProof)?;
-        let client = build_hardened_http_client(Duration::from_millis(self.timeout_ms.max(500)))
-            .map_err(GatewayError::TimestampProof)?;
+        let client = build_hardened_http_client(
+            Duration::from_millis(self.timeout_ms.max(500)),
+            is_loopback_endpoint(&endpoint),
+        )
+        .map_err(GatewayError::TimestampProof)?;
         let req = client
             .post(&endpoint)
             .header("content-type", "application/timestamp-query")
@@ -96,9 +99,10 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
         let Ok(endpoint) = validate_egress_endpoint(&self.endpoint, "endpoint TSA") else {
             return false;
         };
-        let Ok(client) =
-            build_hardened_http_client(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
-        else {
+        let Ok(client) = build_hardened_http_client(
+            Duration::from_millis(self.timeout_ms.clamp(250, 1500)),
+            is_loopback_endpoint(&endpoint),
+        ) else {
             return false;
         };
         match client.head(&endpoint).send().await {

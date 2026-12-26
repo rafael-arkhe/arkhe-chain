@@ -63,15 +63,31 @@ impl EndpointPolicy {
         if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
             return false;
         }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+        if host_lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&host_lower) {
+            return false;
+        }
+        if !self.allow_cleartext_loopback
+            && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+        {
+            return false;
+        }
+        let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+        let parsed_ip = ip_candidate.parse::<std::net::IpAddr>().ok();
+        if let Some(ip) = parsed_ip {
+            if arkhe_core::egress::validate_outbound_ip(ip, self.allow_cleartext_loopback).is_err()
+            {
+                return false;
+            }
+        }
         let secure = if websocket { "wss" } else { "https" };
         let clear = if websocket { "ws" } else { "http" };
-        url.host_str().is_some()
-            && (url.scheme() == secure
-                || (self.allow_cleartext_loopback
-                    && url.scheme() == clear
-                    && url
-                        .host_str()
-                        .and_then(|s| s.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
-                        .is_some_and(|ip| ip.is_loopback())))
+        url.scheme() == secure
+            || (self.allow_cleartext_loopback
+                && url.scheme() == clear
+                && parsed_ip.is_some_and(arkhe_core::egress::is_loopback_ip))
     }
 }

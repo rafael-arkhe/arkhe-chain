@@ -3,6 +3,7 @@ use crate::{
     verify::{DualVerifier, ExpectedDigests, VerifiedBlob},
     EndpointPolicy, Error, Limits,
 };
+use arkhe_core::egress::SafeEgressResolver;
 use futures_util::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,9 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::io::StreamReader;
 use url::Url;
+
+const DEFAULT_BLOSSOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_BLOSSOM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 struct OriginHealth {
@@ -100,6 +104,11 @@ impl BlossomTransport {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafeEgressResolver::new(
+                policy.allow_cleartext_loopback,
+            )))
+            .connect_timeout(DEFAULT_BLOSSOM_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_BLOSSOM_REQUEST_TIMEOUT)
             .build()?;
         let mut health_map = HashMap::with_capacity(origins.len());
         for origin in &origins {

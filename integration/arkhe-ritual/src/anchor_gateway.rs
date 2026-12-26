@@ -2,12 +2,16 @@
 //! RFC 3161 CMS e coassinaturas Ed25519 de testemunhas.
 
 use crate::{require, Error, Result};
+use arkhe_core::egress::{
+    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver,
+};
 use arkhe_verify_core::anchor_attestation::{
     AnchorTimestampProof, AnchorWitnessSignature as AttestationWitness,
 };
 use arkhe_wormgraph::anchor::{TimestampProof, WitnessCosignature};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Timeout padrão de conexão TCP/TLS ao `arkhe-anchor-gateway`.
@@ -60,46 +64,19 @@ pub struct HttpRitualAnchorGateway {
     client: reqwest::Client,
 }
 
-fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+fn is_loopback_host(host: &str) -> bool {
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            let is_v4_embedded = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && (segs[5] == 0xffff || segs[5] == 0);
-            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-        Err(_) => false,
-    }
+    bare.parse::<std::net::IpAddr>().is_ok_and(is_loopback_ip)
 }
 
-fn validate_gateway_url(raw: &str) -> Result<String> {
+fn validate_gateway_url(raw: &str) -> Result<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidEndpointUrl("gateway url empty".into()));
@@ -120,17 +97,25 @@ fn validate_gateway_url(raw: &str) -> Result<String> {
     let host = parsed
         .host_str()
         .ok_or_else(|| Error::InvalidEndpointUrl("gateway url missing host".into()))?;
-    if is_forbidden_link_local_or_metadata_ip(host) {
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
         return Err(Error::InvalidEndpointUrl(
-            "gateway url targets forbidden link-local or metadata address".into(),
+            "gateway url targets forbidden metadata host".into(),
         ));
     }
-    if scheme == "http" && !is_loopback_host(host) {
+    let bare = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        validate_outbound_ip(ip, true).map_err(|e| {
+            Error::InvalidEndpointUrl(format!("gateway url targets forbidden address: {e}"))
+        })?;
+    }
+    let allow_loopback = is_loopback_host(host);
+    if scheme == "http" && !allow_loopback {
         return Err(Error::InvalidEndpointUrl(
             "gateway url must use https or loopback".into(),
         ));
     }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    Ok((trimmed.trim_end_matches('/').to_string(), allow_loopback))
 }
 
 async fn read_gateway_body_bounded(
@@ -158,7 +143,7 @@ async fn read_gateway_body_bounded(
 
 impl HttpRitualAnchorGateway {
     pub fn new(base_url: impl Into<String>, bearer_token: impl Into<String>) -> Result<Self> {
-        let base_url = validate_gateway_url(&base_url.into())?;
+        let (base_url, allow_loopback) = validate_gateway_url(&base_url.into())?;
         let bearer_token = bearer_token.into();
         require(
             !bearer_token.trim().is_empty(),
@@ -166,6 +151,7 @@ impl HttpRitualAnchorGateway {
         )?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)))
             .connect_timeout(DEFAULT_GATEWAY_CONNECT_TIMEOUT)
             .timeout(DEFAULT_GATEWAY_TIMEOUT)
             .build()
