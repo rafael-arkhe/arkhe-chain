@@ -7082,6 +7082,8 @@ class OperationalGovernanceController:
         """
         requires_probing = (
             self._root_policy.require_inner_probing
+            or self._require_inner_probing
+            or request.envelope.require_inner_probing
             or request.inner_probe_snapshot is not None
             or request.inner_probing_policy is not None
         )
@@ -7091,8 +7093,8 @@ class OperationalGovernanceController:
         snapshot = request.inner_probe_snapshot
         if snapshot is None:
             raise InnerProbingViolationError(
-                "INT-G1: RootPolicy.require_inner_probing=True exige InnerProbeSnapshot válido "
-                "antes de autorizar execução.",
+                "INT-G1: require_inner_probing=True (RootPolicy, controlador ou OperationalEnvelope) "
+                "exige InnerProbeSnapshot válido antes de autorizar execução.",
                 reason="missing_inner_probe_snapshot",
                 invariant="INV-ARKHE-02",
             )
@@ -7997,9 +7999,10 @@ class OperationalGovernanceController:
                 )
 
         effective_require_inner_probing = (
-            self._require_inner_probing or ctx.envelope.require_inner_probing
-            if require_inner_probing is None
-            else bool(require_inner_probing)
+            self._root_policy.require_inner_probing
+            or self._require_inner_probing
+            or ctx.envelope.require_inner_probing
+            or bool(require_inner_probing)
         )
         expected_probe_digest = ctx.inner_probe_digest
         require_probe_digest = (
@@ -8104,11 +8107,28 @@ class OperationalGovernanceController:
             expected_probe_digest = post_verdict.inner_probe_digest
 
         try:
-            resolved_expected_probe_digest = (
-                expected_inner_probe_digest
-                if expected_inner_probe_digest is not None
-                else expected_probe_digest
-            )
+            resolved_expected_probe_digest: str | None = expected_probe_digest
+            if expected_inner_probe_digest is not None:
+                normalized_caller_probe_digest = _require_lower_hex(
+                    expected_inner_probe_digest,
+                    64,
+                    "expected_inner_probe_digest",
+                    error_cls=UnverifiedEffectConfirmationError,
+                    invariant="INV-ARKHE-02",
+                )
+                if resolved_expected_probe_digest is not None:
+                    if not hmac.compare_digest(
+                        normalized_caller_probe_digest,
+                        resolved_expected_probe_digest,
+                    ):
+                        raise UnverifiedEffectConfirmationError(
+                            "INT-G1: expected_inner_probe_digest diverge do inner_probe_digest "
+                            "aprovado no ActionGate e não pode sobrescrevê-lo.",
+                            reason="receipt_inner_probe_digest_mismatch",
+                            invariant="INV-ARKHE-02",
+                        )
+                else:
+                    resolved_expected_probe_digest = normalized_caller_probe_digest
             if inner_probe_evidence is not None:
                 probe_decision = self._inner_probing_gate.evaluate(
                     inner_probe_evidence,
@@ -8116,13 +8136,34 @@ class OperationalGovernanceController:
                     expected_digest=resolved_expected_probe_digest,
                 )
                 if not probe_decision.approved or probe_decision.inner_probe_digest is None:
+                    if (
+                        expected_probe_digest is not None
+                        and probe_decision.reason == "inner_probe_digest_mismatch"
+                    ):
+                        raise UnverifiedEffectConfirmationError(
+                            "INT-G1: inner_probe_digest da evidência interna diverge do "
+                            "inner_probe_digest aprovado no ActionGate.",
+                            reason="receipt_inner_probe_digest_mismatch",
+                            invariant="INV-ARKHE-02",
+                        )
                     raise UnverifiedEffectConfirmationError(
                         f"Gate INT-G1 rejeitou evidência interna ({probe_decision.status.value}: "
                         f"{probe_decision.reason}).",
                         reason=probe_decision.reason,
                         invariant=INT_G1_GATE_ID,
                     )
-                resolved_expected_probe_digest = probe_decision.inner_probe_digest
+                if expected_probe_digest is not None and not hmac.compare_digest(
+                    probe_decision.inner_probe_digest,
+                    expected_probe_digest,
+                ):
+                    raise UnverifiedEffectConfirmationError(
+                        "INT-G1: inner_probe_digest da evidência interna diverge do "
+                        "inner_probe_digest aprovado no ActionGate.",
+                        reason="receipt_inner_probe_digest_mismatch",
+                        invariant="INV-ARKHE-02",
+                    )
+                if resolved_expected_probe_digest is None:
+                    resolved_expected_probe_digest = probe_decision.inner_probe_digest
 
             receipt_digest = verify_external_effect_receipt(
                 receipt,  # type: ignore[arg-type]

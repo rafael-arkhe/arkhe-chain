@@ -881,7 +881,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     # 1) Recibo externo sem inner_probe_digest sob require_inner_probing=True -> falha fail-closed.
     op_missing = "11" * 32
     controller_missing, envelope_missing, verifier_priv, prepare_id = (
-        _setup_controller_and_execution(operation_id=op_missing, require_inner_probing=True)
+        _setup_controller_and_execution(operation_id=op_missing, require_inner_probing=False)
     )
     receipt_without_probe = sign_external_effect_receipt(
         receipt_id="rcpt-missing-probe",
@@ -900,6 +900,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
         controller_missing.confirm_external_effect(
             op_missing,
             receipt_without_probe,
+            require_inner_probing=True,
             now=NOW + 4,
         )
     assert missing_exc.value.reason == "missing_inner_probe_digest"
@@ -910,7 +911,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     # 2) Recibo adulterado pós-assinatura (inner_probe_digest modificado) -> falha + REVOKED.
     op_tampered_sig = "22" * 32
     controller_sig, envelope_sig, verifier_priv_sig, prepare_id_sig = (
-        _setup_controller_and_execution(operation_id=op_tampered_sig, require_inner_probing=True)
+        _setup_controller_and_execution(operation_id=op_tampered_sig, require_inner_probing=False)
     )
     evidence_sig = _make_valid_probe_evidence(op_tampered_sig)
     valid_digest_sig = compute_inner_probe_digest(evidence_sig)
@@ -936,6 +937,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
         controller_sig.confirm_external_effect(
             op_tampered_sig,
             tampered_receipt_sig,
+            require_inner_probing=True,
             now=NOW + 4,
         )
     assert sig_exc.value.reason == "invalid_external_receipt_signature"
@@ -945,7 +947,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     # 3) Recibo assinado com digest divergente da evidência interna verificada -> falha + REVOKED.
     op_mismatch = "33" * 32
     controller_mismatch, envelope_mismatch, verifier_priv_m, prepare_id_m = (
-        _setup_controller_and_execution(operation_id=op_mismatch, require_inner_probing=True)
+        _setup_controller_and_execution(operation_id=op_mismatch, require_inner_probing=False)
     )
     evidence_mismatch = _make_valid_probe_evidence(op_mismatch)
     forged_receipt = sign_external_effect_receipt(
@@ -966,6 +968,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
         controller_mismatch.confirm_external_effect(
             op_mismatch,
             forged_receipt,
+            require_inner_probing=True,
             inner_probe_evidence=evidence_mismatch,
             now=NOW + 4,
         )
@@ -977,7 +980,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     # 4) Caminho feliz: evidência interna válida + recibo assinado com o mesmo inner_probe_digest.
     op_valid = "44" * 32
     controller_valid, envelope_valid, verifier_priv_v, prepare_id_v = (
-        _setup_controller_and_execution(operation_id=op_valid, require_inner_probing=True)
+        _setup_controller_and_execution(operation_id=op_valid, require_inner_probing=False)
     )
     evidence_valid = _make_valid_probe_evidence(op_valid)
     valid_digest = compute_inner_probe_digest(evidence_valid)
@@ -998,6 +1001,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     commit_record = controller_valid.confirm_external_effect(
         op_valid,
         valid_receipt,
+        require_inner_probing=True,
         inner_probe_evidence=evidence_valid,
         now=NOW + 4,
     )
@@ -1183,3 +1187,192 @@ def test_effect_ledger_rust_python_wire_parity_with_inner_probe_digest() -> None
         rec_legacy.canonical_digest_sha256()
         == "e89857535944eb802cb840eb0c9ce2b8e325d5626b9649f9fd5a1510f3cc53da"
     )
+
+
+def test_prepare_action_rejects_missing_inner_probe_when_controller_or_envelope_requires_probing() -> (
+    None
+):
+    """Bypass 1 (fail-closed): prepare_action rejeita ausência de snapshot sob controller ou envelope."""
+    # 1) Controlador com require_inner_probing=True (mesmo com RootPolicy=False e envelope=False)
+    fx_ctrl = _make_fixture(require_inner_probing=False)
+    controller_strict = OperationalGovernanceController(
+        root_policy=fx_ctrl["root_policy"],
+        key_registry=fx_ctrl["registry"],
+        active_manifests={fx_ctrl["manifest"].experiment_id: fx_ctrl["manifest"]},
+        require_inner_probing=True,
+    )
+    req_ctrl = _make_request(fx_ctrl, op_char="c", idem_key="idem-bypass1-ctrl")
+    with pytest.raises(InnerProbingViolationError) as ctrl_exc:
+        controller_strict.prepare_action(req_ctrl, now=NOW)
+    assert ctrl_exc.value.reason == "missing_inner_probe_snapshot"
+    assert ctrl_exc.value.invariant == "INV-ARKHE-02"
+
+    # 2) OperationalEnvelope com require_inner_probing=True (mesmo com RootPolicy=False e controller=False)
+    fx_env = _make_fixture(require_inner_probing=False)
+    envelope_strict = dataclasses.replace(fx_env["envelope"], require_inner_probing=True)
+    fx_env["envelope"] = envelope_strict
+    req_env = _make_request(fx_env, op_char="d", idem_key="idem-bypass1-env")
+    with pytest.raises(InnerProbingViolationError) as env_exc:
+        fx_env["controller"].prepare_action(req_env, now=NOW)
+    assert env_exc.value.reason == "missing_inner_probe_snapshot"
+    assert env_exc.value.invariant == "INV-ARKHE-02"
+
+
+def test_confirm_external_effect_forbids_relaxing_require_inner_probing_false() -> None:
+    """Bypass 2 (fail-closed): require_inner_probing=False em confirm_external_effect nunca relaxa política."""
+    for idx, mode in enumerate(("root_policy", "controller", "envelope")):
+        fx = _make_fixture(require_inner_probing=(mode == "root_policy"))
+        if mode == "envelope":
+            fx["envelope"] = dataclasses.replace(fx["envelope"], require_inner_probing=True)
+        controller = (
+            OperationalGovernanceController(
+                root_policy=fx["root_policy"],
+                key_registry=fx["registry"],
+                active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+                require_inner_probing=True,
+            )
+            if mode == "controller"
+            else fx["controller"]
+        )
+        op_char = f"{idx + 1}"
+        op_id = _hex64(op_char)
+        snap = _make_snapshot(
+            operation_id=op_id,
+            model_digest=fx["manifest"].model.model_digest,
+        )
+        decision = controller.prepare_action(
+            _make_request(
+                fx,
+                op_char=op_char,
+                idem_key=f"idem-bypass2-{mode}",
+                inner_probe_snapshot=snap,
+            ),
+            now=NOW,
+        )
+        controller.begin_execute(op_id, now=NOW)
+        receipt_no_digest = sign_external_effect_receipt(
+            receipt_id=f"rcpt-bypass2-{mode}",
+            operation_id=decision.operation_id,
+            prepare_id=decision.prepare_id,
+            idempotency_key=decision.idempotency_key,
+            envelope_digest=decision.envelope_digest,
+            result_digest=_hex64("7"),
+            verifier_id="independent-effect-verifier",
+            verified_at=NOW + 1,
+            evidence_source="cryptographic_receipt",
+            outcome_status=ExternalReceiptOutcome.CONFIRMED,
+            verifier_private_key_hex=fx["verifier_priv"],
+            inner_probe_digest=None,
+        )
+        with pytest.raises(UnverifiedEffectConfirmationError) as relax_exc:
+            controller.confirm_external_effect(
+                op_id,
+                receipt_no_digest,
+                require_inner_probing=False,
+                now=NOW + 1,
+            )
+        assert relax_exc.value.reason == "missing_inner_probe_digest"
+        assert controller.operation_state(op_id) == EffectLedgerState.RECONCILIATION_REQUIRED
+        assert controller.authority_status == AuthorityStatus.HOLD
+
+
+def test_confirm_external_effect_forbids_overwriting_approved_inner_probe_digest() -> None:
+    """Bypass 3 (fail-closed): expected_inner_probe_digest e inner_probe_evidence nunca sobrescrevem ctx.inner_probe_digest."""
+    # 1) Tentativa de sobrescrita via expected_inner_probe_digest divergente + recibo assinado para o digest forjado
+    fx = _make_fixture(require_inner_probing=True)
+    op_id = _hex64("e")
+    approved_snap = _make_snapshot(
+        operation_id=op_id,
+        model_digest=fx["manifest"].model.model_digest,
+    )
+    decision = fx["controller"].prepare_action(
+        _make_request(
+            fx,
+            op_char="e",
+            idem_key="idem-bypass3-expected-override",
+            inner_probe_snapshot=approved_snap,
+        ),
+        now=NOW,
+    )
+    assert decision.inner_probe_digest == approved_snap.inner_probe_digest()
+    fx["controller"].begin_execute(op_id, now=NOW)
+
+    forged_digest = _hex64("f")
+    assert forged_digest != decision.inner_probe_digest
+    forged_receipt = sign_external_effect_receipt(
+        receipt_id="rcpt-bypass3-forged",
+        operation_id=decision.operation_id,
+        prepare_id=decision.prepare_id,
+        idempotency_key=decision.idempotency_key,
+        envelope_digest=decision.envelope_digest,
+        result_digest=_hex64("7"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 1,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fx["verifier_priv"],
+        inner_probe_digest=forged_digest,
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError) as override_exc:
+        fx["controller"].confirm_external_effect(
+            op_id,
+            forged_receipt,
+            expected_inner_probe_digest=forged_digest,
+            now=NOW + 1,
+        )
+    assert override_exc.value.reason == "receipt_inner_probe_digest_mismatch"
+    assert fx["controller"].operation_state(op_id) == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert fx["controller"].authority_status == AuthorityStatus.REVOKED
+
+    # 2) Tentativa de sobrescrita via inner_probe_evidence cujo digest diverge do snapshot aprovado no ActionGate
+    fx_ev = _make_fixture(require_inner_probing=True)
+    op_ev = _hex64("f")
+    approved_snap_ev = _make_snapshot(
+        operation_id=op_ev,
+        model_digest=fx_ev["manifest"].model.model_digest,
+    )
+    dec_ev = fx_ev["controller"].prepare_action(
+        _make_request(
+            fx_ev,
+            op_char="f",
+            idem_key="idem-bypass3-evidence-override",
+            inner_probe_snapshot=approved_snap_ev,
+        ),
+        now=NOW,
+    )
+    fx_ev["controller"].begin_execute(op_ev, now=NOW)
+
+    divergent_evidence = InnerProbeEvidence(
+        probe_id="probe-divergent-evidence",
+        operation_id=op_ev,
+        model_digest=fx_ev["manifest"].model.model_digest,
+        mean_activation_rms=1.0,
+        readings=(GateInnerProbeReading("blocks.0.attn", 1.0, 0.01),),
+        observed_at=NOW + 1,
+    )
+    evidence_digest = compute_inner_probe_digest(divergent_evidence)
+    assert evidence_digest != dec_ev.inner_probe_digest
+    receipt_ev = sign_external_effect_receipt(
+        receipt_id="rcpt-bypass3-evidence",
+        operation_id=dec_ev.operation_id,
+        prepare_id=dec_ev.prepare_id,
+        idempotency_key=dec_ev.idempotency_key,
+        envelope_digest=dec_ev.envelope_digest,
+        result_digest=_hex64("7"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 1,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fx_ev["verifier_priv"],
+        inner_probe_digest=evidence_digest,
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError) as ev_exc:
+        fx_ev["controller"].confirm_external_effect(
+            op_ev,
+            receipt_ev,
+            inner_probe_evidence=divergent_evidence,
+            now=NOW + 1,
+        )
+    assert ev_exc.value.reason == "receipt_inner_probe_digest_mismatch"
+    assert fx_ev["controller"].operation_state(op_ev) == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert fx_ev["controller"].authority_status == AuthorityStatus.REVOKED
