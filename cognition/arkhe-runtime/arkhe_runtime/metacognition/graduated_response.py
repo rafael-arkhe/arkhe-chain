@@ -33,6 +33,12 @@ from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
 
+AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE = "authority_token_stage_insufficient"
+AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
+AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = (
+    "authority_token_cascade_sla_digest_missing"
+)
+
 
 def _is_hex_len(value: Any, length: int) -> bool:
     if not isinstance(value, str) or len(value) != length:
@@ -514,7 +520,9 @@ class AuthorityToken:
       `AgiToAsiTransitionGate`, da evidência `AACA` (Seam S4/S5) e da fronteira
       constitucional Camada 0 / Gap-1 (`INV-ARKHE-02`, `INV-ARKHE-17`):
       `transition_preconditions_digest`, `go_no_go_snapshot_digest`,
-      `aaca_receipt_ref_digest`, `constitution_sha256` e `phi_c_verdict` (`'Pass'`),
+      `aaca_receipt_ref_digest`, `constitution_sha256`, `phi_c_verdict` (`'Pass'`),
+      `autonomy_stage` (`ASI-0..ASI-3`), `requested_c2_level` (inteiro estrito) e
+      `cascade_revocation_sla_digest` (obrigatório para estágio `>= ASI-2`),
       verificados em modo fail-closed por `verify(require_non_shadow=True)`.
     """
 
@@ -533,6 +541,9 @@ class AuthorityToken:
     aaca_receipt_ref_digest: str | None = None
     constitution_sha256: str | None = None
     phi_c_verdict: str | None = None
+    autonomy_stage: str | None = None
+    requested_c2_level: int | None = None
+    cascade_revocation_sla_digest: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -780,6 +791,9 @@ class AuthorityToken:
         current_stage: GraduatedStage | None = None,
         now_unix_secs: float | None = None,
         require_non_shadow: bool = False,
+        required_min_autonomy_stage: Any | None = None,
+        required_min_c2_level: int | None = None,
+        max_c2_level: int | None = None,
     ) -> None:
         if not isinstance(self.token_id, str) or not self.token_id.strip():
             raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")

@@ -7541,7 +7541,10 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
-        non_shadow_authority_token: bool = False,
+        non_shadow_authority_token: bool | Any = False,
+        authority_key_registry: Any | None = None,
+        authority_expected_epoch_id: int | None = None,
+        authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
         """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
         if self._authority_status != AuthorityStatus.ACTIVE:
