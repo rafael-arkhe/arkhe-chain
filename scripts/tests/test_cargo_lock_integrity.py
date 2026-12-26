@@ -6,6 +6,7 @@ import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -69,6 +70,58 @@ def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
                 f"forbidden LGPL-3.0-only crate {name} {version} "
                 "(isolate RISC Zero prover crates out of root Cargo.lock)"
             )
+    return errors
+
+
+def check_lockfile_git_repo_sha_uniqueness(lockfile_data: dict) -> list[str]:
+    """Return fail-closed errors if any git source repo uses >1 SHA or a `.git` URL suffix."""
+    errors: list[str] = []
+    repo_shas: dict[str, dict[str, set[str]]] = {}
+    reported_dot_git: set[tuple[str, str]] = set()
+
+    for pkg in lockfile_data.get("package", []):
+        source = pkg.get("source")
+        if not isinstance(source, str) or not source.startswith("git+"):
+            continue
+
+        pkg_name = str(pkg.get("name", "<unknown>"))
+        raw_url = source[4:]
+        parsed = urlsplit(raw_url)
+        clean_path = parsed.path.rstrip("/")
+
+        if clean_path.endswith(".git"):
+            key = (pkg_name, source)
+            if key not in reported_dot_git:
+                reported_dot_git.add(key)
+                errors.append(
+                    f"non-canonical `.git` suffix in git source for {pkg_name} ({source}); "
+                    "remove `.git`"
+                )
+            canonical_path = clean_path[:-4]
+        else:
+            canonical_path = clean_path
+
+        canonical_repo = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{canonical_path}"
+        sha = parsed.fragment.strip()
+        if not sha:
+            rev_values = parse_qs(parsed.query).get("rev", [])
+            sha = rev_values[0].strip() if rev_values else ""
+        if not sha:
+            errors.append(f"unpinned git source without commit SHA for {pkg_name} ({source})")
+            continue
+
+        repo_shas.setdefault(canonical_repo, {}).setdefault(sha, set()).add(pkg_name)
+
+    for canonical_repo, sha_map in sorted(repo_shas.items()):
+        if len(sha_map) > 1:
+            details = ", ".join(
+                f"{sha} ({', '.join(sorted(pkgs))})" for sha, pkgs in sorted(sha_map.items())
+            )
+            errors.append(
+                f"git repository {canonical_repo} is pinned to multiple SHAs "
+                f"({len(sha_map)} > 1): {details}"
+            )
+
     return errors
 
 
@@ -152,6 +205,57 @@ class CargoLockIntegrityTests(unittest.TestCase):
             [],
             "Found vulnerable Cargo.lock package entries:\n" + "\n".join(errors),
         )
+
+    def test_repository_cargo_lock_single_sha_per_git_repo_and_no_dot_git(self):
+        lockfile_data = tomllib.loads(CARGO_LOCK.read_text(encoding="utf-8"))
+        self.assertGreater(len(lockfile_data.get("package", [])), 0)
+        errors = check_lockfile_git_repo_sha_uniqueness(lockfile_data)
+        self.assertEqual(
+            errors,
+            [],
+            "Found multi-SHA git pins or non-canonical `.git` URLs in Cargo.lock:\n"
+            + "\n".join(errors),
+        )
+
+    def test_rejects_multi_sha_per_git_repo_and_dot_git_suffix(self):
+        invalid_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "arkhe-mmr"
+            version = "0.1.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe?rev=1111111111111111111111111111111111111111#1111111111111111111111111111111111111111"
+
+            [[package]]
+            name = "arkhe-pqc-core"
+            version = "0.1.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe.git?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
+            """
+        )
+        errors = check_lockfile_git_repo_sha_uniqueness(invalid_sample)
+        self.assertEqual(len(errors), 2)
+        joined = "\n".join(errors)
+        self.assertIn("`.git`", joined)
+        self.assertIn("multiple SHAs", joined)
+        self.assertIn("https://github.com/rafael-arkhe/arkhe", joined)
+
+        clean_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "arkhe-mmr"
+            version = "0.1.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe?rev=1111111111111111111111111111111111111111#1111111111111111111111111111111111111111"
+
+            [[package]]
+            name = "arkhe-pqc-core"
+            version = "0.1.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe?rev=1111111111111111111111111111111111111111#1111111111111111111111111111111111111111"
+            """
+        )
+        self.assertEqual(check_lockfile_git_repo_sha_uniqueness(clean_sample), [])
 
     def test_rejects_vulnerable_lru_and_crypto_bigint_versions(self):
         vulnerable_sample = tomllib.loads(

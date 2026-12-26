@@ -20,7 +20,7 @@
 #![cfg(feature = "sim-test-only")]
 
 use arkhe_core::{
-    work::{RequestIdentity, WorkIntent, WorkIntentType},
+    work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
 };
 #[cfg(feature = "sim-test-only")]
@@ -39,7 +39,7 @@ use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     mcu_bridge::{CanFdMcuContainmentBridge, TwoPhaseBridgeError},
     safety_client::{SignedSafetyReceipt, UnixSocketSafetyPlaneClient},
-    ContainmentGate,
+    ContainmentGate, CONSTITUTION_EFFECT_SIGNAL_PREFIX, PHI_C_SIGNAL_PREFIX,
 };
 use arkhe_mcu_audit_adapter::{verify_anchored_audit, McuContainmentAuditSink};
 use arkhe_safety_core::{
@@ -73,13 +73,28 @@ fn sample_policy() -> PolicyBinding {
     }
 }
 
+fn sample_constitutional_signals() -> Vec<ContextEntry> {
+    vec![
+        ContextEntry {
+            kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.75")),
+            hash: Digest32::blake3(b"HIL:CONST:PHIC", b"0.75"),
+        },
+        ContextEntry {
+            kind: ContextKind::Named(format!(
+                "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+            )),
+            hash: Digest32::blake3(b"HIL:CONST:EFFECT", b"prepare_release"),
+        },
+    ]
+}
+
 fn sample_intent(tag: u8) -> WorkIntent {
     WorkIntent {
         requested_by: "bipedal-locomotion-vla".into(),
         intent_type: WorkIntentType::DraftDocument,
         target: Digest32::blake3(b"hil-target", b"humanoid-33dof"),
         parameters_digest: Digest32::blake3(b"hil-params", &[tag]),
-        context: Vec::new(),
+        context: sample_constitutional_signals(),
         context_refs: Vec::new(),
         request_identity: RequestIdentity(Digest32::blake3(b"hil-req", &[tag])),
         claimed_created_at: 1_700_000_000,
@@ -460,6 +475,34 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
             entropy_e6: 500_000,
         }),
     };
+    // Asserção negativa fail-closed (INV-ARKHE-17): omitir sinais Φ_C / effect deve ser rejeitado
+    // na Fase 1 por ConstitutionalEnforcementMode::Strict.
+    let mut intent_without_signals = sample_intent(0);
+    intent_without_signals.context.clear();
+    let missing_signals_err = can_bridge
+        .dispatch_two_phase_with_metrics(
+            &intent_without_signals,
+            None,
+            &sample_policy(),
+            &agi_metrics,
+            &req,
+            &mut mcu,
+        )
+        .expect_err(
+            "intenção sem sinais constitucionais deve falhar em modo Strict (INV-ARKHE-17)",
+        );
+    match missing_signals_err {
+        TwoPhaseBridgeError::Phase1Denied(reason) => {
+            assert!(
+                reason.contains("INV-ARKHE-17"),
+                "motivo da rejeição deve referenciar INV-ARKHE-17, obtido: {reason}"
+            );
+        }
+        other => {
+            panic!("esperado TwoPhaseBridgeError::Phase1Denied com INV-ARKHE-17, obtido: {other:?}")
+        }
+    }
+
     let exec_res = can_bridge
         .dispatch_two_phase_with_metrics(
             &sample_intent(1),

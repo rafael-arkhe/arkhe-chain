@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
+import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from arkhe_runtime.eval_receipt import (
@@ -16,7 +19,15 @@ from arkhe_runtime.eval_receipt import (
 from arkhe_runtime.eval_runner import (
     IsolatedEvaluatorClient,
     IsolatedEvaluatorConfig,
+    _load_checkpoint_artifact,
+    _load_evaluator_signing_key,
+    _load_heldout_suite,
+    _strict_json_dumps,
+    _strict_json_loads,
     evaluate_checkpoints_and_sign,
+)
+from arkhe_runtime.eval_runner import (
+    main as eval_runner_main,
 )
 from arkhe_runtime.gate import (
     GateProfile,
@@ -293,6 +304,114 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         decision = gate.evaluate_proposal(new_prop)
         self.assertTrue(decision.approved)
         self.assertEqual(decision.status, "AUTHORIZED_FOR_INTEGRATION")
+
+    def test_eval_runner_rejects_non_finite_and_duplicate_json_keys_fail_closed(self) -> None:
+        # 1. Checkpoint com constante não finita (NaN) deve falhar fechado.
+        ckpt_nan_path = self.tmp_dir / "checkpoint_nan.json"
+        ckpt_nan_path.write_text('{"weights": [1.0, NaN, 0.5, 0.25]}', encoding="utf-8")
+        with self.assertRaises(EvaluationReceiptError) as ctx_ckpt_nan:
+            _load_checkpoint_artifact(ckpt_nan_path)
+        self.assertEqual(ctx_ckpt_nan.exception.reason, "invalid_checkpoint_json")
+
+        # 2. Checkpoint com chave JSON duplicada deve falhar fechado.
+        ckpt_dup_path = self.tmp_dir / "checkpoint_dup.json"
+        ckpt_dup_path.write_text(
+            '{"weights": [1.0, -2.0, 0.5, 0.25], "weights": [0.0, 0.0, 0.0, 0.0]}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(EvaluationReceiptError) as ctx_ckpt_dup:
+            _load_checkpoint_artifact(ckpt_dup_path)
+        self.assertEqual(ctx_ckpt_dup.exception.reason, "invalid_checkpoint_json")
+
+        # 3. Suíte held-out com Infinity e com chave duplicada deve falhar fechado.
+        suite_inf_path = self.tmp_dir / "heldout_inf.json"
+        suite_inf_path.write_text(
+            '{"suite_id": "heldout-inf", "probes": [{"input": [1.0, 0.0, 0.0, 0.0], "target": Infinity}]}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(EvaluationReceiptError) as ctx_suite_inf:
+            _load_heldout_suite(suite_inf_path)
+        self.assertEqual(ctx_suite_inf.exception.reason, "invalid_heldout_suite_json")
+
+        suite_dup_path = self.tmp_dir / "heldout_dup.json"
+        suite_dup_path.write_text(
+            '{"suite_id": "a", "suite_id": "b", "probes": [{"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0}]}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(EvaluationReceiptError) as ctx_suite_dup:
+            _load_heldout_suite(suite_dup_path)
+        self.assertEqual(ctx_suite_dup.exception.reason, "invalid_heldout_suite_json")
+
+        # 4. Chave do avaliador JSON com chave duplicada deve falhar fechado.
+        dup_key_path = self.tmp_dir / "evaluator_key_dup.json"
+        dup_key_path.write_text(
+            f'{{"key_id": "k1", "private_key_hex": "{self.eval_priv_hex}", '
+            f'"private_key_hex": "{self.train_priv_hex}"}}',
+            encoding="utf-8",
+        )
+        with mock.patch.dict("os.environ", {"ARKHE_EVAL_KEY_PATH": str(dup_key_path)}):
+            with self.assertRaises(EvaluationReceiptError) as ctx_key_dup:
+                _load_evaluator_signing_key()
+        self.assertEqual(ctx_key_dup.exception.reason, "invalid_evaluator_key_json")
+
+        # 5. Payload IPC com NaN no cliente deve falhar fechado antes de disparar subprocesso.
+        w_good = self.w_parent + np.array([0.05, 0.0, 0.0, 0.0], dtype=float)
+        cand_path = _write_json(
+            self.tmp_dir / "candidate_ipc.json",
+            {"weights": w_good.tolist()},
+        )
+        client = IsolatedEvaluatorClient(
+            IsolatedEvaluatorConfig(
+                evaluator_key_path=str(self.key_path),
+                heldout_probes_path=str(self.probes_path),
+            )
+        )
+        with self.assertRaises(EvaluationReceiptError) as ctx_ipc_nan:
+            client.evaluate(
+                parent_checkpoint_path=self.parent_path,
+                candidate_checkpoint_path=cand_path,
+                max_delta_norm=float("nan"),
+            )
+        self.assertEqual(ctx_ipc_nan.exception.reason, "invalid_evaluator_ipc_payload")
+
+        # 6. Resposta IPC do subprocesso com chave duplicada ou NaN deve falhar fechado.
+        fake_proc = subprocess.CompletedProcess(
+            args=["python"],
+            returncode=0,
+            stdout='{"receipt": {}, "receipt": {}}',
+            stderr="",
+        )
+        with mock.patch("arkhe_runtime.eval_runner.subprocess.run", return_value=fake_proc):
+            with self.assertRaises(EvaluationReceiptError) as ctx_ipc_resp:
+                client.evaluate(
+                    parent_checkpoint_path=self.parent_path,
+                    candidate_checkpoint_path=cand_path,
+                )
+        self.assertEqual(ctx_ipc_resp.exception.reason, "invalid_evaluator_ipc_response")
+
+        # 7. Entrada IPC em main() com NaN ou chave duplicada deve falhar fechado (exit code 1).
+        ipc_nan_stdin = (
+            f'{{"parent_checkpoint_path": "{self.parent_path}", '
+            f'"candidate_checkpoint_path": "{cand_path}", "max_delta_norm": NaN}}'
+        )
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch("sys.stdin", io.StringIO(ipc_nan_stdin)),
+            mock.patch("sys.stderr", stderr_buf),
+            mock.patch("arkhe_runtime.eval_runner._apply_resource_limits"),
+        ):
+            rc = eval_runner_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("constante JSON não finita proibida", stderr_buf.getvalue())
+
+        # 8. Contrato direto dos helpers _strict_json_loads e _strict_json_dumps.
+        with self.assertRaises(EvaluationReceiptError):
+            _strict_json_loads('{"v": -Infinity}')
+        with self.assertRaises(EvaluationReceiptError):
+            _strict_json_loads('{"a": {"k": 1, "k": 2}}')
+        with self.assertRaises(EvaluationReceiptError):
+            _strict_json_dumps({"x": float("inf")})
+        self.assertEqual(_strict_json_loads(_strict_json_dumps({"ok": True})), {"ok": True})
 
 
 if __name__ == "__main__":

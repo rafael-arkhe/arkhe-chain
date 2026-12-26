@@ -1009,7 +1009,8 @@ def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mm
     tmp_path: Path,
 ) -> None:
     """F2/M1: retração via tombstone LGPD bloqueia premissa obsoleta em `M2` (`INT-03`)
-    e preserva integralmente a imutabilidade append-only das folhas e provas do MMR.
+    e preserva integralmente a imutabilidade append-only das folhas e provas do MMR
+    sem depender de `orchestrator` / `numpy` (TCB mínimo `SS-I19`).
     """
     from arkhe_runtime.autonomous_state_management import (
         BeliefKind,
@@ -1017,7 +1018,6 @@ def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mm
         BeliefStateError,
         InMemoryBeliefStateStore,
     )
-    from arkhe_runtime.orchestrator import AgenticCognitiveCycle, SimulatedBody
 
     storage_dir = tmp_path / "belief_tombstone_mmr"
     replay_secret = b"arkhe-f2-m1-belief-tombstone-32b"
@@ -1065,29 +1065,13 @@ def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mm
         )
     )
 
-    # Antes da retração, ambas as premissas são admissíveis em M2.
-    cycle = AgenticCognitiveCycle(
-        identity="f2-m1-tombstone-node",
-        encoder_seed=77,
-        body=SimulatedBody(),
-        belief_state_store=store,
-    )
-    telemetry = {
-        "cpu_usage": 30.0,
-        "memory_usage": 40.0,
-        "network_latency": 20.0,
-        "active_connections": 110,
-    }
-    decision_before = cycle.decide(
-        telemetry=telemetry,
-        required_verified_beliefs=("fact-consentimento-ativo", "fact-estavel"),
-    )
-    assert (
-        decision_before["belief_state_snapshot"].is_admissible_fact_premise(
-            "fact-consentimento-ativo"
-        )
-        is True
-    )
+    # Antes da retração, ambas as premissas são admissíveis em M2 (INT-03).
+    snap_before = store.snapshot()
+    snap_before.verify_canonical_integrity()
+    assert snap_before.mmr_root == mmr_root_before
+    assert snap_before.is_admissible_fact_premise("fact-consentimento-ativo") is True
+    assert snap_before.is_admissible_fact_premise("fact-estavel") is True
+    snap_before.validate_verified_fact_premises(("fact-consentimento-ativo", "fact-estavel"))
 
     # Aplica tombstone LGPD append-only no WormGraph e vincula ao BeliefStateStore.
     tombstone = wg.apply_lgpd_tombstone(
@@ -1125,17 +1109,10 @@ def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mm
     assert [r.belief_id for r in snap_after.verified_facts()] == ["fact-estavel"]
 
     with pytest.raises(BeliefStateError, match="retratada"):
-        cycle.decide(
-            telemetry=telemetry,
-            required_verified_beliefs=("fact-consentimento-ativo",),
-        )
+        snap_after.validate_verified_fact_premises(("fact-consentimento-ativo",))
 
-    # Premissa não retratada continua operando normalmente em M2.
-    decision_after = cycle.decide(
-        telemetry=telemetry,
-        required_verified_beliefs=("fact-estavel",),
-    )
-    assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest
+    # Premissa não retratada continua admissível em M2.
+    snap_after.validate_verified_fact_premises(("fact-estavel",))
 
 
 def test_deserialize_self_reference_rejects_unknown_keys() -> None:

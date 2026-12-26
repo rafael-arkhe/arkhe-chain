@@ -1,4 +1,4 @@
-use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
+use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient, MAX_CUSTODY_RESPONSE_BYTES};
 use arkhe_ask::events::{
     ProofJournal, SagaCompensationCandidate, SagaCompensationCycleOutcome, SagaCompensationStore,
     SagaState, SAGA_COMPENSATION_RETRIES_METRIC,
@@ -478,6 +478,144 @@ async fn ask_fails_closed_503_when_custody_service_is_unreachable() {
         .await
         .unwrap();
     assert_eq!(ask_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn custody_client_rejects_oversized_response_body_fail_closed() {
+    let valid_commit_json = serde_json::to_string(&CustodyCommitResponse {
+        receipt_id: "rcpt-oversized-test".into(),
+        commitment_digest_hex: "ab".repeat(32),
+        created_at_unix: 1_770_000_000,
+        tsa_sealed: true,
+        rekor_log_index: None,
+        bitcoin_txid: None,
+        bitcoin_confirmations: None,
+    })
+    .unwrap();
+    let padding_len = MAX_CUSTODY_RESPONSE_BYTES + 1;
+    let oversized_json = format!("{}{valid_commit_json}", " ".repeat(padding_len));
+
+    // Cenário 1: resposta com Content-Length explícito acima de MAX_CUSTODY_RESPONSE_BYTES.
+    let fixed_payload = oversized_json.clone();
+    let fixed_app = axum::Router::new().route(
+        "/v1/custody/commit",
+        axum::routing::post(move || {
+            let payload = fixed_payload.clone();
+            async move {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    payload,
+                )
+            }
+        }),
+    );
+    let fixed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixed_port = fixed_listener.local_addr().unwrap().port();
+    let fixed_handle = tokio::spawn(async move {
+        let _ = axum::serve(fixed_listener, fixed_app).await;
+    });
+
+    // Cenário 2: resposta em streaming chunked (sem Content-Length) acima de MAX_CUSTODY_RESPONSE_BYTES.
+    let streamed_tail = valid_commit_json.clone();
+    let streamed_app = axum::Router::new().route(
+        "/v1/custody/commit",
+        axum::routing::post(move || {
+            let tail = streamed_tail.clone();
+            async move {
+                let chunk_size = 64 * 1024;
+                let mut chunks: Vec<Result<Vec<u8>, std::io::Error>> = Vec::new();
+                let mut remaining = MAX_CUSTODY_RESPONSE_BYTES + 1;
+                while remaining > 0 {
+                    let n = remaining.min(chunk_size);
+                    chunks.push(Ok(vec![b' '; n]));
+                    remaining -= n;
+                }
+                chunks.push(Ok(tail.into_bytes()));
+                let body = Body::from_stream(futures_util::stream::iter(chunks));
+                axum::http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap()
+            }
+        }),
+    );
+    let streamed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let streamed_port = streamed_listener.local_addr().unwrap().port();
+    let streamed_handle = tokio::spawn(async move {
+        let _ = axum::serve(streamed_listener, streamed_app).await;
+    });
+
+    let snapshot_sk = SigningKey::from_bytes(&[0x29; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let sample_retriever = build_signed_retriever(&snapshot_sk, snapshot_trust.clone());
+    let checkpoint = sample_retriever
+        .snapshot_checkpoint("tenant-alpha")
+        .expect("signed snapshot checkpoint must exist");
+    let commit_req = CustodyCommitRequest {
+        query_digest_hex: "11".repeat(32),
+        answer_digest_hex: "22".repeat(32),
+        evidence_ids: vec!["doc-art5".into()],
+        mmr_root_hex: hex::encode(checkpoint.mmr_root),
+        snapshot_checkpoint: checkpoint.clone(),
+        tenant_id: Some("tenant-alpha".into()),
+    };
+
+    for (label, port) in [
+        ("content-length", fixed_port),
+        ("chunked-stream", streamed_port),
+    ] {
+        let custody_client = HttpCustodyClient::new(
+            format!("http://127.0.0.1:{port}"),
+            "oversized-test-token",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let err = custody_client
+            .commit(&commit_req)
+            .await
+            .expect_err(&format!(
+                "HttpCustodyClient::commit deve rejeitar corpo acima de MAX_CUSTODY_RESPONSE_BYTES ({label})"
+            ));
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "erro esperado indicando excesso de tamanho ({label}), obtido: {err}"
+        );
+
+        let retriever = build_signed_retriever(&snapshot_sk, snapshot_trust.clone());
+        let ask_app = router_with_custody(
+            Box::new(retriever),
+            Box::new(EchoProvider),
+            None,
+            Arc::new(custody_client),
+            Some(snapshot_trust.clone()),
+        );
+        let ask_resp = ask_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/ask")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tenant-id", "tenant-alpha")
+                    .body(Body::from(
+                        r#"{"query":"Article 5 requires explicit retention windows?"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ask_resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "POST /v1/ask deve falhar fechado com 503 quando custódia retorna corpo acima do limite ({label})"
+        );
+    }
+
+    fixed_handle.abort();
+    streamed_handle.abort();
 }
 
 #[test]
