@@ -13,6 +13,39 @@ use arkhe_custody::bundle::{
 use async_trait::async_trait;
 use std::time::Duration;
 
+/// Limite máximo de bytes aceito para respostas JSON de sucesso do serviço `arkhe-custody`.
+pub const MAX_CUSTODY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Limite máximo de bytes lido em corpos de erro HTTP retornados pelo serviço `arkhe-custody`.
+pub const MAX_CUSTODY_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "custody response body exceeds maximum allowed size of {max_bytes} bytes (content-length: {len})"
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read custody response body: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "custody response body exceeds maximum allowed size of {max_bytes} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Client contract between `arkhe-ask` and `arkhe-custody`.
 #[async_trait]
 pub trait CustodyClient: Send + Sync {
@@ -112,11 +145,14 @@ impl CustodyClient for HttpCustodyClient {
         .map_err(|e| format!("custody commit HTTP error: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = match read_bounded_body(resp, MAX_CUSTODY_ERROR_BODY_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => format!("<error body omitted: {e}>"),
+            };
             return Err(format!("custody commit rejected ({status}): {body}"));
         }
-        resp.json::<CustodyCommitResponse>()
-            .await
+        let body = read_bounded_body(resp, MAX_CUSTODY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<CustodyCommitResponse>(&body)
             .map_err(|e| format!("invalid custody commit response JSON: {e}"))
     }
 
@@ -140,11 +176,14 @@ impl CustodyClient for HttpCustodyClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = match read_bounded_body(resp, MAX_CUSTODY_ERROR_BODY_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => format!("<error body omitted: {e}>"),
+            };
             return Err(format!("custody proof lookup failed ({status}): {body}"));
         }
-        resp.json::<MultiRailCustodyBundle>()
-            .await
+        let body = read_bounded_body(resp, MAX_CUSTODY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<MultiRailCustodyBundle>(&body)
             .map(Some)
             .map_err(|e| format!("invalid custody proof JSON: {e}"))
     }
@@ -171,11 +210,14 @@ impl CustodyClient for HttpCustodyClient {
         .map_err(|e| format!("custody compensate HTTP error: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = match read_bounded_body(resp, MAX_CUSTODY_ERROR_BODY_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => format!("<error body omitted: {e}>"),
+            };
             return Err(format!("custody compensate rejected ({status}): {body}"));
         }
-        resp.json::<CustodyCompensateResponse>()
-            .await
+        let body = read_bounded_body(resp, MAX_CUSTODY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<CustodyCompensateResponse>(&body)
             .map_err(|e| format!("invalid custody compensate response JSON: {e}"))
     }
 }

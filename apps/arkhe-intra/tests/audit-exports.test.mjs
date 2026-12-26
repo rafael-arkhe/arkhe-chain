@@ -1009,3 +1009,107 @@ test('offline_app_locks_controls_with_disabled_and_aria_busy_guards_reentrancy_a
     restoreGlobal('window', prevWindow);
   }
 });
+
+test('redactPiiText redacts CPF, CNPJ, email, and phone obfuscated with Unicode Cf, dashes, NBSP, and fullwidth digits', async () => {
+  const {
+    normalizeForPiiScan,
+    hasExplicitPii,
+    redactPiiText,
+  } = await import('../lib/lgpd-retention.mjs');
+
+  // 1. Contrato determinístico de normalizeForPiiScan (NFC, remoção de \p{Cf}, travessões, espaços Unicode e fullwidth)
+  assert.equal(normalizeForPiiScan(null), '');
+  assert.equal(normalizeForPiiScan(undefined), '');
+  assert.equal(normalizeForPiiScan(''), '');
+  assert.equal(
+    normalizeForPiiScan('joa\u0303o\u200B\u00AD.silva\uFF20empresa\uFF0Ecom\uFF0Ebr'),
+    'joão.silva@empresa.com.br',
+  );
+  assert.equal(
+    normalizeForPiiScan('\uFF11\uFF12\uFF13\uFF0E\uFF14\uFF15\uFF16\uFF0E\uFF17\uFF18\uFF19\u2013\uFF10\uFF11'),
+    '123.456.789-01',
+  );
+  assert.equal(
+    normalizeForPiiScan('\uFF08\uFF11\uFF11\uFF09\u00A0\uFF19\uFF18\uFF17\uFF16\uFF15\u2014\uFF14\uFF13\uFF12\uFF11'),
+    '(11) 98765-4321',
+  );
+
+  // 2. redactPiiText redige CPF, CNPJ, e-mail e telefone ofuscados sem vazamento parcial
+  const obfEmail = 'joao\u200B.silva\uFF20empresa\uFF0Ecom\uFF0Ebr';
+  const obfCpf = '\uFF11\uFF12\uFF13\u200B\uFF0E\uFF14\uFF15\uFF16\u00AD\uFF0E\uFF17\uFF18\uFF19\u2013\uFF10\uFF11';
+  const obfRawCpf = '\uFF15\uFF12\uFF19\uFEFF\uFF19\uFF18\uFF12\u2060\uFF12\uFF14\uFF17\u200D\uFF12\uFF15';
+  const obfCnpj = '\uFF11\uFF12\u200B\uFF0E\uFF13\uFF14\uFF15\uFF0E\uFF16\uFF17\uFF18\uFF0F\uFF10\uFF10\uFF10\uFF11\u2014\uFF19\uFF19';
+  const obfPhone = '\uFF08\uFF11\uFF11\uFF09\u00A0\uFF19\uFF18\uFF17\uFF16\uFF15\u2212\uFF14\uFF13\uFF12\uFF11';
+
+  const emailRedacted = redactPiiText(`Contato ${obfEmail} registrado.`);
+  assert.equal(emailRedacted.redacted, true);
+  assert.equal(emailRedacted.counts.email, 1);
+  assert.equal(emailRedacted.text, 'Contato [REDACTED_EMAIL] registrado.');
+
+  const combined = redactPiiText(
+    `CPF ${obfCpf}, titular ${obfRawCpf}, CNPJ ${obfCnpj}, e-mail ${obfEmail}, tel ${obfPhone}.`,
+  );
+  assert.equal(combined.redacted, true);
+  assert.equal(combined.counts.cpf, 2);
+  assert.equal(combined.counts.cnpj, 1);
+  assert.equal(combined.counts.email, 1);
+  assert.equal(combined.counts.phone, 1);
+  assert.equal(combined.counts.total, 5);
+  assert.equal(
+    combined.text,
+    'CPF [REDACTED_CPF], titular [REDACTED_CPF], CNPJ [REDACTED_CNPJ], e-mail [REDACTED_EMAIL], tel [REDACTED_PHONE].',
+  );
+  for (const leakedFragment of ['joao', 'silva', 'empresa.com', '123', '529', '98765', '0001']) {
+    assert.equal(
+      combined.text.includes(leakedFragment),
+      false,
+      `redactPiiText não pode vazar fragmento de PII ofuscado: ${leakedFragment}`,
+    );
+  }
+
+  // Texto sem PII preserva pontuação original sem mutação desnecessária
+  const cleanText = 'Relatório sintético — sem dados pessoais\u00A0(ok).';
+  const cleanResult = redactPiiText(cleanText);
+  assert.equal(cleanResult.redacted, false);
+  assert.equal(cleanResult.counts.total, 0);
+  assert.equal(cleanResult.text, cleanText);
+
+  // 3. hasExplicitPii detecta todas as categorias ofuscadas por padrão, suporta filtro explícito e falha fechado para opções inválidas
+  assert.equal(hasExplicitPii(obfCpf), true);
+  assert.equal(hasExplicitPii(obfRawCpf), true);
+  assert.equal(hasExplicitPii(obfCnpj), true);
+  assert.equal(hasExplicitPii(obfEmail), true);
+  assert.equal(hasExplicitPii(obfPhone), true);
+  assert.equal(hasExplicitPii(cleanText), false);
+  assert.equal(hasExplicitPii(null), false);
+  assert.equal(hasExplicitPii(obfCnpj, { categories: ['cpf', 'email'] }), false);
+  assert.equal(hasExplicitPii(obfPhone, { categories: ['cpf', 'email'] }), false);
+  assert.equal(hasExplicitPii(obfCpf, { categories: ['cpf', 'email'] }), true);
+  assert.equal(hasExplicitPii(obfEmail, { categories: ['cpf', 'email'] }), true);
+  assert.throws(() => hasExplicitPii(obfCpf, null), TypeError);
+  assert.throws(() => hasExplicitPii(obfCpf, { categories: [] }), TypeError);
+  assert.throws(() => hasExplicitPii(obfCpf, { categories: ['invalid'] }), TypeError);
+
+  // 4. Consumidor real: exportação CSV com redactPii=true redige PII ofuscado sem alterar tabela append-only
+  await login('owner');
+  appendEvent(obfEmail, 'edited', 'doc-obf-pii-test', {
+    note: `CPF ${obfCpf} CNPJ ${obfCnpj} tel ${obfPhone} email ${obfEmail}`,
+  });
+  const queued = await request('audit/exports', {
+    method: 'POST',
+    user: 'owner',
+    data: { format: 'csv', filters: { q: 'doc-obf-pii-test' }, redactPii: true },
+  });
+  assert.equal(queued.status, 202);
+  const ready = await waitForJob(queued.data.id);
+  assert.equal(ready.status, 'ready');
+  const dl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+  assert.equal(dl.status, 200);
+  assert.ok(dl.text.includes('[REDACTED_CPF]'));
+  assert.ok(dl.text.includes('[REDACTED_CNPJ]'));
+  assert.ok(dl.text.includes('[REDACTED_EMAIL]'));
+  assert.ok(dl.text.includes('[REDACTED_PHONE]'));
+  for (const rawObf of [obfEmail, obfCpf, obfCnpj, obfPhone]) {
+    assert.equal(dl.text.includes(rawObf), false, `exportação redigida não pode conter PII ofuscado: ${rawObf}`);
+  }
+});
