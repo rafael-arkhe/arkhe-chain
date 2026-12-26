@@ -13,6 +13,40 @@ use arkhe_custody::bundle::{
 use async_trait::async_trait;
 use std::time::Duration;
 
+/// Limite máximo de bytes aceito para respostas JSON de sucesso do serviço `arkhe-custody`.
+pub const MAX_CUSTODY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Limite máximo de bytes lido em corpos de erro HTTP retornados pelo serviço `arkhe-custody`.
+pub const MAX_CUSTODY_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+#[allow(dead_code)]
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "custody response body exceeds maximum allowed size of {max_bytes} bytes (content-length: {len})"
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read custody response body: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "custody response body exceeds maximum allowed size of {max_bytes} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Client contract between `arkhe-ask` and `arkhe-custody`.
 #[async_trait]
 pub trait CustodyClient: Send + Sync {
