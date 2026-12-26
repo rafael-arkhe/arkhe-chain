@@ -6767,7 +6767,7 @@ def _evaluate_asm_working_memory_case(
     gate_client: Any,
 ) -> tuple[bool, int, tuple[str, ...], dict[str, Any]]:
     """Executa deterministicamente um caso `domain="asm_working_memory"` via `AutonomousStateManager` canônico."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         ACTION_TYPE_STATE_TRANSITION,
         AsmDecisionKind,
         AsmStateStatus,
@@ -6820,7 +6820,11 @@ def _evaluate_asm_working_memory_case(
             telemetry={"proposal_digest": proposal.canonical_digest},
         )
         receipt_hash = getattr(gate_result, "receipt_hash", None)
-        if not getattr(gate_result, "approved", False) or not isinstance(receipt_hash, str) or not receipt_hash.strip():
+        if (
+            not getattr(gate_result, "approved", False)
+            or not isinstance(receipt_hash, str)
+            or not receipt_hash.strip()
+        ):
             raise AgiEvalProtocolError(
                 f"ActionGate rejeitou transição ASM '{op_name}' sobre '{proposal.slot_id}' (fail-closed).",
                 reason="asm_action_gate_denied",
@@ -7766,7 +7770,7 @@ def _run_asm_case_once(
     cycle: Any,
 ) -> tuple[Any, list[str], dict[str, Any]]:
     """Executa uma passagem completa de um caso ASM sobre `cycle.asm_controller` real + `AgenticCognitiveCycle.decide()`."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmStateStatus,
         AutonomousStateManager,
     )
@@ -8118,7 +8122,7 @@ def _evaluate_asm_g2_benchmark_case(
     policy_version: int = 1,
 ) -> AsmBenchmarkClaimRecord:
     """Executa um benchmark ASM-G2 sobre `cycle.asm_controller` real + `AgenticCognitiveCycle.decide()`."""
-    from arkhe_runtime.autonomous_state_manager import AsmStateStatus
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
 
     seed = int(case["seed"])
     ctrl_run1, cycle_actions_1, trace_1 = _run_asm_case_once(case, cycle=cycle_factory(seed))
