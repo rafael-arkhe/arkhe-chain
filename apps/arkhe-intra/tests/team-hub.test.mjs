@@ -985,3 +985,113 @@ test('hasActiveInvitationFilters detects active local invitation filters without
   assert.equal(serializedInvitationsTab.includes('istatus='), false);
   assert.equal(serializedInvitationsTab.includes('ipage='), false);
 });
+
+test('EquipePage invitations tab debounces search by 200ms, offers Limpar filtros, and renders filtered empty state locally', () => {
+  const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?\bhasActiveInvitationFilters\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
+    'EquipePage must import hasActiveInvitationFilters from @/lib/team-hub-view',
+  );
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?\bDEFAULT_TEAM_INVITATION_FILTERS\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
+    'EquipePage must import DEFAULT_TEAM_INVITATION_FILTERS from @/lib/team-hub-view',
+  );
+
+  // 1. 200ms debounce effect for invitations search input -> debouncedInviteSearch + page reset
+  assert.match(
+    source,
+    /useEffect\(\(\)\s*=>\s*\{\s*const trimmed = inviteSearchInput\.trim\(\);\s*if \(trimmed === debouncedInviteSearch\) return;\s*const timer = setTimeout\(\(\) => \{\s*setDebouncedInviteSearch\(trimmed\);\s*setInvitePage\(1\);\s*\},\s*200\);\s*return \(\) => clearTimeout\(timer\);\s*\},\s*\[inviteSearchInput,\s*debouncedInviteSearch\]\);/,
+    'EquipePage must debounce inviteSearchInput into debouncedInviteSearch by 200ms and reset invitePage to 1',
+  );
+
+  // 2. invitationsQuery and inviteParams consume debouncedInviteSearch (never raw inviteSearchInput)
+  assert.match(
+    source,
+    /queryKey:\s*\['team',\s*'invitations',\s*debouncedInviteSearch,\s*inviteStatus,\s*inviteRole,\s*invitePage\]/,
+    'invitationsQuery must key on debouncedInviteSearch',
+  );
+  assert.match(
+    source,
+    /\.\.\.\(debouncedInviteSearch\s*\?\s*\{\s*q:\s*debouncedInviteSearch\s*\}\s*:\s*\{\}\)/,
+    'inviteParams must send debouncedInviteSearch as q',
+  );
+
+  // 3. Executable verification of handleClearInvitationFilters
+  const clearMatch = source.match(
+    /function handleClearInvitationFilters\(\)\s*\{([\s\S]*?)\r?\n  \}/,
+  );
+  assert.ok(clearMatch, 'EquipePage must define handleClearInvitationFilters');
+  const createClearHandler = new Function(
+    'DEFAULT_TEAM_INVITATION_FILTERS',
+    'setInviteSearchInput',
+    'setDebouncedInviteSearch',
+    'setInviteRole',
+    'setInviteStatus',
+    'setInvitePage',
+    `return () => {${clearMatch[1]}\n};`,
+  );
+
+  let inviteSearchInput = 'ana@corp.com';
+  let debouncedInviteSearch = 'ana@corp.com';
+  let inviteRole = 'reviewer';
+  let inviteStatus = 'pending';
+  let invitePage = 3;
+  const clearHandler = createClearHandler(
+    DEFAULT_TEAM_INVITATION_FILTERS,
+    next => {
+      inviteSearchInput = next;
+    },
+    next => {
+      debouncedInviteSearch = next;
+    },
+    next => {
+      inviteRole = next;
+    },
+    next => {
+      inviteStatus = next;
+    },
+    next => {
+      invitePage = next;
+    },
+  );
+  clearHandler();
+  assert.equal(inviteSearchInput, '');
+  assert.equal(debouncedInviteSearch, '');
+  assert.equal(inviteRole, 'all');
+  assert.equal(inviteStatus, 'all');
+  assert.equal(invitePage, 1);
+
+  // 4. Invitations panel wires Limpar filtros in toolbar and filtered Empty state
+  const panelStart = source.indexOf('id="panel-invitations"');
+  const panelEnd = source.indexOf('id="panel-activations"');
+  assert.ok(panelStart !== -1 && panelEnd > panelStart, 'EquipePage must render #panel-invitations before #panel-activations');
+  const invitationsPanel = source.slice(panelStart, panelEnd);
+
+  assert.match(
+    invitationsPanel,
+    /value=\{inviteSearchInput\}/,
+    '#panel-invitations search input must bind value={inviteSearchInput}',
+  );
+  const clearButtons = invitationsPanel.match(
+    /onClick=\{handleClearInvitationFilters\}[\s\S]*?>\s*Limpar filtros\s*<\/button>/g,
+  );
+  assert.equal(
+    clearButtons?.length ?? 0,
+    2,
+    '#panel-invitations must render Limpar filtros wired to handleClearInvitationFilters in both toolbar and filtered empty state',
+  );
+  assert.ok(
+    invitationsPanel.includes('Nenhum convite encontrado com estes filtros'),
+    '#panel-invitations must render a contextual filtered empty state title when hasInvitationFilters is true',
+  );
+  assert.ok(
+    invitationsPanel.includes('Nenhum convite registrado'),
+    '#panel-invitations must preserve the unfiltered empty state title when no filters are active',
+  );
+
+  // 5. Local-only trade-off: URL synchronization must not introduce iq/irole/istatus/ipage
+  assert.equal(/\b(?:iq|irole|istatus|ipage)\b/.test(source), false, 'EquipePage must not sync iq/irole/istatus/ipage to the URL');
+});
