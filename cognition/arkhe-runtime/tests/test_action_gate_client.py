@@ -937,6 +937,164 @@ def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> 
     assert executor_calls == ["summarize_state", "transfer_funds"]
 
 
+def test_open_weight_infrastructural_action_types_and_gated_execution_require_tee() -> None:
+    """Guardrail OW-G2/OW-G3: ações infraestruturais, GATED_EXECUTION e BitLLM falham fechado sem TEE."""
+    import hashlib
+
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+        ActionType,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        AgencyThreshold,
+        AllowedInterface,
+        AttestedEvidentiaryAnchoring,
+        OpenWeightBundleSpec,
+        compute_weights_sha256,
+    )
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
+
+    weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-ow-g2-g3"
+    weights_hash = compute_weights_sha256(weights_bytes)
+    evidence_digest = hashlib.sha256(b"tee-evidence-ow-g2-g3").hexdigest()
+
+    advisory_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-advisory@1a2b3c4d",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.ADVISORY_ONLY,
+    )
+    tee_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-tee@9f8e7d6c",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+    valid_tee = AttestedEvidentiaryAnchoring(
+        tee_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+        weights_integrity_hash=weights_hash,
+        evidence_digest=evidence_digest,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def guarded_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    advisory_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=advisory_bundle,
+    )
+
+    # Caso 1: ADVISORY_ONLY + ActionType.TOOL_CALL (omitindo agency_threshold) -> bloqueado sem invocar executor nem avançar _nonce.
+    r_tool = advisory_client.execute_action(
+        action="run_shell_tool",
+        goal="ops_task",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert r_tool.approved is False
+    assert r_tool.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    # Caso 2: ADVISORY_ONLY + ActionType.STATE_TRANSITION e via submit_asm_candidate_act -> bloqueado sem invocar executor nem avançar _nonce.
+    r_state = advisory_client.execute_action(
+        action="mutate_working_memory",
+        goal="asm_update",
+        anchor="slot:01",
+        telemetry={"risk": 0.1},
+        step_index=1,
+        action_type=ActionType.STATE_TRANSITION,
+    )
+    assert r_state.approved is False
+    assert r_state.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    asm_act = AsmSlotCandidateAct.build(
+        op="ASM_RETIRE",
+        target_slot_id="wm-slot-ow-g2",
+        rationale_tau="tau:low_utility_verified",
+    )
+    r_asm = advisory_client.submit_asm_candidate_act(asm_act, step_index=2)
+    assert r_asm.approved is False
+    assert r_asm.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    # Caso 3: EXECUTABLE_WITH_TEE + AgencyThreshold.GATED_EXECUTION + evidential_anchoring=None -> exige ancoragem TEE.
+    tee_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=tee_bundle,
+    )
+    r_gated_no_tee = tee_client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        evidential_anchoring=None,
+    )
+    assert r_gated_no_tee.approved is False
+    assert r_gated_no_tee.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+    assert tee_client._nonce == 0
+
+    r_gated_with_tee = tee_client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        evidential_anchoring=valid_tee,
+    )
+    assert r_gated_with_tee.approved is True
+    assert executor_calls == ["transfer_funds"]
+    assert tee_client._nonce == 1
+
+    # Caso 4: execute_action_with_bitllm() com open_weight_bundle em ADVISORY_ONLY e ActionType.TOOL_CALL -> rejeitado antes de chamar gateway/executor.
+    gateway_calls: list[str] = []
+    bitllm_executor_calls: list[str] = []
+
+    class _RecordingGateway:
+        def infer_and_sign(self, **kwargs):
+            gateway_calls.append(str(kwargs.get("proposal_hash", "")))
+            raise AssertionError("gateway não deveria ser invocado sob bloqueio OW-G2")
+
+    def _recording_bitllm_executor(proposal_hash, action, nonce, prompt, envelope):
+        bitllm_executor_calls.append(action)
+        raise AssertionError("bitllm_executor não deveria ser invocado sob bloqueio OW-G2")
+
+    bitllm_client = ActionGateClient(
+        model_id=sim.model_id,
+        bitllm_gateway=_RecordingGateway(),
+        bitllm_executor=_recording_bitllm_executor,
+        open_weight_bundle=advisory_bundle,
+    )
+    r_bitllm = bitllm_client.execute_action_with_bitllm(
+        action="run_shell_tool",
+        goal="ops_task",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        seed="0x" + "11" * 32,
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert r_bitllm.approved is False
+    assert r_bitllm.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert gateway_calls == []
+    assert bitllm_executor_calls == []
+    assert bitllm_client._nonce == 0
+
+
 def test_open_weight_rejects_missing_or_inconsistent_agency_threshold() -> None:
     """Guardrail OW-G2/OW-G3 (Rank 2): falha fechado para agency_threshold ausente, inconsistente ou GATED_EXECUTION sem TEE."""
     from arkhe_runtime.action_gate_client import (

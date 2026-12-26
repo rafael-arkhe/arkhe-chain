@@ -1,5 +1,7 @@
 # Portão de merge somente leitura AACA (F1–F5)
 
+> Versão de referência em inglês: [`F1-F5-IMPLEMENTATION.en.md`](./F1-F5-IMPLEMENTATION.en.md).
+
 Status: `DRAFT` / `NOT_FROZEN` / `NOT_IMPLEMENTED_AS_PRODUCTION_CONTROL`.
 
 Este pacote fornece quatro contratos JSON Schema Draft 2020-12 e um avaliador de
