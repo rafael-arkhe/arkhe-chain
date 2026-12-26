@@ -202,7 +202,10 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{agi_gate::AgiGateBinding, AttestedAgiState};
+use arkhe_kernel::{
+    agi_gate::AgiGateBinding, AttestedAgiState, CONSTITUTION_EFFECT_SIGNAL_PREFIX,
+    PHI_C_SIGNAL_PREFIX,
+};
 use tokio::sync::oneshot;
 
 fn build_service_with_expected_model(
@@ -285,6 +288,16 @@ fn build_request_with_model(
             ContextEntry {
                 kind: ContextKind::AnalysisRecord,
                 hash: worker_hash,
+            },
+            ContextEntry {
+                kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.75")),
+                hash: Digest32::blake3(b"TEST:CONST:PHIC", b"0.75"),
+            },
+            ContextEntry {
+                kind: ContextKind::Named(format!(
+                    "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+                )),
+                hash: Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
             },
         ],
         context_refs: vec![],
@@ -1183,6 +1196,38 @@ async fn ipc_attest_rejects_missing_or_invalid_compute_metering_receipt_and_surf
 
     wait_for_socket(&block_socket_path).await;
 
+    // 6a. COMP-G4 (modo bloqueante): omitir fab_concentration_snapshot deve falhar fechado
+    //     sem emitir atestação assinada nem prova de persistência.
+    let mut missing_snap_req =
+        build_request_with_model(b"ipc-comp-wc-missing-snap", 1_000, 1_015, None);
+    missing_snap_req.compute_metering_receipt = Some(valid_receipt.clone());
+    missing_snap_req.fab_concentration_snapshot = None;
+    let missing_snap_header = build_valid_third_party_header(&missing_snap_req);
+    let missing_snap_policy = missing_snap_req.policy.policy_digest;
+    let missing_snap_resp = send_ipc_command(
+        &block_socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_snap_req),
+            third_party_header: Some(missing_snap_header),
+            policy_version_digest: missing_snap_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para fab_concentration_snapshot ausente em modo bloqueante");
+    assert!(!missing_snap_resp.ok);
+    assert!(missing_snap_resp.attestation.is_none());
+    assert!(missing_snap_resp.persistence_proof.is_none());
+    assert_eq!(
+        missing_snap_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+    assert!(missing_snap_resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("fab_concentration_snapshot"));
+
+    // 6b. COMP-G4 (modo bloqueante): FabConcentrationSnapshot acima do limiar bloqueia fail-closed.
     let mut blocked_req = build_request_with_model(b"ipc-comp-wc-block", 1_000, 1_015, None);
     blocked_req.compute_metering_receipt = Some(valid_receipt);
     blocked_req.fab_concentration_snapshot = Some(lagged_snapshot);
@@ -1311,8 +1356,48 @@ async fn daemon_binary_enforces_compute_attestation_cli_flags_fail_closed() {
         Some(AttestationIpcErrorCode::ComputeAttestationRejected)
     );
 
+    // 3b. Recibo MTACE válido sem fab_concentration_snapshot sob --compute-block-on-window-closing
+    //     deve ser rejeitado em modo fail-closed (impede bypass de COMP-G4 por omissão do snapshot).
+    let mut missing_snap_req =
+        build_request_with_model(b"cli-comp-missing-snap", 1_000, 1_015, None);
+    missing_snap_req.compute_metering_receipt =
+        Some(valid_compute_metering_receipt(digest_byte(0x51)));
+    missing_snap_req.fab_concentration_snapshot = None;
+    let missing_snap_header = build_valid_third_party_header(&missing_snap_req);
+    let missing_snap_policy = missing_snap_req.policy.policy_digest;
+    let missing_snap_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_snap_req),
+            third_party_header: Some(missing_snap_header),
+            policy_version_digest: missing_snap_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC do binário sem fab_concentration_snapshot");
+    assert!(!missing_snap_resp.ok);
+    assert!(missing_snap_resp.attestation.is_none());
+    assert!(missing_snap_resp.persistence_proof.is_none());
+    assert_eq!(
+        missing_snap_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+    assert!(missing_snap_resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("fab_concentration_snapshot"));
+
+    // 3c. Controle positivo: exige recibo MTACE válido e fab_concentration_snapshot saudável explícito.
+    let healthy_snapshot = FabConcentrationSnapshot {
+        top_fab_share_bps: 8_500,
+        concentration_threshold_bps: 7_000,
+        critical_rd_lag_months: 6,
+        max_acceptable_rd_lag_months: 18,
+    };
     let mut ok_req = build_request_with_model(b"cli-comp-valid", 1_000, 1_015, None);
     ok_req.compute_metering_receipt = Some(valid_compute_metering_receipt(digest_byte(0x51)));
+    ok_req.fab_concentration_snapshot = Some(healthy_snapshot);
     let ok_header = build_valid_third_party_header(&ok_req);
     let ok_policy = ok_req.policy.policy_digest;
     let ok_resp = send_ipc_command(
