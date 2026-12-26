@@ -110,11 +110,52 @@ PROVENANCE_SCHEMA_VERSION = "arkhe.rsi.provenance.v1"
 DEFAULT_QUASI_PERIODIC_MODULUS = 1000
 ZERO_DIGEST_HEX = "00" * 32
 METRIC_SCALE = 1_000_000
+U16_MAX = (1 << 16) - 1
 U64_MAX = (1 << 64) - 1
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
 DEFAULT_MAX_GRAD_NORM_FP = 10_000 * METRIC_SCALE
+DEFAULT_MIN_PRECISION_BITS = 32
+DEFAULT_MAX_PRECISION_BITS = 64
+DEFAULT_MAX_CONDITION_NUMBER_FP = 1_000_000 * METRIC_SCALE
+DEFAULT_MAX_ITERATIONS = 1_000_000
 NOSTR_KIND_RSI_EVIDENCE = 39000
+
+NUMERICAL_ENVELOPE_KEYS_ORDERED = (
+    "max_condition_number_fp",
+    "max_iterations",
+    "max_precision_bits",
+    "min_precision_bits",
+)
+
+GATE_LEASE_ALLOWED_KEYS = frozenset(
+    {
+        "checkpoint_digest",
+        "decision",
+        "evidence_hash",
+        "expires_at",
+        "issued_at",
+        "lease_id",
+        "ledger_entry_hash",
+        "runtime_id",
+        "sidecar_pubkey_hex",
+        "signature_hex",
+    }
+)
+
+GATE_DECISION_ALLOWED_KEYS = frozenset(
+    {
+        "action",
+        "allowed",
+        "benchmark_suite_digest",
+        "error",
+        "evaluator_receipt_hash",
+        "evidence_accumulator_hash",
+        "interrupt_signal",
+        "reason",
+        "verdict",
+    }
+)
 
 CONVERGENCE_BOUNDS_KEYS_ORDERED = (
     "max_entropy_fp",
@@ -1364,6 +1405,120 @@ def derive_alignment_metrics(
 
 
 derive_alignment_metrics_from_history = derive_alignment_metrics
+
+
+@dataclass(frozen=True)
+class NumericalEnvelope:
+    """Envelope operacional numérico determinístico espelhando ``arkhe_ann_spec::NumericalEnvelope``."""
+
+    min_precision_bits: int = DEFAULT_MIN_PRECISION_BITS
+    max_precision_bits: int = DEFAULT_MAX_PRECISION_BITS
+    max_condition_number_fp: int = DEFAULT_MAX_CONDITION_NUMBER_FP
+    max_iterations: int = DEFAULT_MAX_ITERATIONS
+
+    @classmethod
+    def default(cls) -> NumericalEnvelope:
+        return cls()
+
+    def is_default(self) -> bool:
+        return self == self.default()
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> NumericalEnvelope:
+        if not isinstance(raw, Mapping):
+            raise SchemaValidationError("numerical_envelope must be a JSON object")
+        if tuple(sorted(raw.keys())) != NUMERICAL_ENVELOPE_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"numerical_envelope keys mismatch: expected {NUMERICAL_ENVELOPE_KEYS_ORDERED}, "
+                f"got {tuple(sorted(raw.keys()))}"
+            )
+        envelope = cls(
+            min_precision_bits=raw["min_precision_bits"],
+            max_precision_bits=raw["max_precision_bits"],
+            max_condition_number_fp=raw["max_condition_number_fp"],
+            max_iterations=raw["max_iterations"],
+        )
+        envelope.validate()
+        return envelope
+
+    @classmethod
+    def coerce(
+        cls,
+        value: NumericalEnvelope | Mapping[str, Any] | None,
+    ) -> NumericalEnvelope:
+        if value is None:
+            return cls.default()
+        if isinstance(value, cls):
+            value.validate()
+            return value
+        if isinstance(value, Mapping):
+            return cls.from_mapping(value)
+        raise SchemaValidationError(f"Unsupported numerical_envelope type: {type(value)!r}")
+
+    def validate(self) -> None:
+        if not _is_strict_int(self.min_precision_bits) or not (
+            1 <= self.min_precision_bits <= U16_MAX
+        ):
+            raise SchemaValidationError(f"Invalid min_precision_bits: {self.min_precision_bits!r}")
+        if not _is_strict_int(self.max_precision_bits) or not (
+            1 <= self.max_precision_bits <= U16_MAX
+        ):
+            raise SchemaValidationError(f"Invalid max_precision_bits: {self.max_precision_bits!r}")
+        if self.min_precision_bits > self.max_precision_bits:
+            raise SchemaValidationError(
+                f"Invalid numerical_envelope: min_precision_bits ({self.min_precision_bits}) > "
+                f"max_precision_bits ({self.max_precision_bits})"
+            )
+        if not _is_strict_int(self.max_condition_number_fp) or not (
+            METRIC_SCALE <= self.max_condition_number_fp <= U64_MAX
+        ):
+            raise SchemaValidationError(
+                f"Invalid max_condition_number_fp: {self.max_condition_number_fp!r}"
+            )
+        if not _is_strict_int(self.max_iterations) or not (1 <= self.max_iterations <= U64_MAX):
+            raise SchemaValidationError(f"Invalid max_iterations: {self.max_iterations!r}")
+
+    def to_dict(self) -> dict[str, int]:
+        """Serializa em dicionário canônico com chaves estritamente ordenadas."""
+        self.validate()
+        return {
+            "max_condition_number_fp": int(self.max_condition_number_fp),
+            "max_iterations": int(self.max_iterations),
+            "max_precision_bits": int(self.max_precision_bits),
+            "min_precision_bits": int(self.min_precision_bits),
+        }
+
+    def check_within_policy(self, policy_ceiling: NumericalEnvelope) -> None:
+        """Garante que este envelope numérico não afrouxa o teto de política do nó."""
+        self.validate()
+        policy_ceiling.validate()
+        if self.min_precision_bits < policy_ceiling.min_precision_bits:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: min_precision_bits ({self.min_precision_bits}) < "
+                f"policy ({policy_ceiling.min_precision_bits})",
+                reason="policy_ceiling_min_precision_bits_exceeded",
+            )
+        if self.max_precision_bits > policy_ceiling.max_precision_bits:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: max_precision_bits ({self.max_precision_bits}) > "
+                f"policy ({policy_ceiling.max_precision_bits})",
+                reason="policy_ceiling_max_precision_bits_exceeded",
+            )
+        if self.max_condition_number_fp > policy_ceiling.max_condition_number_fp:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: max_condition_number_fp ({self.max_condition_number_fp}) > "
+                f"policy ({policy_ceiling.max_condition_number_fp})",
+                reason="policy_ceiling_max_condition_number_exceeded",
+            )
+        if self.max_iterations > policy_ceiling.max_iterations:
+            raise SchemaValidationError(
+                f"Policy ceiling exceeded: max_iterations ({self.max_iterations}) > "
+                f"policy ({policy_ceiling.max_iterations})",
+                reason="policy_ceiling_max_iterations_exceeded",
+            )
+
+
+DEFAULT_NUMERICAL_ENVELOPE = NumericalEnvelope.default()
 
 
 @dataclass(frozen=True)
