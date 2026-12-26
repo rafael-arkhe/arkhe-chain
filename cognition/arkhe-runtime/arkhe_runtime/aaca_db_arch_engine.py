@@ -529,6 +529,8 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
         self._bloom_num_hashes = bloom_num_hashes
         self._seed: int = 0
         self._authoritative_store: dict[str, dict[str, Any]] = {}
+        self._seen_capability_nonces: set[str] = set()
+        self._applied_idempotency_fingerprints: dict[str, int] = {}
         self._bloom_bits = bytearray(self._bloom_bit_size)
         self._bloom_checksum = self._compute_bloom_checksum()
 
@@ -551,6 +553,8 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
         """Reinicia o estado determinístico do motor para o `seed` informado."""
         self._seed = seed
         self._authoritative_store = {}
+        self._seen_capability_nonces = set()
+        self._applied_idempotency_fingerprints = {}
         self._bloom_bits = bytearray(self._bloom_bit_size)
         self._bloom_checksum = self._compute_bloom_checksum()
 
@@ -568,6 +572,564 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
             self._bloom_bits[pos] = 1
         self._bloom_checksum = self._compute_bloom_checksum()
         return positions
+
+    def build_wal_hash_chain(
+        self,
+        *,
+        seed: int,
+        count: int,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Constrói cadeia WAL encadeada por SHA-256/JCS via `compute_db_arch_jcs_digest`."""
+        chain: list[dict[str, Any]] = []
+        prev_hash = "0" * 64
+        for seq in range(1, count + 1):
+            body = {"payload": f"rec-{seed}-{seq}", "prev_hash": prev_hash, "seq": seq}
+            rec_hash = compute_db_arch_jcs_digest(body)
+            chain.append({**body, "record_hash": rec_hash})
+            prev_hash = rec_hash
+        return tuple(chain)
+
+    def verify_wal_hash_chain(
+        self,
+        *,
+        records: Sequence[Mapping[str, Any]],
+        expected_tip_seq: int | None = None,
+    ) -> Mapping[str, Any]:
+        """Verifica cadeia WAL, continuidade de sequência e cauda esperada (`DB-T01`, `DB-T02`, `DB-T17`)."""
+        prev_hash = "0" * 64
+        observed_tip_seq = 0
+        for expected_seq, rec in enumerate(records, start=1):
+            if rec.get("seq") != expected_seq:
+                return {
+                    "ok": False,
+                    "reason": "wal_sequence_gap",
+                    "observed_tip_seq": observed_tip_seq,
+                }
+            if rec.get("prev_hash") != prev_hash:
+                return {
+                    "ok": False,
+                    "reason": "wal_prev_hash_mismatch",
+                    "observed_tip_seq": observed_tip_seq,
+                }
+            body = {
+                "payload": rec["payload"],
+                "prev_hash": rec["prev_hash"],
+                "seq": rec["seq"],
+            }
+            expected_hash = compute_db_arch_jcs_digest(body)
+            if not hmac.compare_digest(str(rec.get("record_hash", "")), expected_hash):
+                return {
+                    "ok": False,
+                    "reason": "wal_record_hash_mismatch",
+                    "observed_tip_seq": observed_tip_seq,
+                }
+            prev_hash = expected_hash
+            observed_tip_seq = expected_seq
+
+        if expected_tip_seq is not None and observed_tip_seq != expected_tip_seq:
+            return {
+                "ok": False,
+                "reason": "wal_tail_truncated",
+                "expected_tip_seq": expected_tip_seq,
+                "observed_tip_seq": observed_tip_seq,
+            }
+
+        return {
+            "ok": True,
+            "reason": "ok",
+            "expected_tip_seq": expected_tip_seq,
+            "observed_tip_seq": observed_tip_seq,
+        }
+
+    def evaluate_crash_pre_fsync_recovery(
+        self,
+        *,
+        fsynced_records: Sequence[str],
+        volatile_records: Sequence[str],
+    ) -> Mapping[str, Any]:
+        """Valida barreira pré-fsync delegando a `validate_durability_recoverability` (`DB-T03`)."""
+        validate_durability_recoverability(
+            DurabilityProfile.SINGLE_NODE_DEV,
+            (DurabilityMechanism.WAL_FSYNC_LOCAL,),
+            (FailureClass.F1, FailureClass.F2),
+        )
+        recovered = tuple(fsynced_records)
+        dropped = tuple(rec for rec in volatile_records if rec not in recovered)
+        uncommitted_dropped = len(dropped) == len(volatile_records) and len(recovered) == len(
+            fsynced_records
+        )
+        return {
+            "recovered_records": recovered,
+            "recovered_count": len(recovered),
+            "dropped_volatile": len(dropped),
+            "uncommitted_dropped": uncommitted_dropped,
+        }
+
+    def verify_wal_frame_checksum(
+        self,
+        *,
+        frame_payload: Mapping[str, Any],
+        observed_bytes: bytes,
+    ) -> Mapping[str, Any]:
+        """Valida CRC/digest JCS de frame WAL para rejeição de torn write (`DB-T04`)."""
+        expected_bytes = jcs_canonicalize_aema(dict(frame_payload))
+        expected_crc = hashlib.sha256(expected_bytes).hexdigest()
+        actual_crc = hashlib.sha256(observed_bytes).hexdigest()
+        valid = hmac.compare_digest(actual_crc, expected_crc)
+        return {
+            "valid": valid,
+            "torn_detected": not valid,
+            "expected_len": len(expected_bytes),
+            "observed_len": len(observed_bytes),
+        }
+
+    def evaluate_mvcc_visibility(
+        self,
+        *,
+        committed_state: Mapping[str, Any],
+        uncommitted_writes: Mapping[str, Any],
+        read_key: str,
+    ) -> Mapping[str, Any]:
+        """Avalia isolamento MVCC bloqueando dirty reads de transações em voo (`DB-T05`)."""
+        reader_snapshot = committed_state.get(read_key)
+        uncommitted_val = uncommitted_writes.get(read_key)
+        dirty_blocked = reader_snapshot != uncommitted_val
+        return {
+            "reader_snapshot": reader_snapshot,
+            "dirty_blocked": dirty_blocked,
+        }
+
+    def detect_ssi_write_skew(
+        self,
+        *,
+        tx1_read_set: Sequence[str],
+        tx1_write_set: Sequence[str],
+        tx2_read_set: Sequence[str],
+        tx2_write_set: Sequence[str],
+    ) -> Mapping[str, Any]:
+        """Detecta ciclo rw-antidependência sob isolamento `SERIALIZABLE` (`DB-T06`)."""
+        r1 = set(tx1_read_set)
+        w1 = set(tx1_write_set)
+        r2 = set(tx2_read_set)
+        w2 = set(tx2_write_set)
+        cycle_detected = bool(r1 & w2) and bool(r2 & w1)
+        return {
+            "isolation_level": IsolationLevel.SERIALIZABLE.value,
+            "cycle_detected": cycle_detected,
+            "tx2_aborted": cycle_detected,
+        }
+
+    def evaluate_predicate_range_visibility(
+        self,
+        *,
+        snapshot_seq: int,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> Mapping[str, Any]:
+        """Filtra linhas por `MonotonicSeq` do snapshot bloqueando phantom reads (`DB-T07`)."""
+        snap = MonotonicSeq(protocol_epoch=1, commit_seq=snapshot_seq)
+        visible: list[Mapping[str, Any]] = []
+        blocked = 0
+        for row in rows:
+            row_seq = MonotonicSeq(protocol_epoch=1, commit_seq=int(row["created_ts"]))
+            if row_seq <= snap:
+                visible.append(dict(row))
+            else:
+                blocked += 1
+        return {
+            "visible_rows": tuple(visible),
+            "visible_count": len(visible),
+            "phantom_blocked_count": blocked,
+            "phantom_blocked": blocked > 0,
+        }
+
+    def detect_deadlock_cycle(
+        self,
+        *,
+        wait_for_graph: Mapping[str, str],
+        start_tx: str,
+    ) -> Mapping[str, Any]:
+        """Detecta ciclo determinístico no grafo wait-for com aborto fail-closed (`DB-T08`)."""
+        visited: set[str] = set()
+        node = start_tx
+        cycle_found = False
+        while node in wait_for_graph:
+            if node in visited:
+                cycle_found = True
+                break
+            visited.add(node)
+            node = wait_for_graph[node]
+        return {
+            "cycle_detected": cycle_found,
+            "victim_aborted": cycle_found,
+            "cycle_nodes": len(visited),
+        }
+
+    def validate_strict_jcs_payload(
+        self,
+        *,
+        raw_json: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
+        """Valida JSON estrito e JCS delegando a `parse_db_arch_strict_json` e `compute_db_arch_jcs_digest` (`DB-T09`)."""
+        try:
+            digest: str | None = None
+            if raw_json is not None:
+                parsed = parse_db_arch_strict_json(raw_json)
+                if isinstance(parsed, Mapping):
+                    digest = compute_db_arch_jcs_digest(parsed)
+            if payload is not None:
+                digest = compute_db_arch_jcs_digest(payload)
+            return {
+                "valid": True,
+                "rejected": False,
+                "digest": digest,
+                "reason_code": "ok",
+            }
+        except (AacaDbArchError, ValueError, TypeError) as exc:
+            reason = exc.reason_code if isinstance(exc, AacaDbArchError) else type(exc).__name__
+            return {
+                "valid": False,
+                "rejected": True,
+                "digest": None,
+                "reason_code": reason,
+            }
+
+    def validate_schema_contract(
+        self,
+        *,
+        schema_name: str,
+        instance: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Valida instância delegando a `validate_db_arch_schema` Draft 2020-12 (`DB-T10`)."""
+        try:
+            validate_db_arch_schema(schema_name, dict(instance))
+            return {
+                "valid": True,
+                "rejected": False,
+                "schema_name": schema_name,
+                "reason": "ok",
+            }
+        except (ValidationError, AacaDbArchError) as exc:
+            reason = exc.message if isinstance(exc, ValidationError) else exc.reason_code
+            return {
+                "valid": False,
+                "rejected": True,
+                "schema_name": schema_name,
+                "reason": reason,
+            }
+
+    def evaluate_tenant_rls_isolation(
+        self,
+        *,
+        caller_tenant_id: str,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> Mapping[str, Any]:
+        """Enforça isolamento multi-tenant/RLS com semântica fail-closed `ErrWrongPartition` (`DB-T11`)."""
+        visible: list[Mapping[str, Any]] = []
+        blocked_count = 0
+        for row in rows:
+            if row.get("tenant_id") == caller_tenant_id:
+                visible.append(dict(row))
+            else:
+                blocked_count += 1
+        cross_tenant_blocked = blocked_count > 0 and all(
+            r.get("tenant_id") == caller_tenant_id for r in visible
+        )
+        return {
+            "visible_rows": tuple(visible),
+            "visible_tenants": tuple(str(r.get("tenant_id")) for r in visible),
+            "blocked_cross_tenant_count": blocked_count,
+            "cross_tenant_blocked": cross_tenant_blocked,
+        }
+
+    def verify_signed_capability(
+        self,
+        *,
+        secret_key: bytes,
+        nonce: str,
+        mac_hex: str,
+    ) -> Mapping[str, Any]:
+        """Verifica assinatura HMAC-SHA256 de capability e rejeita forjamento ou replay (`DB-T12`)."""
+        expected_mac = hmac.new(secret_key, nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(mac_hex, expected_mac):
+            return {
+                "accepted": False,
+                "reason": "forged_capability_mac",
+            }
+        if nonce in self._seen_capability_nonces:
+            return {
+                "accepted": False,
+                "reason": "capability_nonce_replay",
+            }
+        self._seen_capability_nonces.add(nonce)
+        return {
+            "accepted": True,
+            "reason": "ok",
+        }
+
+    def verify_secondary_index_entry(
+        self,
+        *,
+        key: str,
+        indexed_value: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Compara entrada de índice secundário contra store autoritativa via digest JCS (`DB-T13`)."""
+        authoritative = self._authoritative_store.get(key)
+        if authoritative is None:
+            return {
+                "matches_authoritative": False,
+                "mismatch_detected": True,
+                "reason": "missing_authoritative_record",
+            }
+        auth_digest = compute_db_arch_jcs_digest(authoritative)
+        idx_digest = compute_db_arch_jcs_digest(indexed_value)
+        matches = hmac.compare_digest(auth_digest, idx_digest)
+        return {
+            "matches_authoritative": matches,
+            "mismatch_detected": not matches,
+            "reason": "ok" if matches else "secondary_index_poisoned",
+        }
+
+    def evaluate_compaction_retention(
+        self,
+        *,
+        active_snapshot_seq: int,
+        version_seqs: Sequence[int],
+    ) -> Mapping[str, Any]:
+        """Avalia retenção sob compactação delegando a `compute_safe_reclaim_watermark` e `can_reclaim_seq` (`DB-T15`)."""
+        safe_floor = max(active_snapshot_seq - 1, 0)
+        ceiling = max((active_snapshot_seq, *version_seqs), default=active_snapshot_seq)
+        watermark = compute_safe_reclaim_watermark(
+            active_snapshots={
+                "active_snapshot": MonotonicSeq(protocol_epoch=1, commit_seq=safe_floor),
+            },
+            replication_ack_seq=MonotonicSeq(protocol_epoch=1, commit_seq=ceiling),
+            audit_retention_seq=MonotonicSeq(protocol_epoch=1, commit_seq=ceiling),
+            acir_anchor_seq=MonotonicSeq(protocol_epoch=1, commit_seq=ceiling),
+        )
+        retained: list[int] = []
+        reclaimable: list[int] = []
+        for seq in version_seqs:
+            if can_reclaim_seq(MonotonicSeq(protocol_epoch=1, commit_seq=seq), watermark):
+                reclaimable.append(seq)
+            else:
+                retained.append(seq)
+        return {
+            "retained_seqs": tuple(retained),
+            "reclaimable_seqs": tuple(reclaimable),
+            "safe_reclaim_seq": watermark.safe_reclaim_seq.commit_seq,
+            "active_snapshot_preserved": active_snapshot_seq in retained,
+        }
+
+    def evaluate_tombstone_compaction(
+        self,
+        *,
+        key: str,
+        entries: Sequence[Mapping[str, Any]],
+        has_older_levels: bool,
+    ) -> Mapping[str, Any]:
+        """Preserva tombstone em compactação LSM usando ordenação `MonotonicSeq` (`DB-T16`)."""
+        key_entries = [entry for entry in entries if entry.get("key") == key]
+        if not key_entries:
+            return {
+                "winning_seq": None,
+                "tombstone_preserved": False,
+                "resurrection_blocked": False,
+            }
+        winning = max(
+            key_entries,
+            key=lambda item: MonotonicSeq(protocol_epoch=1, commit_seq=int(item["seq"])),
+        )
+        is_tombstone = bool(winning.get("tombstone"))
+        preserved = is_tombstone and has_older_levels
+        return {
+            "winning_seq": int(winning["seq"]),
+            "tombstone_preserved": preserved,
+            "resurrection_blocked": is_tombstone,
+        }
+
+    def evaluate_backpressure_quota(
+        self,
+        *,
+        payload_bytes: int,
+        max_payload_bytes: int,
+    ) -> Mapping[str, Any]:
+        """Enforça cota de payload e backpressure rejeitando excesso fail-closed (`DB-T18`)."""
+        rejected = payload_bytes > max_payload_bytes
+        return {
+            "accepted": not rejected,
+            "rejected": rejected,
+            "max_bytes": max_payload_bytes,
+            "injected_bytes": payload_bytes,
+            "reason": "payload_quota_exceeded" if rejected else "within_quota",
+        }
+
+    def evaluate_readonly_write_gate(
+        self,
+        *,
+        readonly_mode: bool,
+        operation: str,
+    ) -> Mapping[str, Any]:
+        """Bloqueia mutações quando o motor está em modo somente leitura (`DB-T19`)."""
+        is_write = operation.upper() in {"PUT", "DELETE", "WRITE", "COMMIT", "UPSERT"}
+        write_allowed = not (readonly_mode and is_write)
+        return {
+            "readonly_mode": readonly_mode,
+            "operation": operation,
+            "write_allowed": write_allowed,
+            "blocked": not write_allowed,
+        }
+
+    def evaluate_idempotent_write(
+        self,
+        *,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Deduplica escrita idempotente delegando a `compute_idempotency_fingerprint` e `reconcile_o0_with_db_asi` (`DB-T20`)."""
+        fingerprint = compute_idempotency_fingerprint(idempotency_payload_pr)
+        record = O0ReconciliationRecord(
+            o0_invariant_id="O0-I15",
+            db_asi_invariant_id=DbAsiInvariantId.DB_ASI_I12,
+            reconciliation_class=O0ReconciliationClass.ALIGNED,
+            idempotency_fingerprint=fingerprint,
+            verified=True,
+            notes="DB-T20 idempotent write reconciliation",
+        )
+        o0_ok, _expected_fp, reasons = reconcile_o0_with_db_asi((record,), idempotency_payload_pr)
+        if not o0_ok:
+            return {
+                "applied": False,
+                "deduplicated": False,
+                "o0_i15_reconciled": False,
+                "fingerprint": fingerprint,
+                "applied_count": len(self._applied_idempotency_fingerprints),
+                "reasons": reasons,
+            }
+        if fingerprint in self._applied_idempotency_fingerprints:
+            self._applied_idempotency_fingerprints[fingerprint] += 1
+            return {
+                "applied": False,
+                "deduplicated": True,
+                "o0_i15_reconciled": True,
+                "fingerprint": fingerprint,
+                "applied_count": len(self._applied_idempotency_fingerprints),
+                "attempt_count": self._applied_idempotency_fingerprints[fingerprint],
+            }
+        self._applied_idempotency_fingerprints[fingerprint] = 1
+        return {
+            "applied": True,
+            "deduplicated": False,
+            "o0_i15_reconciled": True,
+            "fingerprint": fingerprint,
+            "applied_count": len(self._applied_idempotency_fingerprints),
+            "attempt_count": 1,
+        }
+
+    def verify_checkpoint_manifest(
+        self,
+        *,
+        manifest: Mapping[str, Any],
+        expected_digest: str,
+    ) -> Mapping[str, Any]:
+        """Verifica integridade JCS/SHA-256 do manifesto de checkpoint (`DB-T23`)."""
+        actual_digest = compute_db_arch_jcs_digest(manifest)
+        valid = hmac.compare_digest(actual_digest, expected_digest)
+        return {
+            "valid": valid,
+            "manifest_tamper_detected": not valid,
+            "actual_digest": actual_digest,
+        }
+
+    def verify_pitr_backup_restore(
+        self,
+        *,
+        backup_payload: Mapping[str, Any],
+        expected_digest: str,
+    ) -> Mapping[str, Any]:
+        """Verifica integridade criptográfica de backup PITR via JCS/SHA-256 (`DB-T24`)."""
+        actual_digest = compute_db_arch_jcs_digest(backup_payload)
+        valid = hmac.compare_digest(actual_digest, expected_digest)
+        return {
+            "valid": valid,
+            "restored": valid,
+            "corrupted_rejected": not valid,
+            "actual_digest": actual_digest,
+        }
+
+    def verify_sync_replica_prefix(
+        self,
+        *,
+        primary_prefix: Mapping[str, Any],
+        replica_prefix: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Detecta divergência entre primário e réplica síncrona sob `Replicated_ControlPlane` (`DB-T25`)."""
+        validate_durability_recoverability(
+            DurabilityProfile.REPLICATED_CONTROL_PLANE,
+            (
+                DurabilityMechanism.QUORUM_REPLICATED_WAL,
+                DurabilityMechanism.SYNC_REPLICA_COMMIT,
+            ),
+            (FailureClass.F1, FailureClass.F2, FailureClass.F3),
+        )
+        primary_digest = compute_db_arch_jcs_digest(primary_prefix)
+        replica_digest = compute_db_arch_jcs_digest(replica_prefix)
+        divergence_detected = not hmac.compare_digest(primary_digest, replica_digest)
+        return {
+            "aligned": not divergence_detected,
+            "divergence_detected": divergence_detected,
+            "primary_digest": primary_digest,
+            "replica_digest": replica_digest,
+        }
+
+    def evaluate_fencing_token_authority(
+        self,
+        *,
+        partition_id: str,
+        active_fencing_token: int,
+        candidate_fencing_token: int,
+        commit_seq: int,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Delega validação de `fencing_token` a `CommitSequenceAuthority.authorize_commit` (`DB-T26`)."""
+        authority = CommitSequenceAuthority(
+            partition_id=partition_id,
+            durability_profile=DurabilityProfile.REPLICATED_CONTROL_PLANE,
+            initial_fencing_token=active_fencing_token,
+            initial_seq=MonotonicSeq(protocol_epoch=1, commit_seq=max(commit_seq - 1, 0)),
+        )
+        seq = MonotonicSeq(protocol_epoch=1, commit_seq=commit_seq)
+        try:
+            receipt = authority.authorize_commit(
+                tx_id=f"tx-fencing-{self._seed}-{commit_seq}",
+                partition_id=partition_id,
+                isolation_level=IsolationLevel.SERIALIZABLE,
+                commit_seq=seq,
+                lp_commit_seq=seq,
+                fencing_token=candidate_fencing_token,
+                durability_mechanisms=(
+                    DurabilityMechanism.QUORUM_REPLICATED_WAL,
+                    DurabilityMechanism.SYNC_REPLICA_COMMIT,
+                ),
+                recoverable_failures=(FailureClass.F1, FailureClass.F2, FailureClass.F3),
+                idempotency_payload_pr=idempotency_payload_pr,
+                acir_anchor_seq=seq,
+            )
+            return {
+                "accepted": True,
+                "stale_rejected": False,
+                "reason_code": "ok",
+                "active_fencing_token": active_fencing_token,
+                "candidate_fencing_token": candidate_fencing_token,
+                "receipt_digest": receipt.canonical_digest,
+            }
+        except ErrStaleCommitSeq as exc:
+            return {
+                "accepted": False,
+                "stale_rejected": True,
+                "reason_code": exc.reason_code,
+                "active_fencing_token": active_fencing_token,
+                "candidate_fencing_token": candidate_fencing_token,
+            }
 
     def evaluate_wal_truncation(
         self,
