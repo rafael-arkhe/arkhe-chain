@@ -2189,6 +2189,28 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Serialização JSON de ir_quarantine_forensics e replicate.py enforça allow_nan=False."""
         test_json_serialization_disallows_nan_in_ir_and_replicate()
 
+    def test_verify_forensic_bundle_rejects_sha256sums_path_traversal(self) -> None:
+        """Verificador forense rejeita path traversal ('../outside.txt') em SHA256SUMS.json."""
+        test_verify_forensic_bundle_rejects_sha256sums_path_traversal()
+
+    def test_verify_forensic_bundle_rejects_sha256sums_symlink_escape(self) -> None:
+        """Verificador forense e gerador de manifesto rejeitam symlinks no bundle forense."""
+        test_verify_forensic_bundle_rejects_sha256sums_symlink_escape()
+
+    def test_verify_forensic_bundle_rejects_null_alert_metadata_mttr_bypass(self) -> None:
+        """Verificador forense rejeita incident-metadata.json com alert=null e preserva piso SEV-1."""
+        test_verify_forensic_bundle_rejects_null_alert_metadata_mttr_bypass()
+
+    def test_verify_forensic_bundle_rejects_suppressed_multi_target_alerts(self) -> None:
+        """Verificador forense rejeita supressão de alvos secundários em incidentes multi-alerta."""
+        test_verify_forensic_bundle_rejects_suppressed_multi_target_alerts()
+
+    def test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan(
+        self,
+    ) -> None:
+        """Verificador forense rejeita divergência do alvo primário em quarantine-plan.json."""
+        test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -2890,6 +2912,311 @@ def test_forensic_json_serialization_rejects_nan_infinity() -> None:
                     )
     finally:
         ir._capture_process_socket_snapshot = original_snapshot_fn
+
+
+def test_verify_forensic_bundle_rejects_sha256sums_path_traversal() -> None:
+    """Case I: '../outside.txt' em SHA256SUMS.json deve falhar com BUNDLE_PATH_TRAVERSAL."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        namespace="arkhe-prod",
+        pod="pod-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-path-traversal-") as tmp:
+        tmp_path = Path(tmp)
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("external sensitive content\n", encoding="utf-8")
+
+        bundle_dir = tmp_path / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        sums_path = bundle_dir / ir.SHA256SUMS_FILENAME
+        sums_doc = json.loads(sums_path.read_text(encoding="utf-8"))
+        sums_doc["bundle_files"]["../outside.txt"] = {
+            "sha256": ir.compute_file_sha256(outside_file),
+            "size_bytes": outside_file.stat().st_size,
+        }
+        sums_doc["manifest_digest_sha256"] = hashlib.sha256(
+            ir._canonical_json_bytes(sums_doc["bundle_files"])
+        ).hexdigest()
+        sums_path.write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou entrada de path traversal '../outside.txt' em SHA256SUMS.json."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.BUNDLE_PATH_TRAVERSAL_CODE in codes, (
+            f"Esperado {ir.BUNDLE_PATH_TRAVERSAL_CODE} nos achados; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_sha256sums_symlink_escape() -> None:
+    """Case L: symlink 'extra-link.txt -> ../ext.txt' deve falhar com BUNDLE_SYMLINK_FORBIDDEN."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        namespace="arkhe-prod",
+        pod="pod-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-symlink-escape-") as tmp:
+        tmp_path = Path(tmp)
+        ext_file = tmp_path / "ext.txt"
+        ext_file.write_text("outside symlink target\n", encoding="utf-8")
+
+        bundle_dir = tmp_path / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        link_path = bundle_dir / "extra-link.txt"
+        link_path.symlink_to(Path("..") / "ext.txt")
+
+        # build_sha256sums_manifest deve rejeitar symlinks com ValueError
+        try:
+            ir.build_sha256sums_manifest(bundle_dir)
+        except ValueError as exc:
+            assert ir.BUNDLE_SYMLINK_FORBIDDEN_CODE in str(exc), (
+                f"Erro de build_sha256sums_manifest deve mencionar {ir.BUNDLE_SYMLINK_FORBIDDEN_CODE}: {exc}"
+            )
+        else:
+            raise AssertionError(
+                "build_sha256sums_manifest aceitou symlink 'extra-link.txt' sem levantar ValueError."
+            )
+
+        sums_path = bundle_dir / ir.SHA256SUMS_FILENAME
+        sums_doc = json.loads(sums_path.read_text(encoding="utf-8"))
+        sums_doc["bundle_files"]["extra-link.txt"] = {
+            "sha256": ir.compute_file_sha256(ext_file),
+            "size_bytes": ext_file.stat().st_size,
+        }
+        sums_doc["manifest_digest_sha256"] = hashlib.sha256(
+            ir._canonical_json_bytes(sums_doc["bundle_files"])
+        ).hexdigest()
+        sums_path.write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou symlink 'extra-link.txt -> ../ext.txt' em SHA256SUMS.json."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.BUNDLE_SYMLINK_FORBIDDEN_CODE in codes, (
+            f"Esperado {ir.BUNDLE_SYMLINK_FORBIDDEN_CODE} nos achados; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_null_alert_metadata_mttr_bypass() -> None:
+    """Case E: 'alert': null em bundle SEV-1/L5 com MTTR inflado deve falhar com INCIDENT_METADATA_ALERT_MISSING."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocIndicatorRemovalDetected"],
+        namespace="arkhe-prod",
+        pod="pod-l5-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-null-alert-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        meta_path = bundle_dir / "incident-metadata.json"
+        tampered_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tampered_meta["alert"] = None
+        meta_path.write_text(
+            json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        timeline_path = bundle_dir / "timeline.json"
+        tampered_timeline = {
+            "schema_version": ir.SCHEMA_VERSION,
+            "detected_at": "2026-12-23T12:00:00Z",
+            "alerted_at": "2026-12-23T12:00:00Z",
+            "contained_at": "2026-12-23T12:20:00Z",
+            "mttd_seconds": 0.0,
+            "mttr_containment_seconds": 1200.0,
+            "playbook_containment_ceiling_seconds": 1800.0,
+            "playbook_mttr_ceiling_seconds": 1800.0,
+            "within_mttr_sla": True,
+        }
+        timeline_path.write_text(
+            json.dumps(tampered_timeline, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou incident-metadata.json com alert=null e MTTR inflado."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.INCIDENT_METADATA_ALERT_MISSING_CODE in codes, (
+            f"Esperado {ir.INCIDENT_METADATA_ALERT_MISSING_CODE} nos achados; obtido {codes}."
+        )
+        assert ir.TIMELINE_CEILING_INFLATED_CODE in codes, (
+            f"Esperado {ir.TIMELINE_CEILING_INFLATED_CODE} preservado pelo piso SEV-1; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_suppressed_multi_target_alerts() -> None:
+    """Case B: firing_alerts_count=2 + secondary_alertnames com additional_alerts removido e additional_targets=[] deve falhar."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-1",
+                },
+                "annotations": {"summary": "alvo primario"},
+                "startsAt": "2026-12-23T12:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-2",
+                },
+                "annotations": {"summary": "alvo secundario"},
+                "startsAt": "2026-12-23T12:00:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-suppressed-multi-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        meta_path = bundle_dir / "incident-metadata.json"
+        tampered_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert tampered_meta["firing_alerts_count"] == 2
+        assert tampered_meta["secondary_alertnames"] == [shell_rule["alertname"]]
+        tampered_meta.pop("additional_alerts", None)
+        meta_path.write_text(
+            json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        plan_path = bundle_dir / "quarantine-plan.json"
+        tampered_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        tampered_plan["additional_targets"] = []
+        plan_path.write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou bundle multi-alvo com additional_alerts removido e additional_targets=[]."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.MULTI_TARGET_COUNT_MISMATCH_CODE in codes, (
+            f"Esperado {ir.MULTI_TARGET_COUNT_MISMATCH_CODE} nos achados; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan() -> None:
+    """Case D: quarantine-plan.json com target.pod='pod-OTHER' vs metadata 'pod-1' deve falhar com QUARANTINE_TARGET_MISMATCH."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        namespace="arkhe-prod",
+        pod="pod-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-target-mismatch-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        plan_path = bundle_dir / "quarantine-plan.json"
+        tampered_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        tampered_plan["target"]["pod"] = "pod-OTHER"
+        plan_path.write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou quarantine-plan.json com target.pod divergente de incident-metadata.json."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.QUARANTINE_TARGET_MISMATCH_CODE in codes, (
+            f"Esperado {ir.QUARANTINE_TARGET_MISMATCH_CODE} nos achados; obtido {codes}."
+        )
 
 
 if __name__ == "__main__":

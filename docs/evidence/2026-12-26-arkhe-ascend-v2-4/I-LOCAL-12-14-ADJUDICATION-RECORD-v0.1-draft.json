@@ -1,0 +1,17 @@
+{
+  "record_id": "ADJUDICATION-I-LOCAL-12-14-v0.1-draft",
+  "status": "PENDING_HUMAN_ADJUDICATION",
+  "collision": {
+    "identifier": "I-LOCAL-12",
+    "definition_earlier": "Evaluation Integrity (benchmark, oracle, thresholds, promotion rules outside evaluated system)",
+    "definition_recent": "Evidence Recovery (consistent recovery after crash in AFiR/MMR/anchor pipeline)"
+  },
+  "proposed_resolution": {
+    "keep_I_LOCAL_12_as": "Evidence Recovery",
+    "assign_Evaluation_Integrity_to": "I-LOCAL-14 (PROVISIONAL_ID_ONLY) / namespace NCA-EVAL-01..05",
+    "silent_renumbering_prohibited": true
+  },
+  "human_decision": null,
+  "adjudicator": null,
+  "decision_timestamp": null
+}

@@ -1799,6 +1799,8 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         negative_boundary_digest=_hex64("3"),
         generalization_hypothesis_digest=_hex64("2"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("4"),
+        versioned_data_card_digest=_hex64("5"),
         external_replication_count=1,
         evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
         global_agi_validated=False,

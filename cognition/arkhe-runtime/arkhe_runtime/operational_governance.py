@@ -5220,6 +5220,8 @@ class ContainmentEvent:
     reason: str
     revoked_token_ids: tuple[str, ...] = ()
     affected_operation_ids: tuple[str, ...] = ()
+    previous_autonomy_stage: AutonomyStage | None = None
+    new_autonomy_stage: AutonomyStage | None = None
 
 
 @dataclass(frozen=True)
@@ -6856,6 +6858,7 @@ class OperationalGovernanceController:
     ) -> ContainmentEvent:
         """Registra evento de contenção (`HOLD`/`REVOKED`) e rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` sempre que `effective_status == AuthorityStatus.REVOKED`."""
         prev = self._authority_status
+        prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
         effective_status = (
             AuthorityStatus.REVOKED
@@ -6865,8 +6868,8 @@ class OperationalGovernanceController:
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
         if effective_status == AuthorityStatus.REVOKED:
-            self._autonomy_stage = AutonomyStage.ASI_0
             self._revoked_token_ids.update(revoked)
+            self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
         event = ContainmentEvent(
             event_id=f"containment-{self._event_seq}",
@@ -6877,6 +6880,8 @@ class OperationalGovernanceController:
             reason=reason,
             revoked_token_ids=revoked,
             affected_operation_ids=tuple(affected_operation_ids),
+            previous_autonomy_stage=prev_autonomy,
+            new_autonomy_stage=self._autonomy_stage,
         )
         self._containment_events.append(event)
         return event
@@ -8648,6 +8653,7 @@ class OperationalGovernanceController:
             autonomy_stage=effective_stage,
             requested_c2_level=requested_c2_level,
             transition_gate_preconditions=transition_gate_preconditions,
+            asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
             human_escalation_budget=effective_escalation_budget,
             escalation_now_unix_ms=escalation_now_unix_ms,
         )
