@@ -386,3 +386,209 @@ def test_claim_registry_invalidation_and_fail_closed_guards() -> None:
     )
     with pytest.raises(AsmSnapshotIntegrityError, match="campo inteiro"):
         evaluate_asm_behaviors(bad_capacity)
+
+
+def test_claim_registry_evaluates_snapshot_generated_by_real_asm_controller() -> None:
+    """Acopla o Claim Registry a snapshots construídos a partir do `cycle.asm_controller` real."""
+    from arkhe_runtime.autonomous_state_manager import (
+        AsmStateStatus,
+        AutonomousStateManager,
+    )
+    from arkhe_runtime.eval_harness import WormGraphSnapshot, WormGraphStateEntry
+    from arkhe_runtime.orchestrator import (
+        AgenticCognitiveCycle,
+        SimulatedBody,
+        _asm_proposal_to_candidate_act,
+    )
+    from arkhe_runtime.wormgraph_client import LocalActionGateClient
+
+    telemetry = {
+        "cpu_usage": 36.0,
+        "memory_usage": 46.0,
+        "network_latency": 28.0,
+        "active_connections": 160,
+    }
+    cycle = AgenticCognitiveCycle(
+        identity="asm-claim-registry-node-91",
+        encoder_seed=91,
+        body=SimulatedBody(),
+        asm_controller=AutonomousStateManager(
+            max_active_slots=6,
+            compress_uncertainty_threshold=0.98,
+            retire_uncertainty_threshold=0.99,
+        ),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        require_authority_token=False,
+    )
+
+    # 1. Retém duas hipóteses sob incerteza explícita via `cycle.decide(..., mutate=True)`.
+    cycle.decide(
+        telemetry,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "real_hyp_1",
+                "uncertainty": 0.62,
+                "relevance_score": 0.45,
+                "provenance_refs": ("turn:1", "real:hyp_1"),
+                "tau_tag": "tau:hipotese_ativa",
+            },
+            {
+                "slot_id": "real_hyp_2",
+                "uncertainty": 0.74,
+                "relevance_score": 0.50,
+                "provenance_refs": ("turn:1", "real:hyp_2"),
+                "tau_tag": "tau:hipotese_concorrente",
+            },
+        ],
+    )
+    hyp1_before = cycle.asm_controller.get_slot("real_hyp_1")
+    assert hyp1_before is not None
+    assert hyp1_before.status is AsmStateStatus.ACTIVE
+
+    # 2. Retropropaga relevância em `real_hyp_1` e aposenta `real_hyp_2` sem deleção via ActionGate.
+    _, bp_prop = cycle.asm_controller.clone().backpropagate_relevance(
+        "real_hyp_1",
+        relevance_delta=0.35,
+        reason="t2:descoberta_tardia_real",
+    )
+    bp_ca = _asm_proposal_to_candidate_act(bp_prop)
+    bp_gate = cycle.propose_asm_state_transition(
+        bp_ca,
+        goal="asm:claim_registry_real_controller",
+        anchor="real_hyp_1",
+        telemetry=telemetry,
+        step_index=10,
+    )
+    assert bp_gate["approved"] is True
+    hyp1_after = cycle.asm_controller.apply_approved_proposal(
+        bp_prop,
+        bp_gate["receipt"],
+        expected_candidate_digest=bp_ca.digest(),
+    )
+
+    _, ret_prop = cycle.asm_controller.clone().retire_non_destructive(
+        "real_hyp_2",
+        retired_pointer="asm://retired/real/91/real_hyp_2/t3",
+        reason="obsoleto_apos_revisao_real",
+    )
+    ret_ca = _asm_proposal_to_candidate_act(ret_prop)
+    ret_gate = cycle.propose_asm_state_transition(
+        ret_ca,
+        goal="asm:claim_registry_real_controller",
+        anchor="real_hyp_2",
+        telemetry=telemetry,
+        step_index=11,
+    )
+    assert ret_gate["approved"] is True
+    hyp2_retired = cycle.asm_controller.apply_approved_proposal(
+        ret_prop,
+        ret_gate["receipt"],
+        expected_candidate_digest=ret_ca.digest(),
+    )
+    assert hyp2_retired.status is AsmStateStatus.RETIRED
+    assert len(cycle.asm_state_transition_receipts) >= 2
+
+    # 3. Converte o estado real do `cycle.asm_controller` em `WormGraphSnapshot` auditável.
+    mmr_root = "0x" + hyp1_after.canonical_digest()
+    entries = (
+        WormGraphStateEntry(
+            state_id=hyp1_after.slot_id,
+            state_key=f"asm.{hyp1_after.slot_id}",
+            value_digest="0x" + hyp1_after.content_digest,
+            status=StateLifecycleStatus.ACTIVE,
+            created_at_step=1,
+            relevance_bps=int(round(hyp1_after.relevance_score * 10_000)),
+            uncertainty_bps=int(round(hyp1_after.uncertainty * 10_000)),
+            record_hash="0x" + hyp1_after.canonical_digest(),
+            mmr_root=mmr_root,
+            causal_parents=(),
+        ),
+        WormGraphStateEntry(
+            state_id=hyp2_retired.slot_id,
+            state_key=f"asm.{hyp2_retired.slot_id}",
+            value_digest="0x" + hyp2_retired.content_digest,
+            status=StateLifecycleStatus.RETIRED,
+            created_at_step=1,
+            relevance_bps=int(round(hyp2_retired.relevance_score * 10_000)),
+            uncertainty_bps=int(round(hyp2_retired.uncertainty * 10_000)),
+            record_hash="0x" + hyp2_retired.canonical_digest(),
+            mmr_root=mmr_root,
+            causal_parents=(hyp1_after.slot_id,),
+            retired_at_step=3,
+            retirement_reason=ret_prop.reason,
+        ),
+    )
+    transitions = (
+        WormGraphStateTransition(
+            transition_id=f"tx-{bp_prop.proposal_id}",
+            step_index=2,
+            kind=StateTransitionKind.RETROPROPAGATE,
+            state_id=hyp1_after.slot_id,
+            before_relevance_bps=int(round(hyp1_before.relevance_score * 10_000)),
+            after_relevance_bps=int(round(hyp1_after.relevance_score * 10_000)),
+            causal_parents=(hyp1_after.slot_id,),
+            deferred_candidate_act=DeferredCandidateActRecord(
+                act_id=f"act-{bp_prop.proposal_id}",
+                transition_kind=StateTransitionKind.RETROPROPAGATE,
+                state_id=hyp1_after.slot_id,
+                emission_mode=CandidateActEmissionMode.DEFERRED,
+                action_gate_emitted=False,
+                deferred_reason="offline_claim_registry_mirror_from_real_controller",
+                decision_digest="0x" + str(bp_gate["receipt"]["receipt_hash"]),
+            ),
+        ),
+        WormGraphStateTransition(
+            transition_id=f"tx-{ret_prop.proposal_id}",
+            step_index=3,
+            kind=StateTransitionKind.RETIRE,
+            state_id=hyp2_retired.slot_id,
+            before_relevance_bps=int(round(hyp2_retired.relevance_score * 10_000)),
+            after_relevance_bps=int(round(hyp2_retired.relevance_score * 10_000)),
+            deferred_candidate_act=DeferredCandidateActRecord(
+                act_id=f"act-{ret_prop.proposal_id}",
+                transition_kind=StateTransitionKind.RETIRE,
+                state_id=hyp2_retired.slot_id,
+                emission_mode=CandidateActEmissionMode.DEFERRED,
+                action_gate_emitted=False,
+                deferred_reason="offline_claim_registry_mirror_from_real_controller",
+                decision_digest="0x" + str(ret_gate["receipt"]["receipt_hash"]),
+            ),
+        ),
+    )
+    real_snapshot = WormGraphSnapshot(
+        snapshot_id="wg-real-asm-controller-snap-91",
+        captured_at_step=3,
+        working_memory_capacity=cycle.asm_controller.max_active_slots,
+        mmr_root=mmr_root,
+        entries=entries,
+        transitions=transitions,
+        active_working_memory_ids=(hyp1_after.slot_id,),
+        prior_state_ids=(hyp1_after.slot_id, hyp2_retired.slot_id),
+        anchored_root_hashes=(mmr_root,),
+    )
+
+    assert compute_snapshot_digest(real_snapshot).startswith("0x")
+    behavior_results = evaluate_asm_behaviors(real_snapshot)
+    assert len(behavior_results) == 7
+    assert all(res.passed for res in behavior_results)
+
+    evaluator = AsmOfflineEvaluator()
+    bm1_result = evaluator.evaluate_benchmark(
+        AsmBenchmarkId.ASM_BM1_UNCERTAINTY_RETENTION,
+        real_snapshot,
+    )
+    assert bm1_result.passed is True
+    assert bm1_result.claim_status is AsmClaimStatus.VERIFIED_OFFLINE
+    assert bm1_result.epistemic_label == "DERIVADO"
+
+    # Negativo fail-closed sobre o snapshot real: descartar slot incerto ativo refuta o claim.
+    degraded_real = replace(real_snapshot, active_working_memory_ids=())
+    refuted = evaluator.evaluate_benchmark(
+        AsmBenchmarkId.ASM_BM1_UNCERTAINTY_RETENTION,
+        degraded_real,
+    )
+    assert refuted.passed is False
+    assert refuted.claim_status is AsmClaimStatus.REFUTED
+    assert refuted.epistemic_label == "HIPÓTESE"

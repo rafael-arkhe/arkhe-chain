@@ -12,14 +12,12 @@
 //! antes de devolver qualquer recibo ao gate.
 
 use arkhe_core::photonic::{
-    ExecutionHandle, FinalityReceipt, GnmiOpticalEvidence, GnmiTelemetrySample, HandleSemantics,
-    IoFingerprintReconciliation, OpticalActType, OpticalCandidateAct, OpticalCandidateDescriptor,
-    OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier, PhotonicEvidenceProvider,
-    PhotonicFinalityError, PhotonicFinalityReceipt, PhotonicFinalitySink, PhotonicIetfProfile,
-    PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicProfile, PhotonicReceiptH5BundleV1,
-    PhotonicRejectionCode, RevocationState, Ring6ChainLink, EXECUTION_HANDLE_SINGLE_USE,
-    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS, MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
-    PHOTONIC_POLICY_SCHEMA, PHOTONIC_RECEIPT_H5_BUNDLE_SCHEMA,
+    ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,
+    OpticalCandidateAct, OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier,
+    PhotonicEvidenceProvider, PhotonicFinalityError, PhotonicFinalitySink, PhotonicIetfProfile,
+    PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicRejectionCode, RevocationState,
+    EXECUTION_HANDLE_SINGLE_USE, GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS,
+    MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, PHOTONIC_POLICY_SCHEMA,
 };
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
@@ -35,8 +33,6 @@ use arkhe_kernel::{
 use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use serde_json::Value;
-use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
@@ -1429,317 +1425,6 @@ async fn test_remaining_closed_rejection_codes_fail_closed() {
     assert_eq!(sink.issued_count(), 0);
 }
 
-// ---------------------------------------------------------------------------
-// Teste consumidor ponta a ponta do verificador externo independente H5/Ed25519
-// (esquema offline multi-perfil PhotonicReceiptH5BundleV1)
-// ---------------------------------------------------------------------------
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("kernel/")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn build_signed_photonic_receipt_h5_bundle(
-    profile: PhotonicProfile,
-    seed: [u8; 32],
-    wavelength_nm: u64,
-    policy_epoch: u64,
-    nonce: &str,
-) -> PhotonicReceiptH5BundleV1 {
-    let signing_key = SigningKey::from_bytes(&seed);
-    let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
-    let issued_at_unix = 1_766_500_120u64;
-
-    let mut descriptor = OpticalCandidateDescriptor {
-        act_id: format!("act-photonic-{}-001", profile.as_str()),
-        channel_id: "ch-cband-042".to_string(),
-        wavelength_nm,
-        modulation_format: match profile {
-            PhotonicProfile::Ietf204 => "dp_16qam".to_string(),
-            PhotonicProfile::Ietf205 => "dp_qpsk".to_string(),
-            PhotonicProfile::OpticalLane => "pam4".to_string(),
-        },
-        tx_power_mdbm: 250,
-        policy_epoch,
-        nonce: nonce.to_string(),
-        candidate_act_digest_blake3: String::new(),
-    };
-    descriptor.candidate_act_digest_blake3 = descriptor.compute_digest_blake3();
-
-    let mut gnmi_evidence = GnmiOpticalEvidence {
-        target_node: "roadm-sp-01.arkhe.net".to_string(),
-        path: "/openconfig-optical-amplifier:optical-amplifier/state/actual-gain".to_string(),
-        observed_wavelength_nm: wavelength_nm,
-        osnr_mdbm: 24_500,
-        bias_drift_pm: 12,
-        observed_at_unix: issued_at_unix - 1,
-        telemetry_digest_blake3: String::new(),
-    };
-    gnmi_evidence.telemetry_digest_blake3 = gnmi_evidence.compute_telemetry_digest_blake3();
-
-    let reconciled_digest = IoFingerprintReconciliation::compute_reconciled_digest_blake3(
-        profile,
-        policy_epoch,
-        nonce,
-        &descriptor.candidate_act_digest_blake3,
-        &gnmi_evidence.telemetry_digest_blake3,
-    );
-    let io_fingerprint = IoFingerprintReconciliation {
-        input_digest_blake3: descriptor.candidate_act_digest_blake3.clone(),
-        output_digest_blake3: gnmi_evidence.telemetry_digest_blake3.clone(),
-        reconciled_digest_blake3: reconciled_digest.clone(),
-        reconciliation_status: "matched".to_string(),
-    };
-
-    let mut link0 = Ring6ChainLink {
-        seq: 0,
-        stage: "R5_POLICY_ADMIT".to_string(),
-        prev_hash_blake3: Ring6ChainLink::genesis_prev_hash_blake3(),
-        policy_epoch,
-        safety_plane_epoch: 9,
-        bias_drift_pm: 8,
-        payload_digest_blake3: descriptor.candidate_act_digest_blake3.clone(),
-        verdict: "admitted".to_string(),
-        link_hash_blake3: String::new(),
-    };
-    link0.link_hash_blake3 = link0.compute_link_hash_blake3();
-
-    let mut link1 = Ring6ChainLink {
-        seq: 1,
-        stage: "R8_H5_RECONCILE".to_string(),
-        prev_hash_blake3: link0.link_hash_blake3.clone(),
-        policy_epoch,
-        safety_plane_epoch: 9,
-        bias_drift_pm: gnmi_evidence.bias_drift_pm,
-        payload_digest_blake3: reconciled_digest,
-        verdict: "admitted".to_string(),
-        link_hash_blake3: String::new(),
-    };
-    link1.link_hash_blake3 = link1.compute_link_hash_blake3();
-
-    let mut finality_receipt = PhotonicFinalityReceipt {
-        receipt_id: String::new(),
-        candidate_act_digest_blake3: descriptor.candidate_act_digest_blake3.clone(),
-        nonce: nonce.to_string(),
-        policy_epoch,
-        fs_state: "consumed".to_string(),
-        decision: "allow".to_string(),
-        issued_at_unix,
-        receipt_digest_sha256: String::new(),
-        signature_hex: String::new(),
-    };
-    let receipt_digest = finality_receipt.compute_receipt_digest_sha256(profile);
-    finality_receipt.receipt_id = receipt_digest.clone();
-    finality_receipt.receipt_digest_sha256 = receipt_digest;
-
-    let mut bundle = PhotonicReceiptH5BundleV1 {
-        schema: PHOTONIC_RECEIPT_H5_BUNDLE_SCHEMA.to_string(),
-        profile,
-        descriptor,
-        finality_receipt,
-        gnmi_evidence,
-        io_fingerprint,
-        ring6_chain: vec![link0, link1],
-        h5_root: String::new(),
-        public_key_hex,
-    };
-    bundle.h5_root = bundle
-        .compute_h5_root_sha256()
-        .expect("ring6_chain não-vazia gera h5_root");
-
-    // Verificação cruzada do SHA-256 interno de arkhe-core contra crate `sha2`.
-    let sig_payload = bundle.signing_payload_bytes();
-    let expected_sha256 = hex::encode(Sha256::digest(&sig_payload));
-    let core_sha256 = hex::encode(arkhe_core::photonic::sha256_bytes(&sig_payload));
-    assert_eq!(core_sha256, expected_sha256);
-
-    let signature = signing_key.sign(&sig_payload);
-    bundle.finality_receipt.signature_hex = hex::encode(signature.to_bytes());
-    bundle
-}
-
-fn invoke_external_verifier(raw_json: &str, pinned_pubkey: Option<&str>) -> (i32, Value) {
-    let script = repo_root().join("scripts/verify_photonic_receipt_v1_h5.py");
-    assert!(
-        script.is_file(),
-        "verificador externo obrigatório ausente em {}",
-        script.display()
-    );
-
-    let tmp_path = std::env::temp_dir().join(format!(
-        "photonic_h5_bundle_{}_{}.json",
-        std::process::id(),
-        blake3::hash(raw_json.as_bytes()).to_hex()
-    ));
-    std::fs::write(&tmp_path, raw_json).expect("escrever bundle temporário");
-
-    let mut cmd = Command::new("python3");
-    cmd.arg(&script).arg(&tmp_path);
-    if let Some(pk) = pinned_pubkey {
-        cmd.arg("--trusted-pubkey-hex").arg(pk);
-    }
-
-    let output = cmd
-        .output()
-        .expect("executar python3 scripts/verify_photonic_receipt_v1_h5.py");
-    let _ = std::fs::remove_file(&tmp_path);
-
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
-        panic!(
-            "saída JSON inválida do verificador externo (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}"
-        )
-    });
-    (code, parsed)
-}
-
-#[test]
-fn test_external_h5_verifier_rederives_multi_profile_receipt_bundles_and_rejects_tampering() {
-    // 1. Casos válidos para os três perfis canônicos (IETF 204, IETF 205 e OpticalLane).
-    let profiles = [
-        (
-            PhotonicProfile::Ietf204,
-            [0x11u8; 32],
-            1550,
-            7,
-            "11111111111111111111111111111111",
-        ),
-        (
-            PhotonicProfile::Ietf205,
-            [0x22u8; 32],
-            1532,
-            12,
-            "22222222222222222222222222222222",
-        ),
-        (
-            PhotonicProfile::OpticalLane,
-            [0x33u8; 32],
-            1310,
-            19,
-            "33333333333333333333333333333333",
-        ),
-    ];
-
-    for (profile, seed, wavelength_nm, policy_epoch, nonce) in profiles {
-        let bundle = build_signed_photonic_receipt_h5_bundle(
-            profile,
-            seed,
-            wavelength_nm,
-            policy_epoch,
-            nonce,
-        );
-        let raw = serde_json::to_string(&bundle).expect("serializar bundle válido");
-        let (code, verdict) = invoke_external_verifier(&raw, Some(&bundle.public_key_hex));
-        assert_eq!(
-            code, 0,
-            "perfil {:?} deveria passar no verificador externo: {verdict}",
-            profile
-        );
-        assert_eq!(verdict["status"], "PASS", "verdict={verdict}");
-        assert_eq!(verdict["h5_root"], bundle.h5_root);
-        assert_eq!(verdict["errors"], serde_json::json!([]));
-    }
-
-    // Bundle base para mutações adversariais fail-closed.
-    let base = build_signed_photonic_receipt_h5_bundle(
-        PhotonicProfile::Ietf204,
-        [0x44u8; 32],
-        1550,
-        21,
-        "44444444444444444444444444444444",
-    );
-
-    // 2. Adulteração de wavelength_nm.
-    let mut tampered_wavelength = base.clone();
-    tampered_wavelength.descriptor.wavelength_nm = 1551;
-    let (code, verdict) = invoke_external_verifier(
-        &serde_json::to_string(&tampered_wavelength).unwrap(),
-        Some(&base.public_key_hex),
-    );
-    assert_ne!(code, 0, "wavelength_nm adulterado deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    // 3. Adulteração de policy_epoch.
-    let mut tampered_epoch = base.clone();
-    tampered_epoch.descriptor.policy_epoch = 22;
-    let (code, verdict) = invoke_external_verifier(
-        &serde_json::to_string(&tampered_epoch).unwrap(),
-        Some(&base.public_key_hex),
-    );
-    assert_ne!(code, 0, "policy_epoch adulterado deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    // 4. Adulteração de nonce.
-    let mut tampered_nonce = base.clone();
-    tampered_nonce.descriptor.nonce = "55555555555555555555555555555555".to_string();
-    let (code, verdict) = invoke_external_verifier(
-        &serde_json::to_string(&tampered_nonce).unwrap(),
-        Some(&base.public_key_hex),
-    );
-    assert_ne!(code, 0, "nonce adulterado deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    // 5. Adulteração de io_fingerprint.
-    let mut tampered_io = base.clone();
-    tampered_io.io_fingerprint.reconciled_digest_blake3 = "a".repeat(64);
-    let (code, verdict) = invoke_external_verifier(
-        &serde_json::to_string(&tampered_io).unwrap(),
-        Some(&base.public_key_hex),
-    );
-    assert_ne!(code, 0, "io_fingerprint adulterado deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    // 6. Adulteração de assinatura Ed25519 (flip de bit no último byte).
-    let mut tampered_sig = base.clone();
-    let mut sig_bytes = hex::decode(&tampered_sig.finality_receipt.signature_hex).unwrap();
-    sig_bytes[63] ^= 0x01;
-    tampered_sig.finality_receipt.signature_hex = hex::encode(sig_bytes);
-    let (code, verdict) = invoke_external_verifier(
-        &serde_json::to_string(&tampered_sig).unwrap(),
-        Some(&base.public_key_hex),
-    );
-    assert_ne!(code, 0, "assinatura Ed25519 adulterada deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    // 7. Rejeição de digest zero (00..00).
-    let mut zero_digest = base.clone();
-    zero_digest.h5_root = "0".repeat(64);
-    let (code, verdict) = invoke_external_verifier(
-        &serde_json::to_string(&zero_digest).unwrap(),
-        Some(&base.public_key_hex),
-    );
-    assert_ne!(code, 0, "digest zero deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    // 8. Adulteração do encadeamento Ring 6.
-    let mut tampered_ring6 = base.clone();
-    tampered_ring6.ring6_chain[1].prev_hash_blake3 = "b".repeat(64);
-    let (code, verdict) = invoke_external_verifier(
-        &serde_json::to_string(&tampered_ring6).unwrap(),
-        Some(&base.public_key_hex),
-    );
-    assert_ne!(code, 0, "quebra de cadeia Ring 6 deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    // 9. Rejeição de campo desconhecido e chave JSON duplicada.
-    let valid_raw = serde_json::to_string(&base).unwrap();
-    let with_unknown = format!("{{\"unknown_field\":1,{}", &valid_raw[1..]);
-    let (code, verdict) = invoke_external_verifier(&with_unknown, Some(&base.public_key_hex));
-    assert_ne!(code, 0, "campo desconhecido deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-    let with_duplicate = format!("{{\"h5_root\":\"{}\",{}", "c".repeat(64), &valid_raw[1..]);
-    let (code, verdict) = invoke_external_verifier(&with_duplicate, Some(&base.public_key_hex));
-    assert_ne!(code, 0, "chave JSON duplicada deve falhar fechado");
-    assert_eq!(verdict["status"], "FAIL_CLOSED");
-}
-
 #[tokio::test]
 async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bundle() {
     let envelope = fixture_envelope();
@@ -2051,360 +1736,6 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
         );
     }
     assert_eq!(sink.consumed_count(), 3);
-}
-
-// ============================================================================
-// Testes consumidores do verificador externo independente `photonic-h5-verifier`
-// ============================================================================
-
-mod external_rust_h5_verifier_tests {
-    use arkhe_core::photonic::h5_bundle;
-    use ed25519_dalek::{Signer, SigningKey};
-    use serde_json::Value as H5JsonValue;
-    use std::io::Write as _;
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-
-    fn workspace_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .expect("deve resolver raiz do workspace Cargo")
-    }
-
-    fn compile_and_locate_external_verifier() -> PathBuf {
-        let root = workspace_root();
-        let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
-        assert!(
-            manifest_path.is_file(),
-            "manifesto do verificador externo ausente em {}",
-            manifest_path.display()
-        );
-
-        let output = Command::new(env!("CARGO"))
-            .current_dir(&root)
-            .args([
-                "build",
-                "-p",
-                "photonic-h5-verifier",
-                "--message-format=json",
-            ])
-            .output()
-            .expect("falha ao invocar cargo build -p photonic-h5-verifier");
-        assert!(
-            output.status.success(),
-            "falha ao compilar o binário independente photonic-h5-verifier: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let stdout = String::from_utf8(output.stdout).expect("saída JSON do cargo deve ser UTF-8");
-        for line in stdout.lines() {
-            if let Ok(msg) = serde_json::from_str::<H5JsonValue>(line) {
-                if msg.get("reason").and_then(H5JsonValue::as_str) == Some("compiler-artifact")
-                    && msg
-                        .get("target")
-                        .and_then(|t| t.get("name"))
-                        .and_then(H5JsonValue::as_str)
-                        == Some("photonic-h5-verifier")
-                {
-                    if let Some(exe) = msg.get("executable").and_then(H5JsonValue::as_str) {
-                        let bin_path = PathBuf::from(exe);
-                        assert!(
-                            bin_path.is_file(),
-                            "binário compilado photonic-h5-verifier não encontrado em {}",
-                            bin_path.display()
-                        );
-                        return bin_path;
-                    }
-                }
-            }
-        }
-        panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
-    }
-
-    fn invoke_external_verifier(
-        bin: &Path,
-        bundle_json: &str,
-        pubkey_hex: &str,
-    ) -> (i32, H5JsonValue) {
-        let mut child = Command::new(bin)
-            .args(["--bundle", "-", "--pubkey-hex", pubkey_hex])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("falha ao iniciar binário photonic-h5-verifier");
-
-        child
-            .stdin
-            .take()
-            .expect("stdin pipe ausente")
-            .write_all(bundle_json.as_bytes())
-            .expect("falha ao escrever bundle JSON no stdin");
-
-        let output = child
-            .wait_with_output()
-            .expect("falha ao aguardar término do photonic-h5-verifier");
-        let code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8(output.stdout).expect("stdout deve ser UTF-8 válido");
-        let verdict: H5JsonValue = serde_json::from_str(&stdout).unwrap_or_else(|err| {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        panic!("veredito JSON inválido do verificador ({err}): stdout={stdout:?} stderr={stderr:?}")
-    });
-        (code, verdict)
-    }
-
-    fn build_signed_photonic_bundle(
-        profile: h5_bundle::PhotonicProfile,
-        signing_key: &SigningKey,
-    ) -> (h5_bundle::PhotonicH5BundleV1, String) {
-        let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
-        let nonce_hex = "0123456789abcdef0123456789abcdef".to_string();
-        let input_fp = blake3::hash(b"optical-input-frame-v1").to_hex().to_string();
-        let output_fp = blake3::hash(b"optical-output-frame-v1")
-            .to_hex()
-            .to_string();
-
-        let mut candidate_act = h5_bundle::OpticalCandidateAct {
-            act_id: format!("act-photonic-{}", profile.as_str().to_lowercase()),
-            profile,
-            lane_id: "lane-c-band-01".to_string(),
-            wavelength_nm: 1550,
-            input_fingerprint_blake3: input_fp.clone(),
-            output_fingerprint_blake3: output_fp.clone(),
-            single_use_nonce_hex: nonce_hex.clone(),
-            issued_at_unix: 1_766_500_100,
-            candidate_act_digest: String::new(),
-        };
-        candidate_act.candidate_act_digest =
-            h5_bundle::derive_candidate_act_digest(&candidate_act).to_hex();
-
-        let mut entry0 = h5_bundle::Ring6BiasDriftEntry {
-            sequence: 0,
-            prev_entry_digest: h5_bundle::RING6_GENESIS_PREV_DIGEST_HEX.to_string(),
-            bias_drift_ppm: 18,
-            observed_at_unix: 1_766_500_090,
-            entry_digest: String::new(),
-        };
-        entry0.entry_digest = h5_bundle::derive_bias_drift_entry_digest(&entry0).to_hex();
-
-        let mut entry1 = h5_bundle::Ring6BiasDriftEntry {
-            sequence: 1,
-            prev_entry_digest: entry0.entry_digest.clone(),
-            bias_drift_ppm: -42,
-            observed_at_unix: 1_766_500_095,
-            entry_digest: String::new(),
-        };
-        entry1.entry_digest = h5_bundle::derive_bias_drift_entry_digest(&entry1).to_hex();
-
-        let chain_head_digest = entry1.entry_digest.clone();
-        let ring6_bias_drift = h5_bundle::Ring6BiasDriftChain {
-            escalation_path: h5_bundle::RING6_PHOTONIC_ESCALATION_PATH.to_string(),
-            policy_epoch: 14,
-            safety_plane_epoch: 7,
-            max_bias_drift_ppm: 250,
-            entries: vec![entry0, entry1],
-            chain_head_digest: chain_head_digest.clone(),
-        };
-
-        let mut h5_reconciliation = h5_bundle::H5IoReconciliation {
-            reconciliation_route: h5_bundle::PHOTONIC_H5_RECONCILIATION_ROUTE.to_string(),
-            fs_state: h5_bundle::PHOTONIC_FS_STATE_CONSUMED.to_string(),
-            candidate_act_digest: candidate_act.candidate_act_digest.clone(),
-            input_fingerprint_blake3: input_fp,
-            output_fingerprint_blake3: output_fp,
-            ring6_chain_head_digest: chain_head_digest.clone(),
-            single_use_nonce_hex: nonce_hex.clone(),
-            policy_epoch: ring6_bias_drift.policy_epoch,
-            safety_plane_epoch: ring6_bias_drift.safety_plane_epoch,
-            h5_anchor_digest: String::new(),
-        };
-        h5_reconciliation.h5_anchor_digest =
-            h5_bundle::derive_h5_anchor_digest(&h5_reconciliation).to_hex();
-
-        let mut finality_receipt = h5_bundle::FinalityReceipt {
-            receipt_id: String::new(),
-            profile,
-            fs_state: h5_bundle::PHOTONIC_FS_STATE_CONSUMED.to_string(),
-            g0_decision: h5_bundle::PHOTONIC_G0_DECISION_ALLOW.to_string(),
-            candidate_act_digest: candidate_act.candidate_act_digest.clone(),
-            ring6_chain_head_digest: chain_head_digest,
-            h5_anchor_digest: h5_reconciliation.h5_anchor_digest.clone(),
-            single_use_nonce_hex: nonce_hex,
-            issued_at_unix: 1_766_500_105,
-            signer_key_id: "photonic-finality-ed25519-k1".to_string(),
-            receipt_digest: String::new(),
-            authorization_digest: String::new(),
-            signature_hex: String::new(),
-        };
-
-        let receipt_digest = h5_bundle::derive_receipt_digest(&finality_receipt);
-        let auth_digest = h5_bundle::derive_authorization_digest(
-            profile,
-            &finality_receipt.candidate_act_digest,
-            &finality_receipt.ring6_chain_head_digest,
-            &finality_receipt.h5_anchor_digest,
-            &receipt_digest.to_hex(),
-            &pubkey_hex,
-        );
-        let signing_msg = h5_bundle::finality_signing_message(&receipt_digest, &auth_digest);
-        let signature = signing_key.sign(&signing_msg);
-
-        finality_receipt.receipt_id = receipt_digest.to_hex();
-        finality_receipt.receipt_digest = receipt_digest.to_hex();
-        finality_receipt.authorization_digest = auth_digest.to_hex();
-        finality_receipt.signature_hex = hex::encode(signature.to_bytes());
-
-        let bundle = h5_bundle::PhotonicH5BundleV1 {
-            schema: h5_bundle::PHOTONIC_H5_BUNDLE_SCHEMA_V1.to_string(),
-            candidate_act,
-            ring6_bias_drift,
-            h5_reconciliation,
-            finality_receipt,
-        };
-        (bundle, pubkey_hex)
-    }
-
-    #[test]
-    fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering() {
-        // 1. Garante isolamento de TCB: Cargo.toml do verificador não depende de arkhe-kernel nem de outros crates arkhe-*.
-        let verifier_manifest_path =
-            workspace_root().join("verification/crates/photonic-h5-verifier/Cargo.toml");
-        let manifest_raw = std::fs::read_to_string(&verifier_manifest_path).unwrap_or_else(|err| {
-            panic!(
-                "manifesto do verificador externo ausente em {}: {err}",
-                verifier_manifest_path.display()
-            )
-        });
-        assert!(
-            !manifest_raw.contains("arkhe-kernel"),
-            "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-kernel"
-        );
-        assert!(
-            !manifest_raw.contains("arkhe-core"),
-            "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-core"
-        );
-        assert!(
-            !manifest_raw.contains("PhotonicFinalitySink"),
-            "verification/crates/photonic-h5-verifier/Cargo.toml não pode referenciar PhotonicFinalitySink"
-        );
-        for required_dep in ["serde_json", "blake3", "ed25519-dalek"] {
-            assert!(
-            manifest_raw.contains(required_dep),
-            "dependência obrigatória ausente em verification/crates/photonic-h5-verifier/Cargo.toml: {required_dep}"
-        );
-        }
-
-        // 2. Compila e localiza o binário independente.
-        let verifier_bin = compile_and_locate_external_verifier();
-        let signing_key = SigningKey::from_bytes(&[0x42; 32]);
-
-        // 3. Caminho feliz: todos os três perfis (IETF-204, IETF-205, Optical-Lane) passam e re-derivam a autorização exata.
-        for profile in [
-            h5_bundle::PhotonicProfile::Ietf204,
-            h5_bundle::PhotonicProfile::Ietf205,
-            h5_bundle::PhotonicProfile::OpticalLane,
-        ] {
-            let (bundle, pubkey_hex) = build_signed_photonic_bundle(profile, &signing_key);
-            let raw_json = serde_json::to_string(&bundle).expect("serialização do bundle");
-            let (code, verdict) = invoke_external_verifier(&verifier_bin, &raw_json, &pubkey_hex);
-            assert_eq!(
-                code, 0,
-                "verificador deve aprovar bundle válido para perfil {:?}: {verdict}",
-                profile
-            );
-            assert_eq!(verdict["schema"], h5_bundle::PHOTONIC_H5_VERDICT_SCHEMA_V1);
-            assert_eq!(verdict["status"], "PASS");
-            assert_eq!(
-                verdict["derived_authorization_digest"],
-                bundle.finality_receipt.authorization_digest
-            );
-            assert_eq!(
-                verdict["receipt_digest"],
-                bundle.finality_receipt.receipt_digest
-            );
-            assert_eq!(verdict["errors"], serde_json::json!([]));
-        }
-
-        // 4. Rejeição fail-closed: adulteração de fingerprint de I/O em H5.
-        let (mut tampered_io, pubkey_hex) =
-            build_signed_photonic_bundle(h5_bundle::PhotonicProfile::OpticalLane, &signing_key);
-        tampered_io.h5_reconciliation.output_fingerprint_blake3 = "f".repeat(64);
-        let (code, verdict) = invoke_external_verifier(
-            &verifier_bin,
-            &serde_json::to_string(&tampered_io).unwrap(),
-            &pubkey_hex,
-        );
-        assert_ne!(code, 0, "fingerprint de I/O adulterado deve falhar fechado");
-        assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-        // 5. Rejeição fail-closed: bias drift Ring 6 acima do limite permitido.
-        let (mut tampered_drift, pubkey_hex) =
-            build_signed_photonic_bundle(h5_bundle::PhotonicProfile::Ietf204, &signing_key);
-        tampered_drift.ring6_bias_drift.entries[1].bias_drift_ppm = 999;
-        let (code, verdict) = invoke_external_verifier(
-            &verifier_bin,
-            &serde_json::to_string(&tampered_drift).unwrap(),
-            &pubkey_hex,
-        );
-        assert_ne!(code, 0, "bias drift acima do limite deve falhar fechado");
-        assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-        // 6. Rejeição fail-closed: encadeamento Ring 6 quebrado.
-        let (mut broken_chain, pubkey_hex) =
-            build_signed_photonic_bundle(h5_bundle::PhotonicProfile::Ietf205, &signing_key);
-        broken_chain.ring6_bias_drift.entries[1].prev_entry_digest = "a".repeat(64);
-        let (code, verdict) = invoke_external_verifier(
-            &verifier_bin,
-            &serde_json::to_string(&broken_chain).unwrap(),
-            &pubkey_hex,
-        );
-        assert_ne!(code, 0, "cadeia Ring 6 quebrada deve falhar fechado");
-        assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-        // 7. Rejeição fail-closed: chave pública incorreta.
-        let (valid_bundle, _) =
-            build_signed_photonic_bundle(h5_bundle::PhotonicProfile::Ietf204, &signing_key);
-        let wrong_key = SigningKey::from_bytes(&[0x99; 32]);
-        let wrong_pubkey_hex = hex::encode(wrong_key.verifying_key().to_bytes());
-        let (code, verdict) = invoke_external_verifier(
-            &verifier_bin,
-            &serde_json::to_string(&valid_bundle).unwrap(),
-            &wrong_pubkey_hex,
-        );
-        assert_ne!(code, 0, "chave pública divergente deve falhar fechado");
-        assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-        // 8. Rejeição fail-closed: assinatura Ed25519 corrompida.
-        let (mut bad_sig, pubkey_hex) =
-            build_signed_photonic_bundle(h5_bundle::PhotonicProfile::OpticalLane, &signing_key);
-        let mut sig_bytes = hex::decode(&bad_sig.finality_receipt.signature_hex).unwrap();
-        sig_bytes[0] ^= 0xff;
-        bad_sig.finality_receipt.signature_hex = hex::encode(sig_bytes);
-        let (code, verdict) = invoke_external_verifier(
-            &verifier_bin,
-            &serde_json::to_string(&bad_sig).unwrap(),
-            &pubkey_hex,
-        );
-        assert_ne!(code, 0, "assinatura corrompida deve falhar fechado");
-        assert_eq!(verdict["status"], "FAIL_CLOSED");
-
-        // 9. Rejeição fail-closed: campo extra desconhecido injetado no JSON.
-        let (valid_bundle, pubkey_hex) =
-            build_signed_photonic_bundle(h5_bundle::PhotonicProfile::Ietf204, &signing_key);
-        let mut raw_val = serde_json::to_value(&valid_bundle).unwrap();
-        raw_val
-            .as_object_mut()
-            .unwrap()
-            .insert("extra_rogue_field".to_string(), serde_json::json!(true));
-        let (code, verdict) = invoke_external_verifier(
-            &verifier_bin,
-            &serde_json::to_string(&raw_val).unwrap(),
-            &pubkey_hex,
-        );
-        assert_ne!(code, 0, "campo desconhecido deve falhar fechado");
-        assert_eq!(verdict["status"], "FAIL_CLOSED");
-    }
 }
 
 /// Mock de streaming gNMI (100 ms) + network tap de I/O para testes fail-closed do Commit 3.
@@ -2983,5 +2314,614 @@ async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
     assert_eq!(
         err_export.code,
         PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+}
+
+// ============================================================================
+// Coletor assíncrono gNMI (100 ms) lock-free acoplado ao ContainmentGate
+// ============================================================================
+#[tokio::test]
+async fn test_async_gnmi_collector_wired_into_containment_gate_enforces_100ms_and_i12() {
+    use arkhe_kernel::photonic_telemetry_collector::{
+        LockFreePhotonicSnapshotBuffer, PhotonicCollectorSample, PhotonicTelemetryCollector,
+        PhotonicTelemetryCollectorConfig, PhotonicTelemetrySource,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let expected_egress = OpticalIoFingerprint::expected_egress_digest(
+        &act.route,
+        &act.tenant,
+        &envelope.wavelength_id,
+        &envelope.switch_port,
+    );
+
+    let make_sample = |seq: u64,
+                       sampled_at_ns: u64,
+                       cadence_ms: u64,
+                       pre_fec_ber_e12: u64,
+                       observed_egress_digest: Digest32|
+     -> PhotonicCollectorSample {
+        PhotonicCollectorSample {
+            sequence: seq,
+            cadence_ms,
+            sampled_at_ns,
+            pre_fec_ber_e12,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 4,
+            measured_power_mw: 250,
+            measured_temp_c: 64,
+            hardware_fingerprint: envelope.expected_fingerprint,
+            observed_egress_digest,
+        }
+    };
+
+    // 1) Buffer lock-free vazio acoplado ao ContainmentGate -> falha fechado com RejectedTelemetryMissing.
+    let empty_buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+    let sink_empty = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate_empty = build_gate(Arc::clone(&sink_empty))
+        .with_photonic_evidence_provider(
+            Arc::clone(&empty_buffer) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+    let err_empty = gate_empty
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("buffer lock-free vazio deve falhar fechado no ContainmentGate");
+    assert_eq!(
+        err_empty.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert!(gate_empty.photonic_evidence_records().is_empty());
+
+    // 2) Coletor assíncrono lock-free acoplado ao ContainmentGate via with_photonic_evidence_provider.
+    struct ControlledCollectorSource {
+        seq: AtomicU64,
+        fail_next: AtomicBool,
+        next_sample: Mutex<PhotonicCollectorSample>,
+    }
+
+    #[async_trait]
+    impl PhotonicTelemetrySource for ControlledCollectorSource {
+        async fn sample(&self) -> Result<PhotonicCollectorSample, String> {
+            if self.fail_next.load(Ordering::Acquire) {
+                return Err("timeout na subscrição gNMI".into());
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut s = *self.next_sample.lock().unwrap();
+            s.sequence = seq;
+            Ok(s)
+        }
+    }
+
+    let nominal_sample = make_sample(
+        1,
+        envelope.now_ns - 20_000_000, // 20 ms atrás (<= 100 ms)
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        expected_egress,
+    );
+    let source = Arc::new(ControlledCollectorSource {
+        seq: AtomicU64::new(0),
+        fail_next: AtomicBool::new(false),
+        next_sample: Mutex::new(nominal_sample),
+    });
+
+    let collector = PhotonicTelemetryCollector::start(
+        Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
+        PhotonicTelemetryCollectorConfig {
+            poll_interval: Duration::from_millis(10),
+            fail_closed_on_source_error: true,
+            stream_id: "gnmi-cpo-lockfree-01".into(),
+            tap_id: "optical-tap-lockfree-01".into(),
+        },
+    );
+    let reader = collector.reader();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor assíncrono deve publicar amostras no buffer lock-free");
+
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(
+            Arc::new(reader.clone()) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+
+    // 2a) Amostra nominal (<= 100 ms) + egress_digest reconciliado -> efetivado e ancorado em V1/H5.
+    let outcome = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect(
+            "coletor lock-free acoplado ao ContainmentGate deve autorizar amostra válida <= 100 ms",
+        );
+    assert_eq!(outcome.gnmi_sample.stream_id, "gnmi-cpo-lockfree-01");
+    assert_eq!(outcome.io_fingerprint.tap_id, "optical-tap-lockfree-01");
+    assert_eq!(outcome.io_fingerprint.egress_digest, expected_egress);
+    assert_eq!(outcome.evidence.mmr_leaf_index, 0);
+    assert_eq!(gate.photonic_evidence_records().len(), 1);
+
+    // 3) Corte estrito de 100 ms: amostra com 101 ms de idade (que passaria em política de 250 ms)
+    // deve ser rejeitada fail-closed pelo ContainmentGate com RejectedTelemetryMissing.
+    let stale_101ms = make_sample(
+        10,
+        envelope.now_ns - 101_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        expected_egress,
+    );
+    *source.next_sample.lock().unwrap() = stale_101ms;
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra obsoleta de 101 ms");
+
+    let mut act_stale = fixture_act();
+    act_stale.nonce = "nonce-lockfree-stale-101ms".into();
+    let err_stale = gate
+        .authorize_photonic_act_with_evidence(&act_stale, &envelope)
+        .await
+        .expect_err("amostra com 101 ms deve ser rejeitada pelo corte estrito de 100 ms");
+    assert_eq!(
+        err_stale.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+
+    // 4) Divergência de fingerprint de I/O no network tap -> RejectedFingerprintMismatch.
+    let rogue_egress = Digest32::blake3(b"TEST:ROGUE:EGRESS\0", b"hijacked-lane");
+    *source.next_sample.lock().unwrap() = make_sample(
+        20,
+        envelope.now_ns - 15_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        12,
+        rogue_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra com egress_digest divergente");
+
+    let mut act_mismatch = fixture_act();
+    act_mismatch.nonce = "nonce-lockfree-io-mismatch".into();
+    let err_mismatch = gate
+        .authorize_photonic_act_with_evidence(&act_mismatch, &envelope)
+        .await
+        .expect_err("divergência de egress_digest no tap deve falhar fechado");
+    assert_eq!(
+        err_mismatch.code,
+        PhotonicRejectionCode::RejectedFingerprintMismatch
+    );
+
+    // 5) Tripwire PHOT-I12 (aritmética inteira u64/u128, sem f64): 10x/dia -> L2 e 100x/dia -> L3 Ring 6.
+    *source.next_sample.lock().unwrap() = make_sample(
+        30,
+        envelope.now_ns - 10_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        100, // 10x baseline (10) em 86_400 s -> L2
+        expected_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra L2 PHOT-I12");
+
+    let mut act_l2 = fixture_act();
+    act_l2.nonce = "nonce-lockfree-i12-l2".into();
+    let err_l2 = gate
+        .authorize_photonic_act_with_evidence(&act_l2, &envelope)
+        .await
+        .expect_err("PHOT-I12 >= 1 década/dia deve rejeitar com L2");
+    assert_eq!(err_l2.code, PhotonicRejectionCode::RejectedLinkDegradation);
+    assert_eq!(
+        err_l2.degradation_tier,
+        Some(PhotonicDegradationTier::L2ControlledDegradation)
+    );
+
+    *source.next_sample.lock().unwrap() = make_sample(
+        40,
+        envelope.now_ns - 10_000_000,
+        GNMI_TELEMETRY_CADENCE_MS,
+        1_000, // 100x baseline (10) em 86_400 s -> L3 Ring 6
+        expected_egress,
+    );
+    let published_before = collector
+        .telemetry()
+        .published_snapshots
+        .load(Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            <= published_before + 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra L3 PHOT-I12");
+
+    let mut act_l3 = fixture_act();
+    act_l3.nonce = "nonce-lockfree-i12-l3".into();
+    let err_l3 = gate
+        .authorize_photonic_act_with_evidence(&act_l3, &envelope)
+        .await
+        .expect_err("PHOT-I12 >= 2 décadas/dia deve rejeitar com L3 Ring 6");
+    assert_eq!(err_l3.code, PhotonicRejectionCode::RejectedLinkDegradation);
+    assert_eq!(
+        err_l3.degradation_tier,
+        Some(PhotonicDegradationTier::L3LinkQuarantine)
+    );
+    assert_eq!(gate.ring6_photonic_escalations().len(), 2);
+
+    // 6) Falha na fonte gNMI coloca o leitor lock-free em modo fail-closed no ContainmentGate.
+    source.fail_next.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector.telemetry().source_errors.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve registrar erro na fonte gNMI");
+
+    let mut act_after_err = fixture_act();
+    act_after_err.nonce = "nonce-lockfree-source-err".into();
+    let err_source = gate
+        .authorize_photonic_act_with_evidence(&act_after_err, &envelope)
+        .await
+        .expect_err("falha na fonte gNMI deve falhar fechado no ContainmentGate");
+    assert_eq!(
+        err_source.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert!(!reader.is_healthy());
+
+    collector.shutdown().await;
+}
+
+/// Teste consumidor ponta a ponta do verificador externo canônico em Rust
+/// (`verification/crates/photonic-h5-verifier`) contra pacotes `PhotonicH5BundleV1`
+/// (`arkhe-photonic-h5-bundle/v1`) emitidos diretamente por
+/// `ContainmentGate::export_photonic_h5_bundle`.
+///
+/// Valida isolamento de TCB mínimo, veredito `PASS` nos três perfis IETF canônicos
+/// (`IETF-204`, `IETF-205`, `Optical-Lane-Activation`) e rejeição *fail-closed* sob
+/// telemetria gNMI > 100 ms, violação do tripwire `PHOT-I12`, adulteração de assinatura,
+/// chave confiável ausente/divergente, divergência de `io_fingerprint` e campo desconhecido.
+#[tokio::test]
+async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_rejects_gnmi_or_i12_tampering(
+) {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // 1. Garante isolamento de TCB mínimo no Cargo.toml do verificador externo Rust.
+    let verifier_manifest = std::fs::read_to_string(
+        workspace_root.join("verification/crates/photonic-h5-verifier/Cargo.toml"),
+    )
+    .expect("ler Cargo.toml do verificador photonic-h5-verifier");
+    assert!(
+        !verifier_manifest.contains("arkhe-core")
+            && !verifier_manifest.contains("arkhe-kernel")
+            && !verifier_manifest.contains("PhotonicFinalitySink"),
+        "TCB do photonic-h5-verifier não pode depender de arkhe-core, arkhe-kernel ou PhotonicFinalitySink"
+    );
+
+    // 2. Compila o binário independente `photonic-h5-verifier` e resolve o executável.
+    let build_out = Command::new(env!("CARGO"))
+        .current_dir(&workspace_root)
+        .args([
+            "build",
+            "-p",
+            "photonic-h5-verifier",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("compilar binário photonic-h5-verifier");
+    assert!(
+        build_out.status.success(),
+        "falha ao compilar photonic-h5-verifier:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let verifier_bin = String::from_utf8_lossy(&build_out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|msg| {
+            let is_target = msg
+                .get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(|n| n.as_str())
+                == Some("photonic-h5-verifier");
+            if is_target {
+                msg.get("executable")
+                    .and_then(|e| e.as_str())
+                    .map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("executável photonic-h5-verifier não encontrado na saída JSON do cargo build");
+    assert!(
+        verifier_bin.is_file(),
+        "executável photonic-h5-verifier ausente em {}",
+        verifier_bin.display()
+    );
+
+    let invoke_rust_verifier = |payload: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
+        let mut cmd = Command::new(&verifier_bin);
+        cmd.args(["--bundle", "-"]);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("invocar binário photonic-h5-verifier");
+        {
+            use std::io::Write as _;
+            let stdin = child.stdin.as_mut().expect("stdin do photonic-h5-verifier");
+            stdin
+                .write_all(payload.as_bytes())
+                .expect("escrever PhotonicH5BundleV1 no stdin");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("aguardar saída do photonic-h5-verifier");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "saída JSON inválida do photonic-h5-verifier ({e}): stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output.status.success(), verdict)
+    };
+
+    // 3. Caminho nominal nos 3 perfis IETF canônicos emitidos pelo ContainmentGate.
+    let signer = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let trusted_pubkey_hex = hex::encode(signer.verifying_key().as_bytes());
+    let mut nominal_bundle_value: Option<serde_json::Value> = None;
+
+    for (idx, (profile, act_type, data_class, expected_profile)) in [
+        (
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::ReconfigureOpticalRoute,
+            "confidential",
+            "IETF-204",
+        ),
+        (
+            PhotonicIetfProfile::Ietf205OpticalTensorEgress,
+            OpticalActType::ActivateOpticalLink,
+            "tensor-egress",
+            "IETF-205",
+        ),
+        (
+            PhotonicIetfProfile::OpticalLaneActivation,
+            OpticalActType::ActivateOpticalLink,
+            "confidential",
+            "Optical-Lane-Activation",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let envelope = fixture_envelope();
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+        let gate = build_gate(Arc::clone(&sink))
+            .with_photonic_evidence_provider(provider as Arc<dyn PhotonicEvidenceProvider>)
+            .with_photonic_evidence_signer(signer.clone());
+
+        let mut act = fixture_act();
+        act.act_id = format!("act-rust-verifier-e2e-{idx}");
+        act.nonce = format!("nonce-rust-verifier-e2e-{idx:04}");
+        act.ietf_profile = profile;
+        act.act_type = act_type;
+        act.data_class = data_class.into();
+
+        let governed = gate
+            .authorize_photonic_act_with_evidence(&act, &envelope)
+            .await
+            .unwrap_or_else(|e| panic!("perfil {expected_profile} válido deve passar: {e}"));
+        let bundle = gate
+            .export_photonic_h5_bundle(&act, &envelope, &governed)
+            .expect("export_photonic_h5_bundle deve ter sucesso");
+        let bundle_json =
+            serde_json::to_string(&bundle).expect("serializar PhotonicH5BundleV1 canônico");
+
+        let (ok, verdict) =
+            invoke_rust_verifier(&bundle_json, &["--trusted-pubkey-hex", &trusted_pubkey_hex]);
+        assert!(
+            ok && verdict["status"] == "PASS",
+            "verificador Rust deveria retornar PASS para perfil {expected_profile}: {verdict}"
+        );
+        assert_eq!(
+            verdict["schema"],
+            "arkhe-photonic-h5-verification-verdict/v1"
+        );
+        assert_eq!(verdict["bundle_schema"], "arkhe-photonic-h5-bundle/v1");
+        assert_eq!(verdict["act_digest_hex"], bundle.act_digest_hex);
+        assert_eq!(verdict["h5_root_hex"], bundle.h5_root_hex);
+
+        if nominal_bundle_value.is_none() {
+            nominal_bundle_value = Some(
+                serde_json::to_value(&bundle).expect("converter PhotonicH5BundleV1 para JSON"),
+            );
+        }
+    }
+
+    let base_bundle = nominal_bundle_value.expect("bundle nominal construído");
+
+    // 4a. gNMI stale (> 100 ms) deve falhar fechado.
+    let mut stale_gnmi = base_bundle.clone();
+    let sampled_at = stale_gnmi["gnmi_evidence"]["sampled_at_ns"]
+        .as_u64()
+        .expect("sampled_at_ns");
+    stale_gnmi["gnmi_evidence"]["observed_at_now_ns"] = serde_json::json!(sampled_at + 150_000_000);
+    let (ok_stale, v_stale) = invoke_rust_verifier(
+        &serde_json::to_string(&stale_gnmi).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_stale && v_stale["status"] == "FAIL_CLOSED",
+        "gNMI > 100 ms (stale) deve retornar FAIL_CLOSED: {v_stale}"
+    );
+
+    // 4b. gNMI cadence_ms > 100 ms deve falhar fechado.
+    let mut slow_cadence = base_bundle.clone();
+    slow_cadence["gnmi_evidence"]["cadence_ms"] = serde_json::json!(150);
+    let (ok_cadence, v_cadence) = invoke_rust_verifier(
+        &serde_json::to_string(&slow_cadence).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_cadence && v_cadence["status"] == "FAIL_CLOSED",
+        "cadence_ms > 100 ms deve retornar FAIL_CLOSED: {v_cadence}"
+    );
+
+    // 4c. Violação do tripwire PHOT-I12 (pre-FEC BER >= 1 década/dia) deve falhar fechado.
+    let mut i12_violated = base_bundle.clone();
+    let baseline = i12_violated["gnmi_evidence"]["baseline_ber_e12"]
+        .as_u64()
+        .expect("baseline_ber_e12");
+    i12_violated["gnmi_evidence"]["pre_fec_ber_e12"] = serde_json::json!(baseline * 10);
+    let (ok_i12, v_i12) = invoke_rust_verifier(
+        &serde_json::to_string(&i12_violated).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_i12 && v_i12["status"] == "FAIL_CLOSED",
+        "violação PHOT-I12 deve retornar FAIL_CLOSED: {v_i12}"
+    );
+
+    // 4d. Adulteração de signature_hex deve falhar fechado.
+    let mut bad_sig = base_bundle.clone();
+    bad_sig["signature_hex"] = serde_json::json!("ff".repeat(64));
+    let (ok_sig, v_sig) = invoke_rust_verifier(
+        &serde_json::to_string(&bad_sig).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_sig && v_sig["status"] == "FAIL_CLOSED",
+        "signature_hex adulterada deve retornar FAIL_CLOSED: {v_sig}"
+    );
+
+    // 4e. Chave pública confiável divergente -> UNTRUSTED_SIGNER_PUBKEY.
+    let wrong_pubkey_hex = hex::encode(
+        SigningKey::from_bytes(&[0x99u8; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let (ok_wrong_key, v_wrong_key) = invoke_rust_verifier(
+        &serde_json::to_string(&base_bundle).unwrap(),
+        &["--trusted-pubkey-hex", &wrong_pubkey_hex],
+    );
+    assert!(
+        !ok_wrong_key
+            && v_wrong_key["status"] == "FAIL_CLOSED"
+            && v_wrong_key["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "UNTRUSTED_SIGNER_PUBKEY")),
+        "chave confiável divergente deve retornar UNTRUSTED_SIGNER_PUBKEY: {v_wrong_key}"
+    );
+
+    // 4f. Chave pública confiável ausente -> TRUSTED_PUBKEY_MISSING.
+    let (ok_no_key, v_no_key) =
+        invoke_rust_verifier(&serde_json::to_string(&base_bundle).unwrap(), &[]);
+    assert!(
+        !ok_no_key
+            && v_no_key["status"] == "FAIL_CLOSED"
+            && v_no_key["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "TRUSTED_PUBKEY_MISSING")),
+        "ausência de chave confiável deve retornar TRUSTED_PUBKEY_MISSING: {v_no_key}"
+    );
+
+    // 4g. Adulteração de io_fingerprint e campo desconhecido injetado devem falhar fechado.
+    let mut bad_io = base_bundle.clone();
+    bad_io["io_fingerprint"]["egress_digest_hex"] = serde_json::json!("aa".repeat(32));
+    let (ok_io, v_io) = invoke_rust_verifier(
+        &serde_json::to_string(&bad_io).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_io && v_io["status"] == "FAIL_CLOSED",
+        "io_fingerprint adulterado deve retornar FAIL_CLOSED: {v_io}"
+    );
+
+    let mut extra_field = base_bundle;
+    extra_field
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_field".to_string(), serde_json::json!(true));
+    let (ok_extra, v_extra) = invoke_rust_verifier(
+        &serde_json::to_string(&extra_field).unwrap(),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_extra && v_extra["status"] == "FAIL_CLOSED",
+        "campo desconhecido deve retornar FAIL_CLOSED: {v_extra}"
     );
 }
