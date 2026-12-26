@@ -18,12 +18,16 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+
+if TYPE_CHECKING:
+    from arkhe_runtime.episodic_memory import WorkingMemorySnapshot
+    from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
 
 ASM_PROPOSAL_SCHEMA_VERSION = "arkhe.asm.transition-proposal.v1"
 ASM_CYCLE_REPORT_SCHEMA_VERSION = "arkhe.asm.cycle-report.v1"
@@ -401,6 +405,26 @@ class AutonomousStateController(Protocol):
     def get_slot(self, slot_id: str) -> WorkingMemorySlot | None: ...
 
     def slots(self) -> tuple[WorkingMemorySlot, ...]: ...
+
+    def export_snapshot(
+        self,
+        *,
+        instance_id: str,
+        self_reference: SelfReferenceEnvelope | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot: ...
+
+    def restore_snapshot(
+        self,
+        snapshot: WorkingMemorySnapshot | Mapping[str, Any],
+        *,
+        target_instance_id: str,
+        expected_lineage_prefix: Sequence[str] = (),
+        max_state_depth: int | None = None,
+        max_self_reference_depth: int | None = None,
+    ) -> WorkingMemorySnapshot: ...
 
 
 def _validate_finite_delta(value: object, field_name: str, *, invariant: str = "ASM-G1") -> float:

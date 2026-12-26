@@ -4141,3 +4141,94 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
         deep_meta = {"next": deep_meta}
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
         asm_b.export_snapshot(instance_id="cycle-instance-b", metadata=deep_meta)
+
+
+def test_decide_forbids_unmediated_working_memory_mutation():
+    """Guardrail 1 (ASM-G3): decide() falha fechado e não muta nenhum slot de working memory sem ActionGate."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        ActionGateReceipt,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import keccak256_hex
+
+    signal = [
+        {
+            "slot_id": "wm-guardrail-slot-1",
+            "uncertainty": 0.25,
+            "relevance_score": 0.85,
+            "provenance_refs": ("src:guardrail",),
+        }
+    ]
+
+    # (a) Sem action_gate_client: nenhum slot de working memory pode mudar em decide(mutate=True).
+    asm_no_gate = AutonomousStateManager(max_active_slots=3)
+    cycle_no_gate = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_no_gate,
+        action_gate_client=None,
+        strict_onchain_finality=False,
+    )
+    assert not hasattr(cycle_no_gate, "working_memory_asm"), (
+        "AgenticCognitiveCycle não pode manter motor ASM duplicado não mediado (working_memory_asm)"
+    )
+    assert not hasattr(cycle_no_gate, "asm"), (
+        "AgenticCognitiveCycle não pode manter AsmSlotStateManager duplicado (self.asm)"
+    )
+    slots_before = asm_no_gate.slots()
+    dec_no_gate = cycle_no_gate.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_no_gate.slots() == slots_before
+    assert asm_no_gate.get_slot("wm-guardrail-slot-1") is None
+    assert dec_no_gate["asm_report"].proposals == ()
+    assert cycle_no_gate.asm_state_transition_receipts == []
+
+    # (b) Com action_gate_client negando: nenhum slot de working memory pode mudar em decide(mutate=True).
+    def _denying_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=False,
+            reason_code=keccak256_hex(b"REJECTED_POLICY_VIOLATION"),
+            receipt_hash="0x" + "00" * 32,
+            parent_hash="0x" + "00" * 32,
+            model_id="0x" + "22" * 32,
+            chat_seed="0x" + "33" * 32,
+            reply_hash="0x" + "00" * 32,
+            reply=b"",
+            sequence=nonce,
+            mmr_root="0x" + "00" * 32,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            seam_s7_approved=False,
+        )
+
+    asm_denied = AutonomousStateManager(max_active_slots=3)
+    cycle_denied = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_denied,
+        action_gate_client=ActionGateClient(executor=_denying_executor),
+        strict_onchain_finality=False,
+    )
+    dec_denied = cycle_denied.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_denied.slots() == ()
+    assert asm_denied.get_slot("wm-guardrail-slot-1") is None
+    assert dec_denied["asm_report"].proposals == ()
+    assert cycle_denied.asm_state_transition_receipts == []
+
+    # (c) Com action_gate_client aprovando: transição é efetivada exclusivamente com recibo verificável.
+    sim = LocalActionGateSimulator()
+    asm_ok = AutonomousStateManager(max_active_slots=3)
+    cycle_ok = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm_ok,
+        action_gate_client=ActionGateClient(model_id=sim.model_id, executor=sim.execute),
+        strict_onchain_finality=False,
+    )
+    dec_ok = cycle_ok.decide(NOMINAL, mutate=True, working_signals=signal)
+    assert asm_ok.get_slot("wm-guardrail-slot-1") is not None
+    assert len(dec_ok["asm_report"].proposals) >= 1
+    assert len(cycle_ok.asm_state_transition_receipts) >= 1
+
