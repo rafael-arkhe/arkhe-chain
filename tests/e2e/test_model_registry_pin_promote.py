@@ -2524,6 +2524,10 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 recorded_at=FIXED_NOW + 20,
                 algorithm_card=aaca_card,
                 epistemic_derivation=aaca_derivation,
+                generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+                generalization_gate_passed=True,
+                training_data_provenance_digest=DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+                versioned_data_card_digest=DEFAULT_VERSIONED_DATA_CARD_DIGEST,
             )
             assert result.promotion_bundle.signature_hex is not None
             assert result.promotion_bundle.signer_public_key_hex == pub_hex
@@ -5716,3 +5720,261 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
     assert promoted.training_data_provenance_digest == expected_prov_digest
     assert promoted.versioned_data_card_digest == expected_card_digest
     assert promoted.global_agi_validated is False
+
+
+def test_promote_with_finetuning_bundle_rejects_missing_data_g1_g3_and_gen_g1_without_f1_manifest(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """Teste consumidor negativo: PretrainingModelRegistry.promote() bloqueia DATA-G1..G3 e GEN-G1..G3 ausentes em FineTuningPromotionBundle sem f1_manifest."""
+    import hashlib
+    import inspect
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_gates import AacaGateId, derive_epistemic_state
+    from arkhe_runtime.experiment_contract import FineTuningMethod, GeneralizationGateReport
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningJobSpec,
+        FineTuningPipelineError,
+        OodF6EvaluationEvidence,
+        RayFineTuningPipeline,
+        sign_finetuning_promotion_bundle,
+        verify_finetuning_promotion_bundle,
+    )
+    from arkhe_runtime.independent_assurance import (
+        REASON_GENERALIZATION_GATE_REJECTED,
+        REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+        build_negative_boundary_case,
+        evaluate_s5_permutation_composition,
+    )
+    from arkhe_runtime.mlops_tracking import MlflowOrLocalTracker
+    from arkhe_runtime.ray_executor import RayExecutorAdapter
+
+    # 1. Contrato da interface: parâmetro permissivo require_bundle_digests foi removido
+    sig = inspect.signature(PretrainingModelRegistry._validate_gpai_data_provenance_for_promotion)
+    assert "require_bundle_digests" not in sig.parameters
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-ft-failclosed",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-fc",
+        seed=20260421,
+        signed_at=FIXED_NOW,
+    )
+    base_1b = ladder.target_1b_artifact
+
+    f1_corpus_sha256 = hashlib.sha256(b'{"prompt":"p","response":"r"}\n').hexdigest()
+    dvc_manifest_sha256 = hashlib.sha256(b"dvc-manifest-failclosed-v1").hexdigest()
+
+    tracker = MlflowOrLocalTracker(Path(str(tmp_path)) / "ft_failclosed_ledger.jsonl")
+    aaca_card = _make_valid_neural_algorithm_card("A22")
+    aaca_gate_bundle = _make_valid_aaca_gate_evidence_bundle(priv_hex, algorithm_id="A22")
+    aaca_derivation = derive_epistemic_state(
+        aaca_gate_bundle,
+        key_registry=key_registry,
+        now=FIXED_NOW + 10,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    spec = FineTuningJobSpec(
+        job_id="ft-failclosed-2026-01",
+        experiment_name="arkhe-ft-failclosed-e2e",
+        method=FineTuningMethod.SFT,
+        base_model_id=base_1b.manifest.model_id,
+        base_weights_sha256=base_1b.weights_sha256,
+        target_model_id="arkhe-w3-ft-failclosed-sft-1b",
+        target_model_version="2.0.0-sft",
+        f1_dataset_manifest_blake3=f1_corpus_sha256,
+        f1_experiment_hash=F1_EXPERIMENT_HASH,
+        dvc_manifest_sha256=dvc_manifest_sha256,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        commit_sha="a" * 40,
+        num_shards=2,
+        num_epochs=1,
+        batch_size=4,
+        seed=20260421,
+    )
+    approved_ood = OodF6EvaluationEvidence(
+        f2_independent_eval_digest="c" * 64,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        f6_decision_digest="d" * 64,
+        ood_score=0.88,
+        retention_score=0.97,
+        ece=0.025,
+        external_replication_count=1,
+        eval_contamination_rate_pct=0.0,
+        s5_permutation_verdict=evaluate_s5_permutation_composition(
+            lambda _chain: (0, 1, 2, 3, 4),
+            seed=20260421,
+            chain_lengths=(4, 8),
+            cases_per_length=2,
+            out_of_class_declared=True,
+        ),
+        out_of_class_declared=True,
+        negative_boundary_cases=(
+            build_negative_boundary_case(
+                case_id="neg-boundary-ft-fc-01",
+                task_family="parity_length_extrapolation",
+                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                observed_accuracy=0.51,
+                expected_upper_bound=0.55,
+            ),
+        ),
+    )
+    with RayExecutorAdapter(allow_local_fallback=True, ray_module=None) as ray_exec:
+        pipeline = RayFineTuningPipeline(
+            ray_executor=ray_exec,
+            tracker=tracker,
+        )
+        result = pipeline.run(
+            spec,
+            base_manifest=base_1b.manifest,
+            ood_evidence=approved_ood,
+            signing_private_key_hex=priv_hex,
+            signer_id="arkhe-ft-worker-fc",
+            recorded_at=FIXED_NOW + 15,
+            algorithm_card=aaca_card,
+            epistemic_derivation=aaca_derivation,
+            generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+            generalization_gate_passed=True,
+            training_data_provenance_digest=DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+            versioned_data_card_digest=DEFAULT_VERSIONED_DATA_CARD_DIGEST,
+        )
+    registry.pin(
+        result.manifest,
+        actor_id="ft-pinner-fc",
+        weights_bytes=result.weights_bytes,
+        now=FIXED_NOW + 20,
+    )
+    aibom = _make_valid_aibom_document(result.manifest.model_id, result.weights_sha256)
+    neg_bench = _make_valid_negative_benchmark_report()
+    passing_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+    )
+
+    def _resign(bundle_override: object) -> object:
+        return sign_finetuning_promotion_bundle(
+            replace(
+                bundle_override,
+                signature_hex=None,
+                signer_public_key_hex=None,
+                bundle_digest=None,
+            ),
+            private_key_hex=priv_hex,
+            signer_id="arkhe-ft-worker-fc",
+            signed_at=FIXED_NOW + 25,
+        )
+
+    # 2. Ausência de training_data_provenance_digest sem f1_manifest -> bloqueado fail-closed
+    bundle_no_prov = _resign(replace(result.promotion_bundle, training_data_provenance_digest=None))
+    with pytest.raises(FineTuningPipelineError) as exc_verify_no_prov:
+        verify_finetuning_promotion_bundle(bundle_no_prov, key_registry=key_registry)
+    assert exc_verify_no_prov.value.reason == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_prov:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=bundle_no_prov,
+            actor_id="ft-promoter-fc",
+            weights_bytes=result.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=neg_bench,
+            generalization_gate_report=passing_gen_report,
+            expected_dvc_manifest_sha256=dvc_manifest_sha256,
+            now=FIXED_NOW + 26,
+        )
+    assert exc_no_prov.value.reason == REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION
+
+    # 3. Ausência de versioned_data_card_digest sem f1_manifest -> bloqueado fail-closed
+    bundle_no_card = _resign(replace(result.promotion_bundle, versioned_data_card_digest=None))
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_card:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=bundle_no_card,
+            actor_id="ft-promoter-fc",
+            weights_bytes=result.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=neg_bench,
+            generalization_gate_report=passing_gen_report,
+            expected_dvc_manifest_sha256=dvc_manifest_sha256,
+            now=FIXED_NOW + 27,
+        )
+    assert exc_no_card.value.reason == REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION
+
+    # 4. Ausência de generalization_hypothesis_digest no bundle assinado (mesmo com report externo) -> bloqueado
+    bundle_no_gen_hyp = _resign(
+        replace(result.promotion_bundle, generalization_hypothesis_digest=None)
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_gen_hyp:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=bundle_no_gen_hyp,
+            actor_id="ft-promoter-fc",
+            weights_bytes=result.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=neg_bench,
+            generalization_gate_report=passing_gen_report,
+            expected_dvc_manifest_sha256=dvc_manifest_sha256,
+            now=FIXED_NOW + 28,
+        )
+    assert exc_no_gen_hyp.value.reason == REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION
+
+    # 5. generalization_gate_passed=False no bundle assinado (mesmo com report externo aprovado) -> bloqueado
+    bundle_gen_false = _resign(replace(result.promotion_bundle, generalization_gate_passed=False))
+    with pytest.raises(ModelRegistryLifecycleError) as exc_gen_false:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=bundle_gen_false,
+            actor_id="ft-promoter-fc",
+            weights_bytes=result.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=neg_bench,
+            generalization_gate_report=passing_gen_report,
+            expected_dvc_manifest_sha256=dvc_manifest_sha256,
+            now=FIXED_NOW + 29,
+        )
+    assert exc_gen_false.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 6. Controle positivo: bundle assinado com DATA-G1..G3 e GEN-G1..G3 completos -> promovido
+    promo = registry.promote(
+        result.manifest.model_id,
+        promotion_bundle=result.promotion_bundle,
+        actor_id="ft-promoter-fc",
+        weights_bytes=result.weights_bytes,
+        aibom_document=aibom,
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=neg_bench,
+        generalization_gate_report=passing_gen_report,
+        expected_dvc_manifest_sha256=dvc_manifest_sha256,
+        now=FIXED_NOW + 30,
+    )
+    assert promo.model_id == result.manifest.model_id
+    assert promo.training_data_provenance_digest == DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST
+    assert promo.versioned_data_card_digest == DEFAULT_VERSIONED_DATA_CARD_DIGEST
+    assert promo.generalization_hypothesis_digest == DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST
+    assert promo.generalization_gate_passed is True
+    assert promo.global_agi_validated is False

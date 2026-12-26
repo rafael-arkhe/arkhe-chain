@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
-arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
