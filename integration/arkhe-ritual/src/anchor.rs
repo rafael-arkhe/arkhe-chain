@@ -28,15 +28,12 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
-use std::time::Duration;
 use uuid::Uuid;
 
-/// Timeout padrão de conexão TCP/TLS ao `arkhe-anchor-gateway`.
-pub const DEFAULT_GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Timeout padrão total de requisição ao `arkhe-anchor-gateway`.
-pub const DEFAULT_GATEWAY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Tamanho máximo aceito para o corpo JSON retornado pelo `arkhe-anchor-gateway` (1 MiB).
-pub const MAX_GATEWAY_RESPONSE_BYTES: usize = 1024 * 1024;
+pub use crate::anchor_gateway::{
+    GatewayCosignOutcome, RitualAnchorGateway, DEFAULT_GATEWAY_CONNECT_TIMEOUT,
+    DEFAULT_GATEWAY_TIMEOUT, MAX_GATEWAY_RESPONSE_BYTES,
+};
 
 /// Resultado de uma inserção incremental O(log N) de folha no MMR de um tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -467,27 +464,6 @@ pub struct InclusionPackage {
     pub proof: InclusionProof,
     pub receipt: Envelope,
     pub authorization: Envelope,
-}
-
-/// Resultado autenticado do `arkhe-anchor-gateway` contendo prova RFC 3161 CMS e
-/// coassinaturas Ed25519 de testemunhas.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatewayCosignOutcome {
-    pub timestamp_proof: TimestampProof,
-    pub gen_time: u64,
-    pub witness_signatures: Vec<WitnessCosignature>,
-}
-
-/// Cliente abstrato para solicitar carimbo de tempo RFC 3161 CMS e coassinaturas de
-/// testemunhas ao `arkhe-anchor-gateway`.
-#[async_trait]
-pub trait RitualAnchorGateway: Send + Sync {
-    async fn timestamp_and_cosign(
-        &self,
-        checkpoint_digest: [u8; 32],
-        timestamp_imprint: [u8; 32],
-        witness_domain: &[u8],
-    ) -> Result<GatewayCosignOutcome>;
 }
 
 #[derive(Debug, Serialize)]
@@ -1031,6 +1007,7 @@ mod tests {
     use arkhe_wormgraph::anchor::{TimestampAuthorityTrust, WitnessQuorumTrust};
     use arkhe_wormgraph::regenerate::rebuild;
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     struct MockRitualGateway {
         witness_keys: Vec<SigningKey>,
