@@ -3,12 +3,16 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {BitLlmReceiptValidator} from "../src/BitLlmReceiptValidator.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IBitLlmReceiptValidator} from "../src/IBitLlmReceiptValidator.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IModelVersionPromotionTarget} from "../src/IModelVersionPromotionTarget.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title ActionGateOpenWeightAdvisoryOnlyTest
@@ -267,5 +271,152 @@ contract ActionGateOpenWeightAdvisoryOnlyTest is Test {
         );
         registry.promote("arkhe-core", "1.0.0");
         assertEq(registry.activeModelId(), modelId);
+    }
+
+    /// @notice Teste consumidor fail-closed: `ActionType.STATE_TRANSITION` de modelo open-weight
+    ///         registrado via `bindModelWeightsHash` sem prova V2 nem recibo BitLLM/TEE e âncora
+    ///         `WormGraphReceiptAnchor` deve falhar fechado (`REASON_AGENCY_THRESHOLD_DENIED` ou
+    ///         `MissingAttestedEvidentiaryAnchor`), aprovando apenas com recibo BitLLM/TEE ancorado.
+    function test_state_transition_open_weight_without_tee_or_anchor_reverts_fail_closed() public {
+        bytes32 openModelId = keccak256("open-weight-state-transition-v1");
+        bytes32 canonicalWeights = sha256("open-weight-state-transition-weights-v1");
+        bytes32 skillId = keccak256("skill.openweight.state-transition.v1");
+        bytes32 skillHash = sha256("skill-manifest-openweight-state-transition-v1");
+        bytes32 actionScope = keccak256("scope:openweight:state-transition:v1");
+
+        registry.setModel(openModelId, address(openWeightModel));
+        registry.bindModelWeightsHash(openModelId, canonicalWeights);
+
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(policyReg);
+
+        assertEq(
+            uint256(gate.classifyAgencyThreshold(ActionGate.ActionType.STATE_TRANSITION)),
+            uint256(ActionGate.AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE)
+        );
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        ActionGate.ActionRequestV2 memory req;
+        req.proposalHash = PROPOSAL_HASH_1;
+        req.modelId = openModelId;
+        req.nonce = 1;
+        req.prompt = PROMPT;
+        req.pubkey = pubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = gate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+        req.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        req.actionScope = actionScope;
+        req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
+        req.signature = _signRequestV2(req);
+
+        // 1. Sem CAP_PROOF_ENVELOPE/CAP_DUAL_FACTOR_BN254_TEE e sem recibo BitLLM/âncora:
+        //    rejeita fail-closed com REASON_AGENCY_THRESHOLD_DENIED e zero chamadas a chat().
+        vm.expectCall(address(openWeightModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory resDenied = gate.executeRequestV2(req);
+        assertFalse(resDenied.approved);
+        assertEq(resDenied.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resDenied.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Com BitLlmReceiptValidator configurado, mas sem WormGraphReceiptAnchor:
+        //    STATE_TRANSITION com recibo BitLLM deve reverter com MissingAttestedEvidentiaryAnchor.
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        gate.setBitLlmReceiptValidator(bitLlmValidator);
+
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory validReceipt =
+            _buildBitLlmReceipt(bitLlmValidator, PROPOSAL_HASH_1, openModelId, canonicalWeights);
+
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2WithBitLlmReceipt(req, validReceipt);
+
+        // 3. Com WormGraphReceiptAnchor e BitLlmReceiptValidator configurados, mas sem recibo BitLLM nem prova V2:
+        //    STATE_TRANSITION em executeRequestV2 deve reverter com MissingAttestedEvidentiaryAnchor.
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2(req);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(anchor.sequence(), 0);
+
+        // 4. Controle positivo: STATE_TRANSITION com recibo BitLLM/TEE válido + WormGraphReceiptAnchor aprova e ancora.
+        ActionGate.GateResult memory resOk = gate.executeRequestV2WithBitLlmReceipt(req, validReceipt);
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(resOk.receiptHash != bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 1);
+        assertEq(anchor.sequence(), 1);
+
+        (
+            bytes32 anchoredReceiptHash,
+            bytes32 anchoredWeights,
+            bytes32 anchoredTeeQuote,
+            bytes32 anchoredPolicy,
+            uint64 anchoredSeq,
+            bytes32 anchoredMmrRoot
+        ) = gate.receiptEvidentiaryAnchoring(resOk.receiptHash);
+        assertEq(anchoredReceiptHash, resOk.receiptHash);
+        assertEq(anchoredWeights, canonicalWeights);
+        assertEq(anchoredTeeQuote, validReceipt.teeQuoteHash);
+        assertEq(anchoredPolicy, validReceipt.microkernelPolicyHash);
+        assertEq(anchoredSeq, 1);
+        assertTrue(anchoredMmrRoot != bytes32(0));
+    }
+
+    function _buildBitLlmReceipt(
+        BitLlmReceiptValidator bitLlmValidator,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 weightsClaim
+    ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
+        uint256 clientPk = 0xC11E17;
+        uint256 serverPk = 0x5E20E2;
+        address clientSigner = vm.addr(clientPk);
+        address serverSigner = vm.addr(serverPk);
+        bytes memory responseBytes = bytes("state-transition-open-weight-attested");
+        bytes32 responseSha = sha256(responseBytes);
+        uint64 promptTokens = 80;
+        uint64 completionTokens = 20;
+        uint64 accountedTokens = uint64((uint256(promptTokens) / 4) + uint256(completionTokens));
+        bytes32 teeQuoteHash = keccak256("bitllm-state-transition-tee-quote-v1");
+        bytes32 microkernelPolicyHash = keccak256("bitllm-state-transition-policy-v1");
+        bytes32 digest = bitLlmValidator.computeReceiptDigest(
+            proposalHash,
+            modelId,
+            weightsClaim,
+            responseSha,
+            promptTokens,
+            completionTokens,
+            accountedTokens,
+            clientSigner,
+            serverSigner,
+            teeQuoteHash,
+            microkernelPolicyHash
+        );
+        (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
+
+        receipt = IBitLlmReceiptValidator.BitLlmInferenceReceipt({
+            weights: weightsClaim,
+            responseBytes: responseBytes,
+            responseSha256: responseSha,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            accountedTokens: accountedTokens,
+            clientSigner: clientSigner,
+            serverSigner: serverSigner,
+            clientSig: abi.encodePacked(cr, cs, cv),
+            serverSig: abi.encodePacked(sr, ss, sv),
+            teeQuoteHash: teeQuoteHash,
+            microkernelPolicyHash: microkernelPolicyHash
+        });
     }
 }

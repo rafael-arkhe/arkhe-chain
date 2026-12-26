@@ -1116,7 +1116,8 @@ contract ActionGate {
 
         // 6a. G4: Validação fail-closed do recibo de inferência BitLLM e exigência de ancoragem probatória atestada
         bool hasV2ProofAttestation = digests.hasProofEnvelope || digests.hasDualFactor;
-        bool requiresAttestedAnchoring = req.actionType == ActionType.TOOL_CALL
+        bool requiresAttestedAnchoring = classifyAgencyThreshold(req.actionType)
+                == AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE
             && (hasBitLlmReceipt || (_isOpenWeightModel(req.modelId) && !hasV2ProofAttestation));
         if (requiresAttestedAnchoring && (!hasBitLlmReceipt || address(receiptAnchor) == address(0))) {
             revert MissingAttestedEvidentiaryAnchor();
@@ -1216,8 +1217,8 @@ contract ActionGate {
 
         if (requiresAttestedAnchoring) {
             if (
-                address(receiptAnchor) == address(0) || !hasBitLlmReceipt
-                    || bitLlmReceipt.teeQuoteHash == bytes32(0) || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
+                address(receiptAnchor) == address(0) || !hasBitLlmReceipt || bitLlmReceipt.teeQuoteHash == bytes32(0)
+                    || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
             ) {
                 revert MissingAttestedEvidentiaryAnchor();
             }
@@ -1262,13 +1263,25 @@ contract ActionGate {
         });
     }
 
-    /// @dev Indica se `modelId` possui hash de pesos open-weight registrado no `ModelRegistry`.
+    /// @dev Indica se `modelId` é classificado como modelo open-weight no `ModelRegistry`
+    ///      (via `modelWeightsHash`, `openWeightSpec.isOpenWeight` ou `isOpenWeightAdvisoryOnly`).
     function _isOpenWeightModel(bytes32 modelId) internal view returns (bool) {
         try modelRegistry.modelWeightsHash(modelId) returns (bytes32 weightsHash) {
-            return weightsHash != bytes32(0);
-        } catch {
-            return false;
-        }
+            if (weightsHash != bytes32(0)) {
+                return true;
+            }
+        } catch {}
+        try modelRegistry.openWeightSpec(modelId) returns (ModelRegistry.OpenWeightSpec memory spec) {
+            if (spec.isOpenWeight) {
+                return true;
+            }
+        } catch {}
+        try modelRegistry.isOpenWeightAdvisoryOnly(modelId) returns (bool advisoryOnly) {
+            if (advisoryOnly) {
+                return true;
+            }
+        } catch {}
+        return false;
     }
 
     /// @dev Valida o recibo BitLLM na camada G4 em modo estritamente fail-closed.
@@ -1720,7 +1733,10 @@ contract ActionGate {
         bool hasDualFactor,
         bool hasBitLlmReceipt
     ) internal view returns (bool ok, bytes32 reasonCode) {
-        if (!isV2 || actionType != ActionType.TOOL_CALL || hasBitLlmReceipt) {
+        if (
+            !isV2 || classifyAgencyThreshold(actionType) != AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE
+                || hasBitLlmReceipt
+        ) {
             return (true, ReasonCodes.APPROVED);
         }
         bytes32 weightsHash;
