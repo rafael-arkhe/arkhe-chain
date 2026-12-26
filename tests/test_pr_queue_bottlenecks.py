@@ -1084,27 +1084,36 @@ def test_default_repos_includes_connected_qvac_repository() -> None:
 
 
 def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
-    """Consumidor CLI garante rejeição fail-closed F0.1 para duplicatas, NFC, NaN/Inf e chaves desconhecidas."""
-    assert "prs" in auditor.SNAPSHOT_ROOT_ALLOWED_KEYS
+    """Consumidor CLI garante rejeição fail-closed AACA/F0.1 para duplicatas, NFC, NaN/Inf e chaves desconhecidas."""
+    assert auditor.ALLOWED_SNAPSHOT_ROOT_KEYS == frozenset(
+        {"prs", "repos", "merged_prs", "recent_merged_prs"}
+    )
+    assert auditor.SNAPSHOT_ROOT_ALLOWED_KEYS == auditor.ALLOWED_SNAPSHOT_ROOT_KEYS
     assert "repo" in auditor.SNAPSHOT_PR_ALLOWED_KEYS
     assert "steps" in auditor.SNAPSHOT_JOB_ALLOWED_KEYS
 
-    malformed_cases: list[tuple[str, str]] = [
+    invalid_cases: list[tuple[str, str]] = [
         (
             "duplicate_key",
             '{"prs": [], "prs": []}',
         ),
         (
             "nfc_collision",
-            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, "created_at": "2026-12-20T00:00:00Z", "caf\\u00e9": 1, "cafe\\u0301": 2}]}',
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, "title": "PR", '
+            '"created_at": "2026-12-20T00:00:00Z", "updated_at": "2026-12-20T00:00:00Z", '
+            '"caf\\u00e9": 1, "cafe\\u0301": 2}]}',
         ),
         (
             "nan_constant",
-            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": NaN, "created_at": "2026-12-20T00:00:00Z"}]}',
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, "title": "PR", '
+            '"created_at": "2026-12-20T00:00:00Z", "updated_at": "2026-12-20T00:00:00Z", '
+            '"score": NaN}]}',
         ),
         (
             "infinity_constant",
-            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": Infinity, "created_at": "2026-12-20T00:00:00Z"}]}',
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, "title": "PR", '
+            '"created_at": "2026-12-20T00:00:00Z", "updated_at": "2026-12-20T00:00:00Z", '
+            '"score": Infinity}]}',
         ),
         (
             "unknown_root_key",
@@ -1112,13 +1121,14 @@ def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
         ),
         (
             "unknown_pr_key",
-            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, "created_at": "2026-12-20T00:00:00Z", "unexpected_field": 123}]}',
+            '{"prs": [{"repo": "rafael-arkhe/arkhe-chain", "number": 1, '
+            '"created_at": "2026-12-20T00:00:00Z", "unexpected_field": 123}]}',
         ),
     ]
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
-        for case_name, raw_json in malformed_cases:
+        for case_name, raw_json in invalid_cases:
             snapshot_path = tmp / f"{case_name}.json"
             output_json = tmp / f"{case_name}_out.json"
             snapshot_path.write_text(raw_json, encoding="utf-8")
@@ -1132,13 +1142,14 @@ def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
                 str(output_json),
             )
             assert result.returncode != 0, (
-                f"CLI deveria rejeitar caso '{case_name}', mas retornou 0: stdout={result.stdout}"
+                f"Caso inválido '{case_name}' deveria falhar em modo fail-closed "
+                f"(stdout={result.stdout!r}, stderr={result.stderr!r})"
             )
             assert "ERRO:" in result.stderr, (
                 f"CLI deve emitir 'ERRO:' em stderr para caso '{case_name}': {result.stderr}"
             )
             assert not output_json.exists(), (
-                f"CLI não deve gravar saída para caso inválido '{case_name}'"
+                f"Relatório não deve ser gravado para snapshot inválido '{case_name}'"
             )
 
     # allow_nan=False na serialização JSON do relatório

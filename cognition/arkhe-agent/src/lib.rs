@@ -20,8 +20,8 @@ pub mod resource_envelope;
 pub mod verified_plan;
 
 pub use planner::{
-    CounterfactualCheckReport, CounterfactualIntervention, Planner, PlanningError, PlanningTask,
-    TopologicalDagPlanner,
+    validate_belief_premises_for_planning, CounterfactualCheckReport, CounterfactualIntervention,
+    Planner, PlanningError, PlanningTask, TopologicalDagPlanner,
 };
 pub use resource_envelope::{
     ResourceEnvelopeError, WorkerResourceEnvelope, RESOURCE_ENVELOPE_EXCEEDED_CODE,

@@ -79,6 +79,55 @@ class ConstitutionalManifestTests(unittest.TestCase):
         )
         self.assertTrue(any("Divergência de hash SHA-256" in err for err in errors))
 
+    def test_strict_json_f01_rejects_duplicate_keys_nfc_collisions_and_nan(self) -> None:
+        base_manifest = (ROOT / "formal/constitutional_invariants.json").read_text(encoding="utf-8")
+        closing_idx = base_manifest.rfind("}")
+        self.assertNotEqual(closing_idx, -1)
+
+        cases = (
+            ("duplicate_key", '"schema_version": 1'),
+            ("nfc_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+            ("nan_constant", '"bad_float": NaN'),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            manifest_path = tmp_dir / "constitutional_invariants.json"
+            locale_path = tmp_dir / "pt-BR.json"
+
+            for case_name, fragment in cases:
+                with self.subTest(target="constitutional_invariants.json", case=case_name):
+                    mutated = (
+                        f"{base_manifest[:closing_idx]}, {fragment}{base_manifest[closing_idx:]}"
+                    )
+                    manifest_path.write_text(mutated, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        sync_constitutional_invariants.load_manifest(manifest_path)
+
+                with self.subTest(target="locale_catalog", case=case_name):
+                    locale_fragment = (
+                        '"k": "v1", "k": "v2"' if case_name == "duplicate_key" else fragment
+                    )
+                    locale_path.write_text("{" + locale_fragment + "}", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        sync_constitutional_invariants.merge_locale_catalog(locale_path, {})
+
+    def test_canonical_json_bytes_enforces_nfc_and_rejects_non_finite(self) -> None:
+        nfc_obj = {"caf\u00e9": "a\u00e7\u00e3o", "z": 1}
+        nfd_obj = {"z": 1, "cafe\u0301": "ac\u0327a\u0303o"}
+        self.assertEqual(
+            sync_constitutional_invariants.canonical_json_bytes(nfc_obj),
+            sync_constitutional_invariants.canonical_json_bytes(nfd_obj),
+        )
+        self.assertEqual(
+            sync_constitutional_invariants.canonical_json_sha256(nfc_obj),
+            sync_constitutional_invariants.canonical_json_sha256(nfd_obj),
+        )
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_float=bad_float):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_constitutional_invariants.canonical_json_bytes({"x": bad_float})
+
 
 if __name__ == "__main__":
     unittest.main()

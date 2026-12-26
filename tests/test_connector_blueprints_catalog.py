@@ -229,3 +229,163 @@ def test_connector_blueprints_rejects_path_traversal(tmp_path: Path) -> None:
     errors = check_architecture.check_connector_blueprints(ROOT, catalog_path=mutated)
     assert any("invalid relative 'diagram_ref' path" in err for err in errors), errors
     assert any("invalid relative integration_test_refs path" in err for err in errors), errors
+
+
+def test_connector_blueprints_and_slo_budgets_reject_duplicate_nfc_nan_and_unknown_keys(
+    tmp_path: Path,
+) -> None:
+    """Chaves duplicadas, colisões NFC, NaN/Infinity e campos desconhecidos devem falhar fechado."""
+    assert check_architecture.CONNECTOR_BLUEPRINT_ROOT_KEYS >= {
+        "contract",
+        "schema_version",
+        "connectors",
+    }
+    assert check_architecture.CONNECTOR_ENTRY_ALLOWED_KEYS >= {
+        "diagram_ref",
+        "sla",
+        "multi_endpoint_failover",
+        "fail_closed_modes",
+        "integration_test_refs",
+    }
+    assert check_architecture.CONNECTOR_SLA_ALLOWED_KEYS == frozenset(
+        check_architecture.REQUIRED_CONNECTOR_SLA_FIELDS
+    )
+    assert check_architecture.SLO_BUDGETS_ROOT_KEYS >= {
+        "contract",
+        "schema_version",
+        "connectors",
+        "services",
+        "profiles",
+    }
+    assert check_architecture.SLO_CONNECTOR_ALLOWED_KEYS == frozenset(
+        {"p95_ms", "p99_ms", "timeout_ms", "max_error_rate"}
+    )
+
+    real_catalog_text = CATALOG_PATH.read_text(encoding="utf-8")
+    real_slo_text = SLO_BUDGETS_PATH.read_text(encoding="utf-8")
+
+    # 1. Chaves duplicadas literais em connectors-blueprints.json e slo-budgets.json.
+    dup_catalog = tmp_path / "dup-blueprints.json"
+    dup_catalog.write_text(
+        real_catalog_text.replace(
+            '"schema_version": 1,',
+            '"schema_version": 1,\n  "schema_version": 1,',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    dup_catalog_errors = check_architecture.check_connector_blueprints(
+        ROOT, catalog_path=dup_catalog
+    )
+    assert any("duplicada" in err.lower() for err in dup_catalog_errors), dup_catalog_errors
+
+    dup_catalog_slo_errors = check_architecture.check_slo_budgets_parity(
+        ROOT, blueprints_path=dup_catalog
+    )
+    assert any("duplicada" in err.lower() for err in dup_catalog_slo_errors), dup_catalog_slo_errors
+
+    dup_slo = tmp_path / "dup-slo.json"
+    dup_slo.write_text(
+        real_slo_text.replace(
+            '"schema_version": 1,',
+            '"schema_version": 1,\n  "schema_version": 1,',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    dup_slo_errors = check_architecture.check_slo_budgets_parity(ROOT, budgets_path=dup_slo)
+    assert any("duplicada" in err.lower() for err in dup_slo_errors), dup_slo_errors
+
+    # 2. Colisões Unicode NFC em ambos os arquivos.
+    nfc_catalog = tmp_path / "nfc-blueprints.json"
+    nfc_catalog.write_text(
+        real_catalog_text.replace(
+            '"schema_version": 1,',
+            '"schema_version": 1,\n  "caf\\u00e9": 1,\n  "cafe\\u0301": 2,',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    nfc_catalog_errors = check_architecture.check_connector_blueprints(
+        ROOT, catalog_path=nfc_catalog
+    )
+    assert any("duplicada" in err.lower() for err in nfc_catalog_errors), nfc_catalog_errors
+
+    nfc_slo = tmp_path / "nfc-slo.json"
+    nfc_slo.write_text(
+        real_slo_text.replace(
+            '"schema_version": 1,',
+            '"schema_version": 1,\n  "caf\\u00e9": 1,\n  "cafe\\u0301": 2,',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    nfc_slo_errors = check_architecture.check_slo_budgets_parity(ROOT, budgets_path=nfc_slo)
+    assert any("duplicada" in err.lower() for err in nfc_slo_errors), nfc_slo_errors
+
+    # 3. Constantes não finitas NaN e Infinity em ambos os arquivos.
+    for token in ("NaN", "Infinity"):
+        nf_catalog = tmp_path / f"nonfinite-{token.lower()}-blueprints.json"
+        nf_catalog.write_text(
+            real_catalog_text.replace('"p95_ms": 1500,', f'"p95_ms": {token},', 1),
+            encoding="utf-8",
+        )
+        nf_catalog_errors = check_architecture.check_connector_blueprints(
+            ROOT, catalog_path=nf_catalog
+        )
+        assert any("não finita" in err.lower() for err in nf_catalog_errors), (
+            token,
+            nf_catalog_errors,
+        )
+
+        nf_slo = tmp_path / f"nonfinite-{token.lower()}-slo.json"
+        nf_slo.write_text(
+            real_slo_text.replace('"p95_ms": 80,', f'"p95_ms": {token},', 1),
+            encoding="utf-8",
+        )
+        nf_slo_errors = check_architecture.check_slo_budgets_parity(ROOT, budgets_path=nf_slo)
+        assert any("não finita" in err.lower() for err in nf_slo_errors), (token, nf_slo_errors)
+
+    # 4. Campos desconhecidos em connectors-blueprints.json (raiz, conector, sla, failover).
+    unknown_catalog_data = copy.deepcopy(_load_real_catalog())
+    unknown_catalog_data["unexpected_root_field"] = True
+    unknown_catalog_data["connectors"]["agievm"]["unexpected_connector_field"] = "x"
+    unknown_catalog_data["connectors"]["agievm"]["sla"]["unexpected_sla_field"] = 42
+    unknown_catalog_data["connectors"]["juno"]["multi_endpoint_failover"][
+        "unexpected_failover_field"
+    ] = "drift"
+    unknown_catalog = tmp_path / "unknown-blueprints.json"
+    unknown_catalog.write_text(json.dumps(unknown_catalog_data), encoding="utf-8")
+
+    unknown_catalog_errors = check_architecture.check_connector_blueprints(
+        ROOT, catalog_path=unknown_catalog
+    )
+    assert any("unexpected_root_field" in err for err in unknown_catalog_errors), (
+        unknown_catalog_errors
+    )
+    assert any("unexpected_connector_field" in err for err in unknown_catalog_errors), (
+        unknown_catalog_errors
+    )
+    assert any("unexpected_sla_field" in err for err in unknown_catalog_errors), (
+        unknown_catalog_errors
+    )
+    assert any("unexpected_failover_field" in err for err in unknown_catalog_errors), (
+        unknown_catalog_errors
+    )
+
+    # 5. Campos desconhecidos em slo-budgets.json (raiz, connectors.*, services.*).
+    unknown_slo_data = copy.deepcopy(_load_real_slo_budgets())
+    unknown_slo_data["unexpected_slo_root"] = "bad"
+    unknown_slo_data["connectors"]["agievm"]["unexpected_slo_connector_field"] = 1
+    unknown_slo_data["services"]["arkhe-ask"]["unexpected_slo_service_field"] = 2
+    unknown_slo = tmp_path / "unknown-slo.json"
+    unknown_slo.write_text(json.dumps(unknown_slo_data), encoding="utf-8")
+
+    unknown_slo_errors = check_architecture.check_slo_budgets_parity(ROOT, budgets_path=unknown_slo)
+    assert any("unexpected_slo_root" in err for err in unknown_slo_errors), unknown_slo_errors
+    assert any("unexpected_slo_connector_field" in err for err in unknown_slo_errors), (
+        unknown_slo_errors
+    )
+    assert any("unexpected_slo_service_field" in err for err in unknown_slo_errors), (
+        unknown_slo_errors
+    )

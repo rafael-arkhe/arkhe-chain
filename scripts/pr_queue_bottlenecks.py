@@ -18,7 +18,6 @@ import json
 import os
 import re
 import sys
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +26,14 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_MULTICLOUD_SCRIPTS_DIR = str(
+    Path(__file__).resolve().parents[1] / "ops" / "multicloud" / "scripts"
+)
+if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_loads  # noqa: E402
 
 # Limiares explícitos de SLA da fila de PRs
 CONFLICT_ALERT_HOURS: int = 24
@@ -65,9 +72,10 @@ SLA_ALERT_STALE_REVIEW_REQUIRED: str = "STALE_REVIEW_REQUIRED"
 SLA_ALERT_CONFLICT_RATIO_EXCEEDED: str = "CONFLICT_RATIO_EXCEEDED"
 
 # Contratos de chaves fechadas para parsing estrito F0.1 de snapshots offline
-SNAPSHOT_ROOT_ALLOWED_KEYS: frozenset[str] = frozenset(
+ALLOWED_SNAPSHOT_ROOT_KEYS: frozenset[str] = frozenset(
     {"prs", "repos", "merged_prs", "recent_merged_prs"}
 )
+SNAPSHOT_ROOT_ALLOWED_KEYS: frozenset[str] = ALLOWED_SNAPSHOT_ROOT_KEYS
 SNAPSHOT_PR_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "repo",
@@ -99,41 +107,6 @@ SNAPSHOT_PR_ALLOWED_KEYS: frozenset[str] = frozenset(
 SNAPSHOT_JOB_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"id", "name", "status", "conclusion", "started_at", "completed_at", "steps"}
 )
-
-
-def _reject_json_constant(token: str) -> Any:
-    """Rejeita constantes JSON não padronizadas (NaN, Infinity, -Infinity)."""
-    raise ValueError(f"Constante JSON não padronizada proibida (F0.1): {token!r}.")
-
-
-def _reject_duplicate_or_nfc_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita chaves duplicadas exatas ou colisões após normalização Unicode NFC."""
-    result: dict[str, Any] = {}
-    seen_nfc: dict[str, str] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Chave JSON duplicada proibida (F0.1): {key!r}.")
-        normalized = unicodedata.normalize("NFC", key)
-        if normalized in seen_nfc:
-            prev_key = seen_nfc[normalized]
-            raise ValueError(
-                f"Colisão Unicode NFC de chaves JSON proibida (F0.1): "
-                f"{prev_key!r} e {key!r} (forma NFC: {normalized!r})."
-            )
-        seen_nfc[normalized] = key
-        result[key] = value
-    return result
-
-
-def _parse_strict_json_f01(raw: str) -> Any:
-    """Analisa JSON em modo fail-closed autocontido (F0.1)."""
-    if not isinstance(raw, str):
-        raise ValueError(f"Entrada JSON deve ser str, recebido {type(raw).__name__}.")
-    return json.loads(
-        raw,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_or_nfc_keys,
-    )
 
 
 def _dumps_strict_json(payload: Any) -> str:
@@ -906,7 +879,7 @@ def _github_request_json(
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             body = response.read().decode("utf-8")
-            return _parse_strict_json_f01(body) if body else {}
+            return strict_json_loads(body, source=url) if body else {}
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
         raise RuntimeError(f"Erro HTTP {exc.code} ao consultar {url}: {detail}") from exc
@@ -1220,8 +1193,8 @@ def _load_snapshot_file(
     path: Path,
 ) -> tuple[list[dict[str, Any]], list[str] | None, list[dict[str, Any]]]:
     try:
-        raw = _parse_strict_json_f01(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw = strict_json_loads(path.read_bytes(), source=str(path))
+    except (OSError, StrictParseError) as exc:
         raise ValueError(f"Falha ao carregar snapshot JSON '{path}': {exc}") from exc
 
     if isinstance(raw, list):

@@ -6,10 +6,17 @@ import json
 import math
 import os
 import re
+import sys
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_MULTICLOUD_SCRIPTS_DIR = str(ROOT / "ops" / "multicloud" / "scripts")
+if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
+
 CANONICAL_REPO_NAME = "rafael-arkhe/arkhe-chain"
 REGISTRY_REL_PATH = "architecture-registry.toml"
 PREFLIGHT_VERSION_RE = re.compile(r"Arkhe Preflight v(\d+)")
@@ -64,6 +71,48 @@ REQUIRED_CONNECTOR_SLA_FIELDS = (
     "rpo_seconds",
     "rto_seconds",
     "max_retries",
+)
+CONNECTOR_BLUEPRINT_ROOT_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "required_connectors",
+        "schema",
+        "connectors",
+    }
+)
+CONNECTOR_ENTRY_ALLOWED_KEYS = frozenset(
+    {
+        "diagram_ref",
+        "sla",
+        "multi_endpoint_failover",
+        "fail_closed_modes",
+        "integration_test_refs",
+    }
+)
+CONNECTOR_SLA_ALLOWED_KEYS = frozenset(REQUIRED_CONNECTOR_SLA_FIELDS)
+CONNECTOR_FAILOVER_ALLOWED_KEYS = frozenset({"supported", "status", "config_field"})
+SLO_BUDGETS_ROOT_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "source_blueprints",
+        "connectors",
+        "services",
+        "profiles",
+    }
+)
+SLO_CONNECTOR_ALLOWED_KEYS = frozenset({"p95_ms", "p99_ms", "timeout_ms", "max_error_rate"})
+SLO_SERVICE_ALLOWED_KEYS = frozenset(
+    {
+        "blueprint_ref",
+        "default_base_url",
+        "p95_ms",
+        "p99_ms",
+        "timeout_ms",
+        "max_error_rate",
+        "routes",
+    }
 )
 CONNECTOR_MAX_TIMEOUT_MS = {
     "agievm": 5000,
@@ -479,6 +528,13 @@ def _section_has_mermaid_or_ascii_diagram(markdown_text, anchor):
     return True, False
 
 
+def _unknown_keys_error(prefix, mapping, allowed_keys):
+    unknown = sorted(set(mapping.keys()) - allowed_keys)
+    if not unknown:
+        return None
+    return f"{prefix}: unknown keys {unknown!r}"
+
+
 def check_connector_blueprints(root=ROOT, catalog_path=None):
     """Fail closed if docs/architecture/connectors-blueprints.json is missing, incomplete, or stale."""
     errors = []
@@ -502,12 +558,15 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         ]
 
     try:
-        catalog = json.loads(resolved_catalog.read_text(encoding="utf-8"))
-    except Exception as exc:
+        catalog = strict_json_load_object(resolved_catalog)
+    except (OSError, StrictParseError) as exc:
         return [f"connector_blueprints: invalid JSON in {resolved_catalog}: {exc}"]
 
-    if not isinstance(catalog, dict):
-        return ["connector_blueprints: catalog root must be a JSON object"]
+    unknown_root = _unknown_keys_error(
+        "connector_blueprints", catalog, CONNECTOR_BLUEPRINT_ROOT_KEYS
+    )
+    if unknown_root:
+        errors.append(unknown_root)
 
     if catalog.get("contract") != CONNECTOR_BLUEPRINTS_CONTRACT:
         errors.append(
@@ -539,6 +598,10 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         if not isinstance(entry, dict):
             errors.append(f"{prefix}: connector entry must be a JSON object")
             continue
+
+        unknown_entry = _unknown_keys_error(prefix, entry, CONNECTOR_ENTRY_ALLOWED_KEYS)
+        if unknown_entry:
+            errors.append(unknown_entry)
 
         # 1. diagram_ref: <relative-markdown-file>#<section-anchor> with Mermaid/ASCII diagram.
         diagram_ref = entry.get("diagram_ref")
@@ -582,6 +645,9 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         if not isinstance(sla, dict):
             errors.append(f"{prefix}: missing or invalid 'sla' object")
         else:
+            unknown_sla = _unknown_keys_error(f"{prefix}.sla", sla, CONNECTOR_SLA_ALLOWED_KEYS)
+            if unknown_sla:
+                errors.append(unknown_sla)
             sla_values = {}
             for field in REQUIRED_CONNECTOR_SLA_FIELDS:
                 val = sla.get(field)
@@ -628,11 +694,18 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
                     f"{prefix}: sla.timeout_ms ({sla_values['timeout_ms']}) exceeds canonical ceiling {max_timeout_ms}"
                 )
 
+        failover = entry.get("multi_endpoint_failover")
         if name == "juno":
-            failover = entry.get("multi_endpoint_failover")
             if not isinstance(failover, dict):
                 errors.append(f"{prefix}: missing or invalid 'multi_endpoint_failover' object")
             else:
+                unknown_failover = _unknown_keys_error(
+                    f"{prefix}.multi_endpoint_failover",
+                    failover,
+                    CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                )
+                if unknown_failover:
+                    errors.append(unknown_failover)
                 if failover.get("supported") is not True:
                     errors.append(
                         f"{prefix}: multi_endpoint_failover.supported must be true, "
@@ -650,6 +723,17 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
                         f"{prefix}: multi_endpoint_failover.config_field must be a non-empty string, "
                         f"got {config_field!r}"
                     )
+        elif failover is not None:
+            if not isinstance(failover, dict):
+                errors.append(f"{prefix}: invalid 'multi_endpoint_failover' object")
+            else:
+                unknown_failover = _unknown_keys_error(
+                    f"{prefix}.multi_endpoint_failover",
+                    failover,
+                    CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                )
+                if unknown_failover:
+                    errors.append(unknown_failover)
 
         # 3. fail_closed_modes: non-empty list of verifiable error/rejection codes.
         modes = entry.get("fail_closed_modes")
@@ -1286,13 +1370,14 @@ def check_slo_budgets_parity(
         ]
 
     try:
-        budgets = json.loads(resolved_budgets.read_text(encoding="utf-8"))
-        blueprints = json.loads(resolved_blueprints.read_text(encoding="utf-8"))
-    except Exception as exc:
+        budgets = strict_json_load_object(resolved_budgets)
+        blueprints = strict_json_load_object(resolved_blueprints)
+    except (OSError, StrictParseError) as exc:
         return [f"slo_budgets: invalid JSON: {exc}"]
 
-    if not isinstance(budgets, dict):
-        return ["slo_budgets: root must be a JSON object"]
+    unknown_slo_root = _unknown_keys_error("slo_budgets", budgets, SLO_BUDGETS_ROOT_KEYS)
+    if unknown_slo_root:
+        errors.append(unknown_slo_root)
     if budgets.get("contract") != SLO_BUDGETS_CONTRACT:
         errors.append(
             f"slo_budgets: contract must be {SLO_BUDGETS_CONTRACT!r}, got {budgets.get('contract')!r}"
@@ -1313,6 +1398,17 @@ def check_slo_budgets_parity(
     if not isinstance(slo_connectors, dict):
         errors.append("slo_budgets: missing 'connectors' object")
         slo_connectors = {}
+    else:
+        for conn_name in sorted(slo_connectors.keys()):
+            slo_entry = slo_connectors[conn_name]
+            if isinstance(slo_entry, dict):
+                unknown_conn = _unknown_keys_error(
+                    f"slo_budgets[connectors.{conn_name}]",
+                    slo_entry,
+                    SLO_CONNECTOR_ALLOWED_KEYS,
+                )
+                if unknown_conn:
+                    errors.append(unknown_conn)
 
     for conn_name, bp_entry in bp_connectors.items():
         bp_sla = bp_entry.get("sla", {}) if isinstance(bp_entry, dict) else {}
@@ -1384,6 +1480,17 @@ def check_slo_budgets_parity(
     if not isinstance(services, dict):
         errors.append("slo_budgets: missing 'services' object")
         services = {}
+    else:
+        for svc_name in sorted(services.keys()):
+            svc = services[svc_name]
+            if isinstance(svc, dict):
+                unknown_svc = _unknown_keys_error(
+                    f"slo_budgets[services.{svc_name}]",
+                    svc,
+                    SLO_SERVICE_ALLOWED_KEYS,
+                )
+                if unknown_svc:
+                    errors.append(unknown_svc)
     for svc_name in REQUIRED_SLO_SERVICES:
         svc = services.get(svc_name)
         if not isinstance(svc, dict):
