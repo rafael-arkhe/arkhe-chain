@@ -1,8 +1,8 @@
 //! Clientes JSON-RPC com consenso de quórum de finalidade para Bitcoin, Ethereum e Solana.
 
 use crate::witness::{
-    build_hardened_http_client, read_http_body_bounded, validate_egress_endpoint,
-    MAX_WITNESS_RESPONSE_BYTES,
+    build_hardened_http_client, is_loopback_endpoint, read_http_body_bounded,
+    validate_egress_endpoint, MAX_WITNESS_RESPONSE_BYTES,
 };
 use crate::GatewayError;
 use serde::{Deserialize, Serialize};
@@ -36,9 +36,16 @@ impl RpcQuorumConfig {
         Ok(())
     }
 
+    fn allows_loopback(&self) -> bool {
+        !self.endpoints.is_empty() && self.endpoints.iter().all(|e| is_loopback_endpoint(e))
+    }
+
     fn http_client(&self) -> Result<reqwest::Client, GatewayError> {
-        build_hardened_http_client(Duration::from_millis(self.timeout_ms.max(500)))
-            .map_err(GatewayError::RpcQuorum)
+        build_hardened_http_client(
+            Duration::from_millis(self.timeout_ms.max(500)),
+            self.allows_loopback(),
+        )
+        .map_err(GatewayError::RpcQuorum)
     }
 
     /// Verifica em paralelo se pelo menos `min_agreement` endpoints RPC estão alcançáveis.
@@ -46,9 +53,10 @@ impl RpcQuorumConfig {
         if self.validate().is_err() {
             return false;
         }
-        let Ok(client) =
-            build_hardened_http_client(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
-        else {
+        let Ok(client) = build_hardened_http_client(
+            Duration::from_millis(self.timeout_ms.clamp(250, 1500)),
+            self.allows_loopback(),
+        ) else {
             return false;
         };
         let mut set = tokio::task::JoinSet::new();
@@ -76,9 +84,10 @@ impl RpcQuorumConfig {
         if self.validate().is_err() {
             return false;
         }
-        let Ok(client) =
-            build_hardened_http_client(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
-        else {
+        let Ok(client) = build_hardened_http_client(
+            Duration::from_millis(self.timeout_ms.clamp(250, 1500)),
+            self.allows_loopback(),
+        ) else {
             return false;
         };
         let mut set = tokio::task::JoinSet::new();
