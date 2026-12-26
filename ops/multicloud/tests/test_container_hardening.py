@@ -22,6 +22,7 @@ SOLANA_FIREWALL_COMPOSE_FILE = ROOT / "ops" / "solana-swap-firewall" / "docker-c
 ONPREM_CORE_COMPOSE_FILE = ROOT / "packaging" / "core" / "deploy" / "compose.yaml"
 TESTNET_COMPOSE_FILE = ROOT / "testnet" / "docker-compose.yml"
 JOBPLAN_COMPOSE_FILE = ROOT / "ops" / "jobplan" / "docker-compose.yml"
+GPU_COMPOSE_FILE = ROOT / "ops" / "gpu" / "docker-compose.gpu.yml"
 KERNEL_TESTNET_COMPOSE_FILE = ROOT / "kernel" / "arkhe-chain" / "testnet" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
@@ -639,6 +640,22 @@ class ContainerHardeningTests(unittest.TestCase):
                 {},
                 (),
                 False,
+            ),
+            (
+                "ops/gpu/docker-compose.gpu.yml",
+                GPU_COMPOSE_FILE,
+                {},
+                (),
+                (),
+                {
+                    "arkhe-gpu": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    },
+                },
+                (),
+                True,
             ),
             (
                 "kernel/arkhe-chain/testnet/docker-compose.yml",
