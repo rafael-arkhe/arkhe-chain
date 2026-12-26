@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"sort"
@@ -69,6 +70,10 @@ var (
 	ErrRLSPolicyInvalid    = errors.New("aaca evidence api: política PostgreSQL FORCE ROW LEVEL SECURITY ausente ou inválida")
 	ErrEvidenceNotFound    = errors.New("aaca evidence api: evidência não encontrada")
 	ErrDependencyNotReady  = errors.New("aaca evidence api: dependência não pronta")
+
+	// DefaultDurationBuckets define os limites superiores padrão (em segundos)
+	// para o histograma Prometheus aaca_evidence_request_duration_seconds.
+	DefaultDurationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
 )
 
 // PostgresRLSMigrationSQL contém a migração PostgreSQL canônica com
@@ -173,6 +178,7 @@ type Config struct {
 	Verifier   SignatureVerifier
 	RLSAuditor RLSPolicyAuditor
 	Metrics    MetricsRecorder
+	Logger     *slog.Logger
 	Now        func() time.Time
 }
 

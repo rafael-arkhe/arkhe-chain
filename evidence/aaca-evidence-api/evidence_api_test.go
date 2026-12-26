@@ -9,11 +9,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -348,6 +352,154 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	rec503Readyz := httptest.NewRecorder()
 	handler.ServeHTTP(rec503Readyz, req503Readyz)
 	assertRFC9457Problem(t, rec503Readyz, http.StatusServiceUnavailable, CodeServiceNotReady)
+}
+
+// TestConsumerMetricsBoundedCardinalityAndHistogramBuckets é o teste consumidor
+// (Guardrail #1) que falha imediatamente se /metrics voltar a expor label trace_id
+// de cardinalidade ilimitada, se o histograma Prometheus 0.0.4 completo
+// (aaca_evidence_request_duration_seconds) perder buckets cumulativos ou se o
+// log estruturado JSON via log/slog deixar de correlacionar trace_id, route,
+// method, status e duration_ms.
+func TestConsumerMetricsBoundedCardinalityAndHistogramBuckets(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("falha ao gerar chave Ed25519 de teste: %v", err)
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	handler := NewHandler(Config{
+		Store:      NewInMemoryEvidenceStore(),
+		Verifier:   NewStaticEd25519Verifier(map[string]ed25519.PublicKey{"key-aaca-1": pub}),
+		RLSAuditor: NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL),
+		Metrics:    NewPrometheusMetrics(),
+		Logger:     logger,
+	})
+
+	traceIDs := []string{
+		"11111111111111111111111111111111",
+		"22222222222222222222222222222222",
+		"33333333333333333333333333333333",
+	}
+
+	// Executa múltiplas requisições concorrentes com traceparent distintos para
+	// validar ausência de data races e cardinalidade limitada em /metrics.
+	var wg sync.WaitGroup
+	errCh := make(chan string, len(traceIDs))
+	for i, tid := range traceIDs {
+		wg.Add(1)
+		go func(idx int, traceID string) {
+			defer wg.Done()
+			idemKey := fmt.Sprintf("idem-obs-%d", idx)
+			env := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", idemKey, fmt.Sprintf(`{"seq":%d}`, idx))
+			bodyBytes, _ := json.Marshal(env)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(HeaderTenantID, "tenant-alpha")
+			req.Header.Set(HeaderTraceparent, fmt.Sprintf("00-%s-00f067aa0ba902b%d-01", traceID, idx))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusCreated {
+				errCh <- fmt.Sprintf("req %d: esperado 201, obtido %d: %s", idx, rec.Code, rec.Body.String())
+			}
+		}(i, tid)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+
+	// Consulta /metrics e verifica cardinalidade limitada e formato de histograma 0.0.4.
+	reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	recMetrics := httptest.NewRecorder()
+	handler.ServeHTTP(recMetrics, reqMetrics)
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("esperado 200 em /metrics, obtido %d", recMetrics.Code)
+	}
+	metricsBody := recMetrics.Body.String()
+
+	if strings.Contains(metricsBody, "trace_id=") {
+		t.Fatalf("métrica com label trace_id= de cardinalidade ilimitada detectada em /metrics:\n%s", metricsBody)
+	}
+	if strings.Contains(metricsBody, "aaca_evidence_last_trace_id_info") {
+		t.Fatalf("métrica legada aaca_evidence_last_trace_id_info não deveria estar presente em /metrics:\n%s", metricsBody)
+	}
+	if !strings.Contains(metricsBody, "# TYPE aaca_evidence_request_duration_seconds histogram") {
+		t.Fatalf("cabeçalho Prometheus '# TYPE aaca_evidence_request_duration_seconds histogram' ausente em /metrics:\n%s", metricsBody)
+	}
+	if strings.Contains(metricsBody, "# TYPE aaca_evidence_request_duration_seconds_count counter") ||
+		strings.Contains(metricsBody, "# TYPE aaca_evidence_request_duration_seconds_sum counter") {
+		t.Fatalf("declarações counter isoladas para _count/_sum não devem coexistir com histograma:\n%s", metricsBody)
+	}
+
+	var prevBucket uint64
+	for _, bound := range DefaultDurationBuckets {
+		le := strconv.FormatFloat(bound, 'g', -1, 64)
+		prefix := fmt.Sprintf(`aaca_evidence_request_duration_seconds_bucket{route="/v1/evidences",le=%q} `, le)
+		idx := strings.Index(metricsBody, prefix)
+		if idx < 0 {
+			t.Fatalf("bucket cumulativo ausente para le=%q em /metrics:\n%s", le, metricsBody)
+		}
+		lineRest := metricsBody[idx+len(prefix):]
+		if nl := strings.IndexByte(lineRest, '\n'); nl >= 0 {
+			lineRest = lineRest[:nl]
+		}
+		val, parseErr := strconv.ParseUint(strings.TrimSpace(lineRest), 10, 64)
+		if parseErr != nil {
+			t.Fatalf("valor de bucket inválido para le=%q (%q): %v", le, lineRest, parseErr)
+		}
+		if val < prevBucket {
+			t.Fatalf("buckets não monotônicos em le=%q: %d < %d", le, val, prevBucket)
+		}
+		prevBucket = val
+	}
+
+	expectedInf := fmt.Sprintf(`aaca_evidence_request_duration_seconds_bucket{route="/v1/evidences",le="+Inf"} %d`, len(traceIDs))
+	if !strings.Contains(metricsBody, expectedInf) {
+		t.Fatalf("bucket +Inf esperado ausente: %q\nSaída:\n%s", expectedInf, metricsBody)
+	}
+	expectedCount := fmt.Sprintf(`aaca_evidence_request_duration_seconds_count{route="/v1/evidences"} %d`, len(traceIDs))
+	if !strings.Contains(metricsBody, expectedCount) {
+		t.Fatalf("contagem do histograma esperada ausente: %q\nSaída:\n%s", expectedCount, metricsBody)
+	}
+	if !strings.Contains(metricsBody, `aaca_evidence_request_duration_seconds_sum{route="/v1/evidences"} `) {
+		t.Fatalf("soma do histograma esperada ausente em /metrics:\n%s", metricsBody)
+	}
+
+	// Verifica buffer JSON do slog.Logger: cada trace_id submetido deve aparecer com
+	// trace_id, route, method, status e duration_ms.
+	seenTraceIDs := make(map[string]bool, len(traceIDs))
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) == 0 || (len(lines) == 1 && lines[0] == "") {
+		t.Fatal("buffer JSON do slog.Logger está vazio; esperado registro estruturado por requisição")
+	}
+	for _, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("linha de log não é JSON válido: %v (linha=%q)", err, line)
+		}
+		tid, okTID := entry["trace_id"].(string)
+		route, okRoute := entry["route"].(string)
+		method, okMethod := entry["method"].(string)
+		statusVal, okStatus := entry["status"].(float64)
+		durationVal, okDur := entry["duration_ms"].(float64)
+		if !okTID || strings.TrimSpace(tid) == "" ||
+			!okRoute || strings.TrimSpace(route) == "" ||
+			!okMethod || strings.TrimSpace(method) == "" ||
+			!okStatus || int(statusVal) <= 0 ||
+			!okDur || durationVal < 0 {
+			t.Fatalf("entrada de log estruturado incompleta (esperado trace_id, route, method, status, duration_ms): %v", entry)
+		}
+		if route == "/v1/evidences" && method == http.MethodPost && int(statusVal) == http.StatusCreated {
+			seenTraceIDs[tid] = true
+		}
+	}
+	for _, tid := range traceIDs {
+		if !seenTraceIDs[tid] {
+			t.Fatalf("trace_id %q não foi correlacionado no log estruturado JSON para POST /v1/evidences (201)\nLogs:\n%s", tid, logBuf.String())
+		}
+	}
 }
 
 // --- Suíte Unitária e de Integração (Commit 2) ---
