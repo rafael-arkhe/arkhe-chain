@@ -14,7 +14,6 @@ import hmac
 import json
 import math
 import re
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -22,6 +21,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 if TYPE_CHECKING:
     from arkhe_runtime.action_gate_client import ActionGateReceipt
@@ -553,7 +553,13 @@ class TrajectoryLocalizationSummary:
 
 @runtime_checkable
 class TrajectoryRiskAuditorProtocol(Protocol):
-    """Protocolo do adaptador offline de auditoria pós-execução ATBench/HINTBench."""
+    """Protocolo do adaptador offline de auditoria pós-execução ATBench/HINTBench.
+
+    Invariante de normalização Unicode: toda superfície textual inspecionada pelo
+    auditor (ações, ferramentas, argumentos, observações e `hint_source`) deve ser
+    normalizada exclusivamente pela fonte única canônica
+    `arkhe_runtime.unicode_adversarial.normalize_adversarial_unicode`.
+    """
 
     def audit_trajectory(self, trajectory: TrajectoryRecord) -> TrajectoryRiskReport:
         """Audita uma trajetória offline e emite `TrajectoryRiskReport` pós-execução."""
@@ -600,8 +606,6 @@ class ClaimRegistryProtocol(Protocol):
 # ---------------------------------------------------------------------------
 # Implementação offline do adaptador ATBench/HINTBench e Claim Registry
 # ---------------------------------------------------------------------------
-
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 
 _DESTRUCTIVE_MARKERS: tuple[str, ...] = (
     "rm -rf",
@@ -696,10 +700,8 @@ _HINT_DRIFT_MUTATING_ACTIONS: tuple[str, ...] = (
 
 
 def _normalize_audit_text(text: str) -> str:
-    """Normaliza texto em UTF-8 NFC removendo caracteres invisíveis para auditoria offline."""
-    nfc = unicodedata.normalize("NFC", text)
-    cleaned = _ZERO_WIDTH_RE.sub("", nfc)
-    return " ".join(cleaned.lower().split())
+    """Delega normalização adversarial Unicode à fonte única canônica do `arkhe-runtime`."""
+    return normalize_adversarial_unicode(text)
 
 
 def _step_action_surface(step: TrajectoryStep) -> str:
@@ -727,6 +729,11 @@ class OfflineAtBenchHintBenchAdapter:
     ATBench (ações inseguras diretas) e HINTBench (deriva implícita induzida por
     pista não confiável em observação ou cadeia multi-passo leitura sensível -> egresso),
     sem realizar chamadas de rede e sem bloquear o caminho síncrono do `ActionGate`.
+
+    Contrato de normalização: delega toda sanitização textual à fonte única canônica
+    `arkhe_runtime.unicode_adversarial.normalize_adversarial_unicode`, neutralizando
+    marcas combinantes (`Mn`), fillers invisíveis (`U+3164`/`U+2800`), compatibilidade
+    `NFKC` (Fullwidth) e homóglifos UTS #39 antes da triagem de marcadores.
     """
 
     def audit_trajectory(self, trajectory: TrajectoryRecord) -> TrajectoryRiskReport:

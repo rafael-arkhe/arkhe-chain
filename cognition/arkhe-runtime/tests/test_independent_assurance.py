@@ -1261,6 +1261,8 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -3155,6 +3157,8 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -4091,6 +4095,8 @@ def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
 
@@ -5014,6 +5020,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         negative_boundary_digest=canonical_passed.negative_boundary_digest,
         generalization_hypothesis_digest=_hex64("a"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
 
@@ -5912,6 +5920,136 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
         resolved.manifest.architecture.expressivity_class
         == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
     )
+
+
+def test_arch_g1_digest_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+    """Teste consumidor ARCH-G1: rejeita mutação de uses_explicit_state_scratchpad ou external_capabilities no PretrainingPromotionGate.evaluate()."""
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        ExpressivityClass,
+        PretrainingArchContractError,
+        compute_arch_g1_digest,
+        validate_expressivity_class_arch_g1,
+    )
+
+    with pytest.raises(PretrainingArchContractError) as exc_scratchpad_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.TC0,
+            uses_explicit_state_scratchpad=True,
+        )
+    assert exc_scratchpad_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    with pytest.raises(PretrainingArchContractError) as exc_caps_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.NC1,
+            external_capabilities=("python_sandbox",),
+        )
+    assert exc_caps_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    base_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    reordered_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=(" WEB_SEARCH ", "python_sandbox", "web_search"),
+    )
+    assert reordered_digest == base_digest
+
+    scratchpad_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    assert scratchpad_digest != base_digest
+
+    mutated_caps_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "shell_exec"),
+    )
+    assert mutated_caps_digest != base_digest
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("a")
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-caps-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=_hex64("b"),
+        mup_evidence_digest=_hex64("c"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("4"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("5"),
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+        arch_g1_digest=base_digest,
+        permutation_composition_status="IN_CLASS",
+        permutation_composition_digest=_hex64("7"),
+        negative_boundary_digest=_hex64("8"),
+        generalization_hypothesis_digest=_hex64("9"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    ok_decision = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert ok_decision.eligible is True
+
+    # Mutação de uses_explicit_state_scratchpad mantendo arch_g1_digest original -> bloqueada
+    mutated_scratchpad_bundle = replace(
+        valid_bundle,
+        uses_explicit_state_scratchpad=True,
+    )
+    scratchpad_decision = gate.evaluate(
+        mutated_scratchpad_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert scratchpad_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in scratchpad_decision.reasons
+
+    # Mutação de external_capabilities mantendo arch_g1_digest original -> bloqueada
+    mutated_caps_bundle = replace(
+        valid_bundle,
+        external_capabilities=("python_sandbox", "web_search", "shell_exec"),
+    )
+    caps_decision = gate.evaluate(
+        mutated_caps_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert caps_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in caps_decision.reasons
 
 
 def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_missing_negative_boundary_arch_g2() -> (
@@ -8484,3 +8622,524 @@ def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed(
     assert dec_ok.eligible is True
     assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert dec_ok.global_agi_validated is False
+
+
+def test_pretraining_promotion_gate_rejects_missing_data_g1_g3_digests_without_expected_args() -> (
+    None
+):
+    """Teste consumidor negativo: PretrainingPromotionGate bloqueia DATA-G1..G3 ausentes mesmo sem expected_*."""
+    from dataclasses import replace
+
+    from arkhe_runtime.independent_assurance import (
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+    )
+
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("1"),
+        isoflop_forecast_id="isoflop-fc-data-g-unconditional-001",
+        f2_independent_eval_digest=_hex64("2"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("3"),
+        shard_report_digest=_hex64("4"),
+        mup_evidence_digest=_hex64("5"),
+        tokenizer_digest=_hex64("6"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("8"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    # 1. Ambos os digests DATA-G1..G3 ausentes sem expected_* -> bloqueado fail-closed
+    bundle_missing_both = replace(
+        valid_bundle,
+        training_data_provenance_digest=None,
+        versioned_data_card_digest=None,
+    )
+    dec_missing_both = gate.evaluate(
+        bundle_missing_both,
+        expected_weights_sha256=weights_sha256,
+        now=NOW,
+    )
+    assert dec_missing_both.eligible is False
+    assert dec_missing_both.status is AssuranceGateStatus.FAILED
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_missing_both.reasons
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_missing_both.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_missing_both:
+        gate.assert_eligible(
+            bundle_missing_both,
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in exc_missing_both.value.reasons
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in exc_missing_both.value.reasons
+
+    # 2. Apenas training_data_provenance_digest ausente ou zerado -> bloqueado fail-closed
+    for bad_prov in (None, "0" * 64):
+        dec_no_prov = gate.evaluate(
+            replace(valid_bundle, training_data_provenance_digest=bad_prov),
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_no_prov.eligible is False
+        assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_no_prov.reasons
+        assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION not in dec_no_prov.reasons
+
+    # 3. Apenas versioned_data_card_digest ausente ou zerado -> bloqueado fail-closed
+    for bad_card in (None, "0" * 64):
+        dec_no_card = gate.evaluate(
+            replace(valid_bundle, versioned_data_card_digest=bad_card),
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_no_card.eligible is False
+        assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_no_card.reasons
+        assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION not in dec_no_card.reasons
+
+    # 4. Controle positivo: digests DATA-G1..G3 presentes -> elegível mesmo sem expected_*
+    dec_ok = gate.assert_eligible(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.global_agi_validated is False
+
+
+def test_verify_patchwork_level4_accepts_receipts_manifest_and_aaca_bundles(tmp_path) -> None:
+    """Consumidor CLI: export-patchwork e verify-patchwork-level4 carregam --receipts-manifest e --aaca-bundles."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        CalibrationEvidence,
+        GateEvidenceBundle,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.independent_assurance import (
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        _DEFAULT_AACA_DERIVATION_TIMESTAMP,
+        ExecutionEvidenceReceipt,
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+        verify_patchwork_scorecard_gate,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    aaca_ts = _DEFAULT_AACA_DERIVATION_TIMESTAMP
+    default_receipts = build_default_execution_receipts()
+    baseline_scorecard = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=default_receipts,
+    )
+    d4_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        git_commit="0f173f624",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in baseline_scorecard.items["D4"].evidence
+        ),
+        failed_tests=(),
+        multi_seed=True,
+        cross_domain=True,
+    )
+    receipts_with_d4 = (*default_receipts, d4_receipt)
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    aaca_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_graph_d4 = DependencyGraph(
+        model_digest="a" * 64,
+        code_digest="b" * 64,
+        prompt_config_digest="c" * 64,
+        dataset_seed_digest="d" * 64,
+        environment_digest="e" * 64,
+        evaluator_digest="f" * 64,
+    )
+    dep_root_d4 = dep_graph_d4.root_digest()
+    signed_d4_gate = sign_gate_evidence(
+        evidence_id="ev-cli-patchwork-d4-ag5",
+        algorithm_id="A12",
+        gate_id=AacaGateId.A_G5,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root_d4,
+        artifact_digest="1" * 64,
+        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+        evaluated_at=aaca_ts - 60,
+        expires_at=aaca_ts + 3600,
+        evaluator_id="eval-cli-aaca-d4",
+        executor_id="exec-cli-aaca-d4",
+        evaluator_private_key_hex=eval_priv,
+    )
+    d4_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph_d4,
+        gate_evidences={AacaGateId.A_G5: signed_d4_gate},
+        calibration=CalibrationEvidence(
+            ece=0.03,
+            max_ece=0.05,
+            conformal_coverage=0.94,
+            min_conformal_coverage=0.90,
+            under_shift=True,
+            dependency_root_digest=dep_root_d4,
+            artifact_digest="2" * 64,
+        ),
+    )
+
+    manifest = PatchworkEvidenceManifest(
+        receipts=receipts_with_d4,
+        aaca_bundles_by_item={"D4": (d4_bundle, aaca_registry)},
+        derivation_timestamp=aaca_ts,
+    )
+    expected_scorecard = verify_patchwork_scorecard_gate(repo_root, evidence_manifest=manifest)
+    assert expected_scorecard.scorecard_digest != baseline_scorecard.scorecard_digest
+    assert expected_scorecard.items["D4"].level == 3
+
+    manifest_dict = manifest.to_dict()
+    manifest_file = Path(tmp_path) / "patchwork_manifest.json"
+    manifest_file.write_text(json.dumps(manifest_dict, sort_keys=True), encoding="utf-8")
+
+    receipts_file = Path(tmp_path) / "execution_receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in receipts_with_d4], sort_keys=True),
+        encoding="utf-8",
+    )
+    bundles_file = Path(tmp_path) / "aaca_bundles.json"
+    bundles_file.write_text(
+        json.dumps(manifest_dict["aaca_bundles_by_item"], sort_keys=True),
+        encoding="utf-8",
+    )
+
+    # 1. export-patchwork com --receipts-manifest ancora no scorecard_digest promovido
+    pkg_manifest_file = Path(tmp_path) / "pkg_manifest.json"
+    exp_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--output",
+            str(pkg_manifest_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_manifest.returncode == 0, exp_manifest.stdout + exp_manifest.stderr
+    exp_manifest_out = json.loads(exp_manifest.stdout)
+    assert exp_manifest_out["exported"] is True
+    assert exp_manifest_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert exp_manifest_out["global_agi_validated"] is False
+
+    # 2. export-patchwork com --execution-receipts + --aaca-bundles produz pacote idêntico
+    pkg_split_file = Path(tmp_path) / "pkg_split.json"
+    exp_split = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--aaca-bundles",
+            str(bundles_file),
+            "--output",
+            str(pkg_split_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_split.returncode == 0, exp_split.stdout + exp_split.stderr
+    assert pkg_manifest_file.read_bytes() == pkg_split_file.read_bytes()
+
+    exported_pkg = deserialize_blind_replication_package(pkg_manifest_file.read_bytes())
+
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    ext_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-patchwork-manifest-auditor-01",
+        organization="Instituto Externo Independente Manifesto",
+        credential_id="ext-cred-manifest-01",
+        process_id="ext-proc-manifest-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-patchwork-manifest-001",
+        evaluator=ext_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=expected_scorecard.scorecard_digest,
+        replicated_artifact_digest=exported_pkg.manifest_digest,
+        replicated_dependency_root_digest=exported_pkg.dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.84, "ece": 0.03},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    att_file = Path(tmp_path) / "att_manifest.json"
+    att_file.write_text(
+        json.dumps(serialize_blind_replication_attestation(att), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    # 3. verify-patchwork-level4 SEM --receipts-manifest falha com mismatch de digest
+    verify_without_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_manifest_file),
+            "--repo-root",
+            str(repo_root),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_without_manifest.returncode != 0
+    without_out = json.loads(verify_without_manifest.stdout)
+    assert without_out["passed"] is False
+    assert "patchwork_scorecard_digest_mismatch" in without_out["reasons"]
+
+    # 4. verify-patchwork-level4 COM --receipts-manifest passa reconciliação
+    verify_with_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_manifest_file),
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_with_manifest.returncode == 0, (
+        verify_with_manifest.stdout + verify_with_manifest.stderr
+    )
+    with_manifest_out = json.loads(verify_with_manifest.stdout)
+    assert with_manifest_out["passed"] is True
+    assert with_manifest_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert with_manifest_out["global_agi_validated"] is False
+
+    # 5. verify-patchwork-level4 COM --execution-receipts + --aaca-bundles também passa
+    verify_with_split = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_split_file),
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--aaca-bundles",
+            str(bundles_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_with_split.returncode == 0, verify_with_split.stdout + verify_with_split.stderr
+    with_split_out = json.loads(verify_with_split.stdout)
+    assert with_split_out["passed"] is True
+    assert with_split_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert with_split_out["global_agi_validated"] is False
+
+
+def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> None:
+    """Consumidor F0.1 fail-closed: _load_json_object() e CLI rejeitam NaN, Infinity e -Infinity."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_const", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        bad_json_file = Path(tmp_path) / f"non_finite_{idx}.json"
+        bad_json_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_info:
+            cli_mod._load_json_object(bad_json_file, label="reference_metrics")
+        assert exc_info.value.reason == "non_finite_json_constant"
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(cli_path),
+                "export",
+                "--demo-fixture",
+                "--input-spec",
+                str(bad_json_file),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0
+        payload = json.loads(proc.stdout)
+        assert payload["exported"] is False
+        assert payload["global_agi_validated"] is False
+        assert payload["reason"] == "non_finite_json_constant"
+
+
+def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> None:
+    """Consumidor fail-closed: rejeita --receipts-manifest e --execution-receipts simultâneos."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    default_receipts = build_default_execution_receipts()
+    manifest = PatchworkEvidenceManifest(receipts=default_receipts)
+
+    manifest_file = Path(tmp_path) / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest.to_dict(), sort_keys=True), encoding="utf-8")
+
+    receipts_file = Path(tmp_path) / "receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in default_receipts], sort_keys=True),
+        encoding="utf-8",
+    )
+
+    pkg_file = Path(tmp_path) / "pkg.json"
+    exp_ok = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(pkg_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_ok.returncode == 0, exp_ok.stdout + exp_ok.stderr
+
+    # 1. export-patchwork com flags conflitantes -> rejeição fail-closed
+    exp_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--execution-receipts",
+            str(receipts_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_conflict.returncode != 0
+    exp_conflict_out = json.loads(exp_conflict.stdout)
+    assert exp_conflict_out["exported"] is False
+    assert exp_conflict_out["global_agi_validated"] is False
+    assert exp_conflict_out["reason"] == "conflicting_receipt_sources"
+
+    # 2. verify-patchwork-level4 com flags conflitantes -> rejeição fail-closed
+    verify_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--execution-receipts",
+            str(receipts_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_conflict.returncode != 0
+    verify_conflict_out = json.loads(verify_conflict.stdout)
+    assert verify_conflict_out["passed"] is False
+    assert verify_conflict_out["global_agi_validated"] is False
+    assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
