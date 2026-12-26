@@ -53,7 +53,7 @@ class TestAsiCF45V101Adjudication(unittest.TestCase):
 
     def test_manifest_integrity_and_no_circular_hash(self) -> None:
         lines = [ln.strip() for ln in MANIFEST_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(lines), 5)
         for ln in lines:
             exp, fname = ln.split(None, 1)
             self.assertNotEqual(fname, "MANIFEST.sha256")
@@ -74,6 +74,21 @@ class TestAsiCF45V101Adjudication(unittest.TestCase):
         self.assertEqual(dv2["approved_thresholds"], 0)
         d09 = next(p for p in dv2["draft_decision_proposals_pending_signature"] if p["decision_id"] == "F4.5-D09 (2.9)")
         self.assertIn("sem regra universal G<30", d09["recommended_option"])
+
+    def test_dossier_v03_exact_sync_all_10_decisions(self) -> None:
+        dv3 = json.loads((DIR / "AACA-ASI-C-C1-D03-F4.5-EVIDENCE-DOSSIER-v0.3-draft.json").read_text(encoding="utf-8"))
+        self.assertIn("reconciled_decisions", dv3)
+        self.assertNotIn("draft_decision_proposals_pending_signature", dv3)
+        self.assertEqual(len(dv3["reconciled_decisions"]), 10)
+        for rec, canon in zip(dv3["reconciled_decisions"], self.doc["decisions"]):
+            self.assertEqual(rec["decision_id"], canon["decision_id"])
+            self.assertEqual(rec["selected_option"], canon["selected_option"])
+            self.assertEqual(rec["decision_status"], canon["decision_status"])
+            self.assertEqual(rec["author"], canon["author"])
+            self.assertEqual(rec["signature_status"], "NOT_CAPTURED")
+        # Confirm D02 no longer contains the stale "(ou A se sincrono)" alternative
+        d02 = dv3["reconciled_decisions"][1]
+        self.assertNotIn("ou A se sincrono", d02["selected_option"])
 
 if __name__ == "__main__":
     unittest.main()
