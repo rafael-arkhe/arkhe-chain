@@ -19,7 +19,6 @@ pub const MAX_CUSTODY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Limite máximo de bytes lido em corpos de erro HTTP retornados pelo serviço `arkhe-custody`.
 pub const MAX_CUSTODY_ERROR_BODY_BYTES: usize = 16 * 1024;
 
-#[allow(dead_code)]
 async fn read_bounded_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -146,11 +145,14 @@ impl CustodyClient for HttpCustodyClient {
         .map_err(|e| format!("custody commit HTTP error: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = match read_bounded_body(resp, MAX_CUSTODY_ERROR_BODY_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => format!("<error body omitted: {e}>"),
+            };
             return Err(format!("custody commit rejected ({status}): {body}"));
         }
-        resp.json::<CustodyCommitResponse>()
-            .await
+        let body = read_bounded_body(resp, MAX_CUSTODY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<CustodyCommitResponse>(&body)
             .map_err(|e| format!("invalid custody commit response JSON: {e}"))
     }
 
@@ -174,11 +176,14 @@ impl CustodyClient for HttpCustodyClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = match read_bounded_body(resp, MAX_CUSTODY_ERROR_BODY_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => format!("<error body omitted: {e}>"),
+            };
             return Err(format!("custody proof lookup failed ({status}): {body}"));
         }
-        resp.json::<MultiRailCustodyBundle>()
-            .await
+        let body = read_bounded_body(resp, MAX_CUSTODY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<MultiRailCustodyBundle>(&body)
             .map(Some)
             .map_err(|e| format!("invalid custody proof JSON: {e}"))
     }
@@ -205,11 +210,14 @@ impl CustodyClient for HttpCustodyClient {
         .map_err(|e| format!("custody compensate HTTP error: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = match read_bounded_body(resp, MAX_CUSTODY_ERROR_BODY_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => format!("<error body omitted: {e}>"),
+            };
             return Err(format!("custody compensate rejected ({status}): {body}"));
         }
-        resp.json::<CustodyCompensateResponse>()
-            .await
+        let body = read_bounded_body(resp, MAX_CUSTODY_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<CustodyCompensateResponse>(&body)
             .map_err(|e| format!("invalid custody compensate response JSON: {e}"))
     }
 }
