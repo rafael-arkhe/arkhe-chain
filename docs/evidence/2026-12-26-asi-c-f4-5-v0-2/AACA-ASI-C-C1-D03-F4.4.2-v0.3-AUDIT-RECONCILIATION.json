@@ -1,0 +1,62 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-v0.3-AUDIT-RECONCILIATION",
+  "created_at_utc": "2026-12-26T17:32:32Z",
+  "status": "DOCUMENTARY_RECONCILED_NOT_FROZEN",
+  "audited_document": {
+    "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft",
+    "file": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft.json",
+    "sha256": "b326ca0ea52f14eb4fc91bde3923b9968fd9220fbb71d431673a966a8854d9d4",
+    "version_alignment_note": "Aprovacao anterior referia-se a v0.2 e NAO e transferida automaticamente para v0.3."
+  },
+  "test_coverage_alignment": {
+    "epistemic_label": "AUTOMATED_VALIDATED_LOCAL",
+    "p01_p12_file": "test_f4_4_2_p01_p12.py",
+    "p01_p12_sha256": "23310e322680a2d4f5464450c2b40d489094ee26b272f81c109091aed81c075d",
+    "p01_p12_result": "12/12 PASS (local)",
+    "p13_p15_file": "test_f4_4_2_v03_i19_i20.py",
+    "p13_p15_sha256": "e19ea6c8a2e9a7c26f7cacfa867df1f5d24530e58bf6c4c76c58b68b25ca51f0",
+    "p13_p15_mapping": [
+      {
+        "id": "P-13",
+        "requirement": "Gap interno com endpoints corretos -> COVERAGE_INCOMPLETE, gap classificado, OBSERVED_NO_EVENT rejeitado como gap",
+        "executed_test_methods": [
+          "test_f4_4_2_p01_p12.py::test_p11_endpoints_ok_with_internal_gap_detected",
+          "test_f4_4_2_v03_i19_i20.py::test_a_observed_no_event_rejected_as_gap"
+        ],
+        "local_status": "PASS_LOCAL_COMPONENT_CHECKS"
+      },
+      {
+        "id": "P-14",
+        "requirement": "Input com input_available_at_utc > prediction_information_cutoff_at_utc -> rejeitado (I-19)",
+        "executed_test_methods": [
+          "test_f4_4_2_v03_i19_i20.py::test_b_i19_input_after_cutoff_rejected",
+          "test_f4_4_2_v03_i19_i20.py::test_b_i19_all_inputs_within_cutoff_pass"
+        ],
+        "local_status": "PASS_LOCAL"
+      },
+      {
+        "id": "P-15",
+        "requirement": "DIGEST_MATCH com AUTHORITY_NOT_VALIDATED nao promove a registry autoritativo (I-20)",
+        "executed_test_methods": [
+          "test_f4_4_2_v03_i19_i20.py::test_c_i20_digest_match_does_not_imply_authority"
+        ],
+        "local_status": "PASS_LOCAL"
+      }
+    ]
+  },
+  "epistemic_language_corrections": {
+    "leakage_claim": "Os contratos e testes detectam/bloqueiam classes especificas de leakage codificadas; NAO provam ausencia universal de leakage temporal.",
+    "readiness_label": "DOCUMENTARY_METHODOLOGICAL_READINESS = IMPROVED",
+    "scientific_validity": "NOT_ESTABLISHED",
+    "independent_verification": "NOT_ESTABLISHED"
+  },
+  "controls_preserved": {
+    "c1_d03_status": "NOT_ADJUDICATED",
+    "f4_5_status": "NOT_OPENED",
+    "c2_preregistration_authorized": false,
+    "approved_thresholds": 0,
+    "implementation": "NOT_IMPLEMENTED",
+    "empirical_execution": "NOT_RUN",
+    "frozen": false
+  }
+}

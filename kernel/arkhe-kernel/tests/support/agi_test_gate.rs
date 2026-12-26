@@ -6,6 +6,25 @@ pub fn test_agi_gate_binding() -> AgiGateBinding {
     AgiGateBinding::embedded_wasm()
 }
 
+pub fn nominal_constitutional_signals() -> Vec<arkhe_core::work::ContextEntry> {
+    vec![
+        arkhe_core::work::ContextEntry {
+            kind: arkhe_core::work::ContextKind::Named(format!(
+                "{}0.75",
+                arkhe_kernel::PHI_C_SIGNAL_PREFIX
+            )),
+            hash: arkhe_core::Digest32::blake3(b"TEST:CONST:PHIC", b"0.75"),
+        },
+        arkhe_core::work::ContextEntry {
+            kind: arkhe_core::work::ContextKind::Named(format!(
+                "{}prepare_release",
+                arkhe_kernel::CONSTITUTION_EFFECT_SIGNAL_PREFIX
+            )),
+            hash: arkhe_core::Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
+        },
+    ]
+}
+
 pub fn valid_agi_metrics() -> AgiAuthorizationMetrics {
     let prev = arkhe_agi_lean_bridge::AgiStateMetrics {
         safety_e6: 900_000,

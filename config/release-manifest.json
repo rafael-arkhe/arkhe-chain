@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "782ac76761e95c5f7cc41184760e7c60fb83d89800bd45e9c02c00fd98b6bece"
+    "manifest_content_sha256": "22cb3e6f610b7d04605c2532eb961b3c6e1439c4f3e073b573ef6a089cbb5abd"
   },
   "interfaces": [
     {
@@ -163,8 +163,8 @@
           "id": "root-docker-compose",
           "path": "docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "0d6020c85eb6f04656c1b0a11e9773187b4c1125aea010e94e5285b718adab96",
-          "size_bytes": 9143
+          "sha256": "c0c1d92f515081ffe6c356732e44c7d5bcc94b18101f4a62474862991588b4ce",
+          "size_bytes": 9683
         },
         {
           "id": "ops-runtime-dockerfile",
@@ -382,8 +382,8 @@
           "id": "runtime-client-rust-sdk",
           "path": "orchestration/arkhe-runtime-client/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "2b40522fd9153109b4903fc177f512f9aae2a88786fa4978091ca4cc02d0e530",
-          "size_bytes": 583
+          "sha256": "928eab315b4e1da80fb7963492c452d42a58a6da1984e76e60ba111766011074",
+          "size_bytes": 747
         },
         {
           "id": "attestation-python-sdk",

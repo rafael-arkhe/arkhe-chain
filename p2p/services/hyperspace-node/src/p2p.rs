@@ -1,6 +1,6 @@
 use crate::handshake::{write_handshake_v2, HandshakeError, P2pHandshakeV2, HANDSHAKE_V2_TIMEOUT};
 use arkhe_afir::AfirReceipt;
-use arkhe_core::Digest32;
+use arkhe_core::{CanonicalError, Digest32};
 use arkhe_crypto::{CryptoError, DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use arkhe_hyperspace_sdk::DagBlock;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 
 /// Snapshot of the AFiR replay guard state exchanged on DAG broadcasts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirReplaySnapshot {
     pub tracked_entries: usize,
 }
@@ -68,6 +69,8 @@ pub enum P2pError {
     Io(#[from] std::io::Error),
     #[error("Erro de serialização na camada P2P: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Erro de desserialização JSON estrita na camada P2P: {0}")]
+    StrictJson(#[from] CanonicalError),
     #[error("Falha no handshake binário P2P v2: {0}")]
     Handshake(#[from] HandshakeError),
     #[error("Frame P2P excede o limite máximo permitido ({size} > {max} bytes)")]
@@ -223,7 +226,7 @@ where
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
-    let frame: SignedP2pFrame = serde_json::from_slice(&buf)?;
+    let frame: SignedP2pFrame = arkhe_core::from_strict_json_slice(&buf)?;
     admit_before_verify(&frame)?;
     verify_frame(&frame)?;
     Ok(frame)
@@ -260,7 +263,7 @@ where
             return Err(P2pError::PeerIdentityMismatch);
         }
     }
-    let resp: Resp = serde_json::from_slice(&resp_frame.payload)?;
+    let resp: Resp = arkhe_core::from_strict_json_slice(&resp_frame.payload)?;
     Ok(resp)
 }
 
@@ -525,6 +528,7 @@ impl PeerConnectionPool {
 
 /// Compromisso de raiz MMR móvel L3 ancorado no DAG Mysticeti com assinatura híbrida verificável.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MmrAnchorCommitment {
     pub device_id: String,
     pub checkpoint_seq: u64,
@@ -592,6 +596,7 @@ impl MmrAnchorCommitment {
 
 /// Payload committed inside a Mysticeti [`DagBlock`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AnchorPayload {
     AfirReceipt(Box<AfirReceipt>),
     MmrRoot(MmrAnchorCommitment),
@@ -618,6 +623,7 @@ pub enum HyperspaceMessage {
 
 /// Responses returned by [`crate::consensus::MysticetiConsensusEngine`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum HyperspaceResponse {
     Anchored {
         block_hash: Digest32,
@@ -693,6 +699,32 @@ mod tests {
         assert!(
             matches!(acl_err, P2pError::UnauthorizedSender(ref id) if id == "rogue-peer"),
             "esperado UnauthorizedSender antes de InvalidSignature, obtido {acl_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_frame_rejects_duplicate_json_keys() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let pubkey_json = serde_json::to_string(&sk.verifying_key().to_bytes()).unwrap();
+        let dup_json = format!(
+            r#"{{"sender_id":"peer-a","sender_id":"peer-b","sender_pubkey":{pubkey_json},"timestamp_secs":1700000000,"payload":[],"signature":[]}}"#
+        );
+        let encoded = dup_json.as_bytes();
+        let mut wire = Vec::with_capacity(4 + encoded.len());
+        wire.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        wire.extend_from_slice(encoded);
+
+        let mut cursor = std::io::Cursor::new(wire);
+        let err = read_frame(&mut cursor)
+            .await
+            .expect_err("read_frame deve rejeitar chaves JSON duplicadas");
+        assert!(
+            matches!(
+                err,
+                P2pError::StrictJson(CanonicalError::DuplicateJsonKey(ref key))
+                    if key == "sender_id"
+            ),
+            "esperado P2pError::StrictJson(DuplicateJsonKey(\"sender_id\")), obtido {err:?}"
         );
     }
 }

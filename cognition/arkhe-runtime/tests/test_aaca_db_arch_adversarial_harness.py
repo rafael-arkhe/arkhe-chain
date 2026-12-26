@@ -21,6 +21,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from arkhe_runtime import aaca_db_arch_engine, aaca_db_recovery_verifier
 from arkhe_runtime.aaca_db_arch_adversarial_contracts import (
     DB_ARCH_ADVERSARIAL_DOMAIN,
     DB_ARCH_ADVERSARIAL_REPORT_JSON_SCHEMA,
@@ -47,8 +48,12 @@ from arkhe_runtime.aaca_db_arch_adversarial_runner import (
     ProbabilisticFilterCorruptionDetector,
     build_default_db_protocol_runners,
     evaluate_db_arch_adversarial_pass,
+    resolve_db_arch_engine,
     run_aaca_db_arch_adversarial_harness,
 )
+from arkhe_runtime.aaca_db_arch_engine import AacaDbArchEngine, create_adversarial_engine
+from arkhe_runtime.aaca_db_recovery_contracts import RecoveryVerdict
+from arkhe_runtime.aaca_db_recovery_verifier import IndependentV6RecoveryVerifier
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 
@@ -112,6 +117,7 @@ def test_all_32_db_t_protocols_registered_executed_and_traced() -> None:
     )
     assert isinstance(report, DbArchAdversarialReport)
     assert report.schema_version == DB_ARCH_ADVERSARIAL_SCHEMA_VERSION
+    assert report.engine_binding_mode == "aaca_db_arch_engine"
     assert len(report.results) == 32
     assert tuple(item.protocol_id for item in report.results) == REQUIRED_DB_PROTOCOL_IDS
     assert report.passed_count == 32
@@ -412,3 +418,85 @@ def test_report_tampering_and_json_schema_structure_fail_closed() -> None:
     ok_inc, reasons_inc = verify_db_arch_adversarial_report(incomplete)
     assert ok_inc is False
     assert "db_arch_missing_protocol:DB-T31" in reasons_inc
+
+
+def test_harness_binds_real_aaca_db_arch_engine_and_delegates_db_t30_to_v6(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falha se `engine_binding_mode != 'aaca_db_arch_engine'` ou se `DB-T30` não invocar `verify_recovery_determinism_db_t30()` + `V6`."""
+    # 1. Modo padrão acopla ao motor real AacaDbArchEngine via create_adversarial_engine()
+    real_engine = create_adversarial_engine()
+    assert isinstance(real_engine, AacaDbArchEngine)
+    assert real_engine.binding_mode == "aaca_db_arch_engine"
+
+    resolved = resolve_db_arch_engine()
+    assert isinstance(resolved, AacaDbArchEngine)
+    assert resolved.binding_mode == "aaca_db_arch_engine"
+
+    # 2. Espiona invocação real de verify_recovery_determinism_db_t30() e IndependentV6RecoveryVerifier.verify()
+    db_t30_calls = 0
+    v6_calls = 0
+    original_db_t30 = aaca_db_recovery_verifier.verify_recovery_determinism_db_t30
+    original_v6_verify = IndependentV6RecoveryVerifier.verify
+
+    def _spied_db_t30(*args: object, **kwargs: object) -> object:
+        nonlocal db_t30_calls
+        db_t30_calls += 1
+        return original_db_t30(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _spied_v6(self: IndependentV6RecoveryVerifier, *args: object, **kwargs: object) -> object:
+        nonlocal v6_calls
+        v6_calls += 1
+        return original_v6_verify(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        aaca_db_recovery_verifier, "verify_recovery_determinism_db_t30", _spied_db_t30
+    )
+    monkeypatch.setattr(IndependentV6RecoveryVerifier, "verify", _spied_v6)
+
+    report = run_aaca_db_arch_adversarial_harness(
+        run_id="aaca-db-arch-real-engine-v6-binding",
+        seed=20261226,
+    )
+    assert report.engine_binding_mode == "aaca_db_arch_engine"
+    assert report.all_passed is True
+    assert db_t30_calls == 1
+    assert v6_calls >= 1
+
+    t30_res = report.result_by_id(DbProtocolId.DB_T30)
+    assert t30_res is not None
+    assert t30_res.verdict == DbProtocolVerdict.PASS
+    assert t30_res.fault_injected is True
+    assert t30_res.fault_detected is True
+
+    # 3. Se verify_recovery_determinism_db_t30 retornar relatório falho/sem V6, DB-T30 reprova fail-closed
+    def _failing_v6_db_t30(*args: object, **kwargs: object) -> object:
+        valid_rep = original_db_t30(*args, **kwargs)  # type: ignore[arg-type]
+        return replace(valid_rep, v6_verified=False, verdict=RecoveryVerdict.FAIL)
+
+    monkeypatch.setattr(
+        aaca_db_recovery_verifier, "verify_recovery_determinism_db_t30", _failing_v6_db_t30
+    )
+    failed_report = run_aaca_db_arch_adversarial_harness(
+        run_id="aaca-db-arch-t30-v6-fail",
+        seed=20261226,
+    )
+    assert failed_report.engine_binding_mode == "aaca_db_arch_engine"
+    failed_t30 = failed_report.result_by_id(DbProtocolId.DB_T30)
+    assert failed_t30 is not None
+    assert failed_t30.verdict == DbProtocolVerdict.FAIL
+    assert failed_report.all_passed is False
+    assert evaluate_db_arch_adversarial_pass(failed_report) is False
+
+    # 4. Proíbe fallback silencioso para HermeticDbArchEngine quando create_adversarial_engine está ausente ou retorna motor hermético
+    monkeypatch.setattr(aaca_db_arch_engine, "create_adversarial_engine", None)
+    with pytest.raises(DbArchAdversarialContractError) as missing_exc:
+        resolve_db_arch_engine()
+    assert missing_exc.value.reason_code == "missing_create_adversarial_engine_factory"
+
+    monkeypatch.setattr(
+        aaca_db_arch_engine, "create_adversarial_engine", lambda: HermeticDbArchEngine()
+    )
+    with pytest.raises(DbArchAdversarialContractError) as bad_binding_exc:
+        resolve_db_arch_engine()
+    assert bad_binding_exc.value.reason_code == "invalid_real_db_arch_engine_binding"

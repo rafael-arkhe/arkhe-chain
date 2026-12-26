@@ -269,6 +269,97 @@ class TestJaxSidecar(unittest.TestCase):
             finally:
                 supervisor.stop()
 
+    def test_sidecar_rejects_unknown_keys_and_placeholders_fail_closed(self) -> None:
+        """Teste consumidor F0.1: falha se a validação de conjunto fechado for removida."""
+        self.assertEqual(sidecar.ALLOWED_CONTROL_KEYS, frozenset({"op"}))
+        self.assertEqual(
+            sidecar.ALLOWED_PROPOSE_KEYS,
+            frozenset({"op", "telemetry", "external_goal"}),
+        )
+        self.assertEqual(
+            sidecar.ALLOWED_TELEMETRY_KEYS,
+            frozenset(
+                {
+                    "cpu_usage",
+                    "network_latency",
+                    "active_connections",
+                    "memory_usage",
+                }
+            ),
+        )
+
+        valid_telemetry = {
+            "cpu_usage": 25.0,
+            "network_latency": 30.0,
+            "active_connections": 50.0,
+            "memory_usage": 40.0,
+        }
+
+        engine = sidecar.ResidentJaxCognitionEngine()
+        server = sidecar.JaxSidecarServer("/tmp/unused-sidecar-unit.sock")
+        server.engine = engine
+
+        # 1. Validação direta em handle_message: chaves desconhecidas na raiz e em telemetry.
+        invalid_handle_payloads: list[dict[str, object]] = [
+            {"op": "health", "extra": True},
+            {"op": "shutdown", "force": True},
+            {"op": "propose", "telemetry": valid_telemetry, "unknown_root": 1},
+            {"op": "propose", "telemetry": valid_telemetry, "seed": 42},
+            {"op": "propose", "telemetry": {**valid_telemetry, "extra_metric": 1.0}},
+            {"op": "propose", "telemetry": {**valid_telemetry, "cpu_usage": "TBD"}},
+            {"op": "propose", "telemetry": {**valid_telemetry, "cpu_usage": "25.0"}},
+            {"op": "propose", "telemetry": {**valid_telemetry, "network_latency": None}},
+            {"op": 123},
+        ]
+        for bad_payload in invalid_handle_payloads:
+            with self.assertRaises(ValueError, msg=f"deveria rejeitar {bad_payload!r}"):
+                server.handle_message(bad_payload)  # type: ignore[arg-type]
+        self.assertFalse(server._stop_requested)
+        self.assertEqual(engine.requests_served, 0)
+
+        # 2. Validação direta em ResidentJaxCognitionEngine.propose.
+        invalid_propose_payloads: list[dict[str, object]] = [
+            {"telemetry": valid_telemetry, "unexpected_key": "x"},
+            {"op": "health", "telemetry": valid_telemetry},
+            {"telemetry": {**valid_telemetry, "placeholder_field": 0.0}},
+            {"telemetry": {**valid_telemetry, "memory_usage": "placeholder"}},
+        ]
+        for bad_payload in invalid_propose_payloads:
+            with self.assertRaises(ValueError, msg=f"deveria rejeitar {bad_payload!r}"):
+                engine.propose(bad_payload)  # type: ignore[arg-type]
+        self.assertEqual(engine.requests_served, 0)
+
+        # 3. Integração real sobre socket Unix: retorno fail-closed {"error": ..., "pid": ...}.
+        with tempfile.TemporaryDirectory(prefix="arkhe-sidecar-closed-") as tmpdir:
+            sock_path = Path(tmpdir) / "sidecar.sock"
+            supervisor = sidecar.SidecarSupervisor(
+                sock_path,
+                max_memory_mb=4096,
+                startup_timeout_secs=15.0,
+            )
+            try:
+                supervisor.start_worker()
+                for bad_ipc_payload in (
+                    {"op": "health", "debug": True},
+                    {"op": "shutdown", "force": True},
+                    {"op": "propose", "telemetry": valid_telemetry, "extra_root": "nope"},
+                    {"op": "propose", "telemetry": {**valid_telemetry, "extra_metric": 9.0}},
+                    {"op": "propose", "telemetry": {**valid_telemetry, "cpu_usage": "TBD"}},
+                    {"op": "propose", "telemetry": {**valid_telemetry, "memory_usage": None}},
+                ):
+                    resp = sidecar.query_sidecar(sock_path, bad_ipc_payload)
+                    self.assertIn("error", resp, msg=f"esperado erro para {bad_ipc_payload!r}")
+                    self.assertIn("pid", resp)
+                    self.assertNotIn("worker_execution_record", resp)
+                    self.assertNotEqual(resp.get("status"), "shutting_down")
+
+                # Servidor continua vivo e sem requisições atendidas após rejeições fail-closed.
+                health = sidecar.query_sidecar(sock_path, {"op": "health"})
+                self.assertEqual(health["status"], "ok")
+                self.assertEqual(health["requests_served"], 0)
+            finally:
+                supervisor.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

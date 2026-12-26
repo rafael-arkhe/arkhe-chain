@@ -121,6 +121,8 @@
     "arkhe-warning-border": "var(--warning)",
     "arkhe-on-surface": "var(--text-primary)",
     "arkhe-on-surface-variant": "var(--text-secondary)",
+    "arkhe-ink": "var(--text-primary)",
+    "arkhe-muted": "var(--text-muted)",
     "arkhe-text-primary": "var(--text-primary)",
     "arkhe-text-secondary": "var(--text-secondary)",
     "arkhe-text-muted": "var(--text-muted)",

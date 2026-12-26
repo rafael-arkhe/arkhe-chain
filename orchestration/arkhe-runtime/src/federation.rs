@@ -677,12 +677,16 @@ impl FederationCoordinator {
         &self.seam_s7_authority_store
     }
 
-    /// Retorna cópia dos tokens `AuthorityToken` ativos atualmente ancorados no Seam S7.
-    #[must_use]
-    pub fn active_seam_s7_authorities(&self) -> Vec<PublishedSeamS7Authority> {
-        self.seam_s7_authority_store
-            .list_active()
-            .unwrap_or_default()
+    /// Retorna cópia dos tokens `AuthorityToken` ativos atualmente ancorados no Seam S7,
+    /// propagando falhas do [`SeamS7AuthorityStore`] em modo estritamente fail-closed.
+    pub fn active_seam_s7_authorities(
+        &self,
+    ) -> Result<Vec<PublishedSeamS7Authority>, FederationError> {
+        self.seam_s7_authority_store.list_active().map_err(|err| {
+            FederationError::SeamS7RevocationFailed {
+                reason: format!("falha ao listar autoridades Seam S7 ativas no store: {err}"),
+            }
+        })
     }
 
     /// Dispara revogação em cascata fail-closed no `SeamS7AuthorityVerifier.sol` para todos os
@@ -693,7 +697,21 @@ impl FederationCoordinator {
         trigger_digest: [u8; 32],
         trigger_reason: &str,
     ) -> Result<Vec<String>, FederationError> {
-        let active_tokens = self.active_seam_s7_authorities();
+        let active_tokens = match self.active_seam_s7_authorities() {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "seam_s7_cascade_revocation",
+                        trigger_digest,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
         if active_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -926,8 +944,22 @@ impl FederationCoordinator {
                 .cascade_revoke_seam_s7_authorities(&correlation_id, proposal_hash, reason)
                 .await;
         }
-        let matching: Vec<PublishedSeamS7Authority> = self
-            .active_seam_s7_authorities()
+        let active_tokens = match self.active_seam_s7_authorities() {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                let _ = self
+                    .emit_correlated_audit(
+                        &correlation_id,
+                        "seam_s7_l9_revocation",
+                        proposal_hash,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        let matching: Vec<PublishedSeamS7Authority> = active_tokens
             .into_iter()
             .filter(|t| t.proposal_hash == proposal_hash)
             .collect();
@@ -1679,7 +1711,10 @@ impl FederationCoordinator {
         let sink = NdjsonCorrelatedAuditSink::open(audit_path)
             .map_err(FederationError::AuditSinkFailed)?;
         let (last_clock, last_hash) = sink
-            .resume_chain_state(&config.instance_id)
+            .resume_chain_state(
+                &config.instance_id,
+                &config.runtime_signing_key.verifying_key(),
+            )
             .map_err(FederationError::AuditSinkFailed)?;
         let aggregator: Arc<dyn EmergentEffectAggregator> =
             shared_aggregator.unwrap_or_else(|| {

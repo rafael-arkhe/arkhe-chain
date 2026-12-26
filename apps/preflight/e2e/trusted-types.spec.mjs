@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_TRUSTED_TYPES_POLICIES,
   canonicalizeJcs,
@@ -24,24 +24,12 @@ const REQUIRED_POLICIES = [...DEFAULT_TRUSTED_TYPES_POLICIES, 'angular#component
 const CORE_ROUTES = ['/'];
 
 async function loadPlaywrightChromium() {
-  try {
-    const mod = await import('playwright');
-    if (mod?.chromium) return mod.chromium;
-  } catch {
-    // Fallback para resolução hoisted no monorepo pnpm.
-  }
-  const candidates = [
-    resolve(APP_ROOT, '../../node_modules/.pnpm/node_modules/playwright/index.mjs'),
-    resolve(APP_ROOT, '../arkhe-enterprise/node_modules/playwright/index.mjs'),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      const mod = await import(pathToFileURL(candidate).href);
-      if (mod?.chromium) return mod.chromium;
-    }
+  const mod = await import('playwright');
+  if (mod?.chromium) {
+    return mod.chromium;
   }
   throw new Error(
-    'FAIL_CLOSED: pacote playwright não encontrado para executar a sonda Chromium Trusted Types.',
+    'FAIL_CLOSED: pacote playwright não encontrado em devDependencies para executar a sonda Chromium Trusted Types.',
   );
 }
 

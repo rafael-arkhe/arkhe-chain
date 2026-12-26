@@ -1,135 +1,243 @@
-//! Verificador externo independente de bundles `PhotonicH5BundleV1` (Perfis IETF 204 / 205 /
-//! Optical-Lane).
+//! Verificador externo independente de bundles `PhotonicH5BundleV1`
+//! (`arkhe-photonic-h5-bundle/v1`: Perfis `IETF-204`, `IETF-205` e `Optical-Lane-Activation`).
 //!
-//! Opera sem qualquer dependência de `arkhe-kernel`, `arkhe-core` ou `PhotonicFinalitySink`,
-//! utilizando exclusivamente `serde_json`, `blake3` e `ed25519-dalek` para re-derivar de forma
-//! independente a autorização a partir do bundle `H5` e da chave pública Ed25519 fornecida
-//! externamente, em modo estritamente *fail-closed*.
+//! Opera em isolamento estrito de TCB, sem qualquer dependência de `arkhe-kernel`,
+//! `arkhe-core` ou `PhotonicFinalitySink`, utilizando exclusivamente `serde_json`,
+//! `blake3` e `ed25519-dalek` para re-derivar de forma independente:
+//! - o digest canônico AKG-CBOR-v1 + BLAKE3 de `OpticalCandidateAct` (16 campos);
+//! - o `route_commitment` e o digest de `FinalityReceipt`;
+//! - a cadência (`<= 100 ms`), frescor (`<= 100 ms`), expiração de descritor (`FRESHNESS_EXPIRED`),
+//!   tripwire determinístico `PHOT-I12` (`pre-FEC BER` `< 1 década/dia`), drift de bias TFLN e
+//!   limites de potência/temperatura da telemetria gNMI;
+//! - a reconciliação de fingerprint de I/O (network tap) contra egresso autorizado e recibo;
+//! - o encadeamento `Ring 6` + `V1` (`EvidenceEnvelope`) + âncora `H5`;
+//! - o `bundle_digest_hex` e a assinatura Ed25519 estrita contra a âncora externa confiável
+//!   (`--trusted-pubkey-hex` ou `--trusted-pubkey-file`), em modo estritamente *fail-closed*.
 
 #![deny(unsafe_code)]
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-const PHOTONIC_H5_BUNDLE_SCHEMA_V1: &str = "arkhe-photonic-h5-bundle/v1";
-const PHOTONIC_H5_VERDICT_SCHEMA_V1: &str = "arkhe-photonic-h5-verdict/v1";
-const RING6_PHOTONIC_ESCALATION_PATH: &str =
-    "L4 -> RING 6 (R1-R9) [OPTICAL->R5, BIAS_DRIFT->R6, H5->R8, FINALITY->G0]";
-const PHOTONIC_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + OPTICAL_IO + V1";
-const PHOTONIC_FS_STATE_CONSUMED: &str = "consumed";
-const PHOTONIC_G0_DECISION_ALLOW: &str = "allow";
-const MAX_ALLOWED_BIAS_DRIFT_CEILING_PPM: u64 = 10_000;
-const RING6_GENESIS_PREV_DIGEST_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
+const PHOTONIC_H5_VERDICT_SCHEMA: &str = "arkhe-photonic-h5-verification-verdict/v1";
 
-const DOMAIN_OPTICAL_CANDIDATE_ACT: &[u8] = b"ARKHE:PHOTONIC:CANDIDATE_ACT:v1\0";
-const DOMAIN_RING6_BIAS_DRIFT: &[u8] = b"ARKHE:PHOTONIC:RING6_BIAS_DRIFT:v1\0";
-const DOMAIN_H5_IO_RECONCILIATION: &[u8] = b"ARKHE:PHOTONIC:H5_IO_RECONCILIATION:v1\0";
-const DOMAIN_FINALITY_RECEIPT: &[u8] = b"ARKHE:PHOTONIC:FINALITY_RECEIPT:v1\0";
-const DOMAIN_AUTHORIZATION_DERIVATION: &[u8] = b"ARKHE:PHOTONIC:AUTHORIZATION:v1\0";
-const DOMAIN_FINALITY_SIGNING: &[u8] = b"ARKHE:PHOTONIC:FINALITY_SIG:v1\0";
+const REJECTION_TRUSTED_PUBKEY_MISSING: &str = "TRUSTED_PUBKEY_MISSING";
+const REJECTION_UNTRUSTED_SIGNER_PUBKEY: &str = "UNTRUSTED_SIGNER_PUBKEY";
+const REJECTION_FRESHNESS_EXPIRED: &str = "FRESHNESS_EXPIRED";
 
-const VALID_PROFILES: &[&str] = &["IETF-204", "IETF-205", "Optical-Lane"];
+const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
+const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
+const V1_FINALITY_KIND: &str = "photonic.finality.v1_h5";
 
-const BUNDLE_KEYS: &[&str] = &[
-    "candidate_act",
-    "finality_receipt",
-    "h5_reconciliation",
-    "ring6_bias_drift",
-    "schema",
+const GNMI_MAX_CADENCE_MS: u64 = 100;
+const GNMI_MAX_AGE_NS: u64 = 100_000_000;
+const MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS: u64 = 5_000_000_000;
+const PHOT_I12_SECONDS_PER_DAY: u128 = 86_400;
+
+const DOMAIN_CANDIDATE_ACT: &[u8] = b"AKG:PHOTONIC:CANDIDATE_ACT:v1\0";
+const DOMAIN_ROUTE_COMMITMENT: &[u8] = b"AKG:PHOTONIC:ROUTE_COMMITMENT:v1\0";
+const DOMAIN_FINALITY_RECEIPT: &[u8] = b"AKG:PHOTONIC:FINALITY_RECEIPT:v1\0";
+const DOMAIN_GNMI_SAMPLE: &[u8] = b"AKG:PHOTONIC:GNMI_SAMPLE:v1\0";
+const DOMAIN_IO_EGRESS: &[u8] = b"AKG:PHOTONIC:IO_EGRESS:v1\0";
+const DOMAIN_IO_FINGERPRINT: &[u8] = b"AKG:PHOTONIC:IO_FINGERPRINT:v1\0";
+const DOMAIN_V1_H5_EVIDENCE: &[u8] = b"AKG:PHOTONIC:V1_H5_EVIDENCE:v1\0";
+const DOMAIN_H5_ANCHOR: &[u8] = b"AKG:PHOTONIC:H5_ANCHOR:v1\0";
+const DOMAIN_RING6_CHAIN: &[u8] = b"AKG:PHOTONIC:RING6_CHAIN:v1\0";
+const DOMAIN_H5_BUNDLE: &[u8] = b"AKG:PHOTONIC:H5_BUNDLE:v1\0";
+
+const ALLOWED_IETF_PROFILES: &[&str] = &["IETF-204", "IETF-205", "Optical-Lane-Activation"];
+const ALLOWED_ACT_TYPES: &[&str] = &[
+    "ACTIVATE_OPTICAL_LINK",
+    "RECONFIGURE_OPTICAL_ROUTE",
+    "DEACTIVATE_OPTICAL_LINK",
 ];
 
-const CANDIDATE_ACT_KEYS: &[&str] = &[
-    "act_id",
-    "candidate_act_digest",
-    "input_fingerprint_blake3",
-    "issued_at_unix",
-    "lane_id",
-    "output_fingerprint_blake3",
+const BUNDLE_REQUIRED_KEYS: &[&str] = &[
+    "act_digest_hex",
+    "bundle_digest_hex",
+    "descriptor",
+    "finality_receipt",
+    "gnmi_evidence",
+    "h5_root_hex",
+    "io_fingerprint",
+    "mmr_leaf_index",
+    "mmr_root_hex",
     "profile",
-    "single_use_nonce_hex",
+    "public_key_hex",
+    "receipt_digest_hex",
+    "ring6_chain",
+    "schema",
+    "signature_hex",
+    "v1_envelope",
+];
+
+const DESCRIPTOR_REQUIRED_KEYS: &[&str] = &[
+    "act_id",
+    "act_type",
+    "chiplet_id",
+    "data_class",
+    "freshness_ns",
+    "ietf_profile",
+    "lane_id",
+    "nonce",
+    "package_id",
+    "policy_epoch",
+    "power_bound_mw",
+    "revocation_state",
+    "route",
+    "tenant",
+    "thermal_bound_c",
     "wavelength_nm",
 ];
 
-const RING6_CHAIN_KEYS: &[&str] = &[
-    "chain_head_digest",
-    "entries",
+const RECEIPT_REQUIRED_KEYS: &[&str] = &[
+    "act_id",
+    "handle_id",
+    "issued_at_ns",
+    "policy_epoch",
+    "route",
+    "route_commitment_hex",
+    "safety_plane_epoch",
+    "switch_port",
+    "tenant",
+    "wavelength_id",
+];
+
+const GNMI_REQUIRED_KEYS: &[&str] = &[
+    "baseline_ber_e12",
+    "cadence_ms",
+    "hardware_fingerprint_hex",
+    "max_tfln_bias_drift_mv",
+    "measured_power_mw",
+    "measured_temp_c",
+    "observation_window_secs",
+    "observed_at_now_ns",
+    "pre_fec_ber_e12",
+    "sample_digest_hex",
+    "sampled_at_ns",
+    "stream_id",
+    "tfln_bias_drift_mv",
+];
+
+const IO_FP_REQUIRED_KEYS: &[&str] = &[
+    "captured_at_ns",
+    "egress_digest_hex",
+    "fingerprint_digest_hex",
+    "receipt_digest_hex",
+    "route",
+    "switch_port",
+    "tap_id",
+    "tenant",
+    "wavelength_id",
+];
+
+const RING6_REQUIRED_KEYS: &[&str] = &[
+    "bias_drift_status",
+    "chain_digest_hex",
     "escalation_path",
-    "max_bias_drift_ppm",
     "policy_epoch",
-    "safety_plane_epoch",
-];
-
-const RING6_ENTRY_KEYS: &[&str] = &[
-    "bias_drift_ppm",
-    "entry_digest",
-    "observed_at_unix",
-    "prev_entry_digest",
-    "sequence",
-];
-
-const H5_RECONCILIATION_KEYS: &[&str] = &[
-    "candidate_act_digest",
-    "fs_state",
-    "h5_anchor_digest",
-    "input_fingerprint_blake3",
-    "output_fingerprint_blake3",
-    "policy_epoch",
+    "prefec_ber_status",
     "reconciliation_route",
-    "ring6_chain_head_digest",
     "safety_plane_epoch",
-    "single_use_nonce_hex",
+    "verdict",
 ];
 
-const FINALITY_RECEIPT_KEYS: &[&str] = &[
-    "authorization_digest",
-    "candidate_act_digest",
-    "fs_state",
-    "g0_decision",
-    "h5_anchor_digest",
-    "issued_at_unix",
-    "profile",
-    "receipt_digest",
-    "receipt_id",
-    "ring6_chain_head_digest",
-    "signature_hex",
-    "signer_key_id",
-    "single_use_nonce_hex",
+const V1_ENVELOPE_REQUIRED_KEYS: &[&str] = &[
+    "causal_parents_hex",
+    "kind",
+    "payload_digest_hex",
+    "policy_digest_hex",
+    "record_hash_hex",
+    "subject_hex",
 ];
 
-fn sort_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<&str, Value> = map
-                .iter()
-                .map(|(k, v)| (k.as_str(), sort_json_value(v)))
-                .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.to_owned(), v);
-            }
-            Value::Object(out)
+// ---------------------------------------------------------------------------
+// AKG-CBOR-v1 (RFC 8949 core deterministic encoding) e utilitários criptográficos
+// ---------------------------------------------------------------------------
+
+fn cbor_head(major: u8, n: u64, out: &mut Vec<u8>) {
+    let base = major << 5;
+    match n {
+        0..=23 => out.push(base | n as u8),
+        24..=255 => out.extend([base | 24, n as u8]),
+        256..=65535 => {
+            out.push(base | 25);
+            out.extend((n as u16).to_be_bytes());
         }
-        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
-        other => other.clone(),
+        65536..=4_294_967_295 => {
+            out.push(base | 26);
+            out.extend((n as u32).to_be_bytes());
+        }
+        _ => {
+            out.push(base | 27);
+            out.extend(n.to_be_bytes());
+        }
     }
 }
 
-fn canonical_json_bytes(value: &Value) -> Vec<u8> {
-    let normalized = sort_json_value(value);
-    serde_json::to_vec(&normalized).expect("serialização JSON canônica não pode falhar")
+/// Codifica um [`serde_json::Value`] em AKG-CBOR-v1 determinístico (RFC 8949 core).
+fn akg_cbor_encode(value: &Value) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    match value {
+        Value::Null => out.push(0xf6),
+        Value::Bool(false) => out.push(0xf4),
+        Value::Bool(true) => out.push(0xf5),
+        Value::String(s) => {
+            cbor_head(3, s.len() as u64, &mut out);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                cbor_head(0, u, &mut out);
+            } else if let Some(i) = n.as_i64() {
+                let mag = (-1i128 - i128::from(i)) as u64;
+                cbor_head(1, mag, &mut out);
+            } else {
+                return Err("números de ponto flutuante são proibidos em AKG-CBOR-v1".to_string());
+            }
+        }
+        Value::Array(items) => {
+            cbor_head(4, items.len() as u64, &mut out);
+            for item in items {
+                out.extend_from_slice(&akg_cbor_encode(item)?);
+            }
+        }
+        Value::Object(map) => {
+            let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let mut k_bytes = Vec::new();
+                cbor_head(3, k.len() as u64, &mut k_bytes);
+                k_bytes.extend_from_slice(k.as_bytes());
+                let v_bytes = akg_cbor_encode(v)?;
+                pairs.push((k_bytes, v_bytes));
+            }
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            cbor_head(5, pairs.len() as u64, &mut out);
+            for (k_bytes, v_bytes) in pairs {
+                out.extend_from_slice(&k_bytes);
+                out.extend_from_slice(&v_bytes);
+            }
+        }
+    }
+    Ok(out)
 }
 
-fn blake3_domain_json_bytes(domain: &[u8], payload: &Value) -> [u8; 32] {
+fn blake3_domain_hex(domain: &[u8], payload: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
-    hasher.update(&canonical_json_bytes(payload));
-    *hasher.finalize().as_bytes()
+    hasher.update(payload);
+    encode_hex_lower(hasher.finalize().as_bytes())
+}
+
+fn blake3_domain_cbor_hex(domain: &[u8], value: &Value) -> Result<String, String> {
+    let encoded = akg_cbor_encode(value)?;
+    Ok(blake3_domain_hex(domain, &encoded))
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -140,6 +248,16 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
         out.push(LUT[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn decode_lower_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(format!(
+            "caractere hexadecimal minúsculo inválido: 0x{b:02x}"
+        )),
+    }
 }
 
 fn decode_lower_hex_exact<const N: usize>(input: &str) -> Result<[u8; N], String> {
@@ -160,22 +278,18 @@ fn decode_lower_hex_exact<const N: usize>(input: &str) -> Result<[u8; N], String
     Ok(out)
 }
 
-fn decode_lower_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        _ => Err(format!(
-            "caractere hexadecimal minúsculo inválido: 0x{b:02x}"
-        )),
+fn is_nonzero_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && s.bytes().any(|b| b != b'0')
+}
+
+fn is_nonempty_clean_str(s: &str) -> bool {
+    if s.trim().is_empty() {
+        return false;
     }
-}
-
-fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn is_valid_ascii_token(s: &str, max_len: usize) -> bool {
-    !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| (33..=126).contains(&b))
+    // Rejeita diacríticos combinantes NFD (U+0300..=U+036F) que indicam string não normalizada.
+    !s.chars().any(|c| ('\u{0300}'..='\u{036f}').contains(&c))
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -191,10 +305,10 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Verifica lexicamente se algum objeto JSON no texto bruto possui chaves duplicadas.
-///
-/// `serde_json::from_str::<Value>` sobrescreve chaves duplicadas silenciosamente; esta etapa
-/// garante rejeição *fail-closed* antes de qualquer validação estrutural.
+// ---------------------------------------------------------------------------
+// Scanner léxico JSON estrito contra chaves duplicadas
+// ---------------------------------------------------------------------------
+
 fn check_no_duplicate_json_keys(raw: &str) -> Result<(), String> {
     let bytes = raw.as_bytes();
     let mut pos = 0usize;
@@ -244,9 +358,7 @@ fn scan_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<(), String>
                 scan_value(bytes, pos, depth + 1)?;
                 skip_ws(bytes, pos);
                 match bytes.get(*pos) {
-                    Some(&b',') => {
-                        *pos += 1;
-                    }
+                    Some(&b',') => *pos += 1,
                     Some(&b'}') => {
                         *pos += 1;
                         return Ok(());
@@ -266,9 +378,7 @@ fn scan_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<(), String>
                 scan_value(bytes, pos, depth + 1)?;
                 skip_ws(bytes, pos);
                 match bytes.get(*pos) {
-                    Some(&b',') => {
-                        *pos += 1;
-                    }
+                    Some(&b',') => *pos += 1,
                     Some(&b']') => {
                         *pos += 1;
                         return Ok(());
@@ -338,6 +448,10 @@ fn scan_number(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
         .map(|_| ())
         .map_err(|e| format!("número JSON inválido: {e}"))
 }
+
+// ---------------------------------------------------------------------------
+// Helpers de validação estrutural e veredito JSON
+// ---------------------------------------------------------------------------
 
 fn check_exact_keys(
     section: &str,
@@ -413,16 +527,29 @@ fn get_i64(
     }
 }
 
+fn push_rejection(
+    rejection_codes: &mut Vec<String>,
+    errors: &mut Vec<String>,
+    code: &str,
+    message: &str,
+) {
+    if !rejection_codes.iter().any(|c| c == code) {
+        rejection_codes.push(code.to_string());
+    }
+    errors.push(format!("FAIL_CLOSED [{code}]: {message}"));
+}
+
 fn fail_verdict(
     errors: Vec<String>,
     checks_passed: Vec<String>,
     bundle_schema: Option<&str>,
-    receipt_digest: Option<&str>,
+    bundle_digest_hex: Option<&str>,
+    rejection_codes: Vec<String>,
 ) -> Value {
     let mut obj = Map::new();
     obj.insert(
         "schema".to_string(),
-        Value::String(PHOTONIC_H5_VERDICT_SCHEMA_V1.to_string()),
+        Value::String(PHOTONIC_H5_VERDICT_SCHEMA.to_string()),
     );
     obj.insert(
         "status".to_string(),
@@ -431,8 +558,11 @@ fn fail_verdict(
     if let Some(s) = bundle_schema {
         obj.insert("bundle_schema".to_string(), Value::String(s.to_string()));
     }
-    if let Some(rd) = receipt_digest {
-        obj.insert("receipt_digest".to_string(), Value::String(rd.to_string()));
+    if let Some(bd) = bundle_digest_hex {
+        obj.insert(
+            "bundle_digest_hex".to_string(),
+            Value::String(bd.to_string()),
+        );
     }
     obj.insert(
         "checks_passed".to_string(),
@@ -442,48 +572,284 @@ fn fail_verdict(
         "errors".to_string(),
         Value::Array(errors.into_iter().map(Value::String).collect()),
     );
+    obj.insert(
+        "rejection_codes".to_string(),
+        Value::Array(rejection_codes.into_iter().map(Value::String).collect()),
+    );
     Value::Object(obj)
 }
 
+// ---------------------------------------------------------------------------
+// Re-derivação independente dos digests AKG-CBOR-v1 + BLAKE3
+// ---------------------------------------------------------------------------
+
+fn compute_route_commitment_hex(
+    act_digest_hex: &str,
+    descriptor: &Map<String, Value>,
+    wavelength_id: &str,
+    switch_port: &str,
+) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "act_digest": act_digest_hex,
+        "wavelength_id": wavelength_id,
+        "switch_port": switch_port,
+        "wavelength_nm": descriptor["wavelength_nm"],
+        "route": descriptor["route"],
+        "tenant": descriptor["tenant"],
+        "data_class": descriptor["data_class"],
+        "policy_epoch": descriptor["policy_epoch"],
+    });
+    blake3_domain_cbor_hex(DOMAIN_ROUTE_COMMITMENT, &payload)
+}
+
+fn compute_receipt_digest_hex(receipt: &Map<String, Value>) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "act_id": receipt["act_id"],
+        "handle_id": receipt["handle_id"],
+        "policy_epoch": receipt["policy_epoch"],
+        "safety_plane_epoch": receipt["safety_plane_epoch"],
+        "route_commitment": receipt["route_commitment_hex"],
+        "wavelength_id": receipt["wavelength_id"],
+        "switch_port": receipt["switch_port"],
+        "route": receipt["route"],
+        "tenant": receipt["tenant"],
+        "issued_at_ns": receipt["issued_at_ns"],
+    });
+    blake3_domain_cbor_hex(DOMAIN_FINALITY_RECEIPT, &payload)
+}
+
+fn compute_gnmi_sample_digest_hex(gnmi: &Map<String, Value>) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "stream_id": gnmi["stream_id"],
+        "cadence_ms": gnmi["cadence_ms"],
+        "sampled_at_ns": gnmi["sampled_at_ns"],
+        "pre_fec_ber_e12": gnmi["pre_fec_ber_e12"],
+        "baseline_ber_e12": gnmi["baseline_ber_e12"],
+        "observation_window_secs": gnmi["observation_window_secs"],
+        "tfln_bias_drift_mv": gnmi["tfln_bias_drift_mv"],
+        "measured_power_mw": gnmi["measured_power_mw"],
+        "measured_temp_c": gnmi["measured_temp_c"],
+        "hardware_fingerprint": gnmi["hardware_fingerprint_hex"],
+    });
+    blake3_domain_cbor_hex(DOMAIN_GNMI_SAMPLE, &payload)
+}
+
+fn compute_egress_digest_hex(
+    route: &str,
+    tenant: &str,
+    wavelength_id: &str,
+    switch_port: &str,
+) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "route": route,
+        "tenant": tenant,
+        "wavelength_id": wavelength_id,
+        "switch_port": switch_port,
+    });
+    blake3_domain_cbor_hex(DOMAIN_IO_EGRESS, &payload)
+}
+
+fn compute_io_fingerprint_digest_hex(io_fp: &Map<String, Value>) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "tap_id": io_fp["tap_id"],
+        "route": io_fp["route"],
+        "tenant": io_fp["tenant"],
+        "wavelength_id": io_fp["wavelength_id"],
+        "switch_port": io_fp["switch_port"],
+        "egress_digest": io_fp["egress_digest_hex"],
+        "receipt_digest": io_fp["receipt_digest_hex"],
+        "captured_at_ns": io_fp["captured_at_ns"],
+    });
+    blake3_domain_cbor_hex(DOMAIN_IO_FINGERPRINT, &payload)
+}
+
+fn compute_ring6_chain_digest_hex(
+    ring6: &Map<String, Value>,
+    sample_digest_hex: &str,
+    fingerprint_digest_hex: &str,
+    receipt_digest_hex: &str,
+) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "escalation_path": ring6["escalation_path"],
+        "reconciliation_route": ring6["reconciliation_route"],
+        "verdict": ring6["verdict"],
+        "prefec_ber_status": ring6["prefec_ber_status"],
+        "bias_drift_status": ring6["bias_drift_status"],
+        "policy_epoch": ring6["policy_epoch"],
+        "safety_plane_epoch": ring6["safety_plane_epoch"],
+        "sample_digest_hex": sample_digest_hex,
+        "fingerprint_digest_hex": fingerprint_digest_hex,
+        "receipt_digest_hex": receipt_digest_hex,
+    });
+    blake3_domain_cbor_hex(DOMAIN_RING6_CHAIN, &payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_v1_envelope_hashes(
+    kind: &str,
+    act_digest_hex: &str,
+    policy_epoch: u64,
+    safety_plane_epoch: u64,
+    wavelength_id: &str,
+    switch_port: &str,
+    sample_digest_hex: &str,
+    fingerprint_digest_hex: &str,
+    receipt_digest_hex: &str,
+) -> Result<(String, String, String, Vec<String>), String> {
+    let payload_digest = blake3_domain_cbor_hex(
+        DOMAIN_V1_H5_EVIDENCE,
+        &serde_json::json!({
+            "kind": kind,
+            "act_digest": act_digest_hex,
+            "policy_epoch": policy_epoch,
+            "safety_plane_epoch": safety_plane_epoch,
+            "gnmi_sample_digest": sample_digest_hex,
+            "io_fingerprint_digest": fingerprint_digest_hex,
+            "receipt_digest": receipt_digest_hex,
+            "ring6_escalation_tier": Value::Null,
+            "reconciliation_route": V1_H5_RECONCILIATION_ROUTE,
+        }),
+    )?;
+    let policy_digest = blake3_domain_cbor_hex(
+        DOMAIN_V1_H5_EVIDENCE,
+        &serde_json::json!({
+            "current_policy_epoch": policy_epoch,
+            "safety_plane_epoch": safety_plane_epoch,
+            "wavelength_id": wavelength_id,
+            "switch_port": switch_port,
+        }),
+    )?;
+    let causal_parents = vec![
+        sample_digest_hex.to_string(),
+        receipt_digest_hex.to_string(),
+        fingerprint_digest_hex.to_string(),
+    ];
+    let record_hash = blake3_domain_cbor_hex(
+        DOMAIN_V1_H5_EVIDENCE,
+        &serde_json::json!({
+            "kind": kind,
+            "subject": act_digest_hex,
+            "payload_digest": payload_digest,
+            "policy_digest": policy_digest,
+            "causal_parents": causal_parents,
+        }),
+    )?;
+    Ok((payload_digest, policy_digest, record_hash, causal_parents))
+}
+
+fn compute_h5_root_hex(
+    v1_record_hash_hex: &str,
+    mmr_leaf_index: u64,
+    mmr_root_hex: &str,
+    policy_epoch: u64,
+    safety_plane_epoch: u64,
+) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "v1_record_hash": v1_record_hash_hex,
+        "mmr_leaf_index": mmr_leaf_index,
+        "mmr_root": mmr_root_hex,
+        "policy_epoch": policy_epoch,
+        "safety_plane_epoch": safety_plane_epoch,
+        "reconciliation_route": V1_H5_RECONCILIATION_ROUTE,
+    });
+    blake3_domain_cbor_hex(DOMAIN_H5_ANCHOR, &payload)
+}
+
+fn bundle_unsigned_cbor_bytes(root: &Map<String, Value>) -> Result<Vec<u8>, String> {
+    let unsigned = serde_json::json!({
+        "schema": root["schema"],
+        "profile": root["profile"],
+        "descriptor": root["descriptor"],
+        "finality_receipt": root["finality_receipt"],
+        "gnmi_evidence": root["gnmi_evidence"],
+        "io_fingerprint": root["io_fingerprint"],
+        "ring6_chain": root["ring6_chain"],
+        "v1_envelope": root["v1_envelope"],
+        "mmr_leaf_index": root["mmr_leaf_index"],
+        "mmr_root_hex": root["mmr_root_hex"],
+        "h5_root_hex": root["h5_root_hex"],
+        "act_digest_hex": root["act_digest_hex"],
+        "receipt_digest_hex": root["receipt_digest_hex"],
+        "public_key_hex": root["public_key_hex"],
+    });
+    akg_cbor_encode(&unsigned)
+}
+
+// ---------------------------------------------------------------------------
+// Verificação fail-closed completa de PhotonicH5BundleV1
+// ---------------------------------------------------------------------------
+
 /// Verifica de forma independente e *fail-closed* um bundle JSON bruto `PhotonicH5BundleV1`
-/// contra a chave pública Ed25519 fornecida externamente em hexadecimal minúsculo (64 caracteres).
-pub fn verify_bundle_json_text(raw_json: &str, pubkey_hex: &str) -> Value {
+/// contra a chave pública Ed25519 confiável fornecida externamente (`--trusted-pubkey-hex`).
+pub fn verify_bundle_json_text(raw_json: &str, trusted_pubkey_hex: &str) -> Value {
+    verify_bundle_json_text_with_freshness_window(
+        raw_json,
+        trusted_pubkey_hex,
+        MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
+    )
+}
+
+/// Verifica de forma independente e *fail-closed* um bundle JSON bruto `PhotonicH5BundleV1`
+/// com janela máxima de idade do descritor limitada a `1..=MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS`.
+pub fn verify_bundle_json_text_with_freshness_window(
+    raw_json: &str,
+    trusted_pubkey_hex: &str,
+    max_freshness_window_ns: u64,
+) -> Value {
     let mut checks_passed = Vec::new();
     let mut errors = Vec::new();
+    let mut rejection_codes = Vec::new();
 
-    // 1. Valida e carrega a chave pública Ed25519 externa antes de confiar em qualquer campo.
-    let pubkey_trimmed = pubkey_hex.trim();
-    let pubkey_bytes = match decode_lower_hex_exact::<32>(pubkey_trimmed) {
+    if max_freshness_window_ns == 0 || max_freshness_window_ns > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS
+    {
+        push_rejection(
+            &mut rejection_codes,
+            &mut errors,
+            REJECTION_FRESHNESS_EXPIRED,
+            &format!(
+                "max_freshness_window_ns inválido ou acima do teto canônico (esperado 1..={MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS})"
+            ),
+        );
+        return fail_verdict(errors, checks_passed, None, None, rejection_codes);
+    }
+
+    // 0. Valida e carrega a âncora externa confiável ANTES de confiar em qualquer campo do JSON.
+    let normalized_trusted = trusted_pubkey_hex.trim().to_ascii_lowercase();
+    if normalized_trusted.is_empty() || !is_nonzero_lower_hex(&normalized_trusted, 64) {
+        push_rejection(
+            &mut rejection_codes,
+            &mut errors,
+            REJECTION_TRUSTED_PUBKEY_MISSING,
+            "âncora externa confiável (--trusted-pubkey-hex) ausente, inválida ou nula (esperados 32 bytes hex)",
+        );
+        return fail_verdict(errors, checks_passed, None, None, rejection_codes);
+    }
+    let pubkey_bytes = match decode_lower_hex_exact::<32>(&normalized_trusted) {
         Ok(b) => b,
         Err(err) => {
-            return fail_verdict(
-                vec![format!(
-                    "FAIL_CLOSED: chave pública Ed25519 inválida (--pubkey-hex): {err}"
-                )],
-                checks_passed,
-                None,
-                None,
+            push_rejection(
+                &mut rejection_codes,
+                &mut errors,
+                REJECTION_TRUSTED_PUBKEY_MISSING,
+                &format!("chave pública Ed25519 confiável inválida: {err}"),
             );
+            return fail_verdict(errors, checks_passed, None, None, rejection_codes);
         }
     };
     let verifying_key = match VerifyingKey::from_bytes(&pubkey_bytes) {
-        Ok(vk) => {
-            checks_passed.push("external_ed25519_pubkey".to_string());
-            vk
-        }
+        Ok(vk) => vk,
         Err(err) => {
-            return fail_verdict(
-                vec![format!(
-                    "FAIL_CLOSED: chave pública Ed25519 rejeitada: {err}"
-                )],
-                checks_passed,
-                None,
-                None,
+            push_rejection(
+                &mut rejection_codes,
+                &mut errors,
+                REJECTION_TRUSTED_PUBKEY_MISSING,
+                &format!("chave pública Ed25519 confiável rejeitada: {err}"),
             );
+            return fail_verdict(errors, checks_passed, None, None, rejection_codes);
         }
     };
 
-    // 2. Rejeita chaves JSON duplicadas e faz o parse estrito.
+    // 1. Rejeita chaves JSON duplicadas e faz parse estrito.
     if let Err(err) = check_no_duplicate_json_keys(raw_json) {
         return fail_verdict(
             vec![format!(
@@ -492,6 +858,7 @@ pub fn verify_bundle_json_text(raw_json: &str, pubkey_hex: &str) -> Value {
             checks_passed,
             None,
             None,
+            rejection_codes,
         );
     }
     let root_value: Value = match serde_json::from_str(raw_json) {
@@ -504,700 +871,934 @@ pub fn verify_bundle_json_text(raw_json: &str, pubkey_hex: &str) -> Value {
                 checks_passed,
                 None,
                 None,
+                rejection_codes,
             );
         }
     };
 
     let Some(root_obj) = root_value.as_object() else {
         return fail_verdict(
-            vec!["FAIL_CLOSED: raiz do bundle deve ser um objeto JSON".to_string()],
+            vec!["FAIL_CLOSED: raiz do pacote H5 deve ser um objeto JSON".to_string()],
             checks_passed,
             None,
             None,
+            rejection_codes,
         );
     };
 
     let bundle_schema = root_obj.get("schema").and_then(Value::as_str);
-    let receipt_digest_hint = root_obj
-        .get("finality_receipt")
-        .and_then(Value::as_object)
-        .and_then(|r| r.get("receipt_digest"))
-        .and_then(Value::as_str);
+    let bundle_digest_hint = root_obj.get("bundle_digest_hex").and_then(Value::as_str);
 
-    if !check_exact_keys("bundle", root_obj, BUNDLE_KEYS, &mut errors) {
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
+    if !check_exact_keys("bundle", root_obj, BUNDLE_REQUIRED_KEYS, &mut errors) {
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
     }
 
-    if bundle_schema != Some(PHOTONIC_H5_BUNDLE_SCHEMA_V1) {
+    if bundle_schema != Some(PHOTONIC_H5_BUNDLE_SCHEMA) {
         errors.push(format!(
-            "FAIL_CLOSED: schema de bundle inválido '{}' (esperado '{}')",
+            "FAIL_CLOSED: schema inválido '{}' (esperado '{}')",
             bundle_schema.unwrap_or("<ausente>"),
-            PHOTONIC_H5_BUNDLE_SCHEMA_V1
+            PHOTONIC_H5_BUNDLE_SCHEMA
         ));
     } else {
         checks_passed.push("schema_photonic_h5_v1".to_string());
     }
 
-    // 3. Valida OpticalCandidateAct e recomputa candidate_act_digest.
-    let Some(act_obj) = root_obj.get("candidate_act").and_then(Value::as_object) else {
-        errors.push("FAIL_CLOSED: candidate_act deve ser um objeto JSON".to_string());
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
-    };
-    if !check_exact_keys("candidate_act", act_obj, CANDIDATE_ACT_KEYS, &mut errors) {
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
-    }
-
-    let act_id = get_str(act_obj, "act_id", "candidate_act", &mut errors);
-    let act_profile = get_str(act_obj, "profile", "candidate_act", &mut errors);
-    let lane_id = get_str(act_obj, "lane_id", "candidate_act", &mut errors);
-    let wavelength_nm = get_u64(act_obj, "wavelength_nm", "candidate_act", &mut errors);
-    let act_input_fp = get_str(
-        act_obj,
-        "input_fingerprint_blake3",
-        "candidate_act",
-        &mut errors,
-    );
-    let act_output_fp = get_str(
-        act_obj,
-        "output_fingerprint_blake3",
-        "candidate_act",
-        &mut errors,
-    );
-    let act_nonce = get_str(
-        act_obj,
-        "single_use_nonce_hex",
-        "candidate_act",
-        &mut errors,
-    );
-    let act_issued_at = get_u64(act_obj, "issued_at_unix", "candidate_act", &mut errors);
-    let claimed_act_digest = get_str(
-        act_obj,
-        "candidate_act_digest",
-        "candidate_act",
-        &mut errors,
-    );
-
-    if !is_valid_ascii_token(act_id, 128) {
-        errors.push("FAIL_CLOSED: candidate_act.act_id inválido".to_string());
-    }
-    if !VALID_PROFILES.contains(&act_profile) {
-        errors.push(format!(
-            "FAIL_CLOSED: candidate_act.profile inválido '{act_profile}' (esperado IETF-204, IETF-205 ou Optical-Lane)"
-        ));
-    }
-    if !is_valid_ascii_token(lane_id, 64) {
-        errors.push("FAIL_CLOSED: candidate_act.lane_id inválido".to_string());
-    }
-    if wavelength_nm.is_none_or(|w| w == 0 || w > u32::MAX as u64) {
-        errors.push(
-            "FAIL_CLOSED: candidate_act.wavelength_nm deve ser inteiro estritamente positivo (u32)"
-                .to_string(),
-        );
-    }
-    if !is_lower_hex_len(act_input_fp, 64) {
-        errors.push(
-            "FAIL_CLOSED: candidate_act.input_fingerprint_blake3 deve ter 64 hex minúsculos"
-                .to_string(),
-        );
-    }
-    if !is_lower_hex_len(act_output_fp, 64) {
-        errors.push(
-            "FAIL_CLOSED: candidate_act.output_fingerprint_blake3 deve ter 64 hex minúsculos"
-                .to_string(),
-        );
-    }
-    if !is_lower_hex_len(act_nonce, 32) {
-        errors.push(
-            "FAIL_CLOSED: candidate_act.single_use_nonce_hex deve ter 32 hex minúsculos"
-                .to_string(),
-        );
-    }
-    if !is_lower_hex_len(claimed_act_digest, 64) {
-        errors.push(
-            "FAIL_CLOSED: candidate_act.candidate_act_digest deve ter 64 hex minúsculos"
-                .to_string(),
-        );
-    }
-
-    if let (Some(wl), Some(ts)) = (wavelength_nm, act_issued_at) {
-        let act_payload = serde_json::json!({
-            "act_id": act_id,
-            "input_fingerprint_blake3": act_input_fp,
-            "issued_at_unix": ts,
-            "lane_id": lane_id,
-            "output_fingerprint_blake3": act_output_fp,
-            "profile": act_profile,
-            "single_use_nonce_hex": act_nonce,
-            "wavelength_nm": wl,
-        });
-        let expected_act_digest = encode_hex_lower(&blake3_domain_json_bytes(
-            DOMAIN_OPTICAL_CANDIDATE_ACT,
-            &act_payload,
-        ));
-        if !constant_time_str_eq(claimed_act_digest, &expected_act_digest) {
-            errors.push(
-                "FAIL_CLOSED: candidate_act_digest divergente do cálculo canônico BLAKE3"
-                    .to_string(),
-            );
-        } else {
-            checks_passed.push("optical_candidate_act_digest".to_string());
-        }
-    }
-
-    // 4. Valida cadeia Ring 6 de bias drift (monotonicidade, encadeamento, teto de drift).
-    let Some(r6_obj) = root_obj.get("ring6_bias_drift").and_then(Value::as_object) else {
-        errors.push("FAIL_CLOSED: ring6_bias_drift deve ser um objeto JSON".to_string());
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
-    };
-    if !check_exact_keys("ring6_bias_drift", r6_obj, RING6_CHAIN_KEYS, &mut errors) {
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
-    }
-
-    let r6_escalation = get_str(r6_obj, "escalation_path", "ring6_bias_drift", &mut errors);
-    let r6_policy_epoch = get_u64(r6_obj, "policy_epoch", "ring6_bias_drift", &mut errors);
-    let r6_safety_epoch = get_u64(
-        r6_obj,
-        "safety_plane_epoch",
-        "ring6_bias_drift",
-        &mut errors,
-    );
-    let r6_max_drift = get_u64(
-        r6_obj,
-        "max_bias_drift_ppm",
-        "ring6_bias_drift",
-        &mut errors,
-    );
-    let r6_chain_head = get_str(r6_obj, "chain_head_digest", "ring6_bias_drift", &mut errors);
-
-    if r6_escalation != RING6_PHOTONIC_ESCALATION_PATH {
-        errors.push("FAIL_CLOSED: ring6_bias_drift.escalation_path não canônico".to_string());
-    }
-    if r6_policy_epoch.is_none_or(|e| e < 1) {
-        errors.push("FAIL_CLOSED: ring6_bias_drift.policy_epoch deve ser >= 1".to_string());
-    }
-    if r6_safety_epoch.is_none_or(|e| e < 1) {
-        errors.push("FAIL_CLOSED: ring6_bias_drift.safety_plane_epoch deve ser >= 1".to_string());
-    }
-    if r6_max_drift.is_none_or(|m| m == 0 || m > MAX_ALLOWED_BIAS_DRIFT_CEILING_PPM) {
-        errors.push(format!(
-            "FAIL_CLOSED: ring6_bias_drift.max_bias_drift_ppm deve estar em 1..={MAX_ALLOWED_BIAS_DRIFT_CEILING_PPM}"
-        ));
-    }
-    if !is_lower_hex_len(r6_chain_head, 64) {
-        errors.push(
-            "FAIL_CLOSED: ring6_bias_drift.chain_head_digest deve ter 64 hex minúsculos"
-                .to_string(),
-        );
-    }
-
-    let mut r6_entries_ok = true;
-    let Some(entries) = r6_obj.get("entries").and_then(Value::as_array) else {
-        errors.push("FAIL_CLOSED: ring6_bias_drift.entries deve ser um array JSON".to_string());
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
-    };
-    if entries.is_empty() {
-        errors.push("FAIL_CLOSED: ring6_bias_drift.entries não pode ser vazio".to_string());
-        r6_entries_ok = false;
+    let profile = get_str(root_obj, "profile", "bundle", &mut errors);
+    if !ALLOWED_IETF_PROFILES.contains(&profile) {
+        errors.push(format!("FAIL_CLOSED: perfil IETF inválido '{profile}'"));
     } else {
-        let mut expected_prev = RING6_GENESIS_PREV_DIGEST_HEX.to_string();
-        let mut last_observed_at = 0u64;
-        for (idx, item) in entries.iter().enumerate() {
-            let ctx = format!("ring6_bias_drift.entries[{idx}]");
-            let Some(entry_obj) = item.as_object() else {
-                errors.push(format!("FAIL_CLOSED: {ctx} deve ser um objeto JSON"));
-                r6_entries_ok = false;
-                continue;
-            };
-            if !check_exact_keys(&ctx, entry_obj, RING6_ENTRY_KEYS, &mut errors) {
-                r6_entries_ok = false;
-                continue;
-            }
-            let seq = get_u64(entry_obj, "sequence", &ctx, &mut errors);
-            let prev = get_str(entry_obj, "prev_entry_digest", &ctx, &mut errors);
-            let drift = get_i64(entry_obj, "bias_drift_ppm", &ctx, &mut errors);
-            let obs_at = get_u64(entry_obj, "observed_at_unix", &ctx, &mut errors);
-            let claimed_entry_digest = get_str(entry_obj, "entry_digest", &ctx, &mut errors);
-
-            if seq != Some(idx as u64) {
-                errors.push(format!(
-                    "FAIL_CLOSED: {ctx}.sequence deve ser estritamente sequencial (esperado {idx})"
-                ));
-                r6_entries_ok = false;
-            }
-            if !constant_time_str_eq(prev, &expected_prev) {
-                errors.push(format!(
-                    "FAIL_CLOSED: {ctx}.prev_entry_digest quebra o encadeamento Ring 6"
-                ));
-                r6_entries_ok = false;
-            }
-            if let (Some(d), Some(max_d)) = (drift, r6_max_drift) {
-                if d.unsigned_abs() > max_d {
-                    errors.push(format!(
-                        "FAIL_CLOSED: {ctx}.bias_drift_ppm ({d}) excede max_bias_drift_ppm ({max_d})"
-                    ));
-                    r6_entries_ok = false;
-                }
-            } else {
-                r6_entries_ok = false;
-            }
-            if let Some(ts) = obs_at {
-                if idx > 0 && ts < last_observed_at {
-                    errors.push(format!(
-                        "FAIL_CLOSED: {ctx}.observed_at_unix retrocedeu no tempo"
-                    ));
-                    r6_entries_ok = false;
-                }
-                last_observed_at = ts;
-            } else {
-                r6_entries_ok = false;
-            }
-            if !is_lower_hex_len(claimed_entry_digest, 64) {
-                errors.push(format!(
-                    "FAIL_CLOSED: {ctx}.entry_digest deve ter 64 hex minúsculos"
-                ));
-                r6_entries_ok = false;
-            }
-
-            if let (Some(s), Some(d), Some(ts)) = (seq, drift, obs_at) {
-                let entry_payload = serde_json::json!({
-                    "bias_drift_ppm": d,
-                    "observed_at_unix": ts,
-                    "prev_entry_digest": prev,
-                    "sequence": s,
-                });
-                let expected_entry_digest = encode_hex_lower(&blake3_domain_json_bytes(
-                    DOMAIN_RING6_BIAS_DRIFT,
-                    &entry_payload,
-                ));
-                if !constant_time_str_eq(claimed_entry_digest, &expected_entry_digest) {
-                    errors.push(format!(
-                        "FAIL_CLOSED: {ctx}.entry_digest divergente do cálculo canônico BLAKE3"
-                    ));
-                    r6_entries_ok = false;
-                }
-                expected_prev = expected_entry_digest;
-            }
-        }
-        if r6_entries_ok && !constant_time_str_eq(r6_chain_head, &expected_prev) {
-            errors.push(
-                "FAIL_CLOSED: ring6_bias_drift.chain_head_digest diverge do último elo da cadeia"
-                    .to_string(),
-            );
-            r6_entries_ok = false;
-        }
-    }
-    if r6_entries_ok && errors.is_empty() {
-        checks_passed.push("ring6_bias_drift_chain".to_string());
+        checks_passed.push("ietf_profile".to_string());
     }
 
-    // 5. Valida reconciliação de fingerprints de I/O em H5 e recomputa h5_anchor_digest.
-    let Some(h5_obj) = root_obj.get("h5_reconciliation").and_then(Value::as_object) else {
-        errors.push("FAIL_CLOSED: h5_reconciliation deve ser um objeto JSON".to_string());
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
+    let Some(descriptor) = root_obj.get("descriptor").and_then(Value::as_object) else {
+        errors.push("FAIL_CLOSED: descriptor deve ser um objeto JSON".to_string());
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
     };
-    if !check_exact_keys(
-        "h5_reconciliation",
-        h5_obj,
-        H5_RECONCILIATION_KEYS,
-        &mut errors,
-    ) {
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
-    }
-
-    let h5_route = get_str(
-        h5_obj,
-        "reconciliation_route",
-        "h5_reconciliation",
-        &mut errors,
-    );
-    let h5_fs_state = get_str(h5_obj, "fs_state", "h5_reconciliation", &mut errors);
-    let h5_act_digest = get_str(
-        h5_obj,
-        "candidate_act_digest",
-        "h5_reconciliation",
-        &mut errors,
-    );
-    let h5_input_fp = get_str(
-        h5_obj,
-        "input_fingerprint_blake3",
-        "h5_reconciliation",
-        &mut errors,
-    );
-    let h5_output_fp = get_str(
-        h5_obj,
-        "output_fingerprint_blake3",
-        "h5_reconciliation",
-        &mut errors,
-    );
-    let h5_r6_head = get_str(
-        h5_obj,
-        "ring6_chain_head_digest",
-        "h5_reconciliation",
-        &mut errors,
-    );
-    let h5_nonce = get_str(
-        h5_obj,
-        "single_use_nonce_hex",
-        "h5_reconciliation",
-        &mut errors,
-    );
-    let h5_policy_epoch = get_u64(h5_obj, "policy_epoch", "h5_reconciliation", &mut errors);
-    let h5_safety_epoch = get_u64(
-        h5_obj,
-        "safety_plane_epoch",
-        "h5_reconciliation",
-        &mut errors,
-    );
-    let claimed_h5_anchor = get_str(h5_obj, "h5_anchor_digest", "h5_reconciliation", &mut errors);
-
-    if h5_route != PHOTONIC_H5_RECONCILIATION_ROUTE {
-        errors.push("FAIL_CLOSED: h5_reconciliation.reconciliation_route não canônica".to_string());
-    }
-    if h5_fs_state != PHOTONIC_FS_STATE_CONSUMED {
-        errors.push(format!(
-            "FAIL_CLOSED: h5_reconciliation.fs_state deve ser '{PHOTONIC_FS_STATE_CONSUMED}' (recebido '{h5_fs_state}')"
-        ));
-    }
-    if !constant_time_str_eq(h5_act_digest, claimed_act_digest) {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.candidate_act_digest diverge de candidate_act"
-                .to_string(),
-        );
-    }
-    if !constant_time_str_eq(h5_input_fp, act_input_fp) {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.input_fingerprint_blake3 diverge de candidate_act"
-                .to_string(),
-        );
-    }
-    if !constant_time_str_eq(h5_output_fp, act_output_fp) {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.output_fingerprint_blake3 diverge de candidate_act"
-                .to_string(),
-        );
-    }
-    if !constant_time_str_eq(h5_r6_head, r6_chain_head) {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.ring6_chain_head_digest diverge de ring6_bias_drift"
-                .to_string(),
-        );
-    }
-    if !constant_time_str_eq(h5_nonce, act_nonce) {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.single_use_nonce_hex diverge de candidate_act"
-                .to_string(),
-        );
-    }
-    if h5_policy_epoch != r6_policy_epoch {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.policy_epoch diverge de ring6_bias_drift".to_string(),
-        );
-    }
-    if h5_safety_epoch != r6_safety_epoch {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.safety_plane_epoch diverge de ring6_bias_drift"
-                .to_string(),
-        );
-    }
-    if !is_lower_hex_len(claimed_h5_anchor, 64) {
-        errors.push(
-            "FAIL_CLOSED: h5_reconciliation.h5_anchor_digest deve ter 64 hex minúsculos"
-                .to_string(),
-        );
-    }
-
-    if let (Some(pe), Some(se)) = (h5_policy_epoch, h5_safety_epoch) {
-        let h5_payload = serde_json::json!({
-            "candidate_act_digest": h5_act_digest,
-            "fs_state": h5_fs_state,
-            "input_fingerprint_blake3": h5_input_fp,
-            "output_fingerprint_blake3": h5_output_fp,
-            "policy_epoch": pe,
-            "reconciliation_route": h5_route,
-            "ring6_chain_head_digest": h5_r6_head,
-            "safety_plane_epoch": se,
-            "single_use_nonce_hex": h5_nonce,
-        });
-        let expected_h5 = encode_hex_lower(&blake3_domain_json_bytes(
-            DOMAIN_H5_IO_RECONCILIATION,
-            &h5_payload,
-        ));
-        if !constant_time_str_eq(claimed_h5_anchor, &expected_h5) {
-            errors.push(
-                "FAIL_CLOSED: h5_anchor_digest divergente do cálculo canônico BLAKE3".to_string(),
-            );
-        } else {
-            checks_passed.push("h5_io_fingerprint_reconciliation".to_string());
-        }
-    }
-
-    // 6. Valida FinalityReceipt, re-deriva receipt_digest e authorization_digest, e verifica Ed25519.
-    let Some(rcpt_obj) = root_obj.get("finality_receipt").and_then(Value::as_object) else {
+    let Some(receipt) = root_obj.get("finality_receipt").and_then(Value::as_object) else {
         errors.push("FAIL_CLOSED: finality_receipt deve ser um objeto JSON".to_string());
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
     };
-    if !check_exact_keys(
-        "finality_receipt",
-        rcpt_obj,
-        FINALITY_RECEIPT_KEYS,
+    let Some(gnmi) = root_obj.get("gnmi_evidence").and_then(Value::as_object) else {
+        errors.push("FAIL_CLOSED: gnmi_evidence deve ser um objeto JSON".to_string());
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
+    };
+    let Some(io_fp) = root_obj.get("io_fingerprint").and_then(Value::as_object) else {
+        errors.push("FAIL_CLOSED: io_fingerprint deve ser um objeto JSON".to_string());
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
+    };
+    let Some(ring6) = root_obj.get("ring6_chain").and_then(Value::as_object) else {
+        errors.push("FAIL_CLOSED: ring6_chain deve ser um objeto JSON".to_string());
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
+    };
+    let Some(v1) = root_obj.get("v1_envelope").and_then(Value::as_object) else {
+        errors.push("FAIL_CLOSED: v1_envelope deve ser um objeto JSON".to_string());
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
+    };
+
+    let ok_sub = check_exact_keys(
+        "descriptor",
+        descriptor,
+        DESCRIPTOR_REQUIRED_KEYS,
         &mut errors,
-    ) {
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
+    ) & check_exact_keys(
+        "finality_receipt",
+        receipt,
+        RECEIPT_REQUIRED_KEYS,
+        &mut errors,
+    ) & check_exact_keys("gnmi_evidence", gnmi, GNMI_REQUIRED_KEYS, &mut errors)
+        & check_exact_keys("io_fingerprint", io_fp, IO_FP_REQUIRED_KEYS, &mut errors)
+        & check_exact_keys("ring6_chain", ring6, RING6_REQUIRED_KEYS, &mut errors)
+        & check_exact_keys("v1_envelope", v1, V1_ENVELOPE_REQUIRED_KEYS, &mut errors);
+    if !ok_sub || !errors.is_empty() {
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
     }
 
-    let rcpt_id = get_str(rcpt_obj, "receipt_id", "finality_receipt", &mut errors);
-    let rcpt_profile = get_str(rcpt_obj, "profile", "finality_receipt", &mut errors);
-    let rcpt_fs_state = get_str(rcpt_obj, "fs_state", "finality_receipt", &mut errors);
-    let rcpt_g0 = get_str(rcpt_obj, "g0_decision", "finality_receipt", &mut errors);
-    let rcpt_act_digest = get_str(
-        rcpt_obj,
-        "candidate_act_digest",
-        "finality_receipt",
-        &mut errors,
-    );
-    let rcpt_r6_head = get_str(
-        rcpt_obj,
-        "ring6_chain_head_digest",
-        "finality_receipt",
-        &mut errors,
-    );
-    let rcpt_h5_anchor = get_str(
-        rcpt_obj,
-        "h5_anchor_digest",
-        "finality_receipt",
-        &mut errors,
-    );
-    let rcpt_nonce = get_str(
-        rcpt_obj,
-        "single_use_nonce_hex",
-        "finality_receipt",
-        &mut errors,
-    );
-    let rcpt_issued_at = get_u64(rcpt_obj, "issued_at_unix", "finality_receipt", &mut errors);
-    let rcpt_key_id = get_str(rcpt_obj, "signer_key_id", "finality_receipt", &mut errors);
-    let claimed_rcpt_digest = get_str(rcpt_obj, "receipt_digest", "finality_receipt", &mut errors);
-    let claimed_auth_digest = get_str(
-        rcpt_obj,
-        "authorization_digest",
-        "finality_receipt",
-        &mut errors,
-    );
-    let sig_hex = get_str(rcpt_obj, "signature_hex", "finality_receipt", &mut errors);
-
-    if rcpt_profile != act_profile {
-        errors.push("FAIL_CLOSED: finality_receipt.profile diverge de candidate_act".to_string());
-    }
-    if rcpt_fs_state != PHOTONIC_FS_STATE_CONSUMED {
-        errors.push(format!(
-            "FAIL_CLOSED: finality_receipt.fs_state deve ser '{PHOTONIC_FS_STATE_CONSUMED}' (recebido '{rcpt_fs_state}')"
-        ));
-    }
-    if rcpt_g0 != PHOTONIC_G0_DECISION_ALLOW {
-        errors.push(format!(
-            "FAIL_CLOSED: finality_receipt.g0_decision deve ser '{PHOTONIC_G0_DECISION_ALLOW}' (recebido '{rcpt_g0}')"
-        ));
-    }
-    if !constant_time_str_eq(rcpt_act_digest, claimed_act_digest) {
-        errors.push(
-            "FAIL_CLOSED: finality_receipt.candidate_act_digest diverge de candidate_act"
-                .to_string(),
-        );
-    }
-    if !constant_time_str_eq(rcpt_r6_head, r6_chain_head) {
-        errors.push(
-            "FAIL_CLOSED: finality_receipt.ring6_chain_head_digest diverge de ring6_bias_drift"
-                .to_string(),
-        );
-    }
-    if !constant_time_str_eq(rcpt_h5_anchor, claimed_h5_anchor) {
-        errors.push(
-            "FAIL_CLOSED: finality_receipt.h5_anchor_digest diverge de h5_reconciliation"
-                .to_string(),
-        );
-    }
-    if !constant_time_str_eq(rcpt_nonce, act_nonce) {
-        errors.push(
-            "FAIL_CLOSED: finality_receipt.single_use_nonce_hex diverge de candidate_act"
-                .to_string(),
-        );
-    }
-    if let (Some(r_ts), Some(a_ts)) = (rcpt_issued_at, act_issued_at) {
-        if r_ts < a_ts {
-            errors.push(
-                "FAIL_CLOSED: finality_receipt.issued_at_unix anterior a candidate_act.issued_at_unix"
-                    .to_string(),
-            );
+    // 2. Validar os 16 campos obrigatórios do OpticalCandidateAct e re-derivar act_digest.
+    for field in [
+        "act_id",
+        "package_id",
+        "chiplet_id",
+        "lane_id",
+        "route",
+        "tenant",
+        "data_class",
+        "nonce",
+    ] {
+        let val = get_str(descriptor, field, "descriptor", &mut errors);
+        if !is_nonempty_clean_str(val) {
+            errors.push(format!(
+                "FAIL_CLOSED: descriptor.{field} inválido ou não normalizado NFC"
+            ));
         }
     }
-    if !is_valid_ascii_token(rcpt_key_id, 128) {
-        errors.push("FAIL_CLOSED: finality_receipt.signer_key_id inválido".to_string());
+    let act_type = get_str(descriptor, "act_type", "descriptor", &mut errors);
+    if !ALLOWED_ACT_TYPES.contains(&act_type) {
+        errors.push(format!(
+            "FAIL_CLOSED: descriptor.act_type inválido '{act_type}'"
+        ));
+    }
+    let desc_profile = get_str(descriptor, "ietf_profile", "descriptor", &mut errors);
+    if !ALLOWED_IETF_PROFILES.contains(&desc_profile) {
+        errors.push(format!(
+            "FAIL_CLOSED: descriptor.ietf_profile inválido '{desc_profile}'"
+        ));
+    } else if desc_profile != profile {
+        errors.push(format!(
+            "FAIL_CLOSED: bundle.profile '{profile}' diverge de descriptor.ietf_profile '{desc_profile}'"
+        ));
+    }
+    let revocation_state = get_str(descriptor, "revocation_state", "descriptor", &mut errors);
+    if revocation_state != "ACTIVE" {
+        errors.push(format!(
+            "FAIL_CLOSED: descriptor.revocation_state deve ser 'ACTIVE' (recebido '{revocation_state}')"
+        ));
+    }
+
+    let desc_wavelength = get_u64(descriptor, "wavelength_nm", "descriptor", &mut errors);
+    let desc_policy_epoch = get_u64(descriptor, "policy_epoch", "descriptor", &mut errors);
+    let desc_freshness_ns = get_u64(descriptor, "freshness_ns", "descriptor", &mut errors);
+    let desc_power_bound = get_u64(descriptor, "power_bound_mw", "descriptor", &mut errors);
+    let desc_thermal_bound = get_i64(descriptor, "thermal_bound_c", "descriptor", &mut errors);
+
+    if desc_wavelength.is_none_or(|v| v == 0 || v > u32::MAX as u64) {
+        errors.push("FAIL_CLOSED: descriptor.wavelength_nm deve ser inteiro positivo".to_string());
+    }
+    if desc_policy_epoch.is_none_or(|v| v == 0) {
+        errors.push("FAIL_CLOSED: descriptor.policy_epoch deve ser inteiro positivo".to_string());
+    }
+    if desc_freshness_ns.is_none_or(|v| v == 0) {
+        errors.push("FAIL_CLOSED: descriptor.freshness_ns deve ser inteiro positivo".to_string());
+    }
+    if desc_power_bound.is_none_or(|v| v == 0 || v > u32::MAX as u64) {
+        errors.push("FAIL_CLOSED: descriptor.power_bound_mw deve ser inteiro positivo".to_string());
+    }
+    if desc_thermal_bound.is_none_or(|v| v <= 0 || v > i32::MAX as i64) {
+        errors
+            .push("FAIL_CLOSED: descriptor.thermal_bound_c deve ser inteiro positivo".to_string());
     }
 
     if !errors.is_empty() {
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
     }
 
-    // Recomputação independente do receipt_digest.
-    let rcpt_payload = serde_json::json!({
-        "candidate_act_digest": rcpt_act_digest,
-        "fs_state": rcpt_fs_state,
-        "g0_decision": rcpt_g0,
-        "h5_anchor_digest": rcpt_h5_anchor,
-        "issued_at_unix": rcpt_issued_at.expect("verificado acima"),
-        "profile": rcpt_profile,
-        "ring6_chain_head_digest": rcpt_r6_head,
-        "signer_key_id": rcpt_key_id,
-        "single_use_nonce_hex": rcpt_nonce,
-    });
-    let expected_rcpt_bytes = blake3_domain_json_bytes(DOMAIN_FINALITY_RECEIPT, &rcpt_payload);
-    let expected_rcpt_hex = encode_hex_lower(&expected_rcpt_bytes);
-    if !constant_time_str_eq(claimed_rcpt_digest, &expected_rcpt_hex)
-        || !constant_time_str_eq(rcpt_id, &expected_rcpt_hex)
+    let expected_act_digest =
+        match blake3_domain_cbor_hex(DOMAIN_CANDIDATE_ACT, &Value::Object(descriptor.clone())) {
+            Ok(d) => d,
+            Err(err) => {
+                errors.push(format!(
+                    "FAIL_CLOSED: falha AKG-CBOR-v1 em descriptor: {err}"
+                ));
+                return fail_verdict(
+                    errors,
+                    checks_passed,
+                    bundle_schema,
+                    bundle_digest_hint,
+                    rejection_codes,
+                );
+            }
+        };
+    let claimed_act_digest = get_str(root_obj, "act_digest_hex", "bundle", &mut errors);
+    if !is_nonzero_lower_hex(claimed_act_digest, 64)
+        || !constant_time_str_eq(claimed_act_digest, &expected_act_digest)
     {
         errors.push(
-            "FAIL_CLOSED: receipt_digest ou receipt_id divergente do cálculo canônico BLAKE3"
-                .to_string(),
+            "FAIL_CLOSED: act_digest_hex diverge da re-derivação canônica BLAKE3".to_string(),
         );
     } else {
-        checks_passed.push("finality_receipt_digest".to_string());
+        checks_passed.push("act_digest_rederived".to_string());
     }
 
-    // Re-derivação independente de authorization_digest vinculado à chave pública externa.
-    let auth_payload = serde_json::json!({
-        "candidate_act_digest": rcpt_act_digest,
-        "h5_anchor_digest": rcpt_h5_anchor,
-        "profile": rcpt_profile,
-        "receipt_digest": expected_rcpt_hex,
-        "ring6_chain_head_digest": rcpt_r6_head,
-        "signer_public_key_hex": pubkey_trimmed,
-    });
-    let expected_auth_bytes =
-        blake3_domain_json_bytes(DOMAIN_AUTHORIZATION_DERIVATION, &auth_payload);
-    let expected_auth_hex = encode_hex_lower(&expected_auth_bytes);
-    if !constant_time_str_eq(claimed_auth_digest, &expected_auth_hex) {
+    // 3. Validar FinalityReceipt, route_commitment e re-derivar receipt_digest.
+    for field in [
+        "act_id",
+        "handle_id",
+        "wavelength_id",
+        "switch_port",
+        "route",
+        "tenant",
+    ] {
+        let val = get_str(receipt, field, "finality_receipt", &mut errors);
+        if !is_nonempty_clean_str(val) {
+            errors.push(format!("FAIL_CLOSED: finality_receipt.{field} inválido"));
+        }
+    }
+    let rcpt_policy_epoch = get_u64(receipt, "policy_epoch", "finality_receipt", &mut errors);
+    let rcpt_safety_epoch = get_u64(
+        receipt,
+        "safety_plane_epoch",
+        "finality_receipt",
+        &mut errors,
+    );
+    let rcpt_issued_at = get_u64(receipt, "issued_at_ns", "finality_receipt", &mut errors);
+    if rcpt_policy_epoch.is_none_or(|v| v == 0) {
         errors.push(
-            "FAIL_CLOSED: authorization_digest divergente da re-derivação independente com a chave pública"
+            "FAIL_CLOSED: finality_receipt.policy_epoch deve ser inteiro positivo".to_string(),
+        );
+    }
+    if rcpt_safety_epoch.is_none_or(|v| v == 0) {
+        errors.push(
+            "FAIL_CLOSED: finality_receipt.safety_plane_epoch deve ser inteiro positivo"
                 .to_string(),
         );
-    } else {
-        checks_passed.push("authorization_rederivation".to_string());
+    }
+    if rcpt_issued_at.is_none_or(|v| v == 0) {
+        errors.push(
+            "FAIL_CLOSED: finality_receipt.issued_at_ns deve ser inteiro positivo".to_string(),
+        );
     }
 
-    // Verificação estrita da assinatura Ed25519 sobre DOMAIN_FINALITY_SIGNING || receipt_digest || authorization_digest.
-    match decode_lower_hex_exact::<64>(sig_hex) {
-        Ok(sig_bytes) => {
-            let signature = Signature::from_bytes(&sig_bytes);
-            let mut signing_msg = Vec::with_capacity(DOMAIN_FINALITY_SIGNING.len() + 64);
-            signing_msg.extend_from_slice(DOMAIN_FINALITY_SIGNING);
-            signing_msg.extend_from_slice(&expected_rcpt_bytes);
-            signing_msg.extend_from_slice(&expected_auth_bytes);
-            if verifying_key
-                .verify_strict(&signing_msg, &signature)
-                .is_ok()
-            {
-                checks_passed.push("ed25519_strict_signature".to_string());
-            } else {
+    let desc_act_id = get_str(descriptor, "act_id", "descriptor", &mut errors);
+    let desc_route = get_str(descriptor, "route", "descriptor", &mut errors);
+    let desc_tenant = get_str(descriptor, "tenant", "descriptor", &mut errors);
+    let rcpt_act_id = get_str(receipt, "act_id", "finality_receipt", &mut errors);
+    let rcpt_route = get_str(receipt, "route", "finality_receipt", &mut errors);
+    let rcpt_tenant = get_str(receipt, "tenant", "finality_receipt", &mut errors);
+    let rcpt_wavelength_id = get_str(receipt, "wavelength_id", "finality_receipt", &mut errors);
+    let rcpt_switch_port = get_str(receipt, "switch_port", "finality_receipt", &mut errors);
+    let rcpt_commitment = get_str(
+        receipt,
+        "route_commitment_hex",
+        "finality_receipt",
+        &mut errors,
+    );
+
+    if rcpt_act_id != desc_act_id
+        || rcpt_policy_epoch != desc_policy_epoch
+        || rcpt_route != desc_route
+        || rcpt_tenant != desc_tenant
+    {
+        errors.push("FAIL_CLOSED: finality_receipt diverge dos vínculos do descriptor".to_string());
+    }
+
+    let expected_route_commitment = match compute_route_commitment_hex(
+        &expected_act_digest,
+        descriptor,
+        rcpt_wavelength_id,
+        rcpt_switch_port,
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            errors.push(format!(
+                "FAIL_CLOSED: falha ao derivar route_commitment: {err}"
+            ));
+            String::new()
+        }
+    };
+    if !is_nonzero_lower_hex(rcpt_commitment, 64)
+        || !constant_time_str_eq(rcpt_commitment, &expected_route_commitment)
+    {
+        errors.push(
+            "FAIL_CLOSED: route_commitment_hex diverge da re-derivação canônica BLAKE3".to_string(),
+        );
+    } else {
+        checks_passed.push("route_commitment_rederived".to_string());
+    }
+
+    let expected_receipt_digest = match compute_receipt_digest_hex(receipt) {
+        Ok(d) => d,
+        Err(err) => {
+            errors.push(format!(
+                "FAIL_CLOSED: falha ao derivar receipt_digest: {err}"
+            ));
+            String::new()
+        }
+    };
+    let claimed_receipt_digest = get_str(root_obj, "receipt_digest_hex", "bundle", &mut errors);
+    if !is_nonzero_lower_hex(claimed_receipt_digest, 64)
+        || !constant_time_str_eq(claimed_receipt_digest, &expected_receipt_digest)
+    {
+        errors.push(
+            "FAIL_CLOSED: receipt_digest_hex diverge da re-derivação canônica BLAKE3".to_string(),
+        );
+    } else {
+        checks_passed.push("finality_receipt_rederived".to_string());
+    }
+
+    // 4. Validar telemetria gNMI (cadência <= 100 ms, frescor <= 100 ms, PHOT-I12, bias drift TFLN).
+    let stream_id = get_str(gnmi, "stream_id", "gnmi_evidence", &mut errors);
+    if !is_nonempty_clean_str(stream_id) {
+        errors.push("FAIL_CLOSED: gnmi_evidence.stream_id ausente".to_string());
+    }
+    let cadence_ms = get_u64(gnmi, "cadence_ms", "gnmi_evidence", &mut errors);
+    if cadence_ms.is_none_or(|c| c == 0 || c > GNMI_MAX_CADENCE_MS) {
+        errors.push("FAIL_CLOSED: gnmi_evidence.cadence_ms fora do limite 1..=100 ms".to_string());
+    }
+    let sampled_at_ns = get_u64(gnmi, "sampled_at_ns", "gnmi_evidence", &mut errors);
+    let observed_at_now_ns = get_u64(gnmi, "observed_at_now_ns", "gnmi_evidence", &mut errors);
+    match (sampled_at_ns, observed_at_now_ns) {
+        (Some(s), Some(now)) if s > 0 && now >= s && (now - s) <= GNMI_MAX_AGE_NS => {
+            if let Some(freshness_ns) = desc_freshness_ns {
+                if freshness_ns > now {
+                    push_rejection(
+                        &mut rejection_codes,
+                        &mut errors,
+                        REJECTION_FRESHNESS_EXPIRED,
+                        "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
+                    );
+                } else if (now - freshness_ns) > max_freshness_window_ns {
+                    push_rejection(
+                        &mut rejection_codes,
+                        &mut errors,
+                        REJECTION_FRESHNESS_EXPIRED,
+                        &format!(
+                            "descriptor.freshness_ns fora da janela de frescor permitida (0 <= observed_at_now_ns - freshness_ns <= {max_freshness_window_ns})"
+                        ),
+                    );
+                } else {
+                    checks_passed.push("descriptor_freshness_valid".to_string());
+                }
+            }
+        }
+        _ => {
+            errors.push("FAIL_CLOSED: telemetria gNMI ausente ou stale (>100 ms)".to_string());
+        }
+    }
+
+    let pre_fec_ber = get_u64(gnmi, "pre_fec_ber_e12", "gnmi_evidence", &mut errors);
+    let baseline_ber = get_u64(gnmi, "baseline_ber_e12", "gnmi_evidence", &mut errors);
+    let obs_window = get_u64(
+        gnmi,
+        "observation_window_secs",
+        "gnmi_evidence",
+        &mut errors,
+    );
+    match (pre_fec_ber, baseline_ber, obs_window) {
+        (Some(ber), Some(base), Some(win)) if base > 0 && win > 0 => {
+            let delta = u128::from(ber.saturating_sub(base));
+            let lhs = delta.saturating_mul(PHOT_I12_SECONDS_PER_DAY);
+            let rhs = 9u128
+                .saturating_mul(u128::from(base))
+                .saturating_mul(u128::from(win));
+            if lhs >= rhs {
                 errors.push(
-                    "FAIL_CLOSED: assinatura Ed25519 inválida para o bundle H5 e chave pública fornecida"
+                    "FAIL_CLOSED: tripwire PHOT-I12 violado (pre-FEC BER trending >= 1 década/dia)"
                         .to_string(),
                 );
             }
         }
+        _ => {
+            errors
+                .push("FAIL_CLOSED: parâmetros pre-FEC BER inválidos em gnmi_evidence".to_string());
+        }
+    }
+
+    let bias_drift = get_i64(gnmi, "tfln_bias_drift_mv", "gnmi_evidence", &mut errors);
+    let max_bias_drift = get_u64(gnmi, "max_tfln_bias_drift_mv", "gnmi_evidence", &mut errors);
+    match (bias_drift, max_bias_drift) {
+        (Some(d), Some(max_d)) if d.unsigned_abs() <= max_d => {}
+        _ => {
+            errors.push("FAIL_CLOSED: bias drift TFLN fora do envelope permitido".to_string());
+        }
+    }
+
+    let measured_power = get_u64(gnmi, "measured_power_mw", "gnmi_evidence", &mut errors);
+    let measured_temp = get_i64(gnmi, "measured_temp_c", "gnmi_evidence", &mut errors);
+    match (
+        measured_power,
+        desc_power_bound,
+        measured_temp,
+        desc_thermal_bound,
+    ) {
+        (Some(p), Some(p_max), Some(t), Some(t_max)) if p <= p_max && t <= t_max => {}
+        _ => {
+            errors.push(
+                "FAIL_CLOSED: potência ou temperatura gNMI excede limites do descriptor"
+                    .to_string(),
+            );
+        }
+    }
+
+    let hw_fp = get_str(
+        gnmi,
+        "hardware_fingerprint_hex",
+        "gnmi_evidence",
+        &mut errors,
+    );
+    if !is_nonzero_lower_hex(hw_fp, 64) {
+        errors.push(
+            "FAIL_CLOSED: gnmi_evidence.hardware_fingerprint_hex inválido ou nulo".to_string(),
+        );
+    }
+
+    let expected_sample_digest = match compute_gnmi_sample_digest_hex(gnmi) {
+        Ok(d) => d,
         Err(err) => {
             errors.push(format!(
-                "FAIL_CLOSED: finality_receipt.signature_hex inválido: {err}"
+                "FAIL_CLOSED: falha ao derivar sample_digest: {err}"
             ));
+            String::new()
+        }
+    };
+    let claimed_sample_digest = get_str(gnmi, "sample_digest_hex", "gnmi_evidence", &mut errors);
+    if !is_nonzero_lower_hex(claimed_sample_digest, 64)
+        || !constant_time_str_eq(claimed_sample_digest, &expected_sample_digest)
+    {
+        errors.push(
+            "FAIL_CLOSED: gnmi_evidence.sample_digest_hex diverge da re-derivação BLAKE3"
+                .to_string(),
+        );
+    } else {
+        checks_passed.push("gnmi_100ms_and_phot_i12".to_string());
+    }
+
+    // 5. Validar reconciliação do fingerprint de I/O (network tap) contra egresso autorizado e recibo.
+    let tap_id = get_str(io_fp, "tap_id", "io_fingerprint", &mut errors);
+    if !is_nonempty_clean_str(tap_id) {
+        errors.push("FAIL_CLOSED: io_fingerprint.tap_id ausente".to_string());
+    }
+    let captured_at_ns = get_u64(io_fp, "captured_at_ns", "io_fingerprint", &mut errors);
+    if captured_at_ns.is_none_or(|v| v == 0) {
+        errors.push("FAIL_CLOSED: io_fingerprint.captured_at_ns inválido".to_string());
+    }
+    let io_route = get_str(io_fp, "route", "io_fingerprint", &mut errors);
+    let io_tenant = get_str(io_fp, "tenant", "io_fingerprint", &mut errors);
+    let io_wavelength = get_str(io_fp, "wavelength_id", "io_fingerprint", &mut errors);
+    let io_port = get_str(io_fp, "switch_port", "io_fingerprint", &mut errors);
+    if io_route != desc_route
+        || io_tenant != desc_tenant
+        || io_wavelength != rcpt_wavelength_id
+        || io_port != rcpt_switch_port
+    {
+        errors.push("FAIL_CLOSED: io_fingerprint diverge do egresso autorizado".to_string());
+    }
+
+    let expected_egress_digest = match compute_egress_digest_hex(
+        desc_route,
+        desc_tenant,
+        rcpt_wavelength_id,
+        rcpt_switch_port,
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            errors.push(format!(
+                "FAIL_CLOSED: falha ao derivar egress_digest: {err}"
+            ));
+            String::new()
+        }
+    };
+    let claimed_egress = get_str(io_fp, "egress_digest_hex", "io_fingerprint", &mut errors);
+    if !is_nonzero_lower_hex(claimed_egress, 64)
+        || !constant_time_str_eq(claimed_egress, &expected_egress_digest)
+    {
+        errors.push(
+            "FAIL_CLOSED: io_fingerprint.egress_digest_hex diverge do egresso autorizado"
+                .to_string(),
+        );
+    }
+    let io_rcpt_digest = get_str(io_fp, "receipt_digest_hex", "io_fingerprint", &mut errors);
+    if !is_nonzero_lower_hex(io_rcpt_digest, 64)
+        || !constant_time_str_eq(io_rcpt_digest, &expected_receipt_digest)
+    {
+        errors.push(
+            "FAIL_CLOSED: io_fingerprint.receipt_digest_hex diverge de receipt_digest_hex"
+                .to_string(),
+        );
+    }
+
+    let expected_fp_digest = match compute_io_fingerprint_digest_hex(io_fp) {
+        Ok(d) => d,
+        Err(err) => {
+            errors.push(format!(
+                "FAIL_CLOSED: falha ao derivar fingerprint_digest: {err}"
+            ));
+            String::new()
+        }
+    };
+    let claimed_fp_digest = get_str(
+        io_fp,
+        "fingerprint_digest_hex",
+        "io_fingerprint",
+        &mut errors,
+    );
+    if !is_nonzero_lower_hex(claimed_fp_digest, 64)
+        || !constant_time_str_eq(claimed_fp_digest, &expected_fp_digest)
+    {
+        errors.push(
+            "FAIL_CLOSED: io_fingerprint.fingerprint_digest_hex diverge da re-derivação"
+                .to_string(),
+        );
+    } else {
+        checks_passed.push("io_fingerprint_reconciled".to_string());
+    }
+
+    // 6. Validar cadeia Ring 6 + V1 (EvidenceEnvelope) + âncora H5.
+    let r6_esc = get_str(ring6, "escalation_path", "ring6_chain", &mut errors);
+    let r6_route = get_str(ring6, "reconciliation_route", "ring6_chain", &mut errors);
+    let r6_verdict = get_str(ring6, "verdict", "ring6_chain", &mut errors);
+    let r6_ber = get_str(ring6, "prefec_ber_status", "ring6_chain", &mut errors);
+    let r6_bias = get_str(ring6, "bias_drift_status", "ring6_chain", &mut errors);
+    let r6_policy_epoch = get_u64(ring6, "policy_epoch", "ring6_chain", &mut errors);
+    let r6_safety_epoch = get_u64(ring6, "safety_plane_epoch", "ring6_chain", &mut errors);
+
+    if r6_esc != RING6_PHOTONIC_ESCALATION_PATH
+        || r6_route != V1_H5_RECONCILIATION_ROUTE
+        || r6_verdict != "admitted"
+        || r6_ber != "NOMINAL"
+        || r6_bias != "NOMINAL"
+        || r6_policy_epoch != rcpt_policy_epoch
+        || r6_safety_epoch != rcpt_safety_epoch
+    {
+        errors.push("FAIL_CLOSED: ring6_chain inválido ou não admitido".to_string());
+    }
+
+    let expected_ring6_digest = match compute_ring6_chain_digest_hex(
+        ring6,
+        &expected_sample_digest,
+        &expected_fp_digest,
+        &expected_receipt_digest,
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            errors.push(format!("FAIL_CLOSED: falha ao derivar ring6_chain: {err}"));
+            String::new()
+        }
+    };
+    let claimed_ring6_digest = get_str(ring6, "chain_digest_hex", "ring6_chain", &mut errors);
+    if !is_nonzero_lower_hex(claimed_ring6_digest, 64)
+        || !constant_time_str_eq(claimed_ring6_digest, &expected_ring6_digest)
+    {
+        errors
+            .push("FAIL_CLOSED: ring6_chain.chain_digest_hex diverge da re-derivação".to_string());
+    } else {
+        checks_passed.push("ring6_chain".to_string());
+    }
+
+    let v1_kind = get_str(v1, "kind", "v1_envelope", &mut errors);
+    if !is_nonempty_clean_str(v1_kind) || v1_kind != V1_FINALITY_KIND {
+        errors.push(format!(
+            "FAIL_CLOSED: v1_envelope.kind inválido '{v1_kind}'"
+        ));
+    }
+
+    let mut expected_record_hash = String::new();
+    if let (Some(pe), Some(se)) = (rcpt_policy_epoch, rcpt_safety_epoch) {
+        match compute_v1_envelope_hashes(
+            v1_kind,
+            &expected_act_digest,
+            pe,
+            se,
+            rcpt_wavelength_id,
+            rcpt_switch_port,
+            &expected_sample_digest,
+            &expected_fp_digest,
+            &expected_receipt_digest,
+        ) {
+            Ok((exp_payload, exp_policy, exp_record, exp_parents)) => {
+                expected_record_hash = exp_record;
+                let v1_subject = get_str(v1, "subject_hex", "v1_envelope", &mut errors);
+                let v1_payload = get_str(v1, "payload_digest_hex", "v1_envelope", &mut errors);
+                let v1_policy = get_str(v1, "policy_digest_hex", "v1_envelope", &mut errors);
+                let v1_record = get_str(v1, "record_hash_hex", "v1_envelope", &mut errors);
+                let v1_parents: Option<Vec<&str>> = v1
+                    .get("causal_parents_hex")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+                let parents_match = v1_parents.as_ref().is_some_and(|p| {
+                    p.len() == exp_parents.len()
+                        && p.iter()
+                            .zip(exp_parents.iter())
+                            .all(|(a, b)| constant_time_str_eq(a, b))
+                });
+                if !is_nonzero_lower_hex(v1_subject, 64)
+                    || !constant_time_str_eq(v1_subject, &expected_act_digest)
+                    || !is_nonzero_lower_hex(v1_payload, 64)
+                    || !constant_time_str_eq(v1_payload, &exp_payload)
+                    || !is_nonzero_lower_hex(v1_policy, 64)
+                    || !constant_time_str_eq(v1_policy, &exp_policy)
+                    || !is_nonzero_lower_hex(v1_record, 64)
+                    || !constant_time_str_eq(v1_record, &expected_record_hash)
+                    || !parents_match
+                {
+                    errors.push(
+                        "FAIL_CLOSED: v1_envelope diverge da cadeia causal V1/H5 esperada"
+                            .to_string(),
+                    );
+                } else {
+                    checks_passed.push("v1_envelope_chain".to_string());
+                }
+            }
+            Err(err) => {
+                errors.push(format!("FAIL_CLOSED: falha ao derivar v1_envelope: {err}"));
+            }
+        }
+    }
+
+    let mmr_leaf_index = get_u64(root_obj, "mmr_leaf_index", "bundle", &mut errors);
+    let mmr_root_hex = get_str(root_obj, "mmr_root_hex", "bundle", &mut errors);
+    let claimed_h5_root = get_str(root_obj, "h5_root_hex", "bundle", &mut errors);
+    if !is_nonzero_lower_hex(mmr_root_hex, 64) {
+        errors.push("FAIL_CLOSED: mmr_root_hex inválido ou nulo".to_string());
+    } else if let (Some(leaf_idx), Some(pe), Some(se)) =
+        (mmr_leaf_index, rcpt_policy_epoch, rcpt_safety_epoch)
+    {
+        match compute_h5_root_hex(&expected_record_hash, leaf_idx, mmr_root_hex, pe, se) {
+            Ok(expected_h5_root) => {
+                if !is_nonzero_lower_hex(claimed_h5_root, 64)
+                    || !constant_time_str_eq(claimed_h5_root, &expected_h5_root)
+                {
+                    errors
+                        .push("FAIL_CLOSED: h5_root_hex diverge da âncora canônica H5".to_string());
+                } else {
+                    checks_passed.push("h5_anchor_root".to_string());
+                }
+            }
+            Err(err) => {
+                errors.push(format!("FAIL_CLOSED: falha ao derivar h5_root: {err}"));
+            }
+        }
+    }
+
+    // 7. Validar vínculo com âncora externa confiável, re-derivar bundle_digest_hex e verificar Ed25519.
+    let bundle_pubkey_raw = get_str(root_obj, "public_key_hex", "bundle", &mut errors);
+    let bundle_pubkey_lower = bundle_pubkey_raw.to_ascii_lowercase();
+    if !is_nonzero_lower_hex(&bundle_pubkey_lower, 64) {
+        push_rejection(
+            &mut rejection_codes,
+            &mut errors,
+            REJECTION_UNTRUSTED_SIGNER_PUBKEY,
+            "public_key_hex do pacote H5 inválido ou nulo",
+        );
+    } else if !constant_time_str_eq(&normalized_trusted, &bundle_pubkey_lower) {
+        push_rejection(
+            &mut rejection_codes,
+            &mut errors,
+            REJECTION_UNTRUSTED_SIGNER_PUBKEY,
+            "public_key_hex do pacote H5 diverge da chave pública confiável fixada",
+        );
+    } else {
+        checks_passed.push("public_key_trust_anchor".to_string());
+    }
+
+    let sig_hex = get_str(root_obj, "signature_hex", "bundle", &mut errors);
+    if !is_nonzero_lower_hex(sig_hex, 128) {
+        errors.push(
+            "FAIL_CLOSED: signature_hex deve ter 128 hex minúsculos não nulos (64 bytes Ed25519)"
+                .to_string(),
+        );
+    }
+
+    if errors.is_empty() {
+        match bundle_unsigned_cbor_bytes(root_obj) {
+            Ok(unsigned_bytes) => {
+                let expected_bundle_digest = blake3_domain_hex(DOMAIN_H5_BUNDLE, &unsigned_bytes);
+                let claimed_bundle_digest =
+                    get_str(root_obj, "bundle_digest_hex", "bundle", &mut errors);
+                if !is_nonzero_lower_hex(claimed_bundle_digest, 64)
+                    || !constant_time_str_eq(claimed_bundle_digest, &expected_bundle_digest)
+                {
+                    errors.push(
+                        "FAIL_CLOSED: bundle_digest_hex diverge da projeção canônica do pacote H5"
+                            .to_string(),
+                    );
+                } else {
+                    checks_passed.push("bundle_digest_rederived".to_string());
+                }
+
+                match decode_lower_hex_exact::<64>(sig_hex) {
+                    Ok(sig_bytes) => {
+                        let signature = Signature::from_bytes(&sig_bytes);
+                        if verifying_key
+                            .verify_strict(&unsigned_bytes, &signature)
+                            .is_ok()
+                        {
+                            checks_passed.push("ed25519_signature".to_string());
+                        } else {
+                            errors.push(
+                                "FAIL_CLOSED: assinatura Ed25519 inválida para a chave pública confiável"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(format!("FAIL_CLOSED: signature_hex inválido: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "FAIL_CLOSED: falha ao codificar projeção canônica AKG-CBOR-v1 do bundle: {err}"
+                ));
+            }
         }
     }
 
     if !errors.is_empty() {
-        return fail_verdict(errors, checks_passed, bundle_schema, receipt_digest_hint);
+        return fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest_hint,
+            rejection_codes,
+        );
     }
 
     serde_json::json!({
-        "schema": PHOTONIC_H5_VERDICT_SCHEMA_V1,
+        "schema": PHOTONIC_H5_VERDICT_SCHEMA,
         "status": "PASS",
-        "bundle_schema": PHOTONIC_H5_BUNDLE_SCHEMA_V1,
-        "profile": rcpt_profile,
-        "receipt_digest": expected_rcpt_hex,
-        "derived_authorization_digest": expected_auth_hex,
+        "bundle_schema": PHOTONIC_H5_BUNDLE_SCHEMA,
+        "profile": profile,
+        "bundle_digest_hex": bundle_digest_hint.unwrap_or(""),
+        "act_digest_hex": expected_act_digest,
+        "route_commitment_hex": expected_route_commitment,
+        "h5_root_hex": claimed_h5_root,
         "checks_passed": checks_passed,
         "errors": [],
+        "rejection_codes": [],
     })
 }
 
-fn parse_cli_args(args: &[String]) -> Result<(String, String), String> {
+// ---------------------------------------------------------------------------
+// Contrato CLI único: --bundle, --trusted-pubkey-hex, --verdict-json
+// ---------------------------------------------------------------------------
+
+struct CliConfig {
+    bundle_path: String,
+    trusted_pubkey_hex: String,
+    verdict_json_out: Option<String>,
+    max_freshness_window_ns: u64,
+}
+
+enum CliError {
+    MissingTrustedPubkey(String),
+    InvalidArgs(String),
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
     let mut bundle_path: Option<String> = None;
-    let mut pubkey_hex: Option<String> = None;
-    let mut pubkey_file: Option<String> = None;
+    let mut trusted_pubkey_hex: Option<String> = None;
+    let mut trusted_pubkey_file: Option<String> = None;
+    let mut verdict_json_out: Option<String> = None;
+    let mut max_freshness_window_ns: u64 = MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--bundle" => {
                 i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "argumento ausente para --bundle".to_string())?;
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::InvalidArgs("argumento ausente para --bundle".into())
+                })?;
                 bundle_path = Some(val.clone());
             }
-            "--pubkey-hex" => {
+            "--trusted-pubkey-hex" => {
                 i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "argumento ausente para --pubkey-hex".to_string())?;
-                pubkey_hex = Some(val.clone());
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::MissingTrustedPubkey(
+                        "argumento ausente para --trusted-pubkey-hex".into(),
+                    )
+                })?;
+                trusted_pubkey_hex = Some(val.clone());
             }
-            "--pubkey-file" => {
+            "--trusted-pubkey-file" => {
                 i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "argumento ausente para --pubkey-file".to_string())?;
-                pubkey_file = Some(val.clone());
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::MissingTrustedPubkey(
+                        "argumento ausente para --trusted-pubkey-file".into(),
+                    )
+                })?;
+                trusted_pubkey_file = Some(val.clone());
+            }
+            "--verdict-json" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        i += 1;
+                        verdict_json_out = Some(next.clone());
+                    }
+                }
+            }
+            "--max-freshness-window-ns" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::InvalidArgs("argumento ausente para --max-freshness-window-ns".into())
+                })?;
+                max_freshness_window_ns = val.parse::<u64>().map_err(|err| {
+                    CliError::InvalidArgs(format!(
+                        "valor inválido para --max-freshness-window-ns '{val}': {err}"
+                    ))
+                })?;
             }
             "-h" | "--help" => {
-                return Err(
-                    "uso: photonic-h5-verifier --bundle <caminho|-> (--pubkey-hex <64hex> | --pubkey-file <caminho>)"
+                return Err(CliError::InvalidArgs(
+                    "uso: photonic-h5-verifier --bundle <caminho|-> (--trusted-pubkey-hex <64hex> | --trusted-pubkey-file <caminho>) [--verdict-json [caminho]] [--max-freshness-window-ns <ns>]"
                         .to_string(),
-                );
+                ));
             }
             other => {
-                return Err(format!("argumento CLI desconhecido: {other}"));
+                return Err(CliError::InvalidArgs(format!(
+                    "argumento CLI desconhecido: {other}"
+                )));
             }
         }
         i += 1;
     }
 
-    let bundle =
-        bundle_path.ok_or_else(|| "parâmetro obrigatório ausente: --bundle".to_string())?;
-    let pubkey = match (pubkey_hex, pubkey_file) {
+    let bundle = bundle_path
+        .ok_or_else(|| CliError::InvalidArgs("parâmetro obrigatório ausente: --bundle".into()))?;
+
+    let pubkey = match (trusted_pubkey_hex, trusted_pubkey_file) {
         (Some(hex_str), None) => hex_str,
-        (None, Some(path)) => fs::read_to_string(&path)
-            .map_err(|e| format!("falha ao ler arquivo de chave pública '{path}': {e}"))?,
+        (None, Some(path)) => fs::read_to_string(&path).map_err(|e| {
+            CliError::MissingTrustedPubkey(format!(
+                "falha ao ler --trusted-pubkey-file '{path}': {e}"
+            ))
+        })?,
         (Some(_), Some(_)) => {
-            return Err("informe apenas --pubkey-hex OU --pubkey-file, não ambos".to_string());
+            return Err(CliError::InvalidArgs(
+                "informe apenas --trusted-pubkey-hex OU --trusted-pubkey-file, não ambos"
+                    .to_string(),
+            ));
         }
         (None, None) => {
-            return Err(
-                "parâmetro obrigatório ausente: informe --pubkey-hex ou --pubkey-file".to_string(),
-            );
+            return Err(CliError::MissingTrustedPubkey(
+                "âncora externa obrigatória ausente (--trusted-pubkey-hex ou --trusted-pubkey-file)"
+                    .to_string(),
+            ));
         }
     };
-    Ok((bundle, pubkey))
+
+    Ok(CliConfig {
+        bundle_path: bundle,
+        trusted_pubkey_hex: pubkey,
+        verdict_json_out,
+        max_freshness_window_ns,
+    })
+}
+
+fn emit_verdict(verdict: &Value, out_path: Option<&str>) {
+    let serialized = serde_json::to_string(verdict).expect("JSON válido");
+    if let Some(path) = out_path {
+        if let Err(err) = fs::write(path, format!("{serialized}\n")) {
+            eprintln!("FAIL_CLOSED: falha ao gravar --verdict-json em '{path}': {err}");
+        }
+    }
+    println!("{serialized}");
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let (bundle_path, pubkey_hex) = match parse_cli_args(&args) {
+    let cfg = match parse_cli_args(&args) {
         Ok(parsed) => parsed,
-        Err(err) => {
-            let verdict = fail_verdict(vec![format!("FAIL_CLOSED: {err}")], Vec::new(), None, None);
-            println!("{}", serde_json::to_string(&verdict).expect("JSON válido"));
+        Err(CliError::MissingTrustedPubkey(err)) => {
+            let verdict = fail_verdict(
+                vec![format!(
+                    "FAIL_CLOSED [{REJECTION_TRUSTED_PUBKEY_MISSING}]: {err}"
+                )],
+                Vec::new(),
+                None,
+                None,
+                vec![REJECTION_TRUSTED_PUBKEY_MISSING.to_string()],
+            );
+            emit_verdict(&verdict, None);
+            return ExitCode::from(1);
+        }
+        Err(CliError::InvalidArgs(err)) => {
+            let verdict = fail_verdict(
+                vec![format!("FAIL_CLOSED: {err}")],
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            );
+            emit_verdict(&verdict, None);
             return ExitCode::from(1);
         }
     };
 
-    let raw_bundle = if bundle_path == "-" {
+    let raw_bundle = if cfg.bundle_path == "-" {
         let mut buf = String::new();
         match io::stdin().read_to_string(&mut buf) {
             Ok(_) => buf,
@@ -1207,32 +1808,39 @@ fn main() -> ExitCode {
                     Vec::new(),
                     None,
                     None,
+                    Vec::new(),
                 );
-                println!("{}", serde_json::to_string(&verdict).expect("JSON válido"));
+                emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
                 return ExitCode::from(1);
             }
         }
     } else {
-        match fs::read_to_string(&bundle_path) {
+        match fs::read_to_string(&cfg.bundle_path) {
             Ok(content) => content,
             Err(err) => {
                 let verdict = fail_verdict(
                     vec![format!(
-                        "FAIL_CLOSED: falha ao ler arquivo de bundle '{bundle_path}': {err}"
+                        "FAIL_CLOSED: falha ao ler arquivo de bundle '{}': {err}",
+                        cfg.bundle_path
                     )],
                     Vec::new(),
                     None,
                     None,
+                    Vec::new(),
                 );
-                println!("{}", serde_json::to_string(&verdict).expect("JSON válido"));
+                emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
                 return ExitCode::from(1);
             }
         }
     };
 
-    let verdict = verify_bundle_json_text(&raw_bundle, &pubkey_hex);
+    let verdict = verify_bundle_json_text_with_freshness_window(
+        &raw_bundle,
+        &cfg.trusted_pubkey_hex,
+        cfg.max_freshness_window_ns,
+    );
     let passed = verdict.get("status").and_then(Value::as_str) == Some("PASS");
-    println!("{}", serde_json::to_string(&verdict).expect("JSON válido"));
+    emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
     if passed {
         ExitCode::SUCCESS
     } else {
@@ -1248,184 +1856,353 @@ mod tests {
     fn build_valid_bundle(profile: &str, seed: [u8; 32]) -> (Value, String) {
         let signing_key = SigningKey::from_bytes(&seed);
         let pubkey_hex = encode_hex_lower(&signing_key.verifying_key().to_bytes());
-        let nonce_hex = "fedcba9876543210fedcba9876543210";
-        let input_fp = encode_hex_lower(blake3::hash(b"in-frame").as_bytes());
-        let output_fp = encode_hex_lower(blake3::hash(b"out-frame").as_bytes());
+        let now_ns: u64 = 1_766_500_200_000_000_000;
+        let sampled_at_ns: u64 = now_ns - 25_000_000;
+        let freshness_ns: u64 = now_ns - 50_000_000;
+        let policy_epoch: u64 = 12;
+        let safety_plane_epoch: u64 = 4;
+        let wavelength_id = "wl-1550-ch0";
+        let switch_port = "sw-port-12";
 
-        let act_unsigned = serde_json::json!({
-            "act_id": "act-unit-01",
-            "input_fingerprint_blake3": input_fp,
-            "issued_at_unix": 1_766_500_200u64,
-            "lane_id": "lane-01",
-            "output_fingerprint_blake3": output_fp,
-            "profile": profile,
-            "single_use_nonce_hex": nonce_hex,
+        let descriptor = serde_json::json!({
+            "act_id": format!("act-unit-{profile}"),
+            "act_type": "ACTIVATE_OPTICAL_LINK",
+            "ietf_profile": profile,
+            "package_id": "pkg-cpo-01",
+            "chiplet_id": "chiplet-tfln-01",
+            "lane_id": "lane-1tbps-0",
             "wavelength_nm": 1550u64,
+            "route": "fabric-east:pod-a->pod-b",
+            "tenant": "tenant-alpha",
+            "data_class": "confidential",
+            "policy_epoch": policy_epoch,
+            "freshness_ns": freshness_ns,
+            "revocation_state": "ACTIVE",
+            "nonce": "nonce-unit-0001",
+            "power_bound_mw": 300u64,
+            "thermal_bound_c": 75i64,
         });
-        let act_digest = encode_hex_lower(&blake3_domain_json_bytes(
-            DOMAIN_OPTICAL_CANDIDATE_ACT,
-            &act_unsigned,
-        ));
+        let act_digest_hex = blake3_domain_cbor_hex(DOMAIN_CANDIDATE_ACT, &descriptor).unwrap();
+        let route_commitment_hex = compute_route_commitment_hex(
+            &act_digest_hex,
+            descriptor.as_object().unwrap(),
+            wavelength_id,
+            switch_port,
+        )
+        .unwrap();
 
-        let e0_unsigned = serde_json::json!({
-            "bias_drift_ppm": 12i64,
-            "observed_at_unix": 1_766_500_190u64,
-            "prev_entry_digest": RING6_GENESIS_PREV_DIGEST_HEX,
-            "sequence": 0u64,
+        let finality_receipt = serde_json::json!({
+            "act_id": descriptor["act_id"],
+            "handle_id": "hdl-single-use-000001",
+            "policy_epoch": policy_epoch,
+            "safety_plane_epoch": safety_plane_epoch,
+            "route_commitment_hex": route_commitment_hex,
+            "wavelength_id": wavelength_id,
+            "switch_port": switch_port,
+            "route": descriptor["route"],
+            "tenant": descriptor["tenant"],
+            "issued_at_ns": now_ns,
         });
-        let e0_digest = encode_hex_lower(&blake3_domain_json_bytes(
-            DOMAIN_RING6_BIAS_DRIFT,
-            &e0_unsigned,
-        ));
+        let receipt_digest_hex =
+            compute_receipt_digest_hex(finality_receipt.as_object().unwrap()).unwrap();
 
-        let h5_unsigned = serde_json::json!({
-            "candidate_act_digest": act_digest,
-            "fs_state": PHOTONIC_FS_STATE_CONSUMED,
-            "input_fingerprint_blake3": input_fp,
-            "output_fingerprint_blake3": output_fp,
-            "policy_epoch": 3u64,
-            "reconciliation_route": PHOTONIC_H5_RECONCILIATION_ROUTE,
-            "ring6_chain_head_digest": e0_digest,
-            "safety_plane_epoch": 2u64,
-            "single_use_nonce_hex": nonce_hex,
+        let hw_fp = encode_hex_lower(blake3::hash(b"hw-fp-unit").as_bytes());
+        let mut gnmi_evidence = serde_json::json!({
+            "stream_id": "gnmi-stream-cpo-01",
+            "cadence_ms": 100u64,
+            "sampled_at_ns": sampled_at_ns,
+            "observed_at_now_ns": now_ns,
+            "pre_fec_ber_e12": 12u64,
+            "baseline_ber_e12": 10u64,
+            "observation_window_secs": 86_400u64,
+            "tfln_bias_drift_mv": 4i64,
+            "max_tfln_bias_drift_mv": 15u64,
+            "measured_power_mw": 250u64,
+            "measured_temp_c": 64i64,
+            "hardware_fingerprint_hex": hw_fp,
+            "sample_digest_hex": "",
         });
-        let h5_anchor = encode_hex_lower(&blake3_domain_json_bytes(
-            DOMAIN_H5_IO_RECONCILIATION,
-            &h5_unsigned,
-        ));
+        let sample_digest_hex =
+            compute_gnmi_sample_digest_hex(gnmi_evidence.as_object().unwrap()).unwrap();
+        gnmi_evidence["sample_digest_hex"] = Value::String(sample_digest_hex.clone());
 
-        let rcpt_unsigned = serde_json::json!({
-            "candidate_act_digest": act_digest,
-            "fs_state": PHOTONIC_FS_STATE_CONSUMED,
-            "g0_decision": PHOTONIC_G0_DECISION_ALLOW,
-            "h5_anchor_digest": h5_anchor,
-            "issued_at_unix": 1_766_500_205u64,
+        let egress_digest_hex = compute_egress_digest_hex(
+            "fabric-east:pod-a->pod-b",
+            "tenant-alpha",
+            wavelength_id,
+            switch_port,
+        )
+        .unwrap();
+        let mut io_fingerprint = serde_json::json!({
+            "tap_id": "optical-tap-east-04",
+            "route": "fabric-east:pod-a->pod-b",
+            "tenant": "tenant-alpha",
+            "wavelength_id": wavelength_id,
+            "switch_port": switch_port,
+            "egress_digest_hex": egress_digest_hex,
+            "receipt_digest_hex": receipt_digest_hex,
+            "captured_at_ns": now_ns,
+            "fingerprint_digest_hex": "",
+        });
+        let fingerprint_digest_hex =
+            compute_io_fingerprint_digest_hex(io_fingerprint.as_object().unwrap()).unwrap();
+        io_fingerprint["fingerprint_digest_hex"] = Value::String(fingerprint_digest_hex.clone());
+
+        let mut ring6_chain = serde_json::json!({
+            "escalation_path": RING6_PHOTONIC_ESCALATION_PATH,
+            "reconciliation_route": V1_H5_RECONCILIATION_ROUTE,
+            "verdict": "admitted",
+            "prefec_ber_status": "NOMINAL",
+            "bias_drift_status": "NOMINAL",
+            "policy_epoch": policy_epoch,
+            "safety_plane_epoch": safety_plane_epoch,
+            "chain_digest_hex": "",
+        });
+        let ring6_digest_hex = compute_ring6_chain_digest_hex(
+            ring6_chain.as_object().unwrap(),
+            &sample_digest_hex,
+            &fingerprint_digest_hex,
+            &receipt_digest_hex,
+        )
+        .unwrap();
+        ring6_chain["chain_digest_hex"] = Value::String(ring6_digest_hex);
+
+        let (payload_digest_hex, policy_digest_hex, record_hash_hex, causal_parents_hex) =
+            compute_v1_envelope_hashes(
+                V1_FINALITY_KIND,
+                &act_digest_hex,
+                policy_epoch,
+                safety_plane_epoch,
+                wavelength_id,
+                switch_port,
+                &sample_digest_hex,
+                &fingerprint_digest_hex,
+                &receipt_digest_hex,
+            )
+            .unwrap();
+
+        let v1_envelope = serde_json::json!({
+            "record_hash_hex": record_hash_hex,
+            "kind": V1_FINALITY_KIND,
+            "subject_hex": act_digest_hex,
+            "payload_digest_hex": payload_digest_hex,
+            "policy_digest_hex": policy_digest_hex,
+            "causal_parents_hex": causal_parents_hex,
+        });
+
+        let mmr_leaf_index: u64 = 0;
+        let mmr_root_hex = encode_hex_lower(blake3::hash(b"mmr-root-unit").as_bytes());
+        let h5_root_hex = compute_h5_root_hex(
+            &record_hash_hex,
+            mmr_leaf_index,
+            &mmr_root_hex,
+            policy_epoch,
+            safety_plane_epoch,
+        )
+        .unwrap();
+
+        let mut bundle = serde_json::json!({
+            "schema": PHOTONIC_H5_BUNDLE_SCHEMA,
             "profile": profile,
-            "ring6_chain_head_digest": e0_digest,
-            "signer_key_id": "unit-k1",
-            "single_use_nonce_hex": nonce_hex,
+            "descriptor": descriptor,
+            "finality_receipt": finality_receipt,
+            "gnmi_evidence": gnmi_evidence,
+            "io_fingerprint": io_fingerprint,
+            "ring6_chain": ring6_chain,
+            "v1_envelope": v1_envelope,
+            "mmr_leaf_index": mmr_leaf_index,
+            "mmr_root_hex": mmr_root_hex,
+            "h5_root_hex": h5_root_hex,
+            "act_digest_hex": act_digest_hex,
+            "receipt_digest_hex": receipt_digest_hex,
+            "bundle_digest_hex": "",
+            "public_key_hex": pubkey_hex,
+            "signature_hex": "",
         });
-        let rcpt_bytes = blake3_domain_json_bytes(DOMAIN_FINALITY_RECEIPT, &rcpt_unsigned);
-        let rcpt_hex = encode_hex_lower(&rcpt_bytes);
 
-        let auth_payload = serde_json::json!({
-            "candidate_act_digest": act_digest,
-            "h5_anchor_digest": h5_anchor,
-            "profile": profile,
-            "receipt_digest": rcpt_hex,
-            "ring6_chain_head_digest": e0_digest,
-            "signer_public_key_hex": pubkey_hex,
-        });
-        let auth_bytes = blake3_domain_json_bytes(DOMAIN_AUTHORIZATION_DERIVATION, &auth_payload);
-        let auth_hex = encode_hex_lower(&auth_bytes);
-
-        let mut msg = Vec::with_capacity(DOMAIN_FINALITY_SIGNING.len() + 64);
-        msg.extend_from_slice(DOMAIN_FINALITY_SIGNING);
-        msg.extend_from_slice(&rcpt_bytes);
-        msg.extend_from_slice(&auth_bytes);
-        let sig_hex = encode_hex_lower(&signing_key.sign(&msg).to_bytes());
-
-        let bundle = serde_json::json!({
-            "schema": PHOTONIC_H5_BUNDLE_SCHEMA_V1,
-            "candidate_act": {
-                "act_id": "act-unit-01",
-                "profile": profile,
-                "lane_id": "lane-01",
-                "wavelength_nm": 1550u64,
-                "input_fingerprint_blake3": input_fp,
-                "output_fingerprint_blake3": output_fp,
-                "single_use_nonce_hex": nonce_hex,
-                "issued_at_unix": 1_766_500_200u64,
-                "candidate_act_digest": act_digest,
-            },
-            "ring6_bias_drift": {
-                "escalation_path": RING6_PHOTONIC_ESCALATION_PATH,
-                "policy_epoch": 3u64,
-                "safety_plane_epoch": 2u64,
-                "max_bias_drift_ppm": 100u64,
-                "entries": [{
-                    "sequence": 0u64,
-                    "prev_entry_digest": RING6_GENESIS_PREV_DIGEST_HEX,
-                    "bias_drift_ppm": 12i64,
-                    "observed_at_unix": 1_766_500_190u64,
-                    "entry_digest": e0_digest,
-                }],
-                "chain_head_digest": e0_digest,
-            },
-            "h5_reconciliation": {
-                "reconciliation_route": PHOTONIC_H5_RECONCILIATION_ROUTE,
-                "fs_state": PHOTONIC_FS_STATE_CONSUMED,
-                "candidate_act_digest": act_digest,
-                "input_fingerprint_blake3": input_fp,
-                "output_fingerprint_blake3": output_fp,
-                "ring6_chain_head_digest": e0_digest,
-                "single_use_nonce_hex": nonce_hex,
-                "policy_epoch": 3u64,
-                "safety_plane_epoch": 2u64,
-                "h5_anchor_digest": h5_anchor,
-            },
-            "finality_receipt": {
-                "receipt_id": rcpt_hex,
-                "profile": profile,
-                "fs_state": PHOTONIC_FS_STATE_CONSUMED,
-                "g0_decision": PHOTONIC_G0_DECISION_ALLOW,
-                "candidate_act_digest": act_digest,
-                "ring6_chain_head_digest": e0_digest,
-                "h5_anchor_digest": h5_anchor,
-                "single_use_nonce_hex": nonce_hex,
-                "issued_at_unix": 1_766_500_205u64,
-                "signer_key_id": "unit-k1",
-                "receipt_digest": rcpt_hex,
-                "authorization_digest": auth_hex,
-                "signature_hex": sig_hex,
-            }
-        });
+        let unsigned_bytes = bundle_unsigned_cbor_bytes(bundle.as_object().unwrap()).unwrap();
+        let bundle_digest_hex = blake3_domain_hex(DOMAIN_H5_BUNDLE, &unsigned_bytes);
+        let sig_hex = encode_hex_lower(&signing_key.sign(&unsigned_bytes).to_bytes());
+        bundle["bundle_digest_hex"] = Value::String(bundle_digest_hex);
+        bundle["signature_hex"] = Value::String(sig_hex);
         (bundle, pubkey_hex)
     }
 
     #[test]
-    fn accepts_valid_bundles_for_all_profiles() {
-        for profile in VALID_PROFILES {
+    fn accepts_valid_bundles_for_all_ietf_profiles() {
+        for profile in ALLOWED_IETF_PROFILES {
             let (bundle, pubkey) = build_valid_bundle(profile, [7u8; 32]);
             let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
             assert_eq!(verdict["status"], "PASS", "perfil {profile}: {verdict}");
+            assert_eq!(verdict["schema"], PHOTONIC_H5_VERDICT_SCHEMA);
+            assert_eq!(verdict["act_digest_hex"], bundle["act_digest_hex"]);
             assert_eq!(
-                verdict["derived_authorization_digest"],
-                bundle["finality_receipt"]["authorization_digest"]
+                verdict["route_commitment_hex"],
+                bundle["finality_receipt"]["route_commitment_hex"]
             );
+            assert_eq!(verdict["h5_root_hex"], bundle["h5_root_hex"]);
         }
     }
 
     #[test]
-    fn rejects_duplicate_json_keys_fail_closed() {
+    fn rejects_duplicate_json_keys_and_unknown_fields_fail_closed() {
         let (bundle, pubkey) = build_valid_bundle("IETF-204", [7u8; 32]);
         let raw = bundle.to_string();
         let dup = format!(r#"{{"schema":"rogue",{}"#, &raw[1..]);
         let verdict = verify_bundle_json_text(&dup, &pubkey);
         assert_eq!(verdict["status"], "FAIL_CLOSED");
+
+        let mut with_extra = bundle;
+        with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".to_string(), Value::Bool(true));
+        let verdict_extra = verify_bundle_json_text(&with_extra.to_string(), &pubkey);
+        assert_eq!(verdict_extra["status"], "FAIL_CLOSED");
     }
 
     #[test]
-    fn rejects_non_consumed_fs_state_and_denied_g0() {
-        let (mut bundle, pubkey) = build_valid_bundle("IETF-205", [9u8; 32]);
-        bundle["h5_reconciliation"]["fs_state"] = Value::String("pending".to_string());
-        let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
-        assert_eq!(verdict["status"], "FAIL_CLOSED");
+    fn rejects_missing_or_untrusted_pubkey_and_expired_freshness() {
+        let (bundle, pubkey) = build_valid_bundle("IETF-205", [9u8; 32]);
 
-        let (mut bundle2, pubkey2) = build_valid_bundle("Optical-Lane", [9u8; 32]);
-        bundle2["finality_receipt"]["g0_decision"] = Value::String("deny".to_string());
-        let verdict2 = verify_bundle_json_text(&bundle2.to_string(), &pubkey2);
-        assert_eq!(verdict2["status"], "FAIL_CLOSED");
+        let verdict_missing = verify_bundle_json_text(&bundle.to_string(), "");
+        assert_eq!(verdict_missing["status"], "FAIL_CLOSED");
+        assert!(verdict_missing["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_TRUSTED_PUBKEY_MISSING));
+
+        let (_, other_pub) = build_valid_bundle("IETF-205", [2u8; 32]);
+        let verdict_untrusted = verify_bundle_json_text(&bundle.to_string(), &other_pub);
+        assert_eq!(verdict_untrusted["status"], "FAIL_CLOSED");
+        assert!(verdict_untrusted["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_UNTRUSTED_SIGNER_PUBKEY));
+
+        let mut expired = bundle.clone();
+        let now_ns = expired["gnmi_evidence"]["observed_at_now_ns"]
+            .as_u64()
+            .unwrap();
+        expired["descriptor"]["freshness_ns"] = Value::from(now_ns + 1);
+        let verdict_expired = verify_bundle_json_text(&expired.to_string(), &pubkey);
+        assert_eq!(verdict_expired["status"], "FAIL_CLOSED");
+        assert!(verdict_expired["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_FRESHNESS_EXPIRED));
+
+        let mut aged = bundle;
+        aged["descriptor"]["freshness_ns"] =
+            Value::from(now_ns - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1);
+        let verdict_aged = verify_bundle_json_text(&aged.to_string(), &pubkey);
+        assert_eq!(verdict_aged["status"], "FAIL_CLOSED");
+        assert!(verdict_aged["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_FRESHNESS_EXPIRED));
     }
 
     #[test]
-    fn rejects_invalid_pubkey_and_signature_tampering() {
-        let (bundle, _) = build_valid_bundle("IETF-204", [1u8; 32]);
-        let verdict_bad_hex = verify_bundle_json_text(&bundle.to_string(), "not-hex");
-        assert_eq!(verdict_bad_hex["status"], "FAIL_CLOSED");
+    fn rejects_stale_gnmi_phot_i12_violation_and_signature_tampering() {
+        let (bundle, pubkey) = build_valid_bundle("Optical-Lane-Activation", [11u8; 32]);
 
-        let (_, other_pub) = build_valid_bundle("IETF-204", [2u8; 32]);
-        let verdict_wrong_key = verify_bundle_json_text(&bundle.to_string(), &other_pub);
-        assert_eq!(verdict_wrong_key["status"], "FAIL_CLOSED");
+        // gNMI stale (> 100 ms)
+        let mut stale = bundle.clone();
+        let now_ns = stale["gnmi_evidence"]["observed_at_now_ns"]
+            .as_u64()
+            .unwrap();
+        stale["gnmi_evidence"]["sampled_at_ns"] = Value::from(now_ns - GNMI_MAX_AGE_NS - 1);
+        assert_eq!(
+            verify_bundle_json_text(&stale.to_string(), &pubkey)["status"],
+            "FAIL_CLOSED"
+        );
+
+        // PHOT-I12 tripwire (>= 1 década/dia)
+        let mut phot_i12 = bundle.clone();
+        phot_i12["gnmi_evidence"]["pre_fec_ber_e12"] = Value::from(100u64);
+        assert_eq!(
+            verify_bundle_json_text(&phot_i12.to_string(), &pubkey)["status"],
+            "FAIL_CLOSED"
+        );
+
+        // Assinatura adulterada
+        let mut bad_sig = bundle;
+        let sig_str = bad_sig["signature_hex"].as_str().unwrap().to_string();
+        let mut sig_bytes = decode_lower_hex_exact::<64>(&sig_str).unwrap();
+        sig_bytes[0] ^= 0xff;
+        bad_sig["signature_hex"] = Value::String(encode_hex_lower(&sig_bytes));
+        assert_eq!(
+            verify_bundle_json_text(&bad_sig.to_string(), &pubkey)["status"],
+            "FAIL_CLOSED"
+        );
+    }
+
+    #[test]
+    fn cli_parses_canonical_flags_and_requires_trusted_pubkey() {
+        let args: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-hex".into(),
+            "a".repeat(64),
+            "--verdict-json".into(),
+        ];
+        let cfg = parse_cli_args(&args).ok().expect("flags canônicas válidas");
+        assert_eq!(cfg.bundle_path, "-");
+        assert_eq!(cfg.trusted_pubkey_hex, "a".repeat(64));
+        assert!(cfg.verdict_json_out.is_none());
+
+        let args_with_out: Vec<String> = vec![
+            "--bundle".into(),
+            "bundle.json".into(),
+            "--trusted-pubkey-hex".into(),
+            "b".repeat(64),
+            "--verdict-json".into(),
+            "/tmp/verdict.json".into(),
+        ];
+        let cfg2 = parse_cli_args(&args_with_out)
+            .ok()
+            .expect("flags com saída em arquivo válidas");
+        assert_eq!(cfg2.verdict_json_out.as_deref(), Some("/tmp/verdict.json"));
+
+        let missing_pk: Vec<String> = vec!["--bundle".into(), "-".into()];
+        assert!(matches!(
+            parse_cli_args(&missing_pk),
+            Err(CliError::MissingTrustedPubkey(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_expired_descriptor_age_above_ceiling() {
+        let (mut bundle, pubkey) = build_valid_bundle("IETF-204", [13u8; 32]);
+        let oversized = verify_bundle_json_text_with_freshness_window(
+            &serde_json::to_string(&bundle).unwrap(),
+            &pubkey,
+            MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS + 1,
+        );
+        assert_eq!(oversized["status"], "FAIL_CLOSED", "{oversized}");
+        assert!(
+            oversized["rejection_codes"]
+                .as_array()
+                .expect("rejection_codes deve ser array")
+                .iter()
+                .any(|c| c == REJECTION_FRESHNESS_EXPIRED),
+            "esperado código FRESHNESS_EXPIRED para janela acima do teto: {oversized}"
+        );
+
+        bundle["descriptor"]["freshness_ns"] = Value::from(1u64);
+        let verdict = verify_bundle_json_text(&serde_json::to_string(&bundle).unwrap(), &pubkey);
+        assert_eq!(verdict["status"], "FAIL_CLOSED", "{verdict}");
+        let codes = verdict["rejection_codes"]
+            .as_array()
+            .expect("rejection_codes deve ser array");
+        assert!(
+            codes.iter().any(|c| c == REJECTION_FRESHNESS_EXPIRED),
+            "esperado código FRESHNESS_EXPIRED: {verdict}"
+        );
     }
 }

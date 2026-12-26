@@ -172,3 +172,125 @@ async fn cloud_duplicate_catalog_entries_and_midflight_drift_are_rejected() {
     assert_eq!(s.calls.load(Ordering::SeqCst), 1);
     t.abort();
 }
+
+#[tokio::test]
+async fn chat_with_headers_propagates_w3c_and_rejects_reserved_or_crlf_headers() {
+    use axum::http::HeaderMap;
+    use std::sync::Mutex;
+
+    type CapturedW3cHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    let captured_tags: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let captured_chat: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let tags_state = Arc::clone(&captured_tags);
+    let chat_state = Arc::clone(&captured_chat);
+
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(move |headers: HeaderMap| {
+                let tags_state = Arc::clone(&tags_state);
+                async move {
+                    tags_state.lock().unwrap().push((
+                        headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned),
+                        headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned),
+                    ));
+                    Json(json!({"models": [{"name": "local:test", "digest": "aa".repeat(32)}]}))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+                let chat_state = Arc::clone(&chat_state);
+                async move {
+                    chat_state.lock().unwrap().push((
+                        headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned),
+                        headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned),
+                    ));
+                    Json(json!({
+                        "model": "local:test",
+                        "done": true,
+                        "done_reason": "stop",
+                        "message": {"role": "assistant", "content": "ok"}
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = OllamaClient::new(Config {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "local:test".into(),
+        model_digest: "aa".repeat(32),
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 128,
+    })
+    .unwrap();
+
+    // Rejeição fail-closed de cabeçalhos reservados e injeção CRLF antes de qualquer I/O.
+    for bad in [
+        vec![("Authorization".to_string(), "Bearer evil".to_string())],
+        vec![("Host".to_string(), "attacker.invalid".to_string())],
+        vec![("Content-Type".to_string(), "text/plain".to_string())],
+        vec![(
+            "traceparent".to_string(),
+            "00-abc\r\nX-Injected: 1".to_string(),
+        )],
+        vec![("x-custom\n".to_string(), "value".to_string())],
+    ] {
+        assert!(matches!(
+            client.chat_with_headers("sys", "usr", None, &bad).await,
+            Err(Error::Configuration(_))
+        ));
+    }
+    assert!(captured_tags.lock().unwrap().is_empty());
+    assert!(captured_chat.lock().unwrap().is_empty());
+
+    // Propagação válida para /api/tags (antes e depois) e /api/chat.
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let ts = "arkhe=ollama-client";
+    let res = client
+        .chat_with_headers(
+            "sys",
+            "usr",
+            None,
+            &[
+                ("traceparent".to_string(), tp.to_string()),
+                ("tracestate".to_string(), ts.to_string()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.content, "ok");
+
+    let tags_seen = captured_tags.lock().unwrap().clone();
+    assert_eq!(tags_seen.len(), 2);
+    for (seen_tp, seen_ts) in tags_seen {
+        assert_eq!(seen_tp.as_deref(), Some(tp));
+        assert_eq!(seen_ts.as_deref(), Some(ts));
+    }
+    let chat_seen = captured_chat.lock().unwrap().clone();
+    assert_eq!(chat_seen.len(), 1);
+    assert_eq!(chat_seen[0].0.as_deref(), Some(tp));
+    assert_eq!(chat_seen[0].1.as_deref(), Some(ts));
+
+    task.abort();
+}

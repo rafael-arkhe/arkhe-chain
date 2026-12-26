@@ -13,6 +13,7 @@ export const DEFAULT_INTRA_RECOVERY_REQUEST_RETENTION_DAYS = 7;
 export const DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS = 7;
 export const DEFAULT_INTRA_AUTH_LOGIN_HISTORY_RETENTION_DAYS = 90;
 export const DEFAULT_INTRA_SECURITY_ALERTS_RETENTION_DAYS = 90;
+export const DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS = 90;
 
 export const PII_TOKENS = Object.freeze({
   cpf: '[REDACTED_CPF]',
@@ -42,6 +43,14 @@ export const ALLOWED_RETENTION_POLICY_KEYS = Object.freeze([
  * Conjunto fechado de chaves aceitas nas opções de `purgeExpiredIntraIdentityRecords()`.
  */
 export const ALLOWED_INTRA_PURGE_OPTIONS_KEYS = Object.freeze([
+  'retentionDays',
+]);
+
+/**
+ * Conjunto fechado de chaves aceitas nas opções de `purgeExpiredBillingOperationalRecords()`.
+ */
+export const ALLOWED_BILLING_PURGE_OPTIONS_KEYS = Object.freeze([
+  'nowMs',
   'retentionDays',
 ]);
 
@@ -257,6 +266,16 @@ const DEFAULT_SKIP_KEYS = new Set([
 
 /**
  * @typedef {Object} IntraIdentityPurgeOptions
+ * @property {number | Record<string, number>} [retentionDays]
+ */
+
+/**
+ * @typedef {RetentionPurgeReceipt & { deletedByTable: Readonly<Record<string, number>> }} IntraBillingOperationalPurgeReceipt
+ */
+
+/**
+ * @typedef {Object} IntraBillingOperationalPurgeOptions
+ * @property {number | string | Date} [nowMs]
  * @property {number | Record<string, number>} [retentionDays]
  */
 
@@ -585,6 +604,79 @@ const LABELED_RAW_CPF_RE = /(\bcpf\b\s*[:#=-]?\s*)(\d{11})\b/gi;
 const RAW_CPF_RE = /\b\d{11}\b/g;
 const PHONE_RE = /(?:\+55\s?)?(?:\(\d{2}\)\s?|\b(?:[1-9][1-9])[\s.-])(?:9\d{4}|\d{4})[\s.-]?\d{4}\b|\+\d{1,3}[\s.-]?(?:\(\d{2,3}\)|\d{2,3})[\s.-]?\d{4,5}[\s.-]?\d{4}\b/g;
 
+const PII_CATEGORIES = Object.freeze(['cpf', 'cnpj', 'email', 'phone']);
+const VALID_PII_CATEGORIES = new Set(PII_CATEGORIES);
+const UNICODE_FORMAT_RE = /\p{Cf}/gu;
+const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g;
+const UNICODE_SPACE_RE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
+const FULLWIDTH_ASCII_RE = /[\uFF01-\uFF5E]/g;
+
+/**
+ * Normaliza deterministicamente texto antes da varredura de PII (disciplina F0.1
+ * `UTF-8 -> NFC` com invariante fail-closed contra ofuscação Unicode):
+ * - normaliza para NFC;
+ * - remove caracteres Unicode categoria `Cf` (incluindo `\u200B-\u200F`,
+ *   `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, `\u00AD`);
+ * - converte travessões Unicode (`\u2010-\u2015`, `\u2212`, `\uFE58`, `\uFE63`, `\uFF0D`) em `-`;
+ * - converte espaços Unicode (`\u00A0`, `\u1680`, `\u2000-\u200A`, `\u202F`, `\u205F`, `\u3000`) em espaço ASCII;
+ * - dobra dígitos e pontuação ASCII fullwidth (`\uFF01-\uFF5E`, incluindo `\uFF10-\uFF19`,
+ *   `\uFF0E`, `\uFF0F`, `\uFF20`, `\uFF08`, `\uFF09`) via NFKC e recanonicaliza em NFC.
+ *
+ * Entradas não textuais ou vazias retornam string vazia (`''`) sem lançar exceção.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeForPiiScan(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    return typeof value === 'string' ? value : '';
+  }
+  return value
+    .normalize('NFC')
+    .replace(UNICODE_FORMAT_RE, '')
+    .replace(UNICODE_DASH_RE, '-')
+    .replace(UNICODE_SPACE_RE, ' ')
+    .replace(FULLWIDTH_ASCII_RE, (ch) => ch.normalize('NFKC'))
+    .normalize('NFC');
+}
+
+/**
+ * Verifica fail-closed se uma string contém PII explícito após normalização
+ * determinística pré-scan (`normalizeForPiiScan`, F0.1 `UTF-8 -> NFC`).
+ *
+ * Por padrão verifica todas as categorias suportadas (`cpf`, `cnpj`, `email`, `phone`).
+ * Opcionalmente aceita `{ categories }` com subconjunto explícito não vazio dessas
+ * categorias, rejeitando fail-closed (`TypeError`) opções ou categorias inválidas.
+ *
+ * @param {unknown} value
+ * @param {{ categories?: ReadonlyArray<'cpf' | 'cnpj' | 'email' | 'phone'> }} [options]
+ * @returns {boolean}
+ */
+export function hasExplicitPii(value, options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('FAIL_CLOSED: options deve ser um objeto em hasExplicitPii.');
+  }
+  const categories = options.categories;
+  if (categories !== undefined) {
+    if (!Array.isArray(categories) || categories.length === 0) {
+      throw new TypeError('FAIL_CLOSED: categories deve ser um array não vazio em hasExplicitPii.');
+    }
+    for (const category of categories) {
+      if (typeof category !== 'string' || !VALID_PII_CATEGORIES.has(category)) {
+        throw new TypeError(`FAIL_CLOSED: categoria de PII inválida em hasExplicitPii: ${String(category)}`);
+      }
+    }
+  }
+  if (typeof value !== 'string' || value.length === 0) {
+    return false;
+  }
+  const { counts } = redactPiiText(value);
+  if (categories !== undefined) {
+    return categories.some((category) => counts[category] > 0);
+  }
+  return counts.total > 0;
+}
+
 /**
  * Redige PII (e-mail, CNPJ, CPF e telefone) em texto livre antes da persistência.
  *
@@ -601,7 +693,7 @@ export function redactPiiText(input) {
   }
 
   const counts = { cpf: 0, cnpj: 0, email: 0, phone: 0, total: 0 };
-  let text = input;
+  let text = normalizeForPiiScan(input);
 
   text = text.replace(EMAIL_RE, () => {
     counts.email += 1;
@@ -647,7 +739,7 @@ export function redactPiiText(input) {
 
   counts.total = counts.cpf + counts.cnpj + counts.email + counts.phone;
   return {
-    text,
+    text: counts.total > 0 ? text : input,
     redacted: counts.total > 0,
     counts,
   };
@@ -1052,4 +1144,190 @@ export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now(),
     }
     throw error;
   }
+}
+
+/**
+ * Políticas de retenção LGPD para as tabelas operacionais SQLite de faturamento em
+ * `apps/arkhe-intra/lib/billing.mjs`.
+ *
+ * Preservação fiscal obrigatória: `billing_invoices`, `tenant_billing` e
+ * `billing_usage_events` não integram este expurgo operacional curto.
+ */
+export const INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES = Object.freeze([
+  createRetentionPolicy({
+    id: 'intra-billing-quota-alert-deliveries-ttl',
+    scope: 'intra-billing-operational',
+    table: 'billing_quota_alert_deliveries',
+    column: 'triggered_at',
+    piiFields: ['destination'],
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+    legalBasis:
+      'LGPD art. 15 e art. 16 (eliminação de histórico de entregas de alertas de cota com PII após término da janela operacional)',
+  }),
+  createRetentionPolicy({
+    id: 'intra-billing-events-ttl',
+    scope: 'intra-billing-operational',
+    table: 'billing_events',
+    column: 'processed_at',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+    legalBasis:
+      'LGPD art. 15 e art. 16 (eliminação de log operacional de idempotência de webhooks de faturamento após janela operacional)',
+  }),
+  createRetentionPolicy({
+    id: 'intra-billing-operations-ttl',
+    scope: 'intra-billing-operational',
+    table: 'billing_operations',
+    column: 'created_at',
+    piiFields: ['result'],
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+    legalBasis:
+      'LGPD art. 15 e art. 16 (eliminação de registros operacionais temporários de faturamento após janela operacional)',
+  }),
+]);
+
+function resolveBillingOperationalRetentionOverrides(rawRetentionDays, policyByTable) {
+  const overrides = new Map();
+  if (rawRetentionDays === undefined) {
+    return overrides;
+  }
+  if (typeof rawRetentionDays === 'number') {
+    if (!Number.isFinite(rawRetentionDays) || rawRetentionDays <= 0) {
+      throw new RangeError(
+        'FAIL_CLOSED: retentionDays deve ser um número finito positivo em purgeExpiredBillingOperationalRecords.',
+      );
+    }
+    const ttlMs = Math.trunc(rawRetentionDays * DAY_MS);
+    for (const tableName of policyByTable.keys()) {
+      overrides.set(tableName, ttlMs);
+    }
+    return overrides;
+  }
+  if (isPlainObject(rawRetentionDays)) {
+    assertClosedKeys(
+      rawRetentionDays,
+      policyByTable.keys(),
+      'purgeExpiredBillingOperationalRecords.options.retentionDays',
+    );
+    for (const [rawTable, days] of Object.entries(rawRetentionDays)) {
+      if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) {
+        throw new RangeError(
+          `FAIL_CLOSED: retentionDays inválido para "${rawTable}" em purgeExpiredBillingOperationalRecords; esperado número finito positivo.`,
+        );
+      }
+      overrides.set(rawTable.normalize('NFC'), Math.trunc(days * DAY_MS));
+    }
+    return overrides;
+  }
+  throw new RangeError(
+    'FAIL_CLOSED: retentionDays deve ser um número finito positivo ou mapa por tabela em purgeExpiredBillingOperationalRecords.',
+  );
+}
+
+/**
+ * Expurga registros operacionais expirados de faturamento em SQLite
+ * (`billing_quota_alert_deliveries`, `billing_events` e `billing_operations`) com
+ * recibo canônico `UTF-8 -> NFC -> JCS`, preservando integralmente as tabelas
+ * fiscais/contratuais (`billing_invoices`, `tenant_billing` e `billing_usage_events`).
+ *
+ * Unidades de timestamp respeitadas conforme schema em `billing.mjs`:
+ * - `billing_quota_alert_deliveries.triggered_at`: segundos Unix (`INTEGER`).
+ * - `billing_events.processed_at`: milissegundos Unix (`INTEGER`).
+ * - `billing_operations.created_at`: milissegundos Unix (`INTEGER`).
+ *
+ * @param {import('node:sqlite').DatabaseSync} connection
+ * @param {IntraBillingOperationalPurgeOptions} [options]
+ * @returns {Readonly<IntraBillingOperationalPurgeReceipt>}
+ */
+export function purgeExpiredBillingOperationalRecords(connection, options = {}) {
+  if (!connection || typeof connection.prepare !== 'function') {
+    throw new TypeError(
+      'FAIL_CLOSED: Conexão SQLite válida é obrigatória para purgeExpiredBillingOperationalRecords.',
+    );
+  }
+  const safeOptions = options === undefined ? {} : options;
+  assertClosedKeys(
+    safeOptions,
+    ALLOWED_BILLING_PURGE_OPTIONS_KEYS,
+    'purgeExpiredBillingOperationalRecords.options',
+  );
+
+  const hasNowMs = Object.hasOwn(safeOptions, 'nowMs') && safeOptions.nowMs !== undefined;
+  const now = normalizeNowMs(hasNowMs ? safeOptions.nowMs : Date.now());
+  const policyByTable = new Map(
+    INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES.map((policy) => [policy.table, policy]),
+  );
+  const ttlOverrides = resolveBillingOperationalRetentionOverrides(
+    safeOptions.retentionDays,
+    policyByTable,
+  );
+
+  const defaultTtlMs = DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS * DAY_MS;
+  const deliveriesTtlMs =
+    ttlOverrides.get('billing_quota_alert_deliveries') ??
+    policyByTable.get('billing_quota_alert_deliveries')?.ttlMs ??
+    defaultTtlMs;
+  const eventsTtlMs =
+    ttlOverrides.get('billing_events') ??
+    policyByTable.get('billing_events')?.ttlMs ??
+    defaultTtlMs;
+  const operationsTtlMs =
+    ttlOverrides.get('billing_operations') ??
+    policyByTable.get('billing_operations')?.ttlMs ??
+    defaultTtlMs;
+
+  const deliveriesCutoffMs = Math.max(0, now - deliveriesTtlMs);
+  const deliveriesCutoffSec = Math.floor(deliveriesCutoffMs / 1000);
+  const eventsCutoffMs = Math.max(0, now - eventsTtlMs);
+  const operationsCutoffMs = Math.max(0, now - operationsTtlMs);
+  const effectiveCutoffMs = Math.max(
+    0,
+    now - Math.min(deliveriesTtlMs, eventsTtlMs, operationsTtlMs),
+  );
+  const effectiveCutoffDay = new Date(effectiveCutoffMs).toISOString().slice(0, 10);
+
+  const receipt = purgeExpiredRecords(connection, {
+    scope: 'intra-billing-operational',
+    policyStatus: 'enforced',
+    policyVersion: RETENTION_POLICY_VERSION,
+    nowMs: now,
+    cutoffMs: effectiveCutoffMs,
+    cutoffDay: effectiveCutoffDay,
+    targets: [
+      {
+        table: 'billing_quota_alert_deliveries',
+        strategy: 'delete',
+        whereSql: 'triggered_at < ?',
+        params: [deliveriesCutoffSec],
+        skipIfMissing: true,
+      },
+      {
+        table: 'billing_events',
+        strategy: 'delete',
+        whereSql: 'processed_at < ?',
+        params: [eventsCutoffMs],
+        skipIfMissing: true,
+      },
+      {
+        table: 'billing_operations',
+        strategy: 'delete',
+        whereSql: 'created_at < ?',
+        params: [operationsCutoffMs],
+        skipIfMissing: true,
+      },
+    ],
+  });
+
+  const deletedByTable = Object.freeze(
+    Object.fromEntries(receipt.tables.map((entry) => [entry.table, entry.deleted])),
+  );
+  return Object.freeze({
+    ...receipt,
+    deletedByTable,
+  });
 }

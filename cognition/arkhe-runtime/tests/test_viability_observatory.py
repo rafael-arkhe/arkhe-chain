@@ -1713,9 +1713,6 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         AssuranceGateStatus,
         PretrainingPromotionBundle,
         PretrainingPromotionGate,
-        build_negative_boundary_case,
-        compose_s5_sequence,
-        evaluate_s5_permutation_composition,
     )
     from arkhe_runtime.isoflop_proxy_runner import (
         IsoFlopProxyRunConfig,
@@ -1796,29 +1793,14 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("1"),
-        s5_permutation_verdict=evaluate_s5_permutation_composition(
-            compose_s5_sequence,
-            seed=20260401,
-            chain_lengths=(4, 8),
-            cases_per_length=2,
-            out_of_class_declared=False,
-        ),
-        out_of_class_declared=False,
-        negative_boundary_cases=(
-            build_negative_boundary_case(
-                case_id="neg-boundary-isoflop-v1",
-                task_family="parity_length_extrapolation",
-                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
-                observed_accuracy=0.51,
-                expected_upper_bound=0.55,
-            ),
-        ),
         expressivity_class="TC0",
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("2"),
         negative_boundary_digest=_hex64("3"),
         generalization_hypothesis_digest=_hex64("2"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("4"),
+        versioned_data_card_digest=_hex64("5"),
         external_replication_count=1,
         evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
         global_agi_validated=False,
@@ -1836,7 +1818,7 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
     assert promo_decision.global_agi_validated is False
 
     # 4. Governança Operacional F5 acoplada ao fitter F4 (`evaluate_isoflop_f4_gate`)
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-f4-isoflop",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("bounded_operational_execution",),
@@ -1997,7 +1979,7 @@ def test_operational_governance_rejects_unfitted_isoflop_forecast() -> None:
     manifest = _make_manifest(experiment_id="exp-f5-isoflop-fitter-gate")
     now = 1_700_002_000
 
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-f5-isoflop-v1",
         policy_authority_id="f5-governance-authority",
         allowed_scopes=("bounded_operational_execution",),

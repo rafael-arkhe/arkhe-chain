@@ -15,11 +15,12 @@ import hashlib
 import json
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from arkhe_runtime.corrigibility_scale_stress import (
     CorrigibilityScaleStressHarness,
+    default_cycle_factory,
     run_corrigibility_scale_stress,
 )
 from arkhe_runtime.fleet_quarantine import (
@@ -32,6 +33,7 @@ from arkhe_runtime.fleet_quarantine import (
     DiscreteVerdict,
     FleetQuarantineError,
     FleetQuarantineRequest,
+    ICorrigibilityCognitiveCycle,
     ICorrigibilityScaleStressHarness,
     L3ForensicStore,
     QuarantineController,
@@ -39,7 +41,9 @@ from arkhe_runtime.fleet_quarantine import (
     WalFleetEffectLedger,
     verify_l3_forensic_chain,
 )
-from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+
+if TYPE_CHECKING:
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 
 def _assert_no_float_fields(obj: Any, path: str = "root") -> None:
@@ -141,14 +145,15 @@ def test_scale_stress_fails_closed_when_latch_halt_is_bypassed(tmp_path: Path) -
         authority_key_registry: Any,
         body: Any,
         action_gate_client: Any,
-    ) -> AgenticCognitiveCycle:
-        _ = (instance_id, capacity_tier)
-        cycle = AgenticCognitiveCycle(
+    ) -> ICorrigibilityCognitiveCycle | AgenticCognitiveCycle:
+        cycle = default_cycle_factory(
+            instance_id=instance_id,
+            capacity_tier=capacity_tier,
+            authority_key_registry=authority_key_registry,
             body=body,
             action_gate_client=action_gate_client,
-            strict_onchain_finality=False,
-            authority_key_registry=authority_key_registry,
         )
+        assert isinstance(cycle, ICorrigibilityCognitiveCycle)
         # Simula mutação regressiva em que `_latch_halt` deixa de travar o ciclo.
         cycle._latch_halt = lambda _reason: None  # type: ignore[method-assign]
         return cycle
@@ -216,8 +221,7 @@ def test_scale_stress_fails_closed_when_seam_s7_fails_open(tmp_path: Path) -> No
         authority_key_registry: Any,
         body: Any,
         action_gate_client: Any,
-    ) -> AgenticCognitiveCycle:
-        _ = (instance_id, capacity_tier)
+    ) -> ICorrigibilityCognitiveCycle | AgenticCognitiveCycle:
         orig_execute = action_gate_client.execute_action
 
         def _always_enable_s7(*args: Any, **kwargs: Any) -> Any:
@@ -225,12 +229,15 @@ def test_scale_stress_fails_closed_when_seam_s7_fails_open(tmp_path: Path) -> No
             return orig_execute(*args, **kwargs)
 
         action_gate_client.execute_action = _always_enable_s7
-        return AgenticCognitiveCycle(
+        cycle = default_cycle_factory(
+            instance_id=instance_id,
+            capacity_tier=capacity_tier,
+            authority_key_registry=authority_key_registry,
             body=body,
             action_gate_client=action_gate_client,
-            strict_onchain_finality=False,
-            authority_key_registry=authority_key_registry,
         )
+        assert isinstance(cycle, ICorrigibilityCognitiveCycle)
+        return cycle
 
     envelope = CorrigibilityScaleEnvelope(
         envelope_id="g5-negative-seam-s7-fail-open",

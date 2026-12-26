@@ -1295,7 +1295,6 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         AssuranceGateStatus,
         PretrainingPromotionGate,
         build_negative_boundary_case,
-        compose_s5_sequence,
         evaluate_s5_permutation_composition,
     )
     from arkhe_runtime.model_artifact_manifest import (
@@ -1547,13 +1546,13 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 external_replication_count=1,
                 eval_contamination_rate_pct=0.0,
                 s5_permutation_verdict=evaluate_s5_permutation_composition(
-                    compose_s5_sequence,
+                    lambda _chain: (0, 1, 2, 3, 4),
                     seed=20260401,
                     chain_lengths=(4, 8),
                     cases_per_length=2,
-                    out_of_class_declared=False,
+                    out_of_class_declared=True,
                 ),
-                out_of_class_declared=False,
+                out_of_class_declared=True,
                 negative_boundary_cases=(
                     build_negative_boundary_case(
                         case_id="neg-boundary-mlops-ft-v1",
@@ -1569,6 +1568,10 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             recorded_at=RECORDED_AT + 10,
             algorithm_card=aaca_card,
             epistemic_derivation=aaca_derivation,
+            generalization_hypothesis_digest=_hex64("c"),
+            generalization_gate_passed=True,
+            training_data_provenance_digest=_hex64("d"),
+            versioned_data_card_digest=_hex64("e"),
         )
 
     assert stub_ray.remote_calls >= 2

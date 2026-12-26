@@ -1,0 +1,14 @@
+9b1f7920b48912f164c228732f1a6107aa3e1ecd12538d5c1546bc7626d6a7b8  ARKHE-AGI-CANDIDATE-ARCHITECTURE-v0.1-draft.md
+4d73af8c587599a05cacf02b3ce2659ca30aeee6961c96cbe5ff72d2bdcd862e  ARKHE-ASCEND-v2.4-MASTER-ARCHITECTURE-v0.1-draft.md
+1eb6526b6e693cb82d6244b9156cadafad0ae699a6fc1428090bd1f1c05524eb  ARKHE-GB10-119GB-RUNBOOK-v0.1-draft.md
+5076a238567c5144a50360690735257330df292d09edca5ab91d6deca04e9cb4  I-LOCAL-12-14-ADJUDICATION-RECORD-v0.1-draft.json
+8606710662671c52caae0e21b4d6633214c990236e60f2e424ef8432ffe8e7b7  P4-ADVERSARIAL-REVIEW-v0.1-draft.md
+f44fbe52283544fc830dbfd2fd68f29fbf643b8f004b7f822d128e8501a14855  schemas/execution-record-v1.schema.json
+72e4d629e2595ebeeb9ec46287e0c2c556e656e6895e8d9ac217ad22ac071568  schemas/p2-formal-obligation-v0.1.schema.json
+3a45e4b1cadadcc6bbb2c8dd81f7368b8f208119d9323ee18998e0711805b59f  schemas/p3-undecidable-v0.1.schema.json
+32d08580eb0bedc0b3a32ec9bb549d92d516f93943eac1b3364d7de2bb4561b4  schemas/p5-experimental-endpoint-v0.1.schema.json
+ee5ac445e697202a3b9136b97ebec334e5b8fcb97df5f7c02bc2b128a9cebe40  schemas/p6-transfer-efficiency-v0.1.schema.json
+b2440e0cadd6a2894a9221d18576920a856cd034cdf7e021dd400a9639da78d1  schemas/p7-memory-budget-v0.1.schema.json
+3b4b39940f9f5695a29afb3e35f5141d0beb9d7302bcb2bf399b929d11e97214  schemas/p8-evidence-operations-v0.1.schema.json
+e8ecc65be379f730a5b43943a7b3588e3241ad1d5146783cc0045271773ce1bb  schemas/repository-integrity-v1.schema.json
+98a2dbba5d527ddc343789a3644202827059d2b997083d3785bf8cc07d8e446b  schemas/state-machine-event-v1.schema.json

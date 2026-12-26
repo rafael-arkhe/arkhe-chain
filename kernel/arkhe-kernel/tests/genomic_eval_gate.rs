@@ -139,20 +139,24 @@ fn build_routed_fixture(
         intent_type: WorkIntentType::DraftDocument,
         target,
         parameters_digest: params,
-        context: vec![
-            ContextEntry {
-                kind: ContextKind::SourceReport,
-                hash: source,
-            },
-            ContextEntry {
-                kind: ContextKind::AnalysisRecord,
-                hash: worker_hash,
-            },
-            ContextEntry {
-                kind: ContextKind::ReviewDecision,
-                hash: decision.digest(),
-            },
-        ],
+        context: [
+            vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: source,
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker_hash,
+                },
+                ContextEntry {
+                    kind: ContextKind::ReviewDecision,
+                    hash: decision.digest(),
+                },
+            ],
+            agi_test_gate::nominal_constitutional_signals(),
+        ]
+        .concat(),
         context_refs: vec![],
         request_identity: RequestIdentity::new(b"req-genomic-eval-gate"),
         claimed_created_at: 100,

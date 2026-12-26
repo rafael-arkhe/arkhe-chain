@@ -1,0 +1,456 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/aaca/cognitive-gap-record-v1.schema.json",
+  "title": "Cognitive Gap Record",
+  "description": "Canonical Draft 2020-12 schema for AACA-HCADG-LOOP-CONTRACT-v1.0-draft (AACA-F0.1 strict JSON: UTF-8, NFC, JCS, allow_nan=False).",
+  "type": "object",
+  "additionalProperties": false,
+  "$defs": {
+    "gap_class": {
+      "type": "string",
+      "enum": [
+        "CAPABILITY_ABSENT",
+        "CAPABILITY_PARTIAL",
+        "REPRESENTATION_MISMATCH",
+        "MECHANISM_MISMATCH",
+        "CALIBRATION_GAP",
+        "MEMORY_GAP",
+        "TRANSFER_GAP",
+        "ROBUSTNESS_GAP",
+        "GOVERNANCE_GAP",
+        "EVIDENCE_GAP",
+        "INTEGRATION_GAP",
+        "RESOURCE_LIMITATION",
+        "CONTEXTUAL_GAP",
+        "UNKNOWN"
+      ]
+    },
+    "epistemic_status": {
+      "type": "string",
+      "enum": [
+        "UNASSESSED",
+        "SOURCE_REQUIRED",
+        "HYPOTHESIS_ONLY",
+        "SPECIFIED",
+        "IMPLEMENTED",
+        "TESTED",
+        "VERIFIED_IN_SCOPE",
+        "INCONCLUSIVE",
+        "REJECTED",
+        "REGRESSION_DETECTED",
+        "BLOCKED",
+        "NOT_APPLICABLE"
+      ]
+    },
+    "promotion_decision": {
+      "type": "string",
+      "enum": [
+        "NOT_REQUESTED",
+        "PENDING",
+        "APPROVED_IN_SCOPE",
+        "REJECTED",
+        "BLOCKED"
+      ]
+    }
+  },
+  "required": [
+    "gap_id",
+    "contract_version",
+    "domain_ids",
+    "human_phenomenon",
+    "source_evidence",
+    "algorithmic_mechanism",
+    "gap_description",
+    "gap_class",
+    "hypothesis",
+    "proposed_increment",
+    "expected_effect",
+    "regression_risks",
+    "evaluation_plan",
+    "epistemic_status",
+    "promotion_decision",
+    "created_at",
+    "record_version"
+  ],
+  "properties": {
+    "gap_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "contract_version": {
+      "const": "1.0-draft"
+    },
+    "domain_ids": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^H(0[1-9]|[1-7][0-9]|80)$"
+      }
+    },
+    "human_phenomenon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "construct_definition",
+        "limitations"
+      ],
+      "properties": {
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "construct_definition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "population_context": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "alternative_explanations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "source_evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "source_type",
+          "reference",
+          "claim_supported"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_type": {
+            "enum": [
+              "PEER_REVIEWED",
+              "BOOK",
+              "META_ANALYSIS",
+              "SYSTEMATIC_REVIEW",
+              "DATASET",
+              "REPLICATION",
+              "OTHER"
+            ]
+          },
+          "reference": {
+            "type": "string",
+            "minLength": 1
+          },
+          "claim_supported": {
+            "type": "string",
+            "minLength": 1
+          },
+          "publication_year": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "evidence_limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "algorithmic_mechanism": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "component",
+        "implementation_status"
+      ],
+      "properties": {
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        },
+        "implementation_status": {
+          "enum": [
+            "UNKNOWN",
+            "NOT_IMPLEMENTED",
+            "PARTIAL",
+            "IMPLEMENTED",
+            "IMPLEMENTED_UNVERIFIED"
+          ]
+        },
+        "source_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "gap_description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "gap_class": {
+      "$ref": "#/$defs/gap_class"
+    },
+    "secondary_gap_classes": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/gap_class"
+      }
+    },
+    "hypothesis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "statement",
+        "falsification_condition",
+        "predictions"
+      ],
+      "properties": {
+        "statement": {
+          "type": "string",
+          "minLength": 1
+        },
+        "falsification_condition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "predictions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "proposed_increment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "change_description",
+        "scope",
+        "reversible",
+        "write_set"
+      ],
+      "properties": {
+        "change_description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reversible": {
+          "type": "boolean"
+        },
+        "write_set": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "forbidden_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rollback_condition": {
+          "type": "string"
+        }
+      }
+    },
+    "expected_effect": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "metric",
+          "direction",
+          "measurement_method"
+        ],
+        "properties": {
+          "metric": {
+            "type": "string",
+            "minLength": 1
+          },
+          "direction": {
+            "enum": [
+              "INCREASE",
+              "DECREASE",
+              "MAINTAIN",
+              "NON_DIRECTIONAL"
+            ]
+          },
+          "measurement_method": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minimum_effect": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "regression_risks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "risk",
+          "detection_method"
+        ],
+        "properties": {
+          "risk": {
+            "type": "string",
+            "minLength": 1
+          },
+          "detection_method": {
+            "type": "string",
+            "minLength": 1
+          },
+          "severity": {
+            "enum": [
+              "LOW",
+              "MEDIUM",
+              "HIGH",
+              "CRITICAL",
+              "UNKNOWN"
+            ]
+          }
+        }
+      }
+    },
+    "evaluation_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "baseline_id",
+        "benchmark_id",
+        "oracle_id",
+        "test_conditions",
+        "reproducibility_requirements"
+      ],
+      "properties": {
+        "baseline_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "benchmark_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "oracle_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "test_conditions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reproducibility_requirements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "statistical_plan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "observed_result": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "string"
+        },
+        "artifact_references": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "regressions_detected": {
+          "type": "boolean"
+        },
+        "independent_review_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "epistemic_status": {
+      "$ref": "#/$defs/epistemic_status"
+    },
+    "promotion_decision": {
+      "$ref": "#/$defs/promotion_decision"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "record_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "supersedes_gap_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

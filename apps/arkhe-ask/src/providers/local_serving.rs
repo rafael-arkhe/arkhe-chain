@@ -27,6 +27,7 @@ const GROUNDED_SYSTEM_PROMPT: &str = "Answer ONLY with a JSON object \
     Every claim must cite one of the provided chunk ids. Use only facts present in the context.";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerJson {
     answer: String,
     claims: Vec<ClaimData>,
@@ -44,6 +45,7 @@ fn format_grounded_user_prompt(query: &str, chunks: &[StoredChunk]) -> String {
 fn grounded_answer_json_schema() -> serde_json::Value {
     json!({
         "type": "object",
+        "additionalProperties": false,
         "required": ["answer", "claims"],
         "properties": {
             "answer": { "type": "string" },
@@ -51,6 +53,7 @@ fn grounded_answer_json_schema() -> serde_json::Value {
                 "type": "array",
                 "items": {
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["text", "evidence_id"],
                     "properties": {
                         "text": { "type": "string" },
@@ -83,7 +86,7 @@ fn strip_optional_json_fence(raw: &str) -> &str {
 fn parse_grounded_answer(raw: &str) -> Result<GeneratedAnswer, String> {
     let json_slice = strip_optional_json_fence(raw);
     let parsed: AnswerJson =
-        serde_json::from_str(json_slice).map_err(|e| format!("answer json: {e}"))?;
+        arkhe_rag::from_strict_json_str(json_slice).map_err(|e| format!("answer json: {e}"))?;
     if parsed.claims.is_empty() {
         return Err("modelo retornou resposta sem claims; recusando saída não verificável".into());
     }
@@ -98,6 +101,13 @@ fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilde
         req = req.header(name, value);
     }
     req
+}
+
+fn current_w3c_extra_headers() -> Vec<(String, String)> {
+    arkhe_telemetry::current_w3c_headers()
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
 }
 
 fn build_streaming_http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
@@ -181,12 +191,14 @@ impl OllamaLlmProvider {
 impl LlmProvider for OllamaLlmProvider {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String> {
         let user = format_grounded_user_prompt(query, chunks);
+        let extra_headers = current_w3c_extra_headers();
         let completion = self
             .client
-            .chat(
+            .chat_with_headers(
                 GROUNDED_SYSTEM_PROMPT,
                 &user,
                 Some(grounded_answer_json_schema()),
+                &extra_headers,
             )
             .await
             .map_err(|e| format!("ollama: {e}"))?;
@@ -378,13 +390,15 @@ impl<T: HttpTransport> VllmOpenAiCompatibleProvider<T> {
 impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String> {
         let user = format_grounded_user_prompt(query, chunks);
+        let extra_headers = current_w3c_extra_headers();
         let content = self
             .adapter
-            .chat_completion(
+            .chat_completion_with_headers(
                 Some(GROUNDED_SYSTEM_PROMPT),
                 &user,
                 None,
                 Some(json!({ "type": "json_object" })),
+                &extra_headers,
             )
             .await
             .map_err(|e| format!("vllm: {e}"))?;

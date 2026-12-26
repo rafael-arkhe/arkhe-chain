@@ -7,6 +7,7 @@ on:
       - 'ops/enterprise/**'
       - 'ops/otel/**'
       - 'ops/prometheus/**'
+      - 'ops/gpu/docker-compose.gpu.yml'
       - 'ops/jobplan/docker-compose.yml'
       - 'ops/mlops/docker-compose.yml'
       - 'ops/solana-swap-firewall/docker-compose.yml'
@@ -22,6 +23,7 @@ on:
       - 'tests/test_sensitive_port_exposure.py'
       - 'apps/arkhe-ask/migrations/**'
       - 'apps/arkhe-custody/migrations/**'
+      - 'evidence/aaca-evidence-api/migrations/**'
       - 'evidence/arkhe-wormgraph/**'
       - 'firmware/arkhe-safety-mcu/**'
       - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
@@ -99,6 +101,7 @@ jobs:
           set -euo pipefail
           for compose_file in \
             docker-compose.yml \
+            ops/gpu/docker-compose.gpu.yml \
             ops/jobplan/docker-compose.yml \
             deploy/federation/docker-compose.yml \
             ops/solana-swap-firewall/docker-compose.yml \

@@ -23,8 +23,13 @@ import {
   ReceiptText,
   Users,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
-import { api, buildLoginRedirectHref } from '@/lib/client';
+import {
+  AppLauncher,
+  resolveSurfaceUrls,
+  useLogoutAction,
+  type SurfaceUrlOverrides,
+} from '@arkhe/ui';
+import { api, buildLoginRedirectHref, resolveShellStatusBannerState } from '@/lib/client';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
@@ -84,8 +89,15 @@ export function Shell({ children }: { children: React.ReactNode }) {
     searchParams = useSearchParams(),
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
-    [isMobileViewport, setIsMobileViewport] = useState(false),
-    [logoutError, setLogoutError] = useState('');
+    [isMobileViewport, setIsMobileViewport] = useState(false);
+  const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
+    onLogout: async () => {
+      await api('logout', {});
+      queryClient.clear();
+      setMenuOpen(false);
+      router.push('/login');
+    },
+  });
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
   const [search, setSearch] = useState(() =>
@@ -178,6 +190,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   const configuredSurfaceUrls = getConfiguredSurfaceUrls();
   const hasConfiguredSurfaces = Object.keys(configuredSurfaceUrls).length > 0;
+  const bannerState = resolveShellStatusBannerState({
+    data: dashboard.data,
+    isError: dashboard.isError,
+  });
 
   return (
     <>
@@ -264,38 +280,30 @@ export function Shell({ children }: { children: React.ReactNode }) {
           type="button"
           className="icon-button"
           aria-label="Sair da conta"
-          onClick={async () => {
-            try {
-              await api('logout', {});
-              queryClient.clear();
-              setMenuOpen(false);
-              router.push('/login');
-            } catch {
-              setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-            }
-          }}
+          disabled={logoutBusy}
+          aria-busy={logoutBusy || undefined}
+          onClick={() => void handleLogout()}
         >
           <LogOut size={18} />
         </button>
       </header>
       <div className="status-banner">
-        <LiveStatus
-          message={
-            dashboard.data
-              ? `Integridade da trilha local: ${dashboard.data.auditIntegrity ? 'Aprovado' : 'Reprovado'} · ${dashboard.data.counts.events} eventos registrados`
-              : 'Integridade da trilha local: Consultando…'
-          }
-        >
-          <Badge
-            verdict={
-              dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'
-            }
-          />{' '}
+        <LiveStatus message={bannerState.liveMessage}>
+          <Badge verdict={bannerState.verdict} />{' '}
           <span>
-            <strong>Integridade da trilha local</strong> ·{' '}
-            {dashboard.data ? `${dashboard.data.counts.events} eventos registrados` : 'Consultando…'}
+            <strong>Integridade da trilha local</strong> · {bannerState.summaryText}
           </span>
         </LiveStatus>
+        {bannerState.kind === 'error' ? (
+          <button
+            type="button"
+            className="billing-retry-btn"
+            disabled={dashboard.isFetching}
+            onClick={() => void dashboard.refetch()}
+          >
+            Tentar novamente
+          </button>
+        ) : null}
         <span className="banner-secondary">
           Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
           atestação de tenant

@@ -1,11 +1,12 @@
 'use client';
-import { createContext, useContext, useState } from 'react';
+import { createContext, useContext } from 'react';
 import { usePathname } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { LogOut, ShieldCheck } from 'lucide-react';
 import {
   AppLauncher,
   resolveSurfaceUrls,
+  useLogoutAction,
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
@@ -149,10 +150,17 @@ export function useVocabulary() {
 export function EnterpriseProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
   const path = usePathname();
-  const [logoutError, setLogoutError] = useState('');
   const urls = resolveSurfaceUrls();
   const coreUrl = urls.core || 'http://127.0.0.1:3003';
   const enterpriseUrl = urls.enterprise || 'http://127.0.0.1:3004';
+  const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
+    onLogout: async () => {
+      await api('logout', {});
+      clearOnboardingDraft();
+      queryClient.clear();
+      window.location.href = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
+    },
+  });
 
   const userQuery = useQuery({
     queryKey: ['me'],
@@ -228,8 +236,13 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
       <div className="enterprise-error" role="alert">
         <h1>Não foi possível abrir o portal</h1>
         <p>{enterpriseQuery.error.message}</p>
-        <button className="ent-button secondary" onClick={() => enterpriseQuery.refetch()}>
-          Tentar novamente
+        <button
+          type="button"
+          className="ent-button secondary"
+          disabled={enterpriseQuery.isFetching}
+          onClick={() => void enterpriseQuery.refetch()}
+        >
+          {enterpriseQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
         </button>
       </div>
     );
@@ -290,16 +303,9 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
         type="button"
         className="icon-button"
         aria-label="Sair da conta"
-        onClick={async () => {
-          try {
-            await api('logout', {});
-            clearOnboardingDraft();
-            queryClient.clear();
-            window.location.href = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
-          } catch {
-            setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-          }
-        }}
+        disabled={logoutBusy}
+        aria-busy={logoutBusy || undefined}
+        onClick={() => void handleLogout()}
       >
         <LogOut size={18} />
       </button>

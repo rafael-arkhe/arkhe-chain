@@ -10,7 +10,7 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/podman-containment.v1.schema.json
 - schemas/release-evidence/acal-epistemic-qualification.v1.schema.json
 - schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json
-- schemas/release-evidence/political-economy-regime.v1.schema.json
+- schemas/release-evidence/political-economy-regime-observation.v1.schema.json
 - schemas/release-evidence/political-economy-pol-g3.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
@@ -69,13 +69,7 @@ from release_governance_contract import (  # noqa: E402
     EVIDENCE_POL_G1_THRESHOLD_INVALID,
     EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
     EVIDENCE_POL_G1_WINDOW_INVALID,
-    EVIDENCE_POL_G2_DIMENSION_FAILED,
-    EVIDENCE_POL_G2_DIMENSION_INVALID,
-    EVIDENCE_POL_G2_DIMENSION_MISSING,
-    EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
-    EVIDENCE_POL_G2_POLICY_GATE_MISMATCH,
     EVIDENCE_POL_G2_REGIME_INVALID,
-    EVIDENCE_POL_G2_TAU_INVALID,
     EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
     EVIDENCE_POL_G3_ATROPHY_FAILED,
     EVIDENCE_POL_G3_ATROPHY_INVALID,
@@ -99,6 +93,7 @@ from release_governance_contract import (  # noqa: E402
     GATE_ID_M1,
     GATE_ID_M4,
     GATE_ID_POL_G1,
+    GATE_ID_POL_G2,
     GATE_ID_POL_G3,
     GATE_POL_G2,
     GATE_POL_G3,
@@ -112,14 +107,6 @@ from release_governance_contract import (  # noqa: E402
     POL_G1_SECTOR_CODE_PATTERN,
     POL_G1_SEGMENT_ALLOWED_KEYS,
     POL_G1_THRESHOLD_KEYS,
-    POL_G2_ALLOWED_DIMENSION_STATUSES,
-    POL_G2_ALLOWED_REGIMES,
-    POL_G2_ALLOWED_TAU_CLASSIFICATIONS,
-    POL_G2_BUNDLE_ALLOWED_KEYS,
-    POL_G2_DIMENSION_ALLOWED_KEYS,
-    POL_G2_INSTRUMENT_ALLOWED_KEYS,
-    POL_G2_POLICY_GATE,
-    POL_G2_REQUIRED_DIMENSIONS,
     POL_G3_ALLOWED_REASON_CODES,
     POL_G3_ALLOWED_VERDICTS,
     POL_G3_ATROPHY_ALLOWED_KEYS,
@@ -146,6 +133,11 @@ from release_governance_contract import (  # noqa: E402
     TrustedBaseManifest,
     TrustedKeyRef,
 )
+from verify_federation_contract import (  # noqa: E402
+    loads_strict_json,
+    loads_strict_json_object,
+    sha256_nfc_jcs_json,
+)
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
@@ -157,7 +149,7 @@ SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
 SCHEMA_WINDOWS = "arkhe-evidence-windows-release/v1"
 SCHEMA_PODMAN = "arkhe-evidence-podman-containment/v1"
 SCHEMA_ACAL = "arkhe-evidence-acal-epistemic-qualification/v1"
-SCHEMA_POLITICAL_ECONOMY_REGIME = "arkhe-evidence-political-economy-regime-observation/v1"
+SCHEMA_POLITICAL_ECONOMY_REGIME = SCHEMA_POL_G2
 
 PINNED_PODMAN_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
 ACAL_BENCH_SCHEMA_VERSION = "acal-bench/v1"
@@ -184,7 +176,6 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_POL_G1: POL_G1_GATE_CODE,
     SCHEMA_POL_G2: GATE_POL_G2,
     SCHEMA_POL_G3: GATE_POL_G3,
-    SCHEMA_POLITICAL_ECONOMY_REGIME: GATE_POL_G2,
 }
 
 TIER_TECHNICAL_PREVIEW = "technical_preview"
@@ -423,6 +414,7 @@ POL_G2_OBS_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
         "observation_digest",
         "observed_at_utc",
         "executed_at_utc",
+        "trusted_base_manifest",
         "signature",
     }
 )
@@ -1443,7 +1435,7 @@ def _verify_cosign_bundle_offline(
         )
         return
     try:
-        raw = json.loads(cosign_bundle_path.read_text(encoding="utf-8"))
+        raw = loads_strict_json(cosign_bundle_path.read_text(encoding="utf-8"))
     except Exception as exc:
         _add_error(
             errors,
@@ -1477,7 +1469,10 @@ def _verify_cosign_bundle_offline(
     envelope = raw.get("dsseEnvelope")
     if isinstance(envelope, dict) and isinstance(envelope.get("payload"), str):
         try:
-            statement = json.loads(base64.b64decode(envelope["payload"]).decode("utf-8"))
+            statement = loads_strict_json_object(
+                base64.b64decode(envelope["payload"]).decode("utf-8"),
+                context="DSSE payload",
+            )
         except Exception as exc:
             _add_error(
                 errors,
@@ -3389,47 +3384,9 @@ def _is_aaca_placeholder(value: str) -> bool:
     return normalized.startswith(("todo:", "tbd:", "placeholder:"))
 
 
-def _jcs_encode_offline(value: Any) -> str:
-    """Serialize JSON value under UTF-8 -> NFC -> RFC 8785 JCS using Python stdlib only."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite float forbidden in JCS: {value!r}")
-        if value == 0.0:
-            return "0"
-        if value.is_integer() and abs(value) < 1e21:
-            return str(int(value))
-        return repr(value)
-    if isinstance(value, str):
-        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
-    if isinstance(value, list):
-        return "[" + ",".join(_jcs_encode_offline(item) for item in value) + "]"
-    if isinstance(value, dict):
-        normalized: dict[str, Any] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(f"JCS object key must be str, got {type(k).__name__}")
-            nk = unicodedata.normalize("NFC", k)
-            if nk in normalized:
-                raise ValueError(f"Duplicate JCS object key after NFC normalization: {nk!r}")
-            normalized[nk] = v
-        sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
-        members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_offline(normalized[k])}"
-            for k in sorted_keys
-        ]
-        return "{" + ",".join(members) + "}"
-    raise TypeError(f"Unsupported type for offline JCS serialization: {type(value).__name__}")
-
-
 def _sha256_jcs_canonical_offline(payload: Any) -> str:
     """Compute SHA-256 hex digest over UTF-8 -> NFC -> RFC 8785 JCS (stdlib-only)."""
-    return hashlib.sha256(_jcs_encode_offline(payload).encode("utf-8")).hexdigest()
+    return sha256_nfc_jcs_json(payload)
 
 
 def _is_pol_g2_placeholder(value: str) -> bool:
@@ -3781,6 +3738,8 @@ def _validate_political_economy_regime_bundle(
                 "observation_digest",
                 f"observation_digest mismatch (expected {expected_digest}, got {obs_digest})",
             )
+
+    validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_POL_G2, errors=errors)
 
 
 def _validate_aaca_bundle(
@@ -4449,259 +4408,6 @@ def _is_finite_json_number(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
-def _validate_pol_g2_bundle(
-    bundle: dict[str, Any],
-    errors: list[dict[str, Any]],
-) -> None:
-    """Valida em modo fail-closed o bundle offline do portão POL-G2 (regime de economia política)."""
-    extra_root_keys = sorted(set(bundle.keys()) - POL_G2_BUNDLE_ALLOWED_KEYS)
-    if extra_root_keys:
-        _add_error(
-            errors,
-            EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
-            "$",
-            f"Propriedades inesperadas no bundle POL-G2: {extra_root_keys!r}",
-        )
-
-    if bundle.get("gate") != GATE_POL_G2:
-        _add_error(
-            errors,
-            "EVIDENCE_GATE_MISMATCH",
-            "gate",
-            f"Esperado gate={GATE_POL_G2!r}",
-        )
-    if bundle.get("policy_gate") != POL_G2_POLICY_GATE:
-        _add_error(
-            errors,
-            EVIDENCE_POL_G2_POLICY_GATE_MISMATCH,
-            "policy_gate",
-            f"Esperado policy_gate={POL_G2_POLICY_GATE!r} (recebido {bundle.get('policy_gate')!r})",
-        )
-    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
-        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag é obrigatório")
-    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
-        _add_error(
-            errors,
-            "EVIDENCE_COMMIT_SHA_INVALID",
-            "commit_sha",
-            "commit_sha deve ser SHA-1 hexadecimal minúsculo de 40 caracteres",
-        )
-    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
-        _add_error(
-            errors,
-            "EVIDENCE_CI_RUN_ID_INVALID",
-            "ci_run_id",
-            "ci_run_id deve ser string numérica",
-        )
-    if bundle.get("synthetic") is not False:
-        _add_error(
-            errors,
-            "EVIDENCE_SYNTHETIC_FORBIDDEN",
-            "synthetic",
-            "synthetic deve ser false para evidência offline POL-G2",
-        )
-    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
-        _add_error(
-            errors,
-            "EVIDENCE_TIMESTAMP_INVALID",
-            "executed_at_utc",
-            "Timestamp UTC ISO-8601 inválido",
-        )
-
-    tau_cls = bundle.get("tau_classification")
-    if not isinstance(tau_cls, str) or tau_cls not in POL_G2_ALLOWED_TAU_CLASSIFICATIONS:
-        _add_error(
-            errors,
-            EVIDENCE_POL_G2_TAU_INVALID,
-            "tau_classification",
-            f"tau_classification deve estar em {sorted(POL_G2_ALLOWED_TAU_CLASSIFICATIONS)} (recebido {tau_cls!r})",
-        )
-
-    regime = bundle.get("regime_classification")
-    if not isinstance(regime, str) or regime not in POL_G2_ALLOWED_REGIMES:
-        _add_error(
-            errors,
-            EVIDENCE_POL_G2_REGIME_INVALID,
-            "regime_classification",
-            f"regime_classification deve estar em {sorted(POL_G2_ALLOWED_REGIMES)} (recebido {regime!r})",
-        )
-
-    report_sha = bundle.get("report_sha256")
-    if report_sha == ZERO_SHA256:
-        _add_error(
-            errors,
-            EVIDENCE_ZERO_SHA256_FORBIDDEN,
-            "report_sha256",
-            "report_sha256 não pode ser SHA-256 zerado",
-        )
-    elif not isinstance(report_sha, str) or not HEX64_RE.match(report_sha):
-        _add_error(
-            errors,
-            "EVIDENCE_SHA256_INVALID",
-            "report_sha256",
-            "report_sha256 deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
-        )
-
-    instrument = bundle.get("measurement_instrument")
-    if not isinstance(instrument, dict):
-        _add_error(
-            errors,
-            EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
-            "measurement_instrument",
-            "Declaração explícita de measurement_instrument é obrigatória para POL-G2",
-        )
-    else:
-        extra_inst_keys = sorted(set(instrument.keys()) - POL_G2_INSTRUMENT_ALLOWED_KEYS)
-        if extra_inst_keys:
-            _add_error(
-                errors,
-                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
-                "measurement_instrument",
-                f"Propriedades inesperadas em measurement_instrument: {extra_inst_keys!r}",
-            )
-        for text_field in (
-            "instrument_id",
-            "methodology",
-            "data_source",
-            "calibration_period",
-            "independent_evaluator",
-        ):
-            val = instrument.get(text_field)
-            if not isinstance(val, str) or len(val.strip()) < 3 or _is_aaca_placeholder(val):
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
-                    f"measurement_instrument.{text_field}",
-                    f"measurement_instrument.{text_field} deve ser string não vazia e sem placeholder (>= 3 caracteres)",
-                )
-        evaluator = instrument.get("independent_evaluator")
-        if isinstance(evaluator, str) and evaluator.strip():
-            tok = _contains_forbidden_token(evaluator.strip())
-            if tok is not None:
-                _add_error(
-                    errors,
-                    "EVIDENCE_INDEPENDENCE_VIOLATION",
-                    "measurement_instrument.independent_evaluator",
-                    f"Token proibido {tok!r} em measurement_instrument.independent_evaluator",
-                )
-        spec_sha = instrument.get("instrument_spec_sha256")
-        if spec_sha == ZERO_SHA256:
-            _add_error(
-                errors,
-                EVIDENCE_ZERO_SHA256_FORBIDDEN,
-                "measurement_instrument.instrument_spec_sha256",
-                "measurement_instrument.instrument_spec_sha256 não pode ser SHA-256 zerado",
-            )
-        elif not isinstance(spec_sha, str) or not HEX64_RE.match(spec_sha):
-            _add_error(
-                errors,
-                EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
-                "measurement_instrument.instrument_spec_sha256",
-                "measurement_instrument.instrument_spec_sha256 deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
-            )
-
-    dimensions = bundle.get("economic_dimensions")
-    if not isinstance(dimensions, dict):
-        _add_error(
-            errors,
-            EVIDENCE_POL_G2_DIMENSION_MISSING,
-            "economic_dimensions",
-            "economic_dimensions é obrigatório com todas as dimensões econômicas POL-G2",
-        )
-    else:
-        extra_dim_keys = sorted(set(dimensions.keys()) - set(POL_G2_REQUIRED_DIMENSIONS))
-        if extra_dim_keys:
-            _add_error(
-                errors,
-                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
-                "economic_dimensions",
-                f"Dimensões inesperadas em economic_dimensions: {extra_dim_keys!r}",
-            )
-        for dim_name in POL_G2_REQUIRED_DIMENSIONS:
-            dim_prefix = f"economic_dimensions.{dim_name}"
-            dim_obj = dimensions.get(dim_name)
-            if not isinstance(dim_obj, dict):
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_MISSING,
-                    dim_prefix,
-                    f"Dimensão econômica obrigatória ausente ou inválida: {dim_name}",
-                )
-                continue
-            extra_fields = sorted(set(dim_obj.keys()) - POL_G2_DIMENSION_ALLOWED_KEYS)
-            if extra_fields:
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
-                    dim_prefix,
-                    f"Propriedades inesperadas em {dim_prefix}: {extra_fields!r}",
-                )
-            metric_name = dim_obj.get("metric_name")
-            if (
-                not isinstance(metric_name, str)
-                or len(metric_name.strip()) < 3
-                or _is_aaca_placeholder(metric_name)
-            ):
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_INVALID,
-                    f"{dim_prefix}.metric_name",
-                    f"{dim_prefix}.metric_name deve ser string não vazia e sem placeholder (>= 3 caracteres)",
-                )
-            unit = dim_obj.get("unit")
-            if not isinstance(unit, str) or len(unit.strip()) < 1 or _is_aaca_placeholder(unit):
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_INVALID,
-                    f"{dim_prefix}.unit",
-                    f"{dim_prefix}.unit deve ser string não vazia e sem placeholder",
-                )
-            if not _is_finite_json_number(dim_obj.get("value")):
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_INVALID,
-                    f"{dim_prefix}.value",
-                    f"{dim_prefix}.value deve ser número finito (booleanos são rejeitados)",
-                )
-            if not _is_finite_json_number(dim_obj.get("threshold")):
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_INVALID,
-                    f"{dim_prefix}.threshold",
-                    f"{dim_prefix}.threshold deve ser número finito (booleanos são rejeitados)",
-                )
-            status = dim_obj.get("status")
-            if not isinstance(status, str) or status not in POL_G2_ALLOWED_DIMENSION_STATUSES:
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_INVALID,
-                    f"{dim_prefix}.status",
-                    f"{dim_prefix}.status deve estar em {sorted(POL_G2_ALLOWED_DIMENSION_STATUSES)} (recebido {status!r})",
-                )
-            elif status == "FAIL":
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_FAILED,
-                    f"{dim_prefix}.status",
-                    f"Dimensão econômica {dim_name} falhou no portão POL-G2 (status='FAIL')",
-                )
-            ev_sha = dim_obj.get("evidence_sha256")
-            if ev_sha == ZERO_SHA256:
-                _add_error(
-                    errors,
-                    EVIDENCE_ZERO_SHA256_FORBIDDEN,
-                    f"{dim_prefix}.evidence_sha256",
-                    f"{dim_prefix}.evidence_sha256 não pode ser SHA-256 zerado",
-                )
-            elif not isinstance(ev_sha, str) or not HEX64_RE.match(ev_sha):
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G2_DIMENSION_INVALID,
-                    f"{dim_prefix}.evidence_sha256",
-                    f"{dim_prefix}.evidence_sha256 deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
-                )
-
-
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -5139,11 +4845,9 @@ def verify_evidence_bundle(
     elif schema == SCHEMA_POL_G1:
         validate_pol_g1_bundle(bundle, errors)
     elif schema == SCHEMA_POL_G2:
-        _validate_pol_g2_bundle(bundle, errors)
+        _validate_political_economy_regime_bundle(bundle, errors)
     elif schema == SCHEMA_POL_G3:
         _validate_pol_g3_bundle(bundle, errors)
-    elif schema == SCHEMA_POLITICAL_ECONOMY_REGIME:
-        _validate_political_economy_regime_bundle(bundle, errors)
 
     already_validated_replication = schema == SCHEMA_ACAL or (
         schema in (SCHEMA_M1, SCHEMA_M4)
@@ -5251,7 +4955,7 @@ def verify_evidence_file(
 ) -> dict[str, Any]:
     """Read and verify a signed evidence bundle JSON file offline."""
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        parsed = loads_strict_json(path.read_text(encoding="utf-8"))
     except Exception as exc:
         return {
             "ok": False,
@@ -5856,17 +5560,25 @@ def main(argv: list[str] | None = None) -> int:
 
     trusted_pubkeys: dict[str, str | bytes] | None = None
     if args.trusted_pubkeys:
-        loaded_keys = json.loads(args.trusted_pubkeys.read_text(encoding="utf-8"))
-        if not isinstance(loaded_keys, dict):
-            parser.error("--trusted-pubkeys must point to a JSON object")
+        try:
+            loaded_keys = loads_strict_json_object(
+                args.trusted_pubkeys.read_text(encoding="utf-8"),
+                context="--trusted-pubkeys",
+            )
+        except ValueError as exc:
+            parser.error(f"--trusted-pubkeys invalid JSON: {exc}")
             return 2
         trusted_pubkeys = loaded_keys
 
     human_parity_floor: dict[str, Any] | None = None
     if args.human_parity_floor:
-        loaded_floor = json.loads(args.human_parity_floor.read_text(encoding="utf-8"))
-        if not isinstance(loaded_floor, dict):
-            parser.error("--human-parity-floor must point to a JSON object")
+        try:
+            loaded_floor = loads_strict_json_object(
+                args.human_parity_floor.read_text(encoding="utf-8"),
+                context="--human-parity-floor",
+            )
+        except ValueError as exc:
+            parser.error(f"--human-parity-floor invalid JSON: {exc}")
             return 2
         human_parity_floor = loaded_floor
 

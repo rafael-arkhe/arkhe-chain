@@ -8,7 +8,8 @@
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
-    AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, MAX_IPC_FRAME_BYTES,
+    decode_ethercat_ipc_json, AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary,
+    MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, RtTelemetryState, TelemetrySeqlock, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "sim-test-only"))]
@@ -1347,7 +1348,7 @@ fn handle_ipc_client(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let response = match serde_json::from_str::<IpcRequest>(trimmed) {
+                let response = match decode_ethercat_ipc_json::<IpcRequest>(trimmed) {
                     Ok(req) => {
                         if matches!(
                             req,

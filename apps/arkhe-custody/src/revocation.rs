@@ -6,6 +6,7 @@
 //! certificate revocation at `TSTInfo.genTime` with zero network access.
 
 use crate::CustodyError;
+use arkhe_core::egress::{is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
 use arkhe_verify_core::rfc3161::{
     build_ocsp_request_der, embed_crls_in_cms_token, extract_cms_certificates_der,
     extract_crl_distribution_points, extract_ocsp_urls, extract_rfc3161_cms_tst_info,
@@ -36,78 +37,6 @@ pub const MAX_OCSP_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Teto máximo de bytes lidos por resposta HTTP de CRL ou OCSP (4 MiB).
 pub const MAX_REVOCATION_RESPONSE_BYTES: usize = MAX_CRL_RESPONSE_BYTES;
-
-fn is_metadata_hostname(host_lower: &str) -> bool {
-    matches!(
-        host_lower,
-        "metadata"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "instance-data"
-            | "metadata.aws.internal"
-            | "metadata.azure.internal"
-    )
-}
-
-fn validate_revocation_ip(ip: IpAddr, allow_loopback_for_tests: bool) -> Result<(), CustodyError> {
-    match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
-                return Err(CustodyError::Revocation(format!(
-                    "IP não roteável bloqueado por política SSRF de revogação: {v4}"
-                )));
-            }
-            if v4.is_link_local() {
-                return Err(CustodyError::Revocation(format!(
-                    "IP link-local/metadata bloqueado por política SSRF de revogação: {v4}"
-                )));
-            }
-            let octets = v4.octets();
-            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
-            let is_reserved = octets[0] >= 240;
-            if v4.is_private() || is_cgnat || is_reserved {
-                return Err(CustodyError::Revocation(format!(
-                    "IP privado/RFC1918 bloqueado por política SSRF de revogação: {v4}"
-                )));
-            }
-            if !allow_loopback_for_tests && v4.is_loopback() {
-                return Err(CustodyError::Revocation(format!(
-                    "IP loopback bloqueado em produção pela política SSRF de revogação: {v4}"
-                )));
-            }
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return validate_revocation_ip(IpAddr::V4(mapped), allow_loopback_for_tests);
-            }
-            if v6.is_unspecified() || v6.is_multicast() {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 não roteável bloqueado por política SSRF de revogação: {v6}"
-                )));
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_aws_ec2_metadata = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if is_link_local || is_aws_ec2_metadata {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 link-local/metadata bloqueado por política SSRF de revogação: {v6}"
-                )));
-            }
-            if is_ula {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 privado (ULA) bloqueado por política SSRF de revogação: {v6}"
-                )));
-            }
-            if !allow_loopback_for_tests && v6.is_loopback() {
-                return Err(CustodyError::Revocation(format!(
-                    "IPv6 loopback bloqueado em produção pela política SSRF de revogação: {v6}"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Valida uma URL CDP/OCSP contra SSRF antes de realizar egresso HTTP.
 ///
@@ -148,7 +77,7 @@ pub fn validate_revocation_url(
     }
     let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-        validate_revocation_ip(ip, allow_loopback_for_tests)?;
+        validate_outbound_ip(ip, allow_loopback_for_tests).map_err(CustodyError::Revocation)?;
     }
     Ok(parsed)
 }
@@ -208,6 +137,7 @@ pub trait RevocationFetcher: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct HttpRevocationFetcher {
     client: reqwest::Client,
+    timeout: Duration,
     /// When true, fails closed if no CRL or OCSP collateral could be captured.
     pub require_collateral: bool,
     /// Optional pinned TSA trust anchors used to resolve issuers when not embedded in CMS certs.
@@ -287,23 +217,37 @@ async fn read_revocation_body_bounded(
     Ok(bytes)
 }
 
+fn build_revocation_http_client(
+    timeout: Duration,
+    allow_loopback_for_tests: bool,
+) -> Result<reqwest::Client, CustodyError> {
+    let connect_timeout = DEFAULT_REVOCATION_CONNECT_TIMEOUT.min(timeout);
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback_for_tests)))
+        .build()
+        .map_err(|e| CustodyError::Revocation(format!("failed to build HTTP client: {e}")))
+}
+
 impl HttpRevocationFetcher {
     pub fn new(timeout: Duration, require_collateral: bool) -> Result<Self, CustodyError> {
-        let connect_timeout = DEFAULT_REVOCATION_CONNECT_TIMEOUT.min(timeout);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect_timeout)
-            .timeout(timeout)
-            .build()
-            .map_err(|e| CustodyError::Revocation(format!("failed to build HTTP client: {e}")))?;
+        let client = build_revocation_http_client(timeout, false)?;
         Ok(Self {
             client,
+            timeout,
             require_collateral,
             trust_anchors_der: Vec::new(),
             max_concurrency: DEFAULT_MAX_CONCURRENT_CRL_FETCHES,
             allowed_revocation_hosts: BTreeSet::new(),
             allow_loopback_for_tests: false,
         })
+    }
+
+    /// Retorna o [`SafeEgressResolver`] canônico configurado para este fetcher.
+    pub const fn egress_resolver(&self) -> SafeEgressResolver {
+        SafeEgressResolver::new(self.allow_loopback_for_tests)
     }
 
     /// Configura a allowlist explícita de domínios/hosts homologados para fetch dinâmico de CRL/OCSP.
@@ -369,7 +313,11 @@ impl HttpRevocationFetcher {
 
     /// Habilita explicitamente endereços de loopback para testes locais de integração.
     pub fn with_allow_loopback_for_tests(mut self, allow: bool) -> Self {
-        self.allow_loopback_for_tests = allow;
+        if self.allow_loopback_for_tests != allow {
+            self.allow_loopback_for_tests = allow;
+            self.client = build_revocation_http_client(self.timeout, allow)
+                .expect("failed to rebuild revocation HTTP client with updated egress resolver");
+        }
         self
     }
 }
@@ -1460,5 +1408,242 @@ mod tests {
         assert!(fetcher
             .validate_revocation_url("http://attacker.invalid/ca.crl")
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn revocation_egress_resolver_blocks_dns_rebinding_to_private_and_metadata_ips() {
+        use reqwest::dns::Resolve;
+        use std::net::SocketAddr;
+
+        let strict_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let strict_resolver = strict_fetcher.egress_resolver();
+        let test_loopback_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true);
+        let test_loopback_resolver = test_loopback_fetcher.egress_resolver();
+        assert!(!strict_resolver.allow_loopback());
+        assert!(test_loopback_resolver.allow_loopback());
+
+        // Nomes de metadata devem ser rejeitados independentemente de allow_loopback.
+        for metadata_host in [
+            "metadata",
+            "metadata.google.internal",
+            "metadata.goog",
+            "instance-data",
+            "metadata.aws.internal",
+            "metadata.azure.internal",
+        ] {
+            assert!(
+                strict_resolver
+                    .resolve(metadata_host.parse().unwrap())
+                    .await
+                    .is_err(),
+                "SafeEgressResolver estrito deve rejeitar host de metadata {metadata_host}"
+            );
+            assert!(
+                test_loopback_resolver
+                    .resolve(metadata_host.parse().unwrap())
+                    .await
+                    .is_err(),
+                "SafeEgressResolver com allow_loopback=true deve rejeitar host de metadata {metadata_host}"
+            );
+        }
+
+        // Em produção (allow_loopback=false), localhost deve ser rejeitado na resolução DNS.
+        assert!(
+            strict_resolver
+                .resolve("localhost".parse().unwrap())
+                .await
+                .is_err(),
+            "SafeEgressResolver estrito deve rejeitar resolução DNS de localhost"
+        );
+
+        // O reqwest::Client interno de HttpRevocationFetcher deve bloquear localhost antes de conectar.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let router = Router::new().route(
+            "/rebind.crl",
+            get(move || {
+                let c = Arc::clone(&hits_srv);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, vec![0x30u8; 8])
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let blocked_req = strict_fetcher
+            .client
+            .get(format!("http://localhost:{}/rebind.crl", addr.port()))
+            .send()
+            .await;
+        assert!(
+            blocked_req.is_err(),
+            "HttpRevocationFetcher::new deve bloquear conexão DNS para localhost via SafeEgressResolver"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição deve atingir o servidor local quando SafeEgressResolver bloqueia"
+        );
+        server_handle.abort();
+
+        // DNS rebinding misto (IP público + IP privado/metadata/loopback) deve falhar fechado.
+        for rebinding_target in [
+            "10.0.0.1:80",
+            "172.16.0.1:80",
+            "192.168.1.1:80",
+            "100.64.0.1:80",
+            "169.254.169.254:80",
+            "240.0.0.1:80",
+            "[fe80::1]:80",
+            "[fc00::1]:80",
+            "[fd00:ec2::254]:80",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:10.0.0.1]:80",
+        ] {
+            let mixed: Vec<SocketAddr> = vec![
+                "93.184.216.34:443".parse().unwrap(),
+                rebinding_target.parse().unwrap(),
+            ];
+            assert!(
+                strict_resolver.validate_addrs(mixed.clone()).is_err(),
+                "SafeEgressResolver estrito deve rejeitar DNS rebinding contendo {rebinding_target}"
+            );
+            assert!(
+                test_loopback_resolver.validate_addrs(mixed).is_err(),
+                "SafeEgressResolver (allow_loopback=true) deve rejeitar DNS rebinding privado/metadata contendo {rebinding_target}"
+            );
+        }
+
+        // Lista DNS vazia deve falhar fechado; IP público válido deve passar.
+        assert!(strict_resolver.validate_addrs(vec![]).is_err());
+        assert!(strict_resolver
+            .validate_addrs(vec!["93.184.216.34:443".parse().unwrap()])
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_revocation_fetcher_rejects_loopback_dns_when_tests_flag_disabled() {
+        let root_seed = [0x91u8; 32];
+        let leaf_seed = [0x92u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let (root_cert_der, _) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed, &leaf_seed, not_before, not_after, None,
+        )
+        .unwrap();
+        let valid_crl = build_p256_crl_der(
+            &root_cert_der,
+            &root_seed,
+            gen_time - 60,
+            gen_time + 86_400,
+            &[],
+        )
+        .unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let crl_srv = valid_crl.clone();
+        let router = Router::new().route(
+            "/test.crl",
+            get(move || {
+                let counter = Arc::clone(&hits_srv);
+                let bytes = crl_srv.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let localhost_url = format!("http://localhost:{}/test.crl", addr.port());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            Some(&localhost_url),
+        )
+        .unwrap();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0x97u8; 32],
+            107,
+            gen_time,
+            &leaf_seed,
+            &[leaf_cert_der, root_cert_der],
+        )
+        .unwrap();
+
+        // 1. Em produção (allow_loopback_for_tests == false), o próprio reqwest::Client
+        //    deve bloquear a resolução DNS de `localhost` e de hosts de metadata.
+        let prod_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allowed_revocation_hosts(["localhost"]);
+
+        let direct_loopback_err = prod_fetcher
+            .client
+            .get(&localhost_url)
+            .send()
+            .await
+            .expect_err("dns_resolver deve rejeitar resolução DNS de localhost em produção");
+        assert!(
+            direct_loopback_err.is_connect() || direct_loopback_err.is_request(),
+            "erro inesperado ao bloquear DNS loopback: {direct_loopback_err:?}"
+        );
+
+        let metadata_err = prod_fetcher
+            .client
+            .get("http://metadata.google.internal/latest/meta-data/")
+            .send()
+            .await
+            .expect_err("dns_resolver deve rejeitar host de metadata em produção");
+        assert!(
+            metadata_err.is_connect() || metadata_err.is_request(),
+            "erro inesperado ao bloquear host de metadata: {metadata_err:?}"
+        );
+
+        let fetch_err = prod_fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("fetch_for_cms_token deve rejeitar CDP localhost em produção");
+        assert!(matches!(fetch_err, CustodyError::Revocation(_)));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição HTTP pode atingir loopback quando allow_loopback_for_tests == false"
+        );
+
+        // 2. Habilitar with_allow_loopback_for_tests(true) no fetcher já construído deve
+        //    refletir imediatamente no reqwest::Client ao reconstruir o SafeEgressResolver.
+        let test_fetcher = prod_fetcher.with_allow_loopback_for_tests(true);
+        let direct_resp =
+            test_fetcher.client.get(&localhost_url).send().await.expect(
+                "dns_resolver deve refletir with_allow_loopback_for_tests(true) imediatamente",
+            );
+        assert!(direct_resp.status().is_success());
+
+        let collateral = test_fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect("fetch_for_cms_token deve funcionar em localhost com flag de teste habilitada");
+        assert_eq!(collateral.crls_der_b64, vec![STANDARD.encode(&valid_crl)]);
+        assert_eq!(collateral.source_urls, vec![localhost_url]);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server_handle.abort();
     }
 }

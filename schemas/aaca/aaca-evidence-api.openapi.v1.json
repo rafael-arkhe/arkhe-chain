@@ -1,0 +1,331 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AACA Evidence API (Módulo 12)",
+    "version": "1.0.0",
+    "description": "Substrato operacional exclusivo de persistência, auditoria e observabilidade para envelopes de evidência assinados do AACA. NÃO executa loops cognitivos nem aprova gates científicos."
+  },
+  "x-aaca-operational-scope": {
+    "module": "module-12-aaca-evidence-api",
+    "role": "persistence-audit-observability-only",
+    "cognitive_loops_allowed": false,
+    "scientific_gate_approval_allowed": false,
+    "rls_engine": "postgresql-force-rls",
+    "oracle_vpd_forbidden": true
+  },
+  "paths": {
+    "/v1/evidences": {
+      "post": {
+        "operationId": "submitSignedEvidence",
+        "summary": "Persiste um SignedEvidenceEnvelope validado em modo fail-closed",
+        "parameters": [
+          {
+            "name": "X-Arkhe-Tenant-ID",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string", "minLength": 1 }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string", "minLength": 1 }
+          },
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SignedEvidenceEnvelope" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Evidência validada e persistida com sucesso",
+            "headers": {
+              "traceparent": {
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EvidenceRecord" }
+              }
+            }
+          },
+          "200": {
+            "description": "Replay idempotente de chave já persistida com mesmo digest",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EvidenceRecord" }
+              }
+            }
+          },
+          "400": {
+            "description": "Envelope malformado ou JSON inválido",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "403": {
+            "description": "Violação de isolamento multi-tenant/RLS",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflito de idempotency_key com payload divergente",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "422": {
+            "description": "Falha fail-closed de canonicalização JCS, SHA-256 ou assinatura desacoplada",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "503": {
+            "description": "Serviço não pronto (dependência ou política FORCE RLS inválida)",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/evidences/{id}": {
+      "get": {
+        "operationId": "getEvidenceById",
+        "summary": "Recupera registro de evidência persistido sob isolamento de tenant/RLS",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "minLength": 1 }
+          },
+          {
+            "name": "X-Arkhe-Tenant-ID",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string", "minLength": 1 }
+          },
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Registro de evidência encontrado para o tenant autenticado",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EvidenceRecord" }
+              }
+            }
+          },
+          "403": {
+            "description": "Acesso negado por violação de tenant/RLS",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "404": {
+            "description": "Registro de evidência não encontrado",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "getReadiness",
+        "summary": "Sonda de prontidão fail-closed de dependências e política PostgreSQL FORCE RLS",
+        "responses": {
+          "200": {
+            "description": "Todas as dependências e políticas RLS estão válidas e prontas",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReadinessResponse" }
+              }
+            }
+          },
+          "503": {
+            "description": "Falha fail-closed: dependência indisponível ou política FORCE RLS inválida",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "getPrometheusMetrics",
+        "summary": "Exporta métricas Prometheus com correlação de traceparent W3C",
+        "responses": {
+          "200": {
+            "description": "Exposição textual Prometheus 0.0.4",
+            "content": {
+              "text/plain": {
+                "schema": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "DetachedSignature": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["algorithm", "key_id", "value"],
+        "properties": {
+          "algorithm": { "type": "string", "enum": ["ED25519"] },
+          "key_id": { "type": "string", "minLength": 1 },
+          "value": { "type": "string", "minLength": 1 }
+        }
+      },
+      "SignedEvidenceEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "envelope_version",
+          "tenant_id",
+          "idempotency_key",
+          "evidence_type",
+          "payload",
+          "payload_sha256",
+          "signature"
+        ],
+        "properties": {
+          "envelope_version": { "type": "string", "const": "aaca.evidence.v1" },
+          "tenant_id": { "type": "string", "minLength": 1 },
+          "idempotency_key": { "type": "string", "minLength": 1 },
+          "evidence_type": { "type": "string", "minLength": 1 },
+          "payload": {},
+          "payload_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "signature": { "$ref": "#/components/schemas/DetachedSignature" }
+        }
+      },
+      "EvidenceRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "tenant_id",
+          "idempotency_key",
+          "envelope_version",
+          "evidence_type",
+          "canonical_payload_jcs",
+          "payload_sha256",
+          "signature",
+          "traceparent",
+          "created_at",
+          "idempotent_replay"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "tenant_id": { "type": "string" },
+          "idempotency_key": { "type": "string" },
+          "envelope_version": { "type": "string" },
+          "evidence_type": { "type": "string" },
+          "canonical_payload_jcs": { "type": "string" },
+          "payload_sha256": { "type": "string" },
+          "signature": { "$ref": "#/components/schemas/DetachedSignature" },
+          "traceparent": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "idempotent_replay": { "type": "boolean" }
+        }
+      },
+      "ReadinessResponse": {
+        "type": "object",
+        "required": ["status", "checks", "traceparent"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "not_ready"] },
+          "checks": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "traceparent": { "type": "string" }
+        }
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "description": "Envelope canônico de erro HTTP conforme RFC 9457 (application/problem+json).",
+        "required": ["type", "title", "status", "detail", "code", "traceparent"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "URI RFC 9457 que identifica a categoria do problema (ex.: urn:arkhe:aaca:problem:err-invalid-envelope)"
+          },
+          "title": {
+            "type": "string",
+            "description": "Resumo curto e legível da categoria do erro HTTP"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "Código de status HTTP gerado pelo servidor de origem"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Explicação sanitizada específica desta ocorrência"
+          },
+          "code": {
+            "type": "string",
+            "description": "Código de erro estável legível por máquina da AACA Evidence API"
+          },
+          "traceparent": {
+            "type": "string",
+            "description": "Cabeçalho W3C traceparent correlacionado à requisição"
+          },
+          "checks": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Extensão RFC 9457 opcional com diagnóstico das sondas de prontidão (/readyz)"
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}
