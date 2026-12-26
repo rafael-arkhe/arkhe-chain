@@ -512,5 +512,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Executar testes Python de scripts
-        run: python3 -m unittest discover -s scripts/tests -v
+      - name: Executar testes Python de scripts (fronteira TCB de release isolada)
+        run: |
+          python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
+          python3 -m unittest scripts/tests/test_evidence_harnesses.py -v
+      - name: Executar testes Python de scripts (suítes não-TCB)
+        run: python3 -c "import fnmatch, pathlib, sys, unittest; files = sorted(p.name for p in pathlib.Path('scripts/tests').glob('test_*.py') if not fnmatch.fnmatch(p.name, 'test_*release_*.py') and p.name != 'test_evidence_harnesses.py'); suite = unittest.TestSuite(unittest.defaultTestLoader.discover('scripts/tests', pattern=f) for f in files); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)"

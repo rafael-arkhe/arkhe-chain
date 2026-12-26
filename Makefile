@@ -25,7 +25,9 @@ compile: validate
 
 test: compile
 	cargo test --workspace --locked
-	python3 -m unittest discover -s scripts/tests -v
+	python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
+	python3 -m unittest scripts/tests/test_evidence_harnesses.py -v
+	python3 -c "import fnmatch, pathlib, sys, unittest; files = sorted(p.name for p in pathlib.Path('scripts/tests').glob('test_*.py') if not fnmatch.fnmatch(p.name, 'test_*release_*.py') and p.name != 'test_evidence_harnesses.py'); suite = unittest.TestSuite(unittest.defaultTestLoader.discover('scripts/tests', pattern=f) for f in files); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)"
 	(cd evidence/aaca-evidence-api && go test -race -count=1 ./...)
 
 package: test node-build
