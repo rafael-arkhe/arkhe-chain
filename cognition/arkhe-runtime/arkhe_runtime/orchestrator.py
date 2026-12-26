@@ -2604,6 +2604,7 @@ class AgenticCognitiveCycle:
                 causal_parents = tuple(
                     ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
                 )
+                gate_step_index = max(0, self.step_index - 1)
                 (
                     actuation_allowed,
                     action_gate_payload,
@@ -2616,7 +2617,7 @@ class AgenticCognitiveCycle:
                     goal=drive["goal"],
                     anchor=anchor,
                     telemetry=telemetry,
-                    step_index=self.step_index,
+                    step_index=gate_step_index,
                     causal_parents=causal_parents,
                     strict_onchain_finality=self.strict_onchain_finality,
                 )
@@ -2860,7 +2861,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=topo_telemetry,
-                            step_index=self.step_index,
+                            step_index=max(0, self.step_index - 1),
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
@@ -2940,7 +2941,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=sig_telemetry,
-                            step_index=self.step_index,
+                            step_index=max(0, self.step_index - 1),
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
