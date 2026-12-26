@@ -8,6 +8,7 @@ mod agi_test_gate;
 #[path = "../tests/support/safety_test_client.rs"]
 mod safety_test_client;
 
+use agi_test_gate::nominal_constitutional_signals;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -133,6 +134,7 @@ fn fixture_at_with_nonce(target: u8, now: i64, nonce: &[u8]) -> Fixture {
             hash: worker.digest(),
         },
     ];
+    intent.context.extend(nominal_constitutional_signals());
     let signed = Intent {
         principal_id: "operator".into(),
         audience: ctx.audience.clone(),

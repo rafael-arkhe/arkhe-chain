@@ -1156,6 +1156,27 @@ test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input',
   );
 });
 
+test('test_recovery_page_uses_password_field_for_token', () => {
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+
+  assert.equal(
+    /<input\b[^>]*name=["']token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']token["']/.test(
+      recoverySrc,
+    ),
+    false,
+    '/recuperar não deve renderizar <input name="token" type="password"> cru',
+  );
+  assert.ok(
+    (recoverySrc.match(/<PasswordField\b/g) || []).length >= 3,
+    '/recuperar deve renderizar PasswordField para código de recuperação, nova senha e confirmação de nova senha',
+  );
+  assert.match(
+    recoverySrc,
+    /<PasswordField\b[\s\S]*?id=["']recovery-token["'][\s\S]*?label=["']Código de recuperação["'][\s\S]*?showLabel=["']Mostrar código de recuperação["'][\s\S]*?hideLabel=["']Ocultar código de recuperação["'][\s\S]*?inputProps=\{\{[\s\S]*?name:\s*['"]token['"][\s\S]*?required:\s*true[\s\S]*?maxLength:\s*43[\s\S]*?autoComplete:\s*['"]off['"][\s\S]*?value:\s*token[\s\S]*?onChange:\s*event\s*=>\s*setToken\(event\.target\.value\)[\s\S]*?\}\}/,
+    '/recuperar deve usar PasswordField com id="recovery-token", label="Código de recuperação", rótulos de visibilidade em pt-BR e inputProps preservando name, required, maxLength={43}, autoComplete="off" e estado controlado token',
+  );
+});
+
 test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem_input', () => {
   const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
 
@@ -2062,8 +2083,8 @@ test('recovery link 1-click CopyButton in AccountManagement and #token= prefill 
   );
   assert.match(
     recuperarSrc,
-    /<input[\s\S]*?name="token"[\s\S]*?value=\{token\}[\s\S]*?onChange=\{event\s*=>\s*setToken\(event\.target\.value\)\}/,
-    'app/recuperar/page.tsx deve vincular o campo name="token" ao estado controlado token',
+    /<PasswordField\b[\s\S]*?inputProps=\{\{[\s\S]*?name:\s*['"]token['"][\s\S]*?value:\s*token[\s\S]*?onChange:\s*event\s*=>\s*setToken\(event\.target\.value\)[\s\S]*?\}\}/,
+    'app/recuperar/page.tsx deve vincular o campo name="token" no PasswordField ao estado controlado token',
   );
   assert.ok(
     recuperarSrc.includes("setToken('');"),

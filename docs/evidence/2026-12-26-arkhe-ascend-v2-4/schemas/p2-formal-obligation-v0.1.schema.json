@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ARKHE-ASCEND-P2-FORMAL-OBLIGATION-v0.1-draft",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "obligation_id",
+    "property_id",
+    "constraints_digest",
+    "property_digest",
+    "hypotheses_consistent",
+    "solver_id",
+    "solver_version",
+    "theory",
+    "result"
+  ],
+  "properties": {
+    "obligation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "property_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "constraints_digest": {
+      "type": "string",
+      "minLength": 1
+    },
+    "property_digest": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hypotheses_consistent": {
+      "type": "boolean"
+    },
+    "solver_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "solver_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "theory": {
+      "type": "string",
+      "minLength": 1
+    },
+    "proof_artifact": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "result": {
+      "enum": [
+        "SAT",
+        "UNSAT",
+        "UNKNOWN"
+      ]
+    }
+  }
+}

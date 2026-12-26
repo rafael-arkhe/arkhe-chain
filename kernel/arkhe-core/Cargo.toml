@@ -21,6 +21,7 @@ arkhe-mmr.workspace = true
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-65", "sign"], optional = true }
