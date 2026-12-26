@@ -30,11 +30,19 @@ const PHOTONIC_H5_VERDICT_SCHEMA: &str = "arkhe-photonic-h5-verification-verdict
 const REJECTION_TRUSTED_PUBKEY_MISSING: &str = "TRUSTED_PUBKEY_MISSING";
 const REJECTION_UNTRUSTED_SIGNER_PUBKEY: &str = "UNTRUSTED_SIGNER_PUBKEY";
 const REJECTION_FRESHNESS_EXPIRED: &str = "FRESHNESS_EXPIRED";
+#[allow(dead_code)]
+const REJECTION_IETF_PROFILE_NOT_ALLOWED: &str = "IETF_PROFILE_NOT_ALLOWED";
+#[allow(dead_code)]
+const REJECTION_TIMESTAMP_INCOHERENT: &str = "TIMESTAMP_INCOHERENT";
 
 const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
 const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 const V1_FINALITY_KIND: &str = "photonic.finality.v1_h5";
 
+#[allow(dead_code)]
+const IETF_204_MIN_WAVELENGTH_NM: u64 = 1260;
+#[allow(dead_code)]
+const IETF_204_MAX_WAVELENGTH_NM: u64 = 1625;
 const GNMI_MAX_CADENCE_MS: u64 = 100;
 const GNMI_MAX_AGE_NS: u64 = 100_000_000;
 const MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS: u64 = 5_000_000_000;
@@ -773,6 +781,32 @@ fn bundle_unsigned_cbor_bytes(root: &Map<String, Value>) -> Result<Vec<u8>, Stri
         "public_key_hex": root["public_key_hex"],
     });
     akg_cbor_encode(&unsigned)
+}
+
+// ---------------------------------------------------------------------------
+// Pré-condições semânticas por perfil IETF e coerência temporal (contrato puro)
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn validate_ietf_profile_preconditions(
+    _profile: &str,
+    _act_type: &str,
+    _wavelength_nm: u64,
+    _lane_id: &str,
+) -> Result<(), String> {
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn validate_temporal_coherence(
+    _freshness_ns: u64,
+    _sampled_at_ns: u64,
+    _observed_at_now_ns: u64,
+    _issued_at_ns: u64,
+    _captured_at_ns: u64,
+    _max_freshness_window_ns: u64,
+) -> Result<(), String> {
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
