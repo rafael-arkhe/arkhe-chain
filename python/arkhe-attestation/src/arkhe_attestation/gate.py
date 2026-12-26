@@ -6,12 +6,13 @@ autorização determinística e assinada criptograficamente com verificação fa
 
 from __future__ import annotations
 
-import json
+import hmac
 from collections.abc import Iterable, Mapping
 
 try:
     from arkhe_native import (
         blake3_hex,
+        canonical_json_bytes,
         derive_ed25519_public_key,
         generate_ed25519_keypair,
         sign_ed25519,
@@ -19,6 +20,7 @@ try:
     )
 except ImportError:
     blake3_hex = None  # type: ignore[assignment]
+    canonical_json_bytes = None  # type: ignore[assignment]
     derive_ed25519_public_key = None  # type: ignore[assignment]
     generate_ed25519_keypair = None  # type: ignore[assignment]
     sign_ed25519 = None  # type: ignore[assignment]
@@ -54,6 +56,7 @@ _TELEMETRY_KIND_KEYS: tuple[str, ...] = (
 def _require_native_gate() -> None:
     if (
         blake3_hex is None
+        or canonical_json_bytes is None
         or derive_ed25519_public_key is None
         or generate_ed25519_keypair is None
         or sign_ed25519 is None
@@ -87,16 +90,15 @@ class SignedAttestationGate:
     def _canonical_payload(
         self, *, tool: str, intent_type: str, arguments_json: str, request_id: str
     ) -> bytes:
-        return json.dumps(
+        _require_native_gate()
+        return canonical_json_bytes(
             {
                 "tool": tool,
                 "intent_type": intent_type,
                 "arguments_json": arguments_json,
                 "request_id": request_id,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+            }
+        )
 
     async def authorize(
         self, *, tool: str, intent_type: str, arguments_json: str, request_id: str
@@ -135,6 +137,23 @@ class SignedAttestationGate:
         request_id: str,
         receipt: dict[str, str],
     ) -> bool:
+        """Verifica um recibo de autorização em modo estritamente *fail-closed*.
+
+        Campos obrigatórios em ``receipt`` (todos do tipo ``str``):
+        - ``decision``: deve ser exatamente ``"Allow"``;
+        - ``operation_id``: digest BLAKE3 hexadecimal re-derivado do payload canônico
+          (comparado em tempo constante);
+        - ``authorization_ref``: digest BLAKE3 hexadecimal re-derivado de
+          ``signature + public_key`` (comparado em tempo constante);
+        - ``signature_hex``: assinatura Ed25519 em hexadecimal (não vazia e não nula);
+        - ``public_key_hex``: chave pública Ed25519 em hexadecimal correspondente à
+          chave confiável do gate.
+
+        Também impõe a política de ``allowed_intents`` (com fallback seguro para
+        ``DEFAULT_ALLOWED_INTENTS`` caso ``allowed_intents`` não esteja inicializado),
+        rejeita telemetria observacional como prova e impõe
+        ``len(payload) <= MAX_AUTHORIZATION_REQUEST_BYTES``.
+        """
         if not isinstance(receipt, Mapping):
             return False
         if receipt.get("telemetry_only") is True or receipt.get("observational_only") is True:
@@ -148,18 +167,54 @@ class SignedAttestationGate:
                 return False
         if receipt.get("decision") != "Allow":
             return False
-        payload = self._canonical_payload(
-            tool=tool,
-            intent_type=intent_type,
-            arguments_json=arguments_json,
-            request_id=request_id,
-        )
+        allowed_intents = getattr(self, "allowed_intents", DEFAULT_ALLOWED_INTENTS)
+        if (
+            not isinstance(intent_type, str)
+            or isinstance(allowed_intents, (str, bytes))
+            or not isinstance(allowed_intents, Iterable)
+            or intent_type not in allowed_intents
+        ):
+            return False
+        operation_id = receipt.get("operation_id")
+        authorization_ref = receipt.get("authorization_ref")
+        signature_hex = receipt.get("signature_hex")
+        public_key_hex = receipt.get("public_key_hex")
+        if (
+            not isinstance(operation_id, str)
+            or not isinstance(authorization_ref, str)
+            or not isinstance(signature_hex, str)
+            or not isinstance(public_key_hex, str)
+        ):
+            return False
         try:
-            sig = bytes.fromhex(receipt["signature_hex"])
-            pk = bytes.fromhex(receipt["public_key_hex"])
-        except (KeyError, TypeError, ValueError):
+            payload = self._canonical_payload(
+                tool=tool,
+                intent_type=intent_type,
+                arguments_json=arguments_json,
+                request_id=request_id,
+            )
+        except (TypeError, ValueError):
+            return False
+        if len(payload) > MAX_AUTHORIZATION_REQUEST_BYTES:
+            return False
+        try:
+            sig = bytes.fromhex(signature_hex)
+            pk = bytes.fromhex(public_key_hex)
+        except ValueError:
             return False
         if not sig or all(b == 0 for b in sig) or not pk or all(b == 0 for b in pk):
             return False
         _require_native_gate()
+        expected_operation_id = blake3_hex(payload)
+        if not hmac.compare_digest(
+            operation_id.encode("utf-8"),
+            expected_operation_id.encode("utf-8"),
+        ):
+            return False
+        expected_authorization_ref = blake3_hex(sig + pk)
+        if not hmac.compare_digest(
+            authorization_ref.encode("utf-8"),
+            expected_authorization_ref.encode("utf-8"),
+        ):
+            return False
         return verify_ed25519(pk, payload, sig, [self.public_key])

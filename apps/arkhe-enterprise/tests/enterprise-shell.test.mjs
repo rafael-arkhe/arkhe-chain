@@ -1440,3 +1440,80 @@ test('test_enterprise_evidence_dialog_exposes_copy_actions_for_digest_and_json',
     'EvidenceDialog deve exibir erro de cópia fail-closed em elemento role="alert"',
   );
 });
+
+test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
+  const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  const dialogSection = dashboardSrc.slice(
+    dashboardSrc.indexOf('function EvidenceDialog'),
+    dashboardSrc.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // 1. Reutiliza CopyButton canônico de @intra/components/copy-button sem duplicar navigator.clipboard.
+  assert.match(
+    dashboardSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@intra\/components\/copy-button['"]/,
+    'enterprise-dashboard.tsx deve importar CopyButton de @intra/components/copy-button',
+  );
+  assert.equal(
+    dialogSection.includes('navigator.clipboard'),
+    false,
+    'EvidenceDialog deve delegar cópia para CopyButton sem chamar navigator.clipboard diretamente',
+  );
+
+  // 2. Expõe CopyButton para digest do documento (derivado de document.digest) e JSON técnico com rótulos e anúncios em pt-BR.
+  const copyButtonMatches = dialogSection.match(/<CopyButton\b/g) ?? [];
+  assert.equal(
+    copyButtonMatches.length,
+    2,
+    'EvidenceDialog deve renderizar exatamente dois CopyButtons (digest do documento e JSON técnico)',
+  );
+  assert.match(
+    dialogSection,
+    /const digestValue = typeof document\.digest === 'string' \? document\.digest\.trim\(\) : '';[\s\S]*?<CopyButton[\s\S]*?value=\{digestValue\}[\s\S]*?\/>/,
+    'EvidenceDialog deve vincular CopyButton do digest a digestValue derivado de document.digest',
+  );
+  assert.match(
+    dialogSection,
+    /<CopyButton[\s\S]*?label="Copiar digest"[\s\S]*?ariaLabel="Copiar digest do documento"[\s\S]*?copiedAnnouncement="Digest do documento copiado para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar o digest do documento\."[\s\S]*?className="ent-button secondary"[\s\S]*?\/>/,
+    'CopyButton do digest em EvidenceDialog deve declarar rótulo, ariaLabel, anúncios em pt-BR e classe ent-button secondary',
+  );
+
+  // 3. Mantém o JSON acessível via Baixar pacote JSON e seleção manual no <pre> com serialização determinística.
+  assert.match(
+    dialogSection,
+    /<pre aria-label="Resultado da verificação">\{evidenceJson\}<\/pre>/,
+    'EvidenceDialog deve preservar o bloco <pre> com o JSON determinístico da verificação',
+  );
+  assert.match(
+    dialogSection,
+    /Baixar pacote JSON/,
+    'EvidenceDialog deve preservar o botão Baixar pacote JSON',
+  );
+
+  // 4. Garante que a classe .sr-only exista em enterprise-a11y.css para a região role="status" do CopyButton.
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  assert.match(
+    a11yCss,
+    /\.sr-only\s*\{/,
+    'enterprise-a11y.css deve definir .sr-only para manter a região live do CopyButton oculta visualmente',
+  );
+
+  // 5. Verificação funcional do mecanismo subjacente copyTextToClipboard com digest e falha fechada.
+  const { copyTextToClipboard } = await import('../../arkhe-intra/lib/client.ts');
+  const sampleDigest = 'blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  let written = null;
+  const okCopy = await copyTextToClipboard(sampleDigest, {
+    writeText: async text => {
+      written = text;
+    },
+  });
+  assert.equal(okCopy.ok, true);
+  assert.equal(written, sampleDigest);
+
+  const failedCopy = await copyTextToClipboard(sampleDigest, {
+    writeText: async () => {
+      throw new Error('ClipboardDenied');
+    },
+  });
+  assert.equal(failedCopy.ok, false);
+});

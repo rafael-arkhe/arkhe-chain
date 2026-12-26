@@ -135,6 +135,10 @@ function EvidenceDialog({
           value={digestValue}
           label="Copiar digest"
           copiedLabel="Digest copiado"
+          failedLabel="Falha ao copiar"
+          ariaLabel="Copiar digest do documento"
+          copiedAnnouncement="Digest do documento copiado para a área de transferência."
+          failedAnnouncement="Não foi possível copiar o digest do documento."
           className="ent-button secondary"
           disabled={!digestValue}
           onCopySuccess={() => setCopyError(null)}
