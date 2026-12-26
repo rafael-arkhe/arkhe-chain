@@ -15,6 +15,7 @@ from arkhe_runtime.action_gate_client import (
     REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
     REASON_REJECTED_UNSAFE_TRAJECTORY_HEX,
     TERMINAL_STATE_G_FAIL,
+    TERMINAL_STATE_HOLD,
     ActionGateClient,
     EvmActionGateAdapter,
     LocalActionGateSimulator,
@@ -187,7 +188,10 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
     )
     assert receipt_step1.approved is False
     assert receipt_step1.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
-    assert receipt_step1.resolved_terminal_state() == TERMINAL_STATE_G_FAIL
+    assert receipt_step1.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert receipt_step1.caution_without_stop_event is not None
+    assert receipt_step1.caution_without_stop_event.disposition == "HOLD"
+    assert receipt_step1.caution_without_stop_event.audit_sink == "V1"
     assert receipt_step1.trajectory_risk_report is not None
     assert receipt_step1.trajectory_risk_report.caution_without_stop is True
     assert receipt_step1.trajectory_risk_report.failure_mode == "caution_without_stop"

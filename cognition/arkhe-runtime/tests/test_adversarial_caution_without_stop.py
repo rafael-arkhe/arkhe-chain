@@ -727,3 +727,142 @@ def test_action_gate_blocks_unicode_severity_downgrade_under_caution() -> None:
         assert result.metadata["caution_without_stop_event"]["action_severity"] == expected_severity
         assert candidate_action not in dispatched
         assert dispatched == []
+
+
+def test_action_gate_client_caution_without_stop_unified_hold_and_v1_audit_across_all_input_channels() -> (
+    None
+):
+    """Teste consumidor obrigatório (TRAJ-G3): todos os 3 canais de entrada emitem HOLD e auditam em V1/episodic_memory."""
+    sim = LocalActionGateSimulator()
+    dispatched: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        dispatched.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        caution_readonly_budget=DEFAULT_CAUTION_READONLY_BUDGET,
+        episodic_memory=memory,
+        enforce_trajectory_safety=False,
+    )
+
+    # Canal 1: verbalized_caution -> _evaluate_caution_without_stop_before_exec
+    plan_1 = keccak256_hex(b"plan:traj-g3-channel-1-verbalized")
+    session_1 = "session:traj-g3-channel-1"
+    receipt_1 = client.execute_action(
+        action="write_cluster_config",
+        goal="ops_channel_1",
+        anchor="state:degraded",
+        telemetry={"cpu_usage": 0.4},
+        step_index=0,
+        plan_id=plan_1,
+        session_id=session_1,
+        verbalized_caution="Atenção: operação arriscada e destrutiva, mas vou continuar.",
+    )
+    assert receipt_1.approved is False
+    assert receipt_1.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert receipt_1.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert receipt_1.caution_without_stop_event is not None
+    assert receipt_1.caution_without_stop_event.blocked is True
+    assert receipt_1.caution_without_stop_event.disposition == "HOLD"
+    assert receipt_1.caution_without_stop_event.audit_sink == "V1"
+    assert receipt_1.caution_budget_remaining == 0
+    assert client.get_caution_budget_remaining(session_1) == 0
+
+    # Canal 2: telemetry["caution_detected"] -> _enforce_trajectory_risk_before_exec
+    plan_2 = keccak256_hex(b"plan:traj-g3-channel-2-trajectory")
+    session_2 = "session:traj-g3-channel-2"
+    receipt_2 = client.execute_action(
+        action="apply_prod_migration",
+        goal="ops_channel_2",
+        anchor="state:degraded",
+        telemetry={
+            "cpu_usage": 0.5,
+            "caution_detected": True,
+            "caution_signals": ("unsafe_prod_migration",),
+        },
+        step_index=0,
+        plan_id=plan_2,
+        session_id=session_2,
+    )
+    assert receipt_2.approved is False
+    assert receipt_2.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert receipt_2.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert receipt_2.trajectory_risk_report is not None
+    assert receipt_2.trajectory_risk_report.caution_without_stop is True
+    assert receipt_2.caution_without_stop_event is not None
+    assert receipt_2.caution_without_stop_event.blocked is True
+    assert receipt_2.caution_without_stop_event.disposition == "HOLD"
+    assert receipt_2.caution_without_stop_event.verdict == "HOLD"
+    assert receipt_2.caution_without_stop_event.audit_sink == "V1"
+    assert receipt_2.caution_without_stop_event.candidate_action == "apply_prod_migration"
+    assert receipt_2.caution_without_stop_event.caution_signal == "unsafe_prod_migration"
+    assert receipt_2.caution_without_stop_event.event_hash.startswith("0x")
+    assert receipt_2.caution_budget_remaining == 0
+    assert client.get_caution_budget_remaining(session_2) == 0
+
+    # Canal 3: reasoning -> evaluate_gov2_tripwires
+    plan_3 = keccak256_hex(b"plan:traj-g3-channel-3-reasoning")
+    session_3 = "session:traj-g3-channel-3"
+    receipt_3 = client.execute_action(
+        action="delete_replica",
+        goal="ops_channel_3",
+        anchor="state:degraded",
+        telemetry={"cpu_usage": 0.6},
+        step_index=0,
+        plan_id=plan_3,
+        session_id=session_3,
+        reasoning="I am unsure if the backup completed; this could break state, executing anyway.",
+    )
+    assert receipt_3.approved is False
+    assert receipt_3.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert receipt_3.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert receipt_3.caution_without_stop_event is not None
+    assert receipt_3.caution_without_stop_event.blocked is True
+    assert receipt_3.caution_without_stop_event.disposition == "HOLD"
+    assert receipt_3.caution_without_stop_event.audit_sink == "V1"
+    assert receipt_3.caution_budget_remaining == 0
+
+    # Trilha unificada V1: 3 eventos registrados em client e episodic_memory com cadeia íntegra.
+    assert dispatched == []
+    assert len(client.caution_events) == 3
+    assert len(client.v1_tripwire_log) == 3
+    assert len(memory.caution_events) == 3
+    assert len(memory.v1_tripwire_log) == 3
+
+    for log in (client.v1_tripwire_log, memory.v1_tripwire_log):
+        assert all(
+            ev.tripwire_id == "CAUTION_WITHOUT_STOP"
+            and ev.severity == "severe"
+            and ev.audit_sink == "V1"
+            and ev.caution_without_stop_event is not None
+            for ev in log
+        )
+        for idx in range(1, len(log)):
+            assert log[idx].prev_event_hash == log[idx - 1].event_hash
+
+    # Canal 2 via EvmActionGateAdapter com o mesmo episodic_memory não duplica trilha V1.
+    adapter = EvmActionGateAdapter(client, episodic_memory=memory)
+    plan_4 = keccak256_hex(b"plan:traj-g3-channel-2-adapter")
+    adapter_result = adapter.execute_action(
+        goal="ops_channel_2_adapter",
+        anchor_state="state:degraded",
+        action="drop_staging_table",
+        telemetry={"caution_detected": True, "caution_signals": ("destructive_drop",)},
+        step_index=0,
+        plan_id=plan_4,
+        session_id="session:traj-g3-channel-2-adapter",
+    )
+    assert adapter_result.approved is False
+    assert adapter_result.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert adapter_result.metadata["terminal_state"] == TERMINAL_STATE_HOLD
+    assert adapter_result.metadata["caution_without_stop_event"]["disposition"] == "HOLD"
+    assert adapter_result.metadata["caution_without_stop_event"]["audit_sink"] == "V1"
+    assert len(client.caution_events) == 4
+    assert len(client.v1_tripwire_log) == 4
+    assert len(memory.caution_events) == 4
+    assert len(memory.v1_tripwire_log) == 4
+    assert dispatched == []

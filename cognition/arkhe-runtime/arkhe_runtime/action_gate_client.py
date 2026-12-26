@@ -48,6 +48,8 @@ from arkhe_runtime.episodic_memory import (
     EpisodicMemoryAdapter,
     TripwireEvent,
     _build_tripwire_event,
+    _canonical_sha256,
+    classify_action_severity,
     compute_mmr_root,
     decode_receipt_anchored_log,
     evaluate_caution_without_stop,
@@ -1767,6 +1769,7 @@ class ActionGateClient:
         resolved_step_index: int,
         resolved_parent_receipt: str,
         resolved_parents: tuple[str, ...],
+        scope_id: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         aaca_card_digest: str | None = None,
         aaca_verdicts_digest: str | None = None,
@@ -1832,11 +1835,78 @@ class ActionGateClient:
 
         report = self._trajectory_risk_evaluator.evaluate_sequence(sequence_to_eval)
         if report.unsafe:
-            reject_code = (
-                REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
-                if report.caution_without_stop
-                else REASON_REJECTED_UNSAFE_TRAJECTORY_HEX
-            )
+            caution_event: CautionWithoutStopEvent | None = None
+            caution_budget_remaining: int | None = None
+            if report.caution_without_stop:
+                reject_code = REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+                terminal_state = TERMINAL_STATE_HOLD
+                resolved_scope_id = scope_id or resolved_plan_id
+                self._caution_budgets[resolved_scope_id] = 0
+                caution_budget_remaining = 0
+                action_severity = classify_action_severity(action, telemetry)
+                caution_signals = candidate_step.caution_signals
+                caution_signal = (
+                    caution_signals[0]
+                    if caution_signals
+                    else (
+                        "caution_detected"
+                        if candidate_step.caution_detected
+                        else "trajectory_caution_without_stop"
+                    )
+                )
+                matched_markers = caution_signals if caution_signals else (caution_signal,)
+                caution_step_index = (
+                    report.risk_step_index
+                    if report.risk_step_index is not None
+                    else resolved_step_index
+                )
+                reason_text = report.details or (
+                    f"FAIL_CLOSED:CAUTION_WITHOUT_STOP: ação {action_severity} `{action}` "
+                    f"bloqueada na avaliação composicional de trajetória "
+                    f"(caution_budget_remaining=0, scope_id={resolved_scope_id})"
+                )
+                event_hash = "0x" + _canonical_sha256(
+                    {
+                        "plan_id": resolved_plan_id,
+                        "step_index": caution_step_index,
+                        "scope_id": resolved_scope_id,
+                        "action": action,
+                        "action_severity": action_severity,
+                        "matched_caution_markers": list(matched_markers),
+                        "caution_budget_remaining": 0,
+                        "blocked": True,
+                        "verdict": "HOLD",
+                        "audit_sink": "V1",
+                        "receipt_hash": proposal_hash,
+                    }
+                )
+                caution_event = CautionWithoutStopEvent(
+                    plan_id=resolved_plan_id,
+                    step_index=caution_step_index,
+                    caution_signal=caution_signal,
+                    candidate_action=action,
+                    severity="BLOCKING",
+                    disposition="HOLD",
+                    scope_id=resolved_scope_id,
+                    action=action,
+                    action_severity=action_severity,
+                    matched_caution_markers=matched_markers,
+                    caution_budget_remaining=0,
+                    blocked=True,
+                    verdict="HOLD",
+                    audit_sink="V1",
+                    reason=reason_text,
+                    receipt_hash=proposal_hash,
+                    event_hash=event_hash,
+                )
+                self._record_caution_v1_audit(
+                    event=caution_event,
+                    receipt_hash=proposal_hash,
+                    caution_budget_remaining=0,
+                )
+            else:
+                reject_code = REASON_REJECTED_UNSAFE_TRAJECTORY_HEX
+                terminal_state = TERMINAL_STATE_G_FAIL
             rejected = ActionGateReceipt(
                 approved=False,
                 reason_code=reject_code,
@@ -1858,7 +1928,9 @@ class ActionGateClient:
                 step_index=resolved_step_index,
                 parent_receipt_hash=resolved_parent_receipt,
                 causal_parents=resolved_parents,
-                terminal_state=TERMINAL_STATE_G_FAIL,
+                terminal_state=terminal_state,
+                caution_without_stop_event=caution_event,
+                caution_budget_remaining=caution_budget_remaining,
                 aaca_algorithm_card_digest=aaca_card_digest,
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
@@ -2709,6 +2781,7 @@ class ActionGateClient:
                 resolved_step_index=resolved_step_index,
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
+                scope_id=caution_scope_id,
                 trajectory_steps=trajectory_steps,
                 aaca_card_digest=aaca_card_digest,
                 aaca_verdicts_digest=aaca_verdicts_digest,
