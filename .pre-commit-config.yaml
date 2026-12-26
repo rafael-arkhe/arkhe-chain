@@ -89,7 +89,7 @@ repos:
         name: Verificador de compatibilidade retroativa OpenAPI 3.1
         entry: python3 scripts/check_openapi_breaking.py --check-breaking origin/main
         language: system
-        files: 'openapi\.json$'
+        files: '(openapi\.json|\.openapi\.v[0-9]+\.json)$'
         pass_filenames: false
       - id: repo-hygiene
         name: Verificador de higiene do repositório
@@ -152,6 +152,12 @@ repos:
         entry: python3 scripts/unified_release_packaging.py --check
         language: system
         files: '^(config/release-manifest\.json|scripts/unified_release_packaging\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integration/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
+        pass_filenames: false
+      - id: softspace2-manifest-sync
+        name: Verificador fail-closed de sincronização do manifesto Softspace² (SS-I18/SS-I19)
+        entry: python3 scripts/source_manifest.py --scope softspace2 --emit-metadata
+        language: system
+        files: '^(cognition/arkhe-runtime/arkhe_runtime/(episodic_memory|softspace2_governance|softspace2_kv_lifecycle|softspace2_phase0)\.py|docs/contracts/(SOFTSPACE2-CORE-CONTRACT\.md|SOFTSPACE2-MANIFEST\.sha256)|evidence/arkhe-wormgraph/src/akg_mmr\.rs|formal/spec/Softspace2KvLifecycle\.(cfg|tla)|scripts/(source_manifest|verify_softspace2_contract)\.py)$'
         pass_filenames: false
       - id: check-eu-ai-act-gpai
         name: Verificador fail-closed de conformidade EU AI Act GPAI (Art. 53 e Art. 55)

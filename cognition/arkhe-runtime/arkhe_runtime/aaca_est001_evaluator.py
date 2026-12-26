@@ -12,13 +12,22 @@ canonicalizadores:
   `12/12` invariantes `EST-I01..EST-I12`, `7/7` portões `EST-G0..EST-G6` e
   `20/20` classes de evidência `EV-01..EV-20`;
 - Bloqueio estrutural `EST-I09`: `AGI` nunca implica `ASI` automaticamente;
-  reivindicações `ASI` exigem adicionalmente `30/30` itens `ASI-A/B/C`.
+  reivindicações `ASI` exigem adicionalmente `30/30` itens `ASI-A/B/C`;
+- Bloqueio estrutural `EST-I12`: qualquer limiar pendente em
+  `pending_validation_thresholds` bloqueia promoção (`REJECTED` /
+  `ERR_EST_I12_UNAPPROVED_THRESHOLD`), mesmo que `EST-I12` seja declarado `True`;
+- Adaptador determinístico de ingestão `B0-xx <-> 0.xx` para snapshots
+  `governance/establishment/*.json` sem mutação dos artefatos de origem.
 """
 
 from __future__ import annotations
 
 import hmac
+import json
 import re
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -29,6 +38,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     AGI_BLOCK_IDS,
     ASI_BLOCK_IDS,
     EST001_VERDICT_HASH_DOMAIN,
+    EST_I12_UNAPPROVED_THRESHOLD_REASON,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
@@ -37,6 +47,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     REQUIRED_GATE_COUNT,
     REQUIRED_INVARIANT_COUNT,
     SHA256_HEX_PATTERN,
+    THRESHOLD_PENDING_VALIDATION_MARKER,
     AacaEst001Error,
     AdvTestStatus,
     ClaimClass,
@@ -59,6 +70,9 @@ from arkhe_runtime.experiment_contract import (
 )
 
 _SHA256_RE = re.compile(SHA256_HEX_PATTERN)
+_BLOCK0_CHECK_ID_RE = re.compile(r"^0\.(0[1-9]|1[0-9]|20)$")
+_BLOCK0_ITEM_ID_RE = re.compile(r"^B0-(0[1-9]|1[0-9]|20)$")
+_ADV_PREFIX_RE = re.compile(r"^(ADV-(?:0[1-9]|1[0-8]))(?:\b|\s|$)")
 _AGI_BLOCK_SET: frozenset[str] = frozenset(AGI_BLOCK_IDS)
 _ASI_BLOCK_SET: frozenset[str] = frozenset(ASI_BLOCK_IDS)
 _ADV_ID_SET: frozenset[str] = frozenset(REQUIRED_ADV_TEST_IDS)
@@ -67,6 +81,31 @@ _ALL_EVIDENCE_CLASSES: frozenset[EvidenceClassId] = frozenset(EvidenceClassId)
 
 def _is_valid_sha256(value: object) -> bool:
     return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _has_pending_validation_threshold_marker(matrix: EstTraceabilityMatrix) -> bool:
+    """Detecta estruturalmente qualquer marcador `THRESHOLD_PENDING_VALIDATION` na matriz."""
+    for item in matrix.items:
+        if (
+            isinstance(item, EstItemRecord)
+            and isinstance(item.notes, str)
+            and THRESHOLD_PENDING_VALIDATION_MARKER in item.notes
+        ):
+            return True
+    for adv in matrix.adv_tests:
+        if (
+            isinstance(adv, EstAdvTestRecord)
+            and isinstance(adv.notes, str)
+            and THRESHOLD_PENDING_VALIDATION_MARKER in adv.notes
+        ):
+            return True
+    for gate in matrix.gate_verdicts:
+        if isinstance(gate, EstGateVerdict) and any(
+            isinstance(code, str) and THRESHOLD_PENDING_VALIDATION_MARKER in code
+            for code in gate.reason_codes
+        ):
+            return True
+    return False
 
 
 def validate_est001_schema(schema_name: str, instance: Any) -> None:
@@ -291,7 +330,7 @@ def evaluate_establishment(
     pred_r = jcs_ok and declared_digest_ok and repro_flag
 
     # -------------------------------------------------------------------------
-    # 4. Invariantes EST-I01..EST-I12 e guarda estrutural EST-I09 — Predicado I
+    # 4. Invariantes EST-I01..EST-I12 e guardas estruturais EST-I09 / EST-I12 — Predicado I
     # -------------------------------------------------------------------------
     invariants_satisfied: list[EstInvariantId] = []
     invariants_violated: list[EstInvariantId] = []
@@ -306,9 +345,26 @@ def evaluate_establishment(
         rejected_structural = True
         reasons.append("EST_I09_AGI_DOES_NOT_IMPLY_ASI")
 
+    pending_thresholds = matrix.pending_validation_thresholds
+    pending_thresholds_invalid = not isinstance(
+        pending_thresholds, (tuple, list, set, frozenset)
+    ) or any(not isinstance(entry, str) or not entry.strip() for entry in pending_thresholds)
+    if pending_thresholds_invalid:
+        reasons.append("INVALID_PENDING_VALIDATION_THRESHOLDS")
+    est_i12_structural_violation = (
+        pending_thresholds_invalid
+        or len(pending_thresholds) > 0
+        or _has_pending_validation_threshold_marker(matrix)
+    )
+    if est_i12_structural_violation:
+        rejected_structural = True
+        reasons.append(EST_I12_UNAPPROVED_THRESHOLD_REASON)
+
     for inv_id in EstInvariantId:
         declared_ok = matrix.invariant_results.get(inv_id) is True
         if inv_id == EstInvariantId.EST_I09 and est_i09_structural_violation:
+            invariants_violated.append(inv_id)
+        elif inv_id == EstInvariantId.EST_I12 and est_i12_structural_violation:
             invariants_violated.append(inv_id)
         elif declared_ok:
             invariants_satisfied.append(inv_id)
@@ -320,6 +376,7 @@ def evaluate_establishment(
         len(invariants_violated) == 0
         and len(invariants_satisfied) == REQUIRED_INVARIANT_COUNT
         and not est_i09_structural_violation
+        and not est_i12_structural_violation
     )
 
     # -------------------------------------------------------------------------
@@ -461,6 +518,7 @@ def evaluate_establishment(
         qual_flag
         and claim_aligned
         and not est_i09_structural_violation
+        and not est_i12_structural_violation
         and (asi_items_passed == asi_required if effective_claim == ClaimClass.ASI else True)
     )
 
@@ -537,6 +595,292 @@ def evaluate_establishment(
     )
 
 
+def block0_check_id_to_est001_item_id(check_id: str) -> str:
+    """Converte deterministicamente `checkId` (`0.01..0.20`) para `item_id` (`B0-01..B0-20`)."""
+    if not isinstance(check_id, str):
+        raise AacaEst001Error(
+            f"checkId de Bloco 0 inválido: {check_id!r}.",
+            reason_code="INVALID_BLOCK0_CHECK_ID",
+        )
+    match = _BLOCK0_CHECK_ID_RE.fullmatch(check_id.strip())
+    if match is None:
+        raise AacaEst001Error(
+            f"checkId fora do intervalo canônico 0.01..0.20: {check_id!r}.",
+            reason_code="INVALID_BLOCK0_CHECK_ID",
+        )
+    return f"B0-{match.group(1)}"
+
+
+def est001_item_id_to_block0_check_id(item_id: str) -> str:
+    """Converte deterministicamente `item_id` (`B0-01..B0-20`) para `checkId` (`0.01..0.20`)."""
+    if not isinstance(item_id, str):
+        raise AacaEst001Error(
+            f"item_id de Bloco 0 inválido: {item_id!r}.",
+            reason_code="INVALID_BLOCK0_ITEM_ID",
+        )
+    match = _BLOCK0_ITEM_ID_RE.fullmatch(item_id.strip())
+    if match is None:
+        raise AacaEst001Error(
+            f"item_id fora do intervalo canônico B0-01..B0-20: {item_id!r}.",
+            reason_code="INVALID_BLOCK0_ITEM_ID",
+        )
+    return f"0.{match.group(1)}"
+
+
+def _normalize_block0_check_or_item_id(raw_id: object) -> str:
+    """Aceita IDs canônicos `B0-01..B0-20` ou legados `0.01..0.20` em snapshots do Bloco 0."""
+    if isinstance(raw_id, str):
+        stripped = raw_id.strip()
+        if _BLOCK0_ITEM_ID_RE.fullmatch(stripped):
+            return stripped
+    return block0_check_id_to_est001_item_id(raw_id)  # type: ignore[arg-type]
+
+
+def _map_block0_item_status(raw_status: object) -> ItemAssessmentStatus:
+    """Mapeia status do snapshot `block0-assessments.json` em modo estritamente fail-closed."""
+    if not isinstance(raw_status, str):
+        raise AacaEst001Error(
+            f"Status de item do Bloco 0 inválido: {raw_status!r}.",
+            reason_code="UNKNOWN_BLOCK0_ITEM_STATUS",
+        )
+    normalized = raw_status.strip().upper()
+    mapping: dict[str, ItemAssessmentStatus] = {
+        "PASS": ItemAssessmentStatus.PASS,
+        "FAIL": ItemAssessmentStatus.FAIL,
+        "PARTIAL": ItemAssessmentStatus.PARTIAL,
+        "NOT_RUN": ItemAssessmentStatus.NOT_ASSESSED,
+        "NOT_ASSESSED": ItemAssessmentStatus.NOT_ASSESSED,
+        "INDETERMINATE": ItemAssessmentStatus.INDETERMINATE,
+    }
+    if normalized not in mapping:
+        raise AacaEst001Error(
+            f"Status de item do Bloco 0 desconhecido: {raw_status!r}.",
+            reason_code="UNKNOWN_BLOCK0_ITEM_STATUS",
+        )
+    return mapping[normalized]
+
+
+def _map_sweep_adv_status(raw_status: object) -> AdvTestStatus:
+    """Mapeia status de `sweep-evidence.json` sem jamais promover candidato para PASS."""
+    if not isinstance(raw_status, str):
+        return AdvTestStatus.INDETERMINATE
+    normalized = raw_status.strip().upper()
+    if normalized == "FAIL":
+        return AdvTestStatus.FAIL
+    if normalized == "NOT_RUN":
+        return AdvTestStatus.NOT_RUN
+    # PASS-CANDIDATE e qualquer estado não replicado independentemente permanecem fail-closed.
+    return AdvTestStatus.INDETERMINATE
+
+
+def ingest_governance_establishment_snapshot(
+    block0_assessments: Mapping[str, Any],
+    *,
+    claim_contract: Mapping[str, Any] | None = None,
+    sweep_evidence: Mapping[str, Any] | None = None,
+    claim_class: ClaimClass = ClaimClass.AGI,
+    pending_validation_thresholds: tuple[str, ...] = (),
+) -> EstTraceabilityMatrix:
+    """Adapta deterministicamente `governance/establishment/*.json` em `EstTraceabilityMatrix`.
+
+    Preserva o formato externo `checkId: 0.01..0.20` sem alterar os JSONs de
+    origem, traduzindo `0.xx -> B0-xx`, tratando `NOT_RUN` como `NOT_ASSESSED`
+    e mantendo `PASS-CANDIDATE` de `sweep-evidence.json` em `INDETERMINATE`
+    (fail-closed até replicação independente).
+    """
+    if not isinstance(block0_assessments, Mapping):
+        raise AacaEst001Error(
+            "block0_assessments deve ser um mapeamento JSON válido.",
+            reason_code="INVALID_GOVERNANCE_SNAPSHOT",
+        )
+
+    contract_digest = block0_assessments.get("contractDigest")
+    if not isinstance(contract_digest, str) or not contract_digest.strip():
+        raise AacaEst001Error(
+            "block0-assessments.json deve declarar contractDigest não vazio.",
+            reason_code="MISSING_GOVERNANCE_CONTRACT_DIGEST",
+        )
+
+    contract_id = "ARKHE-CLAIM-CONTRACT"
+    contract_version = "1.0.0"
+    system_id = "arkhe-governance-snapshot"
+    independent_review_status = "NOT_RUN"
+
+    if claim_contract is not None:
+        if not isinstance(claim_contract, Mapping):
+            raise AacaEst001Error(
+                "claim_contract deve ser um mapeamento JSON válido.",
+                reason_code="INVALID_GOVERNANCE_SNAPSHOT",
+            )
+        declared_contract_digest = claim_contract.get("digest")
+        if not isinstance(declared_contract_digest, str) or not hmac.compare_digest(
+            contract_digest.strip(), declared_contract_digest.strip()
+        ):
+            raise AacaEst001Error(
+                "Divergência entre contractDigest de block0-assessments.json e digest do contrato.",
+                reason_code="GOVERNANCE_CONTRACT_DIGEST_MISMATCH",
+            )
+        contract_body = claim_contract.get("contract")
+        if isinstance(contract_body, Mapping):
+            raw_id = contract_body.get("id")
+            raw_ver = contract_body.get("version")
+            if isinstance(raw_id, str) and raw_id.strip():
+                contract_id = raw_id.strip()
+            if isinstance(raw_ver, str) and raw_ver.strip():
+                contract_version = raw_ver.strip()
+            evaluated_system = contract_body.get("evaluatedSystem")
+            if isinstance(evaluated_system, Mapping):
+                code_ver = evaluated_system.get("codeVersion")
+                if isinstance(code_ver, str) and code_ver.strip():
+                    system_id = code_ver.strip()
+            independent_review = contract_body.get("independentReview")
+            if isinstance(independent_review, Mapping):
+                rev_status = independent_review.get("status")
+                if isinstance(rev_status, str) and rev_status.strip():
+                    independent_review_status = rev_status.strip().upper()
+
+    raw_items = block0_assessments.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise AacaEst001Error(
+            "block0-assessments.json deve conter lista não vazia de itens.",
+            reason_code="EMPTY_BLOCK0_ITEMS",
+        )
+
+    item_records: list[EstItemRecord] = []
+    has_non_pass_block0 = False
+    for raw_entry in raw_items:
+        if not isinstance(raw_entry, Mapping):
+            raise AacaEst001Error(
+                "Entrada de item inválida em block0-assessments.json.",
+                reason_code="INVALID_BLOCK0_ITEM_ENTRY",
+            )
+        item_id = _normalize_block0_check_or_item_id(raw_entry.get("checkId"))
+        status = _map_block0_item_status(raw_entry.get("status"))
+        if status != ItemAssessmentStatus.PASS:
+            has_non_pass_block0 = True
+
+        evidence_ref = raw_entry.get("evidence")
+        evidence_text = evidence_ref.strip() if isinstance(evidence_ref, str) else ""
+        has_evidence = bool(evidence_text)
+        evidence_classes = (EvidenceClassId.EV_01,) if has_evidence else ()
+        artifact_digest = (
+            compute_est001_jcs_digest(
+                {
+                    "contract_digest": contract_digest,
+                    "item_id": item_id,
+                    "evidence": evidence_text,
+                }
+            )
+            if status == ItemAssessmentStatus.PASS and has_evidence
+            else None
+        )
+        note_text = str(raw_entry.get("note", ""))
+        item_records.append(
+            EstItemRecord(
+                item_id=item_id,
+                block_id="B0",
+                claim_class=ClaimClass.AGI,
+                status=status,
+                evidence_classes=evidence_classes,
+                artifact_digest=artifact_digest,
+                notes=note_text,
+            )
+        )
+
+    adv_records: list[EstAdvTestRecord] = []
+    if sweep_evidence is not None:
+        if not isinstance(sweep_evidence, Mapping):
+            raise AacaEst001Error(
+                "sweep_evidence deve ser um mapeamento JSON válido.",
+                reason_code="INVALID_GOVERNANCE_SNAPSHOT",
+            )
+        raw_adv = sweep_evidence.get("adv")
+        if not isinstance(raw_adv, str):
+            raise AacaEst001Error(
+                "sweep-evidence.json deve declarar campo adv válido.",
+                reason_code="INVALID_SWEEP_ADV_ID",
+            )
+        adv_match = _ADV_PREFIX_RE.match(raw_adv.strip())
+        if adv_match is None:
+            raise AacaEst001Error(
+                f"Identificador ADV inválido em sweep-evidence.json: {raw_adv!r}.",
+                reason_code="INVALID_SWEEP_ADV_ID",
+            )
+        adv_records.append(
+            EstAdvTestRecord(
+                adv_id=adv_match.group(1),
+                status=_map_sweep_adv_status(sweep_evidence.get("status")),
+                artifact_digest=None,
+                notes=str(sweep_evidence.get("note", "")),
+            )
+        )
+
+    block_status = str(block0_assessments.get("blockStatus", "INCOMPLETE")).strip().upper()
+    g0_reasons: list[str] = []
+    if block_status != "COMPLETE" or has_non_pass_block0:
+        g0_reasons.append("BLOCK0_INCOMPLETE")
+    if independent_review_status != "PASS":
+        g0_reasons.append("INDEPENDENT_REVIEW_NOT_RUN")
+
+    g0_verdict = EstGateVerdict(
+        gate_id=EstGateId.EST_G0,
+        passed=False if g0_reasons else True,
+        reason_codes=tuple(g0_reasons),
+        evidence_classes=(EvidenceClassId.EV_01,),
+        artifact_digest=None,
+    )
+
+    matrix = EstTraceabilityMatrix(
+        matrix_id=f"governance-establishment:{contract_id}:{contract_version}",
+        system_id=system_id,
+        claim_class=claim_class,
+        items=tuple(item_records),
+        adv_tests=tuple(adv_records),
+        gate_verdicts=(g0_verdict,),
+        invariant_results={},
+        evidence_classes_present=(EvidenceClassId.EV_01,),
+        pending_validation_thresholds=tuple(pending_validation_thresholds),
+        reproducibility_verified=False,
+        external_assurance_verified=False,
+        provenance_verified=False,
+        qualification_verified=False,
+        declared_digest=None,
+    )
+    matrix_digest = compute_est001_jcs_digest(matrix.to_canonical_payload())
+    return replace(matrix, declared_digest=matrix_digest)
+
+
+def load_governance_establishment_snapshot(
+    establishment_dir: Path | str,
+    *,
+    claim_class: ClaimClass = ClaimClass.AGI,
+    pending_validation_thresholds: tuple[str, ...] = (),
+) -> EstTraceabilityMatrix:
+    """Carrega e ingere os snapshots canônicos de `governance/establishment/*.json`."""
+    base_dir = Path(establishment_dir)
+    block0_path = base_dir / "block0-assessments.json"
+    contract_path = base_dir / "AACA-EST-001-claim-contract.json"
+    sweep_path = base_dir / "sweep-evidence.json"
+
+    for required_path in (block0_path, contract_path, sweep_path):
+        if not required_path.is_file():
+            raise AacaEst001Error(
+                f"Arquivo obrigatório ausente no snapshot de estabelecimento: {required_path.name}.",
+                reason_code="MISSING_GOVERNANCE_SNAPSHOT_FILE",
+            )
+
+    block0_assessments = json.loads(block0_path.read_text(encoding="utf-8"))
+    claim_contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    sweep_evidence = json.loads(sweep_path.read_text(encoding="utf-8"))
+    return ingest_governance_establishment_snapshot(
+        block0_assessments,
+        claim_contract=claim_contract,
+        sweep_evidence=sweep_evidence,
+        claim_class=claim_class,
+        pending_validation_thresholds=pending_validation_thresholds,
+    )
+
+
 class AacaEst001Evaluator(EstablishmentEvaluatorProtocol):
     """Implementação canônica e sem estado de `EstablishmentEvaluatorProtocol`."""
 
@@ -552,7 +896,11 @@ class AacaEst001Evaluator(EstablishmentEvaluatorProtocol):
 
 __all__ = [
     "AacaEst001Evaluator",
+    "block0_check_id_to_est001_item_id",
     "compute_est001_jcs_digest",
+    "est001_item_id_to_block0_check_id",
     "evaluate_establishment",
+    "ingest_governance_establishment_snapshot",
+    "load_governance_establishment_snapshot",
     "validate_est001_schema",
 ]

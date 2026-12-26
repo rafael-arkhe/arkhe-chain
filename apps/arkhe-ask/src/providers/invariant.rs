@@ -57,8 +57,11 @@ async fn send_cross_encoder_request(
             resp.status()
         ));
     }
-    resp.json::<CrossEncoderResponse>()
+    let body_bytes = resp
+        .bytes()
         .await
+        .map_err(|e| format!("falha ao ler resposta do cross-encoder HTTP: {e}"))?;
+    arkhe_rag::from_strict_json_slice::<CrossEncoderResponse>(&body_bytes)
         .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
 }
 

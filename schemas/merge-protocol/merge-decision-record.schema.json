@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arkhe:aaca:merge-decision-record:v1",
+  "title": "AACA Merge Decision Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "repository", "pull_request_number", "source_head_sha", "independent_review", "actiongate", "merge_result", "epistemic_status"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "repository": {"type": "string", "minLength": 3},
+    "pull_request_number": {"type": "integer", "minimum": 1},
+    "source_head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "independent_review": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reviewer_identity", "reviewed_sha", "decision"],
+      "properties": {
+        "reviewer_identity": {"type": ["string", "null"]},
+        "reviewed_sha": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+        "decision": {"enum": ["PENDING", "APPROVE", "REQUEST_CHANGES", "REJECT", "INCONCLUSIVE"]}
+      }
+    },
+    "actiongate": {"type": "object", "additionalProperties": false, "required": ["decision"], "properties": {"decision": {"enum": ["PENDING", "BLOCKED", "READY_FOR_INDEPENDENT_REVIEW", "ELIGIBLE_FOR_HUMAN_MERGE_DECISION"]}}},
+    "merge_result": {"type": "object", "additionalProperties": false, "required": ["status", "merge_commit_sha"], "properties": {"status": {"enum": ["NOT_MERGED", "MERGED", "REVERTED", "CONTAINED"]}, "merge_commit_sha": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}}},
+    "epistemic_status": {"enum": ["NOT_VERIFIED", "VERIFIED_IN_SCOPE", "INCONCLUSIVE", "REJECTED"]}
+  }
+}

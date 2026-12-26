@@ -74,40 +74,40 @@
           "400": {
             "description": "Envelope malformado ou JSON inválido",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           },
           "403": {
             "description": "Violação de isolamento multi-tenant/RLS",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           },
           "409": {
             "description": "Conflito de idempotency_key com payload divergente",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           },
           "422": {
             "description": "Falha fail-closed de canonicalização JCS, SHA-256 ou assinatura desacoplada",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           },
           "503": {
             "description": "Serviço não pronto (dependência ou política FORCE RLS inválida)",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           }
@@ -150,16 +150,16 @@
           "403": {
             "description": "Acesso negado por violação de tenant/RLS",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           },
           "404": {
             "description": "Registro de evidência não encontrado",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           }
@@ -182,8 +182,8 @@
           "503": {
             "description": "Falha fail-closed: dependência indisponível ou política FORCE RLS inválida",
             "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ReadinessResponse" }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
               }
             }
           }
@@ -286,14 +286,45 @@
           "traceparent": { "type": "string" }
         }
       },
-      "ErrorResponse": {
+      "ProblemDetails": {
         "type": "object",
-        "required": ["code", "message", "traceparent"],
+        "description": "Envelope canônico de erro HTTP conforme RFC 9457 (application/problem+json).",
+        "required": ["type", "title", "status", "detail", "code", "traceparent"],
         "properties": {
-          "code": { "type": "string" },
-          "message": { "type": "string" },
-          "traceparent": { "type": "string" }
-        }
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "URI RFC 9457 que identifica a categoria do problema (ex.: urn:arkhe:aaca:problem:err-invalid-envelope)"
+          },
+          "title": {
+            "type": "string",
+            "description": "Resumo curto e legível da categoria do erro HTTP"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "Código de status HTTP gerado pelo servidor de origem"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Explicação sanitizada específica desta ocorrência"
+          },
+          "code": {
+            "type": "string",
+            "description": "Código de erro estável legível por máquina da AACA Evidence API"
+          },
+          "traceparent": {
+            "type": "string",
+            "description": "Cabeçalho W3C traceparent correlacionado à requisição"
+          },
+          "checks": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Extensão RFC 9457 opcional com diagnóstico das sondas de prontidão (/readyz)"
+          }
+        },
+        "additionalProperties": true
       }
     }
   }

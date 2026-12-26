@@ -111,7 +111,7 @@ def _make_runtime_governance_fixture() -> dict[str, object]:
     authority_priv, authority_pub = generate_evaluator_keypair()
     verifier_priv, verifier_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, verifier_pub])
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-aaca-v1",
         policy_authority_id="p0-aaca-authority",
         allowed_scopes=("bounded_algorithm_admission",),

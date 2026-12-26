@@ -547,11 +547,15 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             "podman-containment.v1.schema.json",
             "acal-epistemic-qualification.v1.schema.json",
             "aaca-algorithmic-competence.v1.schema.json",
-            "political-economy-regime.v1.schema.json",
+            "political-economy-concentration.v1.schema.json",
+            "political-economy-regime-observation.v1.schema.json",
+            "political-economy-pol-g3.v1.schema.json",
+            "trusted-base-manifest.v1.schema.json",
         }
         actual = {p.name for p in schema_dir.glob("*.json")}
         self.assertTrue(expected.issubset(actual), msg=f"Missing schemas: {expected - actual}")
         self.assertNotIn("podman-runtime-qualification.v1.schema.json", actual)
+        self.assertNotIn("political-economy-regime.v1.schema.json", actual)
         for name in expected:
             data = json.loads((schema_dir / name).read_text(encoding="utf-8"))
             self.assertEqual(data["$schema"], "https://json-schema.org/draft/2020-12/schema")
@@ -1843,12 +1847,13 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
 
-def _make_pol_g2_payload(**overrides: object) -> dict:
+def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
+    """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""
     base: dict = {
-        "schema": rgc.SCHEMA_POL_G2,
+        "schema": "arkhe-evidence-political-economy-regime/v1",
         "authority": False,
         "gate": rgc.GATE_POL_G2,
-        "policy_gate": rgc.POL_G2_POLICY_GATE,
+        "policy_gate": rgc.GATE_ID_POL_G2,
         "release_tag": "v0.1.0-rc.1",
         "commit_sha": COMMIT_SHA,
         "ci_run_id": "99887771",
@@ -1901,6 +1906,81 @@ def _make_pol_g2_payload(**overrides: object) -> dict:
         "executed_at_utc": "2026-12-24T10:00:00Z",
     }
     base.update(overrides)
+    return base
+
+
+def _make_pol_g2_payload(**overrides: object) -> dict:
+    """Constrói payload canônico de observação POL-G2 com `trusted_base_manifest`."""
+    dimensions: dict[str, float] = {
+        "adoption": 0.42,
+        "employment": 0.03,
+        "wages": 0.02,
+        "concentration": 0.31,
+    }
+    instrument: dict[str, object] = {
+        "instrument_id": "ibge-pnad-ai-panel-v1",
+        "source_uri": "https://dados.gov.br/conjuntos-dados/pnad-continua-automacao-2026",
+        "methodology": "Painel longitudinal trimestral ponderado por setor CNAE e ocupação CBO.",
+        "cadence_days": 90,
+        "unit": "ratio_and_yoy_delta",
+        "uncertainty_bps": 350,
+        "collection_window_utc": "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+    }
+    source_digests: list[str] = [VALID_SHA256]
+    obs_id = "obs-pol-g2-canonical-01"
+    observed_at_utc = "2026-12-20T12:00:00Z"
+    regime_kind = "DIFFUSION_AUGMENTATION"
+
+    base: dict[str, object] = {
+        "schema": rgc.POL_G2_OBSERVATION_SCHEMA,
+        "authority": False,
+        "gate": rgc.GATE_POL_G2,
+        "gate_code": rgc.GATE_ID_POL_G2,
+        "artifact_kind": "measurement",
+        "counts_as_forecast": False,
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887771",
+        "synthetic": False,
+        "observation_id": obs_id,
+        "regime_kind": regime_kind,
+        "dimensions": dimensions,
+        "measurement_instrument": instrument,
+        "source_artifact_digests": source_digests,
+        "observed_at_utc": observed_at_utc,
+        "executed_at_utc": "2026-12-24T10:00:00Z",
+        "trusted_base_manifest": {
+            "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+            "gate_id": rgc.GATE_ID_POL_G2,
+            "source_hash": VALID_SHA256,
+            "binary_hash": VALID_ATTESTATION_DIGEST,
+            "proof_hash": VALID_SHA256,
+            "compiler_version": "python-3.12.3",
+            "trusted_keys": [
+                {
+                    "key_id": "observatory-cosign-key-01",
+                    "algorithm": "cosign-oidc-ecdsa-p256",
+                    "public_key_sha256": VALID_SHA256,
+                }
+            ],
+            "tau_classification": "DERIVADO",
+        },
+    }
+    base.update(overrides)
+    if "observation_digest" not in overrides:
+        canonical_obs_payload = {
+            "artifact_kind": "measurement",
+            "can_grant_authority": False,
+            "counts_as_forecast": False,
+            "dimensions": base["dimensions"],
+            "measurement_instrument": base["measurement_instrument"],
+            "observation_id": str(base["observation_id"]).strip(),
+            "observed_at_utc": str(base["observed_at_utc"]).strip(),
+            "regime_kind": base["regime_kind"],
+            "schema_version": ev.POL_G2_OBS_SCHEMA_VERSION,
+            "source_artifact_digests": list(base["source_artifact_digests"]),
+        }
+        base["observation_digest"] = ev._sha256_jcs_canonical_offline(canonical_obs_payload)
     return base
 
 
@@ -2188,146 +2268,8 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
     def test_pol_g1_rust_python_allowlist_parity(self) -> None:
         test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
 
-    def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
-        import copy
-
-        # 1. Schema Draft 2020-12 fechado deve existir e declarar instrumento + dimensões econômicas.
-        schema_path = ROOT / rgc.POL_G2_EVIDENCE_SCHEMA_REL
-        self.assertTrue(schema_path.is_file(), msg=f"Schema ausente: {schema_path}")
-        schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
-        self.assertEqual(schema_doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
-        self.assertIs(schema_doc["additionalProperties"], False)
-        self.assertIn("measurement_instrument", schema_doc["required"])
-        self.assertIn("economic_dimensions", schema_doc["required"])
-
-        # 2. Bundle POL-G2 válido passa verificação offline (em memória e via arquivo) sem acoplar viability_observatory.
-        valid_bundle = _sign_bundle(
-            _make_pol_g2_payload(), signer_identity="auditor@independent-lab.org"
-        )
-        res_ok = ev.verify_evidence_bundle(valid_bundle)
-        self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
-        self.assertEqual(res_ok["gate"], rgc.GATE_POL_G2)
-        self.assertNotIn("arkhe_runtime.viability_observatory", sys.modules)
-        verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("viability_observatory", verifier_source)
-
-        with tempfile.TemporaryDirectory() as td:
-            bundle_file = _write_signed_bundle(Path(td), "pol-g2.json", copy.deepcopy(valid_bundle))
-            res_file = ev.verify_evidence_file(bundle_file)
-            self.assertTrue(res_file["ok"], msg=res_file["errors"])
-
-        # 3. Ausência do instrumento de medição ou de qualquer campo obrigatório falha fechado.
-        no_instrument = _make_pol_g2_payload()
-        del no_instrument["measurement_instrument"]
-        res_no_inst = ev.verify_evidence_bundle(
-            _sign_bundle(no_instrument, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_no_inst["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res_no_inst["error_codes"])
-
-        for field in (
-            "instrument_id",
-            "methodology",
-            "data_source",
-            "calibration_period",
-            "instrument_spec_sha256",
-            "independent_evaluator",
-        ):
-            with self.subTest(missing_instrument_field=field):
-                payload = _make_pol_g2_payload()
-                del payload["measurement_instrument"][field]
-                res = ev.verify_evidence_bundle(
-                    _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
-                )
-                self.assertFalse(res["ok"])
-                self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res["error_codes"])
-
-        # Placeholder, SHA-256 zerado e avaliador não-independente no instrumento falham fechado.
-        ph_inst = _make_pol_g2_payload()
-        ph_inst["measurement_instrument"]["methodology"] = "TODO"
-        res_ph_inst = ev.verify_evidence_bundle(
-            _sign_bundle(ph_inst, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_ph_inst["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res_ph_inst["error_codes"])
-
-        zero_inst = _make_pol_g2_payload()
-        zero_inst["measurement_instrument"]["instrument_spec_sha256"] = ev.ZERO_SHA256
-        res_zero_inst = ev.verify_evidence_bundle(
-            _sign_bundle(zero_inst, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_zero_inst["ok"])
-        self.assertIn(ev.EVIDENCE_ZERO_SHA256_FORBIDDEN, res_zero_inst["error_codes"])
-
-        self_eval_inst = _make_pol_g2_payload()
-        self_eval_inst["measurement_instrument"]["independent_evaluator"] = "rafael-arkhe"
-        res_self_eval = ev.verify_evidence_bundle(
-            _sign_bundle(self_eval_inst, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_self_eval["ok"])
-        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self_eval["error_codes"])
-
-        # 4. Ausência de economic_dimensions ou de qualquer dimensão obrigatória falha fechado.
-        no_dims = _make_pol_g2_payload()
-        del no_dims["economic_dimensions"]
-        res_no_dims = ev.verify_evidence_bundle(
-            _sign_bundle(no_dims, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_no_dims["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_MISSING, res_no_dims["error_codes"])
-
-        for dim_name in rgc.POL_G2_REQUIRED_DIMENSIONS:
-            with self.subTest(missing_dimension=dim_name):
-                payload = _make_pol_g2_payload()
-                del payload["economic_dimensions"][dim_name]
-                res = ev.verify_evidence_bundle(
-                    _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
-                )
-                self.assertFalse(res["ok"])
-                self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_MISSING, res["error_codes"])
-
-        # 5. Dimensão com status FAIL, valor booleano ou chave extra falha fechado.
-        failed_dim = _make_pol_g2_payload()
-        failed_dim["economic_dimensions"]["compute_concentration"]["status"] = "FAIL"
-        res_failed_dim = ev.verify_evidence_bundle(
-            _sign_bundle(failed_dim, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_failed_dim["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_FAILED, res_failed_dim["error_codes"])
-
-        bool_dim = _make_pol_g2_payload()
-        bool_dim["economic_dimensions"]["capital_distribution"]["value"] = True
-        res_bool_dim = ev.verify_evidence_bundle(
-            _sign_bundle(bool_dim, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_bool_dim["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_INVALID, res_bool_dim["error_codes"])
-
-        extra_key = _make_pol_g2_payload()
-        extra_key["economic_dimensions"]["unexpected_dimension"] = copy.deepcopy(
-            extra_key["economic_dimensions"]["compute_concentration"]
-        )
-        res_extra = ev.verify_evidence_bundle(
-            _sign_bundle(extra_key, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_extra["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES, res_extra["error_codes"])
-
-        # 6. tau_classification bloqueado, regime inválido e policy_gate divergente falham fechado.
-        bad_meta = _make_pol_g2_payload(
-            tau_classification="HIPÓTESE",
-            regime_classification="STABLE",
-            policy_gate="POL-G1",
-        )
-        res_bad_meta = ev.verify_evidence_bundle(
-            _sign_bundle(bad_meta, signer_identity="auditor@independent-lab.org")
-        )
-        self.assertFalse(res_bad_meta["ok"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_TAU_INVALID, res_bad_meta["error_codes"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_REGIME_INVALID, res_bad_meta["error_codes"])
-        self.assertIn(rgc.EVIDENCE_POL_G2_POLICY_GATE_MISMATCH, res_bad_meta["error_codes"])
+    def test_pol_g2_rejects_legacy_schema_and_requires_tcb(self) -> None:
+        test_pol_g2_rejects_legacy_schema_and_requires_tcb()
 
     @staticmethod
     def _make_pol_g3_payload(**overrides: object) -> dict:
@@ -2511,12 +2453,280 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         self.assertFalse(res_self["ok"])
         self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self["error_codes"])
 
+    def test_pol_g3_bundle_validates_against_draft202012_schema(self) -> None:
+        """Valida bundle POL-G3 completo contra Draft 2020-12 resolvendo ./trusted-base-manifest.v1.schema.json."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        pol_g3_schema = json.loads(
+            (schema_dir / "political-economy-pol-g3.v1.schema.json").read_text(encoding="utf-8")
+        )
+        tcb_ref = pol_g3_schema["properties"]["trusted_base_manifest"]["$ref"]
+        sig_ref = pol_g3_schema["properties"]["signature"]["$ref"]
+        self.assertEqual(tcb_ref, "./trusted-base-manifest.v1.schema.json")
+        self.assertEqual(sig_ref, "./signature-envelope.v1.schema.json")
+
+        tcb_schema = json.loads((schema_dir / tcb_ref).resolve().read_text(encoding="utf-8"))
+        sig_schema = json.loads((schema_dir / sig_ref).resolve().read_text(encoding="utf-8"))
+        self.assertEqual(pol_g3_schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertEqual(tcb_schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertEqual(sig_schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+
+        valid_signed, _ = self._sign_pol_g1_ed25519(self._make_pol_g3_payload())
+
+        # Validação completa Draft 2020-12 com resolução offline de $ref quando jsonschema estiver disponível.
+        try:
+            import jsonschema  # type: ignore[import-untyped]
+            from referencing import Registry, Resource  # type: ignore[import-untyped]
+            from referencing.jsonschema import DRAFT202012  # type: ignore[import-untyped]
+        except ImportError:
+            jsonschema = None
+
+        if jsonschema is not None:
+            jsonschema.Draft202012Validator.check_schema(pol_g3_schema)
+            jsonschema.Draft202012Validator.check_schema(tcb_schema)
+            jsonschema.Draft202012Validator.check_schema(sig_schema)
+
+            registry = Registry()
+            for schema_path in sorted(schema_dir.glob("*.json")):
+                doc = json.loads(schema_path.read_text(encoding="utf-8"))
+                resource = Resource.from_contents(doc, default_specification=DRAFT202012)
+                schema_id = doc.get("$id")
+                if isinstance(schema_id, str) and schema_id:
+                    registry = registry.with_resource(schema_id, resource)
+
+            validator = jsonschema.Draft202012Validator(pol_g3_schema, registry=registry)
+            validator.validate(valid_signed)
+
+            # Caso negativo: gate_id fora da enum em trusted-base-manifest.v1.schema.json deve falhar.
+            invalid_gate = copy.deepcopy(valid_signed)
+            invalid_gate["trusted_base_manifest"]["gate_id"] = "POL-G999"
+            with self.assertRaises(jsonschema.ValidationError):
+                validator.validate(invalid_gate)
+
+        # Validação fail-closed independente de biblioteca externa (também ativa em CI stdlib-only).
+        tcb_payload = valid_signed["trusted_base_manifest"]
+        tcb_gate_enum = tcb_schema["properties"]["gate_id"]["enum"]
+        self.assertIn(
+            tcb_payload["gate_id"],
+            tcb_gate_enum,
+            msg=(
+                f"gate_id {tcb_payload['gate_id']!r} ausente na enum de "
+                f"trusted-base-manifest.v1.schema.json: {tcb_gate_enum}"
+            ),
+        )
+        self.assertEqual(tcb_payload["schema"], tcb_schema["properties"]["schema"]["const"])
+        self.assertTrue(set(tcb_schema["required"]).issubset(tcb_payload.keys()))
+        self.assertTrue(set(tcb_payload.keys()).issubset(tcb_schema["properties"].keys()))
+
+        sig_payload = valid_signed["signature"]
+        self.assertEqual(sig_payload["schema"], sig_schema["properties"]["schema"]["const"])
+        self.assertTrue(set(sig_schema["required"]).issubset(sig_payload.keys()))
+        self.assertTrue(set(sig_payload.keys()).issubset(sig_schema["properties"].keys()))
+
     def test_all_ledger_gates_includes_pol_g1_g2_g3(self) -> None:
         self.assertIn(rgc.POL_G1_GATE_CODE, ev.ALL_LEDGER_GATES)
         self.assertIn(rgc.GATE_POL_G2, ev.ALL_LEDGER_GATES)
         self.assertIn(rgc.GATE_POL_G3, ev.ALL_LEDGER_GATES)
         self.assertEqual(ev.ALL_LEDGER_GATES, rgc.ALL_LEDGER_GATES)
+        self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.POL_G2_OBSERVATION_SCHEMA], rgc.GATE_POL_G2)
+        self.assertNotIn("arkhe-evidence-political-economy-regime/v1", ev.SUPPORTED_SCHEMAS)
         self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G3], rgc.GATE_POL_G3)
+
+    def test_pol_g1_g2_g3_bundles_conform_to_root_draft202012_schemas(self) -> None:
+        """Valida bundles completos POL-G1/G2/G3 contra schemas raiz Draft 2020-12 e paridade de gate_id no TCB."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        tcb_schema = json.loads(
+            (schema_dir / "trusted-base-manifest.v1.schema.json").read_text(encoding="utf-8")
+        )
+        sig_schema = json.loads(
+            (schema_dir / "signature-envelope.v1.schema.json").read_text(encoding="utf-8")
+        )
+
+        tcb_gate_enum = tcb_schema["properties"]["gate_id"]["enum"]
+        self.assertEqual(
+            set(tcb_gate_enum),
+            set(rgc.ALLOWED_TCB_GATE_IDS),
+            msg=(
+                "Drift entre trusted-base-manifest.v1.schema.json (properties.gate_id.enum) "
+                "e release_governance_contract.ALLOWED_TCB_GATE_IDS"
+            ),
+        )
+
+        signed_pol_g1, _ = self._sign_pol_g1_ed25519(self._make_pol_g1_payload())
+        signed_pol_g2 = _sign_bundle(
+            _make_pol_g2_payload(), signer_identity="auditor@independent-lab.org"
+        )
+        signed_pol_g3, _ = self._sign_pol_g1_ed25519(self._make_pol_g3_payload())
+
+        cases = (
+            ("POL-G1", "political-economy-concentration.v1.schema.json", signed_pol_g1),
+            ("POL-G2", "political-economy-regime-observation.v1.schema.json", signed_pol_g2),
+            ("POL-G3", "political-economy-pol-g3.v1.schema.json", signed_pol_g3),
+        )
+
+        loaded_root_schemas: dict[str, dict] = {}
+        for gate_label, schema_name, bundle in cases:
+            schema_doc = json.loads((schema_dir / schema_name).read_text(encoding="utf-8"))
+            loaded_root_schemas[schema_name] = schema_doc
+            with self.subTest(gate=gate_label, check="refs_and_tcb_enum"):
+                self.assertEqual(
+                    schema_doc["properties"]["trusted_base_manifest"],
+                    {"$ref": "./trusted-base-manifest.v1.schema.json"},
+                )
+                self.assertEqual(
+                    schema_doc["properties"]["signature"],
+                    {"$ref": "./signature-envelope.v1.schema.json"},
+                )
+                self.assertIn(bundle["trusted_base_manifest"]["gate_id"], tcb_gate_enum)
+
+        try:
+            import jsonschema
+            import referencing
+            import referencing.jsonschema
+        except ImportError:
+            return
+
+        resources = [
+            (
+                doc["$id"],
+                referencing.Resource.from_contents(
+                    doc, default_specification=referencing.jsonschema.DRAFT202012
+                ),
+            )
+            for doc in (tcb_schema, sig_schema, *loaded_root_schemas.values())
+        ]
+        registry = referencing.Registry().with_resources(resources)
+
+        for gate_label, schema_name, bundle in cases:
+            schema_doc = loaded_root_schemas[schema_name]
+            with self.subTest(gate=gate_label, check="draft202012_root_validation"):
+                jsonschema.Draft202012Validator.check_schema(schema_doc)
+                validator = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+                validator.validate(bundle)
+
+                tampered = copy.deepcopy(bundle)
+                tampered["trusted_base_manifest"]["gate_id"] = "POL-G99-INVALID"
+                with self.assertRaises(jsonschema.ValidationError):
+                    validator.validate(tampered)
+
+
+def test_pol_g2_rejects_legacy_schema_and_requires_tcb() -> None:
+    """Teste consumidor fail-closed: rejeita schema legado PR #2088 e exige trusted_base_manifest em POL-G2."""
+    import copy
+
+    # 1. Schema legado do PR #2088 não deve existir; apenas o schema canônico de observação permanece registrado.
+    legacy_schema_path = (
+        ROOT / "schemas" / "release-evidence" / "political-economy-regime.v1.schema.json"
+    )
+    assert not legacy_schema_path.exists(), f"Schema legado ainda existe: {legacy_schema_path}"
+
+    schema_doc = rgc.load_pol_g2_schema(ROOT)
+    assert schema_doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema_doc["additionalProperties"] is False
+    assert schema_doc["properties"]["schema"]["const"] == rgc.POL_G2_OBSERVATION_SCHEMA
+    assert "trusted_base_manifest" in schema_doc["required"]
+    assert schema_doc["properties"]["trusted_base_manifest"] == {
+        "$ref": "./trusted-base-manifest.v1.schema.json"
+    }
+    assert rgc.GATE_ID_POL_G2 in rgc.ALLOWED_TCB_GATE_IDS
+    assert rgc.RELEASE_GATE_ID_BY_CODE[rgc.GATE_POL_G2] == rgc.GATE_ID_POL_G2
+
+    # 2. Bundle legado do PR #2088 deve falhar fechado com EVIDENCE_SCHEMA_UNSUPPORTED.
+    legacy_bundle = _sign_bundle(
+        _make_pol_g2_legacy_payload(), signer_identity="auditor@independent-lab.org"
+    )
+    res_legacy = ev.verify_evidence_bundle(legacy_bundle)
+    assert res_legacy["ok"] is False
+    assert "EVIDENCE_SCHEMA_UNSUPPORTED" in res_legacy["error_codes"]
+    assert not hasattr(ev, "_validate_pol_g2_bundle")
+
+    # 3. Bundle canônico POL-G2 válido com trusted_base_manifest passa verificação offline sem acoplar viability_observatory.
+    valid_bundle = _sign_bundle(
+        _make_pol_g2_payload(), signer_identity="auditor@independent-lab.org"
+    )
+    res_ok = ev.verify_evidence_bundle(valid_bundle)
+    assert res_ok["ok"] is True, res_ok["errors"]
+    assert res_ok["gate"] == rgc.GATE_POL_G2
+    assert res_ok["gate_id"] == rgc.GATE_ID_POL_G2
+    assert res_ok["trusted_base_manifest_verified"] is True
+    assert "arkhe_runtime.viability_observatory" not in sys.modules
+    verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(encoding="utf-8")
+    assert "viability_observatory" not in verifier_source
+
+    with tempfile.TemporaryDirectory() as td:
+        bundle_file = _write_signed_bundle(Path(td), "pol-g2.json", copy.deepcopy(valid_bundle))
+        res_file = ev.verify_evidence_file(bundle_file)
+        assert res_file["ok"] is True, res_file["errors"]
+        assert res_file["trusted_base_manifest_verified"] is True
+
+    # 4. Ausência de trusted_base_manifest ou objeto vazio falha fechado.
+    for bad_tcb in (None, {}):
+        payload = _make_pol_g2_payload()
+        if bad_tcb is None:
+            del payload["trusted_base_manifest"]
+        else:
+            payload["trusted_base_manifest"] = bad_tcb
+        res_tcb = ev.verify_evidence_bundle(
+            _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+        )
+        assert res_tcb["ok"] is False
+        assert rgc.EVIDENCE_TCB_MANIFEST_MISSING in res_tcb["error_codes"]
+
+    # 5. trusted_base_manifest com gate_id divergente ou tau_classification bloqueado falha fechado.
+    wrong_gate_tcb = _make_pol_g2_payload()
+    wrong_gate_tcb["trusted_base_manifest"]["gate_id"] = rgc.GATE_ID_POL_G1
+    res_wrong_gate = ev.verify_evidence_bundle(
+        _sign_bundle(wrong_gate_tcb, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_wrong_gate["ok"] is False
+    assert rgc.EVIDENCE_TCB_GATE_ID_MISMATCH in res_wrong_gate["error_codes"]
+
+    blocked_tau_tcb = _make_pol_g2_payload()
+    blocked_tau_tcb["trusted_base_manifest"]["tau_classification"] = "HIPÓTESE"
+    res_blocked_tau = ev.verify_evidence_bundle(
+        _sign_bundle(blocked_tau_tcb, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_blocked_tau["ok"] is False
+    assert rgc.EVIDENCE_TCB_TAU_BLOCKED in res_blocked_tau["error_codes"]
+
+    # 6. Ausência de instrumento, dimensão obrigatória, forecast disfarçado, digest adulterado ou chave extra falham fechado.
+    no_instrument = _make_pol_g2_payload()
+    del no_instrument["measurement_instrument"]
+    res_no_inst = ev.verify_evidence_bundle(
+        _sign_bundle(no_instrument, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_inst["ok"] is False
+    assert ev.EVIDENCE_POL_G2_INSTRUMENT_INVALID in res_no_inst["error_codes"]
+
+    no_adoption = _make_pol_g2_payload()
+    del no_adoption["dimensions"]["adoption"]
+    res_no_dim = ev.verify_evidence_bundle(
+        _sign_bundle(no_adoption, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_dim["ok"] is False
+    assert ev.EVIDENCE_POL_G2_DIMENSIONS_INVALID in res_no_dim["error_codes"]
+
+    forecast_payload = _make_pol_g2_payload(artifact_kind="forecast", counts_as_forecast=True)
+    res_forecast = ev.verify_evidence_bundle(
+        _sign_bundle(forecast_payload, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_forecast["ok"] is False
+    assert ev.EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN in res_forecast["error_codes"]
+
+    extra_prop = _make_pol_g2_payload(unexpected_field="bypass")
+    res_extra = ev.verify_evidence_bundle(
+        _sign_bundle(extra_prop, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_extra["ok"] is False
+    assert rgc.EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES in res_extra["error_codes"]
+
+    self_signed = _sign_bundle(_make_pol_g2_payload(), signer_identity="rafael-arkhe")
+    res_self = ev.verify_evidence_bundle(self_signed)
+    assert res_self["ok"] is False
+    assert "EVIDENCE_INDEPENDENCE_VIOLATION" in res_self["error_codes"]
 
 
 def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str, ...]:

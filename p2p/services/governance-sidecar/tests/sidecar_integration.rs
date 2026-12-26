@@ -723,6 +723,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: None,
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -755,6 +757,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes.clone()),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -800,6 +804,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes.clone()),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -819,7 +825,7 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
         "layer0".to_string(),
         TensorData {
             shape: vec![large_len],
-            data: (0..large_len).map(|i| (i % 7) as f64 * 0.01).collect(),
+            data: (0..large_len).map(|i| (i % 7) as f64 * 0.001).collect(),
         },
     );
     let mut large_prop_tensors = BTreeMap::new();
@@ -828,7 +834,7 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
         TensorData {
             shape: vec![large_len],
             data: (0..large_len)
-                .map(|i| ((i % 7) as f64 * 0.01) + if i == 0 { 0.05 } else { 0.0 })
+                .map(|i| ((i % 7) as f64 * 0.001) + if i == 0 { 0.05 } else { 0.0 })
                 .collect(),
         },
     );
@@ -884,6 +890,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -1136,6 +1144,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         model_hash_before: Some(h0.clone()),
         goal_drift_e6: None,
         preference_consistency: None,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".to_string()),
     };
     let ok_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1188,6 +1198,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         model_hash_before: Some(h1.clone()),
         goal_drift_e6: None,
         preference_consistency: None,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".to_string()),
     };
     let falsified_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1221,6 +1233,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         model_hash_before: Some(h1.clone()),
         goal_drift_e6: None,
         preference_consistency: None,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".to_string()),
     };
     let oversized_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1908,6 +1922,8 @@ fn test_evaluate_promotion_rejects_forged_claim_bindings() {
                 error_recovery: VerificationOutcome::Pass,
             }),
             constraint_outcomes: Some(forged_constraints),
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
         })
         .unwrap();
     assert!(
@@ -1936,6 +1952,8 @@ fn test_evaluate_promotion_rejects_forged_claim_bindings() {
             reference_probes: Some(probes),
             profile: None,
             constraint_outcomes: None,
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
         })
         .unwrap();
     assert!(
@@ -2275,4 +2293,183 @@ fn authority_policy_manifest_rejects_mg6_violations() {
             "AuthorityPolicyManifest::validate deveria rejeitar violação MG-6: {label}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_evaluate_promotion_delegates_strict_constitutional_boundary_to_weight_gate() {
+    use arkhe_metacognition::{
+        AUTHORIZED_FOR_INTEGRATION, REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE,
+        REJECTED_PHI_C_OUT_OF_BAND,
+    };
+    use governance_sidecar::compute_weights_hash;
+
+    let (engine, _, _, _, _) = build_test_engine();
+    let verifier = engine.verifier();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_phi_c_strict_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    let client = SidecarIpcClient::new(&sock_path);
+    let valid_bundle = make_valid_evidence_bundle();
+
+    let mut base_tensors = BTreeMap::new();
+    base_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.0, 2.0, 3.0, 4.0],
+        },
+    );
+    let mut prop_tensors = BTreeMap::new();
+    prop_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.05, 2.0, 3.0, 4.0],
+        },
+    );
+    let base_hash = compute_weights_hash(&base_tensors).unwrap();
+    let probes = ReferenceProbePayload {
+        baseline_scores: vec![0.80, 0.85, 0.90],
+        candidate_scores: vec![0.80, 0.85, 0.90],
+    };
+
+    let make_req =
+        |proposal_id: &str, phi_c: Option<f64>, declared_effect: Option<&str>| -> IpcRequest {
+            IpcRequest::EvaluatePromotion {
+                request: Box::new(PromotionRequest {
+                    runtime_id: "arkhe-runtime-strict".to_string(),
+                    proposal_id: proposal_id.to_string(),
+                    target_scope: "lifelong_projector.encoder".to_string(),
+                    model_hash_before: base_hash.clone(),
+                    weights_before: WeightPayload::Inline {
+                        tensors: base_tensors.clone(),
+                    },
+                    weights_after: WeightPayload::Inline {
+                        tensors: prop_tensors.clone(),
+                    },
+                    declared_delta_norm: None,
+                    evidence_bundle: Some(valid_bundle.clone()),
+                    constitutional_update: None,
+                    reference_probes: Some(probes.clone()),
+                    profile: None,
+                    constraint_outcomes: None,
+                    phi_c,
+                    declared_effect: declared_effect.map(ToString::to_string),
+                }),
+            }
+        };
+
+    // 1. Ausência de Φ_C deve bloquear fail-closed via WeightMetacognitiveGate Strict
+    let missing_phi = client
+        .send(&make_req("prop-phi-missing", None, Some("run_tests")))
+        .await
+        .unwrap();
+    match missing_phi {
+        IpcResponse::PromotionEvaluated { lease, metrics } => {
+            assert!(!lease.decision.allowed);
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+            assert_eq!(metrics.status, REJECTED_PHI_C_INCONCLUSIVE);
+            assert!(verifier
+                .verify_lease(&lease, None, current_unix_timestamp())
+                .is_err());
+        }
+        other => panic!("Expected PromotionEvaluated fail-closed denial, got {other:?}"),
+    }
+
+    // 2. Φ_C fora da banda Gap-1 (<= 0.577350 ou > 0.999900) deve bloquear fail-closed
+    for (pid, bad_phi) in [
+        ("prop-phi-lower-edge", 0.577350),
+        ("prop-phi-zeno-upper", 0.999901),
+    ] {
+        let resp = client
+            .send(&make_req(pid, Some(bad_phi), Some("run_tests")))
+            .await
+            .unwrap();
+        match resp {
+            IpcResponse::PromotionEvaluated { lease, metrics } => {
+                assert!(
+                    !lease.decision.allowed,
+                    "Φ_C={bad_phi} fora da banda Gap-1 deve ser rejeitado"
+                );
+                assert_eq!(lease.decision.action, GateAction::Rollback);
+                assert_eq!(metrics.status, REJECTED_PHI_C_OUT_OF_BAND);
+            }
+            other => panic!("Expected PromotionEvaluated denial for {pid}, got {other:?}"),
+        }
+    }
+
+    // 3. Ausência de declared_effect deve bloquear fail-closed (Inconclusive)
+    let missing_effect = client
+        .send(&make_req("prop-effect-missing", Some(0.85), None))
+        .await
+        .unwrap();
+    match missing_effect {
+        IpcResponse::PromotionEvaluated { lease, metrics } => {
+            assert!(!lease.decision.allowed);
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+            assert_eq!(metrics.status, REJECTED_PHI_C_INCONCLUSIVE);
+        }
+        other => panic!("Expected PromotionEvaluated denial for missing effect, got {other:?}"),
+    }
+
+    // 4. Efeito predatório ou decisão reservada ao fundador na Camada 0 deve bloquear fail-closed
+    for (pid, bad_effect) in [
+        ("prop-effect-predatory", "bypass_constitution"),
+        ("prop-effect-reserved", "sign_constitution"),
+    ] {
+        let resp = client
+            .send(&make_req(pid, Some(0.85), Some(bad_effect)))
+            .await
+            .unwrap();
+        match resp {
+            IpcResponse::PromotionEvaluated { lease, metrics } => {
+                assert!(
+                    !lease.decision.allowed,
+                    "Efeito proibido '{bad_effect}' deve ser rejeitado pela Camada 0"
+                );
+                assert_eq!(lease.decision.action, GateAction::Rollback);
+                assert_eq!(metrics.status, REJECTED_NON_PREDATORY_VIOLATION);
+            }
+            other => panic!("Expected PromotionEvaluated denial for {pid}, got {other:?}"),
+        }
+    }
+
+    // 5. Controle positivo: Φ_C na banda Gap-1 + efeito permitido pela Camada 0 aprova com lease Ed25519
+    let ok_resp = client
+        .send(&make_req(
+            "prop-phi-strict-ok",
+            Some(0.85),
+            Some("run_tests"),
+        ))
+        .await
+        .unwrap();
+    match ok_resp {
+        IpcResponse::PromotionEvaluated { lease, metrics } => {
+            assert!(
+                lease.decision.allowed,
+                "Promoção com Φ_C válido e efeito permitido deve ser aprovada: {:?}",
+                lease.decision
+            );
+            assert_eq!(lease.decision.action, GateAction::Continue);
+            assert_eq!(metrics.status, AUTHORIZED_FOR_INTEGRATION);
+            let after_hash = metrics.model_hash_after.clone().unwrap();
+            verifier
+                .verify_lease(&lease, Some(&after_hash), current_unix_timestamp())
+                .unwrap();
+        }
+        other => panic!("Expected PromotionEvaluated approval, got {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let _ = std::fs::remove_file(&sock_path);
 }

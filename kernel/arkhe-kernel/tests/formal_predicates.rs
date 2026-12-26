@@ -119,16 +119,20 @@ fn base(
         intent_type: WorkIntentType::ApproveExpense,
         target,
         parameters_digest: output,
-        context: vec![
-            ContextEntry {
-                kind: ContextKind::SourceReport,
-                hash: input,
-            },
-            ContextEntry {
-                kind: ContextKind::AnalysisRecord,
-                hash: worker.digest(),
-            },
-        ],
+        context: [
+            vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: input,
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker.digest(),
+                },
+            ],
+            agi_test_gate::nominal_constitutional_signals(),
+        ]
+        .concat(),
         context_refs: vec![],
         request_identity: RequestIdentity::new(b"formal-1"),
         claimed_created_at: std::time::SystemTime::now()

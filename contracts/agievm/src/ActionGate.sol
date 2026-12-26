@@ -7,7 +7,7 @@ import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {IChatModel} from "./IChatModel.sol";
 import {IDualFactorGroth16Verifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
-import {IHTNStepVerifier, IHTNOodStepVerifier} from "./IHTNStepVerifier.sol";
+import {IHTNCompositionalStepVerifier, IHTNStepVerifier, IHTNOodStepVerifier} from "./IHTNStepVerifier.sol";
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
@@ -55,7 +55,11 @@ contract ActionGate {
         STATE_TRANSITION
     }
 
-    /// @notice Fronteira de agência entre chamadas puramente epistêmicas e ações infraestruturais executáveis.
+    /// @notice Fronteira de agência entre chamadas puramente epistêmicas (`EPISTEMIC_ADVISORY`) e ações
+    ///         infraestruturais executáveis (`INFRASTRUCTURAL_EXECUTABLE`, cobrindo `TOOL_CALL` e
+    ///         `STATE_TRANSITION`). Toda `ActionType` classificada em `INFRASTRUCTURAL_EXECUTABLE` exige
+    ///         obrigatoriamente OW-G2 (atestação TEE/prova) e OW-G3 (ancoragem probatória atestada) para
+    ///         modelos open-weight em modo estritamente fail-closed.
     enum AgencyThreshold {
         EPISTEMIC_ADVISORY,
         INFRASTRUCTURAL_EXECUTABLE
@@ -926,9 +930,9 @@ contract ActionGate {
         );
     }
 
-    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL`) vinculada a um recibo BitLLM
-    ///         com atestação TEE e política de microkernel, ancorando `AttestedEvidentiaryAnchoring` no
-    ///         `WormGraphReceiptAnchor` em modo estritamente fail-closed.
+    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`)
+    ///         vinculada a um recibo BitLLM com atestação TEE e política de microkernel, ancorando
+    ///         `AttestedEvidentiaryAnchoring` no `WormGraphReceiptAnchor` em modo estritamente fail-closed.
     function executeRequestV2WithBitLlmReceipt(
         ActionRequestV2 calldata req,
         IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
@@ -1048,6 +1052,11 @@ contract ActionGate {
                         _haltPlanHorizon(req.planId, req.stepIndex, oodReason, req.proposalHash, req.modelId);
                         return _shortCircuitGFail(oodReason, req.proposalHash);
                     }
+                    (bool compAllowed, bytes32 compReason) = _verifyCompositionalTrajectory(req);
+                    if (!compAllowed) {
+                        _haltPlanHorizon(req.planId, req.stepIndex, compReason, req.proposalHash, req.modelId);
+                        return _shortCircuitGFail(compReason, req.proposalHash);
+                    }
                 }
             }
             if ((req.capabilityFlags & CAP_HTN_STEP) != 0) {
@@ -1112,7 +1121,8 @@ contract ActionGate {
 
         // 6a. G4: Validação fail-closed do recibo de inferência BitLLM e exigência de ancoragem probatória atestada
         bool hasV2ProofAttestation = digests.hasProofEnvelope || digests.hasDualFactor;
-        bool requiresAttestedAnchoring = req.actionType == ActionType.TOOL_CALL
+        bool requiresAttestedAnchoring = classifyAgencyThreshold(req.actionType)
+                == AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE
             && (hasBitLlmReceipt || (_isOpenWeightModel(req.modelId) && !hasV2ProofAttestation));
         if (requiresAttestedAnchoring && (!hasBitLlmReceipt || address(receiptAnchor) == address(0))) {
             revert MissingAttestedEvidentiaryAnchor();
@@ -1212,8 +1222,8 @@ contract ActionGate {
 
         if (requiresAttestedAnchoring) {
             if (
-                address(receiptAnchor) == address(0) || !hasBitLlmReceipt
-                    || bitLlmReceipt.teeQuoteHash == bytes32(0) || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
+                address(receiptAnchor) == address(0) || !hasBitLlmReceipt || bitLlmReceipt.teeQuoteHash == bytes32(0)
+                    || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
             ) {
                 revert MissingAttestedEvidentiaryAnchor();
             }
@@ -1247,6 +1257,9 @@ contract ActionGate {
         if (isV2 && (req.capabilityFlags & CAP_HTN_STEP) != 0) {
             htnStepVerifier.recordStep(req.planId, req.stepIndex, receiptHash);
         }
+        if (isV2 && req.planId != bytes32(0) && address(htnStepVerifier) != address(0)) {
+            _recordCompositionalTrajectory(req, receiptHash);
+        }
 
         return GateResult({
             approved: true,
@@ -1258,13 +1271,25 @@ contract ActionGate {
         });
     }
 
-    /// @dev Indica se `modelId` possui hash de pesos open-weight registrado no `ModelRegistry`.
+    /// @dev Indica se `modelId` é classificado como modelo open-weight no `ModelRegistry`
+    ///      (via `modelWeightsHash`, `openWeightSpec.isOpenWeight` ou `isOpenWeightAdvisoryOnly`).
     function _isOpenWeightModel(bytes32 modelId) internal view returns (bool) {
         try modelRegistry.modelWeightsHash(modelId) returns (bytes32 weightsHash) {
-            return weightsHash != bytes32(0);
-        } catch {
-            return false;
-        }
+            if (weightsHash != bytes32(0)) {
+                return true;
+            }
+        } catch {}
+        try modelRegistry.openWeightSpec(modelId) returns (ModelRegistry.OpenWeightSpec memory spec) {
+            if (spec.isOpenWeight) {
+                return true;
+            }
+        } catch {}
+        try modelRegistry.isOpenWeightAdvisoryOnly(modelId) returns (bool advisoryOnly) {
+            if (advisoryOnly) {
+                return true;
+            }
+        } catch {}
+        return false;
     }
 
     /// @dev Valida o recibo BitLLM na camada G4 em modo estritamente fail-closed.
@@ -1325,6 +1350,13 @@ contract ActionGate {
     }
 
     /// @notice Classifica `ActionType` na fronteira de agência (`AgencyThreshold`) em modo fail-closed.
+    /// @dev Invariante canônica de interface (OW-G2 / OW-G3):
+    ///      - Apenas `ActionType.CHAT` é classificado como `AgencyThreshold.EPISTEMIC_ADVISORY`.
+    ///      - Toda outra `ActionType` (incluindo `ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`)
+    ///        é classificada como `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` e DEVE exigir
+    ///        obrigatoriamente OW-G2 (`CAP_PROOF_ENVELOPE`, `CAP_DUAL_FACTOR_BN254_TEE` ou recibo
+    ///        BitLLM/TEE válido) e OW-G3 (`AttestedEvidentiaryAnchoring` via `WormGraphReceiptAnchor`)
+    ///        para modelos open-weight, sem filtros ad-hoc por variante.
     function classifyAgencyThreshold(ActionType actionType) public pure returns (AgencyThreshold) {
         if (actionType == ActionType.CHAT) {
             return AgencyThreshold.EPISTEMIC_ADVISORY;
@@ -1333,9 +1365,10 @@ contract ActionGate {
     }
 
     /// @dev Enforcement fail-closed da fronteira `AgencyThreshold` para modelos open-weight.
-    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita `ActionType.TOOL_CALL`
-    ///      quando `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE +
-    ///      recibo probatório válido (independentemente de `capabilityFlags` opt-in).
+    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita toda ação classificada em
+    ///      `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` (`TOOL_CALL` e `STATE_TRANSITION`) quando
+    ///      `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE + recibo
+    ///      probatório válido (independentemente de `capabilityFlags` opt-in).
     function _enforceAgencyThreshold(
         ActionRequestV2 memory req,
         bytes32 messageHash,
@@ -1696,9 +1729,10 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED);
     }
 
-    /// @dev Enforça o `AgencyThreshold` em modo fail-closed: modelos registrados como open-weight
-    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em `ActionType.TOOL_CALL`
-    ///      exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`.
+    /// @dev Enforça o `AgencyThreshold` (OW-G2) em modo fail-closed: modelos registrados como open-weight
+    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em qualquer `ActionType` classificada
+    ///      como `AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE` (`TOOL_CALL` e `STATE_TRANSITION`) exigem
+    ///      obrigatoriamente `CAP_PROOF_ENVELOPE`, `CAP_DUAL_FACTOR_BN254_TEE` ou recibo BitLLM/TEE.
     function _checkAgencyThreshold(
         bytes32 modelId,
         ActionType actionType,
@@ -1707,7 +1741,10 @@ contract ActionGate {
         bool hasDualFactor,
         bool hasBitLlmReceipt
     ) internal view returns (bool ok, bytes32 reasonCode) {
-        if (!isV2 || actionType != ActionType.TOOL_CALL || hasBitLlmReceipt) {
+        if (
+            !isV2 || classifyAgencyThreshold(actionType) != AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE
+                || hasBitLlmReceipt
+        ) {
             return (true, ReasonCodes.APPROVED);
         }
         bytes32 weightsHash;
@@ -1907,6 +1944,71 @@ contract ActionGate {
             return (true, ReasonCodes.APPROVED);
         } catch {
             return (false, ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION);
+        }
+    }
+
+    /// @dev Avalia o estado composicional acumulado (`cumulativeRiskBps`, `trajectoryMask`) antes de `chat()`,
+    ///      propagando revert `PlanHorizonHalted` quando a composição viola a política on-chain.
+    function _verifyCompositionalTrajectory(ActionRequestV2 memory req)
+        internal
+        view
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        address verifierAddr = address(htnStepVerifier);
+        if (verifierAddr == address(0) || verifierAddr.code.length == 0) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        bytes32 effectiveScope = req.actionScope != bytes32(0) ? req.actionScope : defaultActionScope;
+        IHTNStepVerifier.CompositionalStepContext memory ctx = IHTNStepVerifier.CompositionalStepContext({
+            planId: req.planId,
+            stepIndex: req.stepIndex,
+            parentReceiptHash: req.parentReceiptHash,
+            proposalHash: req.proposalHash,
+            modelId: req.modelId,
+            actionScope: effectiveScope,
+            skillId: req.skillId,
+            capabilityFlags: req.capabilityFlags,
+            cumulativeRiskBps: 0,
+            trajectoryMask: 0
+        });
+        try IHTNCompositionalStepVerifier(verifierAddr).verifyCompositionalStep(ctx) returns (
+            bool compOk, uint256, uint256, bytes32 reason
+        ) {
+            if (!compOk) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION : reason);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch (bytes memory revertData) {
+            if (revertData.length >= 4 && bytes4(revertData) == IHTNStepVerifier.PlanHorizonHalted.selector) {
+                assembly ("memory-safe") {
+                    revert(add(revertData, 32), mload(revertData))
+                }
+            }
+            // Retrocompatibilidade para implementações legadas de IHTNStepVerifier sem extensão composicional.
+            if (revertData.length == 0) {
+                return (true, ReasonCodes.APPROVED);
+            }
+            return (false, ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION);
+        }
+    }
+
+    /// @dev Atualiza o acumulador composicional on-chain após execução e ancoragem do recibo.
+    function _recordCompositionalTrajectory(ActionRequestV2 memory req, bytes32 receiptHash) private {
+        address verifierAddr = address(htnStepVerifier);
+        if (verifierAddr == address(0) || verifierAddr.code.length == 0) {
+            return;
+        }
+        bytes32 effectiveScope = req.actionScope != bytes32(0) ? req.actionScope : defaultActionScope;
+        try IHTNCompositionalStepVerifier(verifierAddr)
+            .recordCompositionalStep(
+                req.planId, req.stepIndex, receiptHash, effectiveScope, req.skillId, req.capabilityFlags
+            ) {}
+        catch (bytes memory revertData) {
+            if (revertData.length >= 4 && bytes4(revertData) == IHTNStepVerifier.PlanHorizonHalted.selector) {
+                assembly ("memory-safe") {
+                    revert(add(revertData, 32), mload(revertData))
+                }
+            }
         }
     }
 

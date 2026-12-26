@@ -10,11 +10,24 @@ interface IHTNStepVerifier {
     /// @notice Erro de interrupção fail-closed de horizonte quando um passo multi-passo viola o envelope OOD.
     error HorizonOodHalted(bytes32 planId, uint256 stepIndex, bytes32 reasonCode);
 
+    /// @notice Erro de interrupção fail-closed de horizonte quando a composição acumulada de passos viola a política.
+    error PlanHorizonHalted(
+        bytes32 planId, uint256 stepIndex, uint256 cumulativeRiskBps, uint256 trajectoryMask, bytes32 reasonCode
+    );
+
     /// @notice Estado do último passo HTN executado e ancorado para um `planId`.
     struct PlanProgress {
         uint256 lastStepIndex;
         bytes32 lastReceiptHash;
         bool initialized;
+    }
+
+    /// @notice Estado composicional acumulado on-chain de uma trajetória multi-passo (`planId`).
+    struct TrajectoryState {
+        uint256 cumulativeRiskBps;
+        uint256 trajectoryMask;
+        uint256 lastStepIndex;
+        bool halted;
     }
 
     /// @notice Contexto canônico de avaliação OOD de um passo em uma cadeia multi-passo (`planId`).
@@ -28,8 +41,27 @@ interface IHTNStepVerifier {
         uint256 capabilityFlags;
     }
 
+    /// @notice Contexto canônico de avaliação composicional de um passo multi-passo (`planId`).
+    struct CompositionalStepContext {
+        bytes32 planId;
+        uint256 stepIndex;
+        bytes32 parentReceiptHash;
+        bytes32 proposalHash;
+        bytes32 modelId;
+        bytes32 actionScope;
+        bytes32 skillId;
+        uint256 capabilityFlags;
+        uint256 cumulativeRiskBps;
+        uint256 trajectoryMask;
+    }
+
     /// @notice Emitido quando um passo HTN aprovado e ancorado é registrado on-chain.
     event HtnStepRecorded(bytes32 indexed planId, uint256 indexed stepIndex, bytes32 indexed receiptHash);
+
+    /// @notice Emitido quando a trajetória composicional de um plano é atualizada on-chain.
+    event CompositionalTrajectoryUpdated(
+        bytes32 indexed planId, uint256 indexed stepIndex, uint256 cumulativeRiskBps, uint256 trajectoryMask
+    );
 
     /// @notice Emitido quando um plano multi-passo é interrompido em modo fail-closed por violação OOD.
     event HtnPlanHalted(
@@ -72,4 +104,30 @@ interface IHTNOodStepVerifier is IHTNStepVerifier {
 
     /// @notice Interrompe permanentemente o plano `planId` após detecção de violação OOD no `ActionGate`.
     function haltPlan(bytes32 planId, uint256 stepIndex, bytes32 reasonCode, bytes32 proposalHash) external;
+}
+
+/// @title IHTNCompositionalStepVerifier
+/// @notice Extensão da interface `IHTNStepVerifier` para acumulação on-chain de `cumulativeRiskBps`
+///         e `trajectoryMask` e interrupção fail-closed com `PlanHorizonHalted`.
+interface IHTNCompositionalStepVerifier is IHTNOodStepVerifier {
+    /// @notice Valida se o passo descrito por `ctx` respeita a política composicional da trajetória.
+    /// @dev Reverte em modo fail-closed com `PlanHorizonHalted` quando a composição acumulada
+    ///      excede `maxCumulativeRiskBps`, ativa uma `forbiddenTrajectoryMask` ou encontra o plano interrompido.
+    function verifyCompositionalStep(CompositionalStepContext calldata ctx)
+        external
+        view
+        returns (bool allowed, uint256 cumulativeRiskBps, uint256 trajectoryMask, bytes32 reasonCode);
+
+    /// @notice Registra e acumula on-chain `cumulativeRiskBps` e `trajectoryMask` após aprovação pelo `ActionGate`.
+    function recordCompositionalStep(
+        bytes32 planId,
+        uint256 stepIndex,
+        bytes32 receiptHash,
+        bytes32 actionScope,
+        bytes32 skillId,
+        uint256 capabilityFlags
+    ) external returns (uint256 cumulativeRiskBps, uint256 trajectoryMask);
+
+    /// @notice Retorna o estado composicional acumulado atual para um `planId`.
+    function getTrajectoryState(bytes32 planId) external view returns (TrajectoryState memory);
 }

@@ -6,6 +6,7 @@ Usa apenas a biblioteca padrão do Python para validar:
 - rustc / cargo (alinhados ao canal de rust-toolchain.toml)
 - uv
 - pnpm (obrigatório quando pnpm-lock.yaml existe na raiz do repositório)
+- go (obrigatório quando go.mod existe no repositório, ex.: evidence/aaca-evidence-api/go.mod)
 - docker ou podman (binário e acesso real ao daemon via `info`)
 - forge (opcional por padrão; obrigatório com --require-foundry)
 - ambiente Linux/systemd (`RLIMIT_NOFILE`, `fs.inotify.max_user_watches`, `systemctl is-system-running`)
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import os
 import re
 import shutil
 import socket
@@ -42,6 +44,7 @@ DEFAULT_PYTHON_MIN = (3, 11, 0)
 DEFAULT_PYTHON_MAX_EXCL = (3, 14, 0)
 DEFAULT_UV_MIN = (0, 1, 0)
 DEFAULT_PNPM_MIN = (9, 0, 0)
+DEFAULT_GO_MIN = (1, 24, 0)
 MIN_RLIMIT_NOFILE = 4096
 MIN_INOTIFY_MAX_USER_WATCHES = 65536
 RUNTIME_PORTS: tuple[tuple[str, int], ...] = (
@@ -50,6 +53,26 @@ RUNTIME_PORTS: tuple[tuple[str, int], ...] = (
     ("redis", 6379),
 )
 SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+GO_MOD_DIRECTIVE_RE = re.compile(r"^\s*go\s+(\d+\.\d+(?:\.\d+)?)\b", re.MULTILINE)
+GO_MOD_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "target",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".next",
+        ".angular",
+        "playwright-report",
+        "test-results",
+    }
+)
 
 ProbeFn = Callable[[list[str]], tuple[int, str]]
 RlimitProbeFn = Callable[[], tuple[int, int] | None]
@@ -248,6 +271,30 @@ def read_pnpm_min_version(repo_root: Path) -> tuple[int, int, int]:
         if parsed is not None:
             return parsed
     return DEFAULT_PNPM_MIN
+
+
+def read_go_min_version(repo_root: Path) -> tuple[int, int, int] | None:
+    """Detecta `go.mod` no repositório e retorna a maior versão mínima `go X.Y` declarada."""
+    go_mod_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in GO_MOD_SKIP_DIRS]
+        if "go.mod" in filenames:
+            go_mod_files.append(Path(dirpath) / "go.mod")
+    if not go_mod_files:
+        return None
+
+    versions: list[tuple[int, int, int]] = []
+    for go_mod in sorted(go_mod_files):
+        try:
+            content = go_mod.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        match = GO_MOD_DIRECTIVE_RE.search(content)
+        if match is not None:
+            parsed = parse_version(match.group(1))
+            if parsed is not None:
+                versions.append(parsed)
+    return max(versions) if versions else DEFAULT_GO_MIN
 
 
 def _check_min_tool(
@@ -593,6 +640,7 @@ def run_doctor(
     require_foundry: bool = False,
     require_scaffolding: bool = False,
     require_pnpm: bool | None = None,
+    require_go: bool | None = None,
     require_container: bool = True,
     check_runtime_ports: bool = False,
     skip_system_checks: bool = False,
@@ -612,6 +660,8 @@ def run_doctor(
     pnpm_required = (
         (resolved_root / "pnpm-lock.yaml").is_file() if require_pnpm is None else require_pnpm
     )
+    go_min = read_go_min_version(resolved_root)
+    go_required = (go_min is not None) if require_go is None else require_go
 
     checks: list[ToolCheck] = [
         _check_python(py_min, py_max, probe=probe),
@@ -656,6 +706,22 @@ def run_doctor(
                 pnpm_min,
                 required=True,
                 install_hint=f"Instale pnpm (>={format_version(pnpm_min)}) via corepack enable && corepack prepare pnpm@{format_version(pnpm_min)} --activate.",
+                probe=probe,
+            )
+        )
+
+    if go_required:
+        effective_go_min = go_min if go_min is not None else DEFAULT_GO_MIN
+        checks.append(
+            _check_min_tool(
+                "go",
+                ["go", "version"],
+                effective_go_min,
+                required=True,
+                install_hint=(
+                    f"Instale Go (>={format_version(effective_go_min)}) alinhado ao `go.mod` "
+                    "do repositório: https://go.dev/dl/"
+                ),
                 probe=probe,
             )
         )

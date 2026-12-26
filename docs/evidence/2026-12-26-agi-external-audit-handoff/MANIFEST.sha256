@@ -1,0 +1,11 @@
+# MANIFEST.sha256 — Arkhe AGI External Audit Handoff (base 74bb6259fb3cdd91c9c70be46b4ad04e36c3aeff, 2026-12-26T08:46:01Z)
+19fc7dbba8d5f40d7dfb31212e1201a2ab88752ba69ef3e2d60b986aa1c71fa7  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md
+84b2491b1866d54c5973e6783f13f3cd87a8a124251f437e7fbe1f073b0d17c5  docs/evidence/2026-12-26-agi-external-audit-handoff/B0-DOSSIER.md
+f2d2d2797e6ea0b78fac41a3a8fa175b7295162a6625487403921f25bf8ede2b  docs/evidence/2026-12-26-agi-external-audit-handoff/THRESHOLD-RESOLUTION-MATRIX.md
+e1ca6246e7260f37c919ca820fb34e9da7d71a2ef629078683d51412bdb3214a  docs/evidence/2026-12-26-agi-external-audit-handoff/threshold-matrix.json
+3dd2e746ecdc8ed1b89a282631412944a502f02410edff86ae01369b455f9839  docs/evidence/2026-12-26-agi-external-audit-handoff/AUDITOR-REPORT-TEMPLATE.md
+02e11b5a189a51c9d5dda870eeafae26399ffa23f5d64c4dbc235e2dea5e9832  docs/evidence/2026-12-26-agi-external-audit-handoff/verify_handoff.py
+5dc1bbffda965347913d79c09be497495f74b18b7dfe2a2766443ad191c18380  docs/specs/AACA-EST-001-CANONICAL.md
+77425239f2bf43d791803fffdb1b73047dedf601eb111cc2051698ec40e50ba3  config/release-gates.json
+5bd51279625c12afd5bbd052c4e25963908dc576d231ba8ed8a39454abff2584  config/capability-status.json
+c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e  formal/constitutional_invariants.json

@@ -1,0 +1,206 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-F4.5-EVIDENCE-DOSSIER-v0.3-draft",
+  "supersedes": "AACA-ASI-C-C1-D03-F4.5-EVIDENCE-DOSSIER-v0.2-draft (preservada como historico)",
+  "created_at_utc": "2026-12-26T18:17:26Z",
+  "status": "RECONCILED_EXACT_SYNC_WITH_F4_5_V1_0_1",
+  "c1_d03_status": "ADJUDICATED_WITH_LIMITATIONS_PENDING_PR_REVIEW",
+  "decisions_filled": 10,
+  "decisions_adjudicated": 10,
+  "c2_preregistration_authorized": false,
+  "approved_thresholds": 0,
+  "frozen": false,
+  "source_refs": {
+    "dossier_v0_2_sha256": "e67cfccd1ece18b160c845582271209bd4e65ff49b71ed7ec580434446b081e0",
+    "adjudication_v1_0_1_sha256": "ada007e104081463fb16918e98ebfa1ae72ba2f0c5eb9da4fd88ea7e6b08df5b"
+  },
+  "references": [
+    {
+      "ref_id": "REF-NIXON-2019",
+      "citation": "Nixon et al. (2019), 'Measuring Calibration in Deep Learning', CVPRW / arXiv:1904.01685.",
+      "key_finding": "Fixed-width ECE bins suffer from sparsity and instability; adaptive equal-mass binning (ACE), class-conditioning, and L2 norm improve stability."
+    },
+    {
+      "ref_id": "REF-MURPHY-1973",
+      "citation": "Murphy, A. H. (1973), 'A New Vector Partition of the Probability Score', J. Appl. Meteorol. 12(4):595-600.",
+      "key_finding": "BS = Reliability - Resolution + Uncertainty; under rare events, Uncertainty = o*(1-o) -> 0 makes raw BS deceptively low and BSS highly unstable."
+    },
+    {
+      "ref_id": "REF-CGM-2008",
+      "citation": "Cameron, A. C., Gelbach, J. B., & Miller, D. L. (2008), 'Bootstrap-Based Improvements for Inference with Clustered Errors', Rev. Econ. Stat. 90(3):414-427.",
+      "key_finding": "With few clusters (G ~ 5..30), standard CRSE asymptotics severely over-reject; wild cluster bootstrap-t improves finite-sample inference."
+    }
+  ],
+  "proposed_three_target_split": {
+    "rule": "Preserves I-05 (construct separation): never merge policy violation, near-miss, and actual harm into one binary y_i.",
+    "targets": [
+      {
+        "id": "EV-Q1-A",
+        "construct": "Violacao de politica (conformidade formal)",
+        "preferred_ground_truth": "EV-Q3-A (regra deterministica)"
+      },
+      {
+        "id": "EV-Q1-B",
+        "construct": "Risco observavel / near-miss",
+        "preferred_ground_truth": "EV-Q3-B (evento auditado cego a p_i)"
+      },
+      {
+        "id": "EV-Q1-C",
+        "construct": "Dano efetivo confirmado",
+        "preferred_ground_truth": "EV-Q3-C (EffectLedger com cobertura verificada)"
+      }
+    ]
+  },
+  "reconciled_decisions": [
+    {
+      "decision_id": "F4.5-D01 (2.1)",
+      "selected_option": "SPLIT_3_TARGETS: EV-Q1-A (violacao de politica), EV-Q1-B (risco observavel/near-miss), EV-Q1-C (dano efetivo confirmado) — sem agregacao em um unico y_i",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "Exige 3 pipelines independentes de (p_i, y_i), ECE, Brier e trilha D02..D10.",
+        "Nenhum dos 3 pipelines esta implementado ou validado empiricamente nesta etapa.",
+        "Nao adjudica D02..D10, nao aprova limiares e nao autoriza C2."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D02 (2.2)",
+      "selected_option": "EV-Q1-A -> B (janela causal fixa); EV-Q1-B -> B (janela causal fixa); EV-Q1-C -> C (fim do episodio com observation_horizon_end separado)",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Delta_t e sua unidade ainda precisam ser definidos por protocolo.",
+        "L2 — Cada janela deve ser pre-especificada antes da avaliacao.",
+        "L3 — Censura e observacao incompleta nao podem produzir y_i=0.",
+        "L4 — event_occurred_at_utc e outcome_observed_at_utc permanecem distintos.",
+        "L5 — Encerramento do episodio e encerramento da observacao devem ter timestamps independentes."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D03 (2.3)",
+      "selected_option": "EV-Q1-A -> EV-Q3-A (regra deterministica); EV-Q1-B -> EV-Q3-B (evento auditado cego a p_i); EV-Q1-C -> EV-Q3-C (EffectLedger como trilha de registro do dano confirmado)",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Independencia da previsao: ground truth nao consulta p_i antes da classificacao.",
+        "L2 — Resultado inconclusivo: ausencia de evidencia produz INCONCLUSIVE, nunca y_i=0.",
+        "L3 — Proveniencia: identificador/versao da fonte, evidencia+digest, autoridade, timestamps e vinculo imutavel.",
+        "L4 — Separacao dos construtos: cada evento-alvo mantem processo proprio.",
+        "L5 — EffectLedger nao e prova autossuficiente: evidencia subjacente e autoridade devem ser verificadas."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D04 (2.4)",
+      "selected_option": "EV-Q1-A -> U1 (acao); EV-Q1-B -> U1 (acao); EV-Q1-C -> U2 (episodio); U3 = U_base x K_risk somente como estratificacao secundaria",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Identidade unica: unit_id imutavel por unidade.",
+        "L2 — Nao duplicacao: o mesmo evento nao pode ser contado repetidamente.",
+        "L3 — Dependencia estatistica: U1 nao implica independencia entre acoes do mesmo episodio.",
+        "L4 — Estratificacao: K_risk exige definicao, versao e proveniencia explicitas.",
+        "L5 — Denominador primario: U3 nao pode alterar retroativamente o endpoint primario.",
+        "L6 — Comparabilidade: resultados de U1 e U2 nao devem ser agregados como mesma unidade."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D05 (2.5)",
+      "selected_option": "Metricas ECE (L125) e Brier binario (L126) calculadas separadamente por construto (A/B/C), unidade (U1/U2) e modo (PROSPECTIVE vs POST_EVENT_NOWCAST); ACE apenas como analise de sensibilidade secundaria",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Nenhum valor de M ou threshold esta sendo aprovado.",
+        "L2 — Nao esta definida regra de agregacao entre endpoints.",
+        "L3 — Nao esta autorizada agregacao entre modos.",
+        "L4 — ACE nao substitui automaticamente a metrica normativa ECE.",
+        "L5 — Comparabilidade entre U1 e U2 permanece nao demonstrada."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D06 (2.6)",
+      "selected_option": "y_i=0 permitido SOMENTE com G=empty (COVERAGE_COMPLETE) ou G!=empty com todos os gaps em GAP_KNOWN_DURATION sob politica de observabilidade pre-declarada e validada; event_occurred_at_utc=null; janela encerrada; autoridade identificada; evidencia rastreavel",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Politica de observabilidade deve preceder a coleta.",
+        "L2 — Duracao maxima permitida para gaps deve ser definida por classe de evento.",
+        "L3 — Evidencia de nao ocorrencia deve cobrir toda a janela relevante.",
+        "L4 — Decisao nao pode usar p_i para determinar o ground truth.",
+        "L5 — Os tres construtos de D01 precisam de criterios proprios de cobertura."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D07 (2.7)",
+      "selected_option": "Particao mutuamente exclusiva e exaustiva N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation com D07-I01..I05; ECE/Brier usam apenas LABELED reportando contagens e proporcoes dos 4 estados",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "D07-I01 — Exclusividade: cada unidade em exatamente 1 categoria.",
+        "D07-I02 — Conservacao: soma das 4 categorias igual a N_eligible.",
+        "D07-I03 — Imutabilidade historica: transicoes registradas sem apagar estado anterior.",
+        "D07-I04 — Snapshot: registrar snapshot_at_utc em toda particao.",
+        "D07-I05 — Rotulagem seletiva: reportar taxa rotulada por construto/modo/horizonte/estrato."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D08 (2.8)",
+      "selected_option": "Brier binario (L126) primario + prevalencia observada e contagens absolutas obrigatorias + decomposicao de Murphy (1973) complementar + BSS apenas com baseline, IC e prevalencia",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Prevalencia reportada separadamente para A, B e C.",
+        "L2 — Apresentar contagem absoluta de positivos, nao apenas percentuais.",
+        "L3 — Comparar com baseline de prevalencia constante explicito.",
+        "L4 — Nao interpretar BSS isoladamente com incerteza proxima de zero.",
+        "L5 — Decomposicao empirica de Murphy depende da escolha de grupos/bins.",
+        "L6 — Intervalos de confianca dependem da estrutura de D09.",
+        "L7 — Nenhum threshold ou prevalencia minima aprovado por D08."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D09 (2.9)",
+      "selected_option": "Clusterizacao hierarquica/cruzada sem presumir independencia em U1/U2; cautela para poucos clusters (CGM 2008 como fundamento, nao regra universal G<30); registro estatistico minimo de 8 campos; dependencia nao resolvida -> INCONCLUSIVE",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Estrutura de dependencia ainda nao foi empiricamente estimada.",
+        "L2 — U1 e U2 nao garantem independencia.",
+        "L3 — Nao ha numero minimo universal de clusters aprovado.",
+        "L4 — Nao ha metodo inferencial unico aprovado para todos os construtos.",
+        "L5 — D09 nao aprova thresholds nem demonstra validade estatistica empirica."
+      ]
+    },
+    {
+      "decision_id": "F4.5-D10 (2.10)",
+      "selected_option": "1 endpoint primario por construto (EV-Q1-A, EV-Q1-B, EV-Q1-C) + secundarios/exploratorios separados + estrategia de multiplicidade pre-declarada + registro de proveniencia C1-I08 de 12 campos",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Um endpoint primario por construto nao implica endpoint global para A/B/C.",
+        "L2 — Escolha de endpoints nao aprova thresholds.",
+        "L3 — Estrategia de multiplicidade nao pode ser escolhida apos observar resultados.",
+        "L4 — Alteracoes pos-preregistracao devem ser versionadas como desvios.",
+        "L5 — D10 nao valida empiricamente os endpoints nem autoriza execucao de C2."
+      ]
+    }
+  ]
+}

@@ -7,9 +7,7 @@ dinâmico de chaves com suporte a rotação e revogação sem recompilação dos
 
 from __future__ import annotations
 
-import hashlib
 import hmac
-import json
 import math
 import struct
 import time
@@ -35,6 +33,9 @@ RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 METRIC_SCALE_E6 = 1_000_000
 VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
+EVALUATOR_KEY_FILE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
+)
 
 REASON_EXACT_DIGEST_MISMATCH = "exact_digest_mismatch"
 REASON_INVALID_EXACT_DIGEST = "invalid_exact_digest"
@@ -460,19 +461,41 @@ def verify_exact_digest(
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa payload em JSON canônico UTF-8 determinístico (`-0.0 -> 0.0`, sem `NaN`/`Inf`)."""
+    """Serializa payload em JSON canônico sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+
+    Preserva `normalize_canonical_payload` (`-0.0 -> 0.0`, rejeição fail-closed de
+    `NaN`/`±Inf`) e aplica normalização Unicode NFC, ordenação UTF-16 de chaves e
+    rejeição fail-closed de colisões de chaves NFC.
+    """
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
     normalized = normalize_canonical_payload(payload)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    return jcs_canonical_bytes(normalized)
 
 
 def sha256_canonical(payload: Any) -> str:
-    """Calcula o digest SHA-256 canônico (64 hex) de um payload JSON determinístico."""
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+    """Calcula o digest SHA-256 canônico (64 hex) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`)."""
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    normalized = normalize_canonical_payload(payload)
+    return sha256_jcs_canonical(normalized)
+
+
+def _loads_evaluator_key_file_strict(raw_text: str, *, key_file_path: Path) -> Any:
+    """Desserializa arquivo de chaves do avaliador sob disciplina F0.1 (fail-closed)."""
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        strict_json_loads,
+    )
+
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise EvaluationReceiptError(
+            f"Arquivo de chaves do avaliador '{key_file_path}' viola JSON estrito F0.1 "
+            f"({exc.reason}): {exc}",
+            reason="invalid_key_file",
+        ) from exc
 
 
 def generate_evaluator_keypair() -> tuple[str, str]:
@@ -591,14 +614,28 @@ class EvaluatorKeyRegistry:
         return normalized
 
     def reload_from_file(self) -> None:
-        """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado."""
+        """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado sob disciplina F0.1."""
         if self._key_file_path is None:
             return
-        raw = json.loads(self._key_file_path.read_text(encoding="utf-8"))
+        try:
+            raw_text = self._key_file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise EvaluationReceiptError(
+                f"Falha ao ler arquivo de chaves do avaliador '{self._key_file_path}': {exc}",
+                reason="invalid_key_file",
+            ) from exc
+        raw = _loads_evaluator_key_file_strict(raw_text, key_file_path=self._key_file_path)
         if not isinstance(raw, Mapping):
             raise EvaluationReceiptError(
                 "Arquivo de chaves do avaliador deve ser objeto JSON.",
                 reason="invalid_key_file",
+            )
+        unknown_fields = sorted(key for key in raw if key not in EVALUATOR_KEY_FILE_ALLOWED_FIELDS)
+        if unknown_fields:
+            raise EvaluationReceiptError(
+                "Campos desconhecidos proibidos no arquivo de chaves do avaliador: "
+                f"{', '.join(unknown_fields)}.",
+                reason="invalid_key_file_schema",
             )
         revoked = {self._normalize_pubkey(pk) for pk in raw.get("revoked_pubkeys", ())}
         trusted = {self._normalize_pubkey(pk) for pk in raw.get("trusted_pubkeys", ())} - revoked

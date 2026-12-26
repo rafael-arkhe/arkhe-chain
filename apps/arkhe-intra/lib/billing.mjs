@@ -1,5 +1,15 @@
 import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
 import { db, transaction, runSchemaInitOnce } from './store.mjs';
+import {
+  DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+  INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES,
+  purgeExpiredBillingOperationalRecords as purgeExpiredBillingOperationalRecordsCore,
+} from './lgpd-retention.mjs';
+
+export {
+  DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+  INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES,
+};
 
 function check(ok, status, message) {
   if (!ok) throw Object.assign(new Error(message), { status });
@@ -301,6 +311,27 @@ export function billingStore(connection = db()) {
   });
 
   return connection;
+}
+
+/**
+ * Gancho de manutenção/purga LGPD para tabelas operacionais SQLite de faturamento
+ * (`billing_quota_alert_deliveries`, `billing_events` e `billing_operations`),
+ * delegando ao executor canônico com recibo JCS em `lgpd-retention.mjs` e
+ * preservando integralmente `billing_invoices`, `tenant_billing` e
+ * `billing_usage_events`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ * @param {import('./lgpd-retention.mjs').IntraBillingOperationalPurgeOptions} [options]
+ * @returns {Readonly<import('./lgpd-retention.mjs').IntraBillingOperationalPurgeReceipt>}
+ */
+export function purgeExpiredBillingOperationalRecords(connection = db(), options = {}) {
+  if (!connection || typeof connection.prepare !== 'function') {
+    throw new TypeError(
+      'FAIL_CLOSED: Conexão SQLite válida é obrigatória para purgeExpiredBillingOperationalRecords.',
+    );
+  }
+  const sql = billingStore(connection);
+  return purgeExpiredBillingOperationalRecordsCore(sql, options);
 }
 
 export function isBillingEnforced() {

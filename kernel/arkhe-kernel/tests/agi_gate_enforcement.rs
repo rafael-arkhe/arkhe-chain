@@ -116,16 +116,20 @@ fn fixture() -> (
         target,
         parameters_digest: output,
         context_refs: vec![],
-        context: vec![
-            ContextEntry {
-                kind: ContextKind::SourceReport,
-                hash: source,
-            },
-            ContextEntry {
-                kind: ContextKind::AnalysisRecord,
-                hash: worker.digest(),
-            },
-        ],
+        context: [
+            vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: source,
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker.digest(),
+                },
+            ],
+            agi_test_gate::nominal_constitutional_signals(),
+        ]
+        .concat(),
         request_identity: RequestIdentity::new(b"agi-gate-enforcement"),
         claimed_created_at: 100,
     };

@@ -141,6 +141,7 @@ class ArchitectureBoundariesTests(unittest.TestCase):
         for required in (
             "apps/arkhe-ask/migrations",
             "apps/arkhe-custody/migrations",
+            "evidence/aaca-evidence-api/migrations",
             "packaging/core/deploy/cloud/migrations",
             "storage/sql/migrations",
         ):
@@ -156,6 +157,12 @@ class ArchitectureBoundariesTests(unittest.TestCase):
         self.assertEqual(
             check_migration_prefixes(
                 ROOT / "apps/arkhe-custody/migrations", require_timestamp=True
+            ),
+            [],
+        )
+        self.assertEqual(
+            check_migration_prefixes(
+                ROOT / "evidence/aaca-evidence-api/migrations", require_timestamp=True
             ),
             [],
         )

@@ -23,7 +23,12 @@ import {
   ReceiptText,
   Users,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
+import {
+  AppLauncher,
+  resolveSurfaceUrls,
+  useLogoutAction,
+  type SurfaceUrlOverrides,
+} from '@arkhe/ui';
 import { api, buildLoginRedirectHref, resolveShellStatusBannerState } from '@/lib/client';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
@@ -84,9 +89,15 @@ export function Shell({ children }: { children: React.ReactNode }) {
     searchParams = useSearchParams(),
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
-    [isMobileViewport, setIsMobileViewport] = useState(false),
-    [logoutBusy, setLogoutBusy] = useState(false),
-    [logoutError, setLogoutError] = useState('');
+    [isMobileViewport, setIsMobileViewport] = useState(false);
+  const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
+    onLogout: async () => {
+      await api('logout', {});
+      queryClient.clear();
+      setMenuOpen(false);
+      router.push('/login');
+    },
+  });
   const searchInput = useRef<HTMLInputElement>(null);
   const mobileMenuTrigger = useRef<HTMLButtonElement>(null);
   const [search, setSearch] = useState(() =>
@@ -183,22 +194,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
     data: dashboard.data,
     isError: dashboard.isError,
   });
-
-  async function handleLogout() {
-    if (logoutBusy) return;
-    setLogoutBusy(true);
-    setLogoutError('');
-    try {
-      await api('logout', {});
-      queryClient.clear();
-      setMenuOpen(false);
-      router.push('/login');
-    } catch {
-      setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-    } finally {
-      setLogoutBusy(false);
-    }
-  }
 
   return (
     <>

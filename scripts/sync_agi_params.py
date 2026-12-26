@@ -39,6 +39,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCKFILE_REL = Path("formal/bundle.lock.json")
 LEAN_PARAMS_REL = Path("formal/lean-llm-agi/AGIParams.lean")
@@ -529,7 +535,10 @@ def derive_trusted_base_manifest_digests(
             raise ValueError(
                 f"FAIL_CLOSED: artefato obrigatório {member!r} ausente para compor trusted_base_manifest"
             )
-    bundle_manifest = json.loads(bundle_files["manifest.json"].decode("utf-8"))
+    bundle_manifest = loads_strict_json_object(
+        bundle_files["manifest.json"].decode("utf-8"),
+        context="manifest.json",
+    )
     source_repo = str(bundle_manifest.get("source_repo") or lock.get("source_repo") or "")
     source_rev = str(bundle_manifest.get("source_rev") or lock.get("source_rev") or "")
     source_files = {
@@ -613,8 +622,11 @@ def _to_scaled_e6(value: Decimal) -> int:
 def load_lockfile(lock_path: Path) -> dict[str, Any]:
     if not lock_path.is_file():
         raise ValueError(f"FAIL_CLOSED: lockfile formal ausente: {lock_path}")
-    data = json.loads(lock_path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
+    data = loads_strict_json_object(
+        lock_path.read_text(encoding="utf-8"),
+        context=str(lock_path),
+    )
+    if data.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
         raise ValueError(
             f"FAIL_CLOSED: schema_version inválido em {lock_path}: {data.get('schema_version')!r}"
         )
@@ -694,7 +706,10 @@ def load_verified_bundle_files(
 
     if "manifest.json" not in extracted:
         raise ValueError("FAIL_CLOSED: manifest.json ausente no bundle formal")
-    bundle_manifest = json.loads(extracted["manifest.json"].decode("utf-8"))
+    bundle_manifest = loads_strict_json_object(
+        extracted["manifest.json"].decode("utf-8"),
+        context="manifest.json",
+    )
     if bundle_manifest.get("schema_version") != "arkhe-formal-bundle-v1":
         raise ValueError(
             f"FAIL_CLOSED: schema_version inválido em manifest.json do bundle: "
@@ -725,9 +740,11 @@ def load_verified_bundle_files(
 
 
 def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
-    raw = json.loads(raw_bytes.decode("utf-8"), parse_float=Decimal)
-    if not isinstance(raw, dict):
-        raise ValueError("agi_params.json deve conter um objeto JSON no nível raiz.")
+    raw = loads_strict_json_object(
+        raw_bytes.decode("utf-8"),
+        context="agi_params.json",
+        parse_float=Decimal,
+    )
 
     missing = [key for key in REQUIRED_KEYS if key not in raw]
     if missing:
@@ -788,9 +805,10 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
 
 def parse_abi_manifest(raw_bytes: bytes) -> dict[str, Any]:
     """Valida o manifesto ``agi_kernel_abi.json`` extraído do bundle formal."""
-    raw = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("FAIL_CLOSED: agi_kernel_abi.json deve conter um objeto JSON no topo.")
+    raw = loads_strict_json_object(
+        raw_bytes.decode("utf-8"),
+        context="agi_kernel_abi.json",
+    )
     if raw.get("fixed_point_scale") != FIXED_POINT_SCALE:
         raise ValueError(
             f"FAIL_CLOSED: agi_kernel_abi.json fixed_point_scale ({raw.get('fixed_point_scale')!r}) "
@@ -1314,9 +1332,10 @@ def verify_bundle_provenance(
     if raw_manifest is None:
         raise ValueError("FAIL_CLOSED: manifest.json ausente no bundle formal")
 
-    manifest = json.loads(raw_manifest.decode("utf-8"))
-    if not isinstance(manifest, dict):
-        raise ValueError("FAIL_CLOSED: manifest.json do bundle deve ser um objeto JSON")
+    manifest = loads_strict_json_object(
+        raw_manifest.decode("utf-8"),
+        context="manifest.json",
+    )
     if manifest.get("schema_version") != "arkhe-formal-bundle-v1":
         raise ValueError(
             f"FAIL_CLOSED: schema_version inválido em manifest.json: {manifest.get('schema_version')!r}"
@@ -1390,7 +1409,10 @@ def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
     if not wasm_path.is_file():
         raise ValueError(f"FAIL_CLOSED: artefato WASM ausente: {WASM_ARTIFACT_REL}")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = loads_strict_json_object(
+        manifest_path.read_text(encoding="utf-8"),
+        context=str(WASM_MANIFEST_REL),
+    )
     if manifest.get("bundle_sha256") != lock["bundle_sha256"]:
         raise ValueError(
             f"FAIL_CLOSED: {WASM_MANIFEST_REL} bundle_sha256 ({manifest.get('bundle_sha256')!r}) "
@@ -1432,9 +1454,10 @@ def update_wasm_manifest_trusted_base(root: Path, lock: dict[str, Any]) -> bool:
     manifest_path = root / WASM_MANIFEST_REL
     if not manifest_path.is_file():
         raise ValueError(f"FAIL_CLOSED: manifesto WASM ausente: {WASM_MANIFEST_REL}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict):
-        raise ValueError(f"FAIL_CLOSED: raiz JSON inválida em {WASM_MANIFEST_REL}")
+    manifest = loads_strict_json_object(
+        manifest_path.read_text(encoding="utf-8"),
+        context=str(WASM_MANIFEST_REL),
+    )
     expected_trusted_base_sha = compute_trusted_base_sha256(lock["trusted_base_manifest"])
     if manifest.get("trusted_base_sha256") == expected_trusted_base_sha:
         return False
@@ -1453,9 +1476,10 @@ def verify_build_manifest_parity(
     if not manifest_path.is_file():
         raise ValueError(f"FAIL_CLOSED: manifesto de build ausente: {BUILD_MANIFEST_REL}")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict):
-        raise ValueError(f"FAIL_CLOSED: raiz JSON inválida em {BUILD_MANIFEST_REL}")
+    manifest = loads_strict_json_object(
+        manifest_path.read_text(encoding="utf-8"),
+        context=str(BUILD_MANIFEST_REL),
+    )
 
     sources = manifest.get("sources")
     if not isinstance(sources, dict):
@@ -1531,9 +1555,10 @@ def update_build_manifest_hashes(
     if not manifest_path.is_file():
         raise ValueError(f"FAIL_CLOSED: manifesto de build ausente: {BUILD_MANIFEST_REL}")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict):
-        raise ValueError(f"FAIL_CLOSED: raiz JSON inválida em {BUILD_MANIFEST_REL}")
+    manifest = loads_strict_json_object(
+        manifest_path.read_text(encoding="utf-8"),
+        context=str(BUILD_MANIFEST_REL),
+    )
 
     sources = manifest.get("sources")
     if not isinstance(sources, dict):

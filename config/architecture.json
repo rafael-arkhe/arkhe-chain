@@ -564,13 +564,17 @@
       ]
     }
   ],
-  "unpinned_client": {
-    "path": "models/pins/unpinned.toml",
-    "id": "unpinned",
-    "snapshot": "",
+  "verified_model_pin": {
+    "path": "models/pins/verified-baseline.toml",
+    "id": "arkhe-verified-baseline-20261226",
+    "model_version": "1.0.0-baseline",
+    "checkpoint_id": "ckpt-arkhe-baseline-10m-20261226",
     "weights_in_git": false,
     "may_sign": false,
-    "authority": false
+    "authority": false,
+    "holds_keys": false,
+    "writes_evidence": false,
+    "releases_effect": false
   },
   "eval_task": {
     "path": "eval/tasks/adversarial_suite_v1.json",
@@ -734,7 +738,7 @@
   ],
   "model_client": {
     "path": "models/client.toml",
-    "pin": "pins/unpinned.toml",
+    "pin": "pins/verified-baseline.toml",
     "holds_keys": false,
     "writes_evidence": false,
     "releases_effect": false

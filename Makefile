@@ -21,10 +21,13 @@ validate: verify-static check-contracts fmt
 compile: validate
 	$(CARGO_COMPILE_CMD)
 	pnpm build:adapters
+	(cd evidence/aaca-evidence-api && go vet ./...)
 
 test: compile
 	cargo test --workspace --locked
-	python3 -m unittest discover -s scripts/tests -v
+	python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
+	python3 -c 'import fnmatch, pathlib, sys, unittest; d = pathlib.Path("scripts/tests").resolve(); sys.path.insert(0, str(d)); loader = unittest.TestLoader(); suite = unittest.TestSuite(loader.loadTestsFromName(p.stem) for p in sorted(d.glob("test_*.py")) if not fnmatch.fnmatch(p.name, "test_*release_*.py")); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)'
+	(cd evidence/aaca-evidence-api && go test -race -count=1 ./...)
 
 package: test node-build
 	cargo package $(CARGO_PACKAGE_ARGS)

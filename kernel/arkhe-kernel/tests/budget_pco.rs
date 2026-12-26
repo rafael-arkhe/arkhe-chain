@@ -122,16 +122,20 @@ fn fixture() -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
         intent_type: WorkIntentType::ApproveExpense,
         target: Digest32([1; 32]),
         parameters_digest: output.digest(),
-        context: vec![
-            ContextEntry {
-                kind: ContextKind::SourceReport,
-                hash: input.digest(),
-            },
-            ContextEntry {
-                kind: ContextKind::AnalysisRecord,
-                hash: worker.digest(),
-            },
-        ],
+        context: [
+            vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: input.digest(),
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker.digest(),
+                },
+            ],
+            agi_test_gate::nominal_constitutional_signals(),
+        ]
+        .concat(),
         context_refs: vec![],
         request_identity: RequestIdentity::new(b"budget-test-1"),
         claimed_created_at: 0,

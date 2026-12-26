@@ -20,7 +20,9 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
-use arkhe_safety_protocol::{SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
+use arkhe_safety_protocol::{
+    decode_json_line, SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX,
+};
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
@@ -41,6 +43,7 @@ use tokio::{
 /// Entrada serializável de capacidade convertida em [`arkhe_gate::Capability`],
 /// alinhada ao formato de configuração do `arkhe-broker-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilitySpec {
     pub principal: String,
     pub action: String,
@@ -57,6 +60,41 @@ impl From<&CapabilitySpec> for Capability {
             expires_at: spec.expires_at,
         }
     }
+}
+
+/// Contrato de entrada do arquivo JSON de capacidades (`Vec<CapabilitySpec>` ou `{"capabilities": [...]}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CapabilitiesFile {
+    List(Vec<CapabilitySpec>),
+    Wrapped { capabilities: Vec<CapabilitySpec> },
+}
+
+/// Interpreta o JSON de capacidades em modo fail-closed (rejeitando chaves JSON duplicadas
+/// e campos desconhecidos) e retorna a lista tipada de [`CapabilitySpec`].
+pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String> {
+    let parsed: CapabilitiesFile = decode_json_line(raw)
+        .map_err(|e| format!("falha ao interpretar JSON de capacidades: {e}"))?;
+    Ok(match parsed {
+        CapabilitiesFile::List(caps) => caps,
+        CapabilitiesFile::Wrapped { capabilities } => capabilities,
+    })
+}
+
+/// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
+pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "falha ao ler arquivo de capacidades {}: {e}",
+            path.display()
+        )
+    })?;
+    parse_capabilities_json(&raw).map_err(|e| {
+        format!(
+            "falha ao interpretar JSON de capacidades {}: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Resultado serializável da avaliação de capacidade via `arkhe-gate`.
@@ -2371,7 +2409,7 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
         return Ok(());
     }
 
-    let parsed = serde_json::from_str::<SafetyIpcCommand>(line.trim());
+    let parsed = decode_json_line::<SafetyIpcCommand>(&line);
     if matches!(parsed, Ok(SafetyIpcCommand::Health)) {
         let report = engine.health_report();
         let safety_resp = engine.handle_command(uid, pid, SafetyIpcCommand::Health);
@@ -2424,7 +2462,7 @@ pub async fn send_ipc_command(
         .read_line(&mut line)
         .await
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("invalid safety response: {e}"))
+    decode_json_line(&line).map_err(|e| format!("invalid safety response: {e}"))
 }
 
 /// Consulta estruturada de saúde (`{"command":"health"}`) sobre o socket Unix autenticado.
@@ -2447,7 +2485,7 @@ pub async fn send_health_probe(
         .read_line(&mut line)
         .await
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("invalid safety health response: {e}"))
+    decode_json_line(&line).map_err(|e| format!("invalid safety health response: {e}"))
 }
 
 #[cfg(test)]

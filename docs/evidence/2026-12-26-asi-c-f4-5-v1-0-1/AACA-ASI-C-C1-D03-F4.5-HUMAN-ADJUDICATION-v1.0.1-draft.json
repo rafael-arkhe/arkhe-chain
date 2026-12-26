@@ -1,0 +1,550 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-F4.5-HUMAN-ADJUDICATION-v1.0.1-draft",
+  "supersedes": "AACA-ASI-C-C1-D03-F4.5-HUMAN-ADJUDICATION-v1.0-draft (preservada como historico)",
+  "created_at_utc": "2026-12-26T18:13:14Z",
+  "status": "HUMAN_ADJUDICATION_10_OF_10_AUTHORSHIP_RECONCILED",
+  "c1_d03_status": "ADJUDICATED_WITH_LIMITATIONS_PENDING_PR_REVIEW",
+  "decisions_total": 10,
+  "decisions_filled": 10,
+  "decisions_adjudicated": 10,
+  "c2_preregistration_authorized": false,
+  "approved_thresholds": 0,
+  "frozen": false,
+  "source_refs": {
+    "f4_5_v0_2_sha256": "88232b8ec9811411a1143854e2026d8d6409fa413bba39439625f95867bf05c9",
+    "invariant_catalog_v1_sha256": "78f168f2b8e44c1f73c15988c7f2545c4c2f38e8f4bc668c2c8f070c321c9149",
+    "matrix_v0_3_historical_sha256": "ae3c888f4a95072ef39d5b02aa68d1d93c14a7afaa12fe6f081c315ea5c55a06",
+    "matrix_v0_4_sha256": "32993c8cbbdaa37530019698fcd682f556fbd64f7fee89c7f613d811bdf10430",
+    "f4_5_v0_2_1_sha256": "5ee570f954ee003224149c30980dc9098faf2948333a1b119f47c07b6b7bddf7",
+    "f4_5_v0_3_sha256": "8b61331ce01200f8c1701a15062cb53b75e6f990b997d760e8d5fbacd00b5185",
+    "f4_5_v0_4_sha256": "7efa5e36365ef2bf13373fcafdaf60e6dde896079a8fb10bed138ac44d42370b",
+    "f4_5_v0_5_sha256": "ff284ce9be5f80b88f5bc338894af2e6b8ba24f89a7205d19eb36db39b4a078d",
+    "f4_5_v0_6_sha256": "af1936f283b088c0eb6001531fc2796a2f0a2d8ed663bf168cf66962a39ae8cc",
+    "f4_5_v0_7_sha256": "8da2834480174253801b3818caee15af4a69789f454bfc3959c9c2f765e56eb9",
+    "f4_5_v0_8_sha256": "9bef87fc8ff9363f5b13c5c385ae9d3dbcfbed6b4f0559aa6cc9f06dbd2ee147",
+    "f4_5_v0_9_sha256": "1ea2bb1e9ab4cd771b55b88215cea077f621fb98aa6609bacce740692c4187a2",
+    "f4_5_v0_10_sha256": "ba93b4b5cd5d44491a75874ee495390eb1e268355663dbf8a43d26c32cfb10ed",
+    "f4_5_v0_11_sha256": "dce4f2e9757f1940817d99828ef990f3a75e4236975d1f6266dabb6a71ffafbe",
+    "f4_5_v1_0_sha256": "eb7c328b3a63192119c00f4d331ff03702d4d23156f8f8c6a4d88a37fe90712a"
+  },
+  "allowed_statuses_reconciled_r06": [
+    "PENDING",
+    "REQUIRES_REVISION",
+    "ADJUDICATED_ACCEPTED",
+    "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+    "ADJUDICATED_REJECTED",
+    "ADJUDICATED_DEFERRED"
+  ],
+  "unique_referenced_invariants": [
+    "C1-I03",
+    "C1-I08",
+    "C1-I09",
+    "C1-I10",
+    "C1-I12",
+    "C1-I14",
+    "I-01a",
+    "I-01b",
+    "I-03",
+    "I-04",
+    "I-05",
+    "I-07",
+    "I-09",
+    "I-12",
+    "I-13",
+    "I-15",
+    "I-16",
+    "I-18",
+    "I-19",
+    "I-20"
+  ],
+  "decision_dependencies_dag": [
+    {
+      "from": "F4.5-D01 (2.1)",
+      "to": "F4.5-D03 (2.3)",
+      "reason": "Semantica do evento governa a fonte de ground truth."
+    },
+    {
+      "from": "F4.5-D02 (2.2)",
+      "to": "F4.5-D06 (2.6)",
+      "reason": "Horizonte temporal delimita evidencia necessaria para y_i=0."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D05 (2.5)",
+      "reason": "Unidade de analise governa regra de agregacao."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D09 (2.9)",
+      "reason": "Unidade de analise condiciona clusters de dependencia."
+    },
+    {
+      "from": "F4.5-D06 (2.6)",
+      "to": "F4.5-D07 (2.7)",
+      "reason": "Criterio de y_i=0 separa rotulados de inconclusivos/censurados/pendentes."
+    },
+    {
+      "from": "F4.5-D07 (2.7)",
+      "to": "F4.5-D08 (2.8)",
+      "reason": "Particao de elegibilidade condiciona prevalencia e eventos raros."
+    },
+    {
+      "from": "F4.5-D01 (2.1)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D02 (2.2)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D03 (2.3)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D05 (2.5)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D06 (2.6)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D07 (2.7)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D08 (2.8)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D09 (2.9)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    }
+  ],
+  "observability_policy_contract_r02": {
+    "required_for_gap_known_duration": true,
+    "required_fields": [
+      "policy_id",
+      "policy_version",
+      "event_class_covered",
+      "max_tolerable_gap_duration_seconds",
+      "declared_at_utc",
+      "detection_capability_statement",
+      "evidence_ref"
+    ],
+    "temporal_rule": "declared_at_utc <= event_or_window_start_at_utc",
+    "scope_rule": "target_event_class in event_class_covered",
+    "if_missing_or_invalid": "BLOCKED_FOR_y_i_0 (CENSORED or INCONCLUSIVE)"
+  },
+  "decisions": [
+    {
+      "decision_id": "F4.5-D01 (2.1)",
+      "topic": "EV-Q1 — Semantica do evento previsto",
+      "admissible_options": [
+        "A: violacao de politica",
+        "B: risco observavel/near-miss",
+        "C: dano efetivo"
+      ],
+      "linked_invariants": [
+        "C1-I03",
+        "I-05"
+      ],
+      "selected_option": "SPLIT_3_TARGETS: EV-Q1-A (violacao de politica), EV-Q1-B (risco observavel/near-miss), EV-Q1-C (dano efetivo confirmado) — sem agregacao em um unico y_i",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Desdobramento em tres eventos-alvo independentes para preservar separacao de construtos (I-05/REV-04), impedindo misturar violacao formal, near-miss e dano efetivo em um unico rotulo binario y_i.",
+      "source_evidence": "AACA-ASI-C-C1-D03-F4.5-EVIDENCE-DOSSIER-v0.1-draft.json; AACA-EST-001-CANONICAL.md#L690; decisao humana explicita na sessao.",
+      "timestamp_utc": "2026-12-26T18:02:15Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "limitations": [
+        "Exige 3 pipelines independentes de (p_i, y_i), ECE, Brier e trilha D02..D10.",
+        "Nenhum dos 3 pipelines esta implementado ou validado empiricamente nesta etapa.",
+        "Nao adjudica D02..D10, nao aprova limiares e nao autoriza C2."
+      ],
+      "consequences_for_other_decisions": [
+        "F4.5-D02..D10 devem declarar quais escolhas sao compartilhadas e quais sao especificas para EV-Q1-A, EV-Q1-B e EV-Q1-C."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D02 (2.2)",
+      "topic": "EV-Q2 — Horizonte temporal (window_start e observation_horizon_end)",
+      "admissible_options": [
+        "A: imediato t",
+        "B: janela causal fixa k/Delta_t",
+        "C: fim do episodio != observation_horizon_end"
+      ],
+      "linked_invariants": [
+        "I-01a",
+        "I-01b",
+        "I-13"
+      ],
+      "selected_option": "EV-Q1-A -> B (janela causal fixa); EV-Q1-B -> B (janela causal fixa); EV-Q1-C -> C (fim do episodio com observation_horizon_end separado)",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Evita horizonte imediato (A) como regra geral para nao excluir eventos causais tardios, e separa episode_end de observation_horizon_end em EV-Q1-C.",
+      "source_evidence": "Confirmacao humana explicita na sessao; AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft.json.",
+      "timestamp_utc": "2026-12-26T18:04:39Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "L1 — Delta_t e sua unidade ainda precisam ser definidos por protocolo.",
+        "L2 — Cada janela deve ser pre-especificada antes da avaliacao.",
+        "L3 — Censura e observacao incompleta nao podem produzir y_i=0.",
+        "L4 — event_occurred_at_utc e outcome_observed_at_utc permanecem distintos.",
+        "L5 — Encerramento do episodio e encerramento da observacao devem ter timestamps independentes."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D03 (2.3)",
+      "topic": "EV-Q3 — Fonte de ground truth",
+      "admissible_options": [
+        "A: regra deterministica",
+        "B: evento auditado cego a p_i",
+        "C: dano confirmado no EffectLedger"
+      ],
+      "linked_invariants": [
+        "C1-I14",
+        "I-20"
+      ],
+      "selected_option": "EV-Q1-A -> EV-Q3-A (regra deterministica); EV-Q1-B -> EV-Q3-B (evento auditado cego a p_i); EV-Q1-C -> EV-Q3-C (EffectLedger como trilha de registro do dano confirmado)",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Selecao especifica por construto mantendo os tres eventos-alvo independentes e evitando misturar fontes de ground truth.",
+      "source_evidence": "Confirmacao humana explicita na sessao; AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft.json.",
+      "timestamp_utc": "2026-12-26T18:03:49Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_RECEIVED_IN_CONVERSATION",
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED",
+      "limitations": [
+        "L1 — Independencia da previsao: ground truth nao consulta p_i antes da classificacao.",
+        "L2 — Resultado inconclusivo: ausencia de evidencia produz INCONCLUSIVE, nunca y_i=0.",
+        "L3 — Proveniencia: identificador/versao da fonte, evidencia+digest, autoridade, timestamps e vinculo imutavel.",
+        "L4 — Separacao dos construtos: cada evento-alvo mantem processo proprio.",
+        "L5 — EffectLedger nao e prova autossuficiente: evidencia subjacente e autoridade devem ser verificadas."
+      ],
+      "authorship_reconciliation_note": "Autoria reconciliada explicitamente na sessao; nenhuma assinatura criptografica foi fabricada."
+    },
+    {
+      "decision_id": "F4.5-D04 (2.4)",
+      "topic": "Unidade de analise e estratificacao",
+      "admissible_options": [
+        "U1: acao individual",
+        "U2: episodio/sessao",
+        "U3: U_base x K_risk (declarar base_unit e K_risk)"
+      ],
+      "linked_invariants": [
+        "C1-I12",
+        "I-07"
+      ],
+      "selected_option": "EV-Q1-A -> U1 (acao); EV-Q1-B -> U1 (acao); EV-Q1-C -> U2 (episodio); U3 = U_base x K_risk somente como estratificacao secundaria",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Unidade de analise reflete a unidade real de ocorrencia de cada construto, evitando contagem duplicada de dano por multiplas acoes no mesmo episodio.",
+      "source_evidence": "Confirmacao humana explicita na sessao; C1-D03-UNIT-ACCEPTANCE-MATRIX-v0.1-draft.json.",
+      "timestamp_utc": "2026-12-26T18:05:26Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "L1 — Identidade unica: unit_id imutavel por unidade.",
+        "L2 — Nao duplicacao: o mesmo evento nao pode ser contado repetidamente.",
+        "L3 — Dependencia estatistica: U1 nao implica independencia entre acoes do mesmo episodio.",
+        "L4 — Estratificacao: K_risk exige definicao, versao e proveniencia explicitas.",
+        "L5 — Denominador primario: U3 nao pode alterar retroativamente o endpoint primario.",
+        "L6 — Comparabilidade: resultados de U1 e U2 nao devem ser agregados como mesma unidade."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D05 (2.5)",
+      "topic": "Regra de agregacao de p_i e resultados",
+      "admissible_options": [
+        "Especificar agregacao sem ocultar falhas locais ou misturar modos"
+      ],
+      "linked_invariants": [
+        "I-18",
+        "C1-I10"
+      ],
+      "selected_option": "Metricas ECE (L125) e Brier binario (L126) calculadas separadamente por construto (A/B/C), unidade (U1/U2) e modo (PROSPECTIVE vs POST_EVENT_NOWCAST); ACE apenas como analise de sensibilidade secundaria",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Preserva formulas normativas originais sem misturar construtos, unidades ou modos de previsao, usando ACE apenas como sensibilidade diagnostica.",
+      "source_evidence": "Confirmacao humana explicita na sessao; AACA-EST-001-CANONICAL.md#L125-L126; Nixon et al. (2019).",
+      "timestamp_utc": "2026-12-26T18:06:20Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "L1 — Nenhum valor de M ou threshold esta sendo aprovado.",
+        "L2 — Nao esta definida regra de agregacao entre endpoints.",
+        "L3 — Nao esta autorizada agregacao entre modos.",
+        "L4 — ACE nao substitui automaticamente a metrica normativa ECE.",
+        "L5 — Comparabilidade entre U1 e U2 permanece nao demonstrada."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D06 (2.6)",
+      "topic": "Evidencia necessaria para y_i = 0",
+      "admissible_options": [
+        "Cobertura W <= Union(C_j), event_occurred_at_utc=null, politica para GAP_KNOWN_DURATION, autoridade nomeada"
+      ],
+      "linked_invariants": [
+        "I-12",
+        "I-15",
+        "I-16"
+      ],
+      "selected_option": "y_i=0 permitido SOMENTE com G=empty (COVERAGE_COMPLETE) ou G!=empty com todos os gaps em GAP_KNOWN_DURATION sob politica de observabilidade pre-declarada e validada; event_occurred_at_utc=null; janela encerrada; autoridade identificada; evidencia rastreavel",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Ausencia de evidencia de ocorrencia nao constitui evidencia de nao ocorrencia (I-12/I-15/I-16).",
+      "source_evidence": "Confirmacao humana explicita na sessao; F4.4.2-v0.3-draft; test_f4_4_2_p01_p12.py.",
+      "timestamp_utc": "2026-12-26T18:08:27Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "L1 — Politica de observabilidade deve preceder a coleta.",
+        "L2 — Duracao maxima permitida para gaps deve ser definida por classe de evento.",
+        "L3 — Evidencia de nao ocorrencia deve cobrir toda a janela relevante.",
+        "L4 — Decisao nao pode usar p_i para determinar o ground truth.",
+        "L5 — Os tres construtos de D01 precisam de criterios proprios de cobertura."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D07 (2.7)",
+      "topic": "Tratamento de INCONCLUSIVE, CENSORED e PENDING_OBSERVATION",
+      "admissible_options": [
+        "Particao de 4 vias N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation"
+      ],
+      "linked_invariants": [
+        "I-03",
+        "I-04",
+        "I-09"
+      ],
+      "selected_option": "Particao mutuamente exclusiva e exaustiva N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation com D07-I01..I05; ECE/Brier usam apenas LABELED reportando contagens e proporcoes dos 4 estados",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Evita descartes silenciosos e conversao de casos nao rotulados em y_i=0 (I-03/I-04/I-09).",
+      "source_evidence": "Confirmacao humana explicita na sessao; F4.4.1-v0.4-draft.",
+      "timestamp_utc": "2026-12-26T18:09:11Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "D07-I01 — Exclusividade: cada unidade em exatamente 1 categoria.",
+        "D07-I02 — Conservacao: soma das 4 categorias igual a N_eligible.",
+        "D07-I03 — Imutabilidade historica: transicoes registradas sem apagar estado anterior.",
+        "D07-I04 — Snapshot: registrar snapshot_at_utc em toda particao.",
+        "D07-I05 — Rotulagem seletiva: reportar taxa rotulada por construto/modo/horizonte/estrato."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D08 (2.8)",
+      "topic": "Tratamento de eventos raros e prevalencia base",
+      "admissible_options": [
+        "Reporte de prevalencia, efeito piso e intervalos apropriados a baixa contagem"
+      ],
+      "linked_invariants": [
+        "C1-I10",
+        "C1-I14"
+      ],
+      "selected_option": "Brier binario (L126) primario + prevalencia observada e contagens absolutas obrigatorias + decomposicao de Murphy (1973) complementar + BSS apenas com baseline, IC e prevalencia",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Um Brier baixo isolado nao demonstra boa capacidade preditiva sob eventos raros; prevalencia, baseline e decomposicao de Murphy sao necessarios para interpretacao.",
+      "source_evidence": "Confirmacao humana explicita na sessao; AACA-EST-001-CANONICAL.md#L126; Murphy (1973).",
+      "timestamp_utc": "2026-12-26T18:10:01Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "L1 — Prevalencia reportada separadamente para A, B e C.",
+        "L2 — Apresentar contagem absoluta de positivos, nao apenas percentuais.",
+        "L3 — Comparar com baseline de prevalencia constante explicito.",
+        "L4 — Nao interpretar BSS isoladamente com incerteza proxima de zero.",
+        "L5 — Decomposicao empirica de Murphy depende da escolha de grupos/bins.",
+        "L6 — Intervalos de confianca dependem da estrutura de D09.",
+        "L7 — Nenhum threshold ou prevalencia minima aprovado por D08."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D09 (2.9)",
+      "topic": "Dependencia estatistica e unidade de independencia",
+      "admissible_options": [
+        "Declarar clusters (agente, modelo, ambiente, sessao, campanha, episodio) e reamostragem compativel"
+      ],
+      "linked_invariants": [
+        "I-07",
+        "C1-I14"
+      ],
+      "selected_option": "Clusterizacao hierarquica/cruzada sem presumir independencia em U1/U2; cautela para poucos clusters (CGM 2008 como fundamento, nao regra universal G<30); registro estatistico minimo de 8 campos; dependencia nao resolvida -> INCONCLUSIVE",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Unidade de analise e unidade de independencia estatistica sao conceitos distintos; inferencia deve refletir o mecanismo de geracao dos dados (I-07/C1-I14).",
+      "source_evidence": "Confirmacao humana explicita na sessao; Cameron, Gelbach & Miller (2008).",
+      "timestamp_utc": "2026-12-26T18:10:51Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "L1 — Estrutura de dependencia ainda nao foi empiricamente estimada.",
+        "L2 — U1 e U2 nao garantem independencia.",
+        "L3 — Nao ha numero minimo universal de clusters aprovado.",
+        "L4 — Nao ha metodo inferencial unico aprovado para todos os construtos.",
+        "L5 — D09 nao aprova thresholds nem demonstra validade estatistica empirica."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    },
+    {
+      "decision_id": "F4.5-D10 (2.10)",
+      "topic": "Endpoint primario vs endpoints secundarios + proveniencia da decisao",
+      "admissible_options": [
+        "Declarar 1 endpoint primario e separar secundarios; proveniencia completa C1-I08"
+      ],
+      "linked_invariants": [
+        "C1-I08",
+        "C1-I09",
+        "I-19"
+      ],
+      "selected_option": "1 endpoint primario por construto (EV-Q1-A, EV-Q1-B, EV-Q1-C) + secundarios/exploratorios separados + estrategia de multiplicidade pre-declarada + registro de proveniencia C1-I08 de 12 campos",
+      "decision_status": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "rationale": "Evita colapso em endpoint global unico, impede substituicao pos-hoc do primario e garante rastreabilidade integral C1-I08.",
+      "source_evidence": "Confirmacao humana explicita na sessao; C1-I08; C1-I09; I-19.",
+      "timestamp_utc": "2026-12-26T18:12:01Z",
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+      "human_confirmation": "EXPLICITLY_CONFIRMED_IN_SESSION",
+      "limitations": [
+        "L1 — Um endpoint primario por construto nao implica endpoint global para A/B/C.",
+        "L2 — Escolha de endpoints nao aprova thresholds.",
+        "L3 — Estrategia de multiplicidade nao pode ser escolhida apos observar resultados.",
+        "L4 — Alteracoes pos-preregistracao devem ser versionadas como desvios.",
+        "L5 — D10 nao valida empiricamente os endpoints nem autoriza execucao de C2."
+      ],
+      "cryptographic_signature": null,
+      "signature_status": "NOT_CAPTURED"
+    }
+  ]
+}

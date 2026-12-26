@@ -1,0 +1,30 @@
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/models/hf \
+    ARKHE_MODELS_DIR=/models \
+    ARKHE_OUTPUT_DIR=/output
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    jq \
+    python3 \
+    python3-pip \
+    python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --shell /bin/bash --uid 10001 arkhe \
+    && mkdir -p /workspace /models /output \
+    && chown -R arkhe:arkhe /workspace /models /output
+
+WORKDIR /workspace
+
+USER arkhe
+
+ENTRYPOINT ["python3", "ops/gpu/run_gpu_validation.py"]
+CMD ["--mode", "probe", "--output-dir", "/output"]
