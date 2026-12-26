@@ -577,13 +577,17 @@ func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
 	for _, needle := range []string{
 		`aaca_evidence_requests_total{method="POST",route="/v1/evidences",status="201"} 1`,
 		`aaca_evidence_requests_total{method="GET",route="/v1/evidences/{id}",status="200"} 1`,
+		`# TYPE aaca_evidence_request_duration_seconds histogram`,
+		`aaca_evidence_request_duration_seconds_bucket{route="/v1/evidences",le="+Inf"} 1`,
 		`aaca_evidence_traceparent_propagated_total{valid="true"}`,
-		`aaca_evidence_last_trace_id_info{trace_id="` + incomingTraceID + `"} 1`,
 		`aaca_evidence_readyz_status 1`,
 	} {
 		if !strings.Contains(metricsBody, needle) {
 			t.Fatalf("métrica Prometheus esperada ausente: %q\nSaída:\n%s", needle, metricsBody)
 		}
+	}
+	if strings.Contains(metricsBody, "trace_id=") {
+		t.Fatalf("label trace_id= de cardinalidade ilimitada não deve aparecer em /metrics:\n%s", metricsBody)
 	}
 }
 

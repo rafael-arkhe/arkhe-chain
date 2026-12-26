@@ -447,38 +447,60 @@ type reqMetricKey struct {
 	status int
 }
 
-// PrometheusMetrics exporta métricas no formato Prometheus 0.0.4 com correlação
-// de traceparent W3C.
+type durationHistogram struct {
+	buckets []uint64
+	count   uint64
+	sum     float64
+}
+
+// PrometheusMetrics exporta métricas no formato Prometheus 0.0.4 com
+// cardinalidade limitada e histograma de latência por rota.
 type PrometheusMetrics struct {
 	mu               sync.Mutex
 	requests         map[reqMetricKey]uint64
 	rejections       map[string]uint64
 	replays          uint64
-	durationCount    map[string]uint64
-	durationSum      map[string]float64
+	buckets          []float64
+	durations        map[string]*durationHistogram
 	traceparentValid uint64
 	traceparentInval uint64
-	lastTraceID      string
 	ready            bool
 }
 
 // NewPrometheusMetrics cria o coletor Prometheus da AACA Evidence API.
 func NewPrometheusMetrics() *PrometheusMetrics {
+	buckets := make([]float64, len(DefaultDurationBuckets))
+	copy(buckets, DefaultDurationBuckets)
+	sort.Float64s(buckets)
 	return &PrometheusMetrics{
-		requests:      make(map[reqMetricKey]uint64),
-		rejections:    make(map[string]uint64),
-		durationCount: make(map[string]uint64),
-		durationSum:   make(map[string]float64),
+		requests:   make(map[reqMetricKey]uint64),
+		rejections: make(map[string]uint64),
+		buckets:    buckets,
+		durations:  make(map[string]*durationHistogram),
 	}
 }
 
-// RecordRequest registra contagem e latência de uma requisição HTTP.
+// RecordRequest registra contagem e histograma de latência de uma requisição HTTP.
 func (m *PrometheusMetrics) RecordRequest(method, route string, status int, duration time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.requests[reqMetricKey{method: method, route: route, status: status}]++
-	m.durationCount[route]++
-	m.durationSum[route] += duration.Seconds()
+	sec := duration.Seconds()
+	if sec < 0 {
+		sec = 0
+	}
+	h, ok := m.durations[route]
+	if !ok {
+		h = &durationHistogram{buckets: make([]uint64, len(m.buckets))}
+		m.durations[route] = h
+	}
+	h.count++
+	h.sum += sec
+	for i, bound := range m.buckets {
+		if sec <= bound {
+			h.buckets[i]++
+		}
+	}
 }
 
 // RecordRejection registra uma rejeição fail-closed por motivo.
@@ -495,17 +517,15 @@ func (m *PrometheusMetrics) RecordIdempotentReplay() {
 	m.replays++
 }
 
-// RecordTraceparent registra correlação de traceparent W3C.
-func (m *PrometheusMetrics) RecordTraceparent(valid bool, traceID string) {
+// RecordTraceparent registra contadores agregados de validação de traceparent W3C
+// sem expor trace_id como label Prometheus.
+func (m *PrometheusMetrics) RecordTraceparent(valid bool, _ string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if valid {
 		m.traceparentValid++
 	} else {
 		m.traceparentInval++
-	}
-	if traceID != "" {
-		m.lastTraceID = traceID
 	}
 }
 
@@ -557,33 +577,28 @@ func (m *PrometheusMetrics) Handler() http.Handler {
 		b.WriteString("# TYPE aaca_evidence_idempotent_replays_total counter\n")
 		fmt.Fprintf(&b, "aaca_evidence_idempotent_replays_total %d\n", m.replays)
 
-		b.WriteString("# HELP aaca_evidence_request_duration_seconds_count Contagem de durações por rota.\n")
-		b.WriteString("# TYPE aaca_evidence_request_duration_seconds_count counter\n")
-		routes := make([]string, 0, len(m.durationCount))
-		for r := range m.durationCount {
+		b.WriteString("# HELP aaca_evidence_request_duration_seconds Distribuição de duração das requisições HTTP em segundos por rota.\n")
+		b.WriteString("# TYPE aaca_evidence_request_duration_seconds histogram\n")
+		routes := make([]string, 0, len(m.durations))
+		for r := range m.durations {
 			routes = append(routes, r)
 		}
 		sort.Strings(routes)
 		for _, r := range routes {
-			fmt.Fprintf(&b, "aaca_evidence_request_duration_seconds_count{route=%q} %d\n", r, m.durationCount[r])
-		}
-
-		b.WriteString("# HELP aaca_evidence_request_duration_seconds_sum Soma de durações em segundos por rota.\n")
-		b.WriteString("# TYPE aaca_evidence_request_duration_seconds_sum counter\n")
-		for _, r := range routes {
-			fmt.Fprintf(&b, "aaca_evidence_request_duration_seconds_sum{route=%q} %.9f\n", r, m.durationSum[r])
+			h := m.durations[r]
+			for i, bound := range m.buckets {
+				le := strconv.FormatFloat(bound, 'g', -1, 64)
+				fmt.Fprintf(&b, "aaca_evidence_request_duration_seconds_bucket{route=%q,le=%q} %d\n", r, le, h.buckets[i])
+			}
+			fmt.Fprintf(&b, "aaca_evidence_request_duration_seconds_bucket{route=%q,le=\"+Inf\"} %d\n", r, h.count)
+			fmt.Fprintf(&b, "aaca_evidence_request_duration_seconds_sum{route=%q} %.9f\n", r, h.sum)
+			fmt.Fprintf(&b, "aaca_evidence_request_duration_seconds_count{route=%q} %d\n", r, h.count)
 		}
 
 		b.WriteString("# HELP aaca_evidence_traceparent_propagated_total Total de cabeçalhos W3C traceparent correlacionados.\n")
 		b.WriteString("# TYPE aaca_evidence_traceparent_propagated_total counter\n")
 		fmt.Fprintf(&b, "aaca_evidence_traceparent_propagated_total{valid=\"true\"} %d\n", m.traceparentValid)
 		fmt.Fprintf(&b, "aaca_evidence_traceparent_propagated_total{valid=\"false\"} %d\n", m.traceparentInval)
-
-		if m.lastTraceID != "" {
-			b.WriteString("# HELP aaca_evidence_last_trace_id_info Último trace_id W3C correlacionado nas requisições.\n")
-			b.WriteString("# TYPE aaca_evidence_last_trace_id_info gauge\n")
-			fmt.Fprintf(&b, "aaca_evidence_last_trace_id_info{trace_id=%q} 1\n", m.lastTraceID)
-		}
 
 		b.WriteString("# HELP aaca_evidence_readyz_status Estado atual de prontidão fail-closed (1=pronto, 0=não pronto).\n")
 		b.WriteString("# TYPE aaca_evidence_readyz_status gauge\n")
@@ -950,6 +965,7 @@ type apiServer struct {
 	verifier   SignatureVerifier
 	rlsAuditor RLSPolicyAuditor
 	metrics    MetricsRecorder
+	logger     *slog.Logger
 	now        func() time.Time
 }
 
@@ -960,6 +976,10 @@ func NewHandler(cfg Config) http.Handler {
 	if metrics == nil {
 		metrics = NewPrometheusMetrics()
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
@@ -969,6 +989,7 @@ func NewHandler(cfg Config) http.Handler {
 		verifier:   cfg.Verifier,
 		rlsAuditor: cfg.RLSAuditor,
 		metrics:    metrics,
+		logger:     logger,
 		now:        nowFn,
 	}
 	return srv
@@ -994,7 +1015,16 @@ func (s *apiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
 	route := s.dispatch(cw, r, tc)
-	s.metrics.RecordRequest(r.Method, route, cw.status, time.Since(start))
+	duration := time.Since(start)
+	s.metrics.RecordRequest(r.Method, route, cw.status, duration)
+	s.logger.InfoContext(r.Context(), "http_request",
+		slog.String("trace_id", tc.traceID),
+		slog.String("traceparent", tc.traceparent),
+		slog.String("method", r.Method),
+		slog.String("route", route),
+		slog.Int("status", cw.status),
+		slog.Float64("duration_ms", float64(duration.Nanoseconds())/1e6),
+	)
 }
 
 func (s *apiServer) dispatch(w http.ResponseWriter, r *http.Request, tc traceContext) string {
