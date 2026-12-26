@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Landmark, LogOut, ShieldCheck } from 'lucide-react';
 import {
   AppLauncher,
   resolveSurfaceUrls,
+  useLogoutAction,
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
@@ -79,11 +80,16 @@ const roleLabels: Record<string, string> = {
 
 export function GovtechShell({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
-  const [logoutBusy, setLogoutBusy] = useState(false);
-  const [logoutError, setLogoutError] = useState('');
   const userQuery = useQuery<User>({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const surfaces = resolveSurfaceUrls();
   const govtechUrl = surfaces.govtech ?? '/';
+  const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
+    onLogout: async () => {
+      await api('logout', {});
+      queryClient.clear();
+      window.location.assign(`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`);
+    },
+  });
 
   useEffect(() => {
     if (userQuery.isError) {
@@ -91,21 +97,6 @@ export function GovtechShell({ children }: { children: ReactNode }) {
       window.location.replace(`${surfaces.core}/login?next=${next}`);
     }
   }, [userQuery.isError, surfaces.core]);
-
-  async function logout() {
-    if (logoutBusy) return;
-    try {
-      setLogoutBusy(true);
-      setLogoutError('');
-      await api('logout', {});
-      queryClient.clear();
-      window.location.assign(`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`);
-    } catch {
-      setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-    } finally {
-      setLogoutBusy(false);
-    }
-  }
 
   if (userQuery.isPending) {
     return (
@@ -146,10 +137,10 @@ export function GovtechShell({ children }: { children: ReactNode }) {
       <button
         type="button"
         className="icon-button"
-        onClick={() => void logout()}
-        aria-label="Sair da conta"
+        onClick={() => void handleLogout()}
         disabled={logoutBusy}
-        aria-busy={logoutBusy}
+        aria-busy={logoutBusy || undefined}
+        aria-label="Sair da conta"
         title="Sair"
       >
         <LogOut size={18} />
