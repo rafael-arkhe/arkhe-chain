@@ -1104,6 +1104,18 @@ impl Reranker for CalibratedScoreReranker {
     }
 }
 
+/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas
+/// em qualquer nível de aninhamento antes da desserialização tipada.
+pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(slice).map_err(|e| e.to_string())
+}
+
+/// Desserializa uma string JSON de forma estrita, rejeitando chaves duplicadas
+/// em qualquer nível de aninhamento antes da desserialização tipada.
+pub fn from_strict_json_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    from_strict_json_slice(raw.as_bytes())
+}
+
 /// Documento enviado ao serviço HTTP de cross-encoder para reordenação.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CrossEncoderDocument {

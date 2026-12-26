@@ -45,6 +45,7 @@ fn grounded_answer_json_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "required": ["answer", "claims"],
+        "additionalProperties": false,
         "properties": {
             "answer": { "type": "string" },
             "claims": {
@@ -52,6 +53,7 @@ fn grounded_answer_json_schema() -> serde_json::Value {
                 "items": {
                     "type": "object",
                     "required": ["text", "evidence_id"],
+                    "additionalProperties": false,
                     "properties": {
                         "text": { "type": "string" },
                         "evidence_id": { "type": "string" }
