@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -98,6 +99,59 @@ SNAPSHOT_PR_ALLOWED_KEYS: frozenset[str] = frozenset(
 SNAPSHOT_JOB_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"id", "name", "status", "conclusion", "started_at", "completed_at", "steps"}
 )
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Rejeita constantes JSON não padronizadas (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"Constante JSON não padronizada proibida (F0.1): {token!r}.")
+
+
+def _reject_duplicate_or_nfc_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves duplicadas exatas ou colisões após normalização Unicode NFC."""
+    result: dict[str, Any] = {}
+    seen_nfc: dict[str, str] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada proibida (F0.1): {key!r}.")
+        normalized = unicodedata.normalize("NFC", key)
+        if normalized in seen_nfc:
+            prev_key = seen_nfc[normalized]
+            raise ValueError(
+                f"Colisão Unicode NFC de chaves JSON proibida (F0.1): "
+                f"{prev_key!r} e {key!r} (forma NFC: {normalized!r})."
+            )
+        seen_nfc[normalized] = key
+        result[key] = value
+    return result
+
+
+def _parse_strict_json_f01(raw: str) -> Any:
+    """Analisa JSON em modo fail-closed autocontido (F0.1)."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Entrada JSON deve ser str, recebido {type(raw).__name__}.")
+    return json.loads(
+        raw,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_duplicate_or_nfc_keys,
+    )
+
+
+def _dumps_strict_json(payload: Any) -> str:
+    """Serializa JSON em modo estrito rejeitando NaN/Infinity (allow_nan=False)."""
+    return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def _validate_closed_keys(
+    mapping: dict[str, Any],
+    allowed: frozenset[str],
+    *,
+    context: str,
+) -> None:
+    """Rejeita chaves fora do contrato fechado para um objeto de snapshot."""
+    unknown = sorted(set(mapping.keys()) - allowed)
+    if unknown:
+        raise ValueError(f"Chave(s) desconhecida(s) proibida(s) em {context}: {unknown}.")
+
 
 # Os 7 repositórios do ecossistema Arkhe
 DEFAULT_REPOS: tuple[str, ...] = (
@@ -846,13 +900,13 @@ def _github_request_json(
     data: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
-        data = json.dumps(payload).encode("utf-8")
+        data = json.dumps(payload, allow_nan=False).encode("utf-8")
 
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             body = response.read().decode("utf-8")
-            return json.loads(body) if body else {}
+            return _parse_strict_json_f01(body) if body else {}
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
         raise RuntimeError(f"Erro HTTP {exc.code} ao consultar {url}: {detail}") from exc
@@ -1145,17 +1199,41 @@ def render_markdown_summary(report: PrQueueReport) -> str:
     return "\n".join(lines)
 
 
+def _validate_snapshot_pr_list(items: list[Any], *, context: str) -> None:
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"{context}[{idx}] deve ser um objeto JSON (dict).")
+        _validate_closed_keys(item, SNAPSHOT_PR_ALLOWED_KEYS, context=f"{context}[{idx}]")
+        for job_key in ("jobs", "check_runs", "ci_jobs"):
+            jobs = item.get(job_key)
+            if isinstance(jobs, list):
+                for j_idx, job in enumerate(jobs):
+                    if isinstance(job, dict):
+                        _validate_closed_keys(
+                            job,
+                            SNAPSHOT_JOB_ALLOWED_KEYS,
+                            context=f"{context}[{idx}].{job_key}[{j_idx}]",
+                        )
+
+
 def _load_snapshot_file(
     path: Path,
 ) -> tuple[list[dict[str, Any]], list[str] | None, list[dict[str, Any]]]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = _parse_strict_json_f01(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         raise ValueError(f"Falha ao carregar snapshot JSON '{path}': {exc}") from exc
 
     if isinstance(raw, list):
+        _validate_snapshot_pr_list(raw, context="snapshot")
         return raw, None, []
-    if isinstance(raw, dict) and isinstance(raw.get("prs"), list):
+    if isinstance(raw, dict):
+        _validate_closed_keys(raw, SNAPSHOT_ROOT_ALLOWED_KEYS, context="snapshot raiz")
+        if not isinstance(raw.get("prs"), list):
+            raise ValueError(
+                "Formato de snapshot inválido: esperado lista de PRs ou objeto com chave 'prs'."
+            )
+        _validate_snapshot_pr_list(raw["prs"], context="prs")
         repos = raw.get("repos")
         parsed_repos = [str(r) for r in repos] if isinstance(repos, list) else None
         raw_merged = raw.get("merged_prs")
@@ -1163,6 +1241,7 @@ def _load_snapshot_file(
             raw_merged = raw.get("recent_merged_prs", [])
         if not isinstance(raw_merged, list):
             raise ValueError("Formato de snapshot inválido: 'merged_prs' deve ser uma lista.")
+        _validate_snapshot_pr_list(raw_merged, context="merged_prs")
         return raw["prs"], parsed_repos, raw_merged
     raise ValueError(
         "Formato de snapshot inválido: esperado lista de PRs ou objeto com chave 'prs'."
@@ -1247,7 +1326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             labeled = apply_needs_rebase_labels(report, token=token, dry_run=args.dry_run)
             report = replace(report, labeled_prs=tuple(labeled))
 
-        report_json = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+        report_json = _dumps_strict_json(report.to_dict())
         if args.output_json is not None:
             args.output_json.parent.mkdir(parents=True, exist_ok=True)
             args.output_json.write_text(report_json + "\n", encoding="utf-8")
