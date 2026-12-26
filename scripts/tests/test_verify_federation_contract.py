@@ -783,6 +783,138 @@ class VerifyFederationContractTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn(contract.CANONICAL_CHAIN_REPO_URL, stderr)
 
+    def test_resolves_workspace_inherited_federation_proto_pin_fail_closed(self) -> None:
+        """Valida resolução fail-closed de `workspace = true` em `quadratic-agi` e `arkhe`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            chain_dir = workspace / "arkhe-chain"
+            shas = _init_chain_fixture(chain_dir, with_git_history=True)
+            repo_url = contract.CANONICAL_CHAIN_REPO_URL
+
+            arkhe_dir = workspace / "arkhe"
+            quadratic_dir = workspace / "quadratic-agi"
+
+            # Crates consumidores herdam `arkhe-federation-proto` via `workspace = true`
+            # (tanto tabela inline quanto sintaxe pontuada `.workspace = true`).
+            _write_file(
+                arkhe_dir,
+                "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    "arkhe-federation-proto = { workspace = true }\n"
+                ),
+            )
+            _write_file(
+                quadratic_dir,
+                "arkhe/crates/integration-tests/Cargo.toml",
+                (
+                    '[package]\nname = "integration-tests"\nversion = "0.1.0"\n\n'
+                    "[dev-dependencies]\n"
+                    "arkhe-federation-proto.workspace = true\n"
+                ),
+            )
+            _write_file(
+                quadratic_dir,
+                "arkhe-jules/crates/arkhe-jules-daemon/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-jules-daemon"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    "arkhe-federation-proto = { workspace = true }\n"
+                ),
+            )
+
+            def _write_ws(root: Path, relpath: str, rev: str, url: str = repo_url) -> Path:
+                return _write_file(
+                    root,
+                    relpath,
+                    (
+                        '[workspace]\nresolver = "2"\n\n'
+                        "[workspace.dependencies]\n"
+                        f'arkhe-federation-proto = {{ git = "{url}", rev = "{rev}", '
+                        'default-features = false, features = ["ring"] }\n'
+                    ),
+                )
+
+            # 1. Convergência com workspace em `arkhe/safe-core-monorepo/Cargo.toml` e `quadratic-agi/Cargo.toml`.
+            arkhe_sub_ws = _write_ws(arkhe_dir, "safe-core-monorepo/Cargo.toml", shas["descendant"])
+            quad_ws = _write_ws(quadratic_dir, "Cargo.toml", shas["descendant"])
+
+            rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 0, msg=stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(len(payload["pinned_proto_revs"]), 3)
+            self.assertEqual(set(payload["pinned_proto_revs"].values()), {shas["descendant"]})
+
+            # 2. Divergência de SHA entre `[workspace.dependencies]` de `arkhe/safe-core-monorepo` e `quadratic-agi` falha.
+            _write_ws(arkhe_dir, "safe-core-monorepo/Cargo.toml", shas["canonical"])
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("divergent arkhe-federation-proto pins across consumers", stderr)
+
+            # 3. Também resolve quando o workspace consolidado vive na raiz `arkhe/Cargo.toml`.
+            arkhe_sub_ws.unlink()
+            arkhe_root_ws = _write_ws(arkhe_dir, "Cargo.toml", shas["descendant"])
+            rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 0, msg=stderr)
+            self.assertEqual(
+                set(json.loads(stdout)["pinned_proto_revs"].values()),
+                {shas["descendant"]},
+            )
+
+            # 4. SHA obsoleto em `[workspace.dependencies]` falha fail-closed.
+            _write_ws(arkhe_dir, "Cargo.toml", shas["old"])
+            _write_ws(quadratic_dir, "Cargo.toml", shas["old"])
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("obsolete arkhe-federation-proto rev", stderr)
+            self.assertIn("[workspace.dependencies]", stderr)
+
+            # 5. Ausência de `arkhe-federation-proto` em `[workspace.dependencies]` falha fail-closed.
+            _write_ws(arkhe_dir, "Cargo.toml", shas["descendant"])
+            quad_ws.write_text(
+                '[workspace]\nresolver = "2"\n\n[workspace.dependencies]\n', encoding="utf-8"
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("missing from quadratic-agi/Cargo.toml[workspace.dependencies]", stderr)
+
+            # 6. Ausência de `Cargo.toml` com `[workspace]` ancestral dentro do repo falha fail-closed.
+            _write_ws(quadratic_dir, "Cargo.toml", shas["descendant"])
+            arkhe_root_ws.unlink()
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("no enclosing workspace Cargo.toml with [workspace]", stderr)
+
+            # 7. `workspace = false` ou combinação conflitante `workspace = true` + `rev` falha fail-closed.
+            _write_ws(arkhe_dir, "Cargo.toml", shas["descendant"])
+            _write_file(
+                arkhe_dir,
+                "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    "arkhe-federation-proto = { workspace = false }\n"
+                ),
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("invalid workspace inheritance", stderr)
+
+            _write_file(
+                arkhe_dir,
+                "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    f'arkhe-federation-proto = {{ workspace = true, rev = "{shas["descendant"]}" }}\n'
+                ),
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("cannot combine workspace = true with explicit keys", stderr)
+
     def test_workload_identity_binding_required_in_l9_proofs(self) -> None:
         """Valida rejeição fail-closed quando WorkloadIdentityBinding ou seu vínculo nas provas L9 é omitido."""
         with tempfile.TemporaryDirectory() as tmpdir:
