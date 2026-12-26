@@ -1527,3 +1527,274 @@ fn test_verifiable_reward_env_binds_meta_ood_record_digest_in_grpo_evidence() {
     );
     assert_ne!(ev_alt_dist.evidence_digest, ev_a.evidence_digest);
 }
+
+/// Teste consumidor (`META-G1`/`META-G3`): falha imediatamente se
+/// `CausalTaskEmbedding::verify_integrity` ou `TrainingTaskDistribution::verify_integrity`
+/// aceitar embeddings desserializados com ciclo (`A -> B -> A`), endpoint fora de
+/// `causal_variables`, aresta `(from, to)` duplicada ou `TrainingTaskDistribution` com
+/// `task_id` duplicado — mesmo com digests BLAKE3 sintaticamente válidos.
+#[test]
+fn test_meta_ood_gate_rejects_cyclic_dangling_or_duplicate_mechanism_embedding() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalMechanismSignature, CausalTaskEmbedding,
+        DistributionDistance, MetaLearningGateConfig, MetaLearningGateError, OodAdaptationRequest,
+        TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{
+        CausalEdge, CausalGraph, SimulationError, CAUSAL_TASK_EMBEDDING_DOMAIN,
+        CAUSAL_TASK_GRAPH_DOMAIN, TRAINING_TASK_DISTRIBUTION_DOMAIN,
+    };
+    use std::collections::BTreeSet;
+
+    let build_crafted_embedding_json = |task_id: &str,
+                                        vars: &[&str],
+                                        mechanisms: &[(&str, &str, i32)],
+                                        features: &[i32]|
+     -> String {
+        let causal_variables: BTreeSet<String> = vars.iter().map(|v| (*v).to_string()).collect();
+        let mut mechs: Vec<CausalMechanismSignature> = mechanisms
+            .iter()
+            .map(|(from, to, weight_bps)| CausalMechanismSignature {
+                from: (*from).to_string(),
+                to: (*to).to_string(),
+                weight_bps: *weight_bps,
+            })
+            .collect();
+        mechs.sort();
+
+        let graph_bytes =
+            serde_json::to_vec(&(&causal_variables, &mechs)).expect("serializa grafo");
+        let causal_graph_digest = Digest32::blake3(CAUSAL_TASK_GRAPH_DOMAIN, &graph_bytes);
+        let emb_bytes = serde_json::to_vec(&(task_id, causal_graph_digest, features))
+            .expect("serializa embedding");
+        let embedding_digest = Digest32::blake3(CAUSAL_TASK_EMBEDDING_DOMAIN, &emb_bytes);
+
+        let crafted = CausalTaskEmbedding {
+            task_id: task_id.to_string(),
+            causal_variables,
+            mechanisms: mechs,
+            feature_signature_bps: features.to_vec(),
+            causal_graph_digest,
+            embedding_digest,
+        };
+        serde_json::to_string(&crafted).expect("serializa CausalTaskEmbedding forjado")
+    };
+
+    let valid_graph = CausalGraph {
+        nodes: vec!["A".into(), "B".into()],
+        edges: vec![CausalEdge {
+            from: "A".into(),
+            to: "B".into(),
+            weight_bps: 7_500,
+        }],
+    };
+    let train_emb =
+        CausalTaskEmbedding::from_causal_graph("train-valid-1", &valid_graph, vec![8_000])
+            .expect("embedding causal de treino válido");
+    let valid_target =
+        CausalTaskEmbedding::from_causal_graph("target-valid-1", &valid_graph, vec![8_000])
+            .expect("embedding causal alvo válido");
+    let valid_dist = TrainingTaskDistribution::new("dist-valid-1", vec![train_emb.clone()])
+        .expect("distribuição de treino válida");
+    let cfg = MetaLearningGateConfig::default();
+
+    // 1. Embedding desserializado com ciclo A -> B -> A e digests BLAKE3 válidos deve falhar.
+    let cyclic_json = build_crafted_embedding_json(
+        "target-cyclic",
+        &["A", "B"],
+        &[("A", "B", 6_000), ("B", "A", 4_000)],
+        &[8_000],
+    );
+    let cyclic_emb: CausalTaskEmbedding =
+        serde_json::from_str(&cyclic_json).expect("desserializa embedding cíclico");
+    let cyclic_dist_err =
+        DistributionDistance::compute(&valid_dist, &cyclic_emb, cfg.ood_distance_threshold_bps)
+            .expect_err("DistributionDistance::compute deve rejeitar embedding cíclico");
+    assert_eq!(cyclic_dist_err, SimulationError::CycleDetected);
+
+    let cyclic_req = OodAdaptationRequest {
+        training_distribution: valid_dist.clone(),
+        target_embedding: cyclic_emb,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![],
+    };
+    let cyclic_gate_err = evaluate_meta_learning_ood_gates(&cyclic_req, &cfg)
+        .expect_err("evaluate_meta_learning_ood_gates deve rejeitar embedding cíclico");
+    assert!(
+        matches!(
+            cyclic_gate_err,
+            MetaLearningGateError::InvalidCausalEmbedding(_)
+        ),
+        "esperado InvalidCausalEmbedding para ciclo, obtido: {cyclic_gate_err:?}"
+    );
+
+    // 2. Embedding desserializado com endpoint fora de causal_variables deve falhar.
+    let dangling_json = build_crafted_embedding_json(
+        "target-dangling",
+        &["A", "B"],
+        &[("A", "Ghost", 6_000)],
+        &[8_000],
+    );
+    let dangling_emb: CausalTaskEmbedding =
+        serde_json::from_str(&dangling_json).expect("desserializa embedding com endpoint pendente");
+    let dangling_dist_err =
+        DistributionDistance::compute(&valid_dist, &dangling_emb, cfg.ood_distance_threshold_bps)
+            .expect_err(
+                "DistributionDistance::compute deve rejeitar endpoint fora de causal_variables",
+            );
+    assert_eq!(
+        dangling_dist_err,
+        SimulationError::UnknownVariable("Ghost".to_string())
+    );
+
+    let dangling_req = OodAdaptationRequest {
+        training_distribution: valid_dist.clone(),
+        target_embedding: dangling_emb,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![],
+    };
+    let dangling_gate_err = evaluate_meta_learning_ood_gates(&dangling_req, &cfg)
+        .expect_err("evaluate_meta_learning_ood_gates deve rejeitar endpoint desconhecido");
+    assert!(
+        matches!(
+            dangling_gate_err,
+            MetaLearningGateError::InvalidCausalEmbedding(_)
+        ),
+        "esperado InvalidCausalEmbedding para endpoint desconhecido, obtido: {dangling_gate_err:?}"
+    );
+
+    // 3. Embedding desserializado com par (from, to) duplicado em mechanisms deve falhar.
+    let dup_edge_json = build_crafted_embedding_json(
+        "target-dup-edge",
+        &["A", "B"],
+        &[("A", "B", -5_000), ("A", "B", 7_500)],
+        &[8_000],
+    );
+    let dup_edge_emb: CausalTaskEmbedding =
+        serde_json::from_str(&dup_edge_json).expect("desserializa embedding com aresta duplicada");
+    let dup_edge_dist_err =
+        DistributionDistance::compute(&valid_dist, &dup_edge_emb, cfg.ood_distance_threshold_bps)
+            .expect_err("DistributionDistance::compute deve rejeitar aresta (from, to) duplicada");
+    assert_eq!(
+        dup_edge_dist_err,
+        SimulationError::DuplicateMechanismEdge {
+            from: "A".to_string(),
+            to: "B".to_string(),
+        }
+    );
+
+    let dup_edge_req = OodAdaptationRequest {
+        training_distribution: valid_dist,
+        target_embedding: dup_edge_emb,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![],
+    };
+    let dup_edge_gate_err = evaluate_meta_learning_ood_gates(&dup_edge_req, &cfg)
+        .expect_err("evaluate_meta_learning_ood_gates deve rejeitar aresta (from, to) duplicada");
+    assert!(
+        matches!(
+            dup_edge_gate_err,
+            MetaLearningGateError::InvalidCausalEmbedding(_)
+        ),
+        "esperado InvalidCausalEmbedding para aresta duplicada, obtido: {dup_edge_gate_err:?}"
+    );
+
+    // Também rejeita construção direta via from_causal_graph com aresta (from, to) duplicada.
+    let dup_graph = CausalGraph {
+        nodes: vec!["A".into(), "B".into()],
+        edges: vec![
+            CausalEdge {
+                from: "A".into(),
+                to: "B".into(),
+                weight_bps: 7_500,
+            },
+            CausalEdge {
+                from: "A".into(),
+                to: "B".into(),
+                weight_bps: -5_000,
+            },
+        ],
+    };
+    assert_eq!(
+        CausalTaskEmbedding::from_causal_graph("dup-edge-ctor", &dup_graph, vec![8_000])
+            .expect_err("from_causal_graph deve rejeitar aresta (from, to) duplicada"),
+        SimulationError::DuplicateMechanismEdge {
+            from: "A".to_string(),
+            to: "B".to_string(),
+        }
+    );
+
+    // 4. TrainingTaskDistribution com task_id duplicado (construtor e desserialização) deve falhar.
+    let alt_graph = CausalGraph {
+        nodes: vec!["A".into(), "B".into()],
+        edges: vec![CausalEdge {
+            from: "A".into(),
+            to: "B".into(),
+            weight_bps: 3_000,
+        }],
+    };
+    let dup_task_emb =
+        CausalTaskEmbedding::from_causal_graph("train-valid-1", &alt_graph, vec![6_000])
+            .expect("segundo embedding com mesmo task_id é individualmente válido");
+    assert_eq!(
+        TrainingTaskDistribution::new(
+            "dist-dup-task-ctor",
+            vec![train_emb.clone(), dup_task_emb.clone()],
+        )
+        .expect_err("TrainingTaskDistribution::new deve rejeitar task_id duplicado"),
+        SimulationError::DuplicateTaskId("train-valid-1".to_string())
+    );
+
+    let mut sorted_digests = vec![train_emb.embedding_digest, dup_task_emb.embedding_digest];
+    sorted_digests.sort_by_key(|a| a.0);
+    let dist_payload =
+        serde_json::to_vec(&("dist-dup-task-json", &sorted_digests)).expect("serializa dist");
+    let distribution_digest = Digest32::blake3(TRAINING_TASK_DISTRIBUTION_DOMAIN, &dist_payload);
+    let crafted_dist_json = serde_json::to_string(&TrainingTaskDistribution {
+        distribution_id: "dist-dup-task-json".to_string(),
+        causal_embeddings: vec![train_emb, dup_task_emb],
+        distribution_digest,
+    })
+    .expect("serializa TrainingTaskDistribution com task_id duplicado");
+    let dup_task_dist: TrainingTaskDistribution =
+        serde_json::from_str(&crafted_dist_json).expect("desserializa distribuição duplicada");
+
+    let dup_task_dist_err = DistributionDistance::compute(
+        &dup_task_dist,
+        &valid_target,
+        cfg.ood_distance_threshold_bps,
+    )
+    .expect_err("DistributionDistance::compute deve rejeitar task_id duplicado");
+    assert_eq!(
+        dup_task_dist_err,
+        SimulationError::DuplicateTaskId("train-valid-1".to_string())
+    );
+
+    let dup_task_req = OodAdaptationRequest {
+        training_distribution: dup_task_dist,
+        target_embedding: valid_target,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![],
+    };
+    let dup_task_gate_err = evaluate_meta_learning_ood_gates(&dup_task_req, &cfg)
+        .expect_err("evaluate_meta_learning_ood_gates deve rejeitar task_id duplicado");
+    assert!(
+        matches!(
+            dup_task_gate_err,
+            MetaLearningGateError::InvalidCausalEmbedding(_)
+        ),
+        "esperado InvalidCausalEmbedding para task_id duplicado, obtido: {dup_task_gate_err:?}"
+    );
+}

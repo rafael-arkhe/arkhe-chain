@@ -383,11 +383,16 @@ contract ArkheZkVerifier is IZkVerifier {
 
 /**
  * @title Risc0Groth16VerifyingKey
- * @notice Biblioteca canônica com as constantes BN254 Groth16 do RISC Zero 3.1.0 (`risc0-groth16 3.0.6`).
+ * @notice Chave de verificação BN254 Groth16 canônica do RISC Zero 3.1.0 (`risc0-groth16 3.0.6`).
  */
 library Risc0Groth16VerifyingKey {
+    /// @dev RISC Zero 3.1.0 (`risc0-circuit-recursion 4.1.0`) ALLOWED_CONTROL_ROOT.
     bytes32 internal constant ALLOWED_CONTROL_ROOT = 0xe6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d;
+
+    /// @dev RISC Zero 3.1.0 (`risc0-circuit-recursion 4.1.0`) BN254_IDENTITY_CONTROL_ID.
     bytes32 internal constant BN254_CONTROL_ID = 0xde81d091ba14062acb5023b3b36deee95624e3fd47475cb7ff64aed5f9eac20a;
+
+    /// @dev RISC Zero 3.1.0 `bytes4(Groth16ReceiptVerifierParameters::default().digest())`.
     bytes4 internal constant SELECTOR = 0xe71e6620;
 
     function verifyingKey() internal pure returns (ArkheZkVerifier.VerifyingKey memory vk) {

@@ -516,3 +516,38 @@ def test_pol_g2_offline_verifier_integration_accepts_valid_and_rejects_tampered(
     assert proc_tampered.returncode == 1
     assert report_tampered["ok"] is False
     assert "EVIDENCE_POL_G2_DIGEST_INVALID" in report_tampered["error_codes"]
+
+
+def test_pol_g2_runtime_canonical_source_is_political_economy_observatory() -> None:
+    """Garante que a fonte canônica de POL-G2 é political_economy_observatory com re-exports por identidade."""
+    import arkhe_runtime.political_economy_observatory as peo
+    import arkhe_runtime.viability_observatory as vo
+
+    canonical_symbols = (
+        "POL_G2_SCHEMA_VERSION",
+        "POL_G2_EVIDENCE_SCHEMA",
+        "POL_G2_REQUIRED_DIMENSIONS",
+        "EconomicRegimeKind",
+        "MeasurementInstrument",
+        "EconomicRegimeObservation",
+        "PoliticalEconomyRegimeError",
+        "identify_economic_regime_pol_g2",
+    )
+
+    assert peo.identify_economic_regime_pol_g2.__module__ == (
+        "arkhe_runtime.political_economy_observatory"
+    )
+    for class_name in (
+        "EconomicRegimeKind",
+        "MeasurementInstrument",
+        "EconomicRegimeObservation",
+        "PoliticalEconomyRegimeError",
+    ):
+        assert getattr(peo, class_name).__module__ == (
+            "arkhe_runtime.political_economy_observatory"
+        )
+
+    for symbol_name in canonical_symbols:
+        assert symbol_name in peo.__all__
+        assert symbol_name in vo.__all__
+        assert getattr(vo, symbol_name) is getattr(peo, symbol_name)

@@ -5,13 +5,20 @@ import {ArkheZkVerifier, Risc0Groth16VerifyingKey} from "../ArkheZkVerifier.sol"
 import {DeployArkheZkVerifier} from "../script/DeployArkheZkVerifier.s.sol";
 import {ZkTestHelper} from "./ZkTestHelper.sol";
 
+interface VmEnv {
+    function setEnv(string calldata name, string calldata value) external;
+}
+
 /**
  * @title ArkheZkVerifierTest
- * @notice Testes Foundry validando `ArkheZkVerifier.sol` e `DeployArkheZkVerifier.s.sol`
- *         alinhados ao RISC Zero 3.1.0 (`risc0-groth16 3.0.6`), incluindo guarda fail-closed
- *         do construtor contra pontos zerados e orçamento de gas BN254 Groth16 (< 350k).
+ * @notice Suíte Foundry que valida o alinhamento canônico de `ArkheZkVerifier.sol`
+ *         com RISC Zero 3.1.0 (`risc0-groth16 3.0.6`), guarda fail-closed do construtor
+ *         contra pontos G1/G2 zerados ou fora de `PRIME_Q`, verificação de provas BN254
+ *         Groth16 (260 e 256 bytes) sob 350k gas e integração com `DeployArkheZkVerifier.s.sol`.
  */
 contract ArkheZkVerifierTest is ZkTestHelper {
+    VmEnv internal constant vmEnv = VmEnv(address(vm));
+
     ArkheZkVerifier internal verifier;
     ArkheZkVerifier internal risc0Verifier;
     address internal gov = address(0x6001);
@@ -20,7 +27,7 @@ contract ArkheZkVerifierTest is ZkTestHelper {
     // `image_id` fixado do ELF RISC Zero 3.1.0 em `p2p/crates/common/arkhe-zkvm-guest/elf/arkhe-zkvm-guest.elf`.
     bytes32 internal constant GOLDEN_P2P_IMAGE_ID = 0x3f52c1aa0f23ce1026da5a1b4a0d1e22b964c19ad3f6b8bc760f25c3332369c6;
 
-    // `ReceiptClaim::ok(GOLDEN_P2P_IMAGE_ID, "arkhe-p2p-golden-risc0-journal-v1").digest()`
+    // `ReceiptClaim::ok(GOLDEN_P2P_IMAGE_ID, sha256("arkhe-p2p-golden-risc0-journal-v1")).digest()`
     // calculado pelo `risc0-zkvm 3.1.0` nos testes de integração do `arkhe-zkvm-prover`.
     bytes32 internal constant GOLDEN_RECEIPT_CLAIM_DIGEST =
         0xbca3acd7f5ddffa8db9862bee6e74c9f62338a759c75383c4fe64fe90ffa11f9;
@@ -115,7 +122,10 @@ contract ArkheZkVerifierTest is ZkTestHelper {
 
     function testDeployScriptProducesValidRisc0Verifier() public {
         DeployArkheZkVerifier deployScript = new DeployArkheZkVerifier();
-        require(deployScript.DEFAULT_ARKHE_GUEST_VKEY() == GOLDEN_P2P_IMAGE_ID, "default guest vkey must match RISC0");
+        require(
+            deployScript.DEFAULT_ARKHE_GUEST_VKEY() == GOLDEN_P2P_IMAGE_ID,
+            "deploy script default guest vkey must match PINNED_GUEST_IMAGE_ID"
+        );
 
         ArkheZkVerifier deployed = deployScript.deploy(address(deployScript), deployScript.DEFAULT_ARKHE_GUEST_VKEY());
 
@@ -138,6 +148,19 @@ contract ArkheZkVerifierTest is ZkTestHelper {
             deployed.activeVKeys(deployScript.PROGRAM_INFERENCE()) == GOLDEN_P2P_IMAGE_ID,
             "inference program vkey must be rotated"
         );
+
+        vmEnv.setEnv("ARKHE_ZK_GOVERNANCE", "0x0000000000000000000000000000000000006001");
+        ArkheZkVerifier deployedViaRun = deployScript.run();
+        require(deployedViaRun.governance() == gov, "deployed governance mismatch");
+        require(
+            deployedViaRun.controlRoot() == deployedViaRun.RISC0_ALLOWED_CONTROL_ROOT(),
+            "deployed controlRoot must match RISC0"
+        );
+        require(
+            deployedViaRun.bn254ControlId() == deployedViaRun.RISC0_BN254_CONTROL_ID(),
+            "deployed bn254ControlId must match RISC0"
+        );
+        require(deployedViaRun.selector() == deployedViaRun.RISC0_SELECTOR(), "deployed selector must match RISC0");
     }
 
     function testVerifyRisc0Canonical260AndRaw256SealUnderGasLimit() public view {
@@ -161,9 +184,19 @@ contract ArkheZkVerifierTest is ZkTestHelper {
     }
 
     function testComputeClaimDigestMatchesGoldenRisc0Vector() public view {
+        require(
+            risc0Verifier.controlRoot() == risc0Verifier.RISC0_ALLOWED_CONTROL_ROOT(),
+            "canonical controlRoot mismatch"
+        );
+        require(
+            risc0Verifier.bn254ControlId() == risc0Verifier.RISC0_BN254_CONTROL_ID(),
+            "canonical bn254ControlId mismatch"
+        );
+        require(risc0Verifier.selector() == risc0Verifier.RISC0_SELECTOR(), "canonical selector mismatch");
+        require(risc0Verifier.selector() == bytes4(0xe71e6620), "selector must be 0xe71e6620");
+
         bytes32 digest = risc0Verifier.computeClaimDigest(GOLDEN_P2P_IMAGE_ID, sha256(GOLDEN_JOURNAL));
         require(digest == GOLDEN_RECEIPT_CLAIM_DIGEST, "claimDigest must match risc0-zkvm 3.1.0");
-        require(risc0Verifier.selector() == bytes4(0xe71e6620), "selector must be 0xe71e6620");
     }
 
     function testRejectsForgedProofTamperedValuesAndWrongSelector() public view {
@@ -178,12 +211,18 @@ contract ArkheZkVerifierTest is ZkTestHelper {
         require(!verifier.verifyProof(sha256("wrong-image-id"), GOLDEN_JOURNAL, seal260), "wrong image_id must fail");
         require(!verifier.verifyProof(bytes32(0), GOLDEN_JOURNAL, seal260), "zero image_id must fail");
 
-        // Selo de 260 bytes com seletor legado SP1 (`0xa4594c59`) deve falhar.
+        // Selo de 260 bytes com seletor legado SP1 (`0xa4594c59`) ou seletor inválido deve falhar.
         bytes memory legacySp1Prefixed = abi.encodePacked(bytes4(0xa4594c59), rawSeal);
         require(legacySp1Prefixed.length == 260, "prefixed seal must be 260 bytes");
         require(
             !verifier.verifyProof(GOLDEN_P2P_IMAGE_ID, GOLDEN_JOURNAL, legacySp1Prefixed),
             "legacy SP1 selector must fail"
+        );
+
+        bytes memory badSelectorProof = abi.encodePacked(bytes4(0xdeadbeef), rawSeal);
+        require(badSelectorProof.length == 260, "bad selector proof must be 260 bytes");
+        require(
+            !verifier.verifyProof(GOLDEN_P2P_IMAGE_ID, GOLDEN_JOURNAL, badSelectorProof), "invalid selector must fail"
         );
 
         // Prova gerada para VK de teste não pode verificar na VK de produção RISC Zero 3.1.0.
