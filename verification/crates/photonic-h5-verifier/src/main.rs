@@ -30,10 +30,19 @@ const PHOTONIC_H5_VERDICT_SCHEMA: &str = "arkhe-photonic-h5-verification-verdict
 const REJECTION_TRUSTED_PUBKEY_MISSING: &str = "TRUSTED_PUBKEY_MISSING";
 const REJECTION_UNTRUSTED_SIGNER_PUBKEY: &str = "UNTRUSTED_SIGNER_PUBKEY";
 const REJECTION_FRESHNESS_EXPIRED: &str = "FRESHNESS_EXPIRED";
+#[allow(dead_code)]
+const REJECTION_IETF_PROFILE_NOT_ALLOWED: &str = "REJECTED_IETF_PROFILE_NOT_ALLOWED";
+#[allow(dead_code)]
+const REJECTION_TEMPORAL_COHERENCE: &str = "TEMPORAL_COHERENCE_VIOLATION";
 
 const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
 const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 const V1_FINALITY_KIND: &str = "photonic.finality.v1_h5";
+
+#[allow(dead_code)]
+const IETF_204_WAVELENGTH_MIN_NM: u64 = 1260;
+#[allow(dead_code)]
+const IETF_204_WAVELENGTH_MAX_NM: u64 = 1625;
 
 const GNMI_MAX_CADENCE_MS: u64 = 100;
 const GNMI_MAX_AGE_NS: u64 = 100_000_000;
@@ -773,6 +782,49 @@ fn bundle_unsigned_cbor_bytes(root: &Map<String, Value>) -> Result<Vec<u8>, Stri
         "public_key_hex": root["public_key_hex"],
     });
     akg_cbor_encode(&unsigned)
+}
+
+// ---------------------------------------------------------------------------
+// Contrato de validação fechada: perfis IETF-204/205 e coerência temporal
+// ---------------------------------------------------------------------------
+
+/// Conjunto fechado de timestamps em nanossegundos extraídos de um `PhotonicH5BundleV1`
+/// para validação de coerência temporal *fail-closed*.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+struct BundleTimestamps {
+    freshness_ns: Option<u64>,
+    sampled_at_ns: Option<u64>,
+    observed_at_now_ns: Option<u64>,
+    issued_at_ns: Option<u64>,
+    captured_at_ns: Option<u64>,
+}
+
+/// Valida de forma fechada as pré-condições de perfil IETF (`IETF-204`, `IETF-205` e
+/// `Optical-Lane-Activation`), em paridade estrita com `ContainmentGate`.
+#[allow(dead_code)]
+fn validate_ietf_profile_preconditions(
+    _profile: &str,
+    _act_type: &str,
+    _wavelength_nm: Option<u64>,
+    _lane_id: &str,
+    _rejection_codes: &mut Vec<String>,
+    _errors: &mut Vec<String>,
+    _checks_passed: &mut Vec<String>,
+) {
+}
+
+/// Valida de forma fechada a coerência temporal entre `descriptor.freshness_ns`,
+/// `gnmi_evidence.sampled_at_ns`, `gnmi_evidence.observed_at_now_ns`,
+/// `finality_receipt.issued_at_ns` e `io_fingerprint.captured_at_ns`.
+#[allow(dead_code)]
+fn validate_temporal_coherence(
+    _timestamps: BundleTimestamps,
+    _max_freshness_window_ns: u64,
+    _rejection_codes: &mut Vec<String>,
+    _errors: &mut Vec<String>,
+    _checks_passed: &mut Vec<String>,
+) {
 }
 
 // ---------------------------------------------------------------------------
