@@ -52,6 +52,8 @@ GATE_ID_M4 = "M4/Gate 1"
 GATE_ID_AACA = "aaca_algorithmic_competence"
 GATE_ID_POL_G1 = "POL-G1"
 POL_G1_GATE_CODE = "pol_g1_power_concentration"
+GATE_ID_POL_G2 = "POL-G2"
+GATE_POL_G2 = "political_economy_regime"
 GATE_ID_POL_G3 = "POL-G3"
 GATE_POL_G3 = "POL-G3"
 POL_G3_GATE_CODE = GATE_POL_G3
@@ -60,6 +62,7 @@ RELEASE_GATE_ID_BY_CODE: dict[str, str] = {
     "M4": GATE_ID_M4,
     "aaca_algorithmic_competence": GATE_ID_AACA,
     POL_G1_GATE_CODE: GATE_ID_POL_G1,
+    GATE_POL_G2: GATE_ID_POL_G2,
     GATE_POL_G3: GATE_ID_POL_G3,
 }
 ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (
@@ -67,6 +70,7 @@ ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (
     GATE_ID_M4,
     GATE_ID_AACA,
     GATE_ID_POL_G1,
+    GATE_ID_POL_G2,
     GATE_ID_POL_G3,
 )
 
@@ -301,9 +305,11 @@ EVIDENCE_AACA_UNEXPECTED_PROPERTIES = "EVIDENCE_AACA_UNEXPECTED_PROPERTIES"
 EVIDENCE_CANONICAL_PAYLOAD_INVALID = "EVIDENCE_CANONICAL_PAYLOAD_INVALID"
 
 SCHEMA_POL_G2 = "arkhe-evidence-political-economy-regime/v1"
-GATE_POL_G2 = "political_economy_regime"
+POL_G2_OBSERVATION_SCHEMA = "arkhe-evidence-political-economy-regime-observation/v1"
 POL_G2_POLICY_GATE = "POL-G2"
-POL_G2_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-regime.v1.schema.json"
+POL_G2_EVIDENCE_SCHEMA_REL = (
+    "schemas/release-evidence/political-economy-regime-observation.v1.schema.json"
+)
 POL_G2_ALLOWED_TAU_CLASSIFICATIONS: frozenset[str] = frozenset({"DERIVADO", "CONFIRMADO"})
 POL_G2_ALLOWED_REGIMES: frozenset[str] = frozenset(
     {
@@ -688,6 +694,17 @@ def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     data = json.loads(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
+    return data
+
+
+def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    """Carrega `schemas/release-evidence/political-economy-regime-observation.v1.schema.json`."""
+    schema_path = root / POL_G2_EVIDENCE_SCHEMA_REL
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Schema POL-G2 não encontrado: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Schema POL-G2 deve ser objeto JSON: {schema_path}")
     return data
 
 
