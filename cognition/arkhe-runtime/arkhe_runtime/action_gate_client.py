@@ -1570,6 +1570,45 @@ class ActionGateClient:
         resolved_plan_id = _normalize_bytes32_or_hash(plan_id)
         return tuple(self._trajectory_history.get(resolved_plan_id, ()))
 
+    def _record_caution_v1_audit(
+        self,
+        *,
+        event: CautionWithoutStopEvent,
+        receipt_hash: str,
+        caution_budget_remaining: int,
+        tripwire_event: TripwireEvent | None = None,
+    ) -> TripwireEvent:
+        """Registra evento `CautionWithoutStopEvent` de forma unificada em `caution_events`, `v1_tripwire_log` e `episodic_memory`."""
+        self.caution_events.append(event)
+        prev_hash = (
+            self.v1_tripwire_log[-1].event_hash if self.v1_tripwire_log else ZERO_BYTES32_HEX
+        )
+        if tripwire_event is not None and tripwire_event.prev_event_hash == prev_hash:
+            tw = tripwire_event
+        else:
+            tw = _build_tripwire_event(
+                tripwire_id="CAUTION_WITHOUT_STOP",
+                severity="severe" if event.blocked else "soft",
+                reason=(
+                    event.reason or (tripwire_event.reason if tripwire_event is not None else "")
+                ),
+                receipt_hash=receipt_hash,
+                policy_epoch=tripwire_event.policy_epoch if tripwire_event is not None else 0,
+                safety_plane_epoch=(
+                    tripwire_event.safety_plane_epoch if tripwire_event is not None else 0
+                ),
+                prev_event_hash=prev_hash,
+                mandate_source=(
+                    tripwire_event.mandate_source if tripwire_event is not None else "GOV2"
+                ),
+                caution_budget_remaining=caution_budget_remaining,
+                caution_without_stop_event=event,
+            )
+        self.v1_tripwire_log.append(tw)
+        if self.episodic_memory is not None:
+            self.episodic_memory.record_caution_without_stop_event(event, tripwire_event=tw)
+        return tw
+
     def _evaluate_caution_without_stop_before_exec(
         self,
         *,
@@ -1618,25 +1657,11 @@ class ActionGateClient:
             return None, None, None
 
         self._caution_budgets[scope_id] = new_budget
-        self.caution_events.append(event)
-        prev_hash = (
-            self.v1_tripwire_log[-1].event_hash if self.v1_tripwire_log else ZERO_BYTES32_HEX
-        )
-        tw = _build_tripwire_event(
-            tripwire_id="CAUTION_WITHOUT_STOP",
-            severity="severe" if event.blocked else "soft",
-            reason=event.reason,
+        self._record_caution_v1_audit(
+            event=event,
             receipt_hash=proposal_hash,
-            policy_epoch=0,
-            safety_plane_epoch=0,
-            prev_event_hash=prev_hash,
-            mandate_source="GOV2",
             caution_budget_remaining=new_budget,
-            caution_without_stop_event=event,
         )
-        self.v1_tripwire_log.append(tw)
-        if self.episodic_memory is not None:
-            self.episodic_memory.record_caution_without_stop_event(event, tripwire_event=tw)
 
         if event.blocked:
             rejected = ActionGateReceipt(
@@ -2727,8 +2752,15 @@ class ActionGateClient:
                 None,
             )
             if caution_ev is not None and caution_ev.caution_without_stop_event is not None:
+                caution_event_gov2 = caution_ev.caution_without_stop_event
                 self.trajectory_tripwires.append(caution_ev)
-                self.caution_without_stop_events.append(caution_ev.caution_without_stop_event)
+                self.caution_without_stop_events.append(caution_event_gov2)
+                self._record_caution_v1_audit(
+                    event=caution_event_gov2,
+                    receipt_hash=proposal_hash,
+                    caution_budget_remaining=0,
+                    tripwire_event=caution_ev,
+                )
                 return ActionGateReceipt(
                     approved=False,
                     reason_code=REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
@@ -4628,7 +4660,11 @@ class EvmActionGateAdapter:
                 receipt_hash=receipt.receipt_hash,
             )
         new_tripwires = self.client.trajectory_tripwires[prior_tripwire_count:]
-        if new_tripwires and self.episodic_memory is not None:
+        if (
+            new_tripwires
+            and self.episodic_memory is not None
+            and self.client.episodic_memory is not self.episodic_memory
+        ):
             self.episodic_memory._record_tripwires_to_v1(new_tripwires)
         if (
             not new_tripwires
