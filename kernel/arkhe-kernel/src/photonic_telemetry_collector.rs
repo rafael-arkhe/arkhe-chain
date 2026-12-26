@@ -487,8 +487,10 @@ impl PhotonicTelemetryCollector {
         let worker_buffer = Arc::clone(&buffer);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_notify = Arc::clone(&shutdown_notify);
-        let poll_interval = config.poll_interval.max(Duration::from_millis(1));
-        let fail_closed_on_source_error = true;
+        let poll_interval = config.poll_interval.clamp(
+            Duration::from_millis(1),
+            Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
+        );
 
         let worker = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
@@ -512,14 +514,7 @@ impl PhotonicTelemetryCollector {
                                 worker_buffer.publish(sample);
                             }
                             Err(err) => {
-                                if fail_closed_on_source_error {
-                                    worker_buffer.record_source_error(err);
-                                } else {
-                                    worker_buffer
-                                        .telemetry
-                                        .source_errors
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
+                                worker_buffer.record_source_error(err);
                             }
                         }
                     }
