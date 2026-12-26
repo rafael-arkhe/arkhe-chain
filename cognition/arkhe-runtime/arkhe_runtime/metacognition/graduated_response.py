@@ -38,6 +38,7 @@ DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
 AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE = "authority_token_stage_insufficient"
 AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
 AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = "authority_token_cascade_sla_digest_missing"
+AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE = "authority_token_asi3_rsi_digest_missing"
 
 _DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
@@ -618,9 +619,11 @@ class AuthorityToken:
       constitucional Camada 0 / Gap-1 (`INV-ARKHE-02`, `INV-ARKHE-17`):
       `transition_preconditions_digest`, `go_no_go_snapshot_digest`,
       `aaca_receipt_ref_digest`, `constitution_sha256`, `phi_c_verdict` (`'Pass'`),
-      `autonomy_stage` (`ASI-0..ASI-3`), `requested_c2_level` (inteiro estrito) e
-      `cascade_revocation_sla_digest` (obrigatório para estágio `>= ASI-2`),
-      verificados em modo fail-closed por `verify(require_non_shadow=True)`.
+      `autonomy_stage` (`ASI-0..ASI-3`), `requested_c2_level` (inteiro estrito),
+      `cascade_revocation_sla_digest` (obrigatório para estágio `>= ASI-2`) e
+      `asi3_supervised_rsi_evidence_digest` (obrigatório para estágio `ASI-3` ou
+      `requested_c2_level >= 3`), verificados em modo fail-closed por
+      `verify(require_non_shadow=True)`.
     """
 
     token_id: str
@@ -641,6 +644,7 @@ class AuthorityToken:
     autonomy_stage: str | None = None
     requested_c2_level: int | None = None
     cascade_revocation_sla_digest: str | None = None
+    asi3_supervised_rsi_evidence_digest: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -700,6 +704,7 @@ class AuthorityToken:
         autonomy_stage: Any | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: Any | None = None,
+        asi3_supervised_rsi_evidence: Any | None = None,
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> AuthorityToken:
