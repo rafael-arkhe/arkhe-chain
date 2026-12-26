@@ -3273,6 +3273,10 @@ def test_asm_transition_emits_verifiable_receipt():
 
 def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
     """Guardrail 1 (ASM-G1..G3): decide() aciona WorkingMemoryAsmEngine sem deleção destrutiva."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        LocalActionGateSimulator,
+    )
     from arkhe_runtime.episodic_memory import (
         AsmLifecycleState,
         AsmPolicyProtocol,
@@ -3288,8 +3292,11 @@ def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
     )
     assert isinstance(asm, AsmPolicyProtocol)
 
+    sim = LocalActionGateSimulator()
+    evm_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
     cycle = AgenticCognitiveCycle(
         allow_simulation_fallback=True,
+        action_gate_client=evm_client,
         asm_controller=asm,
     )
 
@@ -3683,8 +3690,9 @@ def test_cycle_decide_blocks_asm_retirement_without_action_gate_receipt() -> Non
     assert retired.status is AsmStateStatus.RETIRED
     assert retired.retired_pointer == "asm://archive/sensor-critical-v1"
     assert decision_approved["asm_proposals"]
-    assert len(cycle_approved.asm_state_transition_receipts) == len(
-        decision_approved["asm_proposals"]
+    assert len(cycle_approved.asm_state_transition_receipts) == (
+        len(decision_approved["asm_proposals"])
+        + len(decision_approved["asm_working_memory"].action_gate_receipts)
     )
     assert all(
         r["approved"] is True and r["action_type"] == int(ActionType.STATE_TRANSITION)
@@ -4099,6 +4107,10 @@ def test_asm_claim_registry_export() -> None:
 
 def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_and_depth():
     """Guardrail 1: handoff cross-instância do `WorkingMemoryAsmEngine` acoplado ao `AgenticCognitiveCycle`."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        LocalActionGateSimulator,
+    )
     from arkhe_runtime.episodic_memory import (
         CrossInstanceContinuityProtocol,
         SelfReferenceContinuityError,
@@ -4106,9 +4118,15 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
     )
     from arkhe_runtime.metacognition import MAX_STATE_DEPTH
 
+    sim_a = LocalActionGateSimulator()
+    gate_a = ActionGateClient(model_id=sim_a.model_id, executor=sim_a.execute)
     asm_a = WorkingMemoryAsmEngine(max_active_slots=3)
     assert isinstance(asm_a, CrossInstanceContinuityProtocol)
-    cycle_a = AgenticCognitiveCycle(allow_simulation_fallback=True, asm_controller=asm_a)
+    cycle_a = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        action_gate_client=gate_a,
+        asm_controller=asm_a,
+    )
     cycle_a.step_index = 0
     dec_a = cycle_a.decide(NOMINAL, mutate=True)
     assert dec_a["asm_working_memory"].admitted_slot is not None
@@ -4118,11 +4136,17 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
     assert snap_a.self_reference.recursion_depth == 0
 
     # Continuidade válida para segunda instância de ciclo cognitivo.
+    sim_b = LocalActionGateSimulator()
+    gate_b = ActionGateClient(model_id=sim_b.model_id, executor=sim_b.execute)
     asm_b = WorkingMemoryAsmEngine(max_active_slots=3)
     asm_b.restore_snapshot(snap_a, target_instance_id="cycle-instance-b")
     assert asm_b.get_slot(slot_a_id) is not None
 
-    cycle_b = AgenticCognitiveCycle(allow_simulation_fallback=True, asm_controller=asm_b)
+    cycle_b = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        action_gate_client=gate_b,
+        asm_controller=asm_b,
+    )
     cycle_b.step_index = 1
     dec_b = cycle_b.decide(NOMINAL, mutate=True)
     assert dec_b["asm_working_memory"].admitted_slot is not None
@@ -4326,4 +4350,3 @@ def test_cycle_decide_blocks_working_memory_asm_mutation_without_approved_action
     assert len(asm_approved.active_slots()) == 1
     assert len(asm_approved.retired_slots()) == 1
     assert len(cycle_approved.asm_state_transition_receipts) >= 3
-
