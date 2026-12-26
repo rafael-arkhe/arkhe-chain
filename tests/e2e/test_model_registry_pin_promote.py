@@ -62,6 +62,7 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.independent_assurance import (
     REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+    REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
     REASON_GENERALIZATION_GATE_REJECTED,
     REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH,
     REASON_INVALID_NEURAL_ALGORITHM_ID,
@@ -5716,3 +5717,123 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
     assert promoted.training_data_provenance_digest == expected_prov_digest
     assert promoted.versioned_data_card_digest == expected_card_digest
     assert promoted.global_agi_validated is False
+
+
+def test_promote_blocks_hybrid_and_nc1_without_permutation_status() -> None:
+    """Teste de integração ARCH-G2: PretrainingModelRegistry.promote() bloqueia fail-closed HYBRID_EXPLICIT_STATE e NC1 sem permutation_composition_status."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-arch-g2-status",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-g2-01",
+        seed=20260421,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
+
+    for idx, (expr_class, uses_tools, model_suffix) in enumerate(
+        (
+            (ExpressivityClass.HYBRID_EXPLICIT_STATE, True, "hybrid"),
+            (ExpressivityClass.NC1, False, "nc1"),
+        )
+    ):
+        model_id = f"arkhe-arch-g2-{model_suffix}-no-status-1b"
+        manifest = sign_model_artifact_manifest(
+            replace(
+                artifact_1b.manifest,
+                model_id=model_id,
+                architecture=replace(
+                    artifact_1b.manifest.architecture,
+                    expressivity_class=expr_class.value,
+                    uses_external_tools=uses_tools,
+                    uses_external_memory=False,
+                ),
+                expressivity_class=expr_class,
+                provenance=None,
+            ),
+            private_key_hex=priv_hex,
+            signer_id="arkhe-pretrain-arch-g2-01",
+            signed_at=FIXED_NOW + 1 + idx,
+        )
+        registry.pin(
+            manifest,
+            actor_id="arch-g2-pinner-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW + 5 + idx,
+        )
+        aibom = _make_valid_aibom_document(model_id, artifact_1b.weights_sha256)
+        neg_bench_report = _make_valid_negative_benchmark_report(
+            benchmark_id=f"neg-bench-{model_suffix}-arch-g2-v1",
+            expressivity_class=expr_class,
+            measured_accuracy=0.98,
+            claims_permutation_composition=True,
+            has_explicit_external_state=uses_tools,
+        )
+        base_bundle = _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            algorithm_card=valid_card,
+            derived_epistemic_state=valid_state,
+            epistemic_derivation_digest=valid_deriv_digest,
+            expressivity_class=expr_class,
+            uses_external_tools=uses_tools,
+            uses_external_memory=False,
+        )
+
+        # Sem permutation_composition_status (None ou vazio) -> promote() deve bloquear fail-closed
+        for missing_status in (None, ""):
+            bundle_missing_status = replace(
+                base_bundle,
+                permutation_composition_status=missing_status,
+            )
+            with pytest.raises(ModelRegistryLifecycleError) as exc_missing:
+                registry.promote(
+                    model_id,
+                    promotion_bundle=bundle_missing_status,
+                    actor_id="arch-g2-promoter-01",
+                    weights_bytes=artifact_1b.weights_bytes,
+                    aibom_document=aibom,
+                    algorithm_card=valid_card,
+                    gate_evidence_bundle=valid_gate_bundle,
+                    negative_benchmark_report=neg_bench_report,
+                    now=FIXED_NOW + 10 + idx,
+                )
+            assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in exc_missing.value.reasons
+            assert registry.active_model_id != model_id
+
+        # Controle positivo: declarando IN_CLASS explicitamente -> promoção aprovada
+        valid_bundle_in_class = replace(
+            base_bundle,
+            permutation_composition_status="IN_CLASS",
+        )
+        promo = registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle_in_class,
+            actor_id="arch-g2-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=neg_bench_report,
+            now=FIXED_NOW + 20 + idx,
+        )
+        assert promo.model_id == model_id
+        assert promo.expressivity_class == expr_class.value
+        assert promo.global_agi_validated is False

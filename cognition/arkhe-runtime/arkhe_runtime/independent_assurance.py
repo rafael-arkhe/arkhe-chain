@@ -6324,7 +6324,14 @@ def evaluate_model_promotion_assurance_gate(
 
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
-    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`."""
+    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`.
+
+    Contrato ARCH-G2 (fail-closed): ``permutation_composition_status`` é obrigatório
+    para todas as classes de expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1`` e
+    ``HYBRID_EXPLICIT_STATE``) e deve declarar explicitamente ``IN_CLASS`` ou
+    ``OUT_OF_CLASS``; valores ``None`` ou vazios são rejeitados com
+    ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE``.
+    """
 
     f1_experiment_hash: str
     isoflop_forecast_id: str
@@ -6855,7 +6862,16 @@ def _validate_arch_g2_bundle_fields(
     permutation_composition_report: PermutationCompositionReport | None = None,
     negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
 ) -> list[str]:
-    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa)."""
+    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa).
+
+    Contrato obrigatório: ``permutation_composition_status`` deve ser informado
+    explicitamente (``IN_CLASS`` ou ``OUT_OF_CLASS``) para todas as classes de
+    expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1``, ``HYBRID_EXPLICIT_STATE``).
+    Ausência (``None``) ou string vazia falha fechado com
+    ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE``; valores inválidos ou incoerentes
+    com ``expressivity_class`` / ``permutation_composition_report`` falham fechado
+    com ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``.
+    """
     arch_g2_reasons: list[str] = []
 
     norm_perm_digest = _normalize_sha256_hex(permutation_composition_digest)
