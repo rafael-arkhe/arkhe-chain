@@ -1424,30 +1424,43 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
             self.assertEqual(ok_errors, [], msg=ok_errors)
 
-            # 4. Reverter o SHA para b1d7d51d... (abaixo do mínimo canônico) deve falhar fechado.
-            stale_sha = "b1d7d51de9bcbfb78c8c147ba1cbb10534ece65b"
-            wf_file.write_text(
-                "name: Guarda do Registro Arquitetural Canônico\n"
-                "on: [push, pull_request]\n"
-                "jobs:\n"
-                "  canonical-registry-guard:\n"
-                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{stale_sha}\n"
-                "    with:\n"
-                "      repo: rafael-arkhe/arkhe-solana\n"
-                f"      registry_ref: {stale_sha}\n",
-                encoding="utf-8",
-            )
-            stale_errors = check_architecture_registry.validate_satellite_guard_workflow(
-                sat_dir,
-                "rafael-arkhe/arkhe-solana",
-                registry,
-                canonical_repo_root=ROOT,
-                require_exists=True,
-            )
-            self.assertTrue(
-                any("abaixo do mínimo canônico" in err for err in stale_errors),
-                msg=stale_errors,
-            )
+            # 4. Reverter o SHA para pinos legados abaixo do mínimo canônico (b1d7d51d... e b3596f943b7d...) deve falhar fechado.
+            for stale_sha in (
+                "b1d7d51de9bcbfb78c8c147ba1cbb10534ece65b",
+                "b3596f943b7dd21c582e5008553dad910736fe95",
+            ):
+                wf_file.write_text(
+                    "name: Guarda do Registro Arquitetural Canônico\n"
+                    "on: [push, pull_request]\n"
+                    "jobs:\n"
+                    "  canonical-registry-guard:\n"
+                    f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{stale_sha}\n"
+                    "    with:\n"
+                    "      repo: rafael-arkhe/arkhe-solana\n"
+                    f"      registry_ref: {stale_sha}\n",
+                    encoding="utf-8",
+                )
+                stale_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                    sat_dir,
+                    "rafael-arkhe/arkhe-solana",
+                    registry,
+                    canonical_repo_root=ROOT,
+                    require_exists=True,
+                )
+                self.assertTrue(
+                    any(
+                        f"pina SHA {stale_sha} abaixo do mínimo canônico" in err
+                        for err in stale_errors
+                    ),
+                    msg=(stale_sha, stale_errors),
+                )
+                self.assertTrue(
+                    any(
+                        f"registry_ref={stale_sha} abaixo do mínimo canônico" in err
+                        for err in stale_errors
+                    ),
+                    msg=(stale_sha, stale_errors),
+                )
 
             # 5. Caminho divergente architecture-registry-guard.yml deve falhar fechado.
             wf_file.write_text(
