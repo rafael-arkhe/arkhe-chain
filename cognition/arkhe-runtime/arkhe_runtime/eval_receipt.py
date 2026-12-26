@@ -7,7 +7,6 @@ dinâmico de chaves com suporte a rotação e revogação sem recompilação dos
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import math
@@ -466,18 +465,18 @@ def canonical_json_bytes(payload: Any) -> bytes:
     `NaN`/`±Inf`) e aplica normalização Unicode NFC, ordenação UTF-16 de chaves e
     rejeição fail-closed de colisões de chaves NFC.
     """
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
     normalized = normalize_canonical_payload(payload)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    return jcs_canonical_bytes(normalized)
 
 
 def sha256_canonical(payload: Any) -> str:
     """Calcula o digest SHA-256 canônico (64 hex) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`)."""
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    normalized = normalize_canonical_payload(payload)
+    return sha256_jcs_canonical(normalized)
 
 
 def generate_evaluator_keypair() -> tuple[str, str]:

@@ -9,14 +9,13 @@ ao meta-aprendiz.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.planning import LEGAL_ACTIONS
 
 _ACTION_ALIASES = {
@@ -57,10 +56,7 @@ def _canonical_value_model_hash(
         "purge_min_saturation": round(float(purge_min_saturation), 12),
         "shed_min_saturation": round(float(shed_min_saturation), 12),
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(raw).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 @dataclass(frozen=True)
