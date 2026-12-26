@@ -23,10 +23,12 @@ pub use crate::events_outbox::{
     SplitPgPools, SplitPgPoolsConfig,
 };
 pub use crate::events_pg::{
-    AnchorBatchSqlExecutor, AnchoredEventRow, BatchCandidate, BatchPrepareSqlExecutor,
+    prepare_candidates_ordered, AnchorBatchSqlExecutor, AnchoredEventRow, BatchCandidate,
+    BatchPrepareConcurrency, BatchPrepareSqlExecutor, IndexedPreparedCandidate,
     OutboxBatchLookupRow, PgProofJournal, PreparedBatchLookup, ProofAnchorBatchLookupRow,
-    SealedBatchSqlExecutor, INSERT_CUSTODY_ANCHORS_BATCH_SQL, INSERT_PLAIN_ANCHORS_BATCH_SQL,
-    MARK_EVENTS_SEALED_BATCH_SQL, SELECT_OUTBOX_BATCH_SQL, SELECT_PROOF_ANCHORS_BATCH_SQL,
+    SealedBatchSqlExecutor, DEFAULT_BATCH_PREPARE_CONCURRENCY, INSERT_CUSTODY_ANCHORS_BATCH_SQL,
+    INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL, MAX_BATCH_PREPARE_CONCURRENCY,
+    SELECT_OUTBOX_BATCH_SQL, SELECT_PROOF_ANCHORS_BATCH_SQL,
 };
 pub use crate::events_saga::{
     run_saga_compensation_reconciler, DlqPublisher, KafkaBus, SagaCompensationReconciler,
