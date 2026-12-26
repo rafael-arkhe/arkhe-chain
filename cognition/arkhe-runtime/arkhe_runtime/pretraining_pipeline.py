@@ -2109,6 +2109,12 @@ class PretrainingModelRegistry:
                 ),
             )
 
+        if effective_promotion_bundle.architecture_family is None:
+            effective_promotion_bundle = replace(
+                effective_promotion_bundle,
+                architecture_family=pinned_manifest.architecture.architecture_family,
+            )
+
         try:
             bundle_expressivity = validate_expressivity_class_arch_g1(
                 expressivity_class=effective_promotion_bundle.expressivity_class,

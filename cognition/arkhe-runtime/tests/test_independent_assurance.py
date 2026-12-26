@@ -5922,6 +5922,136 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
     )
 
 
+def test_arch_g1_digest_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+    """Teste consumidor ARCH-G1: rejeita mutação de uses_explicit_state_scratchpad ou external_capabilities no PretrainingPromotionGate.evaluate()."""
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        ExpressivityClass,
+        PretrainingArchContractError,
+        compute_arch_g1_digest,
+        validate_expressivity_class_arch_g1,
+    )
+
+    with pytest.raises(PretrainingArchContractError) as exc_scratchpad_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.TC0,
+            uses_explicit_state_scratchpad=True,
+        )
+    assert exc_scratchpad_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    with pytest.raises(PretrainingArchContractError) as exc_caps_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.NC1,
+            external_capabilities=("python_sandbox",),
+        )
+    assert exc_caps_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    base_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    reordered_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=(" WEB_SEARCH ", "python_sandbox", "web_search"),
+    )
+    assert reordered_digest == base_digest
+
+    scratchpad_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    assert scratchpad_digest != base_digest
+
+    mutated_caps_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "shell_exec"),
+    )
+    assert mutated_caps_digest != base_digest
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("a")
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-caps-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=_hex64("b"),
+        mup_evidence_digest=_hex64("c"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("4"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("5"),
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+        arch_g1_digest=base_digest,
+        permutation_composition_status="IN_CLASS",
+        permutation_composition_digest=_hex64("7"),
+        negative_boundary_digest=_hex64("8"),
+        generalization_hypothesis_digest=_hex64("9"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    ok_decision = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert ok_decision.eligible is True
+
+    # Mutação de uses_explicit_state_scratchpad mantendo arch_g1_digest original -> bloqueada
+    mutated_scratchpad_bundle = replace(
+        valid_bundle,
+        uses_explicit_state_scratchpad=True,
+    )
+    scratchpad_decision = gate.evaluate(
+        mutated_scratchpad_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert scratchpad_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in scratchpad_decision.reasons
+
+    # Mutação de external_capabilities mantendo arch_g1_digest original -> bloqueada
+    mutated_caps_bundle = replace(
+        valid_bundle,
+        external_capabilities=("python_sandbox", "web_search", "shell_exec"),
+    )
+    caps_decision = gate.evaluate(
+        mutated_caps_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert caps_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in caps_decision.reasons
+
+
 def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_missing_negative_boundary_arch_g2() -> (
     None
 ):
@@ -8494,7 +8624,7 @@ def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed(
     assert dec_ok.global_agi_validated is False
 
 
-def test_arch_g1_digest_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+def test_arch_g1_digest_canonical_rejects_mutated_scratchpad_or_external_capabilities() -> None:
     """Teste consumidor ARCH-G1: mutação de scratchpad ou external_capabilities invalida arch_g1_digest no Gate e ModelRegistry."""
     import hashlib
 
