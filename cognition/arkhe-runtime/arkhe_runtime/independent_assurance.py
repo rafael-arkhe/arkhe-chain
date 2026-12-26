@@ -6894,16 +6894,16 @@ def _validate_arch_g2_bundle_fields(
                 arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     clean_status: str | None = None
-    if permutation_composition_status is not None:
-        if (
-            not isinstance(permutation_composition_status, str)
-            or not permutation_composition_status.strip()
-        ):
+    if permutation_composition_status is None:
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
+    elif not isinstance(permutation_composition_status, str):
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    elif not permutation_composition_status.strip():
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
+    else:
+        clean_status = permutation_composition_status.strip().upper()
+        if clean_status not in ALLOWED_PERMUTATION_DECLARED_STATUSES:
             arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
-        else:
-            clean_status = permutation_composition_status.strip().upper()
-            if clean_status not in ALLOWED_PERMUTATION_DECLARED_STATUSES:
-                arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
@@ -6942,7 +6942,7 @@ def _validate_arch_g2_bundle_fields(
             else:
                 if (
                     clean_expressivity in TC0_EXPRESSIVITY_CLASSES
-                    or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+                    or clean_status != PERMUTATION_STATUS_IN_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
