@@ -1316,6 +1316,7 @@ name = "arkhe-license-issuer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-core",
  "arkhe-observability",
  "arkhe-telemetry",
  "arkhe-verify-core",

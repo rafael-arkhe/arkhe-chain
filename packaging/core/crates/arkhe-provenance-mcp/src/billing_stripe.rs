@@ -310,79 +310,56 @@ const STRIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STRIPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_loopback_host(host: &str) -> bool {
-    let bare = host
+    let normalized = host.trim_end_matches('.');
+    let bare = normalized
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
+        .unwrap_or(normalized);
     if bare.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-        Err(_) => false,
-    }
-}
-
-fn is_forbidden_stripe_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    if v4.is_loopback() {
-        return false;
-    }
-    let octets = v4.octets();
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-    let is_benchmarking = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
-    let is_reserved = octets[0] >= 240;
-    v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_documentation()
-        || is_cgnat
-        || is_benchmarking
-        || is_reserved
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(arkhe_core::egress::is_loopback_ip)
 }
 
 fn is_forbidden_stripe_host(host: &str) -> bool {
-    let bare = host
+    let normalized = host.trim_end_matches('.');
+    let bare = normalized
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
-    ) {
+        .unwrap_or(normalized);
+    let lower = bare.to_ascii_lowercase();
+    if lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&lower) {
         return true;
     }
     match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => is_forbidden_stripe_ipv4(v4),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if v6.is_loopback() {
-                return false;
+        Ok(ip) => {
+            if arkhe_core::egress::validate_outbound_ip(ip, true).is_err() {
+                return true;
             }
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_stripe_ipv4(mapped);
+            if let std::net::IpAddr::V6(v6) = ip {
+                let segs = v6.segments();
+                let is_v4_compatible = segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0;
+                if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
+                    let v4 = std::net::Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        (segs[6] & 0xff) as u8,
+                        (segs[7] >> 8) as u8,
+                        (segs[7] & 0xff) as u8,
+                    );
+                    return arkhe_core::egress::validate_outbound_ip(
+                        std::net::IpAddr::V4(v4),
+                        true,
+                    )
+                    .is_err();
+                }
             }
-            let segs = v6.segments();
-            let is_v4_compatible = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0;
-            if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_forbidden_stripe_ipv4(v4);
-            }
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
-            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_unique_local
+            false
         }
         Err(_) => false,
     }
@@ -454,11 +431,12 @@ impl HttpStripeClient {
     pub fn from_config(cfg: &StripeCheckoutConfig) -> anyhow::Result<Self> {
         cfg.validate()?;
         let parsed = Self::validate_api_base_url(&cfg.api_base_url)?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(STRIPE_CONNECT_TIMEOUT)
-            .timeout(STRIPE_REQUEST_TIMEOUT)
-            .build()?;
+        let allow_loopback = parsed.host_str().is_some_and(is_loopback_host);
+        let http = arkhe_core::egress::build_hardened_http_client(
+            STRIPE_REQUEST_TIMEOUT,
+            STRIPE_CONNECT_TIMEOUT,
+            allow_loopback,
+        )?;
         Ok(Self {
             http,
             read_timeout: Duration::from_secs(5),

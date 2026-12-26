@@ -10,14 +10,13 @@ pub const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Timeout padrão de conexão TCP/TLS para egresso HTTP endurecido.
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
+/// Timeout padrão total de requisição HTTP quando o chamador não especifica timeout explícito.
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn is_forbidden_egress_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.');
-    if normalized.eq_ignore_ascii_case("metadata.google.internal")
-        || normalized.eq_ignore_ascii_case("metadata.goog")
-        || normalized.eq_ignore_ascii_case("metadata")
-        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
-        || normalized.eq_ignore_ascii_case("instance-data")
-    {
+    let lower = normalized.to_ascii_lowercase();
+    if lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&lower) {
         return true;
     }
     let bare = normalized
@@ -25,36 +24,31 @@ fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(normalized);
     match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local() || v4.is_unspecified(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if v6.is_unspecified() {
+        Ok(ip) => {
+            if arkhe_core::egress::validate_outbound_ip(ip, true).is_err() {
                 return true;
             }
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
-            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_link_local() || v4.is_unspecified();
-            }
-            let is_v4_compat = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0;
-            if is_v4_compat {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return v4.is_link_local() || v4.is_unspecified();
+            if let std::net::IpAddr::V6(v6) = ip {
+                let segs = v6.segments();
+                let is_v4_compat = segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0;
+                if is_v4_compat && (segs[6] != 0 || segs[7] > 1) {
+                    let v4 = std::net::Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        (segs[6] & 0xff) as u8,
+                        (segs[7] >> 8) as u8,
+                        (segs[7] & 0xff) as u8,
+                    );
+                    return arkhe_core::egress::validate_outbound_ip(
+                        std::net::IpAddr::V4(v4),
+                        true,
+                    )
+                    .is_err();
+                }
             }
             false
         }
@@ -116,8 +110,10 @@ pub fn validate_service_url_with_loopback(
     if host.trim_end_matches('.').is_empty() {
         return Err("external endpoint URL missing host".into());
     }
-    if is_forbidden_link_local_or_metadata_host(host) {
-        return Err("external endpoint URL targets forbidden link-local or metadata host".into());
+    if is_forbidden_egress_host(host) {
+        return Err(
+            "external endpoint URL targets forbidden private, link-local, or metadata host".into(),
+        );
     }
     if scheme == "http" && (!allow_loopback_http || !is_strict_loopback_host(host)) {
         if allow_loopback_http {
@@ -128,22 +124,20 @@ pub fn validate_service_url_with_loopback(
     Ok(())
 }
 
-/// Constrói um `reqwest::Client` endurecido com redirecionamentos desabilitados
-/// (`Policy::none()`), timeout de conexão padrão (`DEFAULT_HTTP_CONNECT_TIMEOUT`) e timeout total
-/// opcional.
+/// Wrapper mínimo de compatibilidade que delega ao construtor canônico
+/// [`arkhe_core::egress::build_hardened_http_client`] (redirecionamentos desabilitados,
+/// `SafeEgressResolver`, timeout de conexão padrão e timeout total explícito).
 pub fn build_hardened_http_client(
     timeout: Option<Duration>,
     label: &str,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT);
-    if let Some(t) = timeout {
-        builder = builder.timeout(t);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("failed building {label} HTTP client: {e}"))
+    let effective_timeout = timeout.unwrap_or(DEFAULT_HTTP_REQUEST_TIMEOUT);
+    arkhe_core::egress::build_hardened_http_client(
+        effective_timeout,
+        DEFAULT_HTTP_CONNECT_TIMEOUT,
+        true,
+    )
+    .map_err(|e| format!("failed building {label} HTTP client: {e}"))
 }
 
 /// Lê o corpo de uma resposta HTTP respeitando estritamente o limite `max_bytes`, verificando
@@ -282,7 +276,11 @@ mod tests {
         let client = build_hardened_http_client(Some(Duration::from_secs(5)), "test").unwrap();
 
         assert!(
-            client.get("http://metadata.google.internal/").send().await.is_err(),
+            client
+                .get("http://metadata.google.internal/")
+                .send()
+                .await
+                .is_err(),
             "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver"
         );
 

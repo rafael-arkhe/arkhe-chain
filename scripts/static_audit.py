@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Sequence
 from pathlib import Path
-import re
 
 COGNITION_CRATES: tuple[str, ...] = (
     "arkhe-perception",
