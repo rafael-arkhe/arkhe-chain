@@ -2523,7 +2523,8 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     for item_id in ("C1", "C3", "C4", "D2", "E2"):
         assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items[item_id].evidence)
 
-    # (b) Remover o recibo de C1 falha fechado na verificação executável.
+    # (b) Remover o recibo de C1 falha fechado na verificação executável de um scorecard Nível 3
+    # e degrada fail-closed C1 (e Dim C) para Nível 2 na construção dinâmica do scorecard padrão.
     receipts_without_c1 = tuple(
         r
         for r in default_receipts
@@ -2534,9 +2535,22 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     )
     assert len(receipts_without_c1) == len(default_receipts) - 1
     with pytest.raises(PatchworkAuditError) as exc_missing_c1:
-        verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts_without_c1)
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            scorecard=scorecard,
+            execution_receipts=receipts_without_c1,
+        )
     assert exc_missing_c1.value.reason == "missing_or_unverified_execution_receipt"
     assert exc_missing_c1.value.item_id == "C1"
+
+    degraded_without_c1 = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=receipts_without_c1,
+    )
+    assert degraded_without_c1.items["C1"].level == 2
+    assert degraded_without_c1.dimension_scores()["C"] == 2
+    assert degraded_without_c1.items["C2"].level == 0
+    assert degraded_without_c1.global_agi_validated is False
 
     # (c) Promover D4 ou G1 para Nível 3 sem GateEvidenceBundle + EvaluatorKeyRegistry reais falha com
     # REASON_AACA_EPISTEMIC_FLOOR_VIOLATION, e passa somente com bundle real (>= EMPIRICALLY_TESTED).
