@@ -1049,3 +1049,35 @@ fn o1_tick_duration_and_jitter_under_snapshot_flood_and_1000_preemptions() {
 
     daemon.shutdown();
 }
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn ipc_rejects_unknown_fields_and_duplicate_json_keys_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("strict_json_ipc.sock");
+    let signing_key = SigningKey::from_bytes(&[91u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let daemon = EtherCatDaemonHandle::spawn(DaemonConfig::simulation(sock.clone(), verifying_key))
+        .expect("daemon de simulação deve iniciar");
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+
+    // 1. Campo desconhecido em variante unitária (`get_snapshot`) deve ser rejeitado fail-closed.
+    match send_raw_json(&mut client, r#"{"op":"get_snapshot","extra":1}"#) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => panic!(
+            "IpcRequest com campo desconhecido deve retornar invalid_request, obtido {other:?}"
+        ),
+    }
+
+    // 2. Chave JSON duplicada (`op` repetido) deve ser rejeitada fail-closed.
+    match send_raw_json(&mut client, r#"{"op":"heartbeat","op":"get_snapshot"}"#) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => panic!(
+            "IpcRequest com chave JSON duplicada deve retornar invalid_request, obtido {other:?}"
+        ),
+    }
+
+    daemon.shutdown();
+}
