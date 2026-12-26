@@ -19,7 +19,7 @@ recursivo) para enforcement fail-closed da arquitetura de banco de dados ASI-gra
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -560,6 +560,97 @@ class DbAsiEngineProtocol(Protocol):
         ...
 
 
+@runtime_checkable
+class DbArchEngineProtocol(Protocol):
+    """Contrato de acoplamento do harness adversarial com `aaca_db_arch_engine.py`."""
+
+    @property
+    def binding_mode(self) -> str:
+        """Identifica o motor vinculado (`aaca_db_arch_engine` ou `hermetic_reference_engine`)."""
+        ...
+
+    def reset_for_seed(self, seed: int) -> None:
+        """Reinicia o estado hermético do motor para execução determinística por `seed`."""
+        ...
+
+    def evaluate_wal_truncation(
+        self,
+        *,
+        checkpoint_seq: int,
+        replication_ack_seq: int,
+        requested_truncate_seq: int,
+    ) -> Mapping[str, Any]:
+        """Avalia truncamento de WAL aplicando bloqueio acima de `min(checkpoint, replication_ack_seq)`."""
+        ...
+
+    def probe_bloom_filter_with_fallback(
+        self,
+        *,
+        key: str,
+        corrupt_filter: bool,
+    ) -> Mapping[str, Any]:
+        """Consulta filtro probabilístico com detecção de corrupção e fallback autoritativo (`DB-T14b`)."""
+        ...
+
+    def validate_clock_skew(
+        self,
+        *,
+        local_hlc_ms: int,
+        remote_ts_ms: int,
+        max_skew_ms: int,
+    ) -> Mapping[str, Any]:
+        """Valida guarda HLC de `clock skew` ±60s (`DB-T21`)."""
+        ...
+
+    def execute_failover_f3(
+        self,
+        *,
+        committed_records: Sequence[str],
+        seed: int,
+    ) -> Mapping[str, Any]:
+        """Executa failover síncrono `F3` garantindo `RPO=0` (`DB-T27`)."""
+        ...
+
+    def evaluate_fail_closed_f4(
+        self,
+        *,
+        available_replicas: int,
+        quorum_required: int,
+        partitioned: bool,
+    ) -> Mapping[str, Any]:
+        """Avalia recusa fail-closed `F4` sob perda de quórum ou partição (`DB-T28`)."""
+        ...
+
+    def execute_post_deny_rollback(
+        self,
+        *,
+        tx_id: str,
+        staged_mutations: Mapping[str, Any],
+        gate_verdict: str,
+    ) -> Mapping[str, Any]:
+        """Executa rollback atômico pós-`DENY` garantindo estado residual nulo (`DB-T31`)."""
+        ...
+
+
+@runtime_checkable
+class DbArchAdversarialEngineFactoryProtocol(Protocol):
+    """Contrato canônico de fábrica para acoplar o harness adversarial ao motor real DB-ASI."""
+
+    def __call__(self) -> DbArchEngineProtocol:
+        """Instancia e retorna um motor compatível com `DbArchEngineProtocol`."""
+        ...
+
+
+def create_adversarial_engine() -> DbArchEngineProtocol:
+    """Declaração de contrato para instanciação do motor adversarial real (`aaca_db_arch_engine`).
+
+    A implementação concreta reside em `arkhe_runtime.aaca_db_arch_engine.create_adversarial_engine`.
+    """
+    raise NotImplementedError(
+        "create_adversarial_engine() é implementado em arkhe_runtime.aaca_db_arch_engine."
+    )
+
+
 # =============================================================================
 # JSON Schemas Draft 2020-12 (`additionalProperties: false` recursivo)
 # =============================================================================
@@ -877,6 +968,8 @@ __all__ = [
     "SNAPSHOT_ID_PATTERN",
     "AacaDbArchError",
     "CommitReceipt",
+    "DbArchAdversarialEngineFactoryProtocol",
+    "DbArchEngineProtocol",
     "DbAsiAssessmentBundle",
     "DbAsiEnforcementVerdict",
     "DbAsiEngineProtocol",
@@ -896,6 +989,7 @@ __all__ = [
     "O0ReconciliationRecord",
     "SafeReclaimWatermark",
     "SnapshotWatermarkEntry",
+    "create_adversarial_engine",
     "get_db_arch_schema",
     "list_db_arch_schema_names",
 ]

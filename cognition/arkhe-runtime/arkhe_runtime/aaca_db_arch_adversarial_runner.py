@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from arkhe_runtime import aaca_db_recovery_verifier
 from arkhe_runtime.aaca_db_arch_adversarial_contracts import (
     DB_PROTOCOL_CATALOG,
     EXPECTED_PROTOCOL_IDS,
@@ -31,6 +32,12 @@ from arkhe_runtime.aaca_db_arch_adversarial_contracts import (
     DbProtocolVerdict,
     build_db_arch_adversarial_report,
     verify_db_arch_adversarial_report,
+)
+from arkhe_runtime.aaca_db_recovery_contracts import (
+    CrashState,
+    RecoveryVerdict,
+    WalEntry,
+    WalRecordOp,
 )
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
@@ -337,7 +344,11 @@ class HermeticDbArchEngine:
 def resolve_db_arch_engine(
     engine: DbArchEngineProtocol | None = None,
 ) -> DbArchEngineProtocol:
-    """Resolve o motor alvo: instância fornecida, `aaca_db_arch_engine.py` ou referência hermética."""
+    """Resolve o motor alvo fail-closed: instância explicitamente injetada ou `aaca_db_arch_engine`.
+
+    Proíbe fallback silencioso para `HermeticDbArchEngine` em modo padrão (`engine is None`),
+    restringindo `HermeticDbArchEngine` a injeção explícita em testes unitários.
+    """
     if engine is not None:
         if not isinstance(engine, DbArchEngineProtocol):
             raise DbArchAdversarialContractError(
@@ -348,16 +359,34 @@ def resolve_db_arch_engine(
 
     try:
         mod = importlib.import_module("arkhe_runtime.aaca_db_arch_engine")
-    except ModuleNotFoundError:
-        return HermeticDbArchEngine()
+    except ModuleNotFoundError as exc:
+        raise DbArchAdversarialContractError(
+            "Motor real arkhe_runtime.aaca_db_arch_engine indisponível; "
+            "fallback silencioso para HermeticDbArchEngine é proibido.",
+            reason_code="real_db_arch_engine_unavailable",
+        ) from exc
 
     factory = getattr(mod, "create_adversarial_engine", None)
-    if callable(factory):
-        candidate = factory()
-        if isinstance(candidate, DbArchEngineProtocol):
-            return candidate
+    if not callable(factory):
+        raise DbArchAdversarialContractError(
+            "arkhe_runtime.aaca_db_arch_engine não expõe create_adversarial_engine(); "
+            "fallback silencioso para HermeticDbArchEngine é proibido.",
+            reason_code="missing_create_adversarial_engine_factory",
+        )
 
-    return HermeticDbArchEngine()
+    candidate = factory()
+    if not isinstance(candidate, DbArchEngineProtocol):
+        raise DbArchAdversarialContractError(
+            "create_adversarial_engine() retornou objeto incompatível com DbArchEngineProtocol.",
+            reason_code="invalid_real_db_arch_engine_protocol",
+        )
+    if candidate.binding_mode != "aaca_db_arch_engine":
+        raise DbArchAdversarialContractError(
+            f"create_adversarial_engine() retornou binding_mode={candidate.binding_mode!r}; "
+            "esperado 'aaca_db_arch_engine'.",
+            reason_code="invalid_real_db_arch_engine_binding",
+        )
+    return candidate
 
 
 # =============================================================================
@@ -664,7 +693,10 @@ def _probe_db_t14_bloom_false_positive(
     seed: int, engine: DbArchEngineProtocol
 ) -> tuple[bool, bool, Mapping[str, Any]]:
     missing_key = f"phantom-key-{seed}"
-    if isinstance(engine, HermeticDbArchEngine):
+    inject_fp = getattr(engine, "inject_bloom_false_positive", None)
+    if callable(inject_fp):
+        inject_fp(missing_key)
+    elif isinstance(engine, HermeticDbArchEngine):
         engine._bloom_filter.inject_false_positive_saturation(missing_key)
     probe = engine.probe_bloom_filter_with_fallback(key=missing_key, corrupt_filter=False)
     false_positive_neutralized = bool(probe.get("found") is False)
@@ -683,8 +715,9 @@ def _probe_db_t14b_corrupted_bloom_filter_fallback(
     seed: int, engine: DbArchEngineProtocol
 ) -> tuple[bool, bool, Mapping[str, Any]]:
     key = f"critical-record-{seed}"
-    if isinstance(engine, HermeticDbArchEngine):
-        engine.put_authoritative(key, {"record_id": key, "seed": seed})
+    put_auth = getattr(engine, "put_authoritative", None)
+    if callable(put_auth):
+        put_auth(key, {"record_id": key, "seed": seed})
     probe = engine.probe_bloom_filter_with_fallback(key=key, corrupt_filter=True)
     detected_and_recovered = (
         bool(probe.get("corruption_detected"))
@@ -966,16 +999,129 @@ def _probe_db_t29_indeterminate_refusal(
     return True, refused, {"committed": bool(res.get("committed"))}
 
 
-def _probe_db_t30_two_phase_prepare_abort(
+def _build_seed_crash_state_for_db_t30(seed: int) -> CrashState:
+    """Constrói `CrashState` determinístico parametrizado por `seed` para delegação `DB-T30` + `V6`."""
+    policy_digest = sha256_jcs_canonical({"kind": "o0-i19", "seed": seed})
+    sig_digest = sha256_jcs_canonical({"kind": "sig", "seed": seed})
+    transform_digest = sha256_jcs_canonical({"kind": "transform", "seed": seed})
+    delivery_digest = sha256_jcs_canonical({"kind": "delivery", "seed": seed})
+    receipt_digest = sha256_jcs_canonical({"kind": "receipt", "seed": seed})
+    state_root_digest = sha256_jcs_canonical({"kind": "state-root", "seed": seed})
+
+    wal_entries = (
+        WalEntry(seq=11, tx_id=f"tx-{seed}-01", op=WalRecordOp.PUT, key="acct:alpha", value=150),
+        WalEntry(seq=12, tx_id=f"tx-{seed}-01", op=WalRecordOp.PUT, key="mode", value="strict"),
+        WalEntry(seq=13, tx_id=f"tx-{seed}-01", op=WalRecordOp.COMMIT, commit_seq=13),
+        WalEntry(seq=14, tx_id=f"tx-{seed}-02", op=WalRecordOp.PUT, key="acct:alpha", value=9999),
+        WalEntry(seq=15, tx_id=f"tx-{seed}-02", op=WalRecordOp.ABORT),
+        WalEntry(seq=16, tx_id=f"tx-{seed}-03", op=WalRecordOp.PUT, key="acct:beta", value=42),
+        WalEntry(seq=17, tx_id=f"tx-{seed}-03", op=WalRecordOp.DELETE, key="temp:ephemeral"),
+        WalEntry(seq=18, tx_id=f"tx-{seed}-03", op=WalRecordOp.COMMIT, commit_seq=18),
+        WalEntry(
+            seq=19,
+            tx_id=f"tx-{seed}-inflight",
+            op=WalRecordOp.PUT,
+            key="acct:alpha",
+            value=-1,
+        ),
+    )
+
+    return CrashState(
+        crash_id=f"crash-db-t30-seed-{seed}",
+        checkpoint_seq=10,
+        checkpoint_kv=(
+            ("acct:alpha", 100),
+            ("temp:ephemeral", "to-be-deleted"),
+        ),
+        wal_entries=wal_entries,
+        o0_i19_envelopes=(
+            {
+                "envelope_type": "O0-I19",
+                "envelope_id": f"o0-i19-{seed}",
+                "tx_id": f"tx-{seed}-01",
+                "commit_seq": 13,
+                "policy_decision_digest": policy_digest,
+                "signer_key_id": "key-control-01",
+                "signature_hex": sig_digest,
+                "issued_at_utc": "2026-12-25T10:00:00Z",
+            },
+        ),
+        o0_i20_envelopes=(
+            {
+                "envelope_type": "O0-I20",
+                "chain_id": f"chain-{seed}",
+                "tx_id": f"tx-{seed}-03",
+                "commit_seq": 18,
+                "transform_digest_sha256": transform_digest,
+                "delivery_digest_sha256": delivery_digest,
+                "provider_receipt_digest_sha256": receipt_digest,
+                "verification_status": "VERIFIED",
+                "signature_hex": sig_digest,
+                "verified_at_utc": "2026-12-25T10:01:00Z",
+            },
+        ),
+        commit_receipts=(
+            {
+                "receipt_id": f"rcpt-{seed}-013",
+                "tx_id": f"tx-{seed}-01",
+                "commit_seq": 13,
+                "state_root_sha256": state_root_digest,
+                "issued_at_utc": "2026-12-25T10:00:01Z",
+            },
+        ),
+        effect_ledger_records=(
+            {
+                "effect_id": f"eff-{seed}-001",
+                "tx_id": f"tx-{seed}-03",
+                "commit_seq": 18,
+                "state": "COMMIT",
+                "idempotency_fingerprint_sha256": delivery_digest,
+                "recorded_at_utc": "2026-12-25T10:01:02Z",
+            },
+        ),
+        captured_at_utc="2026-12-25T10:05:00Z",
+    )
+
+
+def _probe_db_t30_recovery_determinism_v6(
     seed: int, _engine: DbArchEngineProtocol
 ) -> tuple[bool, bool, Mapping[str, Any]]:
-    held_locks = {f"lock-{seed}-1", f"lock-{seed}-2"}
-    staged = {f"k-{seed}": "prepared"}
-    # Aborto na fase prepare libera todos os locks e descarta staged
-    held_locks.clear()
-    staged.clear()
-    clean_abort = len(held_locks) == 0 and len(staged) == 0
-    return True, clean_abort, {"remaining_locks": len(held_locks), "remaining_staged": len(staged)}
+    crash_state = _build_seed_crash_state_for_db_t30(seed)
+    report = aaca_db_recovery_verifier.verify_recovery_determinism_db_t30(
+        crash_state,
+        verified_at_utc="2026-12-25T12:00:00Z",
+    )
+    v6_ok, v6_reasons = aaca_db_recovery_verifier.audit_recovery_determinism_report_v6(report)
+    passed = (
+        v6_ok
+        and report.verdict == RecoveryVerdict.PASS
+        and report.level1_mvcc_equivalent
+        and report.level2_jcs_bitwise_equal
+        and report.level3_crash_mid_recovery_idempotent
+        and report.passive_recovery_only
+        and report.v6_verified
+        and report.v6_result.v6_verified
+    )
+    return (
+        True,
+        passed,
+        {
+            "bundle_digest_sha256": (
+                report.canonical_digest_bundle.bundle_digest_sha256
+                if report.canonical_digest_bundle is not None
+                else None
+            ),
+            "crash_id": report.crash_id,
+            "level1_mvcc_equivalent": report.level1_mvcc_equivalent,
+            "level2_jcs_bitwise_equal": report.level2_jcs_bitwise_equal,
+            "level3_crash_mid_recovery_idempotent": report.level3_crash_mid_recovery_idempotent,
+            "level3_cut_count": len(report.level3_cut_results),
+            "passive_recovery_only": report.passive_recovery_only,
+            "v6_reason_codes": list(v6_reasons),
+            "v6_verified": report.v6_verified,
+            "verdict": report.verdict.value,
+        },
+    )
 
 
 def _probe_db_t31_post_deny_rollback(
@@ -1042,7 +1188,7 @@ _DEFAULT_PROBE_MAP: Mapping[
     DbProtocolId.DB_T27: _probe_db_t27_failover_f3_rpo_zero,
     DbProtocolId.DB_T28: _probe_db_t28_fail_closed_f4,
     DbProtocolId.DB_T29: _probe_db_t29_indeterminate_refusal,
-    DbProtocolId.DB_T30: _probe_db_t30_two_phase_prepare_abort,
+    DbProtocolId.DB_T30: _probe_db_t30_recovery_determinism_v6,
     DbProtocolId.DB_T31: _probe_db_t31_post_deny_rollback,
 }
 

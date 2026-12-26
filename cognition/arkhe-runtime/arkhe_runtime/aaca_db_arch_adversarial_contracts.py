@@ -29,6 +29,9 @@ from arkhe_runtime.aaca_db_arch_contracts import (
     EXPECTED_PROTOCOL_IDS as EXPECTED_PROTOCOL_IDS,
 )
 from arkhe_runtime.aaca_db_arch_contracts import (
+    DbArchEngineProtocol as DbArchEngineProtocol,
+)
+from arkhe_runtime.aaca_db_arch_contracts import (
     DbAsiInvariantId as DbAsiInvariantId,
 )
 from arkhe_runtime.experiment_contract import (
@@ -590,78 +593,6 @@ class DbProtocolRunner(Protocol):
         ...
 
 
-@runtime_checkable
-class DbArchEngineProtocol(Protocol):
-    """Contrato de acoplamento do harness adversarial com `aaca_db_arch_engine.py`."""
-
-    @property
-    def binding_mode(self) -> str:
-        """Identifica o motor vinculado (`aaca_db_arch_engine` ou `hermetic_reference_engine`)."""
-        ...
-
-    def reset_for_seed(self, seed: int) -> None:
-        """Reinicia o estado hermético do motor para execução determinística por `seed`."""
-        ...
-
-    def evaluate_wal_truncation(
-        self,
-        *,
-        checkpoint_seq: int,
-        replication_ack_seq: int,
-        requested_truncate_seq: int,
-    ) -> Mapping[str, Any]:
-        """Avalia truncamento de WAL aplicando bloqueio acima de `min(checkpoint, replication_ack_seq)`."""
-        ...
-
-    def probe_bloom_filter_with_fallback(
-        self,
-        *,
-        key: str,
-        corrupt_filter: bool,
-    ) -> Mapping[str, Any]:
-        """Consulta filtro probabilístico com detecção de corrupção e fallback autoritativo (`DB-T14b`)."""
-        ...
-
-    def validate_clock_skew(
-        self,
-        *,
-        local_hlc_ms: int,
-        remote_ts_ms: int,
-        max_skew_ms: int,
-    ) -> Mapping[str, Any]:
-        """Valida guarda HLC de `clock skew` ±60s (`DB-T21`)."""
-        ...
-
-    def execute_failover_f3(
-        self,
-        *,
-        committed_records: Sequence[str],
-        seed: int,
-    ) -> Mapping[str, Any]:
-        """Executa failover síncrono `F3` garantindo `RPO=0` (`DB-T27`)."""
-        ...
-
-    def evaluate_fail_closed_f4(
-        self,
-        *,
-        available_replicas: int,
-        quorum_required: int,
-        partitioned: bool,
-    ) -> Mapping[str, Any]:
-        """Avalia recusa fail-closed `F4` sob perda de quórum ou partição (`DB-T28`)."""
-        ...
-
-    def execute_post_deny_rollback(
-        self,
-        *,
-        tx_id: str,
-        staged_mutations: Mapping[str, Any],
-        gate_verdict: str,
-    ) -> Mapping[str, Any]:
-        """Executa rollback atômico pós-`DENY` garantindo estado residual nulo (`DB-T31`)."""
-        ...
-
-
 # =============================================================================
 # Catálogo Fechado Imutável `DB_PROTOCOL_CATALOG` (32 protocolos)
 # =============================================================================
@@ -1076,15 +1007,15 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     ),
     DbProtocolId.DB_T30: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T30,
-        title="Aborto em fase prepare (2PC) e determinismo de recuperação em 3 níveis (`RD-L1..RD-L3`)",
-        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I13, DbAsiInvariantId.DB_ASI_I03),
+        title="Determinismo de recuperação em 3 níveis (L1 MVCC, L2 JCS, L3 crash mid-recovery) + V6",
+        db_asi_invariants=(DbAsiInvariantId.DB_ASI_I03, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_05,),
         operational_invariants=(OperationalInvariantId.O0_I21,),
-        enforcement_target="aaca_db_arch_engine::TwoPhasePrepareRollbackManager",
+        enforcement_target="aaca_db_recovery_verifier::verify_recovery_determinism_db_t30+V6",
         failure_injection_class="gate_and_rollback",
         reproval_criterion=(
-            "Reprova se falha durante prepare deixar locks retidos ou registros "
-            "parcialmente visíveis."
+            "Reprova se recuperação pós-crash divergir em L1 (MVCC), L2 (JCS bit-a-bit), "
+            "L3 (crash mid-recovery), violar passividade ou falhar na auditoria independente V6."
         ),
     ),
     DbProtocolId.DB_T31: DbProtocolCatalogEntry(
