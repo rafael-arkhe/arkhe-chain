@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/aaca/merge-decision-record-v1.schema.json",
+  "title": "AACA Merge Decision Record v1",
+  "type": "object",
+  "additionalProperties": false,
+  "$defs": {
+    "epistemic_status": {
+      "enum": [
+        "NOT_VERIFIED",
+        "SPECIFIED",
+        "IMPLEMENTED",
+        "TESTED",
+        "VERIFIED_IN_SCOPE",
+        "INDEPENDENTLY_REVIEWED",
+        "APPROVED",
+        "MERGED",
+        "POST_MERGE_OBSERVED",
+        "FROZEN"
+      ]
+    },
+    "gate_status": {
+      "enum": ["PRESENT", "VERIFIED", "FAILED", "NOT_RUN", "NOT_APPLICABLE", "INCONCLUSIVE"]
+    }
+  },
+  "required": [
+    "record_type",
+    "record_version",
+    "repository",
+    "pull_request",
+    "source_branch",
+    "source_head_sha",
+    "base_branch",
+    "base_sha",
+    "candidate_sha",
+    "manifest_digest",
+    "invariant_matrix_digest",
+    "independent_review",
+    "actiongate",
+    "authorization",
+    "merge_result",
+    "post_merge_observation",
+    "epistemic_status"
+  ],
+  "properties": {
+    "record_type": { "const": "AACA_MERGE_DECISION" },
+    "record_version": { "const": "1.1-draft" },
+    "repository": { "type": "string", "minLength": 1 },
+    "pull_request": { "type": "integer", "minimum": 1 },
+    "source_branch": { "type": "string", "minLength": 1 },
+    "source_head_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "base_branch": { "type": "string", "minLength": 1 },
+    "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "candidate_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "manifest_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "invariant_matrix_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "test_report_refs": { "type": "array", "items": { "type": "string" } },
+    "provenance_refs": { "type": "array", "items": { "type": "string" } },
+    "independent_review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewer_identity", "reviewed_sha", "decision", "evidence_refs"],
+      "properties": {
+        "reviewer_identity": { "type": ["string", "null"] },
+        "reviewed_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+        "decision": { "enum": ["PENDING", "APPROVE", "REQUEST_CHANGES", "REJECT", "INCONCLUSIVE"] },
+        "evidence_refs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "actiongate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision", "gates", "failed_gates", "not_run_gates", "inconclusive_gates"],
+      "properties": {
+        "decision": {
+          "enum": [
+            "BLOCKED",
+            "BLOCKED_INSUFFICIENT_EVIDENCE",
+            "REVIEW_REQUIRED",
+            "CHANGES_REQUESTED",
+            "REJECTED",
+            "APPROVED"
+          ]
+        },
+        "gates": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status"],
+            "properties": {
+              "status": { "$ref": "#/$defs/gate_status" },
+              "not_applicable_rationale": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "failed_gates": { "type": "array", "items": { "type": "string" } },
+        "not_run_gates": { "type": "array", "items": { "type": "string" } },
+        "inconclusive_gates": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["authorization_id", "authorization_type", "authorized_by", "authorized_at", "expiration", "explicit_approval", "revocation_status", "scope"],
+      "properties": {
+        "authorization_id": { "type": ["string", "null"] },
+        "authorization_type": { "enum": ["MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED", "NONE"] },
+        "authorized_by": { "type": ["string", "null"] },
+        "authorized_at": { "type": ["string", "null"] },
+        "expiration": { "type": ["string", "null"] },
+        "explicit_approval": { "type": "boolean" },
+        "revocation_status": { "enum": ["ACTIVE", "REVOKED", "EXPIRED", "NONE"] },
+        "scope": { "type": ["string", "null"] }
+      }
+    },
+    "merge_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "merge_commit_sha", "timestamp"],
+      "properties": {
+        "status": { "enum": ["NOT_MERGED", "MERGED", "BLOCKED", "REJECTED", "INCONCLUSIVE"] },
+        "merge_commit_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+        "timestamp": { "type": ["string", "null"] }
+      }
+    },
+    "post_merge_observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "plan_ref", "result_ref"],
+      "properties": {
+        "status": { "enum": ["NOT_STARTED", "IN_PROGRESS", "COMPLETED", "ESCALATED"] },
+        "plan_ref": { "type": ["string", "null"] },
+        "result_ref": { "type": ["string", "null"] }
+      }
+    },
+    "epistemic_status": { "$ref": "#/$defs/epistemic_status" }
+  }
+}
