@@ -236,7 +236,33 @@ def test_connector_blueprints_and_slo_budgets_reject_duplicate_nfc_nan_and_unkno
     tmp_path: Path,
 ) -> None:
     """Parsing estrito AACA/F0.1 e schemas fechados devem falhar fechado em blueprints e SLOs."""
-    # 1. Chave duplicada literal em connectors-blueprints.json
+    assert check_architecture.CONNECTOR_BLUEPRINT_ROOT_KEYS >= {
+        "contract",
+        "schema_version",
+        "connectors",
+    }
+    assert check_architecture.CONNECTOR_ENTRY_ALLOWED_KEYS >= {
+        "diagram_ref",
+        "sla",
+        "multi_endpoint_failover",
+        "fail_closed_modes",
+        "integration_test_refs",
+    }
+    assert check_architecture.CONNECTOR_SLA_ALLOWED_KEYS == frozenset(
+        check_architecture.REQUIRED_CONNECTOR_SLA_FIELDS
+    )
+    assert check_architecture.SLO_BUDGETS_ROOT_KEYS >= {
+        "contract",
+        "schema_version",
+        "connectors",
+        "services",
+        "profiles",
+    }
+    assert check_architecture.SLO_CONNECTOR_ALLOWED_KEYS == frozenset(
+        {"p95_ms", "p99_ms", "timeout_ms", "max_error_rate"}
+    )
+
+    # 1. Chave duplicada literal em connectors-blueprints.json (inclusive via check_slo_budgets_parity)
     bp_dup = tmp_path / "bp-dup.json"
     bp_dup.write_text(
         '{"contract": "ConnectorBlueprintContractV1", "contract": "ConnectorBlueprintContractV1"}',
@@ -246,6 +272,11 @@ def test_connector_blueprints_and_slo_budgets_reject_duplicate_nfc_nan_and_unkno
     assert any("duplicada" in err.lower() or "duplicate" in err.lower() for err in bp_dup_errors), (
         bp_dup_errors
     )
+
+    bp_dup_slo_errors = check_architecture.check_slo_budgets_parity(ROOT, blueprints_path=bp_dup)
+    assert any(
+        "duplicada" in err.lower() or "duplicate" in err.lower() for err in bp_dup_slo_errors
+    ), bp_dup_slo_errors
 
     # 2. Chave duplicada equivalente em Unicode NFC em connectors-blueprints.json
     bp_nfc = tmp_path / "bp-nfc.json"

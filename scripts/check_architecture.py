@@ -14,7 +14,7 @@ _MULTICLOUD_SCRIPTS_DIR = str(ROOT / "ops" / "multicloud" / "scripts")
 if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
 
-from strict_io import strict_json_load_object  # noqa: E402
+from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
 
 CANONICAL_REPO_NAME = "rafael-arkhe/arkhe-chain"
 REGISTRY_REL_PATH = "architecture-registry.toml"
@@ -47,7 +47,31 @@ KNOWN_WAIVER_RULES = frozenset(
 CONNECTOR_BLUEPRINTS_CONTRACT = "ConnectorBlueprintContractV1"
 CONNECTOR_BLUEPRINTS_SCHEMA_VERSION = 1
 CONNECTOR_BLUEPRINTS_REL_PATH = "docs/architecture/connectors-blueprints.json"
-CONNECTOR_BLUEPRINTS_ROOT_ALLOWED_KEYS = frozenset(
+SLO_BUDGETS_CONTRACT = "SloBudgetsContractV1"
+SLO_BUDGETS_SCHEMA_VERSION = 1
+SLO_BUDGETS_REL_PATH = "scripts/load/slo-budgets.json"
+SLO_K6_SCRIPT_REL_PATH = "scripts/load/http-slo.k6.js"
+REQUIRED_SLO_SERVICES = (
+    "arkhe-ask",
+    "arkhe-runtime",
+    "solana-swap-gateway",
+    "arkhe-intra",
+    "arkhe-custody",
+    "arkhe_serving_gateway",
+)
+REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
+STRICT_AUTH_SLO_PROFILES = ("load", "stress")
+SLO_HEALTH_ROUTE_RE = re.compile(r"(?:^|[/_-])(?:healthz?|readyz?)(?:[/_-]|$)", re.IGNORECASE)
+REQUIRED_EXTERNAL_CONNECTORS = ("juno", "agievm", "salesforce-crm-bridge", "mcp")
+REQUIRED_CONNECTOR_SLA_FIELDS = (
+    "p95_ms",
+    "p99_ms",
+    "timeout_ms",
+    "rpo_seconds",
+    "rto_seconds",
+    "max_retries",
+)
+CONNECTOR_BLUEPRINT_ROOT_KEYS = frozenset(
     {
         "contract",
         "schema_version",
@@ -62,7 +86,7 @@ CONNECTOR_BLUEPRINTS_SCHEMA_ALLOWED_KEYS = frozenset(
         "required_sla_fields",
     }
 )
-CONNECTOR_BLUEPRINT_ENTRY_ALLOWED_KEYS = frozenset(
+CONNECTOR_ENTRY_ALLOWED_KEYS = frozenset(
     {
         "diagram_ref",
         "sla",
@@ -71,17 +95,9 @@ CONNECTOR_BLUEPRINT_ENTRY_ALLOWED_KEYS = frozenset(
         "integration_test_refs",
     }
 )
-CONNECTOR_BLUEPRINT_FAILOVER_ALLOWED_KEYS = frozenset(
-    {
-        "supported",
-        "status",
-        "config_field",
-    }
-)
-SLO_BUDGETS_CONTRACT = "SloBudgetsContractV1"
-SLO_BUDGETS_SCHEMA_VERSION = 1
-SLO_BUDGETS_REL_PATH = "scripts/load/slo-budgets.json"
-SLO_BUDGETS_ROOT_ALLOWED_KEYS = frozenset(
+CONNECTOR_SLA_ALLOWED_KEYS = frozenset(REQUIRED_CONNECTOR_SLA_FIELDS)
+CONNECTOR_FAILOVER_ALLOWED_KEYS = frozenset({"supported", "status", "config_field"})
+SLO_BUDGETS_ROOT_KEYS = frozenset(
     {
         "contract",
         "schema_version",
@@ -91,15 +107,8 @@ SLO_BUDGETS_ROOT_ALLOWED_KEYS = frozenset(
         "profiles",
     }
 )
-SLO_BUDGET_CONNECTOR_ALLOWED_KEYS = frozenset(
-    {
-        "p95_ms",
-        "p99_ms",
-        "timeout_ms",
-        "max_error_rate",
-    }
-)
-SLO_BUDGET_SERVICE_ALLOWED_KEYS = frozenset(
+SLO_CONNECTOR_ALLOWED_KEYS = frozenset({"p95_ms", "p99_ms", "timeout_ms", "max_error_rate"})
+SLO_SERVICE_ALLOWED_KEYS = frozenset(
     {
         "blueprint_ref",
         "default_base_url",
@@ -141,28 +150,6 @@ SLO_BUDGET_PROFILE_STAGE_ALLOWED_KEYS = frozenset(
         "target",
     }
 )
-SLO_K6_SCRIPT_REL_PATH = "scripts/load/http-slo.k6.js"
-REQUIRED_SLO_SERVICES = (
-    "arkhe-ask",
-    "arkhe-runtime",
-    "solana-swap-gateway",
-    "arkhe-intra",
-    "arkhe-custody",
-    "arkhe_serving_gateway",
-)
-REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
-STRICT_AUTH_SLO_PROFILES = ("load", "stress")
-SLO_HEALTH_ROUTE_RE = re.compile(r"(?:^|[/_-])(?:healthz?|readyz?)(?:[/_-]|$)", re.IGNORECASE)
-REQUIRED_EXTERNAL_CONNECTORS = ("juno", "agievm", "salesforce-crm-bridge", "mcp")
-REQUIRED_CONNECTOR_SLA_FIELDS = (
-    "p95_ms",
-    "p99_ms",
-    "timeout_ms",
-    "rpo_seconds",
-    "rto_seconds",
-    "max_retries",
-)
-CONNECTOR_BLUEPRINT_SLA_ALLOWED_KEYS = frozenset(REQUIRED_CONNECTOR_SLA_FIELDS)
 CONNECTOR_MAX_TIMEOUT_MS = {
     "agievm": 5000,
     "juno": 10000,
@@ -608,15 +595,12 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
 
     try:
         catalog = strict_json_load_object(resolved_catalog)
-    except Exception as exc:
+    except (OSError, StrictParseError) as exc:
         return [f"connector_blueprints: invalid JSON in {resolved_catalog}: {exc}"]
-
-    if not isinstance(catalog, dict):
-        return ["connector_blueprints: catalog root must be a JSON object"]
 
     _check_unknown_keys(
         catalog,
-        CONNECTOR_BLUEPRINTS_ROOT_ALLOWED_KEYS,
+        CONNECTOR_BLUEPRINT_ROOT_KEYS,
         "connector_blueprints",
         errors,
     )
@@ -664,7 +648,7 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
 
         _check_unknown_keys(
             entry,
-            CONNECTOR_BLUEPRINT_ENTRY_ALLOWED_KEYS,
+            CONNECTOR_ENTRY_ALLOWED_KEYS,
             prefix,
             errors,
         )
@@ -713,7 +697,7 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         else:
             _check_unknown_keys(
                 sla,
-                CONNECTOR_BLUEPRINT_SLA_ALLOWED_KEYS,
+                CONNECTOR_SLA_ALLOWED_KEYS,
                 f"{prefix}.sla",
                 errors,
             )
@@ -763,21 +747,17 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
                     f"{prefix}: sla.timeout_ms ({sla_values['timeout_ms']}) exceeds canonical ceiling {max_timeout_ms}"
                 )
 
-        if "multi_endpoint_failover" in entry and isinstance(
-            entry["multi_endpoint_failover"], dict
-        ):
-            _check_unknown_keys(
-                entry["multi_endpoint_failover"],
-                CONNECTOR_BLUEPRINT_FAILOVER_ALLOWED_KEYS,
-                f"{prefix}.multi_endpoint_failover",
-                errors,
-            )
-
+        failover = entry.get("multi_endpoint_failover")
         if name == "juno":
-            failover = entry.get("multi_endpoint_failover")
             if not isinstance(failover, dict):
                 errors.append(f"{prefix}: missing or invalid 'multi_endpoint_failover' object")
             else:
+                _check_unknown_keys(
+                    failover,
+                    CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                    f"{prefix}.multi_endpoint_failover",
+                    errors,
+                )
                 if failover.get("supported") is not True:
                     errors.append(
                         f"{prefix}: multi_endpoint_failover.supported must be true, "
@@ -795,6 +775,16 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
                         f"{prefix}: multi_endpoint_failover.config_field must be a non-empty string, "
                         f"got {config_field!r}"
                     )
+        elif failover is not None:
+            if not isinstance(failover, dict):
+                errors.append(f"{prefix}: invalid 'multi_endpoint_failover' object")
+            else:
+                _check_unknown_keys(
+                    failover,
+                    CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                    f"{prefix}.multi_endpoint_failover",
+                    errors,
+                )
 
         # 3. fail_closed_modes: non-empty list of verifiable error/rejection codes.
         modes = entry.get("fail_closed_modes")
@@ -1433,14 +1423,12 @@ def check_slo_budgets_parity(
     try:
         budgets = strict_json_load_object(resolved_budgets)
         blueprints = strict_json_load_object(resolved_blueprints)
-    except Exception as exc:
+    except (OSError, StrictParseError) as exc:
         return [f"slo_budgets: invalid JSON: {exc}"]
 
-    if not isinstance(budgets, dict):
-        return ["slo_budgets: root must be a JSON object"]
     _check_unknown_keys(
         budgets,
-        SLO_BUDGETS_ROOT_ALLOWED_KEYS,
+        SLO_BUDGETS_ROOT_KEYS,
         "slo_budgets",
         errors,
     )
@@ -1471,11 +1459,12 @@ def check_slo_budgets_parity(
             "slo_budgets.connectors",
             errors,
         )
-        for conn_name, slo_entry in slo_connectors.items():
+        for conn_name in sorted(slo_connectors.keys()):
+            slo_entry = slo_connectors[conn_name]
             if isinstance(slo_entry, dict):
                 _check_unknown_keys(
                     slo_entry,
-                    SLO_BUDGET_CONNECTOR_ALLOWED_KEYS,
+                    SLO_CONNECTOR_ALLOWED_KEYS,
                     f"slo_budgets[connectors.{conn_name}]",
                     errors,
                 )
@@ -1551,12 +1540,13 @@ def check_slo_budgets_parity(
         errors.append("slo_budgets: missing 'services' object")
         services = {}
     else:
-        for svc_name, svc_cfg in services.items():
+        for svc_name in sorted(services.keys()):
+            svc_cfg = services[svc_name]
             if not isinstance(svc_cfg, dict):
                 continue
             _check_unknown_keys(
                 svc_cfg,
-                SLO_BUDGET_SERVICE_ALLOWED_KEYS,
+                SLO_SERVICE_ALLOWED_KEYS,
                 f"slo_budgets[services.{svc_name}]",
                 errors,
             )
