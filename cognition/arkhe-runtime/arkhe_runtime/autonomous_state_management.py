@@ -2667,6 +2667,7 @@ class AutonomousStateManager:
                 recursion_depth=prev_env.recursion_depth + 1,
                 lineage_hashes=(*prev_env.lineage_hashes, lineage_entry),
                 non_predatory_verdict=prev_env.non_predatory_verdict,
+                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
             )
             validated_env = deserialize_self_reference_envelope(
                 candidate_env,
@@ -2674,10 +2675,33 @@ class AutonomousStateManager:
                 max_state_depth=eff_state_depth,
             )
         else:
+            from arkhe_runtime.operational_governance import (
+                PhiCBoundaryVerdict,
+                issue_constitutional_receipt,
+            )
+
+            receipt = issue_constitutional_receipt(
+                phi_c=0.85,
+                declared_effect="simulate",
+                target_scope=f"asm:{clean_instance}",
+            )
+            verdict = (
+                outcome_cls.PASS
+                if receipt.is_valid_pass
+                else (
+                    outcome_cls.FAIL
+                    if (
+                        receipt.phi_c_verdict is PhiCBoundaryVerdict.FAIL
+                        or receipt.non_predatory_verdict is PhiCBoundaryVerdict.FAIL
+                    )
+                    else outcome_cls.INCONCLUSIVE
+                )
+            )
             root_env = envelope_cls(
                 recursion_depth=0,
                 lineage_hashes=(lineage_entry,),
-                non_predatory_verdict=outcome_cls.PASS,
+                non_predatory_verdict=verdict,
+                constitutional_receipt_digest=receipt.receipt_digest,
             )
             validated_env = deserialize_self_reference_envelope(
                 root_env,

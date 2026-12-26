@@ -9,6 +9,7 @@ proposal plus the telemetry the simulated body would produce next.
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import math
 import sqlite3
@@ -82,6 +83,7 @@ from arkhe_runtime.metacognition.gate import (
     MetacognitiveGate as L4MetacognitiveGate,
 )
 from arkhe_runtime.metacognition.gate import (
+    SelfReferenceEnvelope,
     check_containment,
 )
 from arkhe_runtime.metacognition.interrupt import (
@@ -117,6 +119,8 @@ from arkhe_runtime.operational_governance import (
     ActionGateDecision,
     AsmActionReceipt,
     AsmSlotCandidateAct,
+    PhiCBoundaryVerdict,
+    issue_constitutional_receipt,
 )
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
@@ -185,6 +189,9 @@ if TYPE_CHECKING:
         AnchoredEpisode,
         WormGraphReceiptClient,
     )
+
+
+_SELF_REFERENCE_UNSET: object = object()
 
 
 class ActionGateProtocol(Protocol):
@@ -670,6 +677,7 @@ class AgenticCognitiveCycle:
                     authority_key_registry=authority_key_registry,
                     active_epoch_id=active_epoch_id,
                     require_authority_token=require_authority_token,
+                    require_self_reference=True,
                 )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
@@ -1619,12 +1627,51 @@ class AgenticCognitiveCycle:
         )
         return profile, trajectory, objective
 
+    def _build_constitutional_self_reference(
+        self,
+        decision: dict[str, Any],
+        *,
+        phi_c: float | None = None,
+        declared_effect: str = "simulate",
+    ) -> SelfReferenceEnvelope:
+        """Constrói `SelfReferenceEnvelope` ancorado em `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`."""
+        effective_phi_c: float | None = (
+            phi_c if phi_c is not None else (decision["phi_c"] if "phi_c" in decision else 0.85)
+        )
+        receipt = issue_constitutional_receipt(
+            phi_c=effective_phi_c,
+            declared_effect=declared_effect,
+            target_scope=f"orchestrator:step:{self.step_index}",
+        )
+        if receipt.is_valid_pass:
+            verdict = VerificationOutcome.PASS
+        elif (
+            receipt.phi_c_verdict is PhiCBoundaryVerdict.FAIL
+            or receipt.non_predatory_verdict is PhiCBoundaryVerdict.FAIL
+        ):
+            verdict = VerificationOutcome.FAIL
+        else:
+            verdict = VerificationOutcome.INCONCLUSIVE
+        lineage_hash = (
+            "sha256:"
+            + hashlib.sha256(
+                f"orchestrator:{self.step_index}:{receipt.receipt_digest}".encode()
+            ).hexdigest()
+        )
+        return SelfReferenceEnvelope(
+            recursion_depth=0,
+            lineage_hashes=(lineage_hash,),
+            non_predatory_verdict=verdict,
+            constitutional_receipt_digest=receipt.receipt_digest,
+        )
+
     def evaluate_l4_gate_readonly(
         self,
         decision: dict[str, Any],
         *,
         profile: MetacognitiveProfile | None = None,
         expected_objective: str | None = None,
+        self_reference: SelfReferenceEnvelope | None | object = _SELF_REFERENCE_UNSET,
     ) -> dict[str, Any]:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
@@ -1654,11 +1701,18 @@ class AgenticCognitiveCycle:
             profile,
             expected_objective=expected_objective,
         )
+        resolved_self_reference: SelfReferenceEnvelope | None = (
+            self._build_constitutional_self_reference(decision)
+            if self_reference is _SELF_REFERENCE_UNSET
+            else self_reference  # type: ignore[assignment]
+        )
         gate_decision = self.l4_gate.evaluate_readonly(
             effective_profile,
             trajectory,
             objective,
             halted=self._halted,
+            self_reference=resolved_self_reference,
+            require_self_reference=True,
         )
         return {
             "allowed": bool(gate_decision.allowed),
@@ -2403,6 +2457,7 @@ class AgenticCognitiveCycle:
         retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
         retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
         security_context: RetrievalSecurityContextBinding | None = None,
+        self_reference: SelfReferenceEnvelope | None | object = _SELF_REFERENCE_UNSET,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -2490,6 +2545,11 @@ class AgenticCognitiveCycle:
 
             # Enforce L4 MetacognitiveGate before committing actuation or weight updates.
             profile, trajectory, objective = self._build_l4_inputs(decision, metacognitive_profile)
+            resolved_self_reference: SelfReferenceEnvelope | None = (
+                self._build_constitutional_self_reference(decision)
+                if self_reference is _SELF_REFERENCE_UNSET
+                else self_reference  # type: ignore[assignment]
+            )
             gate_decision = self.l4_gate.enforce(
                 profile=profile,
                 trajectory=trajectory,
@@ -2501,6 +2561,8 @@ class AgenticCognitiveCycle:
                 revoked_token_ids=revoked_token_ids,
                 required_capability=required_capability,
                 ditl_approval_hash=ditl_approval_hash,
+                self_reference=resolved_self_reference,
+                require_self_reference=True,
             )
             if not gate_decision.allowed or gate_decision.epistemic_hold:
                 if gate_decision.action == "halt" and not gate_decision.epistemic_hold:

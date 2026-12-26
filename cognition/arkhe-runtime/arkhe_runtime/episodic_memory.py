@@ -296,6 +296,7 @@ def serialize_self_reference_envelope(
         "recursion_depth": int(envelope.recursion_depth),
         "lineage_hashes": list(envelope.lineage_hashes),
         "non_predatory_verdict": envelope.non_predatory_verdict.value,
+        "constitutional_receipt_digest": envelope.constitutional_receipt_digest,
     }
 
 
@@ -340,8 +341,13 @@ def deserialize_self_reference_envelope(
         max_depth=max_state_depth,
         context="self_reference_envelope",
     )
-    required_keys = ("recursion_depth", "lineage_hashes", "non_predatory_verdict")
-    missing = [key for key in required_keys if key not in safe_raw]
+    raw_keys = set(safe_raw.keys())
+    unknown = sorted(key for key in raw_keys if key not in ALLOWED_SELF_REFERENCE_KEYS)
+    if unknown:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:unknown_keys={unknown}"
+        )
+    missing = sorted(key for key in ALLOWED_SELF_REFERENCE_KEYS if key not in raw_keys)
     if missing:
         raise SelfReferenceContinuityError(
             f"FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:missing_keys={missing}"
@@ -372,6 +378,7 @@ def deserialize_self_reference_envelope(
         recursion_depth=safe_raw["recursion_depth"],
         lineage_hashes=tuple(raw_lineage),
         non_predatory_verdict=parsed_verdict,
+        constitutional_receipt_digest=safe_raw["constitutional_receipt_digest"],
     )
     try:
         envelope.validate(max_depth=effective_max_depth)
@@ -3149,6 +3156,7 @@ class EpisodicMemoryWormGraphAdapter:
                 recursion_depth=prev_env.recursion_depth + 1,
                 lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
                 non_predatory_verdict=prev_env.non_predatory_verdict,
+                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,
@@ -3770,5 +3778,3 @@ class CrossInstanceContinuityProtocol(Protocol):
     ) -> WorkingMemorySnapshot:
         """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
         ...
-
-

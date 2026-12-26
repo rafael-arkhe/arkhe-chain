@@ -112,6 +112,22 @@ class SelfReferenceEnvelope:
                 "self_reference_inconclusive_verdict: veredicto não-predatório "
                 f"{self.non_predatory_verdict.value!r} não autoriza execução (fail-closed)."
             )
+        if (
+            not isinstance(self.constitutional_receipt_digest, str)
+            or not self.constitutional_receipt_digest.strip()
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_missing_constitutional_receipt: constitutional_receipt_digest "
+                "obrigatório ausente ou vazio."
+            )
+        from ..operational_governance import verify_constitutional_receipt_digest
+
+        if not verify_constitutional_receipt_digest(self.constitutional_receipt_digest):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_constitutional_receipt: constitutional_receipt_digest "
+                f"{self.constitutional_receipt_digest!r} não corresponde a um recibo "
+                "constitucional PASS emitido por evaluate_phi_c_boundary/Camada0ConstitutionAnchor."
+            )
 
 
 def check_containment(
@@ -268,6 +284,7 @@ class MetacognitiveGate:
         ditl_replay_registry: DitlReplayRegistry | None = None,
         require_authority_token: bool = True,
         max_self_reference_depth: int = MAX_SELF_REFERENCE_DEPTH,
+        require_self_reference: bool = False,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
@@ -306,6 +323,7 @@ class MetacognitiveGate:
         else:
             self.ditl_replay_registry = DitlReplayRegistry()
         self.require_authority_token: bool = bool(require_authority_token)
+        self.require_self_reference: bool = bool(require_self_reference)
         self._pending_provisional_tokens: dict[str, ProvisionalPermissionToken] = {}
 
     def _interrupt_authority_stage(self) -> GraduatedStage:
@@ -383,6 +401,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         """Shared fail-closed L4 gate evaluation without rolling back.
@@ -404,6 +423,7 @@ class MetacognitiveGate:
                     required_capability=required_capability,
                     ditl_approval_hash=ditl_approval_hash,
                     self_reference=self_reference,
+                    require_self_reference=require_self_reference,
                     commit_stage=commit_stage,
                 )
             finally:
@@ -422,6 +442,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         prev_stage = self.graduated_response.current_stage
@@ -459,6 +480,34 @@ class MetacognitiveGate:
                         if isinstance(self_reference, SelfReferenceEnvelope)
                         else None
                     ),
+                ),
+                True,
+                "Fail-closed halt: ",
+            )
+
+        effective_require_self_reference = (
+            self.require_self_reference
+            if require_self_reference is None
+            else bool(require_self_reference)
+        )
+        if self_reference is None and effective_require_self_reference:
+            err = (
+                "self_reference_missing: SelfReferenceEnvelope com "
+                "constitutional_receipt_digest válido é obrigatório."
+            )
+            stage_now = self._escalate_stage_for_rejection(
+                GraduatedStage.HALT,
+                reason=err,
+                commit_stage=commit_stage,
+            )
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="halt",
+                    reason=f"Fail-closed halt: {err}",
+                    error=err,
+                    stage=stage_now,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 "Fail-closed halt: ",
@@ -1233,6 +1282,7 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
     ) -> GateDecision:
         """
         Evaluates L4 kill-switch, halt-latch, graduated stage, authority token,
@@ -1249,6 +1299,7 @@ class MetacognitiveGate:
             revoked_token_ids=revoked_token_ids,
             required_capability=required_capability,
             self_reference=self_reference,
+            require_self_reference=require_self_reference,
             commit_stage=False,
         )
         return decision
@@ -1267,6 +1318,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive, L8 graduated-response, authority-token,
@@ -1283,6 +1335,7 @@ class MetacognitiveGate:
             required_capability=required_capability,
             ditl_approval_hash=ditl_approval_hash,
             self_reference=self_reference,
+            require_self_reference=require_self_reference,
             commit_stage=True,
         )
         if not needs_rollback:
