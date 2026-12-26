@@ -2215,7 +2215,7 @@ class ActionGateClient:
         self,
         *,
         open_weight_bundle: OpenWeightBundleSpec | None,
-        agency_threshold: AgencyThreshold | str,
+        agency_threshold: AgencyThreshold | str | None,
         evidential_anchoring: AttestedEvidentiaryAnchoring | None,
         proposal_hash: str,
         nonce: int,
@@ -2226,6 +2226,7 @@ class ActionGateClient:
         resolved_step_index: int,
         resolved_parent_receipt: str,
         resolved_parents: tuple[str, ...],
+        action_type: int = ActionType.CHAT,
     ) -> ActionGateReceipt | None:
         """Enforça contenção de interface e ancoragem TEE fail-closed para modelos open-weight."""
         bundle = open_weight_bundle if open_weight_bundle is not None else self.open_weight_bundle
@@ -2255,6 +2256,12 @@ class ActionGateClient:
         except ModelArtifactManifestError:
             return self._reject_open_weight_containment(
                 reason_code=REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
+                **reject_kwargs,
+            )
+
+        if agency_threshold is None:
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
                 **reject_kwargs,
             )
 
@@ -2446,7 +2453,7 @@ class ActionGateClient:
         verbalized_caution: str | None = None,
         session_id: str | None = None,
         open_weight_bundle: OpenWeightBundleSpec | None = None,
-        agency_threshold: AgencyThreshold = AgencyThreshold.ADVISORY,
+        agency_threshold: AgencyThreshold | None = None,
         evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
@@ -2460,7 +2467,12 @@ class ActionGateClient:
         risk_weight: float | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> ActionGateReceipt:
-        """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
+        """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado.
+
+        Quando `open_weight_bundle` está ativo (no cliente ou na chamada), `agency_threshold`
+        é obrigatório: omitir (`None`) falha fechado com `REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX`
+        antes de invocar o executor.
+        """
         self._nonce += 1
         nonce = self._nonce
         resolved_step_index = int(step_index)
@@ -3229,6 +3241,9 @@ class ActionGateClient:
         causal_parents: tuple[str, ...] = (),
         plan_id: str | None = None,
         parent_receipt_hash: str | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
     ) -> ActionGateReceipt:
         """Submete um `AsmSlotCandidateAct` ao `ActionGate` mapeado ao envelope `TOOL_CALL` assinado."""
         expected_digest = act.compute_proposal_digest_jcs()
@@ -3282,6 +3297,9 @@ class ActionGateClient:
         proposal_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         agency_tier: AgencyTier | None = None,
         action_type: int | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
@@ -3293,6 +3311,8 @@ class ActionGateClient:
 
         Enforça `INV-ARKHE-09`:
         - Nunca cai silenciosamente em `chatevm-mock-v0` ou modelo não registrado;
+        - Quando `open_weight_bundle` está ativo, `agency_threshold` é obrigatório (`None` falha
+          fechado com `REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX` antes do gateway/executor);
         - Timeout ou indisponibilidade de gateway/ModelRegistry retorna `REJECTED_INDETERMINATE`;
         - Ausência ou divergência de `weights_sha256` contra `ModelRegistry` retorna `REJECTED_MODEL_WEIGHTS_MISMATCH`;
         - Assinatura/quote/envelope inválido retorna `REJECTED_INVALID_INFERENCE_RECEIPT`;
@@ -4531,6 +4551,9 @@ class EvmActionGateAdapter:
         causal_parents: tuple[str, ...] = (),
         plan_id: str | None = None,
         parent_receipt_hash: str | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
     ) -> ActionGateReceipt:
         """Encaminha `AsmSlotCandidateAct` ao `ActionGateClient` subjacente sob envelope `TOOL_CALL`."""
         receipt = self.client.submit_asm_candidate_act(
@@ -4539,6 +4562,9 @@ class EvmActionGateAdapter:
             causal_parents=causal_parents,
             plan_id=plan_id,
             parent_receipt_hash=parent_receipt_hash,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
         )
         self.history.append(receipt)
         return receipt
@@ -4559,6 +4585,9 @@ class EvmActionGateAdapter:
         containment_level: ContainmentLevel | None = None,
         verbalized_caution: str | None = None,
         session_id: str | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
