@@ -1,10 +1,15 @@
+import json
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evidence"))
-from failover import STEPS, drill
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from failover import STEPS, drill, load_failover_config  # noqa: E402
+from strict_io import StrictDuplicateKeyError, StrictNonFiniteNumberError  # noqa: E402
 
 
 class FailoverTests(unittest.TestCase):
@@ -73,3 +78,33 @@ class FailoverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             drill(self.config, self.run_step)
         self.assertEqual(self.ran, [])
+
+
+def test_failover_rejects_duplicate_and_nan_config(tmp_path):
+    commands_json = json.dumps({s: [s] for s in STEPS})
+
+    valid_cfg = tmp_path / "valid.json"
+    valid_cfg.write_text(
+        f'{{"environment": "staging", "commands": {commands_json}, "failover_timeout_seconds": 10}}',
+        encoding="utf-8",
+    )
+    loaded = load_failover_config(valid_cfg)
+    assert loaded["environment"] == "staging"
+
+    dup_cfg = tmp_path / "dup.json"
+    dup_cfg.write_text(
+        '{"environment": "production", "environment": "staging", '
+        f'"commands": {commands_json}, "failover_timeout_seconds": 10}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(StrictDuplicateKeyError):
+        load_failover_config(dup_cfg)
+
+    nan_cfg = tmp_path / "nan.json"
+    nan_cfg.write_text(
+        f'{{"environment": "staging", "commands": {commands_json}, '
+        '"failover_timeout_seconds": 10, "extra": NaN}',
+        encoding="utf-8",
+    )
+    with pytest.raises(StrictNonFiniteNumberError):
+        load_failover_config(nan_cfg)

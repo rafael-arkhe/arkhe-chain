@@ -77,8 +77,12 @@ def drill(config, run=None, clock=time.monotonic, sleep=time.sleep):
         step("restore_fault")
 
 
+def load_failover_config(config_path):
+    return json.loads(Path(config_path).read_text())
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("config", type=Path)
     a = p.parse_args()
-    print(json.dumps(drill(json.loads(a.config.read_text())), indent=2))
+    print(json.dumps(drill(load_failover_config(a.config)), indent=2))

@@ -260,6 +260,13 @@ def replicate(
     return {"receipt": receipt_key, "manifest_sha256": digest, "objects_copied": copied}
 
 
+def load_verifier_config(config_path):
+    command = json.loads(Path(config_path).read_text())
+    if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
+        raise ValueError("verifier configuration must be an argv array")
+    return command
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bucket", required=True)
@@ -277,9 +284,7 @@ def main():
         help="Trusted local JSON argv; directory appended as last argument",
     )
     args = parser.parse_args()
-    command = json.loads(args.verifier_config.read_text())
-    if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
-        raise ValueError("verifier configuration must be an argv array")
+    command = load_verifier_config(args.verifier_config)
 
     def verify(root, _manifest):
         subprocess.run([*command, str(root)], check=True, timeout=300, stdin=subprocess.DEVNULL)
