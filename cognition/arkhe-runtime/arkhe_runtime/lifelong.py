@@ -1168,6 +1168,8 @@ class LifelongProjector:
             model_hash_before=model_hash_before,
             target_scope=target_scope,
             evaluation_receipt=evaluation_receipt,
+            phi_c=min(0.999900, max(0.0, 1.0 - float(forgetting))),
+            declared_effect="simulate",
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None
