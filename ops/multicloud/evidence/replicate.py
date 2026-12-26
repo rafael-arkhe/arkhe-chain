@@ -10,10 +10,17 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_loads  # noqa: E402
 
 DOMAIN = b"ARKHE:REPLICA:MANIFEST:v1\0"
 MAX_MANIFEST = 4 * 1024 * 1024
@@ -261,7 +268,8 @@ def replicate(
 
 
 def load_verifier_config(config_path):
-    command = json.loads(Path(config_path).read_text())
+    path = Path(config_path)
+    command = strict_json_loads(path.read_bytes(), source=str(path))
     if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
         raise ValueError("verifier configuration must be an argv array")
     return command
