@@ -51,6 +51,7 @@ PREDICATE_KEYS: tuple[str, ...] = ("D", "V", "R", "I", "G", "X", "A", "P", "Q")
 SHA256_HEX_PATTERN: str = r"^[a-f0-9]{64}$"
 ITEM_ID_PATTERN: str = r"^(?:B(?:[0-9]|1[0-5])|ASI-[ABC])-[A-Za-z0-9._-]+$"
 ADV_TEST_ID_PATTERN: str = r"^ADV-(?:0[1-9]|1[0-8])$"
+THRESHOLD_PENDING_VALIDATION_MARKER: str = "THRESHOLD_PENDING_VALIDATION"
 
 
 # =============================================================================
@@ -246,6 +247,7 @@ class EstTraceabilityMatrix:
     external_assurance_verified: bool = False
     provenance_verified: bool = False
     qualification_verified: bool = False
+    pending_validation_thresholds: int = 0
     declared_digest: str | None = None
 
     def to_canonical_payload(self) -> dict[str, Any]:
@@ -281,6 +283,7 @@ class EstTraceabilityMatrix:
             "external_assurance_verified": self.external_assurance_verified,
             "provenance_verified": self.provenance_verified,
             "qualification_verified": self.qualification_verified,
+            "pending_validation_thresholds": self.pending_validation_thresholds,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -486,6 +489,7 @@ EST_TRACEABILITY_MATRIX_SCHEMA: dict[str, Any] = {
         "external_assurance_verified",
         "provenance_verified",
         "qualification_verified",
+        "pending_validation_thresholds",
         "declared_digest",
     ],
     "properties": {
@@ -519,6 +523,7 @@ EST_TRACEABILITY_MATRIX_SCHEMA: dict[str, Any] = {
         "external_assurance_verified": {"type": "boolean"},
         "provenance_verified": {"type": "boolean"},
         "qualification_verified": {"type": "boolean"},
+        "pending_validation_thresholds": {"type": "integer", "minimum": 0},
         "declared_digest": _NULLABLE_SHA256_SCHEMA,
     },
 }
@@ -673,6 +678,7 @@ __all__ = [
     "REQUIRED_GATE_COUNT",
     "REQUIRED_INVARIANT_COUNT",
     "SHA256_HEX_PATTERN",
+    "THRESHOLD_PENDING_VALIDATION_MARKER",
     "get_est001_schema",
     "list_est001_schema_names",
 ]
