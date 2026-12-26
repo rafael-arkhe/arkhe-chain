@@ -21,7 +21,7 @@ use arkhe_core::{
     },
     evidence::EvidenceEnvelope,
     photonic::{
-        ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, OpticalActType, OpticalCandidateAct,
+        FinalityReceipt, GnmiTelemetrySample, OpticalActType, OpticalCandidateAct,
         OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier, PhotonicEvidenceProvider,
         PhotonicEvidenceRecord, PhotonicExecutionOutcome, PhotonicFinalityError,
         PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
@@ -416,48 +416,6 @@ impl<'a> PhotonicSingleUseReservation<'a> {
             handles,
             nonces,
             reserved_handle: None,
-            reserved_nonce: Some(nonce.to_string()),
-            irreversible: false,
-        })
-    }
-
-    fn reserve_handle_and_nonce(
-        handles: &'a Mutex<HashSet<String>>,
-        nonces: &'a Mutex<HashSet<String>>,
-        handle_id: &str,
-        nonce: &str,
-    ) -> Result<Self, PhotonicFinalityError> {
-        // Ordem canônica de lock: handles -> nonces (elimina deadlock e garante atomicidade).
-        let mut locked_handles = handles.lock().map_err(|_| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "lock de handles fotônicos envenenado (fail-closed)",
-            )
-        })?;
-        let mut locked_nonces = nonces.lock().map_err(|_| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "lock de nonces fotônicos envenenado (fail-closed)",
-            )
-        })?;
-        if locked_handles.contains(handle_id) {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedReplay,
-                format!("ExecutionHandle '{handle_id}' já consumido (SINGLE_USE)"),
-            ));
-        }
-        if locked_nonces.contains(nonce) {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedReplay,
-                format!("nonce '{nonce}' já consumido (SINGLE_USE)"),
-            ));
-        }
-        locked_handles.insert(handle_id.to_string());
-        locked_nonces.insert(nonce.to_string());
-        Ok(Self {
-            handles,
-            nonces,
-            reserved_handle: Some(handle_id.to_string()),
             reserved_nonce: Some(nonce.to_string()),
             irreversible: false,
         })
@@ -1195,7 +1153,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
-    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo [`ExecutionHandle`] `SINGLE_USE`
+    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo `ExecutionHandle` `SINGLE_USE`
     /// e [`FinalityReceipt`].
     pub async fn authorize_photonic_act(
         &self,
@@ -1286,7 +1244,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
 
-        // 3. Validação de frescor temporal do descritor (envelope ∩ policy bundle ∩ teto canônico).
+        // 3. Validação de frescor temporal do descritor (interseção fail-closed envelope ∩ policy bundle ∩ teto canônico).
         let policy_max_freshness_ns = u64::try_from(policy_rules.max_freshness_secs)
             .unwrap_or(0)
             .saturating_mul(1_000_000_000);
@@ -1597,84 +1555,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             })?;
 
         Ok(PhotonicExecutionOutcome { handle, receipt })
-    }
-
-    /// Consome explicitamente um [`ExecutionHandle`] `SINGLE_USE` previamente emitido,
-    /// aplicando a mesma validação completa de política assinada, revogação, frescor,
-    /// allowlists, reserva atômica anti-TOCTOU e `SafetyPlane::pre_dispatch` de
-    /// `authorize_photonic_act`, rejeitando qualquer tentativa de replay com `REJECTED_REPLAY`.
-    pub async fn commit_photonic_handle(
-        &self,
-        act: &OpticalCandidateAct,
-        handle: &ExecutionHandle,
-        envelope: &PhotonicPolicyEnvelope,
-    ) -> Result<FinalityReceipt, PhotonicFinalityError> {
-        self.validate_photonic_policy_and_envelope(act, envelope)?;
-
-        let route_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
-        handle.verify_binding(act, envelope, route_commitment)?;
-
-        // Reserva atômica pré-commit de `(handle_id, nonce)` sob locks ordenados antes de
-        // qualquer `.await` no SafetyPlane ou atuação no sink (PHOT-I4/PHOT-G4).
-        let mut reservation = PhotonicSingleUseReservation::reserve_handle_and_nonce(
-            &self.consumed_photonic_handles,
-            &self.consumed_photonic_nonces,
-            &handle.handle_id,
-            &act.nonce,
-        )?;
-
-        let safety_status = self
-            .safety_plane_client
-            .fetch_status()
-            .await
-            .map_err(|err| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    format!("SafetyPlane inacessível (fail-closed): {err}"),
-                )
-            })?;
-        if !safety_status.is_nominal_for_actuation() {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "veto do SafetyPlane no commit de ExecutionHandle",
-            ));
-        }
-
-        let act_digest_hex = act.digest().to_hex();
-        self.safety_plane_client
-            .pre_dispatch(&act_digest_hex, act.act_type.as_str(), &act.tenant)
-            .await
-            .map_err(|err| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    format!("SafetyPlane pre_dispatch rejeitou commit de ExecutionHandle: {err}"),
-                )
-            })?;
-
-        let sink = self.photonic_finality_sink.as_ref().ok_or_else(|| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "PhotonicFinalitySink não acoplado ao ActionGate (fail-closed)",
-            )
-        })?;
-
-        // A partir deste ponto a atuação será iniciada: nenhum rollback é permitido.
-        reservation.disarm_before_actuation();
-
-        let receipt = sink.commit_execution(act, handle)?;
-        receipt.verify_binding(act, handle, envelope, route_commitment)?;
-
-        self.safety_plane_client
-            .record_post_execution(&act_digest_hex, &receipt.digest().to_hex(), "ALLOW")
-            .await
-            .map_err(|err| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    format!("SafetyPlane post_execution falhou (fail-closed): {err}"),
-                )
-            })?;
-
-        Ok(receipt)
     }
 
     /// Fail-closed pre-dispatch safety plane check (`fetch_status` + `pre_dispatch`) used to
@@ -4083,9 +3963,7 @@ pub mod kill_switch_model;
 pub mod kill_switch_shm;
 #[cfg(feature = "sqlite-broker")]
 pub mod mcu_unix_transport;
-pub mod photonic_evidence;
 pub mod photonic_policy;
-pub mod photonic_telemetry_collector;
 #[cfg(feature = "sqlite-broker")]
 pub mod rt_frame_shm;
 pub mod safety_client;

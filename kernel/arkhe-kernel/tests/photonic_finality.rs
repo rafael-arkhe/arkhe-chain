@@ -11,366 +11,6 @@
 //! `safety_plane_epoch`, `route_commitment` e unicidade `SINGLE_USE` do handle)
 //! antes de devolver qualquer recibo ao gate.
 
-mod photonic_evidence_sink_tests {
-    use arkhe_core::photonic::evidence_layer::{
-        GnmiTelemetrySample, OpticalIoFingerprint, PhotonicEvidenceProvider, Ring6EscalationLevel,
-    };
-    use arkhe_core::photonic::{
-        PHOTONIC_FINALITY_EVIDENCE_KIND, PHOTONIC_RING6_ESCALATION_KIND,
-        REJECTED_FINGERPRINT_MISMATCH, REJECTED_LINK_DEGRADATION, REJECTED_TELEMETRY_MISSING,
-    };
-    use arkhe_core::Digest32;
-    use arkhe_kernel::photonic_evidence::evidence_layer::{
-        InMemoryRing6EscalationSink, MmrEvidenceCommitter, PhotonicFinalityRequest,
-        PhotonicFinalitySink as PhotonicEvidenceFinalitySink,
-    };
-    use arkhe_verify_core::rbb::mmr;
-    use async_trait::async_trait;
-    use std::sync::{Arc, Mutex};
-
-    struct ControlledPhotonicProvider {
-        gnmi: Mutex<Result<Option<GnmiTelemetrySample>, String>>,
-        fingerprint: Mutex<Result<Option<OpticalIoFingerprint>, String>>,
-    }
-
-    impl ControlledPhotonicProvider {
-        fn new(
-            gnmi: Result<Option<GnmiTelemetrySample>, String>,
-            fingerprint: Result<Option<OpticalIoFingerprint>, String>,
-        ) -> Self {
-            Self {
-                gnmi: Mutex::new(gnmi),
-                fingerprint: Mutex::new(fingerprint),
-            }
-        }
-
-        fn set_gnmi(&self, gnmi: Result<Option<GnmiTelemetrySample>, String>) {
-            *self.gnmi.lock().unwrap() = gnmi;
-        }
-
-        fn set_fingerprint(&self, fingerprint: Result<Option<OpticalIoFingerprint>, String>) {
-            *self.fingerprint.lock().unwrap() = fingerprint;
-        }
-    }
-
-    #[async_trait]
-    impl PhotonicEvidenceProvider for ControlledPhotonicProvider {
-        async fn latest_gnmi_sample(
-            &self,
-            _subject: Digest32,
-        ) -> Result<Option<GnmiTelemetrySample>, String> {
-            self.gnmi.lock().unwrap().clone()
-        }
-
-        async fn io_fingerprint(
-            &self,
-            _subject: Digest32,
-            _receipt_digest: Digest32,
-        ) -> Result<Option<OpticalIoFingerprint>, String> {
-            self.fingerprint.lock().unwrap().clone()
-        }
-    }
-
-    fn sample_request(now_ns: u64) -> PhotonicFinalityRequest {
-        PhotonicFinalityRequest {
-            subject: Digest32::blake3(b"test-subject", b"optical-link-01"),
-            expected_egress_digest: Digest32::blake3(b"test-egress", b"frame-payload-01"),
-            receipt_digest: Digest32::blake3(b"test-receipt", b"exec-receipt-01"),
-            policy_digest: Some(Digest32::blake3(b"test-policy", b"phot-i12-v1")),
-            causal_parents: vec![Digest32::blake3(b"test-parent", b"genesis-00")],
-            now_ns,
-        }
-    }
-
-    #[tokio::test]
-    async fn test_missing_or_stale_gnmi_telemetry_rejected() {
-        let now_ns = 2_000_000_000u64;
-        let req = sample_request(now_ns);
-        let valid_fp = OpticalIoFingerprint {
-            tap_id: "tap-gru-01".to_string(),
-            egress_digest: req.expected_egress_digest,
-            receipt_digest: req.receipt_digest,
-        };
-
-        let provider = Arc::new(ControlledPhotonicProvider::new(
-            Ok(None),
-            Ok(Some(valid_fp.clone())),
-        ));
-        let committer = Arc::new(MmrEvidenceCommitter::new());
-        let ring6 = Arc::new(InMemoryRing6EscalationSink::new());
-        let sink =
-            PhotonicEvidenceFinalitySink::new(provider.clone(), committer.clone(), ring6.clone());
-
-        // Caso 1: telemetria gNMI ausente -> REJECTED_TELEMETRY_MISSING.
-        let err = sink
-            .commit_finality(req.clone())
-            .await
-            .expect_err("ausência de telemetria gNMI deve falhar fechado");
-        assert_eq!(err.code, REJECTED_TELEMETRY_MISSING);
-        assert_eq!(committer.leaf_count(), 0);
-
-        // Caso 2: telemetria gNMI expirada (> 100 ms) -> REJECTED_TELEMETRY_MISSING.
-        provider.set_gnmi(Ok(Some(GnmiTelemetrySample {
-            window_ms: 50,
-            pre_fec_ber: 1e-6,
-            baseline_ber: 1e-6,
-            sampled_at_ns: now_ns - 100_000_001,
-        })));
-        let err = sink
-            .commit_finality(req.clone())
-            .await
-            .expect_err("telemetria gNMI expirada (>100ms) deve falhar fechado");
-        assert_eq!(err.code, REJECTED_TELEMETRY_MISSING);
-        assert_eq!(committer.leaf_count(), 0);
-
-        // Caso 3: janela gNMI acima do limite (> 100 ms) -> REJECTED_TELEMETRY_MISSING.
-        provider.set_gnmi(Ok(Some(GnmiTelemetrySample {
-            window_ms: 101,
-            pre_fec_ber: 1e-6,
-            baseline_ber: 1e-6,
-            sampled_at_ns: now_ns - 10_000_000,
-        })));
-        let err = sink
-            .commit_finality(req.clone())
-            .await
-            .expect_err("janela gNMI >100ms deve falhar fechado");
-        assert_eq!(err.code, REJECTED_TELEMETRY_MISSING);
-        assert_eq!(committer.leaf_count(), 0);
-
-        // Caso 4: erro de transporte do coletor gNMI -> REJECTED_TELEMETRY_MISSING.
-        provider.set_gnmi(Err("timeout gNMI collector".to_string()));
-        let err = sink
-            .commit_finality(req)
-            .await
-            .expect_err("falha de transporte gNMI deve falhar fechado");
-        assert_eq!(err.code, REJECTED_TELEMETRY_MISSING);
-        assert_eq!(committer.leaf_count(), 0);
-        assert!(ring6.events().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_io_fingerprint_mismatch_rejected_and_valid_reconciled_in_h5() {
-        let now_ns = 3_000_000_000u64;
-        let req = sample_request(now_ns);
-        let healthy_gnmi = GnmiTelemetrySample {
-            window_ms: 50,
-            pre_fec_ber: 2e-6,
-            baseline_ber: 1e-6,
-            sampled_at_ns: now_ns - 20_000_000,
-        };
-
-        // Caso 1: divergência de egress_digest no network tap -> REJECTED_FINGERPRINT_MISMATCH.
-        let mismatched_fp = OpticalIoFingerprint {
-            tap_id: "tap-gru-02".to_string(),
-            egress_digest: Digest32::blake3(b"test-egress", b"tampered-payload"),
-            receipt_digest: req.receipt_digest,
-        };
-        let provider = Arc::new(ControlledPhotonicProvider::new(
-            Ok(Some(healthy_gnmi.clone())),
-            Ok(Some(mismatched_fp)),
-        ));
-        let committer = Arc::new(MmrEvidenceCommitter::new());
-        let ring6 = Arc::new(InMemoryRing6EscalationSink::new());
-        let sink =
-            PhotonicEvidenceFinalitySink::new(provider.clone(), committer.clone(), ring6.clone());
-
-        let err = sink
-            .commit_finality(req.clone())
-            .await
-            .expect_err("divergência de fingerprint óptico deve falhar fechado");
-        assert_eq!(err.code, REJECTED_FINGERPRINT_MISMATCH);
-        assert_eq!(committer.leaf_count(), 0);
-
-        // Caso 2: fingerprint válido -> reconciliado e gravado em EvidenceEnvelope encadeado no MMR V1/H5.
-        let valid_fp = OpticalIoFingerprint {
-            tap_id: "tap-gru-02".to_string(),
-            egress_digest: req.expected_egress_digest,
-            receipt_digest: req.receipt_digest,
-        };
-        provider.set_fingerprint(Ok(Some(valid_fp)));
-
-        let receipt_1 = sink
-            .commit_finality(req.clone())
-            .await
-            .expect("efetivação com telemetria gNMI válida e fingerprint reconciliado deve passar");
-        assert_eq!(receipt_1.envelope.kind, PHOTONIC_FINALITY_EVIDENCE_KIND);
-        assert_eq!(receipt_1.committed_hash, receipt_1.envelope.record_hash);
-        assert_eq!(committer.leaf_count(), 1);
-
-        let (leaf_idx_1, stored_1) = committer
-            .get_envelope(receipt_1.committed_hash)
-            .expect("envelope fotônico deve estar persistido no MMR V1/H5");
-        assert_eq!(leaf_idx_1, 0);
-        assert_eq!(stored_1, receipt_1.envelope);
-
-        // Verifica prova criptográfica de inclusão no MMR V1/H5.
-        let root_1 = committer.root().expect("raiz MMR válida");
-        let proof_1 = committer.prove(leaf_idx_1).expect("prova MMR válida");
-        mmr::verify(
-            receipt_1.committed_hash.as_bytes(),
-            &proof_1,
-            committer.leaf_count(),
-            &root_1,
-        )
-        .expect("prova MMR de inclusão em V1/H5 deve verificar");
-
-        // Segunda efetivação deve encadear o hash da primeira em causal_parents.
-        let mut req_2 = sample_request(now_ns + 10_000_000);
-        req_2.expected_egress_digest = Digest32::blake3(b"test-egress", b"frame-payload-02");
-        req_2.receipt_digest = Digest32::blake3(b"test-receipt", b"exec-receipt-02");
-        provider.set_gnmi(Ok(Some(GnmiTelemetrySample {
-            sampled_at_ns: now_ns + 5_000_000,
-            ..healthy_gnmi
-        })));
-        provider.set_fingerprint(Ok(Some(OpticalIoFingerprint {
-            tap_id: "tap-gru-02".to_string(),
-            egress_digest: req_2.expected_egress_digest,
-            receipt_digest: req_2.receipt_digest,
-        })));
-
-        let receipt_2 = sink
-            .commit_finality(req_2)
-            .await
-            .expect("segunda efetivação válida deve encadear em H5");
-        assert_eq!(committer.leaf_count(), 2);
-        assert!(
-            receipt_2
-                .envelope
-                .causal_parents
-                .contains(&receipt_1.committed_hash),
-            "segundo EvidenceEnvelope deve referenciar o hash do primeiro em causal_parents"
-        );
-        assert!(ring6.events().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_prefec_ber_tripwire_escalates_to_l2_l3_ring6() {
-        let now_ns = 4_000_000_000u64;
-        let req = sample_request(now_ns);
-        let valid_fp = OpticalIoFingerprint {
-            tap_id: "tap-bsb-01".to_string(),
-            egress_digest: req.expected_egress_digest,
-            receipt_digest: req.receipt_digest,
-        };
-
-        // Caso 1: degradação > 1 década/dia (25x baseline) -> REJECTED_LINK_DEGRADATION + Ring 6 L2.
-        let l2_gnmi = GnmiTelemetrySample {
-            window_ms: 80,
-            pre_fec_ber: 2.5e-5,
-            baseline_ber: 1e-6,
-            sampled_at_ns: now_ns - 15_000_000,
-        };
-        let provider = Arc::new(ControlledPhotonicProvider::new(
-            Ok(Some(l2_gnmi)),
-            Ok(Some(valid_fp.clone())),
-        ));
-        let committer = Arc::new(MmrEvidenceCommitter::new());
-        let ring6 = Arc::new(InMemoryRing6EscalationSink::new());
-        let sink =
-            PhotonicEvidenceFinalitySink::new(provider.clone(), committer.clone(), ring6.clone());
-
-        let err_l2 = sink
-            .commit_finality(req.clone())
-            .await
-            .expect_err("degradação pre-FEC BER >1 década/dia deve rejeitar efetivação");
-        assert_eq!(err_l2.code, REJECTED_LINK_DEGRADATION);
-        let esc_l2 = err_l2
-            .escalation
-            .expect("rejeição deve carregar evento Ring 6 L2");
-        assert_eq!(esc_l2.level, Ring6EscalationLevel::L2);
-        assert!(esc_l2.degradation_decades > 1.0 && esc_l2.degradation_decades <= 2.0);
-
-        // Caso 2: degradação severa > 2 décadas/dia (250x baseline) -> REJECTED_LINK_DEGRADATION + Ring 6 L3.
-        let l3_gnmi = GnmiTelemetrySample {
-            window_ms: 80,
-            pre_fec_ber: 2.5e-4,
-            baseline_ber: 1e-6,
-            sampled_at_ns: now_ns - 10_000_000,
-        };
-        provider.set_gnmi(Ok(Some(l3_gnmi)));
-
-        let err_l3 = sink
-            .commit_finality(req)
-            .await
-            .expect_err("degradação severa pre-FEC BER >2 décadas/dia deve rejeitar efetivação");
-        assert_eq!(err_l3.code, REJECTED_LINK_DEGRADATION);
-        let esc_l3 = err_l3
-            .escalation
-            .expect("rejeição deve carregar evento Ring 6 L3");
-        assert_eq!(esc_l3.level, Ring6EscalationLevel::L3);
-        assert!(esc_l3.degradation_decades > 2.0);
-
-        // Verifica que ambos os eventos foram emitidos no sink Ring 6 e ancorados como evidência de escalonamento em H5.
-        let emitted = ring6.events();
-        assert_eq!(emitted.len(), 2);
-        assert_eq!(emitted[0].level, Ring6EscalationLevel::L2);
-        assert_eq!(emitted[1].level, Ring6EscalationLevel::L3);
-        assert_eq!(committer.leaf_count(), 2);
-
-        let last_hash = sink
-            .last_evidence_hash()
-            .expect("envelope de escalonamento Ring 6 deve ser ancorado no MMR V1/H5");
-        let (_, stored) = committer
-            .get_envelope(last_hash)
-            .expect("envelope de escalonamento deve existir no MMR");
-        assert_eq!(stored.kind, PHOTONIC_RING6_ESCALATION_KIND);
-    }
-
-    #[cfg(feature = "sqlite-activation")]
-    #[tokio::test]
-    async fn test_photonic_finality_commits_directly_into_governed_mmr_log() {
-        use arkhe_kernel::governed_execution::{MmrLeafKind, MmrLog};
-        use arkhe_kernel::photonic_evidence::MmrLogEvidenceCommitter;
-
-        let now_ns = 5_000_000_000u64;
-        let req = sample_request(now_ns);
-        let gnmi = GnmiTelemetrySample {
-            window_ms: 40,
-            pre_fec_ber: 1.2e-6,
-            baseline_ber: 1e-6,
-            sampled_at_ns: now_ns - 5_000_000,
-        };
-        let fp = OpticalIoFingerprint {
-            tap_id: "tap-sp-core-01".to_string(),
-            egress_digest: req.expected_egress_digest,
-            receipt_digest: req.receipt_digest,
-        };
-
-        let provider = Arc::new(ControlledPhotonicProvider::new(
-            Ok(Some(gnmi)),
-            Ok(Some(fp)),
-        ));
-        let mmr_log = Arc::new(Mutex::new(MmrLog::new()));
-        let committer = Arc::new(MmrLogEvidenceCommitter::new(mmr_log.clone()));
-        let ring6 = Arc::new(InMemoryRing6EscalationSink::new());
-        let sink = PhotonicEvidenceFinalitySink::new(provider, committer, ring6);
-
-        let receipt = sink
-            .commit_finality(req)
-            .await
-            .expect("efetivação fotônica válida deve ancorar diretamente no MmrLog V1/H5");
-
-        let guard = mmr_log.lock().unwrap();
-        assert_eq!(guard.leaf_count(), 1);
-        assert_eq!(guard.count_kind(MmrLeafKind::PhotonicEvidence), 1);
-        let (leaf_idx, stored) = guard
-            .evidence_envelope(receipt.committed_hash)
-            .expect("envelope fotônico deve existir no MmrLog");
-        assert_eq!(leaf_idx, 0);
-        assert_eq!(stored, &receipt.envelope);
-
-        let root = guard.root().expect("raiz MmrLog válida");
-        let proof = guard.prove(leaf_idx).expect("prova MmrLog válida");
-        mmr::verify(
-            receipt.committed_hash.as_bytes(),
-            &proof,
-            guard.leaf_count(),
-            &root,
-        )
-        .expect("prova de inclusão no MmrLog deve verificar");
-    }
-}
-
 use arkhe_core::photonic::{
     ExecutionHandle, FinalityReceipt, GnmiOpticalEvidence, GnmiTelemetrySample, HandleSemantics,
     IoFingerprintReconciliation, OpticalActType, OpticalCandidateAct, OpticalCandidateDescriptor,
@@ -378,8 +18,8 @@ use arkhe_core::photonic::{
     PhotonicFinalityError, PhotonicFinalityReceipt, PhotonicFinalitySink, PhotonicIetfProfile,
     PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicProfile, PhotonicReceiptH5BundleV1,
     PhotonicRejectionCode, RevocationState, Ring6ChainLink, EXECUTION_HANDLE_SINGLE_USE,
-    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS, PHOTONIC_POLICY_SCHEMA,
-    PHOTONIC_RECEIPT_H5_BUNDLE_SCHEMA,
+    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS, MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
+    PHOTONIC_POLICY_SCHEMA, PHOTONIC_RECEIPT_H5_BUNDLE_SCHEMA,
 };
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
@@ -1036,35 +676,428 @@ async fn test_handle_replay_rejected() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
 
     let act = fixture_act();
-    let telemetry = fixture_telemetry();
 
     let outcome = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect(
-            "primeira execução autorizada deve emitir ExecutionHandle SINGLE_USE e FinalityReceipt",
+            "primeira execução autorizada via authorize_photonic_act_with_evidence deve emitir ExecutionHandle SINGLE_USE e FinalityReceipt",
         );
+    assert_eq!(outcome.handle.semantics, HandleSemantics::SingleUse);
+    assert_eq!(sink.issued_count(), 1);
+    assert_eq!(sink.consumed_count(), 1);
 
-    // 1. Tentativa de replay direto do mesmo ExecutionHandle SINGLE_USE.
-    let replay_handle_err = gate
-        .commit_photonic_handle(&act, &outcome.handle, &envelope)
+    // 1. Tentativa de replay do mesmo ato/nonce pelo único ponto de efetivação com evidência.
+    let replay_act_err = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
-        .expect_err("reuso do mesmo ExecutionHandle SINGLE_USE deve falhar com REJECTED_REPLAY");
+        .expect_err("reuso do mesmo nonce/ato deve falhar com REJECTED_REPLAY");
+    assert_eq!(replay_act_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.issued_count(), 1);
+    assert_eq!(sink.consumed_count(), 1);
+
+    // 2. Tentativa de replay de ExecutionHandle SINGLE_USE mesmo com nonce distinto
+    //    (sink reemitindo handle_id já consumido) deve ser bloqueada antes de commit_execution.
+    struct FixedHandleReplaySink {
+        fixed_handle_id: String,
+        now_ns: u64,
+        commit_attempts: AtomicU64,
+    }
+
+    impl PhotonicFinalitySink for FixedHandleReplaySink {
+        fn issue_execution_handle(
+            &self,
+            act: &OpticalCandidateAct,
+            wavelength_id: &str,
+            switch_port: &str,
+            safety_plane_epoch: u64,
+            route_commitment: Digest32,
+        ) -> Result<ExecutionHandle, PhotonicFinalityError> {
+            Ok(ExecutionHandle {
+                handle_id: self.fixed_handle_id.clone(),
+                act_id: act.act_id.clone(),
+                semantics: HandleSemantics::SingleUse,
+                wavelength_id: wavelength_id.to_string(),
+                switch_port: switch_port.to_string(),
+                route: act.route.clone(),
+                tenant: act.tenant.clone(),
+                policy_epoch: act.policy_epoch,
+                safety_plane_epoch,
+                route_commitment,
+                nonce: act.nonce.clone(),
+            })
+        }
+
+        fn commit_execution(
+            &self,
+            act: &OpticalCandidateAct,
+            handle: &ExecutionHandle,
+        ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+            self.commit_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(FinalityReceipt {
+                act_id: act.act_id.clone(),
+                handle_id: handle.handle_id.clone(),
+                policy_epoch: handle.policy_epoch,
+                safety_plane_epoch: handle.safety_plane_epoch,
+                route_commitment: handle.route_commitment,
+                wavelength_id: handle.wavelength_id.clone(),
+                switch_port: handle.switch_port.clone(),
+                route: handle.route.clone(),
+                tenant: handle.tenant.clone(),
+                issued_at_ns: self.now_ns,
+            })
+        }
+    }
+
+    let colliding_sink = Arc::new(FixedHandleReplaySink {
+        fixed_handle_id: "hdl-single-use-fixed-000001".into(),
+        now_ns: envelope.now_ns,
+        commit_attempts: AtomicU64::new(0),
+    });
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let mut colliding_gate = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::new(NominalPhotonicSafetyPlaneClient::nominal()))
+        .with_photonic_finality_sink(Arc::clone(&colliding_sink) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    colliding_gate
+        .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle de política fotônica válido deve ser acoplado");
+
+    let mut first_act = fixture_act();
+    first_act.nonce = "nonce-handle-replay-1".into();
+    colliding_gate
+        .authorize_photonic_act_with_evidence(&first_act, &envelope)
+        .await
+        .expect("primeira efetivação do handle SINGLE_USE deve suceder");
+    assert_eq!(colliding_sink.commit_attempts.load(Ordering::SeqCst), 1);
+
+    let mut second_act = fixture_act();
+    second_act.nonce = "nonce-handle-replay-2".into();
+    let replay_handle_err = colliding_gate
+        .authorize_photonic_act_with_evidence(&second_act, &envelope)
+        .await
+        .expect_err("reuso de ExecutionHandle SINGLE_USE deve falhar com REJECTED_REPLAY");
     assert_eq!(
         replay_handle_err.code,
         PhotonicRejectionCode::RejectedReplay
     );
+    assert_eq!(
+        colliding_sink.commit_attempts.load(Ordering::SeqCst),
+        1,
+        "handle repetido deve ser rejeitado antes de sink.commit_execution"
+    );
+}
 
-    // 2. Tentativa de replay do mesmo ato/nonce pelo ActionGate.
-    let replay_act_err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
-        .await
-        .expect_err("reuso do mesmo nonce/ato deve falhar com REJECTED_REPLAY");
-    assert_eq!(replay_act_err.code, PhotonicRejectionCode::RejectedReplay);
-    assert_eq!(sink.consumed_count(), 1);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_single_use_handle_and_nonce_allow_exactly_one_commit() {
+    use tokio::sync::Barrier;
+
+    struct YieldingSafetyPlaneClient {
+        inner: NominalPhotonicSafetyPlaneClient,
+        pre_dispatch_calls: AtomicU64,
+    }
+
+    impl YieldingSafetyPlaneClient {
+        fn new() -> Self {
+            Self {
+                inner: NominalPhotonicSafetyPlaneClient::nominal(),
+                pre_dispatch_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CapabilityChecker for YieldingSafetyPlaneClient {
+        async fn check_capability(
+            &self,
+            principal: &str,
+            action: &str,
+            scope: &str,
+            now: u64,
+        ) -> GateDecision {
+            self.inner
+                .check_capability(principal, action, scope, now)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl SafetyPlaneClient for YieldingSafetyPlaneClient {
+        async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+            tokio::task::yield_now().await;
+            self.inner.fetch_status().await
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &PreDispatchActuatorCommand,
+        ) -> Result<PreDispatchClampResult, SafetyClientError> {
+            self.inner.check_pre_dispatch_clamp(cmd).await
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            receipt: &SignedSafetyReceipt,
+        ) -> Result<(), SafetyClientError> {
+            self.inner.verify_signed_receipt(receipt)
+        }
+
+        async fn pre_dispatch(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.inner
+                .pre_dispatch(intent_digest, action, principal)
+                .await
+        }
+
+        async fn record_post_execution(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            tokio::task::yield_now().await;
+            self.inner
+                .record_post_execution(intent_digest, authorization_ref, outcome)
+                .await
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .pre_dispatch_blocking(intent_digest, action, principal)
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .record_post_execution_blocking(intent_digest, authorization_ref, outcome)
+        }
+    }
+
+    struct CollidingHandleSink {
+        fixed_handle_id: String,
+        now_ns: u64,
+        commit_attempts: AtomicU64,
+    }
+
+    impl PhotonicFinalitySink for CollidingHandleSink {
+        fn issue_execution_handle(
+            &self,
+            act: &OpticalCandidateAct,
+            wavelength_id: &str,
+            switch_port: &str,
+            safety_plane_epoch: u64,
+            route_commitment: Digest32,
+        ) -> Result<ExecutionHandle, PhotonicFinalityError> {
+            Ok(ExecutionHandle {
+                handle_id: self.fixed_handle_id.clone(),
+                act_id: act.act_id.clone(),
+                semantics: HandleSemantics::SingleUse,
+                wavelength_id: wavelength_id.to_string(),
+                switch_port: switch_port.to_string(),
+                route: act.route.clone(),
+                tenant: act.tenant.clone(),
+                policy_epoch: act.policy_epoch,
+                safety_plane_epoch,
+                route_commitment,
+                nonce: act.nonce.clone(),
+            })
+        }
+
+        fn commit_execution(
+            &self,
+            act: &OpticalCandidateAct,
+            handle: &ExecutionHandle,
+        ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+            self.commit_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(FinalityReceipt {
+                act_id: act.act_id.clone(),
+                handle_id: handle.handle_id.clone(),
+                policy_epoch: handle.policy_epoch,
+                safety_plane_epoch: handle.safety_plane_epoch,
+                route_commitment: handle.route_commitment,
+                wavelength_id: handle.wavelength_id.clone(),
+                switch_port: handle.switch_port.clone(),
+                route: handle.route.clone(),
+                tenant: handle.tenant.clone(),
+                issued_at_ns: self.now_ns,
+            })
+        }
+    }
+
+    const CONCURRENCY: usize = 8;
+    let envelope = fixture_envelope();
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+
+    // Cenário A: N chamadas concorrentes com o mesmo nonce em authorize_photonic_act_with_evidence
+    // devem permitir exatamente 1 efetivação e 1 pre_dispatch (sem TOCTOU antes de .await).
+    let safety_a = Arc::new(YieldingSafetyPlaneClient::new());
+    let sink_a = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let mut gate_a = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety_a) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink_a) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    gate_a
+        .with_photonic_policy_bundle(&bundle, trust.clone(), 1, FIXTURE_NOW_SECS)
+        .expect("bundle válido deve acoplar em gate_a");
+    let gate_a = Arc::new(gate_a);
+
+    let act_a = fixture_act();
+    let barrier_a = Arc::new(Barrier::new(CONCURRENCY));
+    let mut handles_a = Vec::with_capacity(CONCURRENCY);
+    for _ in 0..CONCURRENCY {
+        let g = Arc::clone(&gate_a);
+        let a = act_a.clone();
+        let e = envelope.clone();
+        let b = Arc::clone(&barrier_a);
+        handles_a.push(tokio::spawn(async move {
+            b.wait().await;
+            g.authorize_photonic_act_with_evidence(&a, &e).await
+        }));
+    }
+    let mut results_a = Vec::with_capacity(CONCURRENCY);
+    for h in handles_a {
+        results_a.push(
+            h.await
+                .expect("task concorrente A não deve entrar em pânico"),
+        );
+    }
+
+    let ok_a = results_a.iter().filter(|r| r.is_ok()).count();
+    let replay_a = results_a
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Err(err) if err.code == PhotonicRejectionCode::RejectedReplay
+            )
+        })
+        .count();
+    assert_eq!(
+        ok_a, 1,
+        "exatamente 1 chamada concorrente com mesmo nonce deve suceder"
+    );
+    assert_eq!(
+        replay_a,
+        CONCURRENCY - 1,
+        "todas as demais chamadas concorrentes devem falhar com REJECTED_REPLAY"
+    );
+    assert_eq!(
+        safety_a.pre_dispatch_calls.load(Ordering::SeqCst),
+        1,
+        "reserva atômica pré-commit deve impedir múltiplas chamadas concorrentes a SafetyPlane::pre_dispatch"
+    );
+    assert_eq!(sink_a.issued_count(), 1);
+    assert_eq!(sink_a.consumed_count(), 1);
+
+    // Cenário B: N chamadas concorrentes com nonces distintos, porém sink retornando o mesmo
+    // handle_id SINGLE_USE, devem permitir exatamente 1 commit_execution.
+    let safety_b = Arc::new(YieldingSafetyPlaneClient::new());
+    let sink_b = Arc::new(CollidingHandleSink {
+        fixed_handle_id: "hdl-single-use-concurrent-0001".into(),
+        now_ns: envelope.now_ns,
+        commit_attempts: AtomicU64::new(0),
+    });
+    let mut gate_b = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety_b) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink_b) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    gate_b
+        .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle válido deve acoplar em gate_b");
+    let gate_b = Arc::new(gate_b);
+
+    let barrier_b = Arc::new(Barrier::new(CONCURRENCY));
+    let mut handles_b = Vec::with_capacity(CONCURRENCY);
+    for idx in 0..CONCURRENCY {
+        let g = Arc::clone(&gate_b);
+        let mut a = fixture_act();
+        a.nonce = format!("nonce-concurrent-handle-{idx:02}");
+        let e = envelope.clone();
+        let b = Arc::clone(&barrier_b);
+        handles_b.push(tokio::spawn(async move {
+            b.wait().await;
+            g.authorize_photonic_act_with_evidence(&a, &e).await
+        }));
+    }
+    let mut results_b = Vec::with_capacity(CONCURRENCY);
+    for h in handles_b {
+        results_b.push(
+            h.await
+                .expect("task concorrente B não deve entrar em pânico"),
+        );
+    }
+
+    let ok_b = results_b.iter().filter(|r| r.is_ok()).count();
+    let replay_b = results_b
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Err(err) if err.code == PhotonicRejectionCode::RejectedReplay
+            )
+        })
+        .count();
+    assert_eq!(
+        ok_b, 1,
+        "exatamente 1 chamada concorrente com mesmo handle_id SINGLE_USE deve suceder"
+    );
+    assert_eq!(
+        replay_b,
+        CONCURRENCY - 1,
+        "todas as demais chamadas concorrentes com handle_id repetido devem falhar com REJECTED_REPLAY"
+    );
+    assert_eq!(
+        sink_b.commit_attempts.load(Ordering::SeqCst),
+        1,
+        "reserva atômica pré-commit deve impedir múltiplas invocações a sink.commit_execution"
+    );
 }
 
 #[tokio::test]
@@ -2821,7 +2854,8 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         "esperado código UNTRUSTED_SIGNER_PUBKEY: {v_wrong_pin}"
     );
 
-    // Passo 7a-quinquies: Expiração descriptor.freshness_ns > gnmi_evidence.observed_at_now_ns deve falhar fechado
+    // Passo 7a-quinquies: Expiração descriptor.freshness_ns > gnmi_evidence.observed_at_now_ns
+    // e idade acima de MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS devem falhar fechado com FRESHNESS_EXPIRED
     let mut tampered_freshness = bundle.clone();
     tampered_freshness.descriptor.freshness_ns =
         tampered_freshness.gnmi_evidence.observed_at_now_ns + 1;
@@ -2831,7 +2865,19 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         v_fresh["rejection_codes"]
             .as_array()
             .is_some_and(|codes| codes.iter().any(|c| c == "FRESHNESS_EXPIRED")),
-        "esperado código FRESHNESS_EXPIRED: {v_fresh}"
+        "esperado código FRESHNESS_EXPIRED para timestamp futuro: {v_fresh}"
+    );
+
+    let mut aged_freshness = bundle.clone();
+    aged_freshness.descriptor.freshness_ns =
+        aged_freshness.gnmi_evidence.observed_at_now_ns - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1;
+    let (ok_aged, v_aged) = run_verifier(&serde_json::to_string(&aged_freshness).unwrap());
+    assert!(!ok_aged && v_aged["status"] == "FAIL_CLOSED");
+    assert!(
+        v_aged["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "FRESHNESS_EXPIRED")),
+        "esperado código FRESHNESS_EXPIRED para descriptor.freshness_ns antigo: {v_aged}"
     );
 
     // Passo 7a-sexies: Descritor com idade acima do teto máximo (freshness_ns = 1) deve falhar fechado
@@ -3085,89 +3131,14 @@ impl SafetyPlaneClient for ControlledDelaySafetyPlaneClient {
 }
 
 #[tokio::test]
-async fn test_commit_photonic_handle_enforces_signed_policy_bundle_and_pre_dispatch() {
+async fn test_authorize_photonic_act_rolls_back_reservation_on_pre_dispatch_veto() {
     let envelope = fixture_envelope();
+    let telemetry = fixture_telemetry();
     let sink = Arc::new(AssertivePhotonicFinalitySink::new(
         envelope.current_policy_epoch,
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-
-    // 1. Gate sem SignedPolicyBundle acoplado deve rejeitar commit_photonic_handle fail-closed.
-    let gate_without_bundle = ContainmentGate::new(StaticAllowPolicy)
-        .with_safety_plane_client(Arc::new(NominalPhotonicSafetyPlaneClient::nominal()))
-        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
-    let act_no_bundle = fixture_act();
-    let rc_no_bundle =
-        act_no_bundle.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
-    let handle_no_bundle = sink
-        .issue_execution_handle(
-            &act_no_bundle,
-            &envelope.wavelength_id,
-            &envelope.switch_port,
-            envelope.safety_plane_epoch,
-            rc_no_bundle,
-        )
-        .expect("sink emite handle válido para teste");
-    let err_no_bundle = gate_without_bundle
-        .commit_photonic_handle(&act_no_bundle, &handle_no_bundle, &envelope)
-        .await
-        .expect_err("commit_photonic_handle sem SignedPolicyBundle deve falhar fechado");
-    assert_eq!(
-        err_no_bundle.code,
-        PhotonicRejectionCode::RejectedInvalidReceipt
-    );
-    assert_eq!(sink.commit_count(), 0);
-
-    // 2. data_class fora da allowlist da política assinada deve ser rejeitado em commit_photonic_handle.
-    let gate_policy = build_gate(Arc::clone(&sink));
-    let mut bad_class_act = fixture_act();
-    bad_class_act.nonce = "nonce-commit-bad-class".into();
-    bad_class_act.data_class = "top-secret-exfil".into();
-    let rc_bad_class =
-        bad_class_act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
-    let handle_bad_class = sink
-        .issue_execution_handle(
-            &bad_class_act,
-            &envelope.wavelength_id,
-            &envelope.switch_port,
-            envelope.safety_plane_epoch,
-            rc_bad_class,
-        )
-        .expect("sink emite handle para teste de data_class");
-    let err_bad_class = gate_policy
-        .commit_photonic_handle(&bad_class_act, &handle_bad_class, &envelope)
-        .await
-        .expect_err("commit_photonic_handle com data_class fora da allowlist deve falhar fechado");
-    assert_eq!(
-        err_bad_class.code,
-        PhotonicRejectionCode::RejectedDataClassNotAllowed
-    );
-    assert_eq!(sink.commit_count(), 0);
-
-    // 3. Dispositivo revogado no SignedPolicyBundle deve ser rejeitado em commit_photonic_handle.
-    let mut revoked_act = fixture_act();
-    revoked_act.nonce = "nonce-commit-revoked-dev".into();
-    revoked_act.package_id = "pkg-revoked-01".into();
-    let rc_revoked = revoked_act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
-    let handle_revoked = sink
-        .issue_execution_handle(
-            &revoked_act,
-            &envelope.wavelength_id,
-            &envelope.switch_port,
-            envelope.safety_plane_epoch,
-            rc_revoked,
-        )
-        .expect("sink emite handle para teste de dispositivo revogado");
-    let err_revoked = gate_policy
-        .commit_photonic_handle(&revoked_act, &handle_revoked, &envelope)
-        .await
-        .expect_err("commit_photonic_handle para dispositivo revogado deve falhar fechado");
-    assert_eq!(err_revoked.code, PhotonicRejectionCode::RejectedStalePolicy);
-    assert_eq!(sink.commit_count(), 0);
-
-    // 4. SafetyPlane::pre_dispatch obrigatório: veto falha fechado e faz rollback pré-atuação;
-    //    após recuperação, a mesma reserva pode concluir exatamente 1 vez com pre_dispatch invocado.
     let safety = Arc::new(ControlledDelaySafetyPlaneClient::new(true, false));
     let signer = fixture_policy_signer();
     let trust = fixture_policy_trust_store(&signer);
@@ -3179,30 +3150,19 @@ async fn test_commit_photonic_handle_enforces_signed_policy_bundle_and_pre_dispa
         FIXTURE_NOW_SECS - 10,
         FIXTURE_NOW_SECS + 3600,
     );
-    let mut gate_safety = ContainmentGate::new(StaticAllowPolicy)
+    let mut gate = ContainmentGate::new(StaticAllowPolicy)
         .with_safety_plane_client(Arc::clone(&safety) as Arc<dyn SafetyPlaneClient>)
         .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
-    gate_safety
-        .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+    gate.with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
         .expect("bundle de política válido");
 
-    let mut act_ok = fixture_act();
-    act_ok.nonce = "nonce-commit-pre-dispatch-01".into();
-    let rc_ok = act_ok.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
-    let handle_ok = sink
-        .issue_execution_handle(
-            &act_ok,
-            &envelope.wavelength_id,
-            &envelope.switch_port,
-            envelope.safety_plane_epoch,
-            rc_ok,
-        )
-        .expect("sink emite handle válido");
+    let mut act = fixture_act();
+    act.nonce = "nonce-pre-dispatch-rollback-01".into();
 
-    let err_veto = gate_safety
-        .commit_photonic_handle(&act_ok, &handle_ok, &envelope)
+    let err_veto = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
         .await
-        .expect_err("veto de SafetyPlane::pre_dispatch deve bloquear commit_photonic_handle");
+        .expect_err("veto de SafetyPlane::pre_dispatch deve bloquear authorize_photonic_act");
     assert_eq!(err_veto.code, PhotonicRejectionCode::RejectedInvalidReceipt);
     assert_eq!(safety.pre_dispatch_calls(), 1);
     assert_eq!(
@@ -3211,494 +3171,22 @@ async fn test_commit_photonic_handle_enforces_signed_policy_bundle_and_pre_dispa
         "sink.commit_execution não pode ser chamado quando SafetyPlane::pre_dispatch veta"
     );
 
-    // Recupera SafetyPlane: como a falha ocorreu ANTES de sink.commit_execution, o rollback
-    // da reserva pré-commit permite a execução nominal subsequente.
+    // Recupera SafetyPlane: como a falha ocorreu ANTES de sink.commit_execution, o rollback RAII
+    // da reserva pré-commit permite a execução nominal subsequente exatamente 1 vez.
     safety.set_fail_pre_dispatch(false);
-    let receipt = gate_safety
-        .commit_photonic_handle(&act_ok, &handle_ok, &envelope)
+    let outcome = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
         .await
-        .expect("commit_photonic_handle nominal após recuperação de pre_dispatch deve passar");
-    assert_eq!(receipt.handle_id, handle_ok.handle_id);
+        .expect("authorize_photonic_act nominal após recuperação de pre_dispatch deve passar");
     assert_eq!(safety.pre_dispatch_calls(), 2);
     assert_eq!(sink.commit_count(), 1);
-}
+    assert_eq!(outcome.receipt.handle_id, outcome.handle.handle_id);
 
-#[tokio::test]
-async fn test_concurrent_single_use_handle_and_nonce_allow_exactly_one_commit() {
-    let envelope = fixture_envelope();
-    let telemetry = fixture_telemetry();
-
-    // Parte A: duas chamadas concorrentes em authorize_photonic_act com o mesmo nonce.
-    let sink_auth = Arc::new(AssertivePhotonicFinalitySink::new(
-        envelope.current_policy_epoch,
-        envelope.safety_plane_epoch,
-        envelope.now_ns,
-    ));
-    let safety_auth = Arc::new(ControlledDelaySafetyPlaneClient::new(false, true));
-    let signer = fixture_policy_signer();
-    let trust_auth = fixture_policy_trust_store(&signer);
-    let bundle_auth = build_signed_photonic_policy_bundle(
-        &signer,
-        &fixture_policy_rules(),
-        2,
-        1,
-        FIXTURE_NOW_SECS - 10,
-        FIXTURE_NOW_SECS + 3600,
-    );
-    let mut gate_auth = ContainmentGate::new(StaticAllowPolicy)
-        .with_safety_plane_client(Arc::clone(&safety_auth) as Arc<dyn SafetyPlaneClient>)
-        .with_photonic_finality_sink(Arc::clone(&sink_auth) as Arc<dyn PhotonicFinalitySink>);
-    gate_auth
-        .with_photonic_policy_bundle(&bundle_auth, trust_auth, 1, FIXTURE_NOW_SECS)
-        .expect("bundle válido");
-
-    let mut act_race_nonce = fixture_act();
-    act_race_nonce.nonce = "nonce-concurrent-race-001".into();
-
-    let (r1, r2) = tokio::join!(
-        gate_auth.authorize_photonic_act(&act_race_nonce, &envelope, Some(&telemetry)),
-        gate_auth.authorize_photonic_act(&act_race_nonce, &envelope, Some(&telemetry)),
-    );
-    let auth_results = [r1, r2];
-    let ok_count = auth_results.iter().filter(|r| r.is_ok()).count();
-    let replay_count = auth_results
-        .iter()
-        .filter(|r| matches!(r, Err(err) if err.code == PhotonicRejectionCode::RejectedReplay))
-        .count();
-    assert_eq!(
-        ok_count, 1,
-        "exatamente 1 chamada concorrente com mesmo nonce deve ter sucesso"
-    );
-    assert_eq!(
-        replay_count, 1,
-        "segunda chamada concorrente com mesmo nonce deve retornar REJECTED_REPLAY"
-    );
-    assert_eq!(
-        sink_auth.commit_count(),
-        1,
-        "sink.commit_execution deve ser invocado exatamente 1 vez (anti-TOCTOU)"
-    );
-
-    // Parte B: duas chamadas concorrentes em commit_photonic_handle com o mesmo handle e nonce.
-    let sink_commit = Arc::new(AssertivePhotonicFinalitySink::new(
-        envelope.current_policy_epoch,
-        envelope.safety_plane_epoch,
-        envelope.now_ns,
-    ));
-    let safety_commit = Arc::new(ControlledDelaySafetyPlaneClient::new(false, true));
-    let trust_commit = fixture_policy_trust_store(&signer);
-    let mut gate_commit = ContainmentGate::new(StaticAllowPolicy)
-        .with_safety_plane_client(Arc::clone(&safety_commit) as Arc<dyn SafetyPlaneClient>)
-        .with_photonic_finality_sink(Arc::clone(&sink_commit) as Arc<dyn PhotonicFinalitySink>);
-    gate_commit
-        .with_photonic_policy_bundle(&bundle_auth, trust_commit, 1, FIXTURE_NOW_SECS)
-        .expect("bundle válido");
-
-    let mut act_race_handle = fixture_act();
-    act_race_handle.nonce = "nonce-concurrent-handle-race-002".into();
-    let rc_race = act_race_handle.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
-    let shared_handle = sink_commit
-        .issue_execution_handle(
-            &act_race_handle,
-            &envelope.wavelength_id,
-            &envelope.switch_port,
-            envelope.safety_plane_epoch,
-            rc_race,
-        )
-        .expect("sink emite ExecutionHandle SINGLE_USE para corrida concorrente");
-
-    let (c1, c2) = tokio::join!(
-        gate_commit.commit_photonic_handle(&act_race_handle, &shared_handle, &envelope),
-        gate_commit.commit_photonic_handle(&act_race_handle, &shared_handle, &envelope),
-    );
-    let commit_results = [c1, c2];
-    let commit_ok_count = commit_results.iter().filter(|r| r.is_ok()).count();
-    let commit_replay_count = commit_results
-        .iter()
-        .filter(|r| matches!(r, Err(err) if err.code == PhotonicRejectionCode::RejectedReplay))
-        .count();
-    assert_eq!(
-        commit_ok_count, 1,
-        "exatamente 1 chamada concorrente em commit_photonic_handle deve ter sucesso"
-    );
-    assert_eq!(
-        commit_replay_count, 1,
-        "segunda chamada concorrente em commit_photonic_handle deve retornar REJECTED_REPLAY"
-    );
-    assert_eq!(
-        sink_commit.commit_count(),
-        1,
-        "sink.commit_execution deve ser invocado exatamente 1 vez em commit_photonic_handle (anti-TOCTOU)"
-    );
-}
-
-// ============================================================================
-// Coletor assíncrono gNMI (100 ms), buffer lock-free e ancoragem MmrLog H5
-// ============================================================================
-mod collector_finality_tests {
-    use arkhe_core::photonic::{
-        PhotonicEscalationLevel, PhotonicEvidenceError, PhotonicSnapshotProvider,
-        PhotonicTelemetrySnapshot, PhotonicVerificationPolicy, UnavailablePhotonicProvider,
-        DEFAULT_GNMI_POLL_INTERVAL_MS, DEFAULT_PREFEC_BER_L2_THRESHOLD_E12,
-        DEFAULT_PREFEC_BER_L3_RING6_THRESHOLD_E12, PHOTONIC_EVIDENCE_ENVELOPE_KIND,
-        PHOTONIC_TRIPWIRE_ENVELOPE_KIND,
-    };
-    use arkhe_core::Digest32;
-    use arkhe_kernel::photonic_evidence::{
-        self, PhotonicFinalityRejection, PhotonicFinalityRequest, PhotonicMmrLeafKind,
-        PhotonicMmrLog,
-    };
-    use arkhe_kernel::photonic_telemetry_collector::{
-        LockFreePhotonicSnapshotBuffer, PhotonicSnapshotReader, PhotonicTelemetryCollector,
-        PhotonicTelemetryCollectorConfig, PhotonicTelemetrySource,
-    };
-    use async_trait::async_trait;
-    use std::sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
-    };
-    use std::time::Duration;
-
-    fn build_snapshot(
-        sequence: u64,
-        observed_at_ms: u64,
-        pre_fec_ber_e12: u64,
-        io_fingerprint: Digest32,
-    ) -> PhotonicTelemetrySnapshot {
-        PhotonicTelemetrySnapshot {
-            sequence,
-            port_id_hash: PhotonicTelemetrySnapshot::hash_port_id("cpo-0/eth0"),
-            observed_at_ms,
-            poll_interval_ms: DEFAULT_GNMI_POLL_INTERVAL_MS,
-            tx_power_dbm_milli: -1_150,
-            rx_power_dbm_milli: -2_300,
-            temperature_mc: 41_200,
-            pre_fec_ber_e12,
-            io_fingerprint,
-        }
-    }
-
-    fn build_request(
-        subject_tag: &[u8],
-        expected_io_fingerprint: Digest32,
-        now_ms: u64,
-    ) -> PhotonicFinalityRequest {
-        PhotonicFinalityRequest {
-            subject: Digest32::blake3(b"TEST:PHOTONIC:SUBJECT:v1\0", subject_tag),
-            expected_io_fingerprint,
-            policy_digest: Some(Digest32::blake3(b"TEST:PHOTONIC:POLICY:v1\0", b"policy-v1")),
-            causal_parents: vec![],
-            now_ms,
-        }
-    }
-
-    /// Guardrail 1.1: telemetria gNMI ausente, provedor indisponível ou snapshot obsoleto
-    /// devem ser rejeitados fail-closed sem gravar nenhuma folha `PhotonicEvidence` no `MmrLog`.
-    #[test]
-    fn test_missing_or_stale_gnmi_telemetry_rejected() {
-        let mut mmr = PhotonicMmrLog::new();
-        let expected_io = Digest32::blake3(b"TEST:TAP:IO:v1\0", b"frame-nominal-1");
-
-        // 1) Provedor padrão indisponível -> falha fechado sem gravar no MMR.
-        let unavailable_sink = photonic_evidence::PhotonicFinalitySink::with_default_policy(
-            Arc::new(UnavailablePhotonicProvider),
-        );
-        let req_missing = build_request(b"tx-missing-provider", expected_io, 10_000);
-        let err = unavailable_sink
-            .verify_and_record(&req_missing, &mut mmr)
-            .expect_err("provedor indisponível deve ser rejeitado fail-closed");
-        assert!(matches!(
-            err,
-            PhotonicFinalityRejection::Evidence(PhotonicEvidenceError::CollectorUnavailable(_))
-        ));
-        assert_eq!(mmr.leaf_count(), 0);
-
-        // 2) Buffer lock-free vazio (nenhum snapshot gNMI publicado ainda) -> MissingTelemetry.
-        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
-        let sink = photonic_evidence::PhotonicFinalitySink::with_default_policy(Arc::new(
-            PhotonicSnapshotReader::new(Arc::clone(&buffer)),
-        ));
-        let err_empty = sink
-            .verify_and_record(&req_missing, &mut mmr)
-            .expect_err("buffer lock-free vazio deve falhar fechado com MissingTelemetry");
-        assert_eq!(
-            err_empty,
-            PhotonicFinalityRejection::Evidence(PhotonicEvidenceError::MissingTelemetry)
-        );
-        assert_eq!(mmr.leaf_count(), 0);
-
-        // 3) Snapshot publicado porém obsoleto (> max_staleness_ms = 250 ms) -> StaleTelemetry.
-        let stale_snapshot = build_snapshot(1, 10_000, 1_000_000, expected_io);
-        buffer.publish(stale_snapshot);
-        let req_stale = build_request(b"tx-stale", expected_io, 10_251);
-        let err_stale = sink
-            .verify_and_record(&req_stale, &mut mmr)
-            .expect_err("snapshot gNMI obsoleto deve ser rejeitado fail-closed");
-        assert!(matches!(
-            err_stale,
-            PhotonicFinalityRejection::Evidence(PhotonicEvidenceError::StaleTelemetry {
-                observed_at_ms: 10_000,
-                now_ms: 10_251,
-                age_ms: 251,
-                max_staleness_ms: 250,
-            })
-        ));
-        assert_eq!(mmr.count_kind(PhotonicMmrLeafKind::PhotonicEvidence), 0);
-        assert_eq!(mmr.leaf_count(), 0);
-        assert_eq!(
-            sink.metrics()
-                .gnmi_telemetry_rejected
-                .load(Ordering::Relaxed),
-            2
-        );
-    }
-
-    /// Guardrail 1.2: divergência de fingerprint de I/O via network tap é rejeitada fail-closed
-    /// sem contaminar o `MmrLog`, enquanto um snapshot válido é reconciliado e ancorado em H5 (`MmrLog`).
-    #[test]
-    fn test_io_fingerprint_mismatch_rejected_and_valid_reconciled_in_h5() {
-        let mut mmr = PhotonicMmrLog::new();
-        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
-        let sink = photonic_evidence::PhotonicFinalitySink::with_default_policy(Arc::new(
-            PhotonicSnapshotReader::new(Arc::clone(&buffer)),
-        ));
-
-        let observed_io = Digest32::blake3(b"TEST:TAP:IO:v1\0", b"tap-stream-observed");
-        let mismatched_expected_io = Digest32::blake3(b"TEST:TAP:IO:v1\0", b"tap-stream-tampered");
-
-        let snap = build_snapshot(7, 20_000, 5_000_000, observed_io);
-        buffer.publish(snap);
-
-        // Divergência de fingerprint -> rejeitada fail-closed, nenhuma folha inserida no H5.
-        let bad_req = build_request(b"tx-io-mismatch", mismatched_expected_io, 20_050);
-        let err = sink
-            .verify_and_record(&bad_req, &mut mmr)
-            .expect_err("fingerprint divergente deve ser rejeitado fail-closed");
-        assert_eq!(
-            err,
-            PhotonicFinalityRejection::Evidence(PhotonicEvidenceError::IoFingerprintMismatch {
-                expected: mismatched_expected_io,
-                observed: observed_io,
-            })
-        );
-        assert_eq!(mmr.count_kind(PhotonicMmrLeafKind::PhotonicEvidence), 0);
-        assert_eq!(
-            sink.metrics()
-                .io_fingerprint_mismatches
-                .load(Ordering::Relaxed),
-            1
-        );
-
-        // Fingerprint reconciliado -> gravado no MmrLog (H5) com EvidenceEnvelope e prova MMR válida.
-        let valid_req = build_request(b"tx-io-valid", observed_io, 20_080);
-        let reconciled = sink
-            .verify_and_record(&valid_req, &mut mmr)
-            .expect("fingerprint reconciliado deve ser aceito e gravado em H5");
-
-        assert_eq!(reconciled.envelope.kind, PHOTONIC_EVIDENCE_ENVELOPE_KIND);
-        assert_eq!(reconciled.envelope.subject, valid_req.subject);
-        assert_eq!(reconciled.snapshot, snap);
-        assert_eq!(reconciled.mmr_leaf_index, 0);
-        assert_eq!(mmr.count_kind(PhotonicMmrLeafKind::PhotonicEvidence), 1);
-        assert_eq!(
-            mmr.leaf_index_for_record(&reconciled.envelope.record_hash.0),
-            Some(0)
-        );
-        let proof = mmr
-            .prove(reconciled.mmr_leaf_index)
-            .expect("prova MMR de inclusão em H5 deve existir");
-        assert_eq!(proof.leaf_index, 0);
-
-        // Reenvio idempotente do mesmo envelope retorna o mesmo índice de folha sem duplicar no MMR.
-        let reconciled_again = sink
-            .verify_and_record(&valid_req, &mut mmr)
-            .expect("reconciliação idempotente deve reutilizar índice de folha existente");
-        assert_eq!(reconciled_again.mmr_leaf_index, reconciled.mmr_leaf_index);
-        assert_eq!(mmr.count_kind(PhotonicMmrLeafKind::PhotonicEvidence), 1);
-        assert!(sink.metrics().gnmi_telemetry_coverage_ratio() > 0.0);
-        assert!(sink.metrics().io_fingerprint_reconciled_ratio() > 0.0);
-    }
-
-    /// Guardrail 1.3: tripwire `pre-FEC BER` (`PHOT-I12`) bloqueia a finalização nominal e escala
-    /// deterministicamente para `L2` (degradação) e `L2`/`L3`/`Ring6` (quarentena crítica),
-    /// registrando o evento de escalonamento no `MmrLog` (V1/H5).
-    #[test]
-    fn test_prefec_ber_tripwire_escalates_to_l2_l3_ring6() {
-        let mut mmr = PhotonicMmrLog::new();
-        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
-        let policy = PhotonicVerificationPolicy::default();
-        let sink = photonic_evidence::PhotonicFinalitySink::new(
-            Arc::new(PhotonicSnapshotReader::new(Arc::clone(&buffer))),
-            policy,
-        )
-        .expect("política padrão deve ser válida");
-
-        let io_fp = Digest32::blake3(b"TEST:TAP:IO:v1\0", b"tap-stream-ber");
-
-        // 1) Degradação acima do limiar L2 (1e-4) -> escala para L2 e grava folha de tripwire no MMR.
-        let l2_snap = build_snapshot(10, 30_000, DEFAULT_PREFEC_BER_L2_THRESHOLD_E12 + 5, io_fp);
-        buffer.publish(l2_snap);
-        let req_l2 = build_request(b"tx-ber-l2", io_fp, 30_020);
-        let rej_l2 = sink
-            .verify_and_record(&req_l2, &mut mmr)
-            .expect_err("pre-FEC BER >= limiar L2 deve bloquear finalização e escalar para L2");
-        match rej_l2 {
-            PhotonicFinalityRejection::TripwireEscalated(rec) => {
-                assert_eq!(rec.level, PhotonicEscalationLevel::L2Degraded);
-                assert_eq!(rec.escalation_targets, &["L2"]);
-                assert_eq!(rec.envelope.kind, PHOTONIC_TRIPWIRE_ENVELOPE_KIND);
-                assert_eq!(rec.mmr_leaf_index, 0);
-            }
-            other => panic!("esperado TripwireEscalated(L2Degraded), obtido: {other:?}"),
-        }
-
-        // 2) Violação crítica acima do limiar L3/Ring6 (1e-3) -> escala para L2, L3 e Ring6.
-        let l3_snap = build_snapshot(
-            11,
-            30_100,
-            DEFAULT_PREFEC_BER_L3_RING6_THRESHOLD_E12 + 42,
-            io_fp,
-        );
-        buffer.publish(l3_snap);
-        let req_l3 = build_request(b"tx-ber-l3-ring6", io_fp, 30_120);
-        let rej_l3 = sink
-            .verify_and_record(&req_l3, &mut mmr)
-            .expect_err("pre-FEC BER >= limiar crítico deve escalar para L2/L3/Ring6");
-        match rej_l3 {
-            PhotonicFinalityRejection::TripwireEscalated(rec) => {
-                assert_eq!(rec.level, PhotonicEscalationLevel::L3Ring6Quarantine);
-                assert_eq!(rec.escalation_targets, &["L2", "L3", "Ring6"]);
-                assert_eq!(rec.envelope.kind, PHOTONIC_TRIPWIRE_ENVELOPE_KIND);
-                assert_eq!(rec.mmr_leaf_index, 1);
-                let proof = mmr
-                    .prove(rec.mmr_leaf_index)
-                    .expect("escalonamento Ring6 deve ter prova de inclusão no MmrLog");
-                assert_eq!(proof.leaf_index, 1);
-            }
-            other => panic!("esperado TripwireEscalated(L3Ring6Quarantine), obtido: {other:?}"),
-        }
-
-        assert_eq!(mmr.count_kind(PhotonicMmrLeafKind::PhotonicEvidence), 0);
-        assert_eq!(
-            mmr.count_kind(PhotonicMmrLeafKind::PhotonicTripwireEscalation),
-            2
-        );
-        assert_eq!(
-            sink.metrics()
-                .prefec_ber_escalations
-                .load(Ordering::Relaxed),
-            2
-        );
-    }
-
-    struct MockGnmiSource {
-        seq: AtomicU64,
-        fail_next: AtomicBool,
-        io_fingerprint: Digest32,
-    }
-
-    #[async_trait]
-    impl PhotonicTelemetrySource for MockGnmiSource {
-        async fn sample(&self) -> Result<PhotonicTelemetrySnapshot, String> {
-            if self.fail_next.load(Ordering::Acquire) {
-                return Err("timeout na subscrição gNMI".into());
-            }
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            Ok(build_snapshot(
-                seq,
-                50_000 + seq * 100,
-                2_000_000,
-                self.io_fingerprint,
-            ))
-        }
-    }
-
-    /// Verifica o coletor assíncrono desacoplado publicando snapshots no buffer lock-free
-    /// e a transição fail-closed quando a fonte gNMI falha.
-    #[tokio::test]
-    async fn test_async_gnmi_collector_publishes_lock_free_and_fails_closed_on_source_error() {
-        let io_fp = Digest32::blake3(b"TEST:TAP:IO:v1\0", b"tap-async-stream");
-        let source = Arc::new(MockGnmiSource {
-            seq: AtomicU64::new(0),
-            fail_next: AtomicBool::new(false),
-            io_fingerprint: io_fp,
-        });
-
-        let collector = PhotonicTelemetryCollector::start(
-            source.clone(),
-            PhotonicTelemetryCollectorConfig {
-                poll_interval: Duration::from_millis(10),
-                fail_closed_on_source_error: true,
-            },
-        );
-        let reader = collector.reader();
-        let sink =
-            photonic_evidence::PhotonicFinalitySink::with_default_policy(Arc::new(reader.clone()));
-        let mut mmr = PhotonicMmrLog::new();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while collector
-                .telemetry()
-                .published_snapshots
-                .load(Ordering::Relaxed)
-                < 2
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
+    // Após atuação concluída, o mesmo nonce permanece irreversivelmente consumido (SINGLE_USE).
+    let replay_err = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
         .await
-        .expect("coletor assíncrono deve publicar snapshots no buffer lock-free");
-
-        let latest = PhotonicSnapshotProvider::latest_snapshot(&reader)
-            .expect("leitura lock-free deve ter sucesso")
-            .expect("snapshot deve estar presente");
-        let req = build_request(b"tx-async-valid", io_fp, latest.observed_at_ms + 20);
-        let reconciled = sink
-            .verify_and_record(&req, &mut mmr)
-            .expect("snapshot do coletor assíncrono deve reconciliar em H5");
-        assert_eq!(reconciled.mmr_leaf_index, 0);
-        assert_eq!(mmr.count_kind(PhotonicMmrLeafKind::PhotonicEvidence), 1);
-
-        source.fail_next.store(true, Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while collector.telemetry().source_errors.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("coletor deve registrar erro da fonte gNMI");
-
-        let req_after_err = build_request(b"tx-after-err", io_fp, latest.observed_at_ms + 40);
-        let err = sink
-            .verify_and_record(&req_after_err, &mut mmr)
-            .expect_err("falha na fonte gNMI deve colocar o sink em modo fail-closed");
-        assert!(matches!(
-            err,
-            PhotonicFinalityRejection::Evidence(PhotonicEvidenceError::CollectorUnavailable(_))
-        ));
-
-        collector.shutdown().await;
-    }
-
-    /// Quando `sqlite-activation` está habilitada, valida a ancoragem direta no `governed_execution::MmrLog`.
-    #[cfg(feature = "sqlite-activation")]
-    #[test]
-    fn test_photonic_finality_records_directly_into_governed_mmr_log() {
-        use arkhe_kernel::governed_execution::{MmrLeafKind, MmrLog};
-
-        let mut mmr = MmrLog::new();
-        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
-        let sink = photonic_evidence::PhotonicFinalitySink::with_default_policy(Arc::new(
-            PhotonicSnapshotReader::new(Arc::clone(&buffer)),
-        ));
-        let io_fp = Digest32::blake3(b"TEST:TAP:IO:v1\0", b"tap-governed-h5");
-        buffer.publish(build_snapshot(42, 90_000, 1_500_000, io_fp));
-
-        let req = build_request(b"tx-governed-mmr", io_fp, 90_010);
-        let reconciled = sink.verify_and_record(&req, &mut mmr).expect(
-            "evidência fotônica deve ser gravada diretamente no governed_execution::MmrLog",
-        );
-        assert_eq!(reconciled.mmr_leaf_index, 0);
-        assert_eq!(mmr.count_kind(MmrLeafKind::PhotonicEvidence), 1);
-    }
+        .expect_err("replay após efetivação concluída deve retornar REJECTED_REPLAY");
+    assert_eq!(replay_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.commit_count(), 1);
 }

@@ -2102,6 +2102,25 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertEqual(verdict_stale["status"], "FAIL_CLOSED", verdict_stale)
         self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict_stale["rejection_codes"])
 
+        # 3. Timestamp antigo exatamente 1 ns acima do teto (> MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) -> FAIL_CLOSED.
+        aged_bundle = _build_valid_self_test_bundle(
+            freshness_ns=10_000_000_000 - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1
+        )
+        verdict_aged = verify_photonic_bundle(
+            aged_bundle, trusted_public_key_hex=aged_bundle["public_key_hex"]
+        )
+        self.assertEqual(verdict_aged["status"], "FAIL_CLOSED", verdict_aged)
+        self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict_aged["rejection_codes"])
+
+        # 4. Fronteira exata (== MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) deve passar.
+        boundary_bundle = _build_valid_self_test_bundle(
+            freshness_ns=10_000_000_000 - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS
+        )
+        verdict_boundary = verify_photonic_bundle(
+            boundary_bundle, trusted_public_key_hex=boundary_bundle["public_key_hex"]
+        )
+        self.assertEqual(verdict_boundary["status"], "PASS", verdict_boundary)
+
     def test_rejects_tampering_across_all_critical_fields(self) -> None:
         # Adulteração de wavelength_nm
         b_wl = _build_valid_self_test_bundle()
