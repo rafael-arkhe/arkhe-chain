@@ -1,10 +1,19 @@
+import json
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evidence"))
-from failover import STEPS, drill
+import pytest
+
+_MULTICLOUD_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_MULTICLOUD_DIR / "evidence"))
+sys.path.insert(0, str(_MULTICLOUD_DIR / "scripts"))
+from failover import STEPS, drill, load_failover_config  # noqa: E402
+from strict_io import (  # noqa: E402
+    StrictDuplicateKeyError,
+    StrictNonFiniteNumberError,
+)
 
 
 class FailoverTests(unittest.TestCase):
@@ -73,3 +82,49 @@ class FailoverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             drill(self.config, self.run_step)
         self.assertEqual(self.ran, [])
+
+
+def test_failover_rejects_duplicate_and_nan_config(tmp_path: Path) -> None:
+    """Rejeita chave duplicada 'environment' e 'extra': NaN em modo fail-closed antes de drill()."""
+    marker = tmp_path / "drill_executed.marker"
+    touch_cmd = [
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')",
+    ]
+    commands_json = json.dumps({step: touch_cmd for step in STEPS})
+
+    duplicate_env_cfg = tmp_path / "duplicate_env.json"
+    duplicate_env_cfg.write_text(
+        '{"environment": "production", "environment": "staging", '
+        f'"commands": {commands_json}, "failover_timeout_seconds": 10}}',
+        encoding="utf-8",
+    )
+
+    nan_cfg = tmp_path / "nan_extra.json"
+    nan_cfg.write_text(
+        '{"environment": "staging", '
+        f'"commands": {commands_json}, "failover_timeout_seconds": 10, "extra": NaN}}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(StrictDuplicateKeyError):
+        load_failover_config(duplicate_env_cfg)
+
+    with pytest.raises(StrictNonFiniteNumberError):
+        load_failover_config(nan_cfg)
+
+    failover_script = _MULTICLOUD_DIR / "evidence" / "failover.py"
+    for cfg_path, expected_err in (
+        (duplicate_env_cfg, "StrictDuplicateKeyError"),
+        (nan_cfg, "StrictNonFiniteNumberError"),
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(failover_script), str(cfg_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert expected_err in proc.stderr
+        assert not marker.exists()
