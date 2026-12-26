@@ -30,6 +30,11 @@ MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
 REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 # Vetor determinístico pré-assinado de `PhotonicH5BundleV1` usado apenas para o
 # auto-teste do wrapper fino, sem qualquer lógica criptográfica em Python.
@@ -204,15 +209,13 @@ def verify_bundle_json_text(
             "VERIFIER_EMPTY_OUTPUT",
         )
     try:
-        verdict = json.loads(stdout)
-    except json.JSONDecodeError as exc:
+        verdict = loads_strict_json_object(
+            stdout,
+            context="veredito do photonic-h5-verifier",
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
         return _fail_closed_verdict(
             f"FAIL_CLOSED: saída JSON inválida do photonic-h5-verifier: {exc}",
-            "VERIFIER_INVALID_OUTPUT",
-        )
-    if not isinstance(verdict, dict):
-        return _fail_closed_verdict(
-            "FAIL_CLOSED: veredito do photonic-h5-verifier não é um objeto JSON",
             "VERIFIER_INVALID_OUTPUT",
         )
     return verdict
@@ -231,7 +234,18 @@ def verify_bundle_dict(
             "FAIL_CLOSED: bundle deve ser um objeto JSON",
             "INVALID_BUNDLE_TYPE",
         )
-    raw_text = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
+    try:
+        raw_text = json.dumps(
+            bundle,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        return _fail_closed_verdict(
+            f"FAIL_CLOSED: bundle não serializável em JSON estrito AACA/F0.1: {exc}",
+            "INVALID_BUNDLE_TYPE",
+        )
     return verify_bundle_json_text(
         raw_text,
         trusted_pubkey_hex=trusted_pubkey_hex,
@@ -381,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         trusted_pubkey_file=args.trusted_pubkey_file,
         max_freshness_window_ns=args.max_freshness_window_ns,
     )
-    rendered = json.dumps(verdict, ensure_ascii=False, sort_keys=True)
+    rendered = json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False)
     if args.verdict_json == "-":
         print(rendered)
     else:
