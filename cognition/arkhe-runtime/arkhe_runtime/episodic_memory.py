@@ -289,7 +289,8 @@ def serialize_self_reference_envelope(
     return {
         "recursion_depth": int(envelope.recursion_depth),
         "lineage_hashes": list(envelope.lineage_hashes),
-        "non_predatory_verdict": envelope.non_predatory_verdict.value,
+        "phi_c": float(envelope.phi_c),
+        "declared_effect": str(envelope.declared_effect),
     }
 
 
@@ -309,7 +310,7 @@ def deserialize_self_reference_envelope(
         _depth_err,
         _recursion_err,
         _thaw_value,
-        outcome_cls,
+        _outcome_cls,
     ) = _load_self_reference_primitives()
 
     effective_max_depth = default_max_ref_depth if max_depth is None else max_depth
@@ -334,7 +335,12 @@ def deserialize_self_reference_envelope(
         max_depth=max_state_depth,
         context="self_reference_envelope",
     )
-    required_keys = ("recursion_depth", "lineage_hashes", "non_predatory_verdict")
+    unknown_keys = sorted(set(safe_raw.keys()) - ALLOWED_SELF_REFERENCE_KEYS)
+    if unknown_keys:
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS:{unknown_keys}"
+        )
+    required_keys = ("recursion_depth", "lineage_hashes", "phi_c", "declared_effect")
     missing = [key for key in required_keys if key not in safe_raw]
     if missing:
         raise SelfReferenceContinuityError(
@@ -348,24 +354,11 @@ def deserialize_self_reference_envelope(
             f"lineage_hashes deve ser list/tuple, obtido {type(raw_lineage).__name__}"
         )
 
-    raw_verdict = safe_raw["non_predatory_verdict"]
-    if isinstance(raw_verdict, outcome_cls):
-        parsed_verdict: Any = raw_verdict
-    elif isinstance(raw_verdict, str):
-        verdict_map = {member.value: member for member in outcome_cls}
-        if raw_verdict not in verdict_map:
-            raise SelfReferenceContinuityError(
-                "FAIL_CLOSED:SELF_REFERENCE_MALFORMED_ENVELOPE:"
-                f"non_predatory_verdict desconhecido: {raw_verdict!r}"
-            )
-        parsed_verdict = verdict_map[raw_verdict]
-    else:
-        parsed_verdict = raw_verdict
-
     envelope = envelope_cls(
         recursion_depth=safe_raw["recursion_depth"],
         lineage_hashes=tuple(raw_lineage),
-        non_predatory_verdict=parsed_verdict,
+        phi_c=safe_raw["phi_c"],
+        declared_effect=safe_raw["declared_effect"],
     )
     try:
         envelope.validate(max_depth=effective_max_depth)
@@ -3142,7 +3135,8 @@ class EpisodicMemoryWormGraphAdapter:
             advanced_env = envelope_cls(
                 recursion_depth=prev_env.recursion_depth + 1,
                 lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
-                non_predatory_verdict=prev_env.non_predatory_verdict,
+                phi_c=prev_env.phi_c,
+                declared_effect=prev_env.declared_effect,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,

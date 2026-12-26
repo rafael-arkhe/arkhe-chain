@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import threading
 import time
 import uuid
@@ -33,6 +34,14 @@ class SelfReferenceViolationError(ValueError):
     """Erro tipado fail-closed para violações do contrato `SelfReferenceEnvelope`."""
 
 
+@functools.lru_cache(maxsize=1)
+def _load_canonical_constitution_anchor() -> Any:
+    """Carrega e faz cache da âncora constitucional canônica `CONSTITUTION-v1.json`."""
+    from ..operational_governance import Camada0ConstitutionAnchor
+
+    return Camada0ConstitutionAnchor.load_canonical()
+
+
 @dataclass(frozen=True)
 class SelfReferenceEnvelope:
     """Contrato tipado de auto-referência entre instâncias para o `MetacognitiveGate`.
@@ -47,6 +56,27 @@ class SelfReferenceEnvelope:
     lineage_hashes: tuple[str, ...]
     phi_c: float
     declared_effect: str
+
+    @property
+    def non_predatory_verdict(self) -> VerificationOutcome:
+        """Deriva o veredicto discreto a partir de `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`."""
+        from ..operational_governance import PhiCBoundaryVerdict, evaluate_phi_c_boundary
+
+        phi_verdict = evaluate_phi_c_boundary(self.phi_c)
+        if phi_verdict is PhiCBoundaryVerdict.INCONCLUSIVE:
+            return VerificationOutcome.INCONCLUSIVE
+        if phi_verdict is PhiCBoundaryVerdict.FAIL:
+            return VerificationOutcome.FAIL
+        try:
+            anchor = _load_canonical_constitution_anchor()
+        except Exception:
+            return VerificationOutcome.INCONCLUSIVE
+        check_result = anchor.check_non_predatory(self.declared_effect)
+        if check_result.verdict is PhiCBoundaryVerdict.PASS:
+            return VerificationOutcome.PASS
+        if check_result.verdict is PhiCBoundaryVerdict.FAIL:
+            return VerificationOutcome.FAIL
+        return VerificationOutcome.INCONCLUSIVE
 
     def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> VerificationOutcome:
         """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`."""
@@ -98,9 +128,37 @@ class SelfReferenceEnvelope:
             seen.add(item)
             previous = item
 
-        if not isinstance(self.declared_effect, str) or not self.declared_effect.strip():
+        from ..operational_governance import PhiCBoundaryVerdict, evaluate_phi_c_boundary
+
+        phi_verdict = evaluate_phi_c_boundary(self.phi_c)
+        if phi_verdict is PhiCBoundaryVerdict.INCONCLUSIVE:
             raise SelfReferenceViolationError(
-                "self_reference_predatory_verdict: declared_effect vazio ou ausente."
+                "self_reference_invalid_phi_c: phi_c deve ser float finito dentro da banda "
+                f"Gap-1, obtido {self.phi_c!r}."
+            )
+        if phi_verdict is PhiCBoundaryVerdict.FAIL:
+            raise SelfReferenceViolationError(
+                f"self_reference_phi_c_out_of_bounds: phi_c={self.phi_c!r} fora da banda "
+                "constitucional Gap-1 (0.577350 < phi_c <= 0.999900)."
+            )
+
+        try:
+            anchor = _load_canonical_constitution_anchor()
+        except Exception as exc:
+            raise SelfReferenceViolationError(
+                f"self_reference_constitution_anchor_unavailable: {exc}"
+            ) from exc
+
+        check_result = anchor.check_non_predatory(self.declared_effect)
+        if check_result.verdict is not PhiCBoundaryVerdict.PASS:
+            violation_kind = (
+                check_result.violation_kind.value
+                if check_result.violation_kind is not None
+                else "blocked"
+            )
+            violation_detail = check_result.violation_detail or repr(self.declared_effect)
+            raise SelfReferenceViolationError(
+                f"self_reference_predatory_verdict: {violation_kind} ({violation_detail})."
             )
         return VerificationOutcome.PASS
 
@@ -458,7 +516,30 @@ class MetacognitiveGate:
                 "Fail-closed halt: ",
             )
 
-        if self_reference is not None:
+        if self_reference is None:
+            if require_self_reference:
+                err = (
+                    "self_reference_missing: SelfReferenceEnvelope obrigatório "
+                    "em modo fail-closed (require_self_reference=True)."
+                )
+                stage_now = self._escalate_stage_for_rejection(
+                    GraduatedStage.HALT,
+                    reason=err,
+                    commit_stage=commit_stage,
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=stage_now,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    "Fail-closed halt: ",
+                )
+        else:
             if not isinstance(self_reference, SelfReferenceEnvelope):
                 err = (
                     "self_reference_invalid_envelope: esperado SelfReferenceEnvelope, "
