@@ -985,42 +985,18 @@ class PretrainingArchitectureMetadata:
 
     def arch_g1_digest(self) -> str:
         """Calcula o digest SHA-256 canônico ARCH-G1 dos metadados arquiteturais."""
-        from arkhe_runtime.pretraining_arch_contract import (
-            PretrainingArchContractError,
-            compute_arch_g1_digest,
-        )
-
         try:
-            expr_dict = validate_arch_expressivity_declaration(
-                self.expressivity_declaration()
-            ).to_canonical_dict()
-            return compute_arch_g1_digest(
-                expressivity_class=expr_dict["expressivity_class"],
-                uses_external_tools=expr_dict["uses_external_tools"],
-                uses_external_memory=expr_dict["uses_external_memory"],
-                architecture_family=expr_dict["architecture_family"],
-            )
-        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            return self.expressivity_declaration().canonical_digest()
+        except ArchExpressivityContractError as exc:
             raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida em modo fail-closed e serializa os metadados arquiteturais."""
-        from arkhe_runtime.pretraining_arch_contract import (
-            PretrainingArchContractError,
-            compute_arch_g1_digest,
-        )
-
         try:
-            expr_dict = validate_arch_expressivity_declaration(
-                self.expressivity_declaration()
-            ).to_canonical_dict()
-            arch_g1_digest = compute_arch_g1_digest(
-                expressivity_class=expr_dict["expressivity_class"],
-                uses_external_tools=expr_dict["uses_external_tools"],
-                uses_external_memory=expr_dict["uses_external_memory"],
-                architecture_family=expr_dict["architecture_family"],
-            )
-        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            declaration = validate_arch_expressivity_declaration(self.expressivity_declaration())
+            expr_dict = declaration.to_canonical_dict()
+            arch_g1_digest = declaration.canonical_digest()
+        except ArchExpressivityContractError as exc:
             raise ModelArtifactManifestError(
                 str(exc),
                 reason=exc.reason,

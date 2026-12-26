@@ -2864,8 +2864,10 @@ def test_arch_g1_digest_delegates_to_canonical_declaration() -> None:
     from arkhe_runtime.arch_expressivity_contract import (
         ArchExpressivityDeclaration,
         ExpressivityClass,
-        compute_arch_g1_digest as compute_canonical_arch_g1_digest,
         validate_arch_expressivity_declaration,
+    )
+    from arkhe_runtime.arch_expressivity_contract import (
+        compute_arch_g1_digest as compute_canonical_arch_g1_digest,
     )
     from arkhe_runtime.experiment_contract import sha256_jcs_canonical
     from arkhe_runtime.model_artifact_manifest import PretrainingArchitectureMetadata
@@ -2987,4 +2989,3 @@ def test_arch_g1_digest_delegates_to_canonical_declaration() -> None:
             external_capabilities=("python_repl",),
         )
     assert exc_caps.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
-

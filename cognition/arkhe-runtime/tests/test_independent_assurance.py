@@ -8820,4 +8820,3 @@ def test_arch_g1_digest_rejects_mutated_scratchpad_or_external_capabilities() ->
     )
     assert promo_ok.expressivity_class == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
     assert promo_ok.global_agi_validated is False
-
