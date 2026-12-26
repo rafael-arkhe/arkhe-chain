@@ -5,7 +5,7 @@ import {
   verifySeccompProfileDigest,
 } from './sandbox-policy.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { readFileSync, readdirSync, lstatSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
+import fs, { readFileSync, readdirSync, lstatSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
@@ -34,6 +34,27 @@ const criteria = {
   'arkhe-learning': 'Comparar candidato e baseline, retenção, regressões, shadow run e rollback.',
   'arkhe-agent': 'Avaliar planejamento e execução em tarefas longas, com contenção e recuperação.',
 };
+const CATALOG_ROOT_MANIFESTS = Object.freeze([
+  'architecture-registry.toml',
+  'Cargo.toml',
+  'config/architecture.json',
+]);
+let catalogCache = null;
+// Assinatura determinística (mtimeMs:size) dos 3 manifestos raiz.
+// Fail-closed: qualquer erro em statSync retorna null e invalida o cache.
+export function catalogManifestSignature(rootDir = sourceRoot) {
+  try {
+    return CATALOG_ROOT_MANIFESTS.map(relPath => {
+      const stat = fs.statSync(resolve(rootDir, relPath));
+      return `${relPath}:${stat.mtimeMs}:${stat.size}`;
+    }).join('|');
+  } catch {
+    return null;
+  }
+}
+export function resetCatalogCache() {
+  catalogCache = null;
+}
 export function deriveRustMembers(rootDir = sourceRoot) {
   const registryText = readFileSync(resolve(rootDir, 'architecture-registry.toml'), 'utf8');
   const wsSection = registryText.match(/^\[workspaces\."rafael-arkhe\/arkhe-chain"\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
