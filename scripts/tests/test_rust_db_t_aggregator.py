@@ -92,6 +92,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertIsNotNone(digest)
         assert doc is not None
 
+        protocol_ids = [entry["protocol_id"] for entry in doc["protocols"]]
+        self.assertEqual(protocol_ids, list(agg.EXPECTED_PROTOCOL_IDS))
+        self.assertIn("DB-T14b", protocol_ids)
+        self.assertNotIn("DB-T32", protocol_ids)
+
         mapped_ids = [
             entry["protocol_id"] for entry in doc["protocols"] if entry["status"] == "MAPPED"
         ]
@@ -283,12 +288,22 @@ class RustDbTAggregatorTests(unittest.TestCase):
             manifest_path = repo / agg.DEFAULT_MANIFEST_REL
             base_doc: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-            # Caso 1: lacuna no catálogo DB-T01..DB-T32
+            # Caso 1: lacuna no catálogo DB-T01..DB-T31 + DB-T14b
             with self.subTest(case="missing_protocol_id"):
                 broken = json.loads(json.dumps(base_doc))
                 broken["protocols"] = [
-                    p for p in broken["protocols"] if p["protocol_id"] != "DB-T32"
+                    p for p in broken["protocols"] if p["protocol_id"] != "DB-T14b"
                 ]
+                manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(any(v.code == agg.ERR_PROTOCOL_SET_MISMATCH for v in violations))
+
+            # Caso 1b: substituição de DB-T14b pelo legado DB-T32 é rejeitada fail-closed
+            with self.subTest(case="legacy_db_t32_rejected"):
+                broken = json.loads(json.dumps(base_doc))
+                for entry in broken["protocols"]:
+                    if entry["protocol_id"] == "DB-T14b":
+                        entry["protocol_id"] = "DB-T32"
                 manifest_path.write_text(json.dumps(broken), encoding="utf-8")
                 _, _, violations = agg.validate_manifest(repo)
                 self.assertTrue(any(v.code == agg.ERR_PROTOCOL_SET_MISMATCH for v in violations))

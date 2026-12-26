@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos protocolos DB-T01..DB-T32 para testes de integração Rust já existentes via cargo test. Os protocolos DB-T03, DB-T13, DB-T23 e DB-T29 estão mapeados; os demais 28 cenários permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos protocolos DB-T01..DB-T31 + DB-T14b para testes de integração Rust já existentes via cargo test. Os protocolos DB-T03, DB-T13, DB-T23 e DB-T29 estão mapeados; os demais 28 cenários permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -120,6 +120,13 @@
     },
     {
       "protocol_id": "DB-T14",
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+    },
+    {
+      "protocol_id": "DB-T14b",
       "status": "NOT_RUN",
       "phase": "subsequent",
       "cargo_test": null,
@@ -262,13 +269,6 @@
     },
     {
       "protocol_id": "DB-T31",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
-    },
-    {
-      "protocol_id": "DB-T32",
       "status": "NOT_RUN",
       "phase": "subsequent",
       "cargo_test": null,

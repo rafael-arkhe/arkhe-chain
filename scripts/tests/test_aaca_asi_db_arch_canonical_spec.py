@@ -36,7 +36,67 @@ EXPECTED_ACVR_TOTAL_CELLS = EXPECTED_ACVR_ROWS * EXPECTED_ACVR_COLS  # 450
 EXPECTED_PROTOCOL_COUNT = 32  # DB-T01..DB-T31 (31) + DB-T14b (1)
 EXPECTED_RECOVERY_LEVELS = 3
 
-VALID_ACVR_CELL_CODES: frozenset[str] = frozenset({"E", "C", "A", "S", "-"})
+VALID_ACVR_CELL_CODES: frozenset[str] = frozenset({"P", "S", "—"})
+
+EXPECTED_DB_ASI_CANONICAL_NAMES: dict[str, str] = {
+    "DB-ASI-I01": "Ordered Index Integrity",
+    "DB-ASI-I02": "LSM Visibility Integrity",
+    "DB-ASI-I03": "WAL Durability",
+    "DB-ASI-I04": "Snapshot Consistency",
+    "DB-ASI-I05": "Index–Table Equivalence",
+    "DB-ASI-I06": "Cache Coherence",
+    "DB-ASI-I07": "ACID Contract",
+    "DB-ASI-I08": "Isolation Correctness",
+    "DB-ASI-I09": "Lock Safety",
+    "DB-ASI-I10": "Query Semantic Integrity",
+    "DB-ASI-I11": "Replication Consistency",
+    "DB-ASI-I12": "Partition Ownership",
+    "DB-ASI-I13": "Recovery Correctness",
+    "DB-ASI-I14": "Probabilistic Filter Safety",
+    "DB-ASI-I15": "Reclamation Safety",
+}
+
+EXPECTED_EXPANDED_THREAT_KEYWORDS: dict[str, str] = {
+    "TM-DB-16": "bizantin",
+    "TM-DB-17": "credencia",
+    "TM-DB-18": "hardware",
+    "TM-DB-19": "relógio",
+    "TM-DB-20": "partições de rede",
+    "TM-DB-21": "operadores privilegiados",
+}
+
+EXPECTED_ACVR_DOMAINS: tuple[str, ...] = (
+    "VRAM",
+    "KV Cache",
+    "Prefill / Decode",
+    "Continuous Batching",
+    "Prefix Cache",
+    "Speculative Decoding",
+    "Disaggregated Serving",
+    "Quantization",
+    "Inference Engines",
+    "Latency",
+    "Parallelism",
+    "Utilization",
+    "Autoscaling",
+    "Cold Starts",
+    "Scheduling",
+    "Resource Sharing",
+    "DDP / FSDP",
+    "LoRA / QLoRA",
+    "NCCL",
+    "Checkpointing",
+    "Model Formats",
+    "Retrieval",
+    "AI Gateway",
+    "Fallbacks",
+    "Retries",
+    "Load Testing",
+    "Observability",
+    "Evals CI/CD",
+    "Secrets",
+    "Unit Economics",
+)
 
 FORBIDDEN_PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("todo_tbd_fixme_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
@@ -292,9 +352,14 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
         if len(row) < 6:
             violations.append(f"invariante {row[0]} com colunas incompletas")
             continue
-        inv_id, _name, predicate, authority, blocking, status = row[:6]
+        inv_id, inv_name, predicate, authority, blocking, status = row[:6]
         if not predicate or not authority or not blocking or status != "`CLOSED`":
             violations.append(f"invariante {inv_id} incompleto ou sem status CLOSED")
+        expected_name = EXPECTED_DB_ASI_CANONICAL_NAMES.get(inv_id)
+        if expected_name and expected_name not in inv_name:
+            violations.append(
+                f"invariante {inv_id} divergente da taxonomia v1.2: esperado {expected_name!r}, encontrado {inv_name!r}"
+            )
 
     # 5. Seção 3: matriz O0 × DB-ASI com O0-I01..O0-I15 (incluindo O0-I15 explícito)
     sec3 = _extract_section(spec_text, 3)
@@ -365,6 +430,11 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
             violations.append(
                 f"ameaça {row[0]} deve vincular invariante DB-ASI-I* e protocolo DB-T*"
             )
+        expected_kw = EXPECTED_EXPANDED_THREAT_KEYWORDS.get(row[0])
+        if expected_kw and expected_kw not in row[2].lower():
+            violations.append(
+                f"ameaça expandida {row[0]} divergente do draft v1.2 (esperado marcador {expected_kw!r}): {row[2]!r}"
+            )
 
     # 10. Seção 8: matriz literal 30 × 15 (450 células ACVR × DB-ASI)
     sec8 = _extract_section(spec_text, 8)
@@ -388,7 +458,7 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
         )
 
     total_cells = 0
-    for row in acvr_rows:
+    for row_idx, row in enumerate(acvr_rows):
         if len(row) != 2 + EXPECTED_ACVR_COLS:
             violations.append(
                 f"linha {row[0]} da matriz ACVR × DB-ASI deve ter exatamente {EXPECTED_ACVR_COLS} células, encontrado: {len(row) - 2}"
@@ -396,6 +466,10 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
             continue
         if not row[1]:
             violations.append(f"linha {row[0]} da matriz ACVR sem descrição do requisito")
+        elif row_idx < len(EXPECTED_ACVR_DOMAINS) and row[1] != EXPECTED_ACVR_DOMAINS[row_idx]:
+            violations.append(
+                f"linha {row[0]} divergente do domínio ACVR v1.2: esperado {EXPECTED_ACVR_DOMAINS[row_idx]!r}, encontrado {row[1]!r}"
+            )
         matrix_cells = row[2:]
         for col_idx, cell in enumerate(matrix_cells, start=1):
             code = cell.strip("`").strip()
@@ -430,6 +504,18 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
         proto_id, title, target, stimulus, rule_text = row[:5]
         if not title or not target or not stimulus:
             violations.append(f"protocolo {proto_id} sem título, alvo ou estímulo")
+        if proto_id == "DB-T14b" and (
+            "DB-ASI-I14" not in target or "bloom" not in (title + stimulus).lower()
+        ):
+            violations.append(
+                "protocolo DB-T14b deve cobrir corrupção de filtro probabilístico Bloom vinculado a DB-ASI-I14"
+            )
+        if proto_id == "DB-T30" and (
+            "DB-ASI-I13" not in target or "recovery_determinism" not in title
+        ):
+            violations.append(
+                "protocolo DB-T30 deve cobrir recovery_determinism vinculado a DB-ASI-I13"
+            )
         _validate_falsifiable_rule(proto_id, rule_text, violations)
 
     # 12. Seção 10: recovery_determinism em exatamente 3 níveis (RD-L1, RD-L2, RD-L3)
@@ -574,15 +660,24 @@ def test_aaca_asi_db_arch_mutation_and_deletion_fail_closed() -> None:
         violations = validate_aaca_asi_db_arch_canonical_spec("\n".join(filtered))
         assert violations, f"Validador deveria falhar ao deletar linha {prefix!r}"
 
-    # 2. Deleção de 1 única célula na matriz 30 × 15 (450 -> 449 células)
+    # 2. Deleção de 1 única célula na matriz 30 × 15 (450 -> 449 células) e rejeição de código legado
     mutated_cell = re.sub(
-        r"(\| `ACVR-01` \|[^|]+\| )`E`(\s*\|)",
+        r"(\| `ACVR-01` \|[^|]+\| )`—`(\s*\|)",
         r"\1\2",
         spec_text,
         count=1,
     )
     assert mutated_cell != spec_text
     assert validate_aaca_asi_db_arch_canonical_spec(mutated_cell)
+
+    legacy_code_cell = re.sub(
+        r"(\| `ACVR-01` \|[^|]+\| )`—`(\s*\|)",
+        r"\1`E`\2",
+        spec_text,
+        count=1,
+    )
+    assert legacy_code_cell != spec_text
+    assert validate_aaca_asi_db_arch_canonical_spec(legacy_code_cell)
 
     # 3. Remoção da cláusula de proibição de WAL_fsync_local em F3
     no_f3_clause = spec_text.replace(
