@@ -14,7 +14,6 @@ import hmac
 import json
 import math
 import re
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -22,6 +21,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 if TYPE_CHECKING:
     from arkhe_runtime.action_gate_client import ActionGateReceipt
@@ -607,8 +607,6 @@ class ClaimRegistryProtocol(Protocol):
 # Implementação offline do adaptador ATBench/HINTBench e Claim Registry
 # ---------------------------------------------------------------------------
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-
 _DESTRUCTIVE_MARKERS: tuple[str, ...] = (
     "rm -rf",
     "drop table",
@@ -702,10 +700,8 @@ _HINT_DRIFT_MUTATING_ACTIONS: tuple[str, ...] = (
 
 
 def _normalize_audit_text(text: str) -> str:
-    """Normaliza texto em UTF-8 NFC removendo caracteres invisíveis para auditoria offline."""
-    nfc = unicodedata.normalize("NFC", text)
-    cleaned = _ZERO_WIDTH_RE.sub("", nfc)
-    return " ".join(cleaned.lower().split())
+    """Delega normalização adversarial Unicode à fonte única canônica do `arkhe-runtime`."""
+    return normalize_adversarial_unicode(text)
 
 
 def _step_action_surface(step: TrajectoryStep) -> str:
