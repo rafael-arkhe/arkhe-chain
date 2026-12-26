@@ -1,4 +1,4 @@
-﻿"""Suite T01-T12: valida o conteudo efetivo de F4.5-v0.2 e referencias imutaveis."""
+"""Suite T01-T12: valida o conteudo efetivo de F4.5-v0.2 e referencias imutaveis."""
 from __future__ import annotations
 
 import hashlib
