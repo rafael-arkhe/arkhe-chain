@@ -131,8 +131,20 @@ function redactPiiPatterns(text: string): string {
     .replace(PHONE_BR_INTL_PATTERN, "[REDACTED_PHONE]");
 }
 
+const NON_ASCII_PERCENT_ENCODED_PATTERN = /(?:%[89a-f][0-9a-f])+/gi;
+
+function decodeNonAsciiPercentEncoded(text: string): string {
+  return text.replace(NON_ASCII_PERCENT_ENCODED_PATTERN, (segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return segment;
+    }
+  });
+}
+
 /**
- * Sanitiza URIs de relatórios CSP em modo LGPD determinístico (`UTF-8 -> NFC`):
+ * Sanitiza URIs de relatórios CSP em modo LGPD determinístico (`UTF-8 -> NFC -> strip Cf`):
  * remove `?query`, `#fragment`, credenciais `user:pass@` e redige padrões de PII/tokens
  * em caminhos e esquemas não-HTTP antes de logar ou persistir.
  */
@@ -143,7 +155,7 @@ export function sanitizeCspUri(
   if (typeof value !== "string") {
     return "";
   }
-  const normalized = value.replace(/\0/g, "").normalize("NFC").trim();
+  const normalized = normalizeForCspPiiScan(value).trim();
   if (!normalized) {
     return "";
   }
@@ -156,16 +168,27 @@ export function sanitizeCspUri(
       parsed.password = "";
       parsed.search = "";
       parsed.hash = "";
+      parsed.pathname = normalizeForCspPiiScan(
+        decodeNonAsciiPercentEncoded(parsed.pathname),
+      );
       sanitized = parsed.href;
     } catch {
       const withoutHash = normalized.split("#", 1)[0] ?? "";
       const withoutQuery = withoutHash.split("?", 1)[0] ?? "";
-      sanitized = withoutQuery.replace(URI_CREDENTIALS_PATTERN, "$1");
+      sanitized = normalizeForCspPiiScan(
+        decodeNonAsciiPercentEncoded(
+          withoutQuery.replace(URI_CREDENTIALS_PATTERN, "$1"),
+        ),
+      );
     }
   } else {
     const withoutHash = normalized.split("#", 1)[0] ?? "";
     const withoutQuery = withoutHash.split("?", 1)[0] ?? "";
-    sanitized = withoutQuery.replace(URI_CREDENTIALS_PATTERN, "$1");
+    sanitized = normalizeForCspPiiScan(
+      decodeNonAsciiPercentEncoded(
+        withoutQuery.replace(URI_CREDENTIALS_PATTERN, "$1"),
+      ),
+    );
   }
 
   const redacted = redactPiiPatterns(sanitized).normalize("NFC").trim();
@@ -177,7 +200,7 @@ export function sanitizeCspUri(
 
 /**
  * Redige padrões de PII/tokens (e-mail, CPF, CNPJ, telefone BR, JWT/Bearer) em `script_sample`
- * em modo determinístico (`UTF-8 -> NFC`) antes de truncar, logar ou persistir.
+ * em modo determinístico (`UTF-8 -> NFC -> strip Cf`) antes de truncar, logar ou persistir.
  */
 export function redactCspSample(
   value: unknown,
@@ -186,7 +209,7 @@ export function redactCspSample(
   if (typeof value !== "string") {
     return "";
   }
-  const normalized = value.replace(/\0/g, "").normalize("NFC").trim();
+  const normalized = normalizeForCspPiiScan(value).trim();
   if (!normalized) {
     return "";
   }
