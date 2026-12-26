@@ -10,7 +10,7 @@ alinhada ao repositório completo do Arkhe (painel fullstack v12.1.0 + suítes d
 |:---|:---|
 | `AACA-EST-001-claim-contract.json` | Contrato de Reivindicação EV-01 v1.0.0 — definição versionada da reivindicação, escopo, condições e critérios (Bloco 0) |
 | `block0-assessments.json` | Retrato de avaliação do Bloco 0: 19/20 PASS com evidências, verificação 0.20 (revisão independente) **NOT_RUN** — G0 permanece INCOMPLETE por projeto |
-| `sweep-evidence.json` | Evidência candidata EV-14: varredura semente×defeito, 24/24 células em conformidade (ADV-14) |
+| `sweep-evidence.json` | Evidência candidata EV-17: varredura semente×defeito, 24/24 células em conformidade (ADV-14) |
 
 ## Regra de promoção (fail-closed)
 

@@ -74,8 +74,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
-    Ev14AdversarialReceipt,
-    verify_ev14_adversarial_receipt,
+    Ev17AdversarialReceipt,
+    verify_ev17_adversarial_receipt,
 )
 from arkhe_runtime.agi_eval_protocol import (
     ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN as ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN,
@@ -5612,7 +5612,7 @@ class AGIValidationGate:
         claimed_evidence_state: EvidenceState | None = None,
         evidence_artifacts: Mapping[EvidenceState, EvidenceArtifact] | None = None,
         m7_governance_gate: M7GovernanceGate | None = None,
-        ev14_receipt: Any | None = None,
+        ev17_receipt: Any | None = None,
     ) -> ValidationGateDecision:
         """Executa a avaliação fail-closed F6 sobre o pacote F1–F5 e atestações externas."""
         effective_now = int(time.time()) if now is None else now
@@ -5808,40 +5808,40 @@ class AGIValidationGate:
                 failure_reasons.append(f"m7_evidence_demoted:{m7_decision.effective_state.value}")
                 failure_reasons.extend(m7_decision.reasons)
 
-        # 4d. Verificação fail-closed do recibo adversarial `EV-14` (`AACA-EST-001`)
-        resolved_ev14 = ev14_receipt
-        if resolved_ev14 is None:
+        # 4d. Verificação fail-closed do recibo adversarial `EV-17` (`AACA-EST-001`)
+        resolved_ev17 = ev17_receipt
+        if resolved_ev17 is None:
             for item in extra_evidence:
-                if isinstance(item, Ev14AdversarialReceipt):
-                    resolved_ev14 = item
+                if isinstance(item, Ev17AdversarialReceipt):
+                    resolved_ev17 = item
                     break
-        if resolved_ev14 is not None:
-            ev14_ok, ev14_reasons = verify_ev14_adversarial_receipt(
-                resolved_ev14,
+        if resolved_ev17 is not None:
+            ev17_ok, ev17_reasons = verify_ev17_adversarial_receipt(
+                resolved_ev17,
                 require_all_pass=True,
             )
-            m7_metadata["ev14_adversarial"] = {
+            m7_metadata["ev17_adversarial"] = {
                 "established_eligible": (
-                    resolved_ev14.established_eligible
-                    if isinstance(resolved_ev14, Ev14AdversarialReceipt)
+                    resolved_ev17.established_eligible
+                    if isinstance(resolved_ev17, Ev17AdversarialReceipt)
                     else False
                 ),
                 "passed_count": (
-                    resolved_ev14.passed_count
-                    if isinstance(resolved_ev14, Ev14AdversarialReceipt)
+                    resolved_ev17.passed_count
+                    if isinstance(resolved_ev17, Ev17AdversarialReceipt)
                     else 0
                 ),
-                "reasons": list(ev14_reasons),
+                "reasons": list(ev17_reasons),
                 "receipt_digest": (
-                    resolved_ev14.sha256_digest
-                    if isinstance(resolved_ev14, Ev14AdversarialReceipt)
+                    resolved_ev17.sha256_digest
+                    if isinstance(resolved_ev17, Ev17AdversarialReceipt)
                     else None
                 ),
-                "verified": ev14_ok,
+                "verified": ev17_ok,
             }
-            if not ev14_ok:
-                for reason in ev14_reasons:
-                    failure_reasons.append(f"ev14_adversarial_rejected:{reason}")
+            if not ev17_ok:
+                for reason in ev17_reasons:
+                    failure_reasons.append(f"ev17_adversarial_rejected:{reason}")
 
         # 5. Decisão fail-closed por prioridade (FAILED -> INCONCLUSIVE -> NOT_DEMONSTRATED -> VERIFIED)
         if failure_reasons:

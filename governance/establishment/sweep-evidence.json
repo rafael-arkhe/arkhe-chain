@@ -1,6 +1,6 @@
 {
   "schema": "arkhe.establishment.sweepEvidence/1.0",
-  "evidenceClass": "EV-14 (candidate)",
+  "evidenceClass": "EV-17 (candidate)",
   "adv": "ADV-14 (avaliador enganoso)",
   "status": "PASS-CANDIDATE",
   "note": "in-repo sweep evidence; independent replication pending (G5)",
