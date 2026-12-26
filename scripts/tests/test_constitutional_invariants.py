@@ -79,6 +79,37 @@ class ConstitutionalManifestTests(unittest.TestCase):
         )
         self.assertTrue(any("Divergência de hash SHA-256" in err for err in errors))
 
+    def test_load_manifest_and_merge_locale_reject_non_strict_json_f01(self) -> None:
+        """Rejeita fail-closed chaves duplicadas, colisão NFC, NaN/Infinity e raiz não-objeto."""
+        malicious_payloads = (
+            ("duplicate_key", '{"schema_version": 1, "schema_version": 2}'),
+            ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", '{"schema_version": NaN}'),
+            ("infinity_constant", '{"schema_version": Infinity}'),
+            ("non_object_root", '["not-an-object"]'),
+        )
+
+        for label, raw_json in malicious_payloads:
+            with (
+                self.subTest(target="load_manifest", case=label),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                manifest_path = Path(tmp) / "constitutional_invariants.json"
+                manifest_path.write_text(raw_json, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_constitutional_invariants.load_manifest(manifest_path)
+
+            with (
+                self.subTest(target="merge_locale_catalog", case=label),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                locale_path = Path(tmp) / "pt-BR.json"
+                locale_path.write_text(raw_json, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_constitutional_invariants.merge_locale_catalog(
+                        locale_path, {"invariant.INV-ARKHE-01.title": "Teste"}
+                    )
+
     def test_strict_json_f01_rejects_duplicate_keys_nfc_collisions_and_nan(self) -> None:
         base_manifest = (ROOT / "formal/constitutional_invariants.json").read_text(encoding="utf-8")
         closing_idx = base_manifest.rfind("}")

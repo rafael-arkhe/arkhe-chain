@@ -181,7 +181,7 @@ def check_bridge_pins(repo_root: Path) -> list[str]:
             context=str(canonical_json),
         )
     except (OSError, ValueError) as exc:
-        errors.append(f"JSON inválido em {canonical_json}: {exc}")
+        errors.append(f"FAIL_CLOSED: JSON inválido em {canonical_json}: {exc}")
         return errors
 
     canonical_rev = manifest.get("canonical_rev")
