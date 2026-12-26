@@ -194,15 +194,6 @@ pub trait BeliefStateStore {
     fn snapshot(&self) -> BeliefStateSnapshot;
 }
 
-fn is_empty_or_zero_hex_ref(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let hex_body = lower.strip_prefix("0x").unwrap_or(&lower);
-    !hex_body.is_empty() && hex_body.chars().all(|c| c == '0')
-}
 /// Implementação append-only em memória de `BeliefStateStore` (`M1`) integrada ao `MmrWormGraph`.
 #[derive(Debug, Default, Clone)]
 pub struct MemoryBeliefStateStore {
