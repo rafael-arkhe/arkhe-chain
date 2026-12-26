@@ -1778,3 +1778,46 @@ test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
     },
   }),/variação de harness detectada entre splits \(held_out\)/);
 });
+
+test('avaliacoes page uses resolveGovernanceAccessState for pending/session_error/forbidden/owner and formatUiError for operations', async () => {
+  const { resolveGovernanceAccessState, formatUiError } = await import('../lib/client.ts');
+  const { fileURLToPath } = await import('node:url');
+  const avaliacoesPath = fileURLToPath(new URL('../app/avaliacoes/page.tsx', import.meta.url));
+  const src = readFileSync(avaliacoesPath, 'utf8');
+
+  // Contrato executável do resolver compartilhado
+  assert.equal(resolveGovernanceAccessState({ isPending: true, error: null, data: undefined }), 'loading');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: undefined }), 'session_error');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'author' } }), 'forbidden');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'owner' } }), 'ready');
+  assert.equal(formatUiError(new Error('Falha controlada'), 'Operação indisponível.'), 'Falha controlada');
+  assert.equal(formatUiError(null, 'Operação indisponível.'), 'Operação indisponível.');
+
+  // Integração fail-closed na página /avaliacoes
+  assert.match(
+    src,
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\)/,
+    'app/avaliacoes/page.tsx deve derivar accessState via resolveGovernanceAccessState(user)',
+  );
+  assert.equal(
+    /\{\s*!owner\s*\?/.test(src),
+    false,
+    'app/avaliacoes/page.tsx não deve renderizar {!owner ? ...} diretamente sem checar loading e session_error',
+  );
+  assert.match(
+    src,
+    /accessState\s*===\s*'loading'\s*\?[\s\S]*?<LoadingCards\s*\/>[\s\S]*?accessState\s*===\s*'session_error'\s*\?[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>[\s\S]*?accessState\s*===\s*'forbidden'\s*\?[\s\S]*?<Notice>Esta avaliação exige uma credencial de governança\.<\/Notice>/,
+    'app/avaliacoes/page.tsx deve separar loading (<LoadingCards />), session_error (<QueryPanelState ... onRetry={user.refetch} />) e forbidden (<Notice>)',
+  );
+
+  // Padronização de erros de operação com formatUiError
+  assert.equal(
+    /\b(?:err|error)\s+instanceof\s+Error\s*\?\s*(?:err|error)\.message\s*:\s*'Operação indisponível\.'/.test(src),
+    false,
+    'app/avaliacoes/page.tsx não deve formatar erros manualmente com instanceof Error ? message : Operação indisponível.',
+  );
+  assert.ok(
+    (src.match(/formatUiError\([^,]+,\s*'Operação indisponível\.'\)/g) || []).length >= 2,
+    'app/avaliacoes/page.tsx deve usar formatUiError(..., \'Operação indisponível.\') nas operações de avaliação e confirmação',
+  );
+});

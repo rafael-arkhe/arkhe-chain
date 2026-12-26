@@ -855,5 +855,26 @@ export function resolveShellStatusBannerState({
   };
 }
 
+export type GovernanceAccessState = 'loading' | 'session_error' | 'forbidden' | 'ready';
+
+export interface GovernanceAccessStateInput {
+  readonly isPending: boolean;
+  readonly isError?: boolean;
+  readonly error?: unknown;
+  readonly data?: { readonly role?: string | null } | null;
+}
+
+export function resolveGovernanceAccessState({
+  isPending,
+  isError,
+  error,
+  data,
+}: GovernanceAccessStateInput): GovernanceAccessState {
+  if (isPending) return 'loading';
+  if (Boolean(error) || isError === true) return 'session_error';
+  if (!data) return 'session_error';
+  return data.role === 'owner' ? 'ready' : 'forbidden';
+}
+
 
 

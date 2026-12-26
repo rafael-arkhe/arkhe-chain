@@ -25,6 +25,7 @@ import {
   resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
+  resolveGovernanceAccessState,
   resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
@@ -4709,6 +4710,121 @@ test('DocumentDetail: seção Registro da versão no kernel usa QueryPanelState 
     /<QueryPanelState[\s\S]*?isPending=\{native\.isPending\}[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?>[\s\S]*?Registrar rascunho no kernel[\s\S]*?<\/QueryPanelState>/,
     'seção "Registro da versão no kernel" deve envolver o conteúdo nativo com QueryPanelState ligado a native.isPending, native.isError, native.error, native.refetch() e native.isFetching',
   );
+});
+
+test('governance access state distinguishes pending, session_error, forbidden, and owner', () => {
+  // 1. Contrato puro e mutuamente exclusivo de resolveGovernanceAccessState
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: true, error: null, data: undefined }),
+    'loading',
+    'user.isPending=true deve resolver estado loading',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: undefined }),
+    'session_error',
+    'erro em /api/me deve resolver estado session_error (nunca forbidden)',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, isError: true, error: null, data: undefined }),
+    'session_error',
+    'isError=true sem objeto error deve resolver estado session_error',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: { role: 'owner' } }),
+    'session_error',
+    'falha em /api/me deve prevalecer fail-closed sobre dados em cache',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: undefined }),
+    'session_error',
+    'ausência de sessão resolvida sem pendência deve falhar fechado em session_error',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'author' } }),
+    'forbidden',
+    'role=author resolvida deve resolver estado forbidden',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'reviewer' } }),
+    'forbidden',
+    'role=reviewer resolvida deve resolver estado forbidden',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'owner' } }),
+    'ready',
+    'role=owner resolvida deve resolver estado ready',
+  );
+
+  // 2. Contrato de integração nas 4 páginas de governança (/avaliacoes, /equipe, /faturamento, /auditoria)
+  const governancePages = [
+    {
+      route: '/avaliacoes',
+      file: 'app/avaliacoes/page.tsx',
+      forbiddenText: 'Esta avaliação exige uma credencial de governança.',
+    },
+    {
+      route: '/equipe',
+      file: 'app/equipe/page.tsx',
+      forbiddenText: 'Esta área é restrita à governança.',
+    },
+    {
+      route: '/faturamento',
+      file: 'app/faturamento/page.tsx',
+      forbiddenText: 'Acesso restrito à governança',
+    },
+    {
+      route: '/auditoria',
+      file: 'app/auditoria/page.tsx',
+      forbiddenText: 'A trilha de auditoria global é restrita à governança.',
+    },
+  ];
+
+  for (const { route, file, forbiddenText } of governancePages) {
+    const src = readFileSync(join(root, file), 'utf8');
+    assert.ok(
+      src.includes('resolveGovernanceAccessState'),
+      `${route} (${file}) deve importar e usar resolveGovernanceAccessState`,
+    );
+    assert.match(
+      src,
+      /resolveGovernanceAccessState\(\s*user\s*\)/,
+      `${route} (${file}) deve derivar o estado de acesso via resolveGovernanceAccessState(user)`,
+    );
+    assert.equal(
+      /\bif\s*\(\s*user\.isPending\s*\)/.test(src),
+      false,
+      `${route} (${file}) não deve manter checagem inline duplicada if (user.isPending)`,
+    );
+    assert.equal(
+      /\bif\s*\(\s*!isOwner\s*\)/.test(src),
+      false,
+      `${route} (${file}) não deve manter checagem inline duplicada if (!isOwner)`,
+    );
+    assert.equal(
+      /\{\s*!owner\s*\?/.test(src),
+      false,
+      `${route} (${file}) não deve manter ternário inline {!owner ? ...}`,
+    );
+    assert.match(
+      src,
+      /accessState\s*===\s*'loading'[\s\S]*?<LoadingCards\s*\/>/,
+      `${route} (${file}) deve renderizar <LoadingCards /> quando accessState === 'loading'`,
+    );
+    assert.match(
+      src,
+      /accessState\s*===\s*'session_error'[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>/,
+      `${route} (${file}) deve renderizar <QueryPanelState /> com retry para user.refetch() quando accessState === 'session_error'`,
+    );
+    assert.match(
+      src,
+      /accessState\s*===\s*'forbidden'/,
+      `${route} (${file}) deve tratar explicitamente accessState === 'forbidden'`,
+    );
+    assert.ok(
+      src.includes(forbiddenText),
+      `${route} (${file}) deve preservar o aviso de acesso restrito à governança no estado forbidden`,
+    );
+  }
 });
 
 
