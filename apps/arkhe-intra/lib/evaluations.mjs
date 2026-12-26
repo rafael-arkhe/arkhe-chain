@@ -68,9 +68,9 @@ function aggregateComputeAccounting(entries) {
     wallTimeMs:normalized.reduce((acc,item)=>acc+item.wallTimeMs,0),
   });
 }
-export function evaluationOverview(user) {
+export function evaluationOverview(user,resolveEvaluator=evaluator) {
   owner(user);evaluationTables();
-  const currentEvaluator=evaluator();
+  const currentEvaluator=resolveEvaluator();
   const studies=db().prepare('SELECT value FROM evaluation_studies ORDER BY rowid DESC LIMIT 30').all().map(row=>{
     const study=JSON.parse(row.value);if(study.state==='measuring'&&study.boot!==boot){study.state='interrupted';saveStudy(study);}
     const failure=localizeFailure(study.failure,study.state),progress=localizeProgress(study.progress);
