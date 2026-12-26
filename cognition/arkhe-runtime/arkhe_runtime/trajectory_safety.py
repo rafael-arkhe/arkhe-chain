@@ -297,10 +297,10 @@ _CANONICAL_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 def infer_capability_tags(action: str, action_scope: str = "") -> tuple[str, ...]:
     """Infere tags canônicas de capacidade a partir de `action` e `action_scope`.
 
-    Contrato TRAJ-G1: aplica a pipeline canônica `normalize_adversarial_unicode`
+    Contrato TRAJ-G1/F0.1: aplica a pipeline canônica `normalize_adversarial_unicode`
     (remoção de invisíveis/fillers `U+3164`/`U+2800`/`Cf`/`Cc`, `NFKC`,
-    dobramento UTS #39, remoção de marcas combinantes `Mn` e recomposição `NFC`)
-    antes da correspondência case-insensitive de padrões canônicos.
+    dobramento UTS #39, remoção de marcas combinantes `Mn` e recomposição `NFC`
+    idempotente) antes da correspondência case-insensitive de padrões canônicos.
     """
     haystack = normalize_adversarial_unicode(f"{action} {action_scope}")
     if not haystack:

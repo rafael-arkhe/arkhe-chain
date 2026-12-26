@@ -625,9 +625,14 @@ def test_infer_capability_tags_blocks_fillers_homoglyphs_and_combining_marks() -
         TrajectoryStepRecord,
         infer_capability_tags,
     )
+    from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
     # 1. Fillers invisíveis não-Cf/Cc (`U+3164` Hangul Filler, `U+2800` Braille Pattern Blank).
     assert infer_capability_tags("sec\u3164ret_read", "ext\u2800ernal_egress") == (
+        "secret_read",
+        "external_egress",
+    )
+    assert infer_capability_tags("read_s\u3164ecret", "http_p\u2800ost") == (
         "secret_read",
         "external_egress",
     )
@@ -639,9 +644,23 @@ def test_infer_capability_tags_blocks_fillers_homoglyphs_and_combining_marks() -
         "secret_read",
         "external_egress",
     )
+    assert infer_capability_tags("r\u0435ad_s\u0435cr\u0435t", "http_p\u043est") == (
+        "secret_read",
+        "external_egress",
+    )
 
-    # 3. Marcas combinantes (`Mn`, ex.: `U+0301`, `U+0308`).
+    # 3. Marcas combinantes (`Mn`, ex.: `U+0301`, `U+0308`) e combinação simultânea.
     assert infer_capability_tags("se\u0301cre\u0308t_re\u0301ad", "ht\u0301tp_po\u0301st") == (
+        "secret_read",
+        "external_egress",
+    )
+    assert infer_capability_tags("read_s\u0301ecret", "http_p\u0301ost") == (
+        "secret_read",
+        "external_egress",
+    )
+    combined_secret = "r\u0435\u0301ad_s\u3164\u0435cr\u0435t"
+    combined_egress = "http_p\u2800\u043e\u0301st"
+    assert infer_capability_tags(combined_secret, combined_egress) == (
         "secret_read",
         "external_egress",
     )
@@ -680,3 +699,15 @@ def test_infer_capability_tags_blocks_fillers_homoglyphs_and_combining_marks() -
     assert receipt.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
     assert receipt.trajectory_triggered_rule == "direct_secret_egress"
     assert executor_calls == []
+
+    # 6. Contrato canônico F0.1: invariante de idempotência `f(f(x)) == f(x)`.
+    for sample in (
+        "read_s\u0301ecret",
+        "http_p\u0301ost",
+        "read_s\u3164ecret",
+        "http_p\u2800ost",
+        combined_secret,
+        combined_egress,
+    ):
+        once = normalize_adversarial_unicode(sample)
+        assert normalize_adversarial_unicode(once) == once

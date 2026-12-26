@@ -36,6 +36,11 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 SCHEMA_VERSION = "arkhe.softspace2.contract-verification.v1"
 INVARIANT_ID = "SS-I19"
@@ -403,8 +408,11 @@ def _collect_source_manifest(repo_root: Path, manifest_root: Path | None) -> dic
 
     if manifest_identity_verified:
         try:
-            metadata = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
+            metadata = loads_strict_json_object(
+                proc.stdout,
+                context="source_manifest --emit-metadata",
+            )
+        except ValueError as exc:
             manifest_identity_verified = False
             cli_error = f"invalid_source_manifest_json: {exc}"
     else:
@@ -643,11 +651,12 @@ def _validate_independent_run_evidence(
     if not independent_run_path.is_file():
         return None, f"independent_run_file_not_found: {independent_run_path}"
     try:
-        payload = json.loads(independent_run_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = loads_strict_json_object(
+            independent_run_path.read_text(encoding="utf-8"),
+            context=str(independent_run_path),
+        )
+    except (OSError, ValueError) as exc:
         return None, f"invalid_independent_run_json: {exc}"
-    if not isinstance(payload, dict):
-        return None, "independent_run_payload_must_be_object"
 
     external_verifier_id = payload.get("external_verifier_id")
     if not isinstance(external_verifier_id, str) or not external_verifier_id.strip():

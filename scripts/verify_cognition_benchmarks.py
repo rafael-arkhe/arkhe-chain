@@ -7,11 +7,18 @@ import math
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET = ROOT / "cognition/benchmarks/v2/suite.jsonl"
@@ -641,7 +648,7 @@ def parse_jsonl(text: str) -> tuple[list[dict], dict]:
         stripped = line.strip()
         if not stripped:
             continue
-        record = json.loads(stripped)
+        record = loads_strict_json_object(stripped, context=f"line {idx}")
         rtype = record.get("record_type")
         if rtype == "case":
             cases.append(record)
@@ -1100,7 +1107,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    baseline = loads_strict_json_object(
+        args.baseline.read_text(encoding="utf-8"),
+        context=str(args.baseline),
+    )
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         run_a = run_worker_suite(args.dataset, tmp_dir / "run_a.jsonl")
