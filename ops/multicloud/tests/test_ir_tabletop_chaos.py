@@ -2181,6 +2181,494 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
             errors = ir.validate_playbook_containment_alignment(drifted)
             self.assertGreaterEqual(len(errors), 3)
 
+    def test_multi_alert_emits_quarantine_actions_for_all_firing_targets(self) -> None:
+        """Lote multi-alerta emite contenção para todos os alvos firing e rejeita só-resolved."""
+        test_multi_alert_emits_quarantine_actions_for_all_firing_targets()
+
+    def test_json_serialization_disallows_nan_in_ir_and_replicate(self) -> None:
+        """Serialização JSON de ir_quarantine_forensics e replicate.py enforça allow_nan=False."""
+        test_json_serialization_disallows_nan_in_ir_and_replicate()
+
+    def test_verify_forensic_bundle_rejects_sha256sums_path_traversal(self) -> None:
+        """Verificador forense rejeita path traversal ('../outside.txt') em SHA256SUMS.json."""
+        test_verify_forensic_bundle_rejects_sha256sums_path_traversal()
+
+    def test_verify_forensic_bundle_rejects_sha256sums_symlink_escape(self) -> None:
+        """Verificador forense e gerador de manifesto rejeitam symlinks no bundle forense."""
+        test_verify_forensic_bundle_rejects_sha256sums_symlink_escape()
+
+    def test_verify_forensic_bundle_rejects_null_alert_metadata_mttr_bypass(self) -> None:
+        """Verificador forense rejeita incident-metadata.json com alert=null e preserva piso SEV-1."""
+        test_verify_forensic_bundle_rejects_null_alert_metadata_mttr_bypass()
+
+    def test_verify_forensic_bundle_rejects_suppressed_multi_target_alerts(self) -> None:
+        """Verificador forense rejeita supressão de alvos secundários em incidentes multi-alerta."""
+        test_verify_forensic_bundle_rejects_suppressed_multi_target_alerts()
+
+    def test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan(
+        self,
+    ) -> None:
+        """Verificador forense rejeita divergência do alvo primário em quarantine-plan.json."""
+        test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan()
+
+
+def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
+    """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+
+    # Lote com:
+    # - alerts[0]: alerta 'resolved' (deve ser ignorado)
+    # - alerts[1]: pod secundário 'warning' (firing)
+    # - alerts[2]: alerta L5 obrigatório em outro pod (firing -> promovido a alvo primário)
+    # - alerts[3]: terceiro pod distinto (firing -> deve constar em additional_targets)
+    # - alerts[4]: alerta duplicado para o mesmo pod secundário (deve ser deduplicado)
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "resolved",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "arkhe-resolved-pod-0",
+                },
+                "annotations": {"summary": "resolvido"},
+                "startsAt": "2026-12-23T10:00:01Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "warning",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "arkhe-worker-secondary-1",
+                },
+                "annotations": {"summary": "alerta secundario"},
+                "startsAt": "2026-12-23T10:00:05Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "arkhe-primary-l5-0",
+                },
+                "annotations": {"summary": "alerta L5 primario"},
+                "startsAt": "2026-12-23T10:00:10Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "ArkheSocSafetySidecarUnhealthy",
+                    "severity": "critical",
+                    "category": "runtime-safety",
+                    "instance": "127.0.0.1:9101",
+                },
+                "annotations": {"summary": "sidecar secundario"},
+                "startsAt": "2026-12-23T10:00:12Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "info",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "arkhe-worker-secondary-1",
+                },
+                "annotations": {"summary": "duplicado menor severidade"},
+                "startsAt": "2026-12-23T10:00:20Z",
+            },
+        ],
+    }
+
+    batch = ir.parse_alert_batch(multi_webhook, mode="dry-run")
+    assert len(batch) == 3, (
+        f"Esperados 3 alvos firing distintos (resolvido ignorado e duplicado consolidado), obtido {len(batch)}."
+    )
+    assert batch[0].k8s_pod_name == "arkhe-primary-l5-0", (
+        f"Alerta L5 obrigatório deve ser promovido a primário; obtido {batch[0]!r}."
+    )
+    assert all(a.k8s_pod_name != "arkhe-resolved-pod-0" for a in batch)
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-multi-") as tmp:
+        bundle_dir = Path(tmp) / "bundle-multi"
+        _, verification = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T10:00:00Z",
+            contained_at="2026-12-23T10:00:45Z",
+        )
+        assert verification.ok, f"Verificação multi-alvo falhou: {verification.findings}"
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["schema_version"] == ir.QUARANTINE_PLAN_SCHEMA_VERSION
+        # Campos top-level do alvo primário preservados para retrocompatibilidade
+        assert plan["target"]["pod"] == "arkhe-primary-l5-0"
+        assert plan["trace_level"] == "L5"
+        assert plan["network_policy"]["kind"] == "NetworkPolicy"
+
+        additional = plan.get("additional_targets")
+        assert isinstance(additional, list) and len(additional) == 2, (
+            f"Esperados 2 alvos secundários em additional_targets; obtido {additional!r}."
+        )
+
+        # Alvo secundário runtime_instance
+        runtime_entries = [
+            item
+            for item in additional
+            if item.get("target_scope") == ir.AlertTargetScope.RUNTIME_INSTANCE.value
+        ]
+        assert len(runtime_entries) == 1
+        assert runtime_entries[0]["target"]["instance"] == "127.0.0.1:9101"
+        assert runtime_entries[0]["runtime_halt"]["emergency_halt"] is True
+        runtime_actions = {a["action"] for a in runtime_entries[0]["containment_actions"]}
+        assert "enforce_runtime_emergency_halt" in runtime_actions
+
+        # Alvo secundário kubernetes_pod
+        pod_entries = [
+            item
+            for item in additional
+            if item.get("target_scope") == ir.AlertTargetScope.KUBERNETES_POD.value
+        ]
+        assert len(pod_entries) == 1
+        assert pod_entries[0]["target"]["pod"] == "arkhe-worker-secondary-1"
+        assert pod_entries[0]["network_policy"]["kind"] == "NetworkPolicy"
+        assert pod_entries[0]["network_policy"]["spec"]["ingress"] == []
+        assert pod_entries[0]["network_policy"]["spec"]["egress"] == []
+        pod_actions = {a["action"] for a in pod_entries[0]["containment_actions"]}
+        assert "disconnect_service_endpoints" in pod_actions
+        assert "apply_quarantine_network_policy" in pod_actions
+
+        # Negativo: remover additional_targets e recalcular SHA256SUMS deve falhar no verificador
+        tampered_plan = dict(plan)
+        tampered_plan["additional_targets"] = []
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        tampered_res = ir.verify_forensic_bundle(bundle_dir)
+        assert not tampered_res.ok
+        tampered_codes = {f.code for f in tampered_res.findings}
+        assert ir.ADDITIONAL_TARGETS_MISSING_CODE in tampered_codes
+
+    # Negativo fail-closed: lote contendo apenas alertas 'resolved' deve ser rejeitado
+    resolved_only_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "resolved",
+        "alerts": [
+            {
+                "status": "resolved",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "arkhe-resolved-only-0",
+                },
+                "annotations": {"summary": "apenas resolvido"},
+                "startsAt": "2026-12-23T10:00:01Z",
+            }
+        ],
+    }
+    try:
+        ir.parse_alert_batch(resolved_only_webhook, mode="dry-run")
+    except ValueError as exc:
+        assert ir.NO_FIRING_ALERTS_ERROR_CODE in str(exc), (
+            f"Erro de lote só-resolved deve mencionar {ir.NO_FIRING_ALERTS_ERROR_CODE}: {exc}"
+        )
+    else:
+        raise AssertionError("parse_alert_batch deveria rejeitar fail-closed lote só-resolved.")
+
+
+def test_mandatory_l5_alert_enforces_sev1_floor_against_info_downgrade() -> None:
+    """Falha se o piso SEV-1 para alertas L5 obrigatórios for removido."""
+    downgraded_l5_payloads = (
+        {
+            "receiver": "arkhe-soc-ir-webhook",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocIndicatorRemovalDetected",
+                        "severity": "info",
+                        "category": "defense_evasion",
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": "arkhe-audit-pod-0",
+                    },
+                    "annotations": {"summary": "tentativa downgrade info"},
+                    "startsAt": "2026-12-23T11:00:05Z",
+                }
+            ],
+        },
+        {
+            "receiver": "arkhe-soc-ir-webhook",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomExfilAlert",
+                        "severity": "low",
+                        "category": "ai-exfiltration",
+                        "tenant_id": "tenant-exfil-01",
+                    },
+                    "annotations": {"summary": "tentativa downgrade low em categoria L5"},
+                    "startsAt": "2026-12-23T11:00:05Z",
+                }
+            ],
+        },
+        {
+            "receiver": "arkhe-soc-ir-webhook",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocL10QuarantineActive",
+                        "severity": "warning",
+                        "category": "l10-quarantine",
+                        "instance": "127.0.0.1:9100",
+                    },
+                    "annotations": {"summary": "tentativa downgrade warning em L10"},
+                    "startsAt": "2026-12-23T11:00:05Z",
+                }
+            ],
+        },
+    )
+
+    for idx, payload in enumerate(downgraded_l5_payloads):
+        batch = ir.parse_alert_batch(payload, mode="dry-run")
+        assert len(batch) == 1
+        assert batch[0].severity_level == "SEV-1", (
+            f"Alerta L5 obrigatório #{idx} não impôs piso SEV-1 (obtido: {batch[0].severity_level!r})."
+        )
+        assert batch[0].requires_l5 is True
+
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-l5-floor-{idx}-") as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+            # MTTR = 400s (> 300s SEV-1, mas < 900s SEV-2 e < 1800s SEV-3): deve falhar SLA!
+            summary, verification = ir.execute_incident_response(
+                payload,
+                mode="dry-run",
+                output_dir=bundle_dir,
+                detected_at="2026-12-23T11:00:00Z",
+                contained_at="2026-12-23T11:06:45Z",
+            )
+            assert summary["timeline"]["playbook_containment_ceiling_seconds"] == 300.0
+            assert not verification.ok, (
+                f"Alerta L5 #{idx} com MTTR=400s deveria violar o teto SEV-1 (300s)."
+            )
+            codes = {f.code for f in verification.findings}
+            assert "MTTR_SLA_EXCEEDED" in codes
+            timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+            assert timeline["playbook_containment_ceiling_seconds"] == 300.0
+            assert timeline["playbook_mttr_ceiling_seconds"] == 300.0
+
+    # Valida também a matriz completa de downgrade info/warning em alertas L5 via parse_alert_payload
+    cases = [
+        ("ArkheSocIndicatorRemovalDetected", "defense_evasion", "info"),
+        ("ArkheSocIndicatorRemovalDetected", "defense_evasion", "warning"),
+        ("ArkheSocAiEgressDlpExfiltrationDetected", "ai-exfiltration", "info"),
+        ("ArkheSocAiEgressDlpExfiltrationDetected", "ai-exfiltration", "warning"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-l5-floor-matrix-") as tmp:
+        for idx, (alertname, category, downgraded_sev) in enumerate(cases):
+            payload = {
+                "receiver": "arkhe-soc-ir-webhook",
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": alertname,
+                            "severity": downgraded_sev,
+                            "category": category,
+                            "k8s_ns_name": "arkhe-prod",
+                            "k8s_pod_name": f"arkhe-l5-downgrade-{idx}",
+                        },
+                        "startsAt": "2026-12-20T18:00:00Z",
+                    }
+                ],
+            }
+            ctx = ir.parse_alert_payload(payload, mode="dry-run")
+            assert ctx.severity_level == "SEV-1", (
+                f"{alertname} com severity={downgraded_sev!r} foi rebaixado para {ctx.severity_level!r}."
+            )
+            assert ctx.requires_l5 is True
+
+            bundle_dir = Path(tmp) / f"bundle-{idx}"
+            summary, verification = ir.execute_incident_response(
+                payload,
+                mode="dry-run",
+                output_dir=bundle_dir,
+                detected_at="2026-12-20T18:00:00Z",
+                contained_at="2026-12-20T18:05:50Z",
+            )
+            assert summary["timeline"]["playbook_containment_ceiling_seconds"] == 300.0
+            assert not verification.ok, (
+                f"{alertname} com MTTR=350s deveria falhar SLA SEV-1 (300s)."
+            )
+            codes = {finding.code for finding in verification.findings}
+            assert "MTTR_SLA_EXCEEDED" in codes
+
+
+def test_verify_forensic_bundle_rejects_inflated_mttr_ceiling() -> None:
+    """Falha se a validação cruzada do teto MTTR em _verify_timeline for removida."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-x9k2p",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-inflated-mttr-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:30Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        # Adulterar timeline.json com MTTR=1200s e teto auto-declarado inflado=1800s em incidente SEV-1
+        timeline_path = bundle_dir / "timeline.json"
+        tampered_timeline = {
+            "schema_version": ir.SCHEMA_VERSION,
+            "detected_at": "2026-12-23T12:00:00Z",
+            "alerted_at": "2026-12-23T12:00:00Z",
+            "contained_at": "2026-12-23T12:20:00Z",
+            "mttd_seconds": 0.0,
+            "mttr_containment_seconds": 1200.0,
+            "playbook_containment_ceiling_seconds": 1800.0,
+            "playbook_mttr_ceiling_seconds": 1800.0,
+            "within_mttr_sla": True,
+        }
+        timeline_path.write_text(
+            json.dumps(tampered_timeline, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou teto MTTR inflado (1800s) em incidente SEV-1 com MTTR=1200s."
+        )
+        codes = {f.code for f in result.findings}
+        assert ir.TIMELINE_CEILING_INFLATED_CODE in codes, (
+            f"Esperado {ir.TIMELINE_CEILING_INFLATED_CODE} nos achados; obtido {codes}."
+        )
+        assert ir.MTTR_CEILING_INFLATED_CODE in codes, (
+            f"Esperado {ir.MTTR_CEILING_INFLATED_CODE} nos achados; obtido {codes}."
+        )
+        assert "MTTR_SLA_EXCEEDED" in codes, (
+            f"Esperado MTTR_SLA_EXCEEDED nos achados; obtido {codes}."
+        )
+
+        # Adulterar severity_level em incident-metadata.json (SEV-1 -> SEV-3) mantendo alert critical
+        meta_path = bundle_dir / "incident-metadata.json"
+        tampered_sev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tampered_sev_meta["alert"]["severity_level"] = "SEV-3"
+        meta_path.write_text(
+            json.dumps(tampered_sev_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed_sev = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed_sev, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        result_sev = ir.verify_forensic_bundle(bundle_dir)
+        assert not result_sev.ok
+        codes_sev = {f.code for f in result_sev.findings}
+        assert ir.TIMELINE_SEVERITY_MISMATCH_CODE in codes_sev, (
+            f"Esperado {ir.TIMELINE_SEVERITY_MISMATCH_CODE}, obtido: {codes_sev}"
+        )
+
+        # Também verificar que adulterar incident-metadata.json para rebaixar alerta L5 a SEV-3 falha
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["alert"]["alertname"] = "ArkheSocIndicatorRemovalDetected"
+        meta["alert"]["category"] = "defense_evasion"
+        meta["alert"]["severity"] = "info"
+        meta["alert"]["severity_level"] = "SEV-3"
+        meta_path.write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed_l5 = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed_l5, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        l5_result = ir.verify_forensic_bundle(bundle_dir)
+        assert not l5_result.ok
+        l5_codes = {f.code for f in l5_result.findings}
+        assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in l5_codes
+        assert ir.TIMELINE_SEVERITY_MISMATCH_CODE in l5_codes
+        assert ir.MTTR_CEILING_INFLATED_CODE in l5_codes
+
+
+def test_json_serialization_disallows_nan_in_ir_and_replicate() -> None:
+    """Garante allow_nan=False em ir_quarantine_forensics.py e ops/multicloud/evidence/replicate.py."""
+    evidence_dir = str(ROOT / "ops/multicloud/evidence")
+    if evidence_dir not in sys.path:
+        sys.path.insert(0, evidence_dir)
+    import replicate as evidence_replicate  # noqa: E402
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        try:
+            evidence_replicate.canonical({"metric": bad_val})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"replicate.canonical() deveria rejeitar {bad_val!r} com allow_nan=False."
+            )
+
+    # Auditoria estrutural: nenhuma chamada json.dumps em ir_quarantine_forensics.py ou replicate.py sem allow_nan=False
+    import ast
+
+    for target_path in (IR_CLI_PATH, ROOT / "ops/multicloud/evidence/replicate.py"):
+        tree = ast.parse(target_path.read_text(encoding="utf-8"), filename=str(target_path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "dumps"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+            ):
+                allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
+                assert (
+                    allow_nan_kw is not None
+                    and isinstance(allow_nan_kw.value, ast.Constant)
+                    and allow_nan_kw.value.value is False
+                ), (
+                    f"{target_path.name}:{node.lineno} chama json.dumps sem allow_nan=False explícito."
+                )
+
 
 def test_multi_alert_selects_highest_priority_firing_l5_alert() -> None:
     """Webhook multi-alerta ignora resolved e prioriza MANDATORY_L5 > SEV-1 > SEV-2 > SEV-3."""
@@ -2372,127 +2860,6 @@ def test_all_resolved_webhook_fails_closed() -> None:
     assert legacy_ctx.resolved_alerts_ignored == 0
 
 
-def test_mandatory_l5_alert_enforces_sev1_floor_against_info_downgrade() -> None:
-    """Alertas obrigatórios L5 mantêm piso imutável SEV-1 (300s) contra rebaixamento info/warning."""
-    cases = [
-        ("ArkheSocIndicatorRemovalDetected", "defense_evasion", "info"),
-        ("ArkheSocIndicatorRemovalDetected", "defense_evasion", "warning"),
-        ("ArkheSocAiEgressDlpExfiltrationDetected", "ai-exfiltration", "info"),
-        ("ArkheSocAiEgressDlpExfiltrationDetected", "ai-exfiltration", "warning"),
-    ]
-    with tempfile.TemporaryDirectory(prefix="arkhe-ir-l5-floor-") as tmp:
-        for idx, (alertname, category, downgraded_sev) in enumerate(cases):
-            payload = {
-                "receiver": "arkhe-soc-ir-webhook",
-                "status": "firing",
-                "alerts": [
-                    {
-                        "status": "firing",
-                        "labels": {
-                            "alertname": alertname,
-                            "severity": downgraded_sev,
-                            "category": category,
-                            "k8s_ns_name": "arkhe-prod",
-                            "k8s_pod_name": f"arkhe-l5-downgrade-{idx}",
-                        },
-                        "startsAt": "2026-12-20T18:00:00Z",
-                    }
-                ],
-            }
-            ctx = ir.parse_alert_payload(payload, mode="dry-run")
-            assert ctx.severity_level == "SEV-1", (
-                f"{alertname} com severity={downgraded_sev!r} foi rebaixado para {ctx.severity_level!r}."
-            )
-            assert ctx.requires_l5 is True
-
-            # Contenção em 350s excede o piso SEV-1 de 300s (mas passaria em SEV-2 900s / SEV-3 1800s)
-            bundle_dir = Path(tmp) / f"bundle-{idx}"
-            summary, verification = ir.execute_incident_response(
-                payload,
-                mode="dry-run",
-                output_dir=bundle_dir,
-                detected_at="2026-12-20T18:00:00Z",
-                contained_at="2026-12-20T18:05:50Z",
-            )
-            assert summary["timeline"]["playbook_containment_ceiling_seconds"] == 300.0
-            assert not verification.ok, (
-                f"{alertname} com MTTR=350s deveria falhar SLA SEV-1 (300s)."
-            )
-            codes = {finding.code for finding in verification.findings}
-            assert "MTTR_SLA_EXCEEDED" in codes
-
-
-def test_verify_forensic_bundle_rejects_inflated_mttr_ceiling() -> None:
-    """Verificador forense rejeita teto MTTR inflado ou severidade adulterada em timeline.json."""
-    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
-    webhook = _build_alertmanager_webhook(
-        soc_rules["ArkheSocFalcoShellInContainer"],
-        namespace="arkhe-prod",
-        pod="arkhe-api-ceiling-tamper-0",
-        starts_at="2026-12-20T18:00:00Z",
-    )
-
-    with tempfile.TemporaryDirectory(prefix="arkhe-ir-ceiling-tamper-") as tmp:
-        bundle_dir = Path(tmp) / "bundle"
-        _summary, verification = ir.execute_incident_response(
-            webhook,
-            mode="dry-run",
-            output_dir=bundle_dir,
-            detected_at="2026-12-20T18:00:00Z",
-            contained_at="2026-12-20T18:00:30Z",
-        )
-        assert verification.ok, f"Bundle inicial inválido: {verification.findings}"
-
-        # 1. Adulterar timeline.json inflando o teto para 1800s com MTTR=1200s e recalcular SHA256SUMS
-        timeline_path = bundle_dir / "timeline.json"
-        tampered_timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
-        tampered_timeline["contained_at"] = "2026-12-20T18:20:00Z"
-        tampered_timeline["mttr_containment_seconds"] = 1200.0
-        tampered_timeline["playbook_containment_ceiling_seconds"] = 1800.0
-        tampered_timeline["playbook_mttr_ceiling_seconds"] = 1800.0
-        tampered_timeline["within_mttr_sla"] = True
-        timeline_path.write_text(
-            json.dumps(tampered_timeline, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-        recomputed = ir.build_sha256sums_manifest(bundle_dir)
-        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
-            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-
-        result = ir.verify_forensic_bundle(bundle_dir)
-        assert not result.ok, (
-            "verify_forensic_bundle aceitou indevidamente bundle SEV-1 com teto inflado (1800s) e MTTR=1200s."
-        )
-        codes = {finding.code for finding in result.findings}
-        assert ir.TIMELINE_CEILING_INFLATED_CODE in codes, (
-            f"Esperado {ir.TIMELINE_CEILING_INFLATED_CODE}, obtido: {codes}"
-        )
-        assert "MTTR_SLA_EXCEEDED" in codes, f"Esperado MTTR_SLA_EXCEEDED, obtido: {codes}"
-
-        # 2. Adulterar severity_level em incident-metadata.json (SEV-1 -> SEV-3) mantendo alert critical
-        meta_path = bundle_dir / "incident-metadata.json"
-        tampered_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        tampered_meta["alert"]["severity_level"] = "SEV-3"
-        meta_path.write_text(
-            json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-        recomputed_meta = ir.build_sha256sums_manifest(bundle_dir)
-        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
-            json.dumps(recomputed_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-
-        result_sev = ir.verify_forensic_bundle(bundle_dir)
-        assert not result_sev.ok
-        codes_sev = {finding.code for finding in result_sev.findings}
-        assert ir.TIMELINE_SEVERITY_MISMATCH_CODE in codes_sev, (
-            f"Esperado {ir.TIMELINE_SEVERITY_MISMATCH_CODE}, obtido: {codes_sev}"
-        )
-
-
 def test_forensic_json_serialization_rejects_nan_infinity() -> None:
     """Serialização JSON forense e de replicação rejeita NaN/Infinity com allow_nan=False."""
     evidence_dir = str(ROOT / "ops/multicloud/evidence")
@@ -2545,6 +2912,311 @@ def test_forensic_json_serialization_rejects_nan_infinity() -> None:
                     )
     finally:
         ir._capture_process_socket_snapshot = original_snapshot_fn
+
+
+def test_verify_forensic_bundle_rejects_sha256sums_path_traversal() -> None:
+    """Case I: '../outside.txt' em SHA256SUMS.json deve falhar com BUNDLE_PATH_TRAVERSAL."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        namespace="arkhe-prod",
+        pod="pod-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-path-traversal-") as tmp:
+        tmp_path = Path(tmp)
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("external sensitive content\n", encoding="utf-8")
+
+        bundle_dir = tmp_path / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        sums_path = bundle_dir / ir.SHA256SUMS_FILENAME
+        sums_doc = json.loads(sums_path.read_text(encoding="utf-8"))
+        sums_doc["bundle_files"]["../outside.txt"] = {
+            "sha256": ir.compute_file_sha256(outside_file),
+            "size_bytes": outside_file.stat().st_size,
+        }
+        sums_doc["manifest_digest_sha256"] = hashlib.sha256(
+            ir._canonical_json_bytes(sums_doc["bundle_files"])
+        ).hexdigest()
+        sums_path.write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou entrada de path traversal '../outside.txt' em SHA256SUMS.json."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.BUNDLE_PATH_TRAVERSAL_CODE in codes, (
+            f"Esperado {ir.BUNDLE_PATH_TRAVERSAL_CODE} nos achados; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_sha256sums_symlink_escape() -> None:
+    """Case L: symlink 'extra-link.txt -> ../ext.txt' deve falhar com BUNDLE_SYMLINK_FORBIDDEN."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        namespace="arkhe-prod",
+        pod="pod-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-symlink-escape-") as tmp:
+        tmp_path = Path(tmp)
+        ext_file = tmp_path / "ext.txt"
+        ext_file.write_text("outside symlink target\n", encoding="utf-8")
+
+        bundle_dir = tmp_path / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        link_path = bundle_dir / "extra-link.txt"
+        link_path.symlink_to(Path("..") / "ext.txt")
+
+        # build_sha256sums_manifest deve rejeitar symlinks com ValueError
+        try:
+            ir.build_sha256sums_manifest(bundle_dir)
+        except ValueError as exc:
+            assert ir.BUNDLE_SYMLINK_FORBIDDEN_CODE in str(exc), (
+                f"Erro de build_sha256sums_manifest deve mencionar {ir.BUNDLE_SYMLINK_FORBIDDEN_CODE}: {exc}"
+            )
+        else:
+            raise AssertionError(
+                "build_sha256sums_manifest aceitou symlink 'extra-link.txt' sem levantar ValueError."
+            )
+
+        sums_path = bundle_dir / ir.SHA256SUMS_FILENAME
+        sums_doc = json.loads(sums_path.read_text(encoding="utf-8"))
+        sums_doc["bundle_files"]["extra-link.txt"] = {
+            "sha256": ir.compute_file_sha256(ext_file),
+            "size_bytes": ext_file.stat().st_size,
+        }
+        sums_doc["manifest_digest_sha256"] = hashlib.sha256(
+            ir._canonical_json_bytes(sums_doc["bundle_files"])
+        ).hexdigest()
+        sums_path.write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou symlink 'extra-link.txt -> ../ext.txt' em SHA256SUMS.json."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.BUNDLE_SYMLINK_FORBIDDEN_CODE in codes, (
+            f"Esperado {ir.BUNDLE_SYMLINK_FORBIDDEN_CODE} nos achados; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_null_alert_metadata_mttr_bypass() -> None:
+    """Case E: 'alert': null em bundle SEV-1/L5 com MTTR inflado deve falhar com INCIDENT_METADATA_ALERT_MISSING."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocIndicatorRemovalDetected"],
+        namespace="arkhe-prod",
+        pod="pod-l5-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-null-alert-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        meta_path = bundle_dir / "incident-metadata.json"
+        tampered_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tampered_meta["alert"] = None
+        meta_path.write_text(
+            json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        timeline_path = bundle_dir / "timeline.json"
+        tampered_timeline = {
+            "schema_version": ir.SCHEMA_VERSION,
+            "detected_at": "2026-12-23T12:00:00Z",
+            "alerted_at": "2026-12-23T12:00:00Z",
+            "contained_at": "2026-12-23T12:20:00Z",
+            "mttd_seconds": 0.0,
+            "mttr_containment_seconds": 1200.0,
+            "playbook_containment_ceiling_seconds": 1800.0,
+            "playbook_mttr_ceiling_seconds": 1800.0,
+            "within_mttr_sla": True,
+        }
+        timeline_path.write_text(
+            json.dumps(tampered_timeline, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou incident-metadata.json com alert=null e MTTR inflado."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.INCIDENT_METADATA_ALERT_MISSING_CODE in codes, (
+            f"Esperado {ir.INCIDENT_METADATA_ALERT_MISSING_CODE} nos achados; obtido {codes}."
+        )
+        assert ir.TIMELINE_CEILING_INFLATED_CODE in codes, (
+            f"Esperado {ir.TIMELINE_CEILING_INFLATED_CODE} preservado pelo piso SEV-1; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_suppressed_multi_target_alerts() -> None:
+    """Case B: firing_alerts_count=2 + secondary_alertnames com additional_alerts removido e additional_targets=[] deve falhar."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-1",
+                },
+                "annotations": {"summary": "alvo primario"},
+                "startsAt": "2026-12-23T12:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-2",
+                },
+                "annotations": {"summary": "alvo secundario"},
+                "startsAt": "2026-12-23T12:00:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-suppressed-multi-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        meta_path = bundle_dir / "incident-metadata.json"
+        tampered_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert tampered_meta["firing_alerts_count"] == 2
+        assert tampered_meta["secondary_alertnames"] == [shell_rule["alertname"]]
+        tampered_meta.pop("additional_alerts", None)
+        meta_path.write_text(
+            json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        plan_path = bundle_dir / "quarantine-plan.json"
+        tampered_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        tampered_plan["additional_targets"] = []
+        plan_path.write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou bundle multi-alvo com additional_alerts removido e additional_targets=[]."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.MULTI_TARGET_COUNT_MISMATCH_CODE in codes, (
+            f"Esperado {ir.MULTI_TARGET_COUNT_MISMATCH_CODE} nos achados; obtido {codes}."
+        )
+
+
+def test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan() -> None:
+    """Case D: quarantine-plan.json com target.pod='pod-OTHER' vs metadata 'pod-1' deve falhar com QUARANTINE_TARGET_MISMATCH."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    webhook = _build_alertmanager_webhook(
+        soc_rules["ArkheSocFalcoShellInContainer"],
+        namespace="arkhe-prod",
+        pod="pod-1",
+        starts_at="2026-12-23T12:00:00Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-target-mismatch-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T12:00:00Z",
+            contained_at="2026-12-23T12:00:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        plan_path = bundle_dir / "quarantine-plan.json"
+        tampered_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        tampered_plan["target"]["pod"] = "pod-OTHER"
+        plan_path.write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+        result = ir.verify_forensic_bundle(bundle_dir)
+        assert not result.ok, (
+            "verify_forensic_bundle aceitou quarantine-plan.json com target.pod divergente de incident-metadata.json."
+        )
+        codes = {finding.code for finding in result.findings}
+        assert ir.QUARANTINE_TARGET_MISMATCH_CODE in codes, (
+            f"Esperado {ir.QUARANTINE_TARGET_MISMATCH_CODE} nos achados; obtido {codes}."
+        )
 
 
 if __name__ == "__main__":

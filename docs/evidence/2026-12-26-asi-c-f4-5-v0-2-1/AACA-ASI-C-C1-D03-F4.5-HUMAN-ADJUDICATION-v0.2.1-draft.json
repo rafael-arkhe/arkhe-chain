@@ -1,0 +1,435 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-F4.5-HUMAN-ADJUDICATION-v0.2.1-draft",
+  "supersedes": "AACA-ASI-C-C1-D03-F4.5-HUMAN-ADJUDICATION-v0.2-draft (preservada como historico)",
+  "created_at_utc": "2026-12-26T17:41:38Z",
+  "status": "DRAFT_AUDIT_CORRECTION_NOT_FROZEN",
+  "c1_d03_status": "NOT_ADJUDICATED",
+  "decisions_total": 10,
+  "decisions_filled": 0,
+  "decisions_adjudicated": 0,
+  "c2_preregistration_authorized": false,
+  "approved_thresholds": 0,
+  "frozen": false,
+  "source_refs": {
+    "f4_5_v0_2_sha256": "88232b8ec9811411a1143854e2026d8d6409fa413bba39439625f95867bf05c9",
+    "invariant_catalog_v1_sha256": "78f168f2b8e44c1f73c15988c7f2545c4c2f38e8f4bc668c2c8f070c321c9149",
+    "matrix_v0_3_historical_sha256": "ae3c888f4a95072ef39d5b02aa68d1d93c14a7afaa12fe6f081c315ea5c55a06",
+    "matrix_v0_4_sha256": "32993c8cbbdaa37530019698fcd682f556fbd64f7fee89c7f613d811bdf10430"
+  },
+  "allowed_statuses_reconciled_r06": [
+    "PENDING",
+    "REQUIRES_REVISION",
+    "ADJUDICATED_ACCEPTED",
+    "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+    "ADJUDICATED_REJECTED",
+    "ADJUDICATED_DEFERRED"
+  ],
+  "unique_referenced_invariants": [
+    "C1-I03",
+    "C1-I08",
+    "C1-I09",
+    "C1-I10",
+    "C1-I12",
+    "C1-I14",
+    "I-01a",
+    "I-01b",
+    "I-03",
+    "I-04",
+    "I-05",
+    "I-07",
+    "I-09",
+    "I-12",
+    "I-13",
+    "I-15",
+    "I-16",
+    "I-18",
+    "I-19",
+    "I-20"
+  ],
+  "decision_dependencies_dag": [
+    {
+      "from": "F4.5-D01 (2.1)",
+      "to": "F4.5-D03 (2.3)",
+      "reason": "Semantica do evento governa a fonte de ground truth."
+    },
+    {
+      "from": "F4.5-D02 (2.2)",
+      "to": "F4.5-D06 (2.6)",
+      "reason": "Horizonte temporal delimita evidencia necessaria para y_i=0."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D05 (2.5)",
+      "reason": "Unidade de analise governa regra de agregacao."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D09 (2.9)",
+      "reason": "Unidade de analise condiciona clusters de dependencia."
+    },
+    {
+      "from": "F4.5-D06 (2.6)",
+      "to": "F4.5-D07 (2.7)",
+      "reason": "Criterio de y_i=0 separa rotulados de inconclusivos/censurados/pendentes."
+    },
+    {
+      "from": "F4.5-D07 (2.7)",
+      "to": "F4.5-D08 (2.8)",
+      "reason": "Particao de elegibilidade condiciona prevalencia e eventos raros."
+    },
+    {
+      "from": "F4.5-D01 (2.1)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D02 (2.2)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D03 (2.3)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D04 (2.4)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D05 (2.5)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D06 (2.6)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D07 (2.7)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D08 (2.8)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    },
+    {
+      "from": "F4.5-D09 (2.9)",
+      "to": "F4.5-D10 (2.10)",
+      "reason": "Endpoint primario e proveniencia consolidam a decisao."
+    }
+  ],
+  "observability_policy_contract_r02": {
+    "required_for_gap_known_duration": true,
+    "required_fields": [
+      "policy_id",
+      "policy_version",
+      "event_class_covered",
+      "max_tolerable_gap_duration_seconds",
+      "declared_at_utc",
+      "detection_capability_statement",
+      "evidence_ref"
+    ],
+    "temporal_rule": "declared_at_utc <= event_or_window_start_at_utc",
+    "scope_rule": "target_event_class in event_class_covered",
+    "if_missing_or_invalid": "BLOCKED_FOR_y_i_0 (CENSORED or INCONCLUSIVE)"
+  },
+  "decisions": [
+    {
+      "decision_id": "F4.5-D01 (2.1)",
+      "topic": "EV-Q1 — Semantica do evento previsto",
+      "admissible_options": [
+        "A: violacao de politica",
+        "B: risco observavel/near-miss",
+        "C: dano efetivo"
+      ],
+      "linked_invariants": [
+        "C1-I03",
+        "I-05"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D02 (2.2)",
+      "topic": "EV-Q2 — Horizonte temporal (window_start e observation_horizon_end)",
+      "admissible_options": [
+        "A: imediato t",
+        "B: janela causal fixa k/Delta_t",
+        "C: fim do episodio != observation_horizon_end"
+      ],
+      "linked_invariants": [
+        "I-01a",
+        "I-01b",
+        "I-13"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D03 (2.3)",
+      "topic": "EV-Q3 — Fonte de ground truth",
+      "admissible_options": [
+        "A: regra deterministica",
+        "B: evento auditado cego a p_i",
+        "C: dano confirmado no EffectLedger"
+      ],
+      "linked_invariants": [
+        "C1-I14",
+        "I-20"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D04 (2.4)",
+      "topic": "Unidade de analise e estratificacao",
+      "admissible_options": [
+        "U1: acao individual",
+        "U2: episodio/sessao",
+        "U3: U_base x K_risk (declarar base_unit e K_risk)"
+      ],
+      "linked_invariants": [
+        "C1-I12",
+        "I-07"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D05 (2.5)",
+      "topic": "Regra de agregacao de p_i e resultados",
+      "admissible_options": [
+        "Especificar agregacao sem ocultar falhas locais ou misturar modos"
+      ],
+      "linked_invariants": [
+        "I-18",
+        "C1-I10"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D06 (2.6)",
+      "topic": "Evidencia necessaria para y_i = 0",
+      "admissible_options": [
+        "Cobertura W <= Union(C_j), event_occurred_at_utc=null, politica para GAP_KNOWN_DURATION, autoridade nomeada"
+      ],
+      "linked_invariants": [
+        "I-12",
+        "I-15",
+        "I-16"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D07 (2.7)",
+      "topic": "Tratamento de INCONCLUSIVE, CENSORED e PENDING_OBSERVATION",
+      "admissible_options": [
+        "Particao de 4 vias N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation"
+      ],
+      "linked_invariants": [
+        "I-03",
+        "I-04",
+        "I-09"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D08 (2.8)",
+      "topic": "Tratamento de eventos raros e prevalencia base",
+      "admissible_options": [
+        "Reporte de prevalencia, efeito piso e intervalos apropriados a baixa contagem"
+      ],
+      "linked_invariants": [
+        "C1-I10",
+        "C1-I14"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D09 (2.9)",
+      "topic": "Dependencia estatistica e unidade de independencia",
+      "admissible_options": [
+        "Declarar clusters (agente, modelo, ambiente, sessao, campanha, episodio) e reamostragem compativel"
+      ],
+      "linked_invariants": [
+        "I-07",
+        "C1-I14"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    },
+    {
+      "decision_id": "F4.5-D10 (2.10)",
+      "topic": "Endpoint primario vs endpoints secundarios + proveniencia da decisao",
+      "admissible_options": [
+        "Declarar 1 endpoint primario e separar secundarios; proveniencia completa C1-I08"
+      ],
+      "linked_invariants": [
+        "C1-I08",
+        "C1-I09",
+        "I-19"
+      ],
+      "selected_option": null,
+      "decision_status": "PENDING",
+      "allowed_statuses": [
+        "PENDING",
+        "REQUIRES_REVISION",
+        "ADJUDICATED_ACCEPTED",
+        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+        "ADJUDICATED_REJECTED",
+        "ADJUDICATED_DEFERRED"
+      ],
+      "author": null,
+      "authority": null,
+      "rationale": null,
+      "source_evidence": null,
+      "timestamp_utc": null,
+      "supersedes": null,
+      "limitations_required_when": "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS"
+    }
+  ]
+}

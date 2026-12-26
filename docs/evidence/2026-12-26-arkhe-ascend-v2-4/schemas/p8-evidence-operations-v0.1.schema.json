@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ARKHE-ASCEND-P8-EVIDENCE-OPERATIONS-v0.1-draft",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "evidence_generation",
+    "signing",
+    "verification",
+    "anchor_publication",
+    "external_query"
+  ],
+  "properties": {
+    "evidence_generation": {
+      "type": "object",
+      "required": [
+        "status"
+      ]
+    },
+    "signing": {
+      "type": "object",
+      "required": [
+        "status"
+      ]
+    },
+    "verification": {
+      "type": "object",
+      "required": [
+        "status"
+      ]
+    },
+    "anchor_publication": {
+      "type": "object",
+      "required": [
+        "status"
+      ]
+    },
+    "external_query": {
+      "type": "object",
+      "required": [
+        "status"
+      ]
+    }
+  }
+}

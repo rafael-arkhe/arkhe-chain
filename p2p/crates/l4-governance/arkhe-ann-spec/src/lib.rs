@@ -98,6 +98,7 @@ impl EnvelopeStatus {
 /// A ordem dos campos é estritamente lexicográfica para preservar serialização JSON
 /// determinística (`AKG-CBOR-v1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NumericalEnvelope {
     /// Limite máximo do número de condição (escalado por [`FIXED_POINT_SCALE`]).
     pub max_condition_number_fp: u64,
@@ -217,6 +218,7 @@ impl Default for NumericalEnvelope {
 /// All values are represented as fixed-point integers scaled by [`FIXED_POINT_SCALE`]
 /// so serialized states contain zero floating-point values (`AKG-CBOR-v1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConvergenceBounds {
     /// Maximum permissible entropy (scaled by [`FIXED_POINT_SCALE`]).
     pub max_entropy_fp: u64,
@@ -386,6 +388,7 @@ impl ConvergenceBounds {
 
 /// Deterministic fixed-point metrics reported for a single neural weight update step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepMetrics {
     /// Weight norm scaled by [`FIXED_POINT_SCALE`].
     pub weight_norm_fp: u64,
@@ -507,6 +510,7 @@ pub struct WindingAccumulatorState {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawWindingAccumulatorState {
     winding_index: u64,
     accumulator_hash: Digest32,
@@ -1423,5 +1427,58 @@ mod tests {
             looser_iter.validate_against_policy(&strict_policy),
             Err(AnnSpecError::ConvergenceViolation)
         );
+    }
+
+    #[test]
+    fn test_deny_unknown_fields_on_core_accumulator_structs() {
+        // NumericalEnvelope: objeto limpo desserializa; campo desconhecido deve ser rejeitado.
+        let mut envelope_json = serde_json::to_value(NumericalEnvelope::default()).unwrap();
+        assert!(serde_json::from_value::<NumericalEnvelope>(envelope_json.clone()).is_ok());
+        envelope_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_envelope_field".to_string(), serde_json::json!(true));
+        assert!(serde_json::from_value::<NumericalEnvelope>(envelope_json).is_err());
+
+        // ConvergenceBounds: campo desconhecido na raiz deve ser rejeitado.
+        let custom_bounds = ConvergenceBounds::default()
+            .with_numerical_envelope(
+                NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 100).unwrap(),
+            )
+            .unwrap();
+        let mut bounds_json = serde_json::to_value(custom_bounds).unwrap();
+        assert!(serde_json::from_value::<ConvergenceBounds>(bounds_json.clone()).is_ok());
+        bounds_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_bounds_field".to_string(), serde_json::json!(123));
+        assert!(serde_json::from_value::<ConvergenceBounds>(bounds_json).is_err());
+
+        // ConvergenceBounds: campo desconhecido aninhado em numerical_envelope deve ser rejeitado.
+        let mut nested_bounds_json = serde_json::to_value(custom_bounds).unwrap();
+        nested_bounds_json["numerical_envelope"]
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_nested_envelope".to_string(), serde_json::json!("x"));
+        assert!(serde_json::from_value::<ConvergenceBounds>(nested_bounds_json).is_err());
+
+        // StepMetrics: objeto limpo desserializa; campo desconhecido deve ser rejeitado.
+        let mut metrics_json = serde_json::to_value(valid_metrics()).unwrap();
+        assert!(serde_json::from_value::<StepMetrics>(metrics_json.clone()).is_ok());
+        metrics_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_metric_field".to_string(), serde_json::json!(42));
+        assert!(serde_json::from_value::<StepMetrics>(metrics_json).is_err());
+
+        // WindingAccumulatorState (via RawWindingAccumulatorState): campo desconhecido deve ser rejeitado.
+        let state = WindingAccumulatorState::try_new(100, 8, custom_bounds).unwrap();
+        let mut state_json = serde_json::to_value(&state).unwrap();
+        assert!(serde_json::from_value::<WindingAccumulatorState>(state_json.clone()).is_ok());
+        state_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_accumulator_field".to_string(), serde_json::json!(1));
+        assert!(serde_json::from_value::<WindingAccumulatorState>(state_json).is_err());
     }
 }

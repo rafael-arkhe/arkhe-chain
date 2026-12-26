@@ -58,6 +58,8 @@ fn sample_proposal(
         alignment_metrics: None,
         goal_drift_e6,
         preference_consistency,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".into()),
     }
 }
 

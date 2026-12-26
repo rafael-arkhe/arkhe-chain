@@ -1,0 +1,118 @@
+"""Testes unitarios fail-closed para o kit ops/gpu/ de validacao em GPU alugada."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RUNNER_PATH = REPO_ROOT / "ops" / "gpu" / "run_gpu_validation.py"
+MANIFEST_EXAMPLE = REPO_ROOT / "ops" / "gpu" / "gpu-eval-manifest.example.json"
+
+spec = importlib.util.spec_from_file_location("run_gpu_validation", RUNNER_PATH)
+assert spec and spec.loader
+runner = importlib.util.module_from_spec(spec)
+sys.modules["run_gpu_validation"] = runner
+spec.loader.exec_module(runner)
+
+
+class TestGpuRentalKit(unittest.TestCase):
+    def test_example_manifest_is_valid_and_fail_closed(self) -> None:
+        data = runner.load_strict_manifest(MANIFEST_EXAMPLE)
+        self.assertFalse(data["authority"])
+        self.assertFalse(data["epistemic_limits"]["agi_established"])
+        self.assertGreater(data["min_gpu_vram_mb"], 0)
+
+    def test_probe_mode_emits_manifest_and_strict_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "probe"
+            rc = runner.execute("probe", out, None, None)
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "environment.json").is_file())
+            self.assertTrue((out / "run-summary.json").is_file())
+            self.assertTrue((out / "MANIFEST.sha256").is_file())
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "PROBE_COMPLETE")
+            self.assertFalse(summary["capability_demonstrated"])
+            self.assertFalse(summary["agi_established"])
+
+    def test_dry_run_mode_validates_benchmarks_without_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "dry"
+            rc = runner.execute("dry-run", out, MANIFEST_EXAMPLE, None)
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "DRY_RUN_VALIDATED")
+            self.assertGreaterEqual(len(summary["benchmarks"]), 1)
+
+    def test_run_mode_rejects_missing_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            with self.assertRaises(runner.ValidationError):
+                runner.execute("run", out, MANIFEST_EXAMPLE, None)
+
+    def test_run_mode_rejects_sha256_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            model = tmp_path / "fake.gguf"
+            model.write_bytes(b"arkhe-synthetic-bytes")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.execute("run", tmp_path / "run", MANIFEST_EXAMPLE, model)
+            self.assertIn("divergencia SHA-256", str(ctx.exception))
+
+    def test_run_mode_succeeds_with_matching_model_and_mocked_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            model = tmp_path / "pinned.gguf"
+            model.write_bytes(b"arkhe-pinned-weights-fixture")
+            model_sha = hashlib.sha256(model.read_bytes()).hexdigest()
+            manifest_data = json.loads(MANIFEST_EXAMPLE.read_text(encoding="utf-8"))
+            manifest_data["expected_weights_sha256"] = model_sha
+            manifest_data["min_gpu_vram_mb"] = 16000
+            manifest = tmp_path / "manifest.json"
+            manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+            fake_gpu = {
+                "available": True,
+                "gpus": [{"name": "NVIDIA A100", "driver_version": "550.54", "memory_total_mb": 40960, "compute_cap": "8.0"}],
+                "reason": "ok",
+            }
+            with mock.patch.object(runner, "probe_gpu", return_value=fake_gpu):
+                out = tmp_path / "out"
+                rc = runner.execute("run", out, manifest, model)
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "READY_FOR_GRADED_EXECUTION")
+            self.assertTrue(summary["model_verified"])
+            self.assertFalse(summary["agi_established"])
+
+    def test_run_mode_rejects_insufficient_vram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            model = tmp_path / "pinned.gguf"
+            model.write_bytes(b"arkhe-vram-fixture")
+            model_sha = hashlib.sha256(model.read_bytes()).hexdigest()
+            manifest_data = json.loads(MANIFEST_EXAMPLE.read_text(encoding="utf-8"))
+            manifest_data["expected_weights_sha256"] = model_sha
+            manifest_data["min_gpu_vram_mb"] = 24000
+            manifest = tmp_path / "manifest.json"
+            manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+            small_gpu = {
+                "available": True,
+                "gpus": [{"name": "NVIDIA T4", "driver_version": "550.54", "memory_total_mb": 15360, "compute_cap": "7.5"}],
+                "reason": "ok",
+            }
+            with mock.patch.object(runner, "probe_gpu", return_value=small_gpu):
+                with self.assertRaises(runner.ValidationError) as ctx:
+                    runner.execute("run", tmp_path / "out", manifest, model)
+            self.assertIn("VRAM insuficiente", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

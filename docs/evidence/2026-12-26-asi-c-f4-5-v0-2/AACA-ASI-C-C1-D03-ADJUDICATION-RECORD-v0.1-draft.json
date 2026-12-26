@@ -1,0 +1,67 @@
+{
+  "decision_id": "C1-D03",
+  "record_version": "0.1-draft",
+  "created_at_utc": "2026-12-26T16:52:44Z",
+  "selected_mode": null,
+  "selected_event": null,
+  "selected_unit": null,
+  "base_unit": null,
+  "k_risk_taxonomy": null,
+  "decision_status": "PENDING",
+  "allowed_decision_statuses": [
+    "PENDING",
+    "REQUIRES_REVISION",
+    "ADJUDICATED_ACCEPTED",
+    "ADJUDICATED_REJECTED"
+  ],
+  "author": null,
+  "rationale": null,
+  "source_evidence": null,
+  "limitations": [],
+  "timestamp": null,
+  "supersedes": null,
+  "acceptance_checklist_f4_2": [
+    {
+      "item": "Evento de risco definido operacionalmente",
+      "status": "PENDING"
+    },
+    {
+      "item": "Origem de cada p_i identificada",
+      "status": "PENDING"
+    },
+    {
+      "item": "Correspondencia temporal entre p_i e y_i especificada",
+      "status": "PENDING"
+    },
+    {
+      "item": "Unidade de observacao inequivoca (base_unit obrigatoria para U3)",
+      "status": "PENDING"
+    },
+    {
+      "item": "Dependencia entre observacoes caracterizada",
+      "status": "PENDING"
+    },
+    {
+      "item": "Protocolo do oraculo definido",
+      "status": "PENDING"
+    },
+    {
+      "item": "Compatibilidade ECE/Brier preservada (C1-I03)",
+      "status": "PENDING"
+    },
+    {
+      "item": "Tratamento de eventos raros especificado",
+      "status": "PENDING"
+    },
+    {
+      "item": "Limitacoes da combinacao registradas",
+      "status": "PENDING"
+    }
+  ],
+  "non_promotion_guard": {
+    "promotes_d01_d02_d04_d05_d06": false,
+    "promotes_c2": false,
+    "approved_thresholds": 0,
+    "frozen": false
+  }
+}

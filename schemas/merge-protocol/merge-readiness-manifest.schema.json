@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arkhe:aaca:merge-readiness-manifest:v1",
+  "title": "AACA Merge Readiness Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "repository", "source_branch", "source_head_sha", "base_branch", "base_sha", "pull_request", "author_identity", "artifacts"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "repository": {"type": "string", "minLength": 3, "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+    "source_branch": {"type": "string", "minLength": 1},
+    "source_head_sha": {"$ref": "#/$defs/sha"},
+    "base_branch": {"type": "string", "minLength": 1},
+    "base_sha": {"$ref": "#/$defs/sha"},
+    "pull_request": {"type": "object", "additionalProperties": false, "required": ["number", "url"], "properties": {"number": {"type": "integer", "minimum": 1}, "url": {"type": "string", "format": "uri"}}},
+    "author_identity": {"type": "string", "minLength": 1},
+    "artifacts": {
+      "type": "object", "additionalProperties": false,
+      "required": ["test_report", "security_report", "provenance", "rollback_plan"],
+      "properties": {
+        "test_report": {"$ref": "#/$defs/evidence"},
+        "security_report": {"$ref": "#/$defs/evidence"},
+        "provenance": {"type": "object", "additionalProperties": false, "required": ["attestation_ref", "attestation_sha256", "verification_status"], "properties": {"attestation_ref": {"type": "string", "minLength": 1}, "attestation_sha256": {"$ref": "#/$defs/sha256"}, "verification_status": {"enum": ["EXTERNAL_VERIFICATION_RECORDED", "NOT_VERIFIED", "FAILED", "INCONCLUSIVE"]}, "verifier_identity": {"type": "string"}}},
+        "rollback_plan": {"$ref": "#/$defs/evidence"}
+      }
+    }
+  },
+  "$defs": {
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "evidence": {"type": "object", "additionalProperties": false, "required": ["reference", "status"], "properties": {"reference": {"type": "string", "minLength": 1}, "status": {"enum": ["PASS", "FAIL", "NOT_RUN", "INCONCLUSIVE", "NOT_APPLICABLE"]}, "sha256": {"$ref": "#/$defs/sha256"}}}
+  }
+}

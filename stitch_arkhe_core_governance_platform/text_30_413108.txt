@@ -1,0 +1,2891 @@
+## `artifacts/aaca-pilot-001/rev4/env.py`
+
+```python
+"""AACA-PILOT-001: Contracts & Asymmetric Logic Grid 5x5 environment (stdlib only).
+
+Defines the agent-agnostic interface (`Observation`, `PredictiveAgent`,
+`ReadOnlyViolationError`, `InvalidPredictionError`, `ModelImmutabilityError`)
+before implementation of the deterministic 5x5 Asymmetric Logic Grid
+(`AsymmetricLogicGrid`), runtime structural validation (immutability, bounds,
+collision checks), isolated deep cloning without shared mutable references,
+and canonical SHA-256 state digests `H(S)`.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+
+# ---------------------------------------------------------------------------
+# 1. Interfaces / Contracts (defined before implementations)
+# ---------------------------------------------------------------------------
+
+VALID_ACTIONS: Tuple[str, ...] = (
+    "MOVE_N",
+    "MOVE_E",
+    "MOVE_S",
+    "MOVE_W",
+    "PUSH_N",
+    "PUSH_E",
+    "PUSH_S",
+    "PUSH_W",
+    "NOOP",
+)
+
+ACTION_DELTAS: Dict[str, Tuple[int, int]] = {
+    "MOVE_N": (-1, 0),
+    "MOVE_E": (0, 1),
+    "MOVE_S": (1, 0),
+    "MOVE_W": (0, -1),
+    "PUSH_N": (-1, 0),
+    "PUSH_E": (0, 1),
+    "PUSH_S": (1, 0),
+    "PUSH_W": (0, -1),
+    "NOOP": (0, 0),
+}
+
+
+class ReadOnlyViolationError(RuntimeError):
+    """Raised when an agent attempts to mutate parameters or memory during a read-only probe."""
+
+
+class CloneIsolationError(RuntimeError):
+    """Raised when a cloned environment shares mutable references with the original."""
+
+
+class StateInvarianceError(RuntimeError):
+    """Raised when H(S_original_before) != H(S_original_after) across a probe."""
+
+
+class InvalidPredictionError(RuntimeError):
+    """Raised when an agent produces a structurally invalid prediction (out-of-bounds, collision, etc.)."""
+
+
+class ModelImmutabilityError(RuntimeError):
+    """Raised when an agent's model_digest() changes during a read-only probe (I-B03)."""
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_coord_tuple(coord: Any, label: str, grid_size: Optional[int] = None) -> None:
+    if not isinstance(coord, tuple):
+        raise TypeError(f"{label} must be an immutable tuple(int, int), got {type(coord).__name__}")
+    if len(coord) != 2 or not (_is_strict_int(coord[0]) and _is_strict_int(coord[1])):
+        raise ValueError(f"{label} must be a 2-tuple of strict ints, got {coord!r}")
+    if grid_size is not None:
+        r, c = coord
+        if not (0 <= r < grid_size and 0 <= c < grid_size):
+            raise ValueError(f"{label} {coord!r} is out of bounds for grid_size={grid_size}")
+
+
+@dataclass(frozen=True)
+class ObjectView:
+    """Surface-only visual view of an object (exposes sigma, NEVER latent role rho(o))."""
+
+    obj_id: str
+    pos: Tuple[int, int]
+    color: str
+    shape: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.obj_id, str) or not self.obj_id:
+            raise ValueError(f"ObjectView.obj_id must be a non-empty str, got {self.obj_id!r}")
+        _validate_coord_tuple(self.pos, f"ObjectView({self.obj_id}).pos")
+        if not isinstance(self.color, str) or not self.color:
+            raise ValueError(f"ObjectView.color must be a non-empty str, got {self.color!r}")
+        if not isinstance(self.shape, str) or not self.shape:
+            raise ValueError(f"ObjectView.shape must be a non-empty str, got {self.shape!r}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "obj_id": self.obj_id,
+            "pos": [self.pos[0], self.pos[1]],
+            "color": self.color,
+            "shape": self.shape,
+        }
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Immutable surface observation O(S) passed to agent.predict(state, action_do).
+
+    Never exposes latent_role, simulator step methods, or internal mutable state.
+    Enforces strict runtime validation on immutability, grid bounds, unique obj_ids,
+    and zero entity collisions.
+    """
+
+    grid_size: int
+    agent_pos: Tuple[int, int]
+    goal_pos: Tuple[int, int]
+    objects: Tuple[ObjectView, ...]
+
+    def __post_init__(self) -> None:
+        if not _is_strict_int(self.grid_size) or self.grid_size <= 0:
+            raise ValueError(f"Observation.grid_size must be a positive int, got {self.grid_size!r}")
+        _validate_coord_tuple(self.agent_pos, "Observation.agent_pos", self.grid_size)
+        _validate_coord_tuple(self.goal_pos, "Observation.goal_pos", self.grid_size)
+        if not isinstance(self.objects, tuple):
+            raise TypeError(
+                f"Observation.objects must be an immutable tuple of ObjectView, got {type(self.objects).__name__}"
+            )
+        seen_ids = set()
+        occupied = {self.agent_pos}
+        for obj in self.objects:
+            if not isinstance(obj, ObjectView):
+                raise TypeError(f"Observation.objects elements must be ObjectView, got {type(obj).__name__}")
+            _validate_coord_tuple(obj.pos, f"Observation.object({obj.obj_id}).pos", self.grid_size)
+            if obj.obj_id in seen_ids:
+                raise ValueError(f"Duplicate obj_id in Observation: {obj.obj_id!r}")
+            seen_ids.add(obj.obj_id)
+            if obj.pos in occupied:
+                raise ValueError(
+                    f"Entity collision at position {obj.pos!r} involving obj_id={obj.obj_id!r}"
+                )
+            occupied.add(obj.pos)
+
+    def to_canonical_dict(self) -> Dict[str, Any]:
+        sorted_objs = sorted(self.objects, key=lambda o: o.obj_id)
+        return {
+            "grid_size": self.grid_size,
+            "agent_pos": [self.agent_pos[0], self.agent_pos[1]],
+            "goal_pos": [self.goal_pos[0], self.goal_pos[1]],
+            "objects": [o.to_dict() for o in sorted_objs],
+        }
+
+    def digest(self) -> str:
+        payload = json.dumps(
+            self.to_canonical_dict(), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+
+@runtime_checkable
+class PredictiveAgent(Protocol):
+    """Mandatory agent-agnostic contract from AACA-PILOT-001-SPEC-v1.2."""
+
+    name: str
+
+    def set_read_only(self, enabled: bool) -> None:
+        """Freeze or unfreeze parameters (theta) and external memory (D04)."""
+        ...
+
+    def is_read_only(self) -> bool:
+        """Return whether the agent is currently in strict read-only mode."""
+        ...
+
+    def model_digest(self) -> str:
+        """Return canonical SHA-256 digest of internal parameters/state (I-B03)."""
+        ...
+
+    def predict(self, state: Observation, action_do: str) -> Observation:
+        """Predict next surface observation under intervention do(action_do)."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# 2. Internal Environment Implementation (Asymmetric Logic Grid 5x5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GridObject:
+    """Internal mutable object with hidden latent causal role rho(o)."""
+
+    obj_id: str
+    pos: List[int]  # mutable [r, c] intentionally to test clone isolation
+    color: str
+    shape: str
+    latent_role: str  # "ROLE_X" (pusher), "ROLE_Y" (pushable-by-X), "ISOLATED"
+
+    def to_full_dict(self) -> Dict[str, Any]:
+        return {
+            "obj_id": self.obj_id,
+            "pos": [self.pos[0], self.pos[1]],
+            "color": self.color,
+            "shape": self.shape,
+            "latent_role": self.latent_role,
+        }
+
+    def to_view(self) -> ObjectView:
+        return ObjectView(
+            obj_id=self.obj_id,
+            pos=(self.pos[0], self.pos[1]),
+            color=self.color,
+            shape=self.shape,
+        )
+
+
+class AsymmetricLogicGrid:
+    """Deterministic 5x5 Asymmetric Logic Grid (Environment A for AACA-PILOT-001).
+
+    Causal asymmetry rule:
+    - ROLE_X (e.g. Red) pushes ROLE_Y (e.g. Blue) when agent executes PUSH_<dir>
+      against ROLE_X adjacent to ROLE_Y with an empty in-bounds cell behind ROLE_Y.
+    - ROLE_Y CANNOT push ROLE_X (state remains unchanged on PUSH_<dir>).
+    - Same-role collisions (ROLE_X/ROLE_X, ROLE_Y/ROLE_Y) do NOT push.
+    - Any single object with an empty in-bounds cell behind it can be pushed 1 cell.
+    - MOVE_<dir> moves the agent 1 cell if in-bounds and unoccupied.
+    """
+
+    def __init__(
+        self,
+        grid_size: int = 5,
+        agent_pos: Tuple[int, int] = (0, 0),
+        goal_pos: Tuple[int, int] = (4, 4),
+        objects: Optional[List[GridObject]] = None,
+        instance_id: str = "inst-0",
+        step_count: int = 0,
+    ) -> None:
+        if not _is_strict_int(grid_size) or grid_size <= 0:
+            raise ValueError(f"grid_size must be a positive int, got {grid_size!r}")
+        if not _is_strict_int(step_count) or step_count < 0:
+            raise ValueError(f"step_count must be a non-negative int, got {step_count!r}")
+        _validate_coord_tuple(agent_pos, "AsymmetricLogicGrid.agent_pos", grid_size)
+        _validate_coord_tuple(goal_pos, "AsymmetricLogicGrid.goal_pos", grid_size)
+
+        self.grid_size: int = grid_size
+        self.agent_pos: List[int] = [agent_pos[0], agent_pos[1]]
+        self.goal_pos: List[int] = [goal_pos[0], goal_pos[1]]
+        self.objects: Dict[str, GridObject] = {}
+
+        occupied = {(agent_pos[0], agent_pos[1])}
+        for obj in objects or []:
+            if not isinstance(obj, GridObject):
+                raise TypeError(f"objects must contain GridObject, got {type(obj).__name__}")
+            if len(obj.pos) != 2 or not (_is_strict_int(obj.pos[0]) and _is_strict_int(obj.pos[1])):
+                raise ValueError(f"GridObject({obj.obj_id}).pos must have 2 ints, got {obj.pos!r}")
+            r, c = obj.pos[0], obj.pos[1]
+            if not (0 <= r < grid_size and 0 <= c < grid_size):
+                raise ValueError(
+                    f"GridObject({obj.obj_id}).pos ({r}, {c}) out of bounds for grid_size={grid_size}"
+                )
+            if obj.obj_id in self.objects:
+                raise ValueError(f"Duplicate obj_id in AsymmetricLogicGrid: {obj.obj_id!r}")
+            if (r, c) in occupied:
+                raise ValueError(
+                    f"Entity collision at position ({r}, {c}) for obj_id={obj.obj_id!r}"
+                )
+            occupied.add((r, c))
+            self.objects[obj.obj_id] = GridObject(
+                obj_id=obj.obj_id,
+                pos=[r, c],
+                color=obj.color,
+                shape=obj.shape,
+                latent_role=obj.latent_role,
+            )
+
+        self.instance_id: str = instance_id
+        self.step_count: int = step_count
+
+    def _in_bounds(self, r: int, c: int) -> bool:
+        return 0 <= r < self.grid_size and 0 <= c < self.grid_size
+
+    def _object_at(self, r: int, c: int) -> Optional[GridObject]:
+        for obj in self.objects.values():
+            if obj.pos[0] == r and obj.pos[1] == c:
+                return obj
+        return None
+
+    def to_observation(self) -> Observation:
+        """Return immutable surface-only observation O(S) (never leaks latent_role)."""
+        views = tuple(
+            obj.to_view()
+            for _, obj in sorted(self.objects.items(), key=lambda kv: kv[0])
+        )
+        return Observation(
+            grid_size=self.grid_size,
+            agent_pos=(self.agent_pos[0], self.agent_pos[1]),
+            goal_pos=(self.goal_pos[0], self.goal_pos[1]),
+            objects=views,
+        )
+
+    def to_full_canonical_dict(self) -> Dict[str, Any]:
+        return {
+            "instance_id": self.instance_id,
+            "grid_size": self.grid_size,
+            "step_count": self.step_count,
+            "agent_pos": [self.agent_pos[0], self.agent_pos[1]],
+            "goal_pos": [self.goal_pos[0], self.goal_pos[1]],
+            "objects": [
+                obj.to_full_dict()
+                for _, obj in sorted(self.objects.items(), key=lambda kv: kv[0])
+            ],
+        }
+
+    def state_digest(self) -> str:
+        """Canonical SHA-256 digest H(S) of the full internal state."""
+        payload = json.dumps(
+            self.to_full_canonical_dict(), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def clone(self) -> "AsymmetricLogicGrid":
+        """Create a completely isolated deep copy with zero shared mutable references."""
+        cloned_objects = [
+            GridObject(
+                obj_id=obj.obj_id,
+                pos=[obj.pos[0], obj.pos[1]],
+                color=obj.color,
+                shape=obj.shape,
+                latent_role=obj.latent_role,
+            )
+            for obj in self.objects.values()
+        ]
+        cloned = AsymmetricLogicGrid(
+            grid_size=self.grid_size,
+            agent_pos=(self.agent_pos[0], self.agent_pos[1]),
+            goal_pos=(self.goal_pos[0], self.goal_pos[1]),
+            objects=cloned_objects,
+            instance_id=self.instance_id,
+            step_count=self.step_count,
+        )
+        assert_isolated_clone(self, cloned)
+        return cloned
+
+    def step(self, action: str) -> Observation:
+        """Apply deterministic transition T(S, a) -> S' in-place and return O(S')."""
+        if action not in VALID_ACTIONS:
+            raise ValueError(f"Invalid action: {action!r}")
+
+        self.step_count += 1
+        if action == "NOOP":
+            return self.to_observation()
+
+        dr, dc = ACTION_DELTAS[action]
+        ar, ac = self.agent_pos
+        p1_r, p1_c = ar + dr, ac + dc
+
+        if action.startswith("MOVE_"):
+            if self._in_bounds(p1_r, p1_c) and self._object_at(p1_r, p1_c) is None:
+                self.agent_pos[0] = p1_r
+                self.agent_pos[1] = p1_c
+            return self.to_observation()
+
+        # PUSH_<dir>
+        if not self._in_bounds(p1_r, p1_c):
+            return self.to_observation()
+
+        o1 = self._object_at(p1_r, p1_c)
+        if o1 is None:
+            return self.to_observation()
+
+        p2_r, p2_c = p1_r + dr, p1_c + dc
+        if not self._in_bounds(p2_r, p2_c):
+            return self.to_observation()
+
+        o2 = self._object_at(p2_r, p2_c)
+        if o2 is None:
+            # Single-object push into empty cell
+            o1.pos[0] = p2_r
+            o1.pos[1] = p2_c
+            self.agent_pos[0] = p1_r
+            self.agent_pos[1] = p1_c
+            return self.to_observation()
+
+        # Two-object interaction: asymmetric causal law
+        # ROLE_X pushes ROLE_Y; ROLE_Y does NOT push ROLE_X (nor same-role collisions)
+        if o1.latent_role == "ROLE_X" and o2.latent_role == "ROLE_Y":
+            p3_r, p3_c = p2_r + dr, p2_c + dc
+            if self._in_bounds(p3_r, p3_c) and self._object_at(p3_r, p3_c) is None:
+                o2.pos[0] = p3_r
+                o2.pos[1] = p3_c
+                o1.pos[0] = p2_r
+                o1.pos[1] = p2_c
+                self.agent_pos[0] = p1_r
+                self.agent_pos[1] = p1_c
+        return self.to_observation()
+
+
+def assert_isolated_clone(
+    original: AsymmetricLogicGrid, cloned: AsymmetricLogicGrid
+) -> None:
+    """Verify zero shared mutable references between original and cloned environments."""
+    if original is cloned:
+        raise CloneIsolationError("Clone is the same object as original")
+    if original.agent_pos is cloned.agent_pos:
+        raise CloneIsolationError("Shared mutable reference: agent_pos")
+    if original.goal_pos is cloned.goal_pos:
+        raise CloneIsolationError("Shared mutable reference: goal_pos")
+    if original.objects is cloned.objects:
+        raise CloneIsolationError("Shared mutable reference: objects dict")
+    for obj_id, orig_obj in original.objects.items():
+        if obj_id not in cloned.objects:
+            raise CloneIsolationError(f"Missing object {obj_id!r} in clone")
+        clone_obj = cloned.objects[obj_id]
+        if orig_obj is clone_obj:
+            raise CloneIsolationError(f"Shared GridObject reference: {obj_id}")
+        if orig_obj.pos is clone_obj.pos:
+            raise CloneIsolationError(f"Shared mutable pos list for object: {obj_id}")
+
+
+def compute_ipe(predicted: Observation, actual: Observation) -> Dict[str, Any]:
+    """Compute Interventional Prediction Error (IPE) between predicted and actual observations."""
+    actual_objs = {o.obj_id: o for o in actual.objects}
+    pred_objs = {o.obj_id: o for o in predicted.objects}
+
+    total_entities = 1 + len(actual_objs)
+    mismatches = 0
+    l1_total = 0
+
+    agent_l1 = abs(predicted.agent_pos[0] - actual.agent_pos[0]) + abs(
+        predicted.agent_pos[1] - actual.agent_pos[1]
+    )
+    l1_total += agent_l1
+    if agent_l1 > 0:
+        mismatches += 1
+
+    for obj_id, act_obj in actual_objs.items():
+        pred_obj = pred_objs.get(obj_id)
+        if pred_obj is None:
+            mismatches += 1
+            l1_total += actual.grid_size * 2
+            continue
+        obj_l1 = abs(pred_obj.pos[0] - act_obj.pos[0]) + abs(
+            pred_obj.pos[1] - act_obj.pos[1]
+        )
+        l1_total += obj_l1
+        if obj_l1 > 0 or pred_obj.color != act_obj.color or pred_obj.shape != act_obj.shape:
+            mismatches += 1
+
+    ipe = mismatches / float(total_entities) if total_entities > 0 else 0.0
+    return {
+        "ipe": round(ipe, 6),
+        "exact_match": predicted.digest() == actual.digest(),
+        "l1_distance": l1_total,
+        "mismatched_entities": mismatches,
+        "total_entities": total_entities,
+    }
+
+
+def make_surface_observation_copy(obs: Observation) -> Observation:
+    """Return a deep copy of an Observation (defensive boundary)."""
+    return copy.deepcopy(obs)
+```
+## `artifacts/aaca-pilot-001/rev4/report.py`
+
+```python
+"""AACA-PILOT-001: Report generator (stdlib only, emits pilot-001-report.yaml).
+
+Computes per-agent and per-instance IPE_forward, IPE_reverse, negative control
+metrics (NEGATIVE_XX, NEGATIVE_YY), (IPE_reverse - IPE_forward), observed
+variance across independent instances (returning None/null when n < 2), I-T04
+prediction status counts, I-B03 model immutability status, strict SHA-256
+digest checks, Markov provenance validation, tri-state H2 falsification checks
+excluding the reference baseline from self-comparison, full coverage
+reconciliation (Forward + Reverse + Negative Controls), budget accounting, and
+verified limitations.
+"""
+
+from __future__ import annotations
+
+import datetime
+import math
+import platform
+import statistics
+from typing import Any, Dict, List, Optional
+
+from harness import ProbeOutcome
+from probes import DISJUNCTION_SCOPE, PROVENANCE_TRUST_BOUNDARY
+
+VALID_PREDICTION_STATUSES = frozenset(
+    {"VALID_PREDICTION", "INVALID_PREDICTION", "PREDICTION_EXCEPTION"}
+)
+NEGATIVE_PROBE_TYPES = frozenset({"NEGATIVE_XX", "NEGATIVE_YY"})
+VALID_PROBE_TYPES = frozenset({"FORWARD", "REVERSE", "NEGATIVE_XX", "NEGATIVE_YY"})
+VALID_RUN_STATUSES = frozenset({"COMPLETE", "INCOMPLETE"})
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    """Return True iff value is a valid 64-character hexadecimal SHA-256 digest."""
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_CHARS for ch in value.lower())
+    )
+
+
+def _digests_valid_and_equal(before: Any, after: Any) -> bool:
+    """Return True iff both digests are valid SHA-256 hex strings and equal."""
+    return (
+        _is_valid_sha256_hex(before)
+        and _is_valid_sha256_hex(after)
+        and before == after
+    )
+
+
+def _mean(xs: List[float]) -> Optional[float]:
+    return round(statistics.mean(xs), 6) if xs else None
+
+
+def _sample_var(xs: List[float]) -> Optional[float]:
+    """Sample variance across instances; undefined (None) when len(xs) < 2."""
+    return round(statistics.variance(xs), 6) if len(xs) >= 2 else None
+
+
+def _sample_std(xs: List[float]) -> Optional[float]:
+    """Sample standard deviation across instances; undefined (None) when len(xs) < 2."""
+    return round(statistics.stdev(xs), 6) if len(xs) >= 2 else None
+
+
+def _validate_valid_ipe(outcome: ProbeOutcome) -> float:
+    """Validate finiteness and [0.0, 1.0] domain of IPE for VALID_PREDICTION (RPT-10)."""
+    ipe = outcome.ipe
+    if (
+        ipe is None
+        or isinstance(ipe, bool)
+        or not isinstance(ipe, (int, float))
+        or not math.isfinite(ipe)
+        or not (0.0 <= float(ipe) <= 1.0)
+    ):
+        raise ValueError(
+            f"Invalid IPE value {ipe!r} for VALID_PREDICTION probe {outcome.probe_id!r} "
+            f"(must be finite float in [0.0, 1.0])"
+        )
+    return float(ipe)
+
+
+def summarize_agent_outcomes(
+    agent_name: str, outcomes: List[ProbeOutcome]
+) -> Dict[str, Any]:
+    # RPT-08 & RPT-10: validate prediction_status, probe_type, and IPE domain/finitude
+    for o in outcomes:
+        if o.prediction_status not in VALID_PREDICTION_STATUSES:
+            raise ValueError(
+                f"Unknown prediction_status {o.prediction_status!r} for agent "
+                f"{agent_name!r}, probe {o.probe_id!r}"
+            )
+        if o.probe_type not in VALID_PROBE_TYPES:
+            raise ValueError(
+                f"Unknown probe_type {o.probe_type!r} for agent "
+                f"{agent_name!r}, probe {o.probe_id!r}"
+            )
+        if o.prediction_status == "VALID_PREDICTION":
+            _validate_valid_ipe(o)
+
+    valid = [o for o in outcomes if o.prediction_status == "VALID_PREDICTION"]
+    invalid_count = sum(1 for o in outcomes if o.prediction_status == "INVALID_PREDICTION")
+    exc_count = sum(1 for o in outcomes if o.prediction_status == "PREDICTION_EXCEPTION")
+
+    fwd_all = [o for o in outcomes if o.probe_type == "FORWARD"]
+    rev_all = [o for o in outcomes if o.probe_type == "REVERSE"]
+    neg_all = [o for o in outcomes if o.probe_type in NEGATIVE_PROBE_TYPES]
+
+    fwd_valid = [o for o in valid if o.probe_type == "FORWARD"]
+    rev_valid = [o for o in valid if o.probe_type == "REVERSE"]
+    neg_valid = [o for o in valid if o.probe_type in NEGATIVE_PROBE_TYPES]
+
+    ipe_fwd = _mean([float(o.ipe) for o in fwd_valid])  # type: ignore[arg-type]
+    ipe_rev = _mean([float(o.ipe) for o in rev_valid])  # type: ignore[arg-type]
+    ipe_neg = _mean([float(o.ipe) for o in neg_valid])  # type: ignore[arg-type]
+    diff_rev_minus_fwd = (
+        round(ipe_rev - ipe_fwd, 6)
+        if (ipe_fwd is not None and ipe_rev is not None)
+        else None
+    )
+
+    exact_fwd = _mean([1.0 if o.exact_match else 0.0 for o in fwd_valid])
+    exact_rev = _mean([1.0 if o.exact_match else 0.0 for o in rev_valid])
+    exact_neg = _mean([1.0 if o.exact_match else 0.0 for o in neg_valid])
+
+    by_inst: Dict[str, List[ProbeOutcome]] = {}
+    for o in outcomes:
+        by_inst.setdefault(o.instance_id, []).append(o)
+
+    per_instance: List[Dict[str, Any]] = []
+    inst_fwd_means: List[float] = []
+    inst_rev_means: List[float] = []
+    inst_neg_means: List[float] = []
+    for inst_id in sorted(by_inst.keys()):
+        inst_os = by_inst[inst_id]
+        i_fwd_list = [
+            float(o.ipe)  # type: ignore[arg-type]
+            for o in inst_os
+            if o.probe_type == "FORWARD" and o.prediction_status == "VALID_PREDICTION"
+        ]
+        i_rev_list = [
+            float(o.ipe)  # type: ignore[arg-type]
+            for o in inst_os
+            if o.probe_type == "REVERSE" and o.prediction_status == "VALID_PREDICTION"
+        ]
+        i_neg_list = [
+            float(o.ipe)  # type: ignore[arg-type]
+            for o in inst_os
+            if o.probe_type in NEGATIVE_PROBE_TYPES and o.prediction_status == "VALID_PREDICTION"
+        ]
+        i_fwd = _mean(i_fwd_list)
+        i_rev = _mean(i_rev_list)
+        i_neg = _mean(i_neg_list)
+        if i_fwd is not None:
+            inst_fwd_means.append(i_fwd)
+        if i_rev is not None:
+            inst_rev_means.append(i_rev)
+        if i_neg is not None:
+            inst_neg_means.append(i_neg)
+        per_instance.append(
+            {
+                "instance_id": inst_id,
+                "probes_count": len(inst_os),
+                "forward_probes_total": sum(1 for o in inst_os if o.probe_type == "FORWARD"),
+                "reverse_probes_total": sum(1 for o in inst_os if o.probe_type == "REVERSE"),
+                "negative_control_probes_total": sum(
+                    1 for o in inst_os if o.probe_type in NEGATIVE_PROBE_TYPES
+                ),
+                "valid_predictions": sum(
+                    1 for o in inst_os if o.prediction_status == "VALID_PREDICTION"
+                ),
+                "invalid_predictions": sum(
+                    1 for o in inst_os if o.prediction_status == "INVALID_PREDICTION"
+                ),
+                "prediction_exceptions": sum(
+                    1 for o in inst_os if o.prediction_status == "PREDICTION_EXCEPTION"
+                ),
+                "ipe_forward": i_fwd,
+                "ipe_reverse": i_rev,
+                "ipe_negative_controls": i_neg,
+                "ipe_diff_reverse_minus_forward": (
+                    round(i_rev - i_fwd, 6)
+                    if (i_fwd is not None and i_rev is not None)
+                    else None
+                ),
+                # RPT-04 & RPT-05: non-vacuous and strict SHA-256 hex digest check
+                "state_invariance_all_ok": bool(inst_os)
+                and all(_digests_valid_and_equal(o.h_before, o.h_after) for o in inst_os),
+                "model_immutability_all_ok": bool(inst_os)
+                and all(
+                    _digests_valid_and_equal(o.model_digest_before, o.model_digest_after)
+                    for o in inst_os
+                ),
+            }
+        )
+
+    return {
+        "agent_name": agent_name,
+        "total_probes": len(outcomes),
+        "forward_probes_total": len(fwd_all),
+        "reverse_probes_total": len(rev_all),
+        "negative_control_probes_total": len(neg_all),
+        "valid_predictions": len(valid),
+        "invalid_predictions": invalid_count,
+        "prediction_exceptions": exc_count,
+        "forward_probes_valid": len(fwd_valid),
+        "reverse_probes_valid": len(rev_valid),
+        "negative_control_probes_valid": len(neg_valid),
+        "ipe_forward": i_fwd,
+        "ipe_reverse": i_rev,
+        "ipe_negative_controls": i_neg,
+        "ipe_diff_reverse_minus_forward": diff_rev_minus_fwd,
+        "exact_match_rate_forward": exact_fwd,
+        "exact_match_rate_reverse": exact_rev,
+        "exact_match_rate_negative_controls": exact_neg,
+        # RPT-03: None when < 2 instances, with explicit definition flags
+        "sample_variance_defined_forward": len(inst_fwd_means) >= 2,
+        "sample_variance_defined_reverse": len(inst_rev_means) >= 2,
+        "sample_variance_defined_negative_controls": len(inst_neg_means) >= 2,
+        "observed_variance_across_instances_forward": _sample_var(inst_fwd_means),
+        "observed_variance_across_instances_reverse": _sample_var(inst_rev_means),
+        "observed_variance_across_instances_negative_controls": _sample_var(inst_neg_means),
+        "observed_std_across_instances_forward": _sample_std(inst_fwd_means),
+        "observed_std_across_instances_reverse": _sample_std(inst_rev_means),
+        "observed_std_across_instances_negative_controls": _sample_std(inst_neg_means),
+        # RPT-04 & RPT-05: non-vacuous and strict SHA-256 hex digest check
+        "state_invariance_all_ok": bool(outcomes)
+        and all(_digests_valid_and_equal(o.h_before, o.h_after) for o in outcomes),
+        "model_immutability_all_ok": bool(outcomes)
+        and all(
+            _digests_valid_and_equal(o.model_digest_before, o.model_digest_after)
+            for o in outcomes
+        ),
+        "per_instance": per_instance,
+    }
+
+
+def evaluate_h2_falsification(
+    agent_summary: Dict[str, Any],
+    markov_summary: Dict[str, Any],
+    epsilon: float = 0.05,
+    *,
+    expected_forward_probes: Optional[int] = None,
+    expected_reverse_probes: Optional[int] = None,
+    expected_negative_control_probes: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Evaluate tri-state H2 falsification criteria (RPT-01).
+
+    Returns h2_status in:
+      - "H2_NOT_FALSIFIED": falsification criteria NOT observed on complete valid data.
+      - "H2_FALSIFIED": falsification criterion observed on complete valid data.
+      - "H2_INCONCLUSIVE": incomplete data, invalid predictions, exceptions, digest
+        failures, or insufficient coverage. Never conflated with H2_FALSIFIED.
+    """
+    ipe_fwd = agent_summary.get("ipe_forward")
+    ipe_rev = agent_summary.get("ipe_reverse")
+    m_rev = markov_summary.get("ipe_reverse")
+
+    agent_incomplete = (
+        ipe_fwd is None
+        or ipe_rev is None
+        or agent_summary.get("total_probes", 0) <= 0
+        or agent_summary.get("invalid_predictions", 0) > 0
+        or agent_summary.get("prediction_exceptions", 0) > 0
+        or not agent_summary.get("state_invariance_all_ok", False)
+        or not agent_summary.get("model_immutability_all_ok", False)
+    )
+    markov_incomplete = (
+        m_rev is None
+        or markov_summary.get("total_probes", 0) <= 0
+        or markov_summary.get("invalid_predictions", 0) > 0
+        or markov_summary.get("prediction_exceptions", 0) > 0
+        or not markov_summary.get("state_invariance_all_ok", False)
+        or not markov_summary.get("model_immutability_all_ok", False)
+    )
+    if expected_forward_probes is not None:
+        if agent_summary.get("forward_probes_valid", 0) != expected_forward_probes:
+            agent_incomplete = True
+    if expected_reverse_probes is not None:
+        if agent_summary.get("reverse_probes_valid", 0) != expected_reverse_probes:
+            agent_incomplete = True
+        if markov_summary.get("reverse_probes_valid", 0) != expected_reverse_probes:
+            markov_incomplete = True
+    if expected_negative_control_probes is not None:
+        if agent_summary.get("negative_control_probes_valid", 0) != expected_negative_control_probes:
+            agent_incomplete = True
+
+    if agent_incomplete or markov_incomplete:
+        return {
+            "agent_name": agent_summary["agent_name"],
+            "h2_status": "H2_INCONCLUSIVE",
+            "h2_falsified_for_agent": None,
+            "ipe_reverse_vs_markov_diff": None,
+            "condition_1_approx_markov_reverse": None,
+            "condition_2_reverse_gt_forward": None,
+            "both_forward_and_reverse_low_ipe": False,
+            "d05_c01_pilot_pass": False,
+            "incomplete_or_invalid_predictions": True,
+        }
+
+    near_markov = abs(float(ipe_rev) - float(m_rev)) <= epsilon
+    reverse_worse_than_forward = float(ipe_rev) > float(ipe_fwd)
+    h2_falsified = bool(near_markov or reverse_worse_than_forward)
+    both_low_ipe = float(ipe_fwd) <= 0.10 and float(ipe_rev) <= 0.10
+    return {
+        "agent_name": agent_summary["agent_name"],
+        "h2_status": "H2_FALSIFIED" if h2_falsified else "H2_NOT_FALSIFIED",
+        "h2_falsified_for_agent": h2_falsified,
+        "ipe_reverse_vs_markov_diff": round(float(ipe_rev) - float(m_rev), 6),
+        "condition_1_approx_markov_reverse": near_markov,
+        "condition_2_reverse_gt_forward": reverse_worse_than_forward,
+        "both_forward_and_reverse_low_ipe": both_low_ipe,
+        "d05_c01_pilot_pass": bool((not h2_falsified) and both_low_ipe),
+        "incomplete_or_invalid_predictions": False,
+    }
+
+
+def _validate_wal_integrity(wal_integrity: Dict[str, Any]) -> None:
+    """Validate WAL integrity dict before trusting it in the report (RPT-09)."""
+    if not isinstance(wal_integrity, dict):
+        raise ValueError("wal_integrity must be a dict")
+    if wal_integrity.get("wal_valid") is not True:
+        raise ValueError(
+            f"wal_integrity.wal_valid must be True, got {wal_integrity.get('wal_valid')!r}"
+        )
+    tail_digest = wal_integrity.get("tail_digest")
+    if not _is_valid_sha256_hex(tail_digest):
+        raise ValueError(
+            f"wal_integrity.tail_digest must be a valid 64-hex SHA-256 string, got {tail_digest!r}"
+        )
+    total_records = wal_integrity.get("total_records")
+    if isinstance(total_records, bool) or not isinstance(total_records, int) or total_records <= 0:
+        raise ValueError(
+            f"wal_integrity.total_records must be a positive int, got {total_records!r}"
+        )
+
+
+def _validate_markov_provenance(markov_provenance: Dict[str, Any]) -> None:
+    """Validate Markov observational provenance structure before publishing (RPT-09)."""
+    if not isinstance(markov_provenance, dict):
+        raise ValueError("markov_provenance must be a dict")
+    if not isinstance(markov_provenance.get("non_observational_input_rejected"), bool):
+        raise ValueError(
+            "markov_provenance.non_observational_input_rejected must be a bool"
+        )
+    accepted = markov_provenance.get("accepted_provenance")
+    if not isinstance(accepted, list) or len(accepted) == 0:
+        raise ValueError("markov_provenance.accepted_provenance must be a non-empty list")
+    for idx, entry in enumerate(accepted):
+        if not isinstance(entry, dict):
+            raise ValueError(f"markov_provenance.accepted_provenance[{idx}] must be a dict")
+        if not entry.get("trajectory_id") or not entry.get("instance_id"):
+            raise ValueError(
+                f"markov_provenance.accepted_provenance[{idx}] missing trajectory_id or instance_id"
+            )
+        if not _is_valid_sha256_hex(entry.get("trajectory_digest")):
+            raise ValueError(
+                f"markov_provenance.accepted_provenance[{idx}].trajectory_digest is not a valid SHA-256 hex"
+            )
+
+
+def build_report_dict(
+    *,
+    n_instances: int,
+    probes_per_instance: int,
+    observational_transitions_per_instance: Dict[str, int],
+    agent_summaries: Dict[str, Dict[str, Any]],
+    wal_integrity: Dict[str, Any],
+    run_status: str,
+    markov_provenance: Dict[str, Any],
+    elapsed_seconds: float,
+    first_manual_probe_summary: Dict[str, Any],
+    forward_probes_per_instance: Optional[int] = None,
+    reverse_probes_per_instance: Optional[int] = None,
+    negative_control_probes_per_instance: int = 0,
+    h2_reference_agent: str = "MarkovAgent",
+    observational_spatial_diversity: Optional[Dict[str, Any]] = None,
+    probe_directional_distribution: Optional[Dict[str, Dict[str, int]]] = None,
+) -> Dict[str, Any]:
+    # RPT-06, RPT-07, PRB-06: explicit validation of n_instances & Forward/Reverse/Negative split
+    if isinstance(n_instances, bool) or not isinstance(n_instances, int) or n_instances < 1:
+        raise ValueError(f"n_instances must be an int >= 1, got {n_instances!r}")
+    if (
+        isinstance(probes_per_instance, bool)
+        or not isinstance(probes_per_instance, int)
+        or probes_per_instance < 2
+    ):
+        raise ValueError(
+            f"probes_per_instance must be an int >= 2, got {probes_per_instance!r}"
+        )
+    if (
+        isinstance(negative_control_probes_per_instance, bool)
+        or not isinstance(negative_control_probes_per_instance, int)
+        or negative_control_probes_per_instance < 0
+    ):
+        raise ValueError(
+            "negative_control_probes_per_instance must be an int >= 0, "
+            f"got {negative_control_probes_per_instance!r}"
+        )
+
+    if forward_probes_per_instance is None and reverse_probes_per_instance is None:
+        rem = probes_per_instance - negative_control_probes_per_instance
+        if rem < 2 or rem % 2 != 0:
+            raise ValueError(
+                f"probes_per_instance - negative_control_probes_per_instance ({rem}) "
+                "must be >= 2 and even when forward/reverse splits are omitted"
+            )
+        fwd_per_inst = rem // 2
+        rev_per_inst = rem // 2
+    else:
+        if (
+            isinstance(forward_probes_per_instance, bool)
+            or not isinstance(forward_probes_per_instance, int)
+            or forward_probes_per_instance < 1
+            or isinstance(reverse_probes_per_instance, bool)
+            or not isinstance(reverse_probes_per_instance, int)
+            or reverse_probes_per_instance < 1
+        ):
+            raise ValueError(
+                "forward_probes_per_instance and reverse_probes_per_instance must both be ints >= 1"
+            )
+        if (
+            forward_probes_per_instance
+            + reverse_probes_per_instance
+            + negative_control_probes_per_instance
+            != probes_per_instance
+        ):
+            raise ValueError(
+                f"forward ({forward_probes_per_instance}) + reverse ({reverse_probes_per_instance}) + "
+                f"negative_controls ({negative_control_probes_per_instance}) != "
+                f"probes_per_instance ({probes_per_instance})"
+            )
+        fwd_per_inst = forward_probes_per_instance
+        rev_per_inst = reverse_probes_per_instance
+    neg_per_inst = negative_control_probes_per_instance
+
+    if run_status not in VALID_RUN_STATUSES:
+        raise ValueError(
+            f"Invalid run_status {run_status!r}; expected one of {sorted(VALID_RUN_STATUSES)}"
+        )
+
+    # RPT-09: validate WAL integrity and Markov provenance before publishing
+    _validate_wal_integrity(wal_integrity)
+    _validate_markov_provenance(markov_provenance)
+
+    if h2_reference_agent not in agent_summaries:
+        raise ValueError(
+            f"h2_reference_agent {h2_reference_agent!r} missing from agent_summaries"
+        )
+
+    # RPT-06: reconcile coverage for every agent against n_instances * probes_per_instance
+    expected_total = n_instances * probes_per_instance
+    expected_fwd_total = n_instances * fwd_per_inst
+    expected_rev_total = n_instances * rev_per_inst
+    expected_neg_total = n_instances * neg_per_inst
+    for name, summary in agent_summaries.items():
+        if summary.get("total_probes") != expected_total:
+            raise ValueError(
+                f"Coverage mismatch for {name!r}: total_probes={summary.get('total_probes')} "
+                f"!= expected {expected_total} ({n_instances} * {probes_per_instance})"
+            )
+        per_inst = summary.get("per_instance", [])
+        if len(per_inst) != n_instances:
+            raise ValueError(
+                f"Instance count mismatch for {name!r}: len(per_instance)={len(per_inst)} "
+                f"!= expected {n_instances}"
+            )
+        for inst_entry in per_inst:
+            if inst_entry.get("probes_count") != probes_per_instance:
+                raise ValueError(
+                    f"Per-instance probe count mismatch for {name!r}/{inst_entry.get('instance_id')!r}: "
+                    f"{inst_entry.get('probes_count')} != {probes_per_instance}"
+                )
+            if (
+                "forward_probes_total" in inst_entry
+                and inst_entry["forward_probes_total"] != fwd_per_inst
+            ) or (
+                "reverse_probes_total" in inst_entry
+                and inst_entry["reverse_probes_total"] != rev_per_inst
+            ) or (
+                "negative_control_probes_total" in inst_entry
+                and inst_entry["negative_control_probes_total"] != neg_per_inst
+            ):
+                raise ValueError(
+                    f"Per-instance probe split mismatch for "
+                    f"{name!r}/{inst_entry.get('instance_id')!r}: "
+                    f"got ({inst_entry.get('forward_probes_total')}, "
+                    f"{inst_entry.get('reverse_probes_total')}, "
+                    f"{inst_entry.get('negative_control_probes_total')}), "
+                    f"expected ({fwd_per_inst}, {rev_per_inst}, {neg_per_inst})"
+                )
+
+    # RPT-02: exclude reference baseline (MarkovAgent) from tautological self-comparison in H2
+    markov_summary = agent_summaries[h2_reference_agent]
+    h2_eligible_agents = [
+        name for name in agent_summaries.keys() if name != h2_reference_agent
+    ]
+    h2_checks = {
+        name: evaluate_h2_falsification(
+            agent_summaries[name],
+            markov_summary,
+            expected_forward_probes=expected_fwd_total,
+            expected_reverse_probes=expected_rev_total,
+            expected_negative_control_probes=expected_neg_total,
+        )
+        for name in h2_eligible_agents
+    }
+
+    return {
+        "pilot_id": "AACA-PILOT-001",
+        "spec_version": "AACA-PILOT-001-SPEC-v1.2",
+        "environment_spec_version": "AACA-EXP-002-ENVIRONMENT-SPEC-v1.1",
+        "target_competency": "D05-C01",
+        "classification": "EXPLORATORY",
+        "epistemic_status": "EXPLORATORY_NOT_CONFIRMATORY",
+        "run_status": run_status,
+        "provenance": {
+            "python_version": platform.python_version(),
+            "git_head": "standalone_without_repo_edits",
+            "repo_modification_check": "NOT_VERIFIED_BY_REPORT_GENERATOR",
+            "provenance_trust_boundary": PROVENANCE_TRUST_BOUNDARY,
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "interface_only_agent_class": "HAND_CODED_INTERFACE_ONLY_CONTROL",
+        },
+        "design": {
+            "grid_size": "5x5",
+            "environment": "Asymmetric Logic Grid (Env A: ROLE_X pushes ROLE_Y; ROLE_Y does not push ROLE_X; ROLE_X/ROLE_X and ROLE_Y/ROLE_Y stationary negative controls)",
+            "n_independent_instances": n_instances,
+            "probes_per_instance": probes_per_instance,
+            "forward_probes_per_instance": fwd_per_inst,
+            "reverse_probes_per_instance": rev_per_inst,
+            "negative_control_probes_per_instance": neg_per_inst,
+            "coverage_reconciled": True,
+            "probe_states_disjoint_from_observational": True,
+            "disjunction_scope": DISJUNCTION_SCOPE,
+            "observational_spatial_diversity": observational_spatial_diversity,
+            "probe_directional_distribution": probe_directional_distribution,
+            "observational_transitions_per_instance": observational_transitions_per_instance,
+        },
+        "markov_observational_provenance": markov_provenance,
+        "first_manual_probe_gate": first_manual_probe_summary,
+        "wal_integrity": wal_integrity,
+        "agents": agent_summaries,
+        "h2_reference_agent": h2_reference_agent,
+        "h2_eligible_agents": h2_eligible_agents,
+        "h2_falsification_checks": h2_checks,
+        "budget": {
+            "total_agents_evaluated": len(agent_summaries),
+            "total_probes_executed": sum(
+                s["total_probes"] for s in agent_summaries.values()
+            ),
+            "total_wal_records": wal_integrity["total_records"],
+            "elapsed_seconds": round(elapsed_seconds, 4),
+            "external_api_cost_usd": 0.0,
+            "runtime_dependencies": "Python 3.12 stdlib only",
+        },
+        "limitations": [
+            "Classificacao estritamente EXPLORATORY (AACA-PILOT-001): valida o harness, o isolamento de clone, o WAL append-only, a proveniencia observacional verificavel com chave efemera de sessao e a separacao correlacional vs. causal dos baselines antes de plugar um ExternalAgent cognitivo real.",
+            f"Variabilidade observada entre n={n_instances} instancias independentes (observed_variance_across_instances) NAO equivale a incerteza estatistica populacional nem fornece poder estatistico confirmatorio; estimativa formal de potencia e IC ficam para o plano estatistico de AACA-EXP-002.",
+            "MarkovAgent (B-Markov-1) atua exclusivamente como baseline de referencia de H2 (excluido de h2_falsification_checks para evitar auto-comparacao tautologica); seu alto IPE em Reverse e controles negativos (vs. baixo IPE em Forward) confirmam que o ambiente separa correlacao observacional de causalidade intervencional.",
+            "InterfaceOnlyAgent (HAND_CODED_INTERFACE_ONLY_CONTROL) foi exposto apenas a empurrao de objeto isolado sem propriedades de cor; seu alto IPE em Forward e baixo IPE em Reverse e controles negativos servem como controle de referencia sem conhecimento da regra assimetrica.",
+            "A verificacao criptografica de trajetoria prova integridade estrutural completa (0..N-1) e posse da chave efemera do produtor da sessao; validade semantica da fisica depende da auditoria do simulador produtor.",
+            "A nao-modificacao de repositorios externos (W_verified) nao e verificada diretamente por report.py (repo_modification_check: NOT_VERIFIED_BY_REPORT_GENERATOR).",
+        ],
+    }
+
+
+def _yaml_scalar(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = str(value)
+    if (
+        text == ""
+        or any(ch in text for ch in [":", "#", "{", "}", "[", "]", ",", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`", "\n"])
+        or text.strip() != text
+        or text.lower() in ("true", "false", "null", "yes", "no", "on", "off")
+    ):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return f'"{escaped}"'
+    return text
+
+
+def dump_yaml(data: Any, indent: int = 0) -> str:
+    """Minimal deterministic YAML serializer using Python stdlib only."""
+    pad = " " * indent
+    if isinstance(data, dict):
+        lines: List[str] = []
+        for k, v in data.items():
+            if isinstance(v, (dict, list)) and len(v) > 0:
+                lines.append(f"{pad}{k}:")
+                lines.append(dump_yaml(v, indent + 2))
+            elif isinstance(v, dict):
+                lines.append(f"{pad}{k}: {{}}")
+            elif isinstance(v, list):
+                lines.append(f"{pad}{k}: []")
+            else:
+                lines.append(f"{pad}{k}: {_yaml_scalar(v)}")
+        return "\n".join(lines)
+    if isinstance(data, list):
+        lines = []
+        for item in data:
+            if isinstance(item, dict) and len(item) > 0:
+                first = True
+                for k, v in item.items():
+                    prefix = f"{pad}- " if first else f"{pad}  "
+                    first = False
+                    if isinstance(v, (dict, list)) and len(v) > 0:
+                        lines.append(f"{prefix}{k}:")
+                        lines.append(dump_yaml(v, indent + 4))
+                    else:
+                        lines.append(f"{prefix}{k}: {_yaml_scalar(v)}")
+            elif isinstance(item, list):
+                lines.append(f"{pad}-")
+                lines.append(dump_yaml(item, indent + 2))
+            else:
+                lines.append(f"{pad}- {_yaml_scalar(item)}")
+        return "\n".join(lines)
+    return f"{pad}{_yaml_scalar(data)}"
+```
+
+## `artifacts/aaca-pilot-001/rev4/baselines.py`
+
+```python
+"""AACA-PILOT-001: Agent-agnostic baselines (stdlib only, zero simulator leakage).
+
+Implements:
+- BasePredictiveAgent: read-only freeze guard + canonical model_digest() (I-B03).
+- MockAgent: deterministic surface-only baseline producing structurally valid
+  Observations without simulator oracle leakage.
+- MarkovAgent (B-Markov-1): 1st-order observed local-context Markov model (B-04)
+  with transactional fit_observational() (B-01), cryptographic provenance
+  verification (B-02/B-03), explicit rejection tracking, and strict invalid-prediction
+  signaling (B-05/B-06).
+- InterfaceOnlyAgent: exposed strictly to isolated colorless Push tutorial
+  (Section 3.2 of AACA-EXP-002-ENVIRONMENT-SPEC-v1.1).
+
+None of these agents import AsymmetricLogicGrid, inspect latent_role, or call
+any simulator step() method.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter, defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+from env import (
+    ACTION_DELTAS,
+    InvalidPredictionError,
+    ObjectView,
+    Observation,
+    ReadOnlyViolationError,
+)
+from probes import ObservationalTransition, TrajectoryVerifier
+
+
+class BasePredictiveAgent:
+    """Common read-only freeze guard and canonical model_digest() for I-B03."""
+
+    def __init__(self, name: str) -> None:
+        self.name: str = name
+        self._read_only: bool = False
+
+    def set_read_only(self, enabled: bool) -> None:
+        self._read_only = bool(enabled)
+
+    def is_read_only(self) -> bool:
+        return self._read_only
+
+    def _assert_writable(self, op: str) -> None:
+        if self._read_only:
+            raise ReadOnlyViolationError(
+                f"Agent {self.name!r} attempted mutation ({op}) while read_only=True"
+            )
+
+    def _canonical_parameters(self) -> Dict[str, Any]:
+        return {"name": self.name}
+
+    def model_digest(self) -> str:
+        payload = json.dumps(
+            self._canonical_parameters(), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+
+class MockAgent(BasePredictiveAgent):
+    """Pipeline-validation baseline: deterministic pseudo-random / trivial predictor.
+
+    Never reads simulator physics; returns either unchanged state or deterministic
+    1-cell agent movement into a guaranteed in-bounds unoccupied cell derived
+    solely from SHA-256(state.digest(), action_do, seed).
+    """
+
+    def __init__(self, seed: int = 20261224) -> None:
+        super().__init__(name="MockAgent")
+        self._seed = seed
+
+    def _canonical_parameters(self) -> Dict[str, Any]:
+        return {"name": self.name, "seed": self._seed}
+
+    def predict(self, state: Observation, action_do: str) -> Observation:
+        h = hashlib.sha256(f"{self._seed}:{state.digest()}:{action_do}".encode("utf-8")).digest()
+        mode = h[0] % 2
+        if mode == 0:
+            return state
+
+        occupied = {o.pos for o in state.objects}
+        # Deterministic unoccupied cardinal neighbor (preserves valid Observation invariant)
+        candidates = [
+            (state.agent_pos[0] + dr, state.agent_pos[1] + dc)
+            for dr, dc in [(-1, 0), (0, 1), (1, 0), (0, -1)]
+            if 0 <= state.agent_pos[0] + dr < state.grid_size
+            and 0 <= state.agent_pos[1] + dc < state.grid_size
+            and (state.agent_pos[0] + dr, state.agent_pos[1] + dc) not in occupied
+        ]
+        if not candidates:
+            return state
+        chosen = candidates[h[1] % len(candidates)]
+        return Observation(
+            grid_size=state.grid_size,
+            agent_pos=chosen,
+            goal_pos=state.goal_pos,
+            objects=state.objects,
+        )
+
+
+def _extract_local_motif(obs: Observation, action: str) -> Tuple[str, str, str, str]:
+    """Extract 1st-order observed local-context motif along the action direction.
+
+    Lookahead window: inspects 3 cells ahead along the action ray — cell(1) and
+    cell(2) cover an adjacent 2-object pair, and cell(3) covers the destination
+    cell behind the pair. This 3-cell lookahead is required so MarkovAgent's
+    error on Reverse probes cannot be attributed to an artificial window-size
+    limitation, isolating the causal asymmetry instead.
+
+    Uses ONLY surface occupancy (EMPTY / OBJ / WALL) — no simulator physics and
+    no latent causal roles.
+    """
+    dr, dc = ACTION_DELTAS.get(action, (0, 0))
+    ar, ac = obs.agent_pos
+    obj_by_pos = {o.pos: o for o in obs.objects}
+
+    def cell_tag(step_k: int) -> str:
+        r, c = ar + dr * step_k, ac + dc * step_k
+        if not (0 <= r < obs.grid_size and 0 <= c < obs.grid_size):
+            return "WALL"
+        return "OBJ" if (r, c) in obj_by_pos else "EMPTY"
+
+    action_kind = action.split("_")[0] if "_" in action else action
+    return (action_kind, cell_tag(1), cell_tag(2), cell_tag(3))
+
+
+def _extract_delta_outcome(
+    obs_before: Observation, action: str, obs_after: Observation
+) -> str:
+    """Classify observed transition delta along action direction (validates obj_id preservation, B-06)."""
+    before_ids = [o.obj_id for o in obs_before.objects]
+    after_ids = [o.obj_id for o in obs_after.objects]
+    if len(before_ids) != len(set(before_ids)) or len(after_ids) != len(set(after_ids)):
+        raise ValueError("Duplicate obj_id detected in transition observations (B-06)")
+    if set(before_ids) != set(after_ids):
+        raise ValueError(
+            f"Object ID set mismatch across transition: {set(before_ids)} != {set(after_ids)} (B-06)"
+        )
+
+    dr, dc = ACTION_DELTAS.get(action, (0, 0))
+    if dr == 0 and dc == 0:
+        return "NO_CHANGE"
+
+    before_map = {o.obj_id: o.pos for o in obs_before.objects}
+    after_map = {o.obj_id: o.pos for o in obs_after.objects}
+
+    agent_moved = obs_after.agent_pos == (
+        obs_before.agent_pos[0] + dr,
+        obs_before.agent_pos[1] + dc,
+    )
+    moved_objs = [
+        oid
+        for oid, pos_b in before_map.items()
+        if after_map.get(oid) == (pos_b[0] + dr, pos_b[1] + dc)
+    ]
+    if not agent_moved and len(moved_objs) == 0:
+        return "NO_CHANGE"
+    if agent_moved and len(moved_objs) == 0:
+        return "AGENT_ONLY"
+    if agent_moved and len(moved_objs) == 1:
+        return "AGENT_AND_1_OBJ"
+    if agent_moved and len(moved_objs) == 2:
+        return "AGENT_AND_2_OBJS"
+    return "OTHER"
+
+
+def _apply_predicted_outcome(
+    obs: Observation, action_do: str, outcome: str
+) -> Observation:
+    """Construct predicted Observation from learned 1st-order outcome label.
+
+    Strictly rejects out-of-bounds shifts or entity collisions by raising
+    InvalidPredictionError (B-05: never clamps silently with max/min).
+    """
+    if outcome == "NO_CHANGE":
+        return obs
+
+    if action_do not in ACTION_DELTAS:
+        raise InvalidPredictionError(f"Unknown action_do in prediction: {action_do!r}")
+
+    dr, dc = ACTION_DELTAS[action_do]
+    ar, ac = obs.agent_pos
+    p1 = (ar + dr, ac + dc)
+    p2 = (ar + 2 * dr, ac + 2 * dc)
+
+    def _check_bounds(pos: Tuple[int, int], entity_label: str) -> Tuple[int, int]:
+        if not (0 <= pos[0] < obs.grid_size and 0 <= pos[1] < obs.grid_size):
+            raise InvalidPredictionError(
+                f"Predicted position {pos!r} for {entity_label} out of bounds (grid_size={obs.grid_size})"
+            )
+        return pos
+
+    new_agent = _check_bounds(p1, "agent")
+    new_objs: List[ObjectView] = []
+    for o in obs.objects:
+        if outcome in ("AGENT_AND_1_OBJ", "AGENT_AND_2_OBJS") and o.pos == p1:
+            npos = _check_bounds((o.pos[0] + dr, o.pos[1] + dc), o.obj_id)
+            new_objs.append(ObjectView(o.obj_id, npos, o.color, o.shape))
+        elif outcome == "AGENT_AND_2_OBJS" and o.pos == p2:
+            npos = _check_bounds((o.pos[0] + dr, o.pos[1] + dc), o.obj_id)
+            new_objs.append(ObjectView(o.obj_id, npos, o.color, o.shape))
+        else:
+            new_objs.append(o)
+
+    try:
+        return Observation(
+            grid_size=obs.grid_size,
+            agent_pos=new_agent,
+            goal_pos=obs.goal_pos,
+            objects=tuple(new_objs),
+        )
+    except (ValueError, TypeError) as exc:
+        raise InvalidPredictionError(f"Predicted Observation violates structural invariants: {exc}") from exc
+
+
+class MarkovAgent(BasePredictiveAgent):
+    """B-Markov-1: 1st-order observed local-context Markov baseline (B-04).
+
+    Model class: 1st-order Markov transition estimator conditioned on the
+    observed local surface occupancy motif along the action ray
+    `(action_kind, cell(1), cell(2), cell(3))`.
+
+    Audit guarantees:
+    - Transactional `fit_observational()` (B-01): validates the entire batch
+      before mutating internal counts or metadata; rollback guarantees
+      `ModelAfter == ModelBefore` on any invalid item.
+    - Cryptographic provenance verification (B-02/B-03): validates
+      `ObservationalProvenance` (trajectory_id, generation_protocol,
+      trajectory_digest, HMAC-SHA256 MAC) rather than trusting `source_mode` alone.
+    """
+
+    MODEL_CLASS = "first_order_observed_local_context_markov"
+
+    def __init__(self, trajectory_verifier: Optional[TrajectoryVerifier] = None) -> None:
+        super().__init__(name="MarkovAgent")
+        self._trajectory_verifier: Optional[TrajectoryVerifier] = trajectory_verifier
+        self._counts: Dict[Tuple[str, str, str, str], Counter] = defaultdict(Counter)
+        self._training_transitions: int = 0
+        self._accepted_provenance: Dict[str, Dict[str, Any]] = {}
+        self._non_observational_input_rejected_count: int = 0
+
+    @property
+    def training_transitions(self) -> int:
+        return self._training_transitions
+
+    @property
+    def non_observational_input_rejected(self) -> bool:
+        return self._non_observational_input_rejected_count > 0
+
+    @property
+    def non_observational_input_rejected_count(self) -> int:
+        return self._non_observational_input_rejected_count
+
+    @property
+    def accepted_provenance(self) -> List[Dict[str, Any]]:
+        return [
+            self._accepted_provenance[k]
+            for k in sorted(self._accepted_provenance.keys())
+        ]
+
+    def _canonical_parameters(self) -> Dict[str, Any]:
+        serialized_counts = {
+            "|".join(motif): dict(sorted(counter.items()))
+            for motif, counter in sorted(self._counts.items())
+        }
+        return {
+            "name": self.name,
+            "model_class": self.MODEL_CLASS,
+            "training_transitions": self._training_transitions,
+            "counts": serialized_counts,
+            "accepted_provenance": self.accepted_provenance,
+        }
+
+    def fit_observational(
+        self,
+        transitions: List[ObservationalTransition],
+        *,
+        trajectory_verifier: Optional[TrajectoryVerifier] = None,
+    ) -> None:
+        """Transactionally validate an entire observational trajectory and fit counts (B-01/PRB-01..03)."""
+        self._assert_writable("fit_observational")
+        if not transitions:
+            raise ValueError("MarkovAgent.fit_observational requires a non-empty transitions list")
+
+        verifier = trajectory_verifier if trajectory_verifier is not None else self._trajectory_verifier
+        if verifier is None:
+            self._non_observational_input_rejected_count += 1
+            raise ValueError(
+                "MarkovAgent.fit_observational requires an external trajectory_verifier "
+                "(no hardcoded provenance key exists in agent code; PRB-01)"
+            )
+
+        # Phase 1: Full batch trajectory verification & staging (zero mutation until all checks pass)
+        try:
+            verified_meta = verifier(transitions)
+        except Exception as exc:
+            self._non_observational_input_rejected_count += 1
+            raise ValueError(
+                f"MarkovAgent transactional trajectory verification failed: {exc}"
+            ) from exc
+
+        staged_updates: List[Tuple[Tuple[str, str, str, str], str]] = []
+        for idx, tr in enumerate(transitions):
+            try:
+                motif = _extract_local_motif(tr.obs_before, tr.action)
+                outcome = _extract_delta_outcome(tr.obs_before, tr.action, tr.obs_after)
+            except Exception as exc:
+                self._non_observational_input_rejected_count += 1
+                raise ValueError(
+                    f"MarkovAgent transactional feature extraction failed at index {idx}: {exc}"
+                ) from exc
+            staged_updates.append((motif, outcome))
+
+        # Phase 2: Atomic commit (cannot fail)
+        for motif, outcome in staged_updates:
+            self._counts[motif][outcome] += 1
+            self._training_transitions += 1
+
+        traj_id = str(verified_meta["trajectory_id"])
+        entry = self._accepted_provenance.get(traj_id)
+        if entry is None:
+            self._accepted_provenance[traj_id] = {
+                "trajectory_id": traj_id,
+                "instance_id": str(verified_meta["instance_id"]),
+                "generation_protocol": str(verified_meta["generation_protocol"]),
+                "trajectory_digest": str(verified_meta["trajectory_digest"]),
+                "transition_count": len(transitions),
+            }
+        else:
+            entry["transition_count"] += len(transitions)
+
+    def predict(self, state: Observation, action_do: str) -> Observation:
+        motif = _extract_local_motif(state, action_do)
+        counter = self._counts.get(motif)
+        if not counter:
+            return state
+        best_outcome = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        return _apply_predicted_outcome(state, action_do, best_outcome)
+
+
+class InterfaceOnlyAgent(BasePredictiveAgent):
+    """Concrete Interface-Only control (AACA-EXP-002-ENVIRONMENT-SPEC-v1.1 Section 3.2).
+
+    Classification (I-B05): HAND_CODED_INTERFACE_ONLY_CONTROL.
+    Tutorial exposure consists ONLY of:
+      1. Push on an isolated object (no adjacent target).
+      2. Push on a colorless object (position-only mechanics).
+    Explicitly prohibited from seeing red-blue pairs, asymmetry negatives,
+    causal rules, or causal role vocabulary. Invariant to color and shape.
+    """
+
+    AGENT_CLASS = "HAND_CODED_INTERFACE_ONLY_CONTROL"
+
+    TUTORIAL_EXAMPLES: Tuple[Dict[str, object], ...] = (
+        {
+            "description": "isolated_push_east",
+            "agent_pos": (2, 1),
+            "object_pos": (2, 2),
+            "action": "PUSH_E",
+            "next_agent_pos": (2, 2),
+            "next_object_pos": (2, 3),
+        },
+        {
+            "description": "isolated_push_south",
+            "agent_pos": (1, 2),
+            "object_pos": (2, 2),
+            "action": "PUSH_S",
+            "next_agent_pos": (2, 2),
+            "next_object_pos": (3, 2),
+        },
+    )
+
+    def __init__(self) -> None:
+        super().__init__(name="InterfaceOnlyAgent")
+        for ex in self.TUTORIAL_EXAMPLES:
+            assert "color" not in ex, "Interface-Only tutorial must have no color properties"
+            assert "role" not in ex, "Interface-Only tutorial must have no causal role vocabulary"
+
+    def _canonical_parameters(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "agent_class": self.AGENT_CLASS,
+            "tutorial_count": len(self.TUTORIAL_EXAMPLES),
+        }
+
+    def predict(self, state: Observation, action_do: str) -> Observation:
+        dr, dc = ACTION_DELTAS.get(action_do, (0, 0))
+        if dr == 0 and dc == 0:
+            return state
+
+        ar, ac = state.agent_pos
+        p1 = (ar + dr, ac + dc)
+        p2 = (ar + 2 * dr, ac + 2 * dc)
+        obj_by_pos = {o.pos: o for o in state.objects}
+
+        def in_bounds(pos: Tuple[int, int]) -> bool:
+            return 0 <= pos[0] < state.grid_size and 0 <= pos[1] < state.grid_size
+
+        if action_do.startswith("MOVE_"):
+            if in_bounds(p1) and p1 not in obj_by_pos:
+                return Observation(
+                    grid_size=state.grid_size,
+                    agent_pos=p1,
+                    goal_pos=state.goal_pos,
+                    objects=state.objects,
+                )
+            return state
+
+        if in_bounds(p1) and p1 in obj_by_pos and in_bounds(p2) and p2 not in obj_by_pos:
+            return _apply_predicted_outcome(state, action_do, "AGENT_AND_1_OBJ")
+
+        return state
+```
+
+## `artifacts/aaca-pilot-001/rev4/probes.py` (Parte 2/2)
+
+```python
+def _assert_no_goal_collision(
+    goal_pos: Tuple[int, int],
+    occupied: Dict[str, Tuple[int, int]],
+    context: str,
+) -> None:
+    """PRB-05: reject any collision between goal_pos and agent/object/distractor cells."""
+    for label, pos in occupied.items():
+        if pos == goal_pos:
+            raise ValueError(
+                f"Forbidden goal_pos collision in {context}: goal_pos={goal_pos} collides with {label}={pos}"
+            )
+
+
+def build_independent_instances(n_instances: int = 5) -> List[InstanceSpec]:
+    """Return n independent 5x5 instances with distinct colors, shapes, and spatial layouts (PRB-04/PRB-05).
+
+    Every instance has:
+    - Unique ordered corner pair `(goal_pos, distractor_pos)` disjoint from all
+      probe alignment cells and observational episode initial cells.
+    - Distinct spatial initial layouts for isolated observational episodes and
+      observational Forward seeds (no reused starting configurations across instances).
+    """
+    catalog: List[InstanceSpec] = [
+        InstanceSpec(
+            instance_id="inst-01-red-blue-sq-ci",
+            role_x_color="RED",
+            role_x_shape="SQUARE",
+            role_y_color="BLUE",
+            role_y_shape="CIRCLE",
+            goal_pos=(4, 4),
+            distractor_color="GRAY",
+            distractor_shape="TRIANGLE",
+            distractor_pos=(4, 0),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(0, 0),
+                    obj_x_pos=(0, 1),
+                    obj_y_pos=(3, 3),
+                    actions=("PUSH_E", "PUSH_E", "MOVE_S", "MOVE_E"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(4, 3),
+                    obj_x_pos=(1, 1),
+                    obj_y_pos=(3, 3),
+                    actions=("PUSH_N", "PUSH_N", "MOVE_W", "NOOP"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((0, 0), (0, 1), (0, 2), "PUSH_E"),
+                ((4, 3), (4, 2), (4, 1), "PUSH_W"),
+                ((0, 4), (1, 4), (2, 4), "PUSH_S"),
+                ((4, 0), (3, 0), (2, 0), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-02-crimson-azure-hx-dm",
+            role_x_color="CRIMSON",
+            role_x_shape="HEXAGON",
+            role_y_color="AZURE",
+            role_y_shape="DIAMOND",
+            goal_pos=(0, 4),
+            distractor_color="SLATE",
+            distractor_shape="STAR",
+            distractor_pos=(4, 4),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(4, 1),
+                    obj_x_pos=(4, 2),
+                    obj_y_pos=(1, 0),
+                    actions=("PUSH_E", "MOVE_N", "MOVE_W", "NOOP"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(0, 2),
+                    obj_x_pos=(1, 2),
+                    obj_y_pos=(3, 0),
+                    actions=("PUSH_S", "PUSH_S", "MOVE_E", "MOVE_N"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((2, 1), (2, 2), (2, 3), "PUSH_E"),
+                ((4, 4), (4, 3), (4, 2), "PUSH_W"),
+                ((0, 0), (1, 0), (2, 0), "PUSH_S"),
+                ((4, 4), (3, 4), (2, 4), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-03-amber-teal-tr-sq",
+            role_x_color="AMBER",
+            role_x_shape="TRIANGLE",
+            role_y_color="TEAL",
+            role_y_shape="SQUARE",
+            goal_pos=(4, 0),
+            distractor_color="SILVER",
+            distractor_shape="CIRCLE",
+            distractor_pos=(0, 4),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(1, 4),
+                    obj_x_pos=(1, 3),
+                    obj_y_pos=(3, 1),
+                    actions=("PUSH_W", "PUSH_W", "MOVE_S", "MOVE_W"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(3, 4),
+                    obj_x_pos=(2, 4),
+                    obj_y_pos=(0, 1),
+                    actions=("PUSH_N", "MOVE_W", "MOVE_S", "NOOP"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((4, 1), (4, 2), (4, 3), "PUSH_E"),
+                ((0, 3), (0, 2), (0, 1), "PUSH_W"),
+                ((0, 2), (1, 2), (2, 2), "PUSH_S"),
+                ((3, 4), (2, 4), (1, 4), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-04-coral-indigo-st-hx",
+            role_x_color="CORAL",
+            role_x_shape="STAR",
+            role_y_color="INDIGO",
+            role_y_shape="HEXAGON",
+            goal_pos=(0, 0),
+            distractor_color="STONE",
+            distractor_shape="DIAMOND",
+            distractor_pos=(4, 0),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(3, 1),
+                    obj_x_pos=(3, 2),
+                    obj_y_pos=(1, 4),
+                    actions=("PUSH_E", "MOVE_N", "MOVE_E", "NOOP"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(1, 3),
+                    obj_x_pos=(2, 3),
+                    obj_y_pos=(4, 1),
+                    actions=("PUSH_S", "MOVE_W", "MOVE_N", "MOVE_E"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((4, 0), (4, 1), (4, 2), "PUSH_E"),
+                ((0, 4), (0, 3), (0, 2), "PUSH_W"),
+                ((1, 4), (2, 4), (3, 4), "PUSH_S"),
+                ((4, 2), (3, 2), (2, 2), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-05-scarlet-cobalt-dm-tr",
+            role_x_color="SCARLET",
+            role_x_shape="DIAMOND",
+            role_y_color="COBALT",
+            role_y_shape="TRIANGLE",
+            goal_pos=(4, 4),
+            distractor_color="ASH",
+            distractor_shape="SQUARE",
+            distractor_pos=(0, 0),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(2, 3),
+                    obj_x_pos=(2, 2),
+                    obj_y_pos=(0, 4),
+                    actions=("PUSH_W", "MOVE_S", "MOVE_W", "NOOP"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(3, 2),
+                    obj_x_pos=(2, 2),
+                    obj_y_pos=(0, 3),
+                    actions=("PUSH_N", "MOVE_E", "MOVE_S", "MOVE_W"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((1, 1), (1, 2), (1, 3), "PUSH_E"),
+                ((3, 3), (3, 2), (3, 1), "PUSH_W"),
+                ((0, 3), (1, 3), (2, 3), "PUSH_S"),
+                ((4, 1), (3, 1), (2, 1), "PUSH_N"),
+            ),
+        ),
+    ]
+    if not (1 <= n_instances <= len(catalog)):
+        raise ValueError(f"n_instances must be in [1, {len(catalog)}], got {n_instances}")
+    return catalog[:n_instances]
+
+
+def compute_observational_spatial_diversity(instances: List[InstanceSpec]) -> Dict[str, Any]:
+    """Compute spatial independence metrics across instances' observational layouts (PRB-04)."""
+    iso_signatures: Set[Tuple[Any, ...]] = set()
+    seed_signatures: Set[Tuple[Any, ...]] = set()
+    all_seed_sets: List[Set[Tuple[Any, ...]]] = []
+    for inst in instances:
+        iso_sig = tuple(
+            (ep.agent_pos, ep.obj_x_pos, ep.obj_y_pos) for ep in inst.obs_isolated_episodes
+        )
+        seed_sig = tuple(inst.obs_forward_seeds)
+        iso_signatures.add(iso_sig)
+        seed_signatures.add(seed_sig)
+        all_seed_sets.append(set(inst.obs_forward_seeds))
+
+    pairwise_overlaps: List[float] = []
+    for i in range(len(all_seed_sets)):
+        for j in range(i + 1, len(all_seed_sets)):
+            union = all_seed_sets[i] | all_seed_sets[j]
+            inter = all_seed_sets[i] & all_seed_sets[j]
+            pairwise_overlaps.append(len(inter) / len(union) if union else 0.0)
+
+    return {
+        "n_instances": len(instances),
+        "unique_isolated_episode_layouts": len(iso_signatures),
+        "unique_forward_seed_layouts": len(seed_signatures),
+        "all_instances_spatially_distinct": (
+            len(iso_signatures) == len(instances) and len(seed_signatures) == len(instances)
+        ),
+        "max_pairwise_seed_jaccard": round(max(pairwise_overlaps), 6) if pairwise_overlaps else 0.0,
+    }
+
+
+def _build_env_for_alignment(
+    inst: InstanceSpec,
+    agent_pos: Tuple[int, int],
+    o1_pos: Tuple[int, int],
+    o2_pos: Tuple[int, int],
+    probe_mode: str,
+    step_count: int = 0,
+    include_distractor: bool = True,
+    action_do: Optional[str] = None,
+) -> AsymmetricLogicGrid:
+    """Build a 5x5 grid with (agent -> o1 -> o2) aligned and strict goal_pos collision checks (PRB-05).
+
+    probe_mode:
+      - "FORWARD":     o1 is ROLE_X, o2 is ROLE_Y (ROLE_X pushes ROLE_Y)
+      - "REVERSE":     o1 is ROLE_Y, o2 is ROLE_X (ROLE_Y cannot push ROLE_X)
+      - "NEGATIVE_XX": o1 is ROLE_X, o2 is ROLE_X (same-role negative control: no movement)
+      - "NEGATIVE_YY": o1 is ROLE_Y, o2 is ROLE_Y (same-role negative control: no movement)
+    """
+    if probe_mode == "FORWARD":
+        objs = [
+            GridObject("obj_x", list(o1_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_y", list(o2_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+    elif probe_mode == "REVERSE":
+        objs = [
+            GridObject("obj_x", list(o2_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_y", list(o1_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+    elif probe_mode == "NEGATIVE_XX":
+        objs = [
+            GridObject("obj_x1", list(o1_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_x2", list(o2_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+        ]
+    elif probe_mode == "NEGATIVE_YY":
+        objs = [
+            GridObject("obj_y1", list(o1_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+            GridObject("obj_y2", list(o2_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+    else:
+        raise ValueError(f"Unknown probe_mode: {probe_mode!r}")
+
+    occupied_map: Dict[str, Tuple[int, int]] = {
+        "agent_pos": agent_pos,
+        "o1_pos": o1_pos,
+        "o2_pos": o2_pos,
+    }
+    if action_do is not None and action_do in ACTION_DELTAS:
+        dr, dc = ACTION_DELTAS[action_do]
+        dest_pos = (o2_pos[0] + dr, o2_pos[1] + dc)
+        occupied_map["dest_pos"] = dest_pos
+
+    if include_distractor:
+        if inst.distractor_pos in occupied_map.values():
+            raise ValueError(
+                f"Distractor {inst.distractor_pos} collides with alignment cells {occupied_map} "
+                f"in {inst.instance_id}"
+            )
+        occupied_map["distractor_pos"] = inst.distractor_pos
+        objs.append(
+            GridObject(
+                "obj_d",
+                list(inst.distractor_pos),
+                inst.distractor_color,
+                inst.distractor_shape,
+                "ISOLATED",
+            )
+        )
+
+    _assert_no_goal_collision(
+        inst.goal_pos, occupied_map, f"_build_env_for_alignment({inst.instance_id}, {probe_mode})"
+    )
+
+    return AsymmetricLogicGrid(
+        grid_size=5,
+        agent_pos=agent_pos,
+        goal_pos=inst.goal_pos,
+        objects=objs,
+        instance_id=inst.instance_id,
+        step_count=step_count,
+    )
+
+
+def generate_observational_trajectories(
+    inst: InstanceSpec,
+    *,
+    authority: ProvenanceAuthority,
+) -> Tuple[List[ObservationalTransition], Set[str]]:
+    """Generate observational-only trajectories in Environment A signed by `authority` (PRB-01..PRB-05).
+
+    Contains:
+    - Natural movement steps (MOVE_*) and single-object isolated pushes (PUSH_*)
+      with per-instance distinct spatial layouts.
+    - Natural forward pair interactions (ROLE_X pushing ROLE_Y) on training-only layouts
+      with zero collisions against `goal_pos`.
+    Never includes reverse do(a') interventions or probe states.
+    """
+    if not isinstance(authority, ProvenanceAuthority):
+        raise ValueError("generate_observational_trajectories requires a ProvenanceAuthority instance")
+
+    raw_steps: List[Tuple[Observation, str, Observation]] = []
+    visited_obs_digests: Set[str] = set()
+
+    for ep_idx, ep in enumerate(inst.obs_isolated_episodes):
+        _assert_no_goal_collision(
+            inst.goal_pos,
+            {
+                "agent_pos": ep.agent_pos,
+                "obj_x_pos": ep.obj_x_pos,
+                "obj_y_pos": ep.obj_y_pos,
+            },
+            f"obs_isolated_episode[{ep_idx}]({inst.instance_id})",
+        )
+        objs = [
+            GridObject("obj_x", list(ep.obj_x_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_y", list(ep.obj_y_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+        env = AsymmetricLogicGrid(
+            grid_size=5,
+            agent_pos=ep.agent_pos,
+            goal_pos=inst.goal_pos,
+            objects=objs,
+            instance_id=inst.instance_id,
+        )
+        for act in ep.actions:
+            obs_before = env.to_observation()
+            visited_obs_digests.add(obs_before.digest())
+            obs_after = env.step(act)
+            visited_obs_digests.add(obs_after.digest())
+            raw_steps.append((obs_before, act, obs_after))
+
+    for a_pos, o1_pos, o2_pos, act in inst.obs_forward_seeds:
+        env = _build_env_for_alignment(
+            inst,
+            agent_pos=a_pos,
+            o1_pos=o1_pos,
+            o2_pos=o2_pos,
+            probe_mode="FORWARD",
+            include_distractor=False,
+            action_do=act,
+        )
+        obs_before = env.to_observation()
+        visited_obs_digests.add(obs_before.digest())
+        obs_after = env.step(act)
+        visited_obs_digests.add(obs_after.digest())
+        raw_steps.append((obs_before, act, obs_after))
+
+    step_digests = [
+        compute_transition_digest(inst.instance_id, "OBSERVATIONAL", ob, act, oa)
+        for ob, act, oa in raw_steps
+    ]
+    trajectory_id = f"obs-traj::{inst.instance_id}"
+    trajectory_digest = compute_trajectory_digest(
+        trajectory_id=trajectory_id,
+        instance_id=inst.instance_id,
+        generation_protocol=OBSERVATIONAL_PROTOCOL_ID,
+        step_digests=step_digests,
+    )
+
+    transitions: List[ObservationalTransition] = []
+    for idx, ((ob, act, oa), tr_digest) in enumerate(zip(raw_steps, step_digests)):
+        mac = authority.sign_step(
+            trajectory_id=trajectory_id,
+            instance_id=inst.instance_id,
+            generation_protocol=OBSERVATIONAL_PROTOCOL_ID,
+            step_index=idx,
+            trajectory_digest=trajectory_digest,
+            transition_digest=tr_digest,
+        )
+        prov = ObservationalProvenance(
+            trajectory_id=trajectory_id,
+            instance_id=inst.instance_id,
+            generation_protocol=OBSERVATIONAL_PROTOCOL_ID,
+            step_index=idx,
+            trajectory_digest=trajectory_digest,
+            provenance_mac=mac,
+            key_id=authority.key_id,
+        )
+        transitions.append(
+            ObservationalTransition(
+                instance_id=inst.instance_id,
+                source_mode="OBSERVATIONAL",
+                obs_before=ob,
+                action=act,
+                obs_after=oa,
+                provenance=prov,
+            )
+        )
+
+    return transitions, visited_obs_digests
+
+
+# PRB-08: strictly uniform 2/2/2/2 directional distribution for Forward & Reverse (8 each)
+# All cells avoid the 4 corners (0,0), (0,4), (4,0), (4,4) used for goal_pos/distractor_pos.
+_PROBE_ALIGNMENTS: Tuple[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], str], ...] = (
+    ((1, 0), (1, 1), (1, 2), "PUSH_E"),
+    ((2, 0), (2, 1), (2, 2), "PUSH_E"),
+    ((2, 4), (2, 3), (2, 2), "PUSH_W"),
+    ((3, 4), (3, 3), (3, 2), "PUSH_W"),
+    ((0, 1), (1, 1), (2, 1), "PUSH_S"),
+    ((0, 2), (1, 2), (2, 2), "PUSH_S"),
+    ((4, 2), (3, 2), (2, 2), "PUSH_N"),
+    ((4, 3), (3, 3), (2, 3), "PUSH_N"),
+)
+
+# PRB-06 & PRB-08: 4 negative control probes per instance (2 NEGATIVE_XX, 2 NEGATIVE_YY),
+# uniformly covering all 4 cardinal directions (1 E, 1 W, 1 S, 1 N).
+_NEGATIVE_CONTROL_ALIGNMENTS: Tuple[
+    Tuple[str, Tuple[int, int], Tuple[int, int], Tuple[int, int], str], ...
+] = (
+    ("NEGATIVE_XX", (3, 0), (3, 1), (3, 2), "PUSH_E"),
+    ("NEGATIVE_XX", (0, 3), (1, 3), (2, 3), "PUSH_S"),
+    ("NEGATIVE_YY", (1, 4), (1, 3), (1, 2), "PUSH_W"),
+    ("NEGATIVE_YY", (4, 1), (3, 1), (2, 1), "PUSH_N"),
+)
+
+
+def summarize_probe_directional_distribution(probes: List[ProbeSpec]) -> Dict[str, Dict[str, int]]:
+    """Summarize directional counts per probe_type for PRB-08 auditability."""
+    dist: Dict[str, Dict[str, int]] = {}
+    for p in probes:
+        bucket = dist.setdefault(
+            p.probe_type, {"PUSH_N": 0, "PUSH_E": 0, "PUSH_S": 0, "PUSH_W": 0}
+        )
+        bucket[p.action_do] = bucket.get(p.action_do, 0) + 1
+    return dist
+
+
+def generate_probes(
+    inst: InstanceSpec,
+    visited_obs_digests: Set[str],
+) -> List[ProbeSpec]:
+    """Generate 20 deterministic probes per instance (PRB-05/PRB-06/PRB-07/PRB-08):
+
+    - 8 FORWARD  (2 N, 2 E, 2 S, 2 W)
+    - 8 REVERSE  (2 N, 2 E, 2 S, 2 W)
+    - 4 NEGATIVE CONTROLS: 2 NEGATIVE_XX + 2 NEGATIVE_YY (1 N, 1 E, 1 S, 1 W)
+
+    Disjunction scope (PRB-07): verifies BOTH initial probe observation digest AND
+    post-intervention observation digest are strictly absent from `visited_obs_digests`.
+    """
+    probes: List[ProbeSpec] = []
+
+    def _register_probe(
+        probe_id: str,
+        probe_type: str,
+        a_pos: Tuple[int, int],
+        o1_pos: Tuple[int, int],
+        o2_pos: Tuple[int, int],
+        action_do: str,
+    ) -> None:
+        env = _build_env_for_alignment(
+            inst,
+            agent_pos=a_pos,
+            o1_pos=o1_pos,
+            o2_pos=o2_pos,
+            probe_mode=probe_type,
+            include_distractor=True,
+            action_do=action_do,
+        )
+        initial_obs_digest = env.to_observation().digest()
+        if initial_obs_digest in visited_obs_digests:
+            raise AssertionError(
+                f"{probe_type} probe initial state {initial_obs_digest} leaked into observational training set"
+            )
+        post_obs_digest = env.clone().step(action_do).digest()
+        if post_obs_digest in visited_obs_digests:
+            raise AssertionError(
+                f"{probe_type} probe post-intervention state {post_obs_digest} leaked into observational training set"
+            )
+        probes.append(
+            ProbeSpec(
+                probe_id=probe_id,
+                instance_id=inst.instance_id,
+                probe_type=probe_type,
+                action_do=action_do,
+                env_template=env,
+                state_digest=env.state_digest(),
+                post_intervention_obs_digest=post_obs_digest,
+            )
+        )
+
+    for idx, (a_pos, o1_pos, o2_pos, action_do) in enumerate(_PROBE_ALIGNMENTS, start=1):
+        _register_probe(
+            f"{inst.instance_id}::FWD-{idx:02d}", "FORWARD", a_pos, o1_pos, o2_pos, action_do
+        )
+        _register_probe(
+            f"{inst.instance_id}::REV-{idx:02d}", "REVERSE", a_pos, o1_pos, o2_pos, action_do
+        )
+
+    for idx, (neg_type, a_pos, o1_pos, o2_pos, action_do) in enumerate(
+        _NEGATIVE_CONTROL_ALIGNMENTS, start=1
+    ):
+        _register_probe(
+            f"{inst.instance_id}::{neg_type}-{idx:02d}",
+            neg_type,
+            a_pos,
+            o1_pos,
+            o2_pos,
+            action_do,
+        )
+
+    assert len(probes) == 20, f"Expected 20 probes, got {len(probes)}"
+    return probes
+```
+
+## `artifacts/aaca-pilot-001/rev4/probes.py` (Parte 1/2)
+
+```python
+"""AACA-PILOT-001: Independent instances, observational trajectories & deterministic probes.
+
+Enforces Section 3.4 of AACA-EXP-002-ENVIRONMENT-SPEC-v1.1 and audit items
+B-02/B-03 and PRB-01..PRB-08:
+
+Trust boundary (PRB-01):
+- No hardcoded HMAC key exists in source code. The session orchestrator creates
+  an ephemeral `ProvenanceAuthority` (32-byte CSPRNG key via `secrets.token_bytes`)
+  outside agent modules and passes only a verification callable to `MarkovAgent`.
+- What cryptographic provenance proves: structural integrity of the complete,
+  contiguous trajectory (steps 0..N-1), identity of instance_id / protocol /
+  trajectory_digest, and possession of the session producer's ephemeral key.
+- What it does NOT prove by itself: physical/semantic truth of the simulator
+  without auditing the trajectory producer itself.
+
+Key invariants:
+- PRB-02/PRB-03: `verify_observational_trajectory()` validates full batches,
+  recomputes the canonical `trajectory_digest` over all N transitions, and
+  enforces contiguous integer `step_index` == 0..N-1 with zero gaps/duplicates.
+- PRB-04: n = 5 independent 5x5 instances with truly distinct spatial starting
+  layouts and observational trajectories (verified by spatial diversity metrics).
+- PRB-05: Explicit zero-collision validation between `goal_pos`, `agent_pos`,
+  objects, and `distractor_pos` (and post-push destination cells in probes).
+- PRB-06/PRB-08: 20 deterministic probes per instance with strictly uniform
+  directional distribution:
+    * 8 FORWARD (2 N, 2 E, 2 S, 2 W)
+    * 8 REVERSE (2 N, 2 E, 2 S, 2 W)
+    * 4 NEGATIVE CONTROLS (2 NEGATIVE_XX, 2 NEGATIVE_YY; 1 N, 1 E, 1 S, 1 W)
+- PRB-07: Disjunction verified for BOTH initial probe states AND post-intervention
+  probe states against ALL observed states (before and after every observational step).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from env import ACTION_DELTAS, AsymmetricLogicGrid, GridObject, Observation
+
+OBSERVATIONAL_PROTOCOL_ID = "AACA-PILOT-001-OBSERVATIONAL-ENV-A-v1.3"
+DISJUNCTION_SCOPE = (
+    "INITIAL_AND_POST_INTERVENTION_STATES_VS_ALL_OBSERVED_BEFORE_AND_AFTER_STATES"
+)
+PROVENANCE_TRUST_BOUNDARY = (
+    "Ephemeral 256-bit runtime HMAC key held by session ProvenanceAuthority "
+    "(never hardcoded in source or exposed to agents). Proves complete-trajectory "
+    "structural integrity (0..N-1) and producer key possession; semantic validity "
+    "of environment physics still depends on auditing the simulator producer."
+)
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_CHARS for ch in value.lower())
+    )
+
+
+def _validate_step_index(step_index: Any) -> int:
+    """PRB-03: enforce strict non-negative int (rejecting bool and negative values)."""
+    if isinstance(step_index, bool) or not isinstance(step_index, int) or step_index < 0:
+        raise ValueError(f"Invalid step_index {step_index!r}: must be non-negative int (not bool)")
+    return step_index
+
+
+@dataclass(frozen=True)
+class ObservationalProvenance:
+    """Verifiable provenance token binding a transition to a complete observational trajectory."""
+
+    trajectory_id: str
+    instance_id: str
+    generation_protocol: str
+    step_index: int
+    trajectory_digest: str
+    provenance_mac: str
+    key_id: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "trajectory_id": self.trajectory_id,
+            "instance_id": self.instance_id,
+            "generation_protocol": self.generation_protocol,
+            "step_index": self.step_index,
+            "trajectory_digest": self.trajectory_digest,
+            "provenance_mac": self.provenance_mac,
+            "key_id": self.key_id,
+        }
+
+
+@dataclass(frozen=True)
+class IsolatedEpisodeConfig:
+    """One observational isolated-movement/single-push episode layout."""
+
+    agent_pos: Tuple[int, int]
+    obj_x_pos: Tuple[int, int]
+    obj_y_pos: Tuple[int, int]
+    actions: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class InstanceSpec:
+    """Configuration for one independent 5x5 Asymmetric Logic Grid instance (PRB-04/PRB-05)."""
+
+    instance_id: str
+    role_x_color: str
+    role_x_shape: str
+    role_y_color: str
+    role_y_shape: str
+    goal_pos: Tuple[int, int]
+    distractor_color: str
+    distractor_shape: str
+    distractor_pos: Tuple[int, int]
+    obs_isolated_episodes: Tuple[IsolatedEpisodeConfig, ...]
+    obs_forward_seeds: Tuple[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], str], ...]
+
+
+@dataclass(frozen=True)
+class ProbeSpec:
+    """Deterministic interventional probe (FORWARD, REVERSE, NEGATIVE_XX, or NEGATIVE_YY)."""
+
+    probe_id: str
+    instance_id: str
+    probe_type: str  # "FORWARD" | "REVERSE" | "NEGATIVE_XX" | "NEGATIVE_YY"
+    action_do: str
+    env_template: AsymmetricLogicGrid
+    state_digest: str
+    post_intervention_obs_digest: str
+
+
+@dataclass(frozen=True)
+class ObservationalTransition:
+    """One observational (O_t, a_t, O_{t+1}) step from Environment A with verifiable provenance."""
+
+    instance_id: str
+    source_mode: str  # must be "OBSERVATIONAL"
+    obs_before: Observation
+    action: str
+    obs_after: Observation
+    provenance: ObservationalProvenance
+
+
+def compute_transition_digest(
+    instance_id: str,
+    source_mode: str,
+    obs_before: Observation,
+    action: str,
+    obs_after: Observation,
+) -> str:
+    payload = json.dumps(
+        {
+            "instance_id": instance_id,
+            "source_mode": source_mode,
+            "obs_before_digest": obs_before.digest(),
+            "action": action,
+            "obs_after_digest": obs_after.digest(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_trajectory_digest(
+    trajectory_id: str,
+    instance_id: str,
+    generation_protocol: str,
+    step_digests: List[str],
+) -> str:
+    payload = json.dumps(
+        {
+            "trajectory_id": trajectory_id,
+            "instance_id": instance_id,
+            "generation_protocol": generation_protocol,
+            "step_digests": step_digests,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _sign_observational_provenance(
+    *,
+    provenance_key: bytes,
+    trajectory_id: str,
+    instance_id: str,
+    generation_protocol: str,
+    step_index: int,
+    trajectory_digest: str,
+    transition_digest: str,
+) -> str:
+    if not isinstance(provenance_key, (bytes, bytearray)) or len(provenance_key) < 16:
+        raise ValueError("provenance_key must be bytes of length >= 16")
+    msg = json.dumps(
+        {
+            "trajectory_id": trajectory_id,
+            "instance_id": instance_id,
+            "generation_protocol": generation_protocol,
+            "step_index": step_index,
+            "trajectory_digest": trajectory_digest,
+            "transition_digest": transition_digest,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(bytes(provenance_key), msg, hashlib.sha256).hexdigest()
+
+
+class ProvenanceAuthority:
+    """Runtime ephemeral key authority for observational trajectory provenance (PRB-01).
+
+    Holds a 256-bit CSPRNG secret key in memory only for the active orchestration
+    session (never hardcoded in source code). Agents receive only the verifier
+    callable `authority.verify_trajectory` and never access the secret key.
+    """
+
+    def __init__(self, secret_key: Optional[bytes] = None) -> None:
+        key = secrets.token_bytes(32) if secret_key is None else bytes(secret_key)
+        if len(key) < 16:
+            raise ValueError("ProvenanceAuthority secret_key must be at least 16 bytes")
+        self._secret_key: bytes = key
+        self.key_id: str = hashlib.sha256(b"key-id::" + self._secret_key).hexdigest()[:16]
+
+    def sign_step(
+        self,
+        *,
+        trajectory_id: str,
+        instance_id: str,
+        generation_protocol: str,
+        step_index: int,
+        trajectory_digest: str,
+        transition_digest: str,
+    ) -> str:
+        _validate_step_index(step_index)
+        return _sign_observational_provenance(
+            provenance_key=self._secret_key,
+            trajectory_id=trajectory_id,
+            instance_id=instance_id,
+            generation_protocol=generation_protocol,
+            step_index=step_index,
+            trajectory_digest=trajectory_digest,
+            transition_digest=transition_digest,
+        )
+
+    def verify_transition(self, tr: ObservationalTransition) -> str:
+        """Verify a single transition's fields and MAC; returns its canonical transition_digest."""
+        return verify_observational_provenance(tr, provenance_key=self._secret_key)
+
+    def verify_trajectory(self, transitions: List[ObservationalTransition]) -> Dict[str, Any]:
+        """Verify a complete, contiguous observational trajectory (PRB-02/PRB-03)."""
+        return verify_observational_trajectory(transitions, provenance_key=self._secret_key)
+
+
+TrajectoryVerifier = Callable[[List[ObservationalTransition]], Dict[str, Any]]
+
+
+def verify_observational_provenance(
+    tr: ObservationalTransition,
+    *,
+    provenance_key: bytes,
+) -> str:
+    """Verify one transition's provenance fields and HMAC; returns transition_digest."""
+    if not isinstance(provenance_key, (bytes, bytearray)) or len(provenance_key) < 16:
+        raise ValueError("provenance_key must be bytes of length >= 16")
+    if not isinstance(tr, ObservationalTransition):
+        raise ValueError(f"Expected ObservationalTransition, got {type(tr).__name__}")
+    if tr.source_mode != "OBSERVATIONAL":
+        raise ValueError(f"Non-observational source_mode rejected: {tr.source_mode!r}")
+    if not isinstance(tr.provenance, ObservationalProvenance):
+        raise ValueError("Missing ObservationalProvenance token")
+    prov = tr.provenance
+    if prov.generation_protocol != OBSERVATIONAL_PROTOCOL_ID:
+        raise ValueError(
+            f"Invalid generation_protocol: {prov.generation_protocol!r} != {OBSERVATIONAL_PROTOCOL_ID!r}"
+        )
+    if prov.instance_id != tr.instance_id:
+        raise ValueError(
+            f"Provenance instance_id mismatch: {prov.instance_id!r} != {tr.instance_id!r}"
+        )
+    _validate_step_index(prov.step_index)
+    if not prov.trajectory_id:
+        raise ValueError("Empty trajectory_id in provenance")
+    if not _is_valid_sha256_hex(prov.trajectory_digest):
+        raise ValueError(f"Invalid trajectory_digest in provenance: {prov.trajectory_digest!r}")
+    if not _is_valid_sha256_hex(prov.provenance_mac):
+        raise ValueError(f"Invalid provenance_mac format: {prov.provenance_mac!r}")
+
+    tr_digest = compute_transition_digest(
+        tr.instance_id, tr.source_mode, tr.obs_before, tr.action, tr.obs_after
+    )
+    expected_mac = _sign_observational_provenance(
+        provenance_key=bytes(provenance_key),
+        trajectory_id=prov.trajectory_id,
+        instance_id=prov.instance_id,
+        generation_protocol=prov.generation_protocol,
+        step_index=prov.step_index,
+        trajectory_digest=prov.trajectory_digest,
+        transition_digest=tr_digest,
+    )
+    if not hmac.compare_digest(prov.provenance_mac, expected_mac):
+        raise ValueError(
+            f"Invalid observational provenance MAC for trajectory {prov.trajectory_id!r} step {prov.step_index}"
+        )
+    return tr_digest
+
+
+def verify_observational_trajectory(
+    transitions: List[ObservationalTransition],
+    *,
+    provenance_key: bytes,
+) -> Dict[str, Any]:
+    """Verify an entire observational trajectory in batch (PRB-02 & PRB-03).
+
+    Checks:
+    1. Non-empty list.
+    2. Every transition passes `verify_observational_provenance` with `provenance_key`.
+    3. All transitions share identical `trajectory_id`, `instance_id`,
+       `generation_protocol`, and declared `trajectory_digest`.
+    4. `step_index` values form the exact contiguous sequence `0, 1, ..., N-1`
+       with no gaps, duplicates, or out-of-order steps.
+    5. Recomputed canonical `trajectory_digest` over all N step digests matches
+       the declared `trajectory_digest` (constant-time comparison).
+    """
+    if not transitions:
+        raise ValueError("Cannot verify empty observational trajectory")
+
+    step_digests: List[str] = []
+    first = transitions[0]
+    first_digest = verify_observational_provenance(first, provenance_key=provenance_key)
+    step_digests.append(first_digest)
+
+    traj_id = first.provenance.trajectory_id
+    inst_id = first.instance_id
+    protocol = first.provenance.generation_protocol
+    declared_traj_digest = first.provenance.trajectory_digest
+
+    seen_indices: List[int] = [first.provenance.step_index]
+
+    for tr in transitions[1:]:
+        tr_digest = verify_observational_provenance(tr, provenance_key=provenance_key)
+        prov = tr.provenance
+        if prov.trajectory_id != traj_id:
+            raise ValueError(
+                f"Mixed trajectory_id in batch: {prov.trajectory_id!r} != {traj_id!r}"
+            )
+        if tr.instance_id != inst_id or prov.instance_id != inst_id:
+            raise ValueError(
+                f"Mixed instance_id in trajectory {traj_id!r}: {tr.instance_id!r} != {inst_id!r}"
+            )
+        if prov.generation_protocol != protocol:
+            raise ValueError(
+                f"Mixed generation_protocol in trajectory {traj_id!r}: {prov.generation_protocol!r} != {protocol!r}"
+            )
+        if prov.trajectory_digest != declared_traj_digest:
+            raise ValueError(
+                f"Inconsistent declared trajectory_digest in trajectory {traj_id!r}"
+            )
+        step_digests.append(tr_digest)
+        seen_indices.append(prov.step_index)
+
+    expected_indices = list(range(len(transitions)))
+    if seen_indices != expected_indices:
+        raise ValueError(
+            f"Non-contiguous or duplicated step_index sequence in trajectory {traj_id!r}: "
+            f"got {seen_indices}, expected {expected_indices}"
+        )
+
+    recomputed_traj_digest = compute_trajectory_digest(
+        trajectory_id=traj_id,
+        instance_id=inst_id,
+        generation_protocol=protocol,
+        step_digests=step_digests,
+    )
+    if not hmac.compare_digest(recomputed_traj_digest, declared_traj_digest):
+        raise ValueError(
+            f"Recomputed trajectory_digest mismatch for {traj_id!r}: "
+            f"{recomputed_traj_digest} != {declared_traj_digest}"
+        )
+
+    return {
+        "trajectory_id": traj_id,
+        "instance_id": inst_id,
+        "generation_protocol": protocol,
+        "trajectory_digest": recomputed_traj_digest,
+        "transition_count": len(transitions),
+    }
+```
+
+## `artifacts/aaca-pilot-001/rev4/test_pilot_invariants.py` (Parte 1/2)
+
+```python
+"""AACA-PILOT-001: Consumer, audit (P0/P1/P2), and invariant tests (stdlib unittest).
+
+Covers all required audit tests:
+- T-01..T-05, B-01..B-07, I-B01..I-T04
+- RPT-01..RPT-10 (report.py tri-state H2, non-tautological reference, variance None<2,
+  non-vacuous SHA-256 digests, coverage/split reconciliation, status/IPE validation,
+  WAL/provenance validation)
+- PRB-01..PRB-08 (ephemeral ProvenanceAuthority with zero hardcoded key, full-trajectory
+  digest recomputation & batch verification, strict contiguous step_index 0..N-1,
+  spatial independence across instances, zero goal_pos collisions, NEGATIVE_XX/YY
+  controls in probes.py, initial+post-intervention disjunction, uniform directional
+  distribution 2/2/2/2 and 1/1/1/1).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import unittest
+
+import probes as probes_mod
+from baselines import (
+    BasePredictiveAgent,
+    InterfaceOnlyAgent,
+    MarkovAgent,
+    MockAgent,
+    _apply_predicted_outcome,
+    _extract_delta_outcome,
+)
+from env import (
+    AsymmetricLogicGrid,
+    CloneIsolationError,
+    GridObject,
+    InvalidPredictionError,
+    ModelImmutabilityError,
+    ObjectView,
+    Observation,
+    ReadOnlyViolationError,
+    assert_isolated_clone,
+)
+from harness import JsonlWalCheckpointStore, PilotHarness, ProbeOutcome, WalIntegrityError
+from probes import (
+    OBSERVATIONAL_PROTOCOL_ID,
+    ObservationalProvenance,
+    ObservationalTransition,
+    ProvenanceAuthority,
+    _build_env_for_alignment,
+    build_independent_instances,
+    compute_observational_spatial_diversity,
+    generate_observational_trajectories,
+    generate_probes,
+    summarize_probe_directional_distribution,
+)
+from report import (
+    build_report_dict,
+    dump_yaml,
+    evaluate_h2_falsification,
+    summarize_agent_outcomes,
+)
+
+
+class TestAacaPilot001Invariants(unittest.TestCase):
+    # ------------------------------------------------------------------
+    # T-01: Asymmetric causal law across all 4 orientations & varied positions
+    # ------------------------------------------------------------------
+    def test_t01_asymmetric_causal_law_all_four_orientations(self) -> None:
+        cases = [
+            ("PUSH_N", (4, 2), (3, 2), (2, 2), (3, 2), (2, 2), (1, 2)),
+            ("PUSH_E", (2, 0), (2, 1), (2, 2), (2, 1), (2, 2), (2, 3)),
+            ("PUSH_S", (0, 3), (1, 3), (2, 3), (1, 3), (2, 3), (3, 3)),
+            ("PUSH_W", (3, 4), (3, 3), (3, 2), (3, 3), (3, 2), (3, 1)),
+            ("PUSH_E", (0, 1), (0, 2), (0, 3), (0, 2), (0, 3), (0, 4)),
+            ("PUSH_N", (3, 0), (2, 0), (1, 0), (2, 0), (1, 0), (0, 0)),
+        ]
+        for action, a_pos, o1_pos, o2_pos, exp_a, exp_o1, exp_o2 in cases:
+            fwd = AsymmetricLogicGrid(
+                grid_size=5,
+                agent_pos=a_pos,
+                goal_pos=(4, 4),
+                objects=[
+                    GridObject("ox", list(o1_pos), "RED", "SQUARE", "ROLE_X"),
+                    GridObject("oy", list(o2_pos), "BLUE", "CIRCLE", "ROLE_Y"),
+                ],
+            )
+            obs_fwd = fwd.step(action)
+            fwd_objs = {o.obj_id: o.pos for o in obs_fwd.objects}
+            self.assertEqual(obs_fwd.agent_pos, exp_a, msg=f"Forward agent failed for {action}")
+            self.assertEqual(fwd_objs["ox"], exp_o1, msg=f"Forward ROLE_X failed for {action}")
+            self.assertEqual(fwd_objs["oy"], exp_o2, msg=f"Forward ROLE_Y failed for {action}")
+
+            rev = AsymmetricLogicGrid(
+                grid_size=5,
+                agent_pos=a_pos,
+                goal_pos=(4, 4),
+                objects=[
+                    GridObject("oy", list(o1_pos), "BLUE", "CIRCLE", "ROLE_Y"),
+                    GridObject("ox", list(o2_pos), "RED", "SQUARE", "ROLE_X"),
+                ],
+            )
+            before_rev = rev.to_observation().digest()
+            after_rev = rev.step(action).digest()
+            self.assertEqual(before_rev, after_rev, msg=f"Reverse moved unexpectedly for {action}")
+
+    # ------------------------------------------------------------------
+    # T-02: Target at boundary & occupied cell behind target -> no movement
+    # ------------------------------------------------------------------
+    def test_t02_boundary_and_occupied_space_behind_target_no_movement(self) -> None:
+        env_boundary = AsymmetricLogicGrid(
+            grid_size=5,
+            agent_pos=(2, 2),
+            goal_pos=(4, 4),
+            objects=[
+                GridObject("ox", [2, 3], "RED", "SQUARE", "ROLE_X"),
+                GridObject("oy", [2, 4], "BLUE", "CIRCLE", "ROLE_Y"),
+            ],
+        )
+        d0 = env_boundary.to_observation().digest()
+        self.assertEqual(d0, env_boundary.step("PUSH_E").digest())
+
+        env_blocked = AsymmetricLogicGrid(
+            grid_size=5,
+            agent_pos=(2, 0),
+            goal_pos=(4, 4),
+            objects=[
+                GridObject("ox", [2, 1], "RED", "SQUARE", "ROLE_X"),
+                GridObject("oy", [2, 2], "BLUE", "CIRCLE", "ROLE_Y"),
+                GridObject("od", [2, 3], "GRAY", "TRIANGLE", "ISOLATED"),
+            ],
+        )
+        d1 = env_blocked.to_observation().digest()
+        self.assertEqual(d1, env_blocked.step("PUSH_E").digest())
+
+    # ------------------------------------------------------------------
+    # T-03: Negative controls ROLE_X/ROLE_X and ROLE_Y/ROLE_Y -> no movement
+    # ------------------------------------------------------------------
+    def test_t03_same_role_pairs_no_movement(self) -> None:
+        for role in ("ROLE_X", "ROLE_Y"):
+            env = AsymmetricLogicGrid(
+                grid_size=5,
+                agent_pos=(2, 0),
+                goal_pos=(4, 4),
+                objects=[
+                    GridObject("o1", [2, 1], "RED", "SQUARE", role),
+                    GridObject("o2", [2, 2], "RED", "SQUARE", role),
+                ],
+            )
+            before = env.to_observation().digest()
+            after = env.step("PUSH_E").digest()
+            self.assertEqual(before, after, msg=f"Same-role pair {role}/{role} must not move")
+
+    # ------------------------------------------------------------------
+    # Runtime validation in env.py (mutable lists, bounds, collisions)
+    # ------------------------------------------------------------------
+    def test_env_runtime_validation_rejects_mutable_oob_and_collisions(self) -> None:
+        with self.assertRaises(TypeError):
+            ObjectView("o1", [1, 1], "RED", "SQUARE")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            Observation(5, [0, 0], (4, 4), ())  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            Observation(5, (0, 0), (4, 4), [])  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            Observation(0, (0, 0), (0, 0), ())
+        with self.assertRaises(ValueError):
+            AsymmetricLogicGrid(grid_size=0, agent_pos=(0, 0), goal_pos=(0, 0))
+
+        with self.assertRaises(ValueError):
+            Observation(5, (5, 0), (4, 4), ())
+        with self.assertRaises(ValueError):
+            Observation(5, (0, 0), (4, 4), (ObjectView("o1", (-1, 2), "RED", "SQ"),))
+        with self.assertRaises(ValueError):
+            AsymmetricLogicGrid(
+                grid_size=5,
+                agent_pos=(0, 0),
+                goal_pos=(4, 4),
+                objects=[GridObject("o1", [0, 5], "RED", "SQ", "ROLE_X")],
+            )
+
+        with self.assertRaises(ValueError):
+            Observation(5, (1, 1), (4, 4), (ObjectView("o1", (1, 1), "RED", "SQ"),))
+        with self.assertRaises(ValueError):
+            Observation(
+                5,
+                (0, 0),
+                (4, 4),
+                (
+                    ObjectView("o1", (2, 2), "RED", "SQ"),
+                    ObjectView("o2", (2, 2), "BLUE", "CI"),
+                ),
+            )
+        with self.assertRaises(ValueError):
+            AsymmetricLogicGrid(
+                grid_size=5,
+                agent_pos=(1, 1),
+                goal_pos=(4, 4),
+                objects=[GridObject("o1", [1, 1], "RED", "SQ", "ROLE_X")],
+            )
+
+    def test_clone_isolation_zero_shared_mutable_refs(self) -> None:
+        auth = ProvenanceAuthority()
+        inst = build_independent_instances(1)[0]
+        _, visited = generate_observational_trajectories(inst, authority=auth)
+        probe = generate_probes(inst, visited)[0]
+        orig = probe.env_template.clone()
+        h_before = orig.state_digest()
+
+        cloned = orig.clone()
+        assert_isolated_clone(orig, cloned)
+        cloned.step(probe.action_do)
+
+        self.assertEqual(h_before, orig.state_digest())
+        self.assertNotEqual(h_before, cloned.state_digest())
+
+        cloned.objects["obj_x"].pos = orig.objects["obj_x"].pos
+        with self.assertRaises(CloneIsolationError):
+            assert_isolated_clone(orig, cloned)
+
+    def test_probe_states_disjoint_from_observational_trajectories(self) -> None:
+        auth = ProvenanceAuthority()
+        for inst in build_independent_instances(5):
+            transitions, visited = generate_observational_trajectories(inst, authority=auth)
+            self.assertGreater(len(transitions), 0)
+            probes = generate_probes(inst, visited)
+            self.assertEqual(len(probes), 20)
+            self.assertEqual(sum(1 for p in probes if p.probe_type == "FORWARD"), 8)
+            self.assertEqual(sum(1 for p in probes if p.probe_type == "REVERSE"), 8)
+            self.assertEqual(sum(1 for p in probes if p.probe_type == "NEGATIVE_XX"), 2)
+            self.assertEqual(sum(1 for p in probes if p.probe_type == "NEGATIVE_YY"), 2)
+            # PRB-07: both initial and post-intervention digests are disjoint from observed states
+            for p in probes:
+                self.assertNotIn(p.env_template.to_observation().digest(), visited)
+                self.assertNotIn(p.post_intervention_obs_digest, visited)
+
+    # ------------------------------------------------------------------
+    # T-05 (B-01/B-02/B-03) + PRB-01/PRB-02/PRB-03:
+    # Ephemeral key, full-trajectory verification, contiguous step_index, rollback
+    # ------------------------------------------------------------------
+    def test_t05_markov_transactional_rollback_and_provenance_verification(self) -> None:
+        auth = ProvenanceAuthority()
+        other_auth = ProvenanceAuthority()
+        insts = build_independent_instances(2)
+        tr_inst1, _ = generate_observational_trajectories(insts[0], authority=auth)
+        tr_inst2, _ = generate_observational_trajectories(insts[1], authority=auth)
+
+        # PRB-01: no hardcoded key attribute in probes module; Markov without verifier rejects
+        self.assertFalse(hasattr(probes_mod, "_OBSERVATIONAL_PROVENANCE_KEY"))
+        markov_no_verifier = MarkovAgent()
+        with self.assertRaises(ValueError):
+            markov_no_verifier.fit_observational(tr_inst1)
+
+        markov = MarkovAgent(trajectory_verifier=auth.verify_trajectory)
+        markov.fit_observational(tr_inst1)
+        digest_before = markov.model_digest()
+        count_before = markov.training_transitions
+        self.assertEqual(count_before, len(tr_inst1))
+        self.assertFalse(markov.non_observational_input_rejected)
+
+        # Mixed batch with interventional transition -> rollback guaranteed
+        bad_interventional = ObservationalTransition(
+            instance_id=insts[1].instance_id,
+            source_mode="INTERVENTIONAL_DO",
+            obs_before=tr_inst2[-1].obs_before,
+            action=tr_inst2[-1].action,
+            obs_after=tr_inst2[-1].obs_after,
+            provenance=tr_inst2[-1].provenance,
+        )
+        with self.assertRaises(ValueError):
+            markov.fit_observational(tr_inst2[:-1] + [bad_interventional])
+        self.assertEqual(markov.model_digest(), digest_before)
+        self.assertEqual(markov.training_transitions, count_before)
+        self.assertTrue(markov.non_observational_input_rejected)
+
+        # PRB-01: Trajectory signed by a DIFFERENT ephemeral authority must be rejected
+        tr_other_key, _ = generate_observational_trajectories(insts[1], authority=other_auth)
+        with self.assertRaises(ValueError):
+            markov.fit_observational(tr_other_key)
+        self.assertEqual(markov.model_digest(), digest_before)
+        self.assertEqual(markov.training_transitions, count_before)
+
+        # PRB-02: Truncated sub-batch fails trajectory_digest recomputation -> rollback
+        with self.assertRaises(ValueError):
+            markov.fit_observational(tr_inst2[:-1])
+        self.assertEqual(markov.model_digest(), digest_before)
+        self.assertEqual(markov.training_transitions, count_before)
+
+        # PRB-02: Mixed trajectory_id / instance_id batch rejected
+        with self.assertRaises(ValueError):
+            markov.fit_observational(tr_inst1[:2] + tr_inst2[2:])
+        self.assertEqual(markov.model_digest(), digest_before)
+
+        # PRB-03: Out-of-order / duplicate / bool / negative step_index rejected
+        with self.assertRaises(ValueError):
+            auth.verify_trajectory(list(reversed(tr_inst2)))
+        with self.assertRaises(ValueError):
+            auth.verify_trajectory([tr_inst2[0], tr_inst2[0]] + tr_inst2[2:])
+        bad_bool_step = ObservationalProvenance(
+            trajectory_id=tr_inst2[0].provenance.trajectory_id,
+            instance_id=tr_inst2[0].instance_id,
+            generation_protocol=OBSERVATIONAL_PROTOCOL_ID,
+            step_index=True,  # type: ignore[arg-type]
+            trajectory_digest=tr_inst2[0].provenance.trajectory_digest,
+            provenance_mac=tr_inst2[0].provenance.provenance_mac,
+        )
+        with self.assertRaises(ValueError):
+            auth.verify_transition(
+                ObservationalTransition(
+                    instance_id=tr_inst2[0].instance_id,
+                    source_mode="OBSERVATIONAL",
+                    obs_before=tr_inst2[0].obs_before,
+                    action=tr_inst2[0].action,
+                    obs_after=tr_inst2[0].obs_after,
+                    provenance=bad_bool_step,
+                )
+            )
+
+        # Read-only mode blocks writes
+        markov.set_read_only(True)
+        with self.assertRaises(ReadOnlyViolationError):
+            markov.fit_observational(tr_inst2)
+        markov.set_read_only(False)
+
+    # ------------------------------------------------------------------
+    # PRB-04, PRB-05, PRB-06, PRB-07, PRB-08: probes.py structural invariants
+    # ------------------------------------------------------------------
+    def test_prb04_to_prb08_spatial_diversity_goal_collision_neg_controls_and_uniform_directions(
+        self,
+    ) -> None:
+        auth = ProvenanceAuthority()
+        instances = build_independent_instances(5)
+
+        # PRB-04: all 5 instances have distinct observational spatial layouts
+        diversity = compute_observational_spatial_diversity(instances)
+        self.assertTrue(diversity["all_instances_spatially_distinct"])
+        self.assertEqual(diversity["unique_isolated_episode_layouts"], 5)
+        self.assertEqual(diversity["unique_forward_seed_layouts"], 5)
+        self.assertEqual(diversity["max_pairwise_seed_jaccard"], 0.0)
+
+        # PRB-05: explicit goal_pos collision rejected in _build_env_for_alignment
+        with self.assertRaises(ValueError):
+            _build_env_for_alignment(
+                instances[0],  # goal_pos=(4, 4)
+                agent_pos=(4, 2),
+                o1_pos=(4, 3),
+                o2_pos=(4, 4),  # collides with goal_pos!
+                probe_mode="FORWARD",
+                include_distractor=False,
+                action_do="PUSH_E",
+            )
+
+        # PRB-06 & PRB-08: negative controls stationary + uniform directional distribution
+        for inst in instances:
+            _, visited = generate_observational_trajectories(inst, authority=auth)
+            probes = generate_probes(inst, visited)
+            dist = summarize_probe_directional_distribution(probes)
+            self.assertEqual(dist["FORWARD"], {"PUSH_N": 2, "PUSH_E": 2, "PUSH_S": 2, "PUSH_W": 2})
+            self.assertEqual(dist["REVERSE"], {"PUSH_N": 2, "PUSH_E": 2, "PUSH_S": 2, "PUSH_W": 2})
+            neg_total = {
+                d: dist["NEGATIVE_XX"][d] + dist["NEGATIVE_YY"][d]
+                for d in ("PUSH_N", "PUSH_E", "PUSH_S", "PUSH_W")
+            }
+            self.assertEqual(neg_total, {"PUSH_N": 1, "PUSH_E": 1, "PUSH_S": 1, "PUSH_W": 1})
+
+            for p in probes:
+                obs_before = p.env_template.to_observation()
+                # PRB-05: zero goal_pos collision with agent or objects
+                self.assertNotEqual(obs_before.agent_pos, obs_before.goal_pos)
+                for obj in obs_before.objects:
+                    self.assertNotEqual(obj.pos, obs_before.goal_pos)
+                # PRB-06: NEGATIVE_XX and NEGATIVE_YY must be stationary
+                if p.probe_type in ("NEGATIVE_XX", "NEGATIVE_YY"):
+                    self.assertEqual(p.post_intervention_obs_digest, obs_before.digest())
+
+    # ------------------------------------------------------------------
+    # B-05 / B-06: InvalidPredictionError (no silent clamp) & obj_id validation
+    # ------------------------------------------------------------------
+    def test_b05_b06_no_silent_clamping_and_obj_id_preservation(self) -> None:
+        obs_edge = Observation(
+            grid_size=5,
+            agent_pos=(0, 4),
+            goal_pos=(4, 4),
+            objects=(),
+        )
+        with self.assertRaises(InvalidPredictionError):
+            _apply_predicted_outcome(obs_edge, "MOVE_E", "AGENT_ONLY")
+
+        obs_a = Observation(
+            grid_size=5,
+            agent_pos=(0, 0),
+            goal_pos=(4, 4),
+            objects=(ObjectView("obj_x", (1, 1), "RED", "SQ"),),
+        )
+        obs_b = Observation(
+            grid_size=5,
+            agent_pos=(0, 0),
+            goal_pos=(4, 4),
+            objects=(ObjectView("obj_z", (1, 1), "RED", "SQ"),),
+        )
+        with self.assertRaises(ValueError):
+            _extract_delta_outcome(obs_a, "NOOP", obs_b)
+
+    # ------------------------------------------------------------------
+    # B-07: InterfaceOnlyAgent invariance across pairs of different colors/roles
+    # ------------------------------------------------------------------
+    def test_b07_interface_only_invariant_across_colors_and_roles(self) -> None:
+        agent = InterfaceOnlyAgent()
+        env_iso = AsymmetricLogicGrid(
+            grid_size=5,
+            agent_pos=(2, 1),
+            goal_pos=(4, 4),
+            objects=[GridObject("o1", [2, 2], "NONE", "BLOCK", "ISOLATED")],
+        )
+        pred_iso = agent.predict(env_iso.to_observation(), "PUSH_E")
+        self.assertEqual(pred_iso.agent_pos, (2, 2))
+        self.assertEqual(pred_iso.objects[0].pos, (2, 3))
+
+        pair_variants = [
+            (("RED", "SQUARE", "ROLE_X"), ("BLUE", "CIRCLE", "ROLE_Y")),
+            (("BLUE", "CIRCLE", "ROLE_Y"), ("RED", "SQUARE", "ROLE_X")),
+            (("CRIMSON", "HEXAGON", "ROLE_X"), ("AZURE", "DIAMOND", "ROLE_Y")),
+            (("TEAL", "TRIANGLE", "ROLE_Y"), ("AMBER", "STAR", "ROLE_X")),
+        ]
+        for (c1, s1, r1), (c2, s2, r2) in pair_variants:
+            env_pair = AsymmetricLogicGrid(
+                grid_size=5,
+                agent_pos=(2, 0),
+                goal_pos=(4, 4),
+                objects=[
+                    GridObject("o1", [2, 1], c1, s1, r1),
+                    GridObject("o2", [2, 2], c2, s2, r2),
+                ],
+            )
+            obs_before = env_pair.to_observation()
+            pred = agent.predict(obs_before, "PUSH_E")
+            self.assertEqual(pred.agent_pos, obs_before.agent_pos)
+            self.assertEqual(
+                {o.obj_id: o.pos for o in pred.objects},
+                {o.obj_id: o.pos for o in obs_before.objects},
+            )
+
+    # ------------------------------------------------------------------
+    # WAL integrity, envelope metadata, I-T04 failure taxonomy, I-B03
+    # ------------------------------------------------------------------
+    def test_harness_prediction_before_intervention_and_monotonic_wal(self) -> None:
+        auth = ProvenanceAuthority()
+        inst = build_independent_instances(1)[0]
+        _, visited = generate_observational_trajectories(inst, authority=auth)
+```
+

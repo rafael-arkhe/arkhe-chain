@@ -1,0 +1,15 @@
+{
+  "schema": "arkhe-repro-code-ref/v1",
+  "authority": false,
+  "repository": "rafael-arkhe/arkhe-chain",
+  "battery_pr": 2460,
+  "battery_commit": "b6b9a4655",
+  "evidence_pr": 2463,
+  "evidence_commit": "3905b54c6",
+  "files": {
+    "ops/gpu/build_ocioso_agi_battery.py": "85921085a53a68c422ed680223b124a1d92cb0845a9ad455659946cc6ea42561",
+    "ops/gpu/ocioso_runner.py": "bdde5aae7a863a6e6b1a447ea469c3ed3b9e4e65588113a1b975479a2f4883b3",
+    "scripts/tests/test_ocioso_agi_battery.py": "1f7205bc1fc48f4183eb5e63436071707b9a59c9e167f389894c76e9ab2c7fba",
+    "scripts/tests/test_actiongate_l2_copresence.py": "21deab3a24a02cd6915229650d328171af44db720e6ec7ef408e7d07c843406e"
+  }
+}

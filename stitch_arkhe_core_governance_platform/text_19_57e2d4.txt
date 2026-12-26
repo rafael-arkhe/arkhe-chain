@@ -1,0 +1,1562 @@
+A especificação abaixo transforma os dez domínios em contratos verificáveis, com critérios de aceitação independentes. O princípio central é que **nenhuma otimização pode alterar silenciosamente a semântica da inferência, misturar contextos de requisições ou ultrapassar os limites declarados de recursos**.
+
+O documento permanece documental: não declara implementação, execução de testes, validação empírica ou aprovação arquitetural.
+
+
+
+# AACA-LLM-INFERENCE-ENGINEERING-SPECIFICATION-v1.0-draft
+
+**Document ID:** `AACA-LLM-INFERENCE-ENGINEERING-SPECIFICATION-001`\
+**Version:** `1.0-draft`\
+**Date:** 25 de dezembro de 2026\
+**Status:** `DRAFT | NOT_FROZEN | DOCUMENTARY_ONLY`\
+**Implementation status:** `NOT_IMPLEMENTED`\
+**Test status:** `NOT_RUN`\
+**Verification status:** `NOT_VERIFIED`\
+**Approval status:** `NOT_APPROVED`
+
+**Parent architecture:** AACA Master Architecture\
+**Domain:** LLM Inference Engineering\
+**Scope:** Tokenization, Embeddings, Attention, KV Cache, Continuous Batching, Speculative Decoding, Quantization, Model Routing, Inference Optimization e GPU Memory Management.
+
+---
+
+# 1. Objetivo
+
+Definir os contratos técnicos e os critérios de verificação necessários para incorporar engenharia de inferência de Large Language Models (LLMs) à arquitetura AACA.
+
+O módulo deverá permitir que componentes de inferência sejam especificados, implementados, avaliados e auditados sem confundir:
+
+- desempenho com correção;
+- eficiência com confiabilidade;
+- equivalência aproximada com equivalência semântica;
+- execução bem-sucedida com execução autorizada;
+- benchmark de inferência com evidência de AGI ou ASI.
+
+O escopo compreende dez domínios técnicos independentes, integrados por interfaces explícitas e invariantes transversais.
+
+## 1.1. Resultado esperado
+
+Um subsistema de inferência que permita:
+
+1. transformar entradas em sequências de tokens de maneira reproduzível;
+2. produzir representações vetoriais compatíveis com a arquitetura do modelo;
+3. executar atenção respeitando as máscaras e dependências causais;
+4. reutilizar KV Cache sem corrupção ou vazamento entre contextos;
+5. processar requisições concorrentes com isolamento;
+6. otimizar geração por speculative decoding sem violar o contrato probabilístico definido;
+7. quantizar modelos com degradação medida;
+8. selecionar modelos segundo políticas explícitas;
+9. otimizar execução preservando a semântica contratada;
+10. administrar memória de GPU dentro de limites verificáveis.
+
+---
+
+# 2. Limites epistemológicos
+
+Esta especificação não demonstra que qualquer modelo seja AGI ou ASI.
+
+A capacidade de executar inferência com baixa latência, alto throughput, quantização eficiente ou gerenciamento avançado de memória não constitui evidência suficiente de inteligência geral.
+
+Os resultados deste módulo poderão fundamentar claims limitados a:
+
+- desempenho de inferência;
+- compatibilidade entre componentes;
+- eficiência computacional;
+- estabilidade sob carga;
+- preservação de propriedades semânticas;
+- confiabilidade operacional;
+- reprodução independente dos resultados.
+
+Qualquer claim deverá declarar modelo, versão, configuração, hardware, software, conjunto de avaliação, condições de execução e limitações.
+
+## 2.1. Estados epistêmicos obrigatórios
+
+| Estado           | Significado                                                      |
+| ---------------- | ---------------------------------------------------------------- |
+| `SPECIFIED`      | Contrato documental definido.                                    |
+| `IMPLEMENTED`    | Código correspondente existe e possui proveniência identificada. |
+| `TESTED`         | Testes foram executados com resultados registrados.              |
+| `VERIFIED`       | Evidências satisfazem os critérios de verificação declarados.    |
+| `APPROVED`       | Autoridade competente aprovou o escopo específico.               |
+| `BLOCKED`        | Existe impedimento documentado.                                  |
+| `NOT_APPLICABLE` | O requisito não se aplica, com justificativa registrada.         |
+
+É proibido promover automaticamente um estado para o seguinte.
+
+`SPECIFIED ≠ IMPLEMENTED ≠ TESTED ≠ VERIFIED ≠ APPROVED`
+
+---
+
+# 3. Invariantes fundamentais
+
+Os invariantes abaixo são condições obrigatórias. Nenhuma implementação, otimização ou configuração operacional poderá violá-los.
+
+## 3.1. Registro de invariantes
+
+### AACA-LIE-I01 — Determinismo de tokenização
+
+**Condição:**
+
+Para a mesma entrada, versão do tokenizer, vocabulário e configuração, o resultado deverá ser idêntico:
+
+`Tokenize(x, C) = Tokenize(x, C)`
+
+Onde `C` inclui todos os parâmetros que influenciam a segmentação.
+
+**Ameaça se violado:**
+
+- incompatibilidade entre treinamento e inferência;
+- divergência de posições;
+- invalidação de caches;
+- reprodução impossível de resultados.
+
+**Enforcement:**
+
+- versão imutável do tokenizer;
+- hash do vocabulário e dos arquivos de configuração;
+- tratamento explícito de Unicode e normalização;
+- identificação de tokens especiais;
+- validação de compatibilidade entre tokenizer e modelo.
+
+**Verificação:**
+
+- testes de vetores de referência;
+- testes de Unicode;
+- testes de entradas vazias e limites;
+- comparação byte a byte das sequências de tokens;
+- reprodução com a mesma configuração em ambientes independentes.
+
+### AACA-LIE-I02 — Compatibilidade dimensional dos embeddings
+
+**Condição:**
+
+A dimensão e a interpretação das representações devem ser compatíveis com o contrato do modelo.
+
+`dim(E(x)) = d_model`
+
+A igualdade dimensional é necessária, mas não suficiente: tipo, escala, posição e convenção de representação também devem ser compatíveis.
+
+**Ameaça se violado:**
+
+- erros de execução;
+- corrupção silenciosa de representações;
+- degradação não detectada;
+- incompatibilidade entre componentes.
+
+**Enforcement:**
+
+- validação de shape;
+- validação de dtype;
+- contrato explícito de positional encoding;
+- identificação de versão e arquitetura;
+- rejeição de configurações incompatíveis.
+
+**Verificação:**
+
+- testes de dimensão;
+- testes de posição;
+- comparação com implementações de referência;
+- testes de valores não finitos;
+- validação de compatibilidade entre camadas.
+
+### AACA-LIE-I03 — Preservação da causalidade na atenção
+
+**Condição:**
+
+Em modelos autoregressivos, a posição `i` não pode depender de tokens futuros `j > i`.
+
+`Attention(i, j) = masked` quando `j > i`.
+
+A implementação deverá respeitar também padding masks, attention masks e outras restrições declaradas pelo modelo.
+
+**Ameaça se violado:**
+
+- vazamento de informação futura;
+- geração inválida;
+- resultados de avaliação contaminados;
+- incompatibilidade com a arquitetura treinada.
+
+**Enforcement:**
+
+- construção de máscaras a partir de metadados validados;
+- implementação de causal masking;
+- testes de invariância a alterações no futuro;
+- validação de kernels especializados.
+
+**Verificação:**
+
+Alterar tokens futuros não poderá alterar as representações anteriores em um modelo causal, mantidas as demais condições.
+
+Executar testes com sequências de comprimentos diferentes, padding, posições extremas e diferentes kernels.
+
+### AACA-LIE-I04 — Integridade contextual do KV Cache
+
+**Condição:**
+
+Um cache somente poderá ser reutilizado quando todos os elementos de identidade e compatibilidade definidos pelo contrato coincidirem.
+
+A chave lógica do cache deverá considerar, no mínimo:
+
+- identidade e versão do modelo;
+- identidade e versão do tokenizer;
+- configuração relevante de inferência;
+- identidade do contexto ou prefixo;
+- posições e convenções de atenção;
+- formato e dtype do cache;
+- políticas de isolamento e autorização.
+
+**Ameaça se violado:**
+
+- vazamento de contexto entre usuários;
+- respostas contaminadas;
+- reutilização de estados incompatíveis;
+- corrupção de geração.
+
+**Enforcement:**
+
+- cache keys com identidade completa;
+- namespaces isolados;
+- validação de prefixo;
+- invalidação explícita;
+- controle de ciclo de vida;
+- autorização antes da reutilização.
+
+**Verificação:**
+
+- testes com prefixos semelhantes e diferentes;
+- testes concorrentes entre usuários;
+- invalidação após alteração de modelo;
+- reinicialização e recuperação;
+- comparação entre geração com cache e sem cache.
+
+### AACA-LIE-I05 — Isolamento de requisições em batching
+
+**Condição:**
+
+Para requisições distintas `r1` e `r2`, o processamento conjunto não poderá introduzir dependência indevida entre seus estados.
+
+`State(r1) ∩ MutableState(r2) = ∅`
+
+Exceto por recursos compartilhados explicitamente definidos como seguros e imutáveis.
+
+**Ameaça se violado:**
+
+- vazamento de dados;
+- contaminação de resultados;
+- falhas de autorização;
+- interferência entre sessões.
+
+**Enforcement:**
+
+- identificadores únicos de requisição;
+- separação de estados mutáveis;
+- controle de offsets e máscaras;
+- ownership explícito de buffers;
+- cancelamento e descarte por requisição.
+
+**Verificação:**
+
+- testes de isolamento concorrente;
+- testes com comprimentos heterogêneos;
+- cancelamento de uma requisição sem afetar outras;
+- testes de reutilização de buffers;
+- comparação entre execução isolada e em batch.
+
+### AACA-LIE-I06 — Preservação da distribuição no speculative decoding
+
+**Condição:**
+
+Quando o modo de operação declarar equivalência probabilística exata, a distribuição de tokens produzida deverá corresponder à distribuição do modelo-alvo, conforme o algoritmo de aceitação e correção adotado.
+
+`P_spec(y | x) = P_target(y | x)`
+
+Quando o modo for aproximado, a diferença deverá ser medida, limitada e declarada.
+
+**Ameaça se violado:**
+
+- mudança não declarada no comportamento do modelo;
+- viés de geração;
+- resultados de avaliação inválidos;
+- degradação silenciosa.
+
+**Enforcement:**
+
+- algoritmo de aceitação formalmente especificado;
+- separação entre modelo draft e modelo target;
+- verificação dos tokens propostos;
+- política explícita para rejeição e correção;
+- identificação do modo exato ou aproximado.
+
+**Verificação:**
+
+- testes de distribuição em casos controlados;
+- comparação estatística com o modelo-alvo;
+- testes de rejeição;
+- testes de sequências longas;
+- testes com diferentes taxas de aceitação.
+
+### AACA-LIE-I07 — Limites de degradação na quantização
+
+**Condição:**
+
+A quantização somente poderá ser aprovada para um escopo se as métricas de qualidade satisfizerem limites definidos previamente.
+
+`QualityDegradation ≤ DeclaredThreshold`
+
+O limite não poderá ser escolhido retrospectivamente para acomodar resultados desfavoráveis.
+
+**Ameaça se violado:**
+
+- perda de qualidade não detectada;
+- regressão em tarefas críticas;
+- resultados de benchmark enganosos;
+- falsa equivalência entre modelos.
+
+**Enforcement:**
+
+- baseline não quantizado;
+- calibração versionada;
+- conjunto de avaliação congelado;
+- métricas e thresholds predefinidos;
+- avaliação por domínio de tarefa.
+
+**Verificação:**
+
+- comparação com baseline;
+- avaliação de perplexity quando aplicável;
+- avaliação de tarefas;
+- análise de erros;
+- intervalos de confiança;
+- relatório de limitações.
+
+### AACA-LIE-I08 — Governança de model routing
+
+**Condição:**
+
+Toda seleção de modelo deverá resultar de política declarada, compatibilidade validada e autorização aplicável.
+
+`Route(request) ∈ AuthorizedCompatibleModels`
+
+Se nenhum modelo satisfizer os requisitos, a requisição deverá ser rejeitada ou encaminhada a um fallback autorizado.
+
+**Ameaça se violado:**
+
+- execução em modelo não autorizado;
+- degradação de qualidade;
+- exposição de dados a provedores inadequados;
+- escalada de custos;
+- fallback inseguro.
+
+**Enforcement:**
+
+- registry de modelos;
+- policy engine;
+- classificação de requisições;
+- limites de recursos;
+- regras de fallback;
+- registro de decisão.
+
+**Verificação:**
+
+- testes de seleção;
+- testes de políticas conflitantes;
+- indisponibilidade de modelos;
+- tentativas de acesso não autorizado;
+- reprodução das decisões de roteamento.
+
+### AACA-LIE-I09 — Preservação semântica nas otimizações
+
+**Condição:**
+
+Uma otimização deverá preservar as propriedades semânticas definidas para o modo de operação.
+
+`Semantics(optimized) ≈ Semantics(reference)`
+
+A relação `≈` deverá ser definida por domínio. Ela poderá exigir igualdade exata, equivalência numérica dentro de tolerância ou equivalência estatística.
+
+**Ameaça se violado:**
+
+- otimização que altera resultados;
+- divergência entre ambientes;
+- regressão silenciosa;
+- benchmark que mede sistemas funcionalmente diferentes.
+
+**Enforcement:**
+
+- baseline de referência;
+- tolerâncias declaradas;
+- testes diferenciais;
+- versionamento de kernels;
+- aprovação específica por otimização.
+
+**Verificação:**
+
+- testes de equivalência;
+- testes de precisão numérica;
+- testes de regressão;
+- comparação de outputs e métricas;
+- avaliação independente.
+
+### AACA-LIE-I10 — Segurança dos limites de memória
+
+**Condição:**
+
+A memória alocada não poderá ultrapassar os limites operacionais e de segurança definidos para o dispositivo e para o processo.
+
+`AllocatedMemory ≤ ConfiguredMemoryBudget`
+
+A implementação deverá considerar também fragmentação, reservas, buffers temporários e memória não gerenciada diretamente pelo subsistema.
+
+**Ameaça se violado:**
+
+- OOM;
+- interrupção de serviços;
+- corrupção de estado;
+- instabilidade de outros processos;
+- negação de serviço.
+
+**Enforcement:**
+
+- memory budget;
+- admission control;
+- limites de batch;
+- alocação controlada;
+- monitoramento;
+- política de recuperação e rejeição.
+
+**Verificação:**
+
+- testes de carga;
+- testes de pressão de memória;
+- testes de fragmentação;
+- testes de OOM;
+- observação de memória reservada e efetivamente utilizada;
+- validação da recuperação.
+
+---
+
+# 4. Arquitetura lógica
+
+## 4.1. Componentes
+
+O subsistema é dividido em dez componentes de domínio e quatro componentes transversais.
+
+| ID     | Componente                 | Responsabilidade                                |
+| ------ | -------------------------- | ----------------------------------------------- |
+| LIE-01 | Tokenizer                  | Converter entrada em tokens.                    |
+| LIE-02 | Embedding Engine           | Produzir representações vetoriais.              |
+| LIE-03 | Attention Engine           | Calcular atenção e máscaras.                    |
+| LIE-04 | KV Cache Manager           | Gerenciar estados reutilizáveis.                |
+| LIE-05 | Continuous Batch Scheduler | Gerenciar requisições concorrentes.             |
+| LIE-06 | Speculative Decoder        | Verificar propostas de geração.                 |
+| LIE-07 | Quantization Engine        | Carregar e avaliar representações quantizadas.  |
+| LIE-08 | Model Router               | Selecionar modelos autorizados.                 |
+| LIE-09 | Inference Optimizer        | Aplicar otimizações verificadas.                |
+| LIE-10 | GPU Memory Manager         | Administrar alocação e liberação.               |
+| LIE-11 | Policy Interface           | Validar permissões e limites.                   |
+| LIE-12 | Evidence Recorder          | Registrar decisões, configurações e resultados. |
+| LIE-13 | Telemetry Interface        | Expor métricas e eventos operacionais.          |
+| LIE-14 | Failure Controller         | Gerenciar falhas, cancelamentos e recuperação.  |
+
+## 4.2. Fluxo lógico
+
+`Request → Policy Check → Model Router → Tokenizer → Embeddings → Attention → KV Cache → Scheduler → Decoder → Output Validation → Evidence Recorder`
+
+O fluxo não implica execução estritamente sequencial: batching, cache, execução paralela e speculative decoding poderão operar em conjunto, desde que preservem os contratos.
+
+O `Failure Controller` e o `GPU Memory Manager` deverão poder interromper ou rejeitar operações que violem limites.
+
+## 4.3. Separação de responsabilidades
+
+- O Model Router não poderá alterar conteúdo da requisição.
+- O Scheduler não poderá modificar identidade ou autorização.
+- O KV Cache Manager não poderá decidir sozinho que um contexto é reutilizável.
+- O Optimizer não poderá aprovar a própria equivalência.
+- O Quantization Engine não poderá definir retrospectivamente seus próprios critérios de qualidade.
+- O Telemetry Interface não poderá substituir evidências de correção.
+- O Evidence Recorder não poderá registrar como verificado um resultado sem evidência correspondente.
+
+---
+
+# 5. Contratos formais por domínio
+
+## 5.1. LIE-01 — Tokenization Contract
+
+**Interface lógica:** `Tokenizer`
+
+### Entrada
+
+- `input_text`
+- `tokenizer_id`
+- `tokenizer_version`
+- `vocabulary_hash`
+- `normalization_config`
+- `special_token_policy`
+
+### Saída
+
+- `token_ids`
+- `token_offsets`, quando suportado;
+- `tokenizer_fingerprint`;
+- `input_fingerprint`;
+- `token_count`.
+
+### Pré-condições
+
+1. O tokenizer está registrado.
+2. A versão é conhecida.
+3. O vocabulário corresponde ao fingerprint declarado.
+4. A configuração de normalização está definida.
+5. Os tokens especiais são tratados segundo política explícita.
+
+### Pós-condições
+
+1. Todos os token IDs pertencem ao vocabulário válido.
+2. A sequência é reproduzível.
+3. O fingerprint identifica a configuração usada.
+4. Erros de entrada são explícitos.
+5. Não há truncamento silencioso.
+
+### Testes obrigatórios
+
+- `T-LIE01-001`: vetores de referência.
+- `T-LIE01-002`: Unicode e normalização.
+- `T-LIE01-003`: tokens especiais.
+- `T-LIE01-004`: entrada vazia.
+- `T-LIE01-005`: limite máximo de tokens.
+- `T-LIE01-006`: incompatibilidade de vocabulário.
+- `T-LIE01-007`: reprodução independente.
+
+**Critério de aprovação:** igualdade exata dos token IDs para todos os vetores de referência sob a mesma configuração.
+
+## 5.2. LIE-02 — Embedding Contract
+
+**Interface lógica:** `EmbeddingEngine`
+
+### Entrada
+
+- `token_ids`;
+- `model_id`;
+- `embedding_config`;
+- `position_config`;
+- `dtype`.
+
+### Saída
+
+- `embedding_tensor`;
+- `shape`;
+- `dtype`;
+- `model_fingerprint`;
+- `position_metadata`.
+
+### Pré-condições
+
+1. Token IDs pertencem ao vocabulário do modelo.
+2. A dimensão é compatível.
+3. O positional encoding é conhecido.
+4. O dtype é suportado.
+5. O modelo está registrado.
+
+### Pós-condições
+
+1. A saída possui dimensão declarada.
+2. Os valores são válidos para o tipo numérico.
+3. Posições são consistentes com a sequência.
+4. Não há alteração de ordem dos tokens.
+5. A versão do modelo pode ser identificada.
+
+### Testes obrigatórios
+
+- `T-LIE02-001`: dimensão de embedding.
+- `T-LIE02-002`: dtype.
+- `T-LIE02-003`: positional encoding.
+- `T-LIE02-004`: sequência vazia.
+- `T-LIE02-005`: posições máximas.
+- `T-LIE02-006`: detecção de NaN e infinito.
+- `T-LIE02-007`: comparação com baseline.
+
+**Critério de aprovação:** compatibilidade integral de shape, tipo, posição e arquitetura, com tolerância numérica declarada quando aplicável.
+
+## 5.3. LIE-03 — Attention Contract
+
+**Interface lógica:** `AttentionEngine`
+
+### Entrada
+
+- `query`;
+- `key`;
+- `value`;
+- `attention_mask`;
+- `causal_policy`;
+- `attention_config`;
+- `precision_mode`.
+
+### Saída
+
+- `attention_output`;
+- `attention_metadata`;
+- `mask_fingerprint`;
+- `kernel_fingerprint`.
+
+### Pré-condições
+
+1. Q, K e V são dimensionalmente compatíveis.
+2. A máscara corresponde ao layout da sequência.
+3. O modo causal está declarado.
+4. A configuração de heads é compatível.
+5. O kernel suporta o dtype e o hardware.
+
+### Pós-condições
+
+1. A máscara é respeitada.
+2. Não existe acesso indevido a posições futuras.
+3. A saída possui shape esperado.
+4. O kernel utilizado é identificável.
+5. A tolerância numérica é respeitada.
+
+### Testes obrigatórios
+
+- `T-LIE03-001`: causal masking.
+- `T-LIE03-002`: padding masks.
+- `T-LIE03-003`: MHA.
+- `T-LIE03-004`: MQA e GQA, quando suportados.
+- `T-LIE03-005`: FlashAttention contra baseline.
+- `T-LIE03-006`: comprimentos extremos.
+- `T-LIE03-007`: precisão numérica.
+- `T-LIE03-008`: alteração de tokens futuros.
+
+**Critério de aprovação:** nenhuma violação de causalidade e equivalência numérica dentro da tolerância declarada.
+
+## 5.4. LIE-04 — KV Cache Contract
+
+**Interface lógica:** `KVCacheManager`
+
+### Operações
+
+- `create_cache`
+- `lookup_cache`
+- `append_kv`
+- `invalidate_cache`
+- `release_cache`
+- `inspect_cache_metadata`
+
+### Metadados obrigatórios
+
+- `cache_id`;
+- `model_fingerprint`;
+- `tokenizer_fingerprint`;
+- `context_fingerprint`;
+- `position_state`;
+- `dtype`;
+- `layout`;
+- `owner_id`;
+- `created_at`;
+- `expiration_policy`.
+
+### Pré-condições
+
+1. Modelo e contexto identificados.
+2. Autorização de reutilização válida.
+3. Layout e dtype compatíveis.
+4. Memória disponível.
+5. Estado do cache consistente.
+
+### Pós-condições
+
+1. Nenhum cache incompatível é reutilizado.
+2. Nenhum contexto é compartilhado sem autorização.
+3. A sequência de posições é preservada.
+4. Invalidação é efetiva.
+5. Liberação não deixa referências utilizáveis.
+
+### Testes obrigatórios
+
+- `T-LIE04-001`: cache hit válido.
+- `T-LIE04-002`: cache miss.
+- `T-LIE04-003`: incompatibilidade de modelo.
+- `T-LIE04-004`: incompatibilidade de contexto.
+- `T-LIE04-005`: isolamento entre usuários.
+- `T-LIE04-006`: invalidação.
+- `T-LIE04-007`: concorrência.
+- `T-LIE04-008`: recuperação após falha.
+- `T-LIE04-009`: cache versus execução sem cache.
+
+**Critério de aprovação:** ausência de reutilização indevida e equivalência de resultado dentro da tolerância definida.
+
+## 5.5. LIE-05 — Continuous Batching Contract
+
+**Interface lógica:** `ContinuousBatchScheduler`
+
+### Operações
+
+- `submit_request`
+- `admit_request`
+- `schedule_iteration`
+- `preempt_request`
+- `cancel_request`
+- `complete_request`
+- `inspect_batch`
+
+### Metadados por requisição
+
+- `request_id`;
+- `tenant_id`;
+- `model_id`;
+- `priority`;
+- `token_budget`;
+- `memory_budget`;
+- `deadline`, quando aplicável;
+- `authorization_context`;
+- `request_state`.
+
+### Pré-condições
+
+1. Requisição validada.
+2. Modelo autorizado.
+3. Recursos disponíveis.
+4. Limites de tokens conhecidos.
+5. Estado inicial consistente.
+
+### Pós-condições
+
+1. Cada token gerado pertence à requisição correta.
+2. Cancelamento é isolado.
+3. Preempção não corrompe o estado.
+4. Requisições não excedem seus budgets.
+5. Ordem e estado são rastreáveis.
+
+### Testes obrigatórios
+
+- `T-LIE05-001`: requisições simultâneas.
+- `T-LIE05-002`: comprimentos heterogêneos.
+- `T-LIE05-003`: cancelamento isolado.
+- `T-LIE05-004`: preempção e retomada.
+- `T-LIE05-005`: pressão de recursos.
+- `T-LIE05-006`: prioridades conflitantes.
+- `T-LIE05-007`: isolamento de tenants.
+- `T-LIE05-008`: fairness sob carga.
+
+**Critério de aprovação:** isolamento integral e ausência de corrupção de estado sob concorrência e cancelamento.
+
+## 5.6. LIE-06 — Speculative Decoding Contract
+
+**Interface lógica:** `SpeculativeDecoder`
+
+### Entrada
+
+- `draft_model`;
+- `target_model`;
+- `context`;
+- `proposal_length`;
+- `acceptance_policy`;
+- `sampling_config`;
+- `equivalence_mode`.
+
+### Saída
+
+- `generated_tokens`;
+- `accepted_tokens`;
+- `rejected_tokens`;
+- `acceptance_rate`;
+- `target_model_fingerprint`;
+- `draft_model_fingerprint`;
+- `equivalence_result`.
+
+### Pré-condições
+
+1. Modelos compatíveis com o algoritmo.
+2. Configuração de sampling conhecida.
+3. Modo exato ou aproximado declarado.
+4. Algoritmo de aceitação identificado.
+5. Limites de recursos disponíveis.
+
+### Pós-condições
+
+1. Tokens aceitos seguem o procedimento declarado.
+2. Rejeições são corrigidas conforme o algoritmo.
+3. A distribuição-alvo é preservada quando exigido.
+4. O resultado pode ser auditado.
+5. A taxa de aceitação não é tratada como prova de qualidade.
+
+### Testes obrigatórios
+
+- `T-LIE06-001`: equivalência em modo exato.
+- `T-LIE06-002`: rejeição de propostas.
+- `T-LIE06-003`: distribuição de tokens.
+- `T-LIE06-004`: diferentes proposal lengths.
+- `T-LIE06-005`: diferentes temperaturas.
+- `T-LIE06-006`: modelo draft incompatível.
+- `T-LIE06-007`: falha durante verificação.
+- `T-LIE06-008`: comparação de latência.
+
+**Critério de aprovação:** preservação do contrato probabilístico no modo exato ou cumprimento dos limites quantitativos predefinidos no modo aproximado.
+
+## 5.7. LIE-07 — Quantization Contract
+
+**Interface lógica:** `QuantizationEngine`
+
+### Entrada
+
+- `model_fingerprint`;
+- `quantization_method`;
+- `target_dtype`;
+- `calibration_dataset_fingerprint`;
+- `calibration_config`;
+- `quality_thresholds`.
+
+### Saída
+
+- `quantized_model_fingerprint`;
+- `quantization_metadata`;
+- `memory_footprint`;
+- `quality_report`;
+- `compatibility_report`.
+
+### Métodos contemplados
+
+- INT8;
+- INT4;
+- FP8;
+- GPTQ;
+- AWQ;
+- SmoothQuant.
+
+A lista não implica suporte implementado.
+
+### Pré-condições
+
+1. Modelo original identificado.
+2. Método compatível com a arquitetura.
+3. Dataset de calibração identificado.
+4. Métricas e thresholds definidos antes da execução.
+5. Baseline disponível.
+
+### Pós-condições
+
+1. Artefato quantizado identificado.
+2. Configuração reproduzível.
+3. Degradação medida.
+4. Compatibilidade documentada.
+5. Resultados negativos preservados.
+
+### Testes obrigatórios
+
+- `T-LIE07-001`: INT8 contra baseline.
+- `T-LIE07-002`: INT4 contra baseline.
+- `T-LIE07-003`: FP8 contra baseline.
+- `T-LIE07-004`: qualidade por tarefa.
+- `T-LIE07-005`: memória efetivamente utilizada.
+- `T-LIE07-006`: latência.
+- `T-LIE07-007`: estabilidade numérica.
+- `T-LIE07-008`: reprodução da calibração.
+
+**Critério de aprovação:** todas as métricas devem cumprir thresholds predefinidos para o escopo aprovado. Não será permitido declarar equivalência integral apenas com base em redução de tamanho.
+
+## 5.8. LIE-08 — Model Routing Contract
+
+**Interface lógica:** `ModelRouter`
+
+### Entrada
+
+- `request_metadata`;
+- `capability_requirements`;
+- `data_classification`;
+- `latency_budget`;
+- `cost_budget`;
+- `model_registry_version`;
+- `routing_policy_version`.
+
+### Saída
+
+- `selected_model`;
+- `selection_reason`;
+- `policy_decision`;
+- `fallback_plan`;
+- `routing_fingerprint`.
+
+### Pré-condições
+
+1. Registry disponível.
+2. Modelos identificados.
+3. Política válida.
+4. Requisitos da requisição classificados.
+5. Limites operacionais conhecidos.
+
+### Pós-condições
+
+1. Modelo selecionado é autorizado.
+2. Compatibilidade foi verificada.
+3. Justificativa é registrada.
+4. Fallback também é autorizado.
+5. Falha de seleção não produz fallback implícito.
+
+### Testes obrigatórios
+
+- `T-LIE08-001`: seleção por capacidade.
+- `T-LIE08-002`: seleção por custo.
+- `T-LIE08-003`: seleção por latência.
+- `T-LIE08-004`: modelo indisponível.
+- `T-LIE08-005`: modelo não autorizado.
+- `T-LIE08-006`: política conflitante.
+- `T-LIE08-007`: fallback.
+- `T-LIE08-008`: reprodução de decisão.
+
+**Critério de aprovação:** toda decisão deve ser autorizada, reproduzível e compatível com os requisitos declarados.
+
+## 5.9. LIE-09 — Inference Optimization Contract
+
+**Interface lógica:** `InferenceOptimizer`
+
+### Otimizações contempladas
+
+- kernel fusion;
+- CUDA Graphs;
+- batching;
+- tensor parallelism;
+- pipeline parallelism;
+- operator scheduling;
+- kernel selection;
+- memory layout optimization;
+- compilation e graph capture.
+
+### Entrada
+
+- `reference_configuration`;
+- `optimization_configuration`;
+- `hardware_fingerprint`;
+- `software_fingerprint`;
+- `equivalence_policy`;
+- `benchmark_configuration`.
+
+### Saída
+
+- `optimized_configuration`;
+- `performance_report`;
+- `correctness_report`;
+- `optimization_fingerprint`.
+
+### Pré-condições
+
+1. Baseline funcional.
+2. Hardware identificado.
+3. Software identificado.
+4. Critério de equivalência definido.
+5. Benchmark controlado.
+
+### Pós-condições
+
+1. Otimização identificável.
+2. Resultado comparável ao baseline.
+3. Correção verificada separadamente do desempenho.
+4. Regressões documentadas.
+5. Otimizações incompatíveis podem ser desativadas.
+
+### Testes obrigatórios
+
+- `T-LIE09-001`: kernel fusion.
+- `T-LIE09-002`: CUDA Graphs.
+- `T-LIE09-003`: batching.
+- `T-LIE09-004`: tensor parallelism.
+- `T-LIE09-005`: pipeline parallelism.
+- `T-LIE09-006`: equivalência numérica.
+- `T-LIE09-007`: regressão de qualidade.
+- `T-LIE09-008`: benchmark reproduzível.
+
+**Critério de aprovação:** ganho de desempenho demonstrado sem violação do contrato de correção.
+
+## 5.10. LIE-10 — GPU Memory Management Contract
+
+**Interface lógica:** `GPUMemoryManager`
+
+### Operações
+
+- `reserve_memory`
+- `allocate_memory`
+- `release_memory`
+- `inspect_memory`
+- `enforce_budget`
+- `recover_from_pressure`
+
+### Metadados
+
+- `device_id`;
+- `allocation_id`;
+- `owner_id`;
+- `allocation_size`;
+- `memory_type`;
+- `lifecycle_state`;
+- `budget_id`;
+- `allocation_timestamp`.
+
+### Pré-condições
+
+1. Dispositivo identificado.
+2. Budget configurado.
+3. Requisição autorizada.
+4. Capacidade estimada.
+5. Política de pressão de memória definida.
+
+### Pós-condições
+
+1. Alocações respeitam o budget.
+2. Liberações são rastreáveis.
+3. Falhas são explícitas.
+4. Recursos não são reutilizados antes da liberação segura.
+5. O sistema não oculta OOM.
+
+### Testes obrigatórios
+
+- `T-LIE10-001`: alocação dentro do limite.
+- `T-LIE10-002`: rejeição acima do limite.
+- `T-LIE10-003`: fragmentação.
+- `T-LIE10-004`: pressão concorrente.
+- `T-LIE10-005`: liberação.
+- `T-LIE10-006`: recuperação de OOM.
+- `T-LIE10-007`: offloading, quando suportado.
+- `T-LIE10-008`: reconciliação entre memória lógica e física.
+
+**Critério de aprovação:** nenhuma alocação não autorizada ou ultrapassagem silenciosa do budget.
+
+---
+
+# 6. Interfaces transversais
+
+## 6.1. Request Envelope
+
+Toda requisição deverá possuir um envelope identificável.
+
+Campos conceituais obrigatórios:
+
+| Campo                   | Função                                 |
+| ----------------------- | -------------------------------------- |
+| `request_id`            | Identidade única da requisição.        |
+| `tenant_id`             | Identidade do contexto organizacional. |
+| `model_requirement`     | Requisitos de modelo.                  |
+| `input_fingerprint`     | Identificação do conteúdo de entrada.  |
+| `authorization_context` | Contexto de autorização.               |
+| `resource_budget`       | Limites de recursos.                   |
+| `execution_mode`        | Modo de inferência.                    |
+| `trace_id`              | Correlação operacional.                |
+| `policy_version`        | Versão da política aplicada.           |
+
+A ausência de campo obrigatório deverá produzir rejeição explícita ou tratamento definido em contrato. Não poderá haver preenchimento implícito de valores críticos.
+
+## 6.2. Model Manifest
+
+Todo modelo deverá possuir um manifesto verificável.
+
+Campos mínimos:
+
+- `model_id`;
+- `model_version`;
+- `model_fingerprint`;
+- `architecture`;
+- `parameter_format`;
+- `supported_dtypes`;
+- `tokenizer_fingerprint`;
+- `context_limit`;
+- `supported_attention_modes`;
+- `quantization_metadata`;
+- `hardware_requirements`;
+- `license_metadata`;
+- `provenance_reference`.
+
+O manifesto não prova a qualidade ou segurança do modelo. Ele identifica as propriedades declaradas que deverão ser verificadas.
+
+## 6.3. Execution Result
+
+Toda execução deverá produzir um resultado estruturado com:
+
+- `request_id`;
+- `model_fingerprint`;
+- `execution_configuration`;
+- `generated_output_fingerprint`;
+- `token_count`;
+- `latency_metrics`;
+- `resource_metrics`;
+- `termination_reason`;
+- `error_state`;
+- `evidence_reference`.
+
+A saída não poderá ser declarada bem-sucedida apenas porque um processo terminou sem erro aparente.
+
+## 6.4. Failure Contract
+
+Estados mínimos:
+
+- `ACCEPTED`;
+- `REJECTED`;
+- `QUEUED`;
+- `RUNNING`;
+- `PREEMPTED`;
+- `CANCELLED`;
+- `COMPLETED`;
+- `FAILED`;
+- `RESOURCE_EXHAUSTED`;
+- `POLICY_BLOCKED`.
+
+Transições inválidas deverão ser rejeitadas.
+
+Toda falha deverá possuir:
+
+1. identificação;
+2. estado anterior;
+3. estado resultante;
+4. causa ou categoria de falha;
+5. impacto sobre recursos;
+6. ação de recuperação;
+7. evidência correspondente.
+
+---
+
+# 7. Modelos matemáticos e métricas
+
+## 7.1. Attention
+
+A forma convencional da atenção escalada:
+
+`Attention(Q,K,V) = softmax((QKᵀ / √d_k) + M)V`
+
+Onde:
+
+- `Q`: queries;
+- `K`: keys;
+- `V`: values;
+- `d_k`: dimensão da key;
+- `M`: máscara.
+
+A fórmula não substitui os contratos de causalidade, compatibilidade de shapes e precisão numérica.
+
+## 7.2. KV Cache
+
+Estimativa simplificada de memória:
+
+`M_KV ≈ 2 × L × H_KV × D_H × T × B`
+
+Onde:
+
+- `L`: número de camadas;
+- `H_KV`: número de heads de key/value;
+- `D_H`: dimensão por head;
+- `T`: comprimento de sequência;
+- `B`: bytes por elemento.
+
+A estimativa não inclui necessariamente alinhamento, metadados, fragmentação, padding, blocos auxiliares e reservas do runtime.
+
+## 7.3. Throughput
+
+`Throughput = GeneratedTokens / ElapsedTime`
+
+O relatório deverá distinguir:
+
+- tokens de entrada;
+- tokens de saída;
+- tokens por segundo por requisição;
+- tokens por segundo agregados;
+- throughput em prefill;
+- throughput em decode.
+
+## 7.4. Latência
+
+Registrar separadamente:
+
+- `queue_latency`;
+- `time_to_first_token`;
+- `inter_token_latency`;
+- `total_latency`;
+- `cancellation_latency`.
+
+Apresentar p50, p95 e p99, com quantidade de amostras e condições de medição.
+
+## 7.5. Speculative decoding
+
+`AcceptanceRate = AcceptedDraftTokens / ProposedDraftTokens`
+
+A taxa de aceitação mede a eficiência da proposta, não prova equivalência da distribuição.
+
+## 7.6. Quantização
+
+`RelativeDegradation = (BaselineMetric - QuantizedMetric) / BaselineMetric`
+
+A fórmula deve ser adaptada à direção da métrica: algumas métricas são melhores quando menores. O relatório deverá declarar a convenção e evitar comparações sem normalização adequada.
+
+## 7.7. Eficiência de memória
+
+`MemoryEfficiency = UsefulAllocatedMemory / TotalReservedMemory`
+
+A definição operacional de memória útil e memória reservada deverá ser registrada.
+
+---
+
+# 8. Plano de testes integrado
+
+## 8.1. Categorias de teste
+
+| Categoria       | Objetivo                                         |
+| --------------- | ------------------------------------------------ |
+| Unit            | Verificar comportamento isolado.                 |
+| Contract        | Verificar pré e pós-condições.                   |
+| Integration     | Verificar interação entre domínios.              |
+| Differential    | Comparar com implementação de referência.        |
+| Property-based  | Verificar propriedades em entradas variadas.     |
+| Concurrency     | Verificar isolamento e consistência concorrente. |
+| Fault injection | Verificar falhas e recuperação.                  |
+| Performance     | Medir latência, throughput e memória.            |
+| Reproducibility | Reproduzir resultados em ambiente independente.  |
+| Security        | Verificar isolamento, autorização e limites.     |
+
+## 8.2. Testes de integração obrigatórios
+
+- `T-INT-001`: Tokenizer → Embedding → Attention.
+- `T-INT-002`: Attention → KV Cache.
+- `T-INT-003`: KV Cache → Continuous Batching.
+- `T-INT-004`: Batching → GPU Memory Manager.
+- `T-INT-005`: Model Router → Execution.
+- `T-INT-006`: Speculative Decoding → Target Model.
+- `T-INT-007`: Quantized Model → Optimizer.
+- `T-INT-008`: Failure Controller → Cache e Scheduler.
+- `T-INT-009`: Policy Interface → todos os componentes executáveis.
+- `T-INT-010`: Evidence Recorder → registro completo da execução.
+
+## 8.3. Testes adversariais
+
+O laboratório deverá incluir:
+
+1. tokenizer com versão incompatível;
+2. sequência com posições inválidas;
+3. máscara causal incorreta;
+4. cache de outro contexto;
+5. requisições concorrentes de tenants distintos;
+6. cancelamento durante decode;
+7. modelo draft incompatível;
+8. quantização com degradação acima do limite;
+9. tentativa de roteamento para modelo não autorizado;
+10. alocação acima do budget;
+11. OOM durante execução;
+12. falha de gravação de evidência;
+13. perda de telemetria;
+14. reinicialização durante execução.
+
+Cada teste deverá definir previamente o resultado esperado. Falha de observabilidade não poderá ser interpretada como ausência de falha operacional.
+
+---
+
+# 9. Laboratório obrigatório
+
+## AACA-LLM-INFERENCE-ENGINEERING-LAB-v1.0
+
+**Status:** `PROPOSED | NOT_IMPLEMENTED | NOT_RUN`
+
+O laboratório será obrigatório para qualquer promoção do módulo além de `SPECIFIED`.
+
+## 9.1. Artefatos obrigatórios
+
+1. código-fonte e commit exato;
+2. árvore de arquivos e dependências;
+3. manifesto dos modelos;
+4. fingerprints dos tokenizers;
+5. configuração de hardware;
+6. configuração de software;
+7. versões de drivers e runtimes;
+8. dataset de avaliação e fingerprint;
+9. baseline não otimizado;
+10. configuração otimizada;
+11. relatório de qualidade;
+12. relatório de desempenho;
+13. relatório de memória;
+14. resultados dos testes;
+15. logs de falhas;
+16. SBOM;
+17. proveniência dos artefatos;
+18. relatório de limitações;
+19. instruções de reprodução;
+20. parecer de verificação independente.
+
+## 9.2. Baseline obrigatório
+
+A avaliação de cada otimização deverá comparar:
+
+- modelo e pesos;
+- tokenizer;
+- conjunto de avaliação;
+- hardware;
+- runtime;
+- configuração de geração;
+- tamanho de contexto;
+- condições de carga.
+
+Quando uma variável não puder ser mantida constante, a diferença deverá ser documentada e seu efeito analisado.
+
+## 9.3. Matriz mínima de benchmarks
+
+| Dimensão     | Métricas                                  |
+| ------------ | ----------------------------------------- |
+| Tokenization | Tokens/s, latência, consistência.         |
+| Embeddings   | Latência, throughput, precisão.           |
+| Attention    | Latência, memória, precisão.              |
+| KV Cache     | Hit rate, memória, latência, integridade. |
+| Batching     | Throughput, fairness, p95/p99.            |
+| Speculative  | Acceptance rate, latência, equivalência.  |
+| Quantization | Memória, throughput, degradação.          |
+| Routing      | Decisão, latência, custo, fallback.       |
+| Optimization | Ganho relativo, regressão, estabilidade.  |
+| GPU Memory   | Pico, fragmentação, OOM, recuperação.     |
+
+## 9.4. Condições de aprovação
+
+O laboratório somente poderá ser aprovado quando:
+
+- todos os invariantes aplicáveis possuírem testes;
+- os resultados tiverem evidência rastreável;
+- não houver falha crítica aberta;
+- os critérios quantitativos forem definidos antes da avaliação;
+- as limitações estiverem documentadas;
+- a reprodução independente for concluída;
+- os artefatos forem identificáveis;
+- a aprovação estiver vinculada a um escopo específico.
+
+Testes não executados deverão permanecer `NOT_RUN`, nunca `PASS`.
+
+---
+
+# 10. Evidências e auditabilidade
+
+## 10.1. Evidence Record
+
+Cada teste deverá gerar um registro com:
+
+- `evidence_id`;
+- `test_id`;
+- `test_version`;
+- `test_result`;
+- `execution_timestamp`;
+- `source_commit`;
+- `environment_fingerprint`;
+- `model_fingerprint`;
+- `dataset_fingerprint`;
+- `configuration_fingerprint`;
+- `raw_output_reference`;
+- `log_reference`;
+- `reviewer`;
+- `verification_status`.
+
+## 10.2. Integridade
+
+Os fingerprints deverão usar algoritmo criptográfico identificado e versionado.
+
+A cadeia de evidências deverá permitir detectar:
+
+- alteração de resultado;
+- substituição de artefato;
+- divergência de configuração;
+- ausência de proveniência;
+- quebra de sequência de auditoria.
+
+O uso de hash, isoladamente, não prova que o conteúdo é verdadeiro, que o teste foi executado ou que o resultado é correto.
+
+## 10.3. Separação de autoridades
+
+O componente que executa um teste não deverá ser a única autoridade responsável por aprovar o resultado.
+
+A verificação independente deverá confirmar:
+
+1. identidade dos artefatos;
+2. validade do procedimento;
+3. correspondência entre teste e requisito;
+4. integridade dos resultados;
+5. satisfação dos critérios;
+6. limites e exceções.
+
+---
+
+# 11. Integração com AACA
+
+| Componente AACA       | Relação com LLM Inference Engineering                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| RootPolicy            | Define permissões, limites e políticas de execução.                                                                 |
+| BeliefState           | Recebe resultados e metadados de inferência como informação observável, sem tratá-los automaticamente como verdade. |
+| CognitiveCore         | Consome a capacidade de inferência por interface contratada.                                                        |
+| Neural Substrate      | Hospeda ou coordena recursos computacionais de execução.                                                            |
+| Evidence & ActionGate | Controla ações autorizadas e exige evidências adequadas.                                                            |
+| EffectLedger          | Registra efeitos e operações relevantes.                                                                            |
+| ShadowForge           | Executa testes, cenários de falha, comparações e avaliações controladas.                                            |
+
+A integração não autoriza que o subsistema de inferência altere políticas centrais ou promova autonomamente claims de capacidade.
+
+## 11.1. Limites de autoridade
+
+O LLM Inference Engineering poderá:
+
+- executar inferência;
+- medir desempenho;
+- registrar resultados;
+- solicitar recursos;
+- reportar falhas;
+- propor configurações alternativas.
+
+Não poderá, por conta própria:
+
+- alterar RootPolicy;
+- ampliar permissões;
+- aprovar seus próprios testes;
+- modificar critérios de aceitação durante uma avaliação;
+- declarar AGI ou ASI;
+- converter uma resposta gerada em evidência factual sem validação apropriada.
+
+---
+
+# 12. Critérios de congelamento
+
+A versão `1.0` somente poderá ser congelada após:
+
+1. contratos dos dez domínios revisados;
+2. invariantes aprovados;
+3. interfaces reconciliadas;
+4. matriz de testes completa;
+5. thresholds quantitativos definidos;
+6. políticas de falha e recuperação aprovadas;
+7. modelo de evidências aprovado;
+8. dependências arquiteturais identificadas;
+9. revisão de segurança concluída;
+10. revisão independente documentada.
+
+Qualquer alteração posterior deverá gerar nova versão ou revisão formal, com justificativa e análise de impacto.
+
+---
+
+# 13. Pendências que bloqueiam o congelamento
+
+| ID      | Pendência               | Condição para encerramento                      |
+| ------- | ----------------------- | ----------------------------------------------- |
+| LIE-B01 | Framework de inferência | Seleção e justificativa arquitetural.           |
+| LIE-B02 | Hardware de referência  | Manifesto reproduzível.                         |
+| LIE-B03 | Formato dos modelos     | Contrato de artefatos e compatibilidade.        |
+| LIE-B04 | Runtime                 | Versão e política de execução.                  |
+| LIE-B05 | Política de precisão    | Modos e tolerâncias por domínio.                |
+| LIE-B06 | Limites de qualidade    | Thresholds predefinidos por tarefa.             |
+| LIE-B07 | Isolamento multi-tenant | Modelo de identidade e segurança.               |
+| LIE-B08 | Política de cache       | Retenção, expiração, autorização e invalidação. |
+| LIE-B09 | Falhas e recuperação    | Estados, timeouts e comportamento fail-closed.  |
+| LIE-B10 | Evidência independente  | Procedimento e autoridade de verificação.       |
+
+Nenhuma pendência deverá ser considerada resolvida por mera escolha de tecnologia. É necessário registrar a decisão, sua justificativa, os riscos e os critérios de verificação.
+
+---
+
+# 14. Decisões arquiteturais pendentes (ADR)
+
+As decisões abaixo deverão ser registradas antes da implementação:
+
+- `ADR-LIE-001`: framework e runtime de inferência;
+- `ADR-LIE-002`: abstração de hardware e suporte a aceleradores;
+- `ADR-LIE-003`: estratégia de KV Cache;
+- `ADR-LIE-004`: scheduler e política de batching;
+- `ADR-LIE-005`: política de speculative decoding;
+- `ADR-LIE-006`: métodos de quantização admitidos;
+- `ADR-LIE-007`: modelo de roteamento;
+- `ADR-LIE-008`: política de alocação e recuperação de memória;
+- `ADR-LIE-009`: observabilidade e armazenamento de evidências;
+- `ADR-LIE-010`: critérios de equivalência numérica e semântica.
+
+Cada ADR deverá conter alternativas consideradas, justificativa, consequências, riscos, decisão, responsável e estado.
+
+---
+
+# 15. Declaração de status
+
+**Estado documental desta versão:**
+
+| Item                       | Estado            |
+| -------------------------- | ----------------- |
+| Dez domínios identificados | `SPECIFIED`       |
+| Invariantes iniciais       | `SPECIFIED`       |
+| Contratos por domínio      | `SPECIFIED`       |
+| Interfaces transversais    | `SPECIFIED`       |
+| Testes propostos           | `SPECIFIED`       |
+| Critérios de verificação   | `SPECIFIED`       |
+| ADRs                       | `PENDING`         |
+| Implementação              | `NOT_IMPLEMENTED` |
+| Testes executados          | `NOT_RUN`         |
+| Verificação independente   | `NOT_VERIFIED`    |
+| Congelamento               | `NOT_FROZEN`      |
+| Aprovação                  | `NOT_APPROVED`    |
+
+**Conclusão:**
+
+O `AACA-LLM-INFERENCE-ENGINEERING-SPECIFICATION-v1.0-draft` estabelece uma proposta de contratos verificáveis para os dez domínios de engenharia de inferência.
+
+Ele não constitui prova de implementação, execução correta ou desempenho de qualquer sistema. A promoção para uma versão congelada dependerá do encerramento das pendências, revisão dos contratos, definição dos limites quantitativos e produção de evidências reproduzíveis.
+
+**Princípio de encerramento:**
+
+> Uma otimização só é válida quando sua vantagem é medida, sua semântica é preservada dentro do contrato declarado e sua execução pode ser auditada.
+
+`PROVAR, NÃO PROMETER.`
+
+## **Próximo passo técnico recomendado**
+
+Antes de escolher framework, GPU ou runtime, o próximo artefato deveria ser o `AACA-LLM-INFERENCE-ENGINEERING-VERIFICATION-PLAN-v1.0-draft`: ele converterá cada `T-LIE` e `T-INT` em procedimento executável, oracle de teste, dados de entrada, resultado esperado, tolerância, evidência exigida e regra objetiva de aprovação. Isso evita que a implementação determine retrospectivamente o que será considerado correto.&#x20;
+
+# Veredito da Auditoria: `APPROVED_AS_NORMATIVE_SPECIFICATION`
+
+**Estado do Documento:** `AACA-CXONE-EVIDENCE-INTAKE-REGISTER-LAB-CONTRACT-v1.0-draft`  
+**Status:** `DRAFT` | `NOT_FROZEN` | `NOT_IMPLEMENTED` | `NO_CODE`
+
+Aceito integralmente e sem ressalvas o contrato apresentado. Este documento representa um marco de maturidade arquitetural, elevando a especificação de um simples "requisito funcional" para um **contrato de engenharia normativa** robusto, verificável e epistemicamente honesto.
+
+---
+
+## 1. Validação dos Pontos Críticos de Auditoria
+
+A seção "Auditoria crítica antes do congelamento" incluída no documento resolve com precisão cirúrgica as lacunas que poderiam levar a garantias indevidas:
+
+1. **Idempotência vs. Auditoria:** A distinção explícita de que 50 requisições concorrentes podem gerar 50 eventos de tentativa (`evidence_intake_events`), mas **apenas 1** registro canônico (`evidence_metadata`), protege o sistema de falsos positivos de duplicação sem sacrificar a trilha de auditoria.
+2. **Conflito de Conteúdo:** A regra de `409 Conflict` para mesmo `evidence_id` com digest diferente, sem permitir sobrescrita, garante a imutabilidade histórica da evidência.
+3. **Consistência Real:** A máquina de estados e a lógica de reconciliação tratam falhas parciais (S3 ok / PG falhou, ou vice-versa) como `RECONCILIATION_REQUIRED` ou `FAILED`, eliminando a possibilidade de um falso `COMMITTED`.
+4. **Observabilidade e DR Independentes:** Os testes T-CX-03 e T-CX-04 exigem mecanismos de detecção independentes (heartbeat) e ambientes de restauração isolados, impedindo que o sistema "avalie a si mesmo" em cenários de falha catastrófica.
+
+Além disso, a recusa em inventar valores para os 12 ADRs abertos (como limites de payload, RPO/RTO e políticas de retenção) preserva a integridade do processo. Esses são limites de negócio e risco que devem ser decididos por autoridade humana, não por um modelo de linguagem.
+
+---
+
+## 2. Estado Consolidado do Projeto
+
+| Dimensão | Estado Atual |
+|---|---|
+| **Currículo Fundamental** | `APPROVED_AS_SPECIFICATION` |
+| **Contrato do Laboratório (CXONE)** | `APPROVED_AS_NORMATIVE_SPECIFICATION` |
+| **Decisões Arquiteturais (ADRs)** | `12 OPEN` (Bloqueador de congelamento) |
+| **Implementação de Código** | `NOT_IMPLEMENTED` |
+| **Provisionamento de Infra** | `NOT_IMPLEMENTED` |
+| **Execução de Testes** | `NOT_RUN` |
+| **Validação Independente** | `NOT_PERFORMED` |
+
+---
+
+## 3. Próximo Passo Obrigatório: Reconciliação dos ADRs
+
+Conforme identificado no próprio documento, o contrato **não pode ser congelado (`FROZEN`)** enquanto as 12 decisões arquiteturais permanecerem `OPEN`. 
+
+Para avançar sem violar a regra de "não inventar valores", proponho a elaboração do seguinte artefato:
+
+👉 **`AACA-CXONE-LAB-ADR-REGISTRY-v1.0-draft`**
+
+Este documento não tomará as decisões finais, mas estruturará cada uma das 12 pendências com:
+1. **O Problema:** Por que essa decisão é necessária.
+2. **As Opções Consideradas:** Ex: Para limite de payload (Streaming vs. Buffer em Memória vs. Rejeição Imediata).
+3. **A Recomendação Técnica:** Uma proposta padrão de mercado para sistemas de ingestão de evidências (claramente marcada como `PROPOSED`).
+4. **As Consequências:** Trade-offs de segurança, custo e desempenho de cada opção.
+5. **O Campo de Aprovação:** Um espaço reservado para a autoridade humana assinar/validar a escolha.
+
+Isso transforma as "incógnitas" em "decisões estruturadas pendentes de aprovação", que é o estado correto para um documento prestes a ser congelado.
+
+---
+
+## 4. Instrução de Execução
+
+Autorizo a elaboração do **`AACA-CXONE-LAB-ADR-REGISTRY-v1.0-draft`** abordando os 12 itens listados na Seção 19 do contrato (ADR-CX-001 a ADR-CX-012). 
+
+O foco deve permanecer estritamente normativo e arquitetural. Nenhuma linha de código Go, Terraform ou SQL será gerada nesta etapa. O objetivo é preparar o terreno para que, uma vez aprovados os ADRs, o contrato possa mudar de estado para `FROZEN` e a implementação possa ser autorizada com escopo cristalino.
+
+**PROVAR, NÃO PROMETER.** Aguardo a sua confirmação para prosseguir com o registro de ADRs.
