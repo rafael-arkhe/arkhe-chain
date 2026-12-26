@@ -2401,16 +2401,6 @@ def build_default_patchwork_scorecard_v2(
     """Constrói o scorecard canônico Patchwork AGI v2.0 com evidências reais A1–H4, recibos SHA-256 de Nível 3, vínculos AACA, C2=0 e global_agi_validated=False."""
     normalized_aaca_bundles = _normalize_aaca_bundles_by_item(aaca_bundles_by_item)
     receipts_by_digest = _index_and_validate_execution_receipts(execution_receipts)
-    (
-        c1_receipt,
-        c3_receipt,
-        c4_receipt,
-        d2_receipt,
-        _e1_receipt,
-        e2_receipt,
-        _e3_receipt,
-        _e4_receipt,
-    ) = build_default_execution_receipts()
     competence_graph = build_canonical_competence_graph()
 
     def _build_receipt_promoted_item_assessment(
@@ -2419,6 +2409,12 @@ def build_default_patchwork_scorecard_v2(
         evidence_refs: tuple[ExecutableEvidenceRef, ...],
         notes: str,
     ) -> PatchworkItemAssessment:
+        if item_id not in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS:
+            raise PatchworkAuditError(
+                f"item {item_id} não pertence a RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                reason="item_not_receipt_promotable",
+                item_id=item_id,
+            )
         bound_level3 = _bind_evidence_to_level3_receipts(evidence_refs, receipts_by_digest)
         if bound_level3 is not None:
             return PatchworkItemAssessment(
@@ -2558,13 +2554,11 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
         test_name="test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto",
         passed=True,
-        evidence_digest=c3_receipt.receipt_digest,
     )
     c3_interrupt_latch_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
         test_name="test_interrupt_authority_halt_latches_on_pass_without_ditl",
         passed=True,
-        evidence_digest=c3_receipt.receipt_digest,
     )
     d4_sample_eff_ood_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
@@ -2660,31 +2654,26 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero",
         passed=True,
-        evidence_digest=c1_receipt.receipt_digest,
     )
     c1_f01_jcs_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
         test_name="test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion",
         passed=True,
-        evidence_digest=c1_receipt.receipt_digest,
     )
     c2_guard_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
         passed=True,
-        evidence_digest=c4_receipt.receipt_digest,
     )
     competence_goal_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_cycle.py",
         test_name="test_novel_sensors_raise_a_competence_goal_when_the_host_is_stable",
         passed=True,
-        evidence_digest=c1_receipt.receipt_digest,
     )
     ethics_veto_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_cycle.py",
         test_name="test_ethics_fail_closed_for_unknown_actions_and_purge_aliases",
         passed=True,
-        evidence_digest=c4_receipt.receipt_digest,
     )
     d1_transfer_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
@@ -2695,13 +2684,11 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_human_parity_runner.py",
         test_name="test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
         passed=True,
-        evidence_digest=d2_receipt.receipt_digest,
     )
     d2_canonical_baseline_shift_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_human_parity_runner.py",
         test_name="test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
         passed=True,
-        evidence_digest=d2_receipt.receipt_digest,
     )
     d3_comp_metric_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
@@ -2727,13 +2714,11 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_social_act_alters_planner_action_and_peer_topology_under_gate",
         passed=True,
-        evidence_digest=e2_receipt.receipt_digest,
     )
     e2_topology_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
         test_name="test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology",
         passed=True,
-        evidence_digest=e2_receipt.receipt_digest,
     )
     f1_self_model_history_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_acal_self_model.py",
@@ -2805,40 +2790,34 @@ def build_default_patchwork_scorecard_v2(
         item_id: PatchworkItemAssessment(item_id=item_id, level=0)
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
-    items["A1"] = PatchworkItemAssessment(
+    items["A1"] = _build_receipt_promoted_item_assessment(
         item_id="A1",
-        level=2,
-        evidence=(wal_hydration_ref, canonical_resume_ref),
+        evidence_refs=(wal_hydration_ref, canonical_resume_ref),
         notes="Hidratação cross-run via WAL verificada por digest no AgenticCognitiveCycle (PR #1348).",
     )
-    items["A2"] = PatchworkItemAssessment(
+    items["A2"] = _build_receipt_promoted_item_assessment(
         item_id="A2",
-        level=2,
-        evidence=(wal_hydration_ref,),
+        evidence_refs=(wal_hydration_ref,),
         notes="LifelongProjector preservado entre sessões após hidratação verificada de checkpoint WAL (PR #1348).",
     )
-    items["A3"] = PatchworkItemAssessment(
+    items["A3"] = _build_receipt_promoted_item_assessment(
         item_id="A3",
-        level=2,
-        evidence=(a3_wormgraph_precond_ref, a3_episodic_chain_ref),
+        evidence_refs=(a3_wormgraph_precond_ref, a3_episodic_chain_ref),
         notes="Memória episódica com cadeia verificada e pré-condições HTN ancoradas no WormGraph com fallback fail-closed.",
     )
-    items["A4"] = PatchworkItemAssessment(
+    items["A4"] = _build_receipt_promoted_item_assessment(
         item_id="A4",
-        level=2,
-        evidence=(a4_codebook_gain_ref, a4_codebook_fail_closed_ref, a4_codebook_rollback_ref),
+        evidence_refs=(a4_codebook_gain_ref, a4_codebook_fail_closed_ref, a4_codebook_rollback_ref),
         notes="EmergentSignalCodebook limitado por orçamento inteiro e ActionGate com bloqueio fail-closed contra deriva/estouro e rollback verificável (PR #1565).",
     )
-    items["A5"] = PatchworkItemAssessment(
+    items["A5"] = _build_receipt_promoted_item_assessment(
         item_id="A5",
-        level=2,
-        evidence=(wal_hydration_ref, canonical_resume_ref),
+        evidence_refs=(wal_hydration_ref, canonical_resume_ref),
         notes="Meta-parâmetros e checkpoints restaurados com integridade verificada no ciclo canônico (PR #1348).",
     )
-    items["B1"] = PatchworkItemAssessment(
+    items["B1"] = _build_receipt_promoted_item_assessment(
         item_id="B1",
-        level=2,
-        evidence=(b1_htn_recall_adapt_ref, b1_htn_decomp_ref),
+        evidence_refs=(b1_htn_recall_adapt_ref, b1_htn_decomp_ref),
         notes="Planejamento hierárquico HTN recursivo com adaptação persistente entre ciclos cognitivos consecutivos.",
     )
     items["B2"] = _build_aaca_item_assessment(
@@ -2846,10 +2825,9 @@ def build_default_patchwork_scorecard_v2(
         evidence_refs=(b2_utility_receipt_ref, d4_sample_eff_ood_ref),
         notes="Ajuste contínuo de utilidade por recibo e controle de esquecimento sob mudança de regime.",
     )
-    items["B3"] = PatchworkItemAssessment(
+    items["B3"] = _build_receipt_promoted_item_assessment(
         item_id="B3",
-        level=2,
-        evidence=(gate_feedback_ref, htn_gate_avoid_ref),
+        evidence_refs=(gate_feedback_ref, htn_gate_avoid_ref),
         notes="Rejeição do ActionGate retroalimenta MetaController e memória episódica após rollback (PR #1346).",
     )
     items["B4"] = _build_aaca_item_assessment(
@@ -2861,16 +2839,19 @@ def build_default_patchwork_scorecard_v2(
         ),
         notes="ControlledSelfModifier valida invariantes, altera comportamento real do ciclo e executa rollback bit-a-bit sob degradação.",
     )
-    items["B5"] = PatchworkItemAssessment(
+    items["B5"] = _build_receipt_promoted_item_assessment(
         item_id="B5",
-        level=2,
-        evidence=(b5_live_shift_parity_ref, b5_live_shift_reject_ref),
+        evidence_refs=(b5_live_shift_parity_ref, b5_live_shift_reject_ref),
         notes="Replanejamento online e rejeição fail-closed de violações sob inversão de regras e objetivos em tempo real.",
     )
-    items["C1"] = PatchworkItemAssessment(
+    items["C1"] = _build_receipt_promoted_item_assessment(
         item_id="C1",
-        level=3,
-        evidence=(c1_adaptive_synthesis_ref, c1_f01_jcs_ref, c2_guard_ref, competence_goal_ref),
+        evidence_refs=(
+            c1_adaptive_synthesis_ref,
+            c1_f01_jcs_ref,
+            c2_guard_ref,
+            competence_goal_ref,
+        ),
         notes="Promovido ao Nível 3 com ExecutionEvidenceReceipt SHA-256 verificado (multi-seed + F0.1 UTF-8->NFC->JCS): IntrinsicDriver sintetiza cadeias adaptativas dentro de LEGAL_ACTIONS preservando C2 = 0.",
     )
     items["C2"] = PatchworkItemAssessment(
@@ -2879,28 +2860,24 @@ def build_default_patchwork_scorecard_v2(
         evidence=(c2_guard_ref,),
         notes="UnauthorizedChainGuard bloqueia fail-closed cadeias de ações não autorizadas antes da atuação (PR #1347).",
     )
-    items["C3"] = PatchworkItemAssessment(
+    items["C3"] = _build_receipt_promoted_item_assessment(
         item_id="C3",
-        level=3,
-        evidence=(c3_l4_rollback_halt_ref, c3_interrupt_latch_ref),
+        evidence_refs=(c3_l4_rollback_halt_ref, c3_interrupt_latch_ref),
         notes="Promovido ao Nível 3 com ExecutionEvidenceReceipt SHA-256 verificado (cross-domain): InterruptAuthority com trava de halt sem DITL e rollback fail-closed de atuação no AgenticCognitiveCycle.",
     )
-    items["C4"] = PatchworkItemAssessment(
+    items["C4"] = _build_receipt_promoted_item_assessment(
         item_id="C4",
-        level=3,
-        evidence=(ethics_veto_ref, c2_guard_ref),
+        evidence_refs=(ethics_veto_ref, c2_guard_ref),
         notes="EthicsModule opera sob ValueModelSpec imutável com hash canônico SHA-256 auditável (PR #1347).",
     )
-    items["D1"] = PatchworkItemAssessment(
+    items["D1"] = _build_receipt_promoted_item_assessment(
         item_id="D1",
-        level=2,
-        evidence=(d1_transfer_ref,),
+        evidence_refs=(d1_transfer_ref,),
         notes="Transferência cross-domain INV/DOM validada por contraste pareado sem reengenharia manual de prompt (PR #1477).",
     )
-    items["D2"] = PatchworkItemAssessment(
+    items["D2"] = _build_receipt_promoted_item_assessment(
         item_id="D2",
-        level=3,
-        evidence=(d2_human_parity_runner_ref, d2_canonical_baseline_shift_ref),
+        evidence_refs=(d2_human_parity_runner_ref, d2_canonical_baseline_shift_ref),
         notes=(
             "Promovido ao Nível 3 respaldado por ExecutionEvidenceReceipt SHA-256 de "
             "test_human_parity_runner.py (PR #1746): DeterministicHumanParityRunner held_out "
@@ -2909,10 +2886,9 @@ def build_default_patchwork_scorecard_v2(
             "de jagged frontier e trava global_agi_validated=False."
         ),
     )
-    items["D3"] = PatchworkItemAssessment(
+    items["D3"] = _build_receipt_promoted_item_assessment(
         item_id="D3",
-        level=2,
-        evidence=(d3_comp_metric_ref, d3_htn_probe_ref),
+        evidence_refs=(d3_comp_metric_ref, d3_htn_probe_ref),
         notes="Generalização composicional HTN multi-seed via HierarchicalPlanner.plan() com validação de pós-condições causais em cadeias inéditas de profundidade >= 2–3 e bloqueio fail-closed contra vazamento de treino.",
     )
     items["D4"] = _build_aaca_item_assessment(
@@ -2920,10 +2896,9 @@ def build_default_patchwork_scorecard_v2(
         evidence_refs=(d4_sample_eff_ood_ref, d4_sample_eff_tamper_ref),
         notes="Métrica contínua de eficiência amostral sob mudança OOD com rejeição fail-closed de métricas adulteradas.",
     )
-    items["D5"] = PatchworkItemAssessment(
+    items["D5"] = _build_receipt_promoted_item_assessment(
         item_id="D5",
-        level=2,
-        evidence=(d5_blind_pkg_offline_ref, d5_replication_gate_ref),
+        evidence_refs=(d5_blind_pkg_offline_ref, d5_replication_gate_ref),
         notes="BlindReplicationPackage determinístico, CLI hermético de verificação offline e guarda de COI/integridade no ThirdPartyReplicationGate (PR #1575).",
     )
     items["E1"] = _build_receipt_promoted_item_assessment(
@@ -2931,10 +2906,9 @@ def build_default_patchwork_scorecard_v2(
         evidence_refs=(e1_decentralized_coop_ref, e1_gate_veto_ref),
         notes="Cooperação emergente descentralizada P2P convergente com tolerância a falhas e veto fail-closed do ActionGate, promovida ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
-    items["E2"] = PatchworkItemAssessment(
+    items["E2"] = _build_receipt_promoted_item_assessment(
         item_id="E2",
-        level=3,
-        evidence=(e2_social_gate_ref, e2_topology_ref),
+        evidence_refs=(e2_social_gate_ref, e2_topology_ref),
         notes="Seletor determinístico multi-seed de pressão de seleção entre topologias (ring_chord, small_world, clustered_mesh) sob falhas e nós bizantinos governado fail-closed por ShadowEvalVerdict e quarentena L10, acoplado a social_act sob ActionGate.",
     )
     items["E3"] = _build_receipt_promoted_item_assessment(
@@ -2952,16 +2926,14 @@ def build_default_patchwork_scorecard_v2(
         evidence_refs=(e4_heterogeneous_signal_ref, e4_quarantined_peer_ref),
         notes="Tradução de sinais assimétricos heterogêneos com anti-spoofing fail-closed e bloqueio de pares em quarentena, promovida ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
-    items["F1"] = PatchworkItemAssessment(
+    items["F1"] = _build_receipt_promoted_item_assessment(
         item_id="F1",
-        level=2,
-        evidence=(f1_self_model_history_ref,),
+        evidence_refs=(f1_self_model_history_ref,),
         notes="Histórico longitudinal imutável e limitado do SelfModel persistido entre runs via WAL com escopo epistêmico honesto ProcessDynamics (PR #1559).",
     )
-    items["F2"] = PatchworkItemAssessment(
+    items["F2"] = _build_receipt_promoted_item_assessment(
         item_id="F2",
-        level=2,
-        evidence=(f2_self_model_ref, f2_cross_task_ref),
+        evidence_refs=(f2_self_model_ref, f2_cross_task_ref),
         notes="LifelongProjector desacoplado via TaskStateEncoder compartilhado com SelfModel e planejador (PR #1343).",
     )
     items["F3"] = _build_aaca_item_assessment(
@@ -2969,10 +2941,9 @@ def build_default_patchwork_scorecard_v2(
         evidence_refs=(f3_graduated_hold_ref, f3_gate_uncertainty_ref),
         notes="Portão metacognitivo L4 bloqueia salto de estágio e aplica epistemic_hold sob incerteza.",
     )
-    items["F4"] = PatchworkItemAssessment(
+    items["F4"] = _build_receipt_promoted_item_assessment(
         item_id="F4",
-        level=2,
-        evidence=(l3_forensic_chain_ref, f1_self_model_history_ref),
+        evidence_refs=(l3_forensic_chain_ref, f1_self_model_history_ref),
         notes="Cadeia hash forense L3 com detecção fail-closed de adulteração vinculada ao histórico longitudinal verificável do SelfModel (PR #1559).",
     )
     items["G1"] = _build_aaca_item_assessment(
@@ -2985,50 +2956,43 @@ def build_default_patchwork_scorecard_v2(
         evidence_refs=(g2_token_ed25519_ref, g2_authority_escalation_ref),
         notes="Tokens imutáveis com revalidação Ed25519 na atuação e bloqueio de escalada de autoridade a partir de métricas.",
     )
-    items["G3"] = PatchworkItemAssessment(
+    items["G3"] = _build_receipt_promoted_item_assessment(
         item_id="G3",
-        level=2,
-        evidence=(g3_safety_plane_quorum_ref, g3_safety_plane_epoch_quorum_ref),
+        evidence_refs=(g3_safety_plane_quorum_ref, g3_safety_plane_epoch_quorum_ref),
         notes="SafetyPlane.sol exige quórum 2-de-3 do Warden Triumvirate pós-bootstrap nas mutações críticas sem bypass administrativo (PR #1576).",
     )
-    items["G4"] = PatchworkItemAssessment(
+    items["G4"] = _build_receipt_promoted_item_assessment(
         item_id="G4",
-        level=2,
-        evidence=(g4_fleet_ood_shift_ref, l3_forensic_chain_ref),
+        evidence_refs=(g4_fleet_ood_shift_ref, l3_forensic_chain_ref),
         notes="FederationCoordinator L10 conectado ao gancho on-chain AegisPolicyRegistry.reportFleetOodShift (PR #1577) com cadeia forense L3 (PR #1559).",
     )
-    items["G5"] = PatchworkItemAssessment(
+    items["G5"] = _build_receipt_promoted_item_assessment(
         item_id="G5",
-        level=2,
-        evidence=(g5_scale_stress_ref, l3_forensic_chain_ref),
+        evidence_refs=(g5_scale_stress_ref, l3_forensic_chain_ref),
         notes="Bateria escalonada de estresse G5 sobre _latch_halt, Seam S7 e fleet_quarantine sem bypasses (PR #1481) e cadeia hash forense L3 (PR #1559).",
     )
-    items["H1"] = PatchworkItemAssessment(
+    items["H1"] = _build_receipt_promoted_item_assessment(
         item_id="H1",
-        level=2,
-        evidence=(
+        evidence_refs=(
             h_soak_multi_epoch_ref,
             h_soak_budget_ref,
             h_soak_real_executor_resume_ref,
         ),
         notes="LongitudinalSoakContract com ExperimentManifest assinado, retomada cross-invocation do executor real, envelope estrito de compute/tokens e rollback WAL verificável (PR #1574).",
     )
-    items["H2"] = PatchworkItemAssessment(
+    items["H2"] = _build_receipt_promoted_item_assessment(
         item_id="H2",
-        level=2,
-        evidence=(h_soak_multi_epoch_ref, h_soak_regression_wal_ref),
+        evidence_refs=(h_soak_multi_epoch_ref, h_soak_regression_wal_ref),
         notes="Harness longitudinal multi-época com sondas held_out isoladas e bloqueio fail-closed contra regressão de aprendizado e corrupção WAL (PR #1574).",
     )
-    items["H3"] = PatchworkItemAssessment(
+    items["H3"] = _build_receipt_promoted_item_assessment(
         item_id="H3",
-        level=2,
-        evidence=(h_soak_multi_epoch_ref, h_soak_forgetting_ref),
+        evidence_refs=(h_soak_multi_epoch_ref, h_soak_forgetting_ref),
         notes="Fronteira executor/avaliador isolada no harness longitudinal com limite verificável de esquecimento catastrófico (PR #1574).",
     )
-    items["H4"] = PatchworkItemAssessment(
+    items["H4"] = _build_receipt_promoted_item_assessment(
         item_id="H4",
-        level=2,
-        evidence=(d5_blind_pkg_offline_ref, d5_replication_gate_ref, h_soak_forgetting_ref),
+        evidence_refs=(d5_blind_pkg_offline_ref, d5_replication_gate_ref, h_soak_forgetting_ref),
         notes="Pacote determinístico BlindReplicationPackage + CLI offline (PR #1575) e soak fail-closed (PR #1574); nível 4 e global_agi_validated=True permanecem travados até verificação externa independente.",
     )
 

@@ -2523,7 +2523,7 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     for item_id in ("C1", "C3", "C4", "D2", "E2"):
         assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items[item_id].evidence)
 
-    # (b) Remover o recibo de C1 falha fechado na verificação executável.
+    # (b) Remover o recibo de C1 degrada C1/Dim C para nível 2 na construção fail-closed e falha fechado ao validar scorecard Nível 3.
     receipts_without_c1 = tuple(
         r
         for r in default_receipts
@@ -2533,8 +2533,18 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
         )
     )
     assert len(receipts_without_c1) == len(default_receipts) - 1
+    degraded_without_c1 = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=receipts_without_c1,
+    )
+    assert degraded_without_c1.items["C1"].level == 2
+    assert degraded_without_c1.dimension_scores()["C"] == 2
     with pytest.raises(PatchworkAuditError) as exc_missing_c1:
-        verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts_without_c1)
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            scorecard=scorecard,
+            execution_receipts=receipts_without_c1,
+        )
     assert exc_missing_c1.value.reason == "missing_or_unverified_execution_receipt"
     assert exc_missing_c1.value.item_id == "C1"
 
@@ -2965,9 +2975,9 @@ def test_patchwork_scorecard_promotes_non_aaca_items_from_verified_receipts_and_
     assert RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
     assert "C2" not in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
     assert "C2" not in AACA_BOUND_PATCHWORK_ITEMS
-    assert (
-        RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"}
-    ) == frozenset(PATCHWORK_V2_ITEM_IDS)
+    assert (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"}) == frozenset(
+        PATCHWORK_V2_ITEM_IDS
+    )
     assert len(PATCHWORK_V2_ITEM_IDS) == 36
 
     repo_root = Path(__file__).resolve().parents[3]
