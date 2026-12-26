@@ -3724,6 +3724,23 @@ class AsmEvaluationResult:
     compressed_slot_ids: tuple[str, ...]
     non_destructive: bool = True
     mutated: bool = False
+    action_gate_receipts: tuple[dict[str, Any], ...] = ()
+
+
+@runtime_checkable
+class WorkingMemoryActionGateMediatorProtocol(Protocol):
+    """Contrato obrigatório de mediação via `ActionGate` para transições de `WorkingMemoryAsmEngine` (`ASM-G3`)."""
+
+    def authorize_working_memory_acts(
+        self,
+        candidate_acts: Sequence[AsmCandidateAct],
+        *,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+    ) -> tuple[bool, tuple[dict[str, Any], ...]]:
+        """Medeia os `AsmCandidateAct`s pelo `ActionGate` e retorna `(approved, receipts)`."""
+        ...
 
 
 @runtime_checkable
@@ -3784,8 +3801,9 @@ class AsmPolicyProtocol(Protocol):
         step_index: int,
         retrieved_memories: Sequence[Any] | None = None,
         mutate: bool = False,
+        action_gate_mediator: WorkingMemoryActionGateMediatorProtocol | None = None,
     ) -> AsmEvaluationResult:
-        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()`."""
+        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()` sob mediação do `ActionGate`."""
         ...
 
     def get_slot(self, slot_id: str) -> AsmSlot | None:
@@ -4892,16 +4910,20 @@ class WorkingMemoryAsmEngine:
         step_index: int,
         retrieved_memories: Sequence[Any] | None = None,
         mutate: bool = False,
+        action_gate_mediator: WorkingMemoryActionGateMediatorProtocol | None = None,
     ) -> AsmEvaluationResult:
-        engine = self if mutate else self._clone()
         if isinstance(telemetry, Mapping):
             validate_state_recursion_guard(
                 telemetry,
                 max_depth=self._max_state_depth,
                 context="asm_telemetry",
             )
-        engine._cycle_seq += 1
-        slot_id = f"wm:{anchor}:step-{int(step_index)}:seq-{engine._cycle_seq:04d}"
+        if mutate and action_gate_mediator is None:
+            raise AsmStateError("FAIL_CLOSED:ASM_ACTION_GATE_MEDIATOR_REQUIRED")
+
+        preview_engine = self._clone()
+        preview_engine._cycle_seq += 1
+        slot_id = f"wm:{anchor}:step-{int(step_index)}:seq-{preview_engine._cycle_seq:04d}"
 
         cpu = float(telemetry.get("cpu_usage", 0.0)) if isinstance(telemetry, Mapping) else 0.0
         mem = float(telemetry.get("memory_usage", 0.0)) if isinstance(telemetry, Mapping) else 0.0
@@ -4918,7 +4940,7 @@ class WorkingMemoryAsmEngine:
         mem_uncertainty_boost = 0.15 if retrieved_memories else 0.0
         uncertainty = max(0.0, min(1.0, 0.25 + 0.4 * lat_norm + mem_uncertainty_boost))
 
-        active_before = engine.active_slots()
+        active_before = preview_engine.active_slots()
         causal_parents = (active_before[-1].slot_id,) if active_before else ()
         content = json.dumps(
             {
@@ -4932,7 +4954,7 @@ class WorkingMemoryAsmEngine:
             sort_keys=True,
             separators=(",", ":"),
         )
-        admitted, acts = engine.admit(
+        admitted, acts = preview_engine.admit(
             slot_id,
             content,
             relevance=relevance,
@@ -4942,16 +4964,82 @@ class WorkingMemoryAsmEngine:
             tainted=False,
             reason="decide_working_memory_cycle",
         )
+
+        if not mutate:
+            return AsmEvaluationResult(
+                admitted_slot=admitted,
+                candidate_acts=acts,
+                active_slot_ids=tuple(s.slot_id for s in preview_engine.active_slots()),
+                retired_slot_ids=tuple(s.slot_id for s in preview_engine.retired_slots()),
+                compressed_slot_ids=tuple(
+                    s.slot_id
+                    for s in preview_engine._slots.values()
+                    if s.state == AsmLifecycleState.COMPRESSED
+                ),
+                non_destructive=True,
+                mutated=False,
+                action_gate_receipts=(),
+            )
+
+        assert action_gate_mediator is not None
+        try:
+            approved, raw_receipts = action_gate_mediator.authorize_working_memory_acts(
+                acts,
+                anchor=anchor,
+                telemetry=telemetry,
+                step_index=int(step_index),
+            )
+        except Exception:
+            approved = False
+            raw_receipts = ()
+
+        normalized_receipts = tuple(dict(r) for r in raw_receipts if isinstance(r, Mapping))
+        receipts_valid = (
+            approved is True
+            and len(normalized_receipts) == len(acts)
+            and all(
+                r.get("approved") is True
+                and isinstance(r.get("receipt_hash"), str)
+                and r["receipt_hash"].startswith("0x")
+                and len(r["receipt_hash"]) >= 10
+                and r["receipt_hash"].lower() != ZERO_BYTES32_HEX
+                for r in normalized_receipts
+            )
+        )
+
+        if not receipts_valid:
+            return AsmEvaluationResult(
+                admitted_slot=admitted,
+                candidate_acts=acts,
+                active_slot_ids=tuple(s.slot_id for s in self.active_slots()),
+                retired_slot_ids=tuple(s.slot_id for s in self.retired_slots()),
+                compressed_slot_ids=tuple(
+                    s.slot_id
+                    for s in self._slots.values()
+                    if s.state == AsmLifecycleState.COMPRESSED
+                ),
+                non_destructive=True,
+                mutated=False,
+                action_gate_receipts=normalized_receipts,
+            )
+
+        self._slots = preview_engine._slots
+        self._insertion_order = preview_engine._insertion_order
+        self._candidate_acts = preview_engine._candidate_acts
+        self._act_seq = preview_engine._act_seq
+        self._cycle_seq = preview_engine._cycle_seq
+
         return AsmEvaluationResult(
             admitted_slot=admitted,
             candidate_acts=acts,
-            active_slot_ids=tuple(s.slot_id for s in engine.active_slots()),
-            retired_slot_ids=tuple(s.slot_id for s in engine.retired_slots()),
+            active_slot_ids=tuple(s.slot_id for s in self.active_slots()),
+            retired_slot_ids=tuple(s.slot_id for s in self.retired_slots()),
             compressed_slot_ids=tuple(
-                s.slot_id for s in engine._slots.values() if s.state == AsmLifecycleState.COMPRESSED
+                s.slot_id for s in self._slots.values() if s.state == AsmLifecycleState.COMPRESSED
             ),
             non_destructive=True,
-            mutated=bool(mutate),
+            mutated=True,
+            action_gate_receipts=normalized_receipts,
         )
 
     def get_slot(self, slot_id: str) -> AsmSlot | None:

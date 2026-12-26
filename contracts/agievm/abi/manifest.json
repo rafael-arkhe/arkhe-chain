@@ -61,9 +61,9 @@
       "file_sha256": "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51"
     },
     "ModelRegistry": {
-      "abi_sha256": "42b9dc3995388c33ab88d170980d14dd1ed3c90e5dd31fde7f59f40ad8d40a23",
+      "abi_sha256": "c7755f530f19200ef8d14ef58bdf0a51591fd9590f3df7608006a4b3ca601e1a",
       "file": "ModelRegistry.json",
-      "file_sha256": "b6b28258cd9b6a09eeb9cc45265709f794b964201d3d77b0e9e3e8c50c2d3349"
+      "file_sha256": "d145802fcd830433debfb263ce2c4a23b522c94a6df8af9c0a8714eb2040826c"
     },
     "PqStarkVerifierAdapter": {
       "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -220,11 +220,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "65707f781c9cb07ee7cd8793a0d7729ad996ead985ffdfc5b3e2d1a04d59ea01",
+    "seams_sha256": "a92bca59180540f35bb4d77226c237e3cfd85fd09663b333942ef1f5229bb7b0",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "372530c03020ef38b980eeb2083fb7776a1334f74ec3bea23e1b217aa4028657"
+        "sha256": "2c9df57a8b2baae2ed8e6c2b775e44f7ae6450b6a8c69fa54a7e94178b1ac22e"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",

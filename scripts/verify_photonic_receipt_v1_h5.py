@@ -78,6 +78,7 @@ V1_H5_RECONCILIATION_ROUTE = "FS -> R6 -> H5 + L5 + V1"
 
 GNMI_MAX_CADENCE_MS = 100
 GNMI_MAX_AGE_NS = 100_000_000
+MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
 PHOT_I12_SECONDS_PER_DAY = 86_400
 
 DOMAIN_CANDIDATE_ACT = b"AKG:PHOTONIC:CANDIDATE_ACT:v1\0"
@@ -1082,6 +1083,11 @@ def verify_cbor_h5_bundle_dict(
             REJECTION_FRESHNESS_EXPIRED,
             "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
         )
+    elif (gnmi["observed_at_now_ns"] - descriptor["freshness_ns"]) > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS:
+        _add_rejection(
+            REJECTION_FRESHNESS_EXPIRED,
+            f"descriptor.freshness_ns excede o teto máximo de idade ({MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS} ns)",
+        )
     else:
         checks_passed.append("descriptor_freshness_valid")
     if (
@@ -2053,12 +2059,32 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertIn(REJECTION_UNTRUSTED_SIGNER_PUBKEY, verdict["rejection_codes"])
 
     def test_rejects_expired_descriptor_freshness(self) -> None:
-        expired_bundle = _build_valid_self_test_bundle(freshness_ns=10_000_000_001)
-        verdict = verify_photonic_bundle(
-            expired_bundle, trusted_public_key_hex=expired_bundle["public_key_hex"]
+        # Timestamp futuro (> observed_at_now_ns) deve falhar fechado.
+        future_bundle = _build_valid_self_test_bundle(freshness_ns=10_000_000_001)
+        verdict_future = verify_photonic_bundle(
+            future_bundle, trusted_public_key_hex=future_bundle["public_key_hex"]
         )
-        self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
-        self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict["rejection_codes"])
+        self.assertEqual(verdict_future["status"], "FAIL_CLOSED", verdict_future)
+        self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict_future["rejection_codes"])
+
+        # Timestamp antigo (> MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) deve falhar fechado.
+        aged_bundle = _build_valid_self_test_bundle(
+            freshness_ns=10_000_000_000 - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1
+        )
+        verdict_aged = verify_photonic_bundle(
+            aged_bundle, trusted_public_key_hex=aged_bundle["public_key_hex"]
+        )
+        self.assertEqual(verdict_aged["status"], "FAIL_CLOSED", verdict_aged)
+        self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict_aged["rejection_codes"])
+
+        # Fronteira exata (== MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS) deve passar.
+        boundary_bundle = _build_valid_self_test_bundle(
+            freshness_ns=10_000_000_000 - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS
+        )
+        verdict_boundary = verify_photonic_bundle(
+            boundary_bundle, trusted_public_key_hex=boundary_bundle["public_key_hex"]
+        )
+        self.assertEqual(verdict_boundary["status"], "PASS", verdict_boundary)
 
     def test_rejects_tampering_across_all_critical_fields(self) -> None:
         # Adulteração de wavelength_nm

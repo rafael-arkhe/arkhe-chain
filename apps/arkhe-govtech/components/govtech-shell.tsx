@@ -79,6 +79,7 @@ const roleLabels: Record<string, string> = {
 
 export function GovtechShell({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState('');
   const userQuery = useQuery<User>({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const surfaces = resolveSurfaceUrls();
@@ -92,12 +93,17 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   }, [userQuery.isError, surfaces.core]);
 
   async function logout() {
+    if (logoutBusy) return;
     try {
+      setLogoutBusy(true);
+      setLogoutError('');
       await api('logout', {});
       queryClient.clear();
       window.location.assign(`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`);
     } catch {
       setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
+    } finally {
+      setLogoutBusy(false);
     }
   }
 
@@ -142,6 +148,8 @@ export function GovtechShell({ children }: { children: ReactNode }) {
         className="icon-button"
         onClick={() => void logout()}
         aria-label="Sair da conta"
+        disabled={logoutBusy}
+        aria-busy={logoutBusy}
         title="Sair"
       >
         <LogOut size={18} />
