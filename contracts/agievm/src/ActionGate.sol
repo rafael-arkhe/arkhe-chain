@@ -1112,7 +1112,7 @@ contract ActionGate {
 
         // 6a. G4: Validação fail-closed do recibo de inferência BitLLM e exigência de ancoragem probatória atestada
         bool hasV2ProofAttestation = digests.hasProofEnvelope || digests.hasDualFactor;
-        bool requiresAttestedAnchoring = req.actionType == ActionType.TOOL_CALL
+        bool requiresAttestedAnchoring = _isExecutableAction(req.actionType)
             && (hasBitLlmReceipt || (_isOpenWeightModel(req.modelId) && !hasV2ProofAttestation));
         if (requiresAttestedAnchoring && (!hasBitLlmReceipt || address(receiptAnchor) == address(0))) {
             revert MissingAttestedEvidentiaryAnchor();
@@ -1696,6 +1696,11 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED);
     }
 
+    /// @dev Retorna `true` para tipos de ação executáveis (`ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`).
+    function _isExecutableAction(ActionType actionType) internal pure returns (bool) {
+        return actionType == ActionType.TOOL_CALL || actionType == ActionType.STATE_TRANSITION;
+    }
+
     /// @dev Enforça o `AgencyThreshold` em modo fail-closed: modelos registrados como open-weight
     ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em ações executáveis
     ///      (`ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`) exigem obrigatoriamente
@@ -1708,7 +1713,7 @@ contract ActionGate {
         bool hasDualFactor,
         bool hasBitLlmReceipt
     ) internal view returns (bool ok, bytes32 reasonCode) {
-        if (!isV2 || actionType != ActionType.TOOL_CALL || hasBitLlmReceipt) {
+        if (!isV2 || !_isExecutableAction(actionType) || hasBitLlmReceipt) {
             return (true, ReasonCodes.APPROVED);
         }
         bytes32 weightsHash;
