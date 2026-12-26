@@ -167,6 +167,27 @@ impl reqwest::dns::Resolve for SafeEgressResolver {
     }
 }
 
+/// Constrói o `reqwest::Client` endurecido canônico do workspace `arkhe-chain`.
+///
+/// Aplica sempre:
+/// - `reqwest::redirect::Policy::none()` (impede redirecionamentos para redes internas/metadata);
+/// - `connect_timeout` limitado a `timeout`;
+/// - `timeout` total explícito;
+/// - [`SafeEgressResolver`] via `.dns_resolver(...)` para mitigação fail-closed de SSRF e DNS rebinding.
+#[cfg(feature = "egress")]
+pub fn build_hardened_http_client(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout.min(timeout))
+        .timeout(timeout)
+        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(allow_loopback)))
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +255,55 @@ mod tests {
         assert!(resolver
             .validate_addrs(vec!["93.184.216.34:443".parse().unwrap()])
             .is_ok());
+    }
+
+    #[cfg(feature = "egress")]
+    #[tokio::test]
+    async fn build_hardened_http_client_enforces_loopback_policy_and_blocks_metadata() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let strict =
+            build_hardened_http_client(Duration::from_secs(2), Duration::from_secs(1), false)
+                .unwrap();
+        assert!(
+            strict
+                .get(format!("http://localhost:{}/", addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "build_hardened_http_client(allow_loopback=false) deve bloquear localhost via SafeEgressResolver"
+        );
+        assert!(
+            strict
+                .get("http://metadata.google.internal/")
+                .send()
+                .await
+                .is_err(),
+            "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver"
+        );
+
+        let loopback_allowed =
+            build_hardened_http_client(Duration::from_secs(2), Duration::from_secs(1), true)
+                .unwrap();
+        let resp = loopback_allowed
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("build_hardened_http_client(allow_loopback=true) deve permitir loopback");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
     }
 }

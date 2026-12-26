@@ -20,6 +20,8 @@ pub mod worker;
 pub mod workload_identity;
 
 pub use digest::Digest32;
+#[cfg(feature = "egress")]
+pub use egress::build_hardened_http_client;
 pub use egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
 pub use error::CoreCompatError;
 pub use photonic::{
