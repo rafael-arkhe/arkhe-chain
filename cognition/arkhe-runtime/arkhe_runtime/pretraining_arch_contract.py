@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -29,6 +30,7 @@ from arkhe_runtime.arch_expressivity_contract import (
     ArchExpressivityContractError,
     ArchExpressivityDeclaration,
     ExpressivityClass,
+    _normalize_external_capabilities,
     validate_arch_expressivity_declaration,
     validate_architecture_family_for_scale_tier,
 )
@@ -395,32 +397,56 @@ def family_declares_external_state(architecture_family: str) -> bool:
     return bool("hybrid" in token_set and (token_set & HYBRID_EXTERNAL_QUALIFIER_TOKENS))
 
 
+def _normalize_external_capabilities_arch_g1(capabilities: Any) -> tuple[str, ...]:
+    """Normaliza, deduplica e ordena `external_capabilities` em modo fail-closed (ARCH-G1)."""
+    try:
+        return _normalize_external_capabilities(capabilities)
+    except ArchExpressivityContractError as exc:
+        raise PretrainingArchContractError(
+            str(exc),
+            reason=exc.reason,
+            invariant=exc.invariant,
+        ) from exc
+
+
 def validate_expressivity_class_arch_g1(
     *,
     expressivity_class: Any,
     uses_external_tools: bool = False,
     uses_external_memory: bool = False,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
     architecture_family: str | None = None,
 ) -> ExpressivityClass:
     """Enforça a regra anti-disfarce ARCH-G1 em modo fail-closed.
 
-    Se `uses_external_tools=True`, `uses_external_memory=True` ou `architecture_family`
-    declarar híbrido com ferramenta/memória externa, `expressivity_class` DEVE ser
-    `ExpressivityClass.HYBRID_EXPLICIT_STATE`, rejeitando fail-closed com
-    `ARCH_G1_HYBRID_DISGUISED_AS_PURE` caso contrário.
+    Se `uses_external_tools=True`, `uses_external_memory=True`,
+    `uses_explicit_state_scratchpad=True`, `external_capabilities` não vazia ou
+    `architecture_family` declarar híbrido com ferramenta/memória externa,
+    `expressivity_class` DEVE ser `ExpressivityClass.HYBRID_EXPLICIT_STATE`,
+    rejeitando fail-closed com `ARCH_G1_HYBRID_DISGUISED_AS_PURE` caso contrário.
     """
     ext_tools = _require_bool(uses_external_tools, "uses_external_tools")
     ext_memory = _require_bool(uses_external_memory, "uses_external_memory")
+    ext_scratchpad = _require_bool(
+        uses_explicit_state_scratchpad,
+        "uses_explicit_state_scratchpad",
+    )
+    norm_capabilities = _normalize_external_capabilities_arch_g1(external_capabilities)
     parsed = parse_expressivity_class(expressivity_class, field_name="expressivity_class")
     requires_hybrid = (
         ext_tools
         or ext_memory
+        or ext_scratchpad
+        or bool(norm_capabilities)
         or (architecture_family is not None and family_declares_external_state(architecture_family))
     )
     if requires_hybrid and parsed is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
         raise PretrainingArchContractError(
-            "ARCH-G1 fail-closed: arquitetura com ferramentas/memória externa "
+            "ARCH-G1 fail-closed: arquitetura com ferramentas/memória/estado externo "
             f"(uses_external_tools={ext_tools}, uses_external_memory={ext_memory}, "
+            f"uses_explicit_state_scratchpad={ext_scratchpad}, "
+            f"external_capabilities={norm_capabilities!r}, "
             f"architecture_family={architecture_family!r}) DEVE declarar "
             f"expressivity_class='{ExpressivityClass.HYBRID_EXPLICIT_STATE.value}'; "
             f"recebido {parsed.value!r}.",
@@ -434,6 +460,8 @@ def compute_arch_g1_digest(
     expressivity_class: ExpressivityClass | str,
     uses_external_tools: bool = False,
     uses_external_memory: bool = False,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
     architecture_family: str | None = None,
 ) -> str:
     """Calcula o digest SHA-256 canônico JCS (RFC 8785) da classificação ARCH-G1."""
@@ -441,12 +469,17 @@ def compute_arch_g1_digest(
         expressivity_class=expressivity_class,
         uses_external_tools=uses_external_tools,
         uses_external_memory=uses_external_memory,
+        uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+        external_capabilities=external_capabilities,
         architecture_family=architecture_family,
     )
+    norm_capabilities = _normalize_external_capabilities_arch_g1(external_capabilities)
     return sha256_jcs_canonical(
         {
             "expressivity_class": parsed.value,
+            "external_capabilities": list(norm_capabilities),
             "gate": "ARCH-G1",
+            "uses_explicit_state_scratchpad": bool(uses_explicit_state_scratchpad),
             "uses_external_memory": bool(uses_external_memory),
             "uses_external_tools": bool(uses_external_tools),
         }
@@ -507,6 +540,8 @@ class ArchitectureSpec:
             expressivity_class=self.validate(),
             uses_external_tools=self.uses_external_tools,
             uses_external_memory=self.uses_external_memory,
+            uses_explicit_state_scratchpad=self.uses_explicit_state_scratchpad,
+            external_capabilities=self.external_capabilities,
             architecture_family=family,
         )
 

@@ -433,3 +433,90 @@ async fn rejects_duplicate_json_keys_fail_closed() {
         );
     }
 }
+
+#[test]
+fn capabilities_file_rejects_unknown_fields_and_duplicate_json_keys_fail_closed() {
+    use arkhe_safety_daemon::ipc::{load_capabilities_from_path, parse_capabilities_json};
+
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-capabilities-hardening-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de capacidades");
+    let cap_file = dir.join("capabilities.json");
+
+    // Controle positivo: lista direta e formato Wrapped válidos carregam normalmente.
+    let valid_list =
+        r#"[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}]"#;
+    let valid_wrapped = r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}]}"#;
+    assert_eq!(
+        parse_capabilities_json(valid_list)
+            .expect("lista válida deve carregar")
+            .len(),
+        1
+    );
+    std::fs::write(&cap_file, valid_wrapped).expect("gravar capabilities.json válido");
+    assert_eq!(
+        load_capabilities_from_path(&cap_file)
+            .expect("formato Wrapped válido deve carregar")
+            .len(),
+        1
+    );
+
+    // Vetores negativos com campos desconhecidos em CapabilitySpec e CapabilitiesFile::Wrapped.
+    let unknown_field_vectors: &[(&str, &str)] = &[
+        (
+            "list-capability-spec-unknown-field",
+            r#"[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000,"extra_privilege":true}]"#,
+        ),
+        (
+            "wrapped-capability-spec-unknown-field",
+            r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000,"bypass":1}]}"#,
+        ),
+        (
+            "wrapped-root-unknown-field",
+            r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}],"extra_root":"spoof"}"#,
+        ),
+    ];
+
+    for (case_name, raw_json) in unknown_field_vectors {
+        std::fs::write(&cap_file, raw_json).expect("gravar capabilities.json com campo extra");
+        assert!(
+            load_capabilities_from_path(&cap_file).is_err(),
+            "caso {case_name} com campo desconhecido deve falhar fechado na carga de capacidades"
+        );
+    }
+
+    // Vetores negativos com chaves JSON duplicadas (ex.: `expires_at` duplicado).
+    let duplicate_key_vectors: &[(&str, &str, &str)] = &[
+        (
+            "list-duplicate-expires-at",
+            r#"[{"principal":"agent-1","action":"move","scope":"arm","expires_at":100,"expires_at":9999999999}]"#,
+            "expires_at",
+        ),
+        (
+            "wrapped-duplicate-expires-at",
+            r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":100,"expires_at":9999999999}]}"#,
+            "expires_at",
+        ),
+        (
+            "wrapped-duplicate-capabilities-root",
+            r#"{"capabilities":[],"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}]}"#,
+            "capabilities",
+        ),
+    ];
+
+    for (case_name, raw_json, expected_key) in duplicate_key_vectors {
+        std::fs::write(&cap_file, raw_json).expect("gravar capabilities.json com chave duplicada");
+        let err = load_capabilities_from_path(&cap_file).expect_err(&format!(
+            "caso {case_name} com chave JSON duplicada deve falhar fechado na carga"
+        ));
+        assert!(
+            err.contains("chave JSON duplicada") && err.contains(expected_key),
+            "caso {case_name} deve reportar chave JSON duplicada ({expected_key}), obtido: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
