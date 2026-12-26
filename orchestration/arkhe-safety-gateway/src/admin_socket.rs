@@ -4,12 +4,56 @@
 
 use crate::daemon_client::SafetyDaemonClient;
 use arkhe_kernel::kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION};
+pub use arkhe_safety_daemon::ipc::MAX_SAFETY_IPC_LINE_BYTES;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+
+/// Código fail-closed emitido quando uma linha Unix IPC excede [`MAX_SAFETY_IPC_LINE_BYTES`].
+pub const FAIL_CLOSED_PAYLOAD_TOO_LARGE: &str = "FAIL_CLOSED_PAYLOAD_TOO_LARGE";
+
+/// Erro tipado para leitura limitada de linhas Unix IPC com timeout estrito.
+#[derive(Debug, thiserror::Error)]
+pub enum BoundedIpcReadError {
+    #[error("ipc_payload_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}")]
+    PayloadTooLarge,
+    #[error("ipc_read_timeout")]
+    Timeout,
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Lê uma linha delimitada por `\n` em um stream Unix IPC respeitando limite estrito
+/// de [`MAX_SAFETY_IPC_LINE_BYTES`] bytes via [`AsyncReadExt::take`] e `read_timeout`.
+///
+/// Retorna `Ok(None)` em EOF limpo (`0` bytes lidos), `Ok(Some(line))` quando a linha
+/// está dentro da cota, ou `Err(BoundedIpcReadError::PayloadTooLarge)` em modo fail-closed
+/// assim que a leitura ultrapassa [`MAX_SAFETY_IPC_LINE_BYTES`].
+pub async fn read_bounded_ipc_line<R>(
+    reader: R,
+    read_timeout: std::time::Duration,
+) -> Result<Option<String>, BoundedIpcReadError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut limited = BufReader::new(reader.take(MAX_SAFETY_IPC_LINE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let read_bytes = match tokio::time::timeout(read_timeout, limited.read_line(&mut line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(BoundedIpcReadError::Io(e)),
+        Err(_) => return Err(BoundedIpcReadError::Timeout),
+    };
+    if read_bytes == 0 {
+        return Ok(None);
+    }
+    if read_bytes > MAX_SAFETY_IPC_LINE_BYTES {
+        return Err(BoundedIpcReadError::PayloadTooLarge);
+    }
+    Ok(Some(line))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
