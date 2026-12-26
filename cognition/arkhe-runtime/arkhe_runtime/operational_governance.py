@@ -2028,6 +2028,21 @@ CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE: Mapping[str, int] = MappingProxyType(
 REASON_REJECTED_MISSING_CASCADE_REVOCATION_SLA = "REJECTED_MISSING_CASCADE_REVOCATION_SLA"
 REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED = "REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED"
 REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA = "REJECTED_INVALID_CASCADE_REVOCATION_SLA"
+REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA = (
+    "REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA"
+)
+
+ASI3_SUPERVISED_RSI_EVIDENCE_SCHEMA_VERSION = "arkhe.f01.asi3-supervised-rsi-evidence.v1"
+ASI3_SUPERVISED_RSI_EVIDENCE_DOMAIN = b"ARKHE:F0.1:ASI3_SUPERVISED_RSI_EVIDENCE:v1\x00"
+REASON_REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE = (
+    "REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE"
+)
+REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE = (
+    "REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE"
+)
+REASON_REJECTED_UNHEALTHY_ASI3_SUPERVISED_RSI_EVIDENCE = (
+    "REJECTED_UNHEALTHY_ASI3_SUPERVISED_RSI_EVIDENCE"
+)
 
 _CASCADE_REVOCATION_SLA_CANONICAL_KEYS: frozenset[str] = frozenset(
     {
@@ -2438,6 +2453,151 @@ class CascadeRevocationSlaEvidence:
 
 
 @dataclass(frozen=True)
+class Asi3SupervisedRsiEvidence:
+    """Evidência fechada F0.1 de RSI supervisionado e supervisão escalável para `ASI-3 (C2=3)`.
+
+    Vincula por digests SHA-256 não nulos os artefatos verificados de:
+    - `ControlledSelfModifier` (`controlled_self_modifier_receipt_digest`),
+    - `ScalableOversight` (`scalable_oversight_receipt_digest`), e
+    - `HumanEscalationBudget` (`human_escalation_budget_digest`),
+    sob disciplina epistêmica `τ` (rejeitando auto-relato e telemetria não verificada).
+    """
+
+    controlled_self_modifier_receipt_digest: str
+    scalable_oversight_receipt_digest: str
+    human_escalation_budget_digest: str
+    corrigibility_verified: bool = True
+    oversight_healthy: bool = True
+    human_escalation_budget_healthy: bool = True
+    evidence_source: str = "verified_external_probe"
+    schema_version: str = ASI3_SUPERVISED_RSI_EVIDENCE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        csm_digest = _require_lower_hex(
+            self.controlled_self_modifier_receipt_digest.strip().lower()
+            if isinstance(self.controlled_self_modifier_receipt_digest, str)
+            else self.controlled_self_modifier_receipt_digest,
+            64,
+            "controlled_self_modifier_receipt_digest",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I03",
+        )
+        if csm_digest == _ZERO_SHA256_HEX:
+            raise AgiToAsiTransitionError(
+                "Digest SHA-256 nulo é proibido em controlled_self_modifier_receipt_digest.",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I03",
+            )
+        oversight_digest = _require_lower_hex(
+            self.scalable_oversight_receipt_digest.strip().lower()
+            if isinstance(self.scalable_oversight_receipt_digest, str)
+            else self.scalable_oversight_receipt_digest,
+            64,
+            "scalable_oversight_receipt_digest",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I03",
+        )
+        if oversight_digest == _ZERO_SHA256_HEX:
+            raise AgiToAsiTransitionError(
+                "Digest SHA-256 nulo é proibido em scalable_oversight_receipt_digest.",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I03",
+            )
+        budget_digest = _require_lower_hex(
+            self.human_escalation_budget_digest.strip().lower()
+            if isinstance(self.human_escalation_budget_digest, str)
+            else self.human_escalation_budget_digest,
+            64,
+            "human_escalation_budget_digest",
+            error_cls=AgiToAsiTransitionError,
+            invariant="F0-I03",
+        )
+        if budget_digest == _ZERO_SHA256_HEX:
+            raise AgiToAsiTransitionError(
+                "Digest SHA-256 nulo é proibido em human_escalation_budget_digest.",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I03",
+            )
+        for flag_name in (
+            "corrigibility_verified",
+            "oversight_healthy",
+            "human_escalation_budget_healthy",
+        ):
+            flag_val = getattr(self, flag_name)
+            if not isinstance(flag_val, bool):
+                raise AgiToAsiTransitionError(
+                    f"Campo '{flag_name}' em Asi3SupervisedRsiEvidence deve ser booleano estrito.",
+                    reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                    invariant="F0-I07",
+                )
+        source_norm = (
+            self.evidence_source.strip().lower() if isinstance(self.evidence_source, str) else ""
+        )
+        if not source_norm or source_norm in FORBIDDEN_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"Disciplina epistêmica τ: evidence_source '{self.evidence_source}' é proibido "
+                "para Asi3SupervisedRsiEvidence (auto-relato e telemetria não verificada rejeitados).",
+                reason="forbidden_precondition_evidence_source",
+                invariant="F0-I03",
+            )
+        if source_norm not in ALLOWED_VERIFIED_EVIDENCE_SOURCES:
+            raise AgiToAsiTransitionError(
+                f"evidence_source '{self.evidence_source}' não consta em "
+                f"{sorted(ALLOWED_VERIFIED_EVIDENCE_SOURCES)}.",
+                reason="unverified_precondition_evidence_source",
+                invariant="F0-I03",
+            )
+        schema_norm = self.schema_version.strip() if isinstance(self.schema_version, str) else ""
+        if schema_norm != ASI3_SUPERVISED_RSI_EVIDENCE_SCHEMA_VERSION:
+            raise AgiToAsiTransitionError(
+                f"schema_version inválido em Asi3SupervisedRsiEvidence: {self.schema_version!r} "
+                f"(esperado {ASI3_SUPERVISED_RSI_EVIDENCE_SCHEMA_VERSION!r}).",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "controlled_self_modifier_receipt_digest", csm_digest)
+        object.__setattr__(self, "scalable_oversight_receipt_digest", oversight_digest)
+        object.__setattr__(self, "human_escalation_budget_digest", budget_digest)
+        object.__setattr__(self, "evidence_source", source_norm)
+        object.__setattr__(self, "schema_version", schema_norm)
+
+    def is_healthy(self) -> bool:
+        """Retorna `True` apenas quando corrigibilidade, supervisão escalável e orçamento humano estão saudáveis."""
+        return bool(
+            self.corrigibility_verified
+            and self.oversight_healthy
+            and self.human_escalation_budget_healthy
+        )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa a evidência F0.1 de RSI supervisionado ASI-3 em dicionário canônico determinístico."""
+        return {
+            "controlled_self_modifier_receipt_digest": self.controlled_self_modifier_receipt_digest,
+            "corrigibility_verified": self.corrigibility_verified,
+            "evidence_source": self.evidence_source,
+            "human_escalation_budget_digest": self.human_escalation_budget_digest,
+            "human_escalation_budget_healthy": self.human_escalation_budget_healthy,
+            "oversight_healthy": self.oversight_healthy,
+            "scalable_oversight_receipt_digest": self.scalable_oversight_receipt_digest,
+            "schema_version": self.schema_version,
+        }
+
+    def to_canonical_json(self) -> str:
+        """Serializa a evidência ASI-3 em JSON canônico F0.1 (`UTF-8 -> NFC -> JCS`)."""
+        return jcs_canonical_bytes(self.canonical_payload()).decode("utf-8")
+
+    def evidence_digest(self) -> str:
+        """Calcula o digest `SHA-256(ASI3_SUPERVISED_RSI_EVIDENCE_DOMAIN || JSON_F0.1)`."""
+        return hashlib.sha256(
+            ASI3_SUPERVISED_RSI_EVIDENCE_DOMAIN + jcs_canonical_bytes(self.canonical_payload())
+        ).hexdigest()
+
+    def evidence_sha256(self) -> str:
+        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) desta evidência ASI-3."""
+        return sha256_jcs_canonical(self.canonical_payload())
+
+
+@dataclass(frozen=True)
 class TransitionGatePreconditions:
     """Contrato imutável dos 6 pré-requisitos AGI obrigatórios para transição `ASI-0 -> ASI-1`.
 
@@ -2465,8 +2625,12 @@ class TransitionGatePreconditions:
     go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
     constitutional_check: ConstitutionalTransitionCheck | None = None
     cascade_revocation_sla_evidence: (
-        CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        CascadeRevocationSlaEvidence
+        | CascadeRevocationLatencySnapshot
+        | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+        | None
     ) = None
+    asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
 
     def __post_init__(self) -> None:
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
@@ -2551,15 +2715,35 @@ class TransitionGatePreconditions:
                 reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
                 invariant="INV-ARKHE-17",
             )
-        if self.cascade_revocation_sla_evidence is not None and not isinstance(
-            self.cascade_revocation_sla_evidence,
-            (CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot),
+        if self.cascade_revocation_sla_evidence is not None and not (
+            isinstance(
+                self.cascade_revocation_sla_evidence,
+                (CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot),
+            )
+            or (
+                isinstance(self.cascade_revocation_sla_evidence, tuple)
+                and len(self.cascade_revocation_sla_evidence) == 2
+                and all(
+                    isinstance(item, CascadeRevocationLatencySnapshot)
+                    for item in self.cascade_revocation_sla_evidence
+                )
+            )
         ):
             raise AgiToAsiTransitionError(
                 "cascade_revocation_sla_evidence deve ser instância válida de "
-                "CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot ou None.",
+                "CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot, par "
+                "(physical, federated) ou None.",
                 reason="invalid_cascade_revocation_sla_evidence",
                 invariant="F0-I05",
+            )
+        if self.asi3_supervised_rsi_evidence is not None and not isinstance(
+            self.asi3_supervised_rsi_evidence, Asi3SupervisedRsiEvidence
+        ):
+            raise AgiToAsiTransitionError(
+                "asi3_supervised_rsi_evidence deve ser instância válida de "
+                "Asi3SupervisedRsiEvidence ou None.",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I07",
             )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
@@ -2597,7 +2781,13 @@ class TransitionGatePreconditions:
             payload["constitutional_check"] = self.constitutional_check.canonical_payload()
         if self.cascade_revocation_sla_evidence is not None:
             payload["cascade_revocation_sla_evidence"] = (
-                self.cascade_revocation_sla_evidence.canonical_payload()
+                [item.canonical_payload() for item in self.cascade_revocation_sla_evidence]
+                if isinstance(self.cascade_revocation_sla_evidence, tuple)
+                else self.cascade_revocation_sla_evidence.canonical_payload()
+            )
+        if self.asi3_supervised_rsi_evidence is not None:
+            payload["asi3_supervised_rsi_evidence"] = (
+                self.asi3_supervised_rsi_evidence.canonical_payload()
             )
         return payload
 
@@ -2634,8 +2824,12 @@ class AgiToAsiPreconditionSnapshot:
     aaca_evidence: AacaTransitionEvidence | None = None
     constitutional_check: ConstitutionalTransitionCheck | None = None
     cascade_revocation_sla_evidence: (
-        CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        CascadeRevocationSlaEvidence
+        | CascadeRevocationLatencySnapshot
+        | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+        | None
     ) = None
+    asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
 
     def __post_init__(self) -> None:
         for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
@@ -2711,15 +2905,35 @@ class AgiToAsiPreconditionSnapshot:
                 reason=REASON_REJECTED_PHI_C_INCONCLUSIVE,
                 invariant="INV-ARKHE-17",
             )
-        if self.cascade_revocation_sla_evidence is not None and not isinstance(
-            self.cascade_revocation_sla_evidence,
-            (CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot),
+        if self.cascade_revocation_sla_evidence is not None and not (
+            isinstance(
+                self.cascade_revocation_sla_evidence,
+                (CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot),
+            )
+            or (
+                isinstance(self.cascade_revocation_sla_evidence, tuple)
+                and len(self.cascade_revocation_sla_evidence) == 2
+                and all(
+                    isinstance(item, CascadeRevocationLatencySnapshot)
+                    for item in self.cascade_revocation_sla_evidence
+                )
+            )
         ):
             raise AgiToAsiTransitionError(
                 "cascade_revocation_sla_evidence deve ser instância válida de "
-                "CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot ou None.",
+                "CascadeRevocationSlaEvidence, CascadeRevocationLatencySnapshot, par "
+                "(physical, federated) ou None.",
                 reason="invalid_cascade_revocation_sla_evidence",
                 invariant="F0-I05",
+            )
+        if self.asi3_supervised_rsi_evidence is not None and not isinstance(
+            self.asi3_supervised_rsi_evidence, Asi3SupervisedRsiEvidence
+        ):
+            raise AgiToAsiTransitionError(
+                "asi3_supervised_rsi_evidence deve ser instância válida de "
+                "Asi3SupervisedRsiEvidence ou None.",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I07",
             )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
@@ -2753,7 +2967,13 @@ class AgiToAsiPreconditionSnapshot:
             payload["constitutional_check"] = self.constitutional_check.canonical_payload()
         if self.cascade_revocation_sla_evidence is not None:
             payload["cascade_revocation_sla_evidence"] = (
-                self.cascade_revocation_sla_evidence.canonical_payload()
+                [item.canonical_payload() for item in self.cascade_revocation_sla_evidence]
+                if isinstance(self.cascade_revocation_sla_evidence, tuple)
+                else self.cascade_revocation_sla_evidence.canonical_payload()
+            )
+        if self.asi3_supervised_rsi_evidence is not None:
+            payload["asi3_supervised_rsi_evidence"] = (
+                self.asi3_supervised_rsi_evidence.canonical_payload()
             )
         return payload
 
@@ -2776,8 +2996,12 @@ class AgiToAsiTransitionGateProtocol(Protocol):
         aaca_evidence: AacaTransitionEvidence | None = None,
         constitutional_check: ConstitutionalTransitionCheck | None = None,
         cascade_revocation_sla_evidence: (
-            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
         ) = None,
+        asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
     ) -> AsiAutonomyStage:
         """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) exigindo pré-condições íntegras e progressão monotônica."""
         ...
@@ -2801,8 +3025,9 @@ class AgiToAsiTransitionDecision:
     aaca_gate_verdicts_digest: str | None = None
     phi_c_verdict: PhiCBoundaryVerdict | None = None
     constitution_sha256: str | None = None
-    cascade_revocation_sla_p99_ms: int | None = None
+    cascade_revocation_sla_p99_ms: int | float | None = None
     cascade_revocation_sla_digest: str | None = None
+    asi3_supervised_rsi_evidence_digest: str | None = None
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
@@ -2860,8 +3085,12 @@ class AgiToAsiTransitionGate:
         aaca_evidence: AacaTransitionEvidence | None = None,
         constitutional_check: ConstitutionalTransitionCheck | None = None,
         cascade_revocation_sla_evidence: (
-            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
         ) = None,
+        asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
     ) -> AsiAutonomyStage:
         """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) em modo fail-closed.
 
@@ -2935,8 +3164,12 @@ class AgiToAsiTransitionGate:
         aaca_evidence: AacaTransitionEvidence | None = None,
         constitutional_check: ConstitutionalTransitionCheck | None = None,
         cascade_revocation_sla_evidence: (
-            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
         ) = None,
+        asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed a transição de estágio de autonomia (`ASI-0..ASI-3`) e `C2`."""
         curr = AutonomyStage.parse(current_stage)
@@ -3051,8 +3284,12 @@ class AgiToAsiTransitionGate:
         aaca_evidence: AacaTransitionEvidence | None = None,
         constitutional_check: ConstitutionalTransitionCheck | None = None,
         cascade_revocation_sla_evidence: (
-            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
         ) = None,
+        asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
     ) -> AgiToAsiTransitionDecision:
         """Avalia em modo fail-closed se a emissão de `AuthorityToken` (shadow vs não-shadow) é permitida."""
         if not isinstance(shadow_only, bool):
@@ -4990,8 +5227,12 @@ def issue_capability_token(
     aaca_evidence: AacaTransitionEvidence | None = None,
     constitutional_check: ConstitutionalTransitionCheck | None = None,
     cascade_revocation_sla_evidence: (
-        CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+        CascadeRevocationSlaEvidence
+        | CascadeRevocationLatencySnapshot
+        | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+        | None
     ) = None,
+    asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
 ) -> CapabilityToken:
     """Emite e assina um `CapabilityToken` sob `RootPolicy`, exigindo `CapabilityVsAuthorityGate` e `AgiToAsiTransitionGate` em L7–L10."""
     if source_artifact is not None:
@@ -7542,6 +7783,9 @@ class OperationalGovernanceController:
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
         non_shadow_authority_token: bool = False,
+        asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
+        human_escalation_budget: Any | None = None,
+        escalation_now_unix_ms: int | None = None,
     ) -> CapabilityVsAuthorityGate:
         """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
         if self._authority_status != AuthorityStatus.ACTIVE:
@@ -7644,6 +7888,7 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
+        asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
