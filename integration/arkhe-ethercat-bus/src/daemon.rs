@@ -8,7 +8,8 @@
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
-    AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, MAX_IPC_FRAME_BYTES,
+    decode_ethercat_ipc_json, AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary,
+    MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, RtTelemetryState, TelemetrySeqlock, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "sim-test-only"))]
@@ -1347,24 +1348,23 @@ fn handle_ipc_client(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let response =
-                    match arkhe_ethercat_types::decode_ethercat_ipc_json::<IpcRequest>(trimmed) {
-                        Ok(req) => {
-                            if matches!(
-                                req,
-                                IpcRequest::Authorize { .. }
-                                    | IpcRequest::StepAction { .. }
-                                    | IpcRequest::Heartbeat
-                            ) {
-                                client_authorized_or_stepped = true;
-                            }
-                            dispatch_request(&command_pool, &telemetry, &transport_kind, req)
+                let response = match decode_ethercat_ipc_json::<IpcRequest>(trimmed) {
+                    Ok(req) => {
+                        if matches!(
+                            req,
+                            IpcRequest::Authorize { .. }
+                                | IpcRequest::StepAction { .. }
+                                | IpcRequest::Heartbeat
+                        ) {
+                            client_authorized_or_stepped = true;
                         }
-                        Err(err) => IpcResponse::Error {
-                            code: "invalid_request".into(),
-                            message: format!("requisição IPC inválida: {err}"),
-                        },
-                    };
+                        dispatch_request(&command_pool, &telemetry, &transport_kind, req)
+                    }
+                    Err(err) => IpcResponse::Error {
+                        code: "invalid_request".into(),
+                        message: format!("requisição IPC inválida: {err}"),
+                    },
+                };
                 if write_response(&mut writer, &response).is_err() {
                     break;
                 }
