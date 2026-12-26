@@ -30,6 +30,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  DEFAULT_API_KEY_FILTERS,
+  serializeApiKeyFiltersToSearchParams,
+} from '@/lib/api-keys-client.mjs';
+import {
   api,
   buildInviteRegistrationLink,
   formatUiError,
@@ -145,12 +149,16 @@ function CredentialsContent() {
   function handleTabChange(value: string) {
     const nextTab = resolveCredentialsTab(value);
     setActiveTab(nextTab);
-    const params = new URLSearchParams(searchParams.toString());
+    const baseParams = new URLSearchParams(searchParams.toString());
     if (nextTab === 'human') {
-      params.delete('tab');
+      baseParams.delete('tab');
     } else {
-      params.set('tab', nextTab);
+      baseParams.set('tab', nextTab);
     }
+    const params =
+      nextTab === 'api-keys'
+        ? baseParams
+        : serializeApiKeyFiltersToSearchParams(baseParams, DEFAULT_API_KEY_FILTERS);
     const query = params.toString();
     const targetPath = pathname || '/credenciais';
     router.replace(query ? `${targetPath}?${query}` : targetPath, { scroll: false });
