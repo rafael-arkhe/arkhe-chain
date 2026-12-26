@@ -1,0 +1,157 @@
+"""Testes unitarios fail-closed para ops/gpu/ocioso_runner.py (sem chamadas reais de rede)."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RUNNER_PATH = REPO_ROOT / "ops" / "gpu" / "ocioso_runner.py"
+
+spec = importlib.util.spec_from_file_location("ocioso_runner", RUNNER_PATH)
+assert spec and spec.loader
+ocioso = importlib.util.module_from_spec(spec)
+sys.modules["ocioso_runner"] = ocioso
+spec.loader.exec_module(ocioso)
+
+
+class TestOciosoRunner(unittest.TestCase):
+    def test_require_api_key_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ocioso.OciosoError):
+                ocioso.require_api_key()
+
+    def test_rejects_insecure_http_remote_url(self) -> None:
+        with self.assertRaises(ocioso.OciosoError):
+            ocioso.validate_base_url("http://example.com")
+        self.assertEqual(ocioso.validate_base_url("http://127.0.0.1:8080/"), "http://127.0.0.1:8080")
+
+    def test_submit_refuses_without_confirm_price(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_http(method: str, url: str, *, api_key=None, body=None, timeout=30):
+            calls.append((method, url))
+            return {"preco_h_cent": 39, "preco_gb_cent": 50, "total_max_cent": 100}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                with mock.patch.object(ocioso, "http_json", side_effect=fake_http):
+                    with self.assertRaises(ocioso.OciosoError) as ctx:
+                        ocioso.cmd_submit(
+                            ocioso.build_parser().parse_args(
+                                [
+                                    "submit",
+                                    "--comando",
+                                    "nvidia-smi",
+                                    "--output-dir",
+                                    tmp,
+                                ]
+                            )
+                        )
+            self.assertIn("--confirm-price", str(ctx.exception))
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1].endswith("/api/tarefas/orcamento"))
+            self.assertTrue((Path(tmp) / "quote.json").is_file())
+            self.assertTrue((Path(tmp) / "MANIFEST.sha256").is_file())
+
+    def test_submit_refuses_when_budget_exceeded(self) -> None:
+        calls: list[str] = []
+
+        def fake_http(method: str, url: str, *, api_key=None, body=None, timeout=30):
+            calls.append(url)
+            return {"preco_h_cent": 200, "preco_gb_cent": 50, "total_max_cent": 500}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                with mock.patch.object(ocioso, "http_json", side_effect=fake_http):
+                    with self.assertRaises(ocioso.OciosoError) as ctx:
+                        ocioso.cmd_submit(
+                            ocioso.build_parser().parse_args(
+                                [
+                                    "submit",
+                                    "--comando",
+                                    "nvidia-smi",
+                                    "--output-dir",
+                                    tmp,
+                                    "--confirm-price",
+                                    "--max-total-cent",
+                                    "250",
+                                ]
+                            )
+                        )
+            self.assertIn("excede --max-total-cent", str(ctx.exception))
+            self.assertEqual(len(calls), 1)
+
+    def test_submit_locks_prices_saves_log_and_redacts_token(self) -> None:
+        recorded_bodies: list[tuple[str, dict | None]] = []
+
+        def fake_http(method: str, url: str, *, api_key=None, body=None, timeout=30):
+            recorded_bodies.append((url, body))
+            if url.endswith("/api/tarefas/orcamento"):
+                return {"preco_h_cent": 39, "preco_gb_cent": 50, "total_max_cent": 120}
+            if method == "POST" and url.endswith("/api/tarefas"):
+                return {"id": "t-42", "estado": "fila"}
+            return {
+                "id": "t-42",
+                "estado": "concluida",
+                "log": "ok token=oc_leak_should_be_hidden\n",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                with mock.patch.object(ocioso, "http_json", side_effect=fake_http):
+                    rc = ocioso.main(
+                        [
+                            "submit",
+                            "--comando",
+                            "nvidia-smi",
+                            "--output-dir",
+                            tmp,
+                            "--confirm-price",
+                            "--max-total-cent",
+                            "200",
+                            "--poll",
+                            "--poll-interval-seconds",
+                            "0.1",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            submit_body = recorded_bodies[1][1]
+            assert submit_body is not None
+            self.assertEqual(submit_body["preco_h_cent"], 39)
+            self.assertEqual(submit_body["preco_gb_cent"], 50)
+            log_text = (out / "task.log").read_text(encoding="utf-8")
+            self.assertNotIn("oc_leak_should_be_hidden", log_text)
+            self.assertIn("oc_[REDACTED]", log_text)
+            manifest_lines = [
+                ln.strip()
+                for ln in (out / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.startswith("#")
+            ]
+            self.assertEqual(len(manifest_lines), 3)
+            for line in manifest_lines:
+                expected_hash, name = line.split("  ", 1)
+                actual_hash = hashlib.sha256((out / name).read_bytes()).hexdigest()
+                self.assertEqual(actual_hash, expected_hash)
+
+    def test_gpus_filters_by_min_vram(self) -> None:
+        fake_gpus = {
+            "modelos": [
+                {"modelo": "GTX 1070 Ti", "vram_gb": 8},
+                {"modelo": "RTX 4090", "vram_gb": 24},
+            ]
+        }
+        with mock.patch.object(ocioso, "http_json", return_value=fake_gpus):
+            rc = ocioso.main(["gpus", "--min-vram-gb", "16"])
+        self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

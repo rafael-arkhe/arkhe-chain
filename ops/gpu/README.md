@@ -13,6 +13,33 @@ Este diretório prepara o `rafael-arkhe/arkhe-chain` para ser testado de forma *
 | [`docker-compose.gpu.yml`](docker-compose.gpu.yml) | Execução isolada com `read_only: true`, `no-new-privileges:true`, reserva de GPU e mounts separados para `/models` e `/output` |
 | [`gpu-eval-manifest.example.json`](gpu-eval-manifest.example.json) | Manifesto declarativo de orçamento (`max_tokens`, `output_cap`, `max_wall_clock_seconds`), VRAM mínima e digest esperado dos pesos |
 | [`run_gpu_validation.py`](run_gpu_validation.py) | Runner stdlib com modos `probe`, `dry-run` e `run`, emitindo `environment.json`, `run-summary.json` e `MANIFEST.sha256` |
+| [`ocioso_runner.py`](ocioso_runner.py) | Adaptador stdlib *fail-closed* para a API do [Ocioso](https://ocioso.genesisinnovation.io/docs) (`GET /api/gpus`, `POST /api/tarefas/orcamento`, `POST /api/tarefas` com confirmação explícita de preço e log + `MANIFEST.sha256` local) |
+
+## 1.1 Uso rápido via Ocioso (`ocioso_runner.py`)
+
+```bash
+export OCIOSO_API_KEY="oc_..."
+
+# 1. Listar GPUs verificadas (ex.: >= 12 GB VRAM)
+python3 ops/gpu/ocioso_runner.py gpus --min-vram-gb 12
+
+# 2. Orçar sem cobrar
+python3 ops/gpu/ocioso_runner.py quote \
+  --comando "nvidia-smi" \
+  --limite-min 5 \
+  --output-dir ./output/ocioso-quote
+
+# 3. Enviar apenas após revisar o preço (exige --confirm-price e teto em centavos)
+python3 ops/gpu/ocioso_runner.py submit \
+  --comando "nvidia-smi" \
+  --limite-min 5 \
+  --max-total-cent 200 \
+  --confirm-price \
+  --poll \
+  --output-dir ./output/ocioso-run-01
+```
+
+> Nunca passe `OCIOSO_API_KEY` via argumento de linha de comando nem grave a chave em arquivos do repositório. Tokens `oc_...` encontrados em erros ou logs são mascarados como `oc_[REDACTED]`.
 
 ## 2. Uso rápido em GPU alugada
 
