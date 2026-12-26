@@ -40,11 +40,21 @@ fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
     }
 }
 
+fn make_strict_gate(
+    policy: GatePolicy,
+    initial_weights: Option<&WeightPayload>,
+) -> MetacognitiveGate {
+    let mut gate = MetacognitiveGate::with_policy(policy, initial_weights, None).unwrap();
+    gate.set_phi_c_observation(Some(0.85));
+    gate.set_declared_constitutional_effect("run_tests");
+    gate
+}
+
 #[test]
 fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
     let w0 = vec![1.0, -2.0, 0.5, 0.25];
     let wb = WeightPayload::vector(w0.clone());
-    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
+    let mut gate = make_strict_gate(GatePolicy::default(), Some(&wb));
 
     // Falsified delta_norm (claims 0.01 when true L2 delta is 2.0).
     let mut falsified = make_proposal("mg1-falsified", &w0, &[2.0, 0.0, 0.0, 0.0]);
@@ -100,7 +110,7 @@ fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
     let w0 = vec![0.5, -0.5, 0.25, -0.25];
     let step = vec![0.1, 0.0, 0.0, 0.0];
     let wb = WeightPayload::vector(w0.clone());
-    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
+    let mut gate = make_strict_gate(GatePolicy::default(), Some(&wb));
 
     for (idx, bad) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01]
         .into_iter()
@@ -183,7 +193,7 @@ fn mg3_enforces_individual_and_cumulative_budget() {
     )
     .unwrap();
     let wb = WeightPayload::vector(current.clone());
-    let mut gate = MetacognitiveGate::with_policy(policy, Some(&wb), None).unwrap();
+    let mut gate = make_strict_gate(policy, Some(&wb));
 
     // Individual bounds checks.
     let big_delta = make_proposal("mg3-big-delta", &current, &[6.0, 0.0, 0.0, 0.0]);
@@ -233,7 +243,7 @@ fn mg4_and_mg5_enforce_predecessor_binding_and_replay_protection() {
     let step = vec![0.25, 0.0, 0.0, 0.0];
     let wb = WeightPayload::vector(w0.clone());
     let h0 = compute_weights_hash(&wb).unwrap();
-    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
+    let mut gate = make_strict_gate(GatePolicy::default(), Some(&wb));
     assert_eq!(gate.active_model_hash(), Some(h0.as_str()));
 
     // Stale predecessor hash.
@@ -275,7 +285,7 @@ fn mg6_blocks_authority_and_forbidden_scope_self_modification() {
     let w0 = vec![0.0; 4];
     let step = vec![0.1, 0.0, 0.0, 0.0];
     let wb = WeightPayload::vector(w0.clone());
-    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
+    let mut gate = make_strict_gate(GatePolicy::default(), Some(&wb));
 
     // Policy rejects forbidden scopes at construction time.
     assert!(GatePolicy::new(5.0, 0.8, 0.15, 10.0, 1e-6, vec!["gate.policy".into()]).is_err());
@@ -331,7 +341,7 @@ fn mg7_proof_hash_is_deterministic_and_mapping_weights_work() {
     assert!(is_sha256_hex(&h_before));
 
     let run = |pid: &str, budget: f64| {
-        let mut g = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb), None).unwrap();
+        let mut g = make_strict_gate(GatePolicy::default(), Some(&wb));
         let p = GateProposal {
             proposal_id: pid.to_string(),
             delta_norm: 0.1,
@@ -376,7 +386,7 @@ fn capture_and_restore_state_preserves_lineage_and_policy_immutability() {
         vec!["lifelong_projector.encoder".into()],
     )
     .unwrap();
-    let mut gate = MetacognitiveGate::with_policy(policy, Some(&wb0), None).unwrap();
+    let mut gate = make_strict_gate(policy, Some(&wb0));
 
     let d1 = gate.evaluate_proposal(&make_proposal("snap-1", &w0, &step1));
     assert!(d1.approved);
@@ -543,5 +553,66 @@ fn phi_c_boundary_and_camada0_non_predatory_gate_enforces_fail_closed() {
         gate.evaluate_proposal_constitutional(&valid_proposal, Some(GAP1_UPPER), "run_tests");
     assert!(ok_decision.approved);
     assert_eq!(ok_decision.status, AUTHORIZED_FOR_INTEGRATION);
+    assert_eq!(gate.last_phi_c_verdict(), PhiCBoundaryVerdict::Pass);
+}
+
+#[test]
+fn test_strict_mode_blocks_missing_constitutional_signals() {
+    use arkhe_metacognition::{
+        ConstitutionalEnforcementMode, PhiCBoundaryVerdict, AUTHORIZED_FOR_INTEGRATION,
+        REJECTED_PHI_C_INCONCLUSIVE,
+    };
+
+    let w0 = vec![1.0, 2.0, 3.0];
+    let step = vec![0.1, 0.0, 0.0];
+    let wb0 = WeightPayload::vector(w0.clone());
+
+    // 1. Em builds não-teste, MetacognitiveGate inicia em ConstitutionalEnforcementMode::Strict.
+    let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb0), None)
+        .expect("gate válido");
+    assert_eq!(
+        gate.constitutional_enforcement_mode(),
+        ConstitutionalEnforcementMode::Strict
+    );
+
+    // 2. Sem Φ_C e sem declared_effect -> bloqueio fail-closed com REJECTED_PHI_C_INCONCLUSIVE.
+    let p_missing_both = make_proposal("strict-missing-both", &w0, &step);
+    let d_missing_both = gate.evaluate_proposal(&p_missing_both);
+    assert!(
+        !d_missing_both.approved,
+        "modo Strict deve bloquear proposta sem sinais constitucionais"
+    );
+    assert_eq!(d_missing_both.status, REJECTED_PHI_C_INCONCLUSIVE);
+    assert_eq!(gate.last_phi_c_verdict(), PhiCBoundaryVerdict::Inconclusive);
+
+    // 3. Apenas Φ_C presente, sem declared_effect -> bloqueio fail-closed com REJECTED_PHI_C_INCONCLUSIVE.
+    gate.set_phi_c_observation(Some(0.85));
+    let p_missing_effect = make_proposal("strict-missing-effect", &w0, &step);
+    let d_missing_effect = gate.evaluate_proposal(&p_missing_effect);
+    assert!(
+        !d_missing_effect.approved,
+        "modo Strict deve bloquear proposta sem declared_effect"
+    );
+    assert_eq!(d_missing_effect.status, REJECTED_PHI_C_INCONCLUSIVE);
+
+    // 4. Apenas declared_effect presente, sem Φ_C -> bloqueio fail-closed com REJECTED_PHI_C_INCONCLUSIVE.
+    let mut gate_effect_only =
+        MetacognitiveGate::with_policy(GatePolicy::default(), Some(&wb0), None)
+            .expect("gate válido");
+    gate_effect_only.set_declared_constitutional_effect("run_tests");
+    let p_missing_phi = make_proposal("strict-missing-phi", &w0, &step);
+    let d_missing_phi = gate_effect_only.evaluate_proposal(&p_missing_phi);
+    assert!(
+        !d_missing_phi.approved,
+        "modo Strict deve bloquear proposta sem Φ_C"
+    );
+    assert_eq!(d_missing_phi.status, REJECTED_PHI_C_INCONCLUSIVE);
+
+    // 5. Com ambos Φ_C válido na banda Gap-1 e declared_effect permitido -> autoriza.
+    gate.set_declared_constitutional_effect("run_tests");
+    let p_valid = make_proposal("strict-valid-signals", &w0, &step);
+    let d_valid = gate.evaluate_proposal(&p_valid);
+    assert!(d_valid.approved);
+    assert_eq!(d_valid.status, AUTHORIZED_FOR_INTEGRATION);
     assert_eq!(gate.last_phi_c_verdict(), PhiCBoundaryVerdict::Pass);
 }

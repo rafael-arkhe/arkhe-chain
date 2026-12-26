@@ -60,6 +60,11 @@ from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     verify_evaluation_receipt,
 )
+from arkhe_runtime.operational_governance import (
+    Camada0ConstitutionAnchor,
+    PhiCBoundaryVerdict,
+    evaluate_phi_c_boundary,
+)
 
 GATE_LEASE_DOMAIN = b"ARKHE:GOVERNANCE:GATE_LEASE:v1:"
 MAX_INLINE_WEIGHT_BYTES = 1024 * 1024  # 1 MiB threshold before chunked IPC upload
@@ -320,6 +325,16 @@ MAX_IPC_RESPONSE_BYTES = 4 * 1024 * 1024
 
 REJECTED_SIDECAR_UNAVAILABLE = "REJECTED_SIDECAR_UNAVAILABLE"
 REJECTED_PAYLOAD_TOO_LARGE = "REJECTED_PAYLOAD_TOO_LARGE"
+REJECTED_PHI_C_INCONCLUSIVE = "REJECTED_PHI_C_INCONCLUSIVE"
+REJECTED_PHI_C_OUT_OF_BAND = "REJECTED_PHI_C_OUT_OF_BAND"
+REJECTED_NON_PREDATORY_VIOLATION = "REJECTED_NON_PREDATORY_VIOLATION"
+
+
+class ConstitutionalEnforcementMode(str, Enum):
+    """Modo de imposição constitucional do MetacognitiveGate (`Φ_C` Gap-1 + Camada 0)."""
+
+    STRICT = "strict"
+    TEST_ONLY_PERMISSIVE = "test_only_permissive"
 
 _FORBIDDEN_SCOPE_TOKENS: tuple[str, ...] = (
     "gate",
@@ -541,10 +556,35 @@ class GatePolicy:
     require_evaluator_receipt: bool | None = None
     allow_unverified_forgetting_for_lab: bool = False
     verification_stages: tuple[str, ...] = PRODUCTION_STAGE_NAMES
+    constitutional_enforcement_mode: ConstitutionalEnforcementMode | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.profile, GateProfile):
             raise ValueError(f"profile inválido para GatePolicy: {self.profile!r}")
+
+        if self.constitutional_enforcement_mode is None:
+            effective_const_mode = (
+                ConstitutionalEnforcementMode.STRICT
+                if self.profile is GateProfile.PRODUCTION
+                else ConstitutionalEnforcementMode.TEST_ONLY_PERMISSIVE
+            )
+        elif isinstance(self.constitutional_enforcement_mode, ConstitutionalEnforcementMode):
+            effective_const_mode = self.constitutional_enforcement_mode
+        else:
+            raise ValueError(
+                "constitutional_enforcement_mode inválido para GatePolicy: "
+                f"{self.constitutional_enforcement_mode!r}"
+            )
+        object.__setattr__(self, "constitutional_enforcement_mode", effective_const_mode)
+
+        if (
+            self.profile is GateProfile.PRODUCTION
+            and self.constitutional_enforcement_mode is not ConstitutionalEnforcementMode.STRICT
+        ):
+            raise ValueError(
+                "Perfil 'production' exige constitutional_enforcement_mode="
+                "ConstitutionalEnforcementMode.STRICT"
+            )
 
         if self.require_evaluator_receipt is None:
             effective_require_receipt = self.profile is not GateProfile.LOCAL_LAB
@@ -640,6 +680,9 @@ class GatePolicy:
         return {
             "allow_unverified_forgetting_for_lab": self.allow_unverified_forgetting_for_lab,
             "allowed_scopes": list(self.allowed_scopes),
+            "constitutional_enforcement_mode": self.constitutional_enforcement_mode.value
+            if self.constitutional_enforcement_mode is not None
+            else ConstitutionalEnforcementMode.STRICT.value,
             "delta_tolerance": self.delta_tolerance,
             "max_budget_ratio": self.max_budget_ratio,
             "max_cumulative_delta_norm": self.max_cumulative_delta_norm,
@@ -801,6 +844,8 @@ class SelfImprovementProposal:
         evidence_bundle: Mapping[str, Any] | None = None,
         reference_probes: Mapping[str, Any] | None = None,
         constitutional_update: Mapping[str, Any] | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ):
         self.proposal_id = proposal_id
         self.delta_norm = delta_norm
@@ -823,6 +868,8 @@ class SelfImprovementProposal:
             if isinstance(constitutional_update, Mapping)
             else constitutional_update
         )
+        self.phi_c = phi_c
+        self.declared_effect = declared_effect
 
 
 @dataclass
@@ -1436,6 +1483,7 @@ class MetacognitiveGate:
         runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
+        constitutional_enforcement_mode: ConstitutionalEnforcementMode | None = None,
     ):
         if not isinstance(profile, GateProfile):
             raise ValueError(f"profile inválido para MetacognitiveGate: {profile!r}")
@@ -1510,6 +1558,7 @@ class MetacognitiveGate:
             require_evaluator_receipt=require_evaluator_receipt,
             allow_unverified_forgetting_for_lab=allow_unverified_forgetting_for_lab,
             verification_stages=stage_names,
+            constitutional_enforcement_mode=constitutional_enforcement_mode,
         )
         if evaluator_key_registry is not None:
             registry = evaluator_key_registry
@@ -1718,6 +1767,11 @@ class MetacognitiveGate:
     @property
     def profile(self) -> GateProfile:
         return self._policy.profile
+
+    @property
+    def constitutional_enforcement_mode(self) -> ConstitutionalEnforcementMode:
+        assert self._policy.constitutional_enforcement_mode is not None
+        return self._policy.constitutional_enforcement_mode
 
     @property
     def max_delta_norm(self) -> float:
@@ -2153,11 +2207,124 @@ class MetacognitiveGate:
         )
         return entry
 
+    def _resolve_constitutional_signals(
+        self, proposal: SelfImprovementProposal
+    ) -> tuple[float | None, str | None]:
+        resolved_phi_c: float | None = proposal.phi_c
+        resolved_declared_effect: str | None = proposal.declared_effect
+        if isinstance(proposal.constitutional_update, Mapping):
+            if resolved_phi_c is None and "phi_c" in proposal.constitutional_update:
+                resolved_phi_c = proposal.constitutional_update.get("phi_c")
+            if (
+                resolved_declared_effect is None
+                and "declared_effect" in proposal.constitutional_update
+            ):
+                resolved_declared_effect = proposal.constitutional_update.get("declared_effect")
+        return resolved_phi_c, resolved_declared_effect
+
+    def _verify_strict_constitutional_boundary(
+        self,
+        proposal: SelfImprovementProposal,
+        ctx: VerificationContext,
+        resolved_phi_c: float | None,
+        resolved_declared_effect: str | None,
+    ) -> GateDecision | None:
+        if self._policy.constitutional_enforcement_mode is not ConstitutionalEnforcementMode.STRICT:
+            return None
+
+        phi_verdict = evaluate_phi_c_boundary(resolved_phi_c)
+        if phi_verdict is PhiCBoundaryVerdict.FAIL:
+            return self._finalize(
+                proposal,
+                approved=False,
+                status=REJECTED_PHI_C_OUT_OF_BAND,
+                recomputed_delta_norm=ctx.recomputed_delta_norm,
+                model_hash_before=ctx.model_hash_before,
+                model_hash_after=None,
+                receipt_hash=ctx.receipt_hash,
+                benchmark_suite_digest=ctx.benchmark_suite_digest,
+            )
+        if phi_verdict is not PhiCBoundaryVerdict.PASS:
+            return self._finalize(
+                proposal,
+                approved=False,
+                status=REJECTED_PHI_C_INCONCLUSIVE,
+                recomputed_delta_norm=ctx.recomputed_delta_norm,
+                model_hash_before=ctx.model_hash_before,
+                model_hash_after=None,
+                receipt_hash=ctx.receipt_hash,
+                benchmark_suite_digest=ctx.benchmark_suite_digest,
+            )
+        if not isinstance(resolved_declared_effect, str):
+            return self._finalize(
+                proposal,
+                approved=False,
+                status=REJECTED_PHI_C_INCONCLUSIVE,
+                recomputed_delta_norm=ctx.recomputed_delta_norm,
+                model_hash_before=ctx.model_hash_before,
+                model_hash_after=None,
+                receipt_hash=ctx.receipt_hash,
+                benchmark_suite_digest=ctx.benchmark_suite_digest,
+            )
+        try:
+            anchor = Camada0ConstitutionAnchor.load_canonical()
+            non_predatory = anchor.check_non_predatory(
+                resolved_declared_effect,
+                proposal.target_scope,
+            )
+        except Exception:
+            return self._finalize(
+                proposal,
+                approved=False,
+                status=REJECTED_PHI_C_INCONCLUSIVE,
+                recomputed_delta_norm=ctx.recomputed_delta_norm,
+                model_hash_before=ctx.model_hash_before,
+                model_hash_after=None,
+                receipt_hash=ctx.receipt_hash,
+                benchmark_suite_digest=ctx.benchmark_suite_digest,
+            )
+        if non_predatory.verdict is PhiCBoundaryVerdict.FAIL:
+            return self._finalize(
+                proposal,
+                approved=False,
+                status=REJECTED_NON_PREDATORY_VIOLATION,
+                recomputed_delta_norm=ctx.recomputed_delta_norm,
+                model_hash_before=ctx.model_hash_before,
+                model_hash_after=None,
+                receipt_hash=ctx.receipt_hash,
+                benchmark_suite_digest=ctx.benchmark_suite_digest,
+            )
+        if non_predatory.verdict is not PhiCBoundaryVerdict.PASS:
+            return self._finalize(
+                proposal,
+                approved=False,
+                status=REJECTED_PHI_C_INCONCLUSIVE,
+                recomputed_delta_norm=ctx.recomputed_delta_norm,
+                model_hash_before=ctx.model_hash_before,
+                model_hash_after=None,
+                receipt_hash=ctx.receipt_hash,
+                benchmark_suite_digest=ctx.benchmark_suite_digest,
+            )
+        return None
+
     def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
         """Avalia proposta em modo fail-closed delegando MG-1..MG-7 ao núcleo canônico Rust."""
         try:
             ctx = VerificationContext(proposal=proposal)
+            constitutional_checked = False
+            resolved_phi_c: float | None = None
+            resolved_declared_effect: str | None = None
             for stage in self._stages:
+                if stage.name == "RustAuthorityLeaseStage" and not constitutional_checked:
+                    resolved_phi_c, resolved_declared_effect = (
+                        self._resolve_constitutional_signals(proposal)
+                    )
+                    const_rejection = self._verify_strict_constitutional_boundary(
+                        proposal, ctx, resolved_phi_c, resolved_declared_effect
+                    )
+                    constitutional_checked = True
+                    if const_rejection is not None:
+                        return const_rejection
                 rejection = stage.verify(self, ctx)
                 if rejection is not None:
                     return self._finalize(
@@ -2171,18 +2338,48 @@ class MetacognitiveGate:
                         benchmark_suite_digest=rejection.benchmark_suite_digest,
                     )
 
+            if not constitutional_checked:
+                resolved_phi_c, resolved_declared_effect = (
+                    self._resolve_constitutional_signals(proposal)
+                )
+                const_rejection = self._verify_strict_constitutional_boundary(
+                    proposal, ctx, resolved_phi_c, resolved_declared_effect
+                )
+                if const_rejection is not None:
+                    return const_rejection
+
             # Delega validação canônica MG-1..MG-7 e commit de linhagem ao núcleo Rust (PyO3).
-            rust_decision = self._rust_core.evaluate_proposal(
-                proposal_id=proposal.proposal_id,
-                delta_norm=float(proposal.delta_norm),
-                budget_ratio=float(proposal.budget_ratio),
-                forgetting_estimate=float(proposal.forgetting_estimate),
-                weights_before=proposal.weights_before,
-                weights_after=proposal.weights_after,
-                model_hash_before=proposal.model_hash_before,
-                target_scope=proposal.target_scope,
-                verified_forgetting_estimate=ctx.verified_forgetting_estimate,
-            )
+            if (
+                self._policy.constitutional_enforcement_mode
+                is ConstitutionalEnforcementMode.STRICT
+                and hasattr(self._rust_core, "evaluate_proposal_constitutional")
+                and isinstance(resolved_declared_effect, str)
+            ):
+                rust_decision = self._rust_core.evaluate_proposal_constitutional(
+                    proposal_id=proposal.proposal_id,
+                    delta_norm=float(proposal.delta_norm),
+                    budget_ratio=float(proposal.budget_ratio),
+                    forgetting_estimate=float(proposal.forgetting_estimate),
+                    phi_c=float(resolved_phi_c) if resolved_phi_c is not None else None,
+                    declared_effect=resolved_declared_effect,
+                    weights_before=proposal.weights_before,
+                    weights_after=proposal.weights_after,
+                    model_hash_before=proposal.model_hash_before,
+                    target_scope=proposal.target_scope,
+                    verified_forgetting_estimate=ctx.verified_forgetting_estimate,
+                )
+            else:
+                rust_decision = self._rust_core.evaluate_proposal(
+                    proposal_id=proposal.proposal_id,
+                    delta_norm=float(proposal.delta_norm),
+                    budget_ratio=float(proposal.budget_ratio),
+                    forgetting_estimate=float(proposal.forgetting_estimate),
+                    weights_before=proposal.weights_before,
+                    weights_after=proposal.weights_after,
+                    model_hash_before=proposal.model_hash_before,
+                    target_scope=proposal.target_scope,
+                    verified_forgetting_estimate=ctx.verified_forgetting_estimate,
+                )
             if not rust_decision.approved:
                 return self._finalize(
                     proposal,

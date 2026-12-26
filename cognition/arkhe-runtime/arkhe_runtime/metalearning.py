@@ -295,6 +295,8 @@ class MetaController:
                 model_hash_before=compute_weights_hash(weights_before),
                 target_scope=target_scope,
                 evaluation_receipt=receipt,
+                phi_c=min(0.999900, max(0.0, 1.0 - min(1.0, safe_error) * 0.4)),
+                declared_effect="simulate",
             )
             decision = self.gate.evaluate_proposal(proposal)
             param_update = {
@@ -349,6 +351,8 @@ class MetaController:
                 model_hash_before=compute_weights_hash(weights_before),
                 target_scope=cap_scope,
                 evaluation_receipt=cap_receipt,
+                phi_c=min(0.999900, max(0.0, 1.0 - min(1.0, safe_error) * 0.4)),
+                declared_effect="simulate",
             )
             decision = self.gate.evaluate_proposal(proposal)
             allowed = decision.approved

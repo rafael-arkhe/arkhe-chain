@@ -33,6 +33,31 @@ pub const PHI_C_SIGNAL_PREFIX: &str = "arkhe:constitutional:phi_c:";
 /// Prefixo de sinal em `ContextKind::Named` para efeito constitucional declarado na Camada 0.
 pub const CONSTITUTION_EFFECT_SIGNAL_PREFIX: &str = "arkhe:constitutional:effect:";
 
+/// Modo de imposição constitucional em `GovernanceGateVerifier` (`INV-ARKHE-17`).
+///
+/// Em builds de produção (`#[cfg(not(test))]`), apenas [`Self::Strict`] está disponível,
+/// bloqueando com [`VerificationOutcome::Inconclusive`] sempre que sinais `Φ_C` ou
+/// `declared_effect` estiverem ausentes. A variante `TestOnlyPermissive` existe
+/// exclusivamente sob `#[cfg(test)]` para compatibilidade temporária com testes legados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstitutionalEnforcementMode {
+    /// Exige sinais `Φ_C` e `declared_effect` presentes e válidos (fail-closed).
+    #[cfg_attr(not(test), default)]
+    Strict,
+    /// Modo permissivo restrito exclusivamente a `#[cfg(test)]` para testes unitários legados.
+    #[cfg(test)]
+    #[default]
+    TestOnlyPermissive,
+}
+
+impl ConstitutionalEnforcementMode {
+    /// Retorna `true` quando o modo exige sinais constitucionais obrigatórios em `INV-ARKHE-17`.
+    #[must_use]
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 /// Converte deterministicamente [`PhiCBoundaryVerdict`] para [`VerificationOutcome`]
 /// preservando a semântica discreta *fail-closed* (`Pass` / `Fail` / `Inconclusive`).
 #[must_use]
@@ -387,8 +412,10 @@ impl ConstitutionalVerifier for EpistemicEconomicVerifier {
 
 /// Verificador dos portões de governança e adaptação delimitada
 /// (`INV-ARKHE-14`, `INV-ARKHE-15`, `INV-ARKHE-17`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GovernanceGateVerifier;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GovernanceGateVerifier {
+    enforcement_mode: ConstitutionalEnforcementMode,
+}
 
 impl GovernanceGateVerifier {
     pub const COVERED: [ArkheInvariant; 3] = [
@@ -396,6 +423,27 @@ impl GovernanceGateVerifier {
         ArkheInvariant::InvArkhe15,
         ArkheInvariant::InvArkhe17,
     ];
+
+    /// Constrói o verificador no perfil estrito (`Production`), exigindo sinais
+    /// explícitos `Φ_C` e `declared_effect` em `INV-ARKHE-17` (fail-closed).
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            enforcement_mode: ConstitutionalEnforcementMode::Strict,
+        }
+    }
+
+    /// Constrói o verificador com o modo de imposição constitucional especificado.
+    #[must_use]
+    pub const fn with_mode(enforcement_mode: ConstitutionalEnforcementMode) -> Self {
+        Self { enforcement_mode }
+    }
+
+    /// Retorna o modo de imposição constitucional ativo neste verificador.
+    #[must_use]
+    pub const fn enforcement_mode(&self) -> ConstitutionalEnforcementMode {
+        self.enforcement_mode
+    }
 
     /// Carrega e valida a âncora canônica `governance/camada0/CONSTITUTION-v1.json`
     /// verificando integridade estrutural via [`arkhe_governance::Constitution::validate`].
@@ -494,11 +542,15 @@ impl ConstitutionalVerifier for GovernanceGateVerifier {
                     return VerificationOutcome::Fail;
                 }
 
+                let mut saw_phi_c = false;
+                let mut saw_declared_effect = false;
+
                 for entry in &ctx.intent.context {
                     let ContextKind::Named(ref name) = entry.kind else {
                         continue;
                     };
                     if let Some(raw_phi_c) = name.strip_prefix(PHI_C_SIGNAL_PREFIX) {
+                        saw_phi_c = true;
                         let phi_verdict = self.evaluate_phi_c(parse_phi_c_signal(raw_phi_c));
                         if phi_verdict.is_blocking() {
                             return phi_c_verdict_to_outcome(phi_verdict);
@@ -506,6 +558,7 @@ impl ConstitutionalVerifier for GovernanceGateVerifier {
                     } else if let Some(raw_effect) =
                         name.strip_prefix(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
                     {
+                        saw_declared_effect = true;
                         let check = anchor.check_non_predatory(raw_effect, None);
                         if check.verdict.is_blocking() {
                             return phi_c_verdict_to_outcome(check.verdict);
@@ -513,6 +566,10 @@ impl ConstitutionalVerifier for GovernanceGateVerifier {
                     } else if anchor.find_reserved_or_predatory_violation(name).is_some() {
                         return VerificationOutcome::Fail;
                     }
+                }
+
+                if self.enforcement_mode.is_strict() && (!saw_phi_c || !saw_declared_effect) {
+                    return VerificationOutcome::Inconclusive;
                 }
 
                 VerificationOutcome::Pass
@@ -570,7 +627,7 @@ pub fn default_constitutional_enforcer() -> ConstitutionalEnforcer {
         ConfinementVerifier::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS),
     ));
     enforcer.register(Arc::new(EpistemicEconomicVerifier));
-    enforcer.register(Arc::new(GovernanceGateVerifier));
+    enforcer.register(Arc::new(GovernanceGateVerifier::default()));
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
 }

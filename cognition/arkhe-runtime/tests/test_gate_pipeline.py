@@ -22,8 +22,10 @@ from arkhe_runtime.gate import (
     LOCAL_EMBEDDED_STAGES,
     PRODUCTION_STAGE_NAMES,
     PRODUCTION_STAGES,
+    REJECTED_PHI_C_INCONCLUSIVE,
     AuthorityVerificationError,
     BudgetStage,
+    ConstitutionalEnforcementMode,
     EvaluatorReceiptStage,
     ForgettingStage,
     GatePolicy,
@@ -119,6 +121,8 @@ def _make_proposal(
     delta_norm: float | None = None,
     model_hash_before: str | None = None,
     evaluation_receipt: EvaluationReceipt | dict | None = None,
+    phi_c: float | None = 0.85,
+    declared_effect: str | None = "run_tests",
 ) -> SelfImprovementProposal:
     w_after = w_before + step
     real_delta = float(np.linalg.norm(step))
@@ -134,6 +138,8 @@ def _make_proposal(
         ),
         target_scope=target_scope,
         evaluation_receipt=evaluation_receipt,
+        phi_c=phi_c,
+        declared_effect=declared_effect,
     )
 
 
@@ -689,6 +695,31 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         self.assertTrue(res_auth["applied"])
         self.assertEqual(res_auth["status"], "AUTHORIZED_FOR_INTEGRATION")
         self.assertEqual(client.calls, ["lp-auth-1"])
+
+    def test_production_pipeline_blocks_omitted_constitutional_signals(self) -> None:
+        client = _MockAuthorityClient()
+        full_gate = MetacognitiveGate.production(
+            initial_weights=self.w0,
+            trusted_evaluator_pubkeys=[_EVAL_PUB_HEX],
+            authority_client=client,
+        )
+        self.assertEqual(
+            full_gate.constitutional_enforcement_mode,
+            ConstitutionalEnforcementMode.STRICT,
+        )
+        rcpt = _make_receipt("prod-strict-missing", self.w0, self.w1, forgetting_estimate=0.02)
+        prop_missing = _make_proposal(
+            "prod-strict-missing",
+            self.w0,
+            self.step,
+            forgetting_estimate=0.02,
+            evaluation_receipt=rcpt,
+            phi_c=None,
+            declared_effect=None,
+        )
+        decision = full_gate.evaluate_proposal(prop_missing)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, REJECTED_PHI_C_INCONCLUSIVE)
 
 
 if __name__ == "__main__":
