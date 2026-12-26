@@ -37,6 +37,7 @@ const V1_FINALITY_KIND: &str = "photonic.finality.v1_h5";
 
 const GNMI_MAX_CADENCE_MS: u64 = 100;
 const GNMI_MAX_AGE_NS: u64 = 100_000_000;
+const MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS: u64 = 5_000_000_000;
 const PHOT_I12_SECONDS_PER_DAY: u128 = 86_400;
 
 const DOMAIN_CANDIDATE_ACT: &[u8] = b"AKG:PHOTONIC:CANDIDATE_ACT:v1\0";
@@ -1201,6 +1202,15 @@ pub fn verify_bundle_json_text(raw_json: &str, trusted_pubkey_hex: &str) -> Valu
                         REJECTION_FRESHNESS_EXPIRED,
                         "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
                     );
+                } else if (now - freshness_ns) > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS {
+                    push_rejection(
+                        &mut rejection_codes,
+                        &mut errors,
+                        REJECTION_FRESHNESS_EXPIRED,
+                        &format!(
+                            "descriptor.freshness_ns excede o teto máximo de idade ({MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS} ns)"
+                        ),
+                    );
                 } else {
                     checks_passed.push("descriptor_freshness_valid".to_string());
                 }
@@ -2027,7 +2037,7 @@ mod tests {
             .iter()
             .any(|c| c == REJECTION_UNTRUSTED_SIGNER_PUBKEY));
 
-        let mut expired = bundle;
+        let mut expired = bundle.clone();
         let now_ns = expired["gnmi_evidence"]["observed_at_now_ns"]
             .as_u64()
             .unwrap();
@@ -2035,6 +2045,17 @@ mod tests {
         let verdict_expired = verify_bundle_json_text(&expired.to_string(), &pubkey);
         assert_eq!(verdict_expired["status"], "FAIL_CLOSED");
         assert!(verdict_expired["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_FRESHNESS_EXPIRED));
+
+        let mut aged = bundle;
+        aged["descriptor"]["freshness_ns"] =
+            Value::from(now_ns - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1);
+        let verdict_aged = verify_bundle_json_text(&aged.to_string(), &pubkey);
+        assert_eq!(verdict_aged["status"], "FAIL_CLOSED");
+        assert!(verdict_aged["rejection_codes"]
             .as_array()
             .unwrap()
             .iter()
