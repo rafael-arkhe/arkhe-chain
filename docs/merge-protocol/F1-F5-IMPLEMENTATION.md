@@ -4,20 +4,18 @@
 
 Status: `DRAFT` / `NOT_FROZEN` / `NOT_IMPLEMENTED_AS_PRODUCTION_CONTROL`.
 
-Este pacote fornece quatro contratos em JSON Schema Draft 2020-12 e um avaliador de
-preflight somente leitura. Ele lê quatro documentos JSON, valida seus schemas e a
-consistência cruzada entre documentos, e escreve um único resultado JSON na saída
-padrão (`stdout`).
+Este pacote fornece quatro contratos JSON Schema Draft 2020-12 e um avaliador de
+pré-voo somente leitura. Ele lê quatro documentos JSON, valida seus esquemas e a
+consistência entre documentos, e grava um único resultado JSON na saída padrão (`stdout`).
 
-Ele **não** chama APIs do GitHub, não altera refs, não cria nem fecha PRs, não faz
-merge, não remove, não arquiva, não realiza deploy, não executa subprocessos e não
-grava arquivos de evidência. Ele não é um serviço de autorização. Mesmo
-`ELIGIBLE_FOR_HUMAN_MERGE_DECISION` é apenas um resultado de preflight e nunca
-executa uma ação.
+Ele **não** chama APIs do GitHub, altera refs, cria ou fecha PRs, realiza merge,
+exclui, arquiva, implanta, executa subprocessos nem grava arquivos de evidência.
+Não é um serviço de autorização. Mesmo `ELIGIBLE_FOR_HUMAN_MERGE_DECISION` é apenas
+um resultado de pré-voo e nunca executa uma ação.
 
 O portão verifica a presença de um registro de proveniência verificado externamente;
 ele não reverifica assinaturas Cosign/Sigstore nem atestações SLSA. Sua saída
-reporta explicitamente `external_attestation_reverified: false`.
+informa explicitamente `external_attestation_reverified: false`.
 
 ## Entradas
 
@@ -39,8 +37,8 @@ python ops/merge_gate/action_gate.py \
 ```
 
 O código de saída `2` significa `BLOCKED`; o código de saída `0` significa que os
-documentos atingiram um estado de preflight não bloqueado para a próxima decisão
-humana. Nenhum dos códigos de saída representa uma operação de merge.
+documentos atingiram um estado de pré-voo não bloqueado para a próxima decisão
+humana. Nenhum dos códigos de saída constitui uma operação de merge.
 
 ## Testes
 
@@ -48,7 +46,7 @@ humana. Nenhum dos códigos de saída representa uma operação de merge.
 python -m unittest scripts.tests.test_aaca_merge_action_gate -v
 ```
 
-Os testes incluem validação de schema e casos negativos para campos ausentes ou
-desconhecidos, SHAs divergentes, autorização expirada, revogada ou com escopo
-incorreto, evidência ausente ou com falha, impacto em invariante desconhecido,
-conflitos de revisores e aprovação de revisão vinculada ao SHA.
+Os testes incluem validação de esquema e casos negativos para campos ausentes ou
+desconhecidos, SHAs divergentes, autorização expirada, revogada ou fora de escopo,
+evidências ausentes ou com falha, impacto desconhecido em invariantes, conflitos
+de revisores e aprovação de revisão vinculada ao SHA.
