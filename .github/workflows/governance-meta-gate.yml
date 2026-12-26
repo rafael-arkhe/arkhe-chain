@@ -60,9 +60,12 @@ jobs:
             scripts/tests/test_check_l2_manifest_audit.py \
             scripts/tests/test_check_repo_hygiene.py \
             scripts/tests/test_postgres_readiness.py \
+            scripts/tests/test_static_audit.py \
             scripts/tests/test_evidence_harnesses.py \
             scripts/tests/test_orin_trt_vision_worker.py \
             ops/multicloud/tests/test_admission_policy.py -v
+      - name: Run static structure and hardened HTTP egress audit
+        run: python3 scripts/static_audit.py
       - name: Audit L2 model manifests (expressivity_class & permutation composition)
         run: python3 scripts/check_l2_manifest_audit.py
       - name: Verify release gate manifest and docs/STATUS.md drift

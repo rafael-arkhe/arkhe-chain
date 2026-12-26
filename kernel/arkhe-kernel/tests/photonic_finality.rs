@@ -3526,3 +3526,39 @@ async fn test_collector_config_rejects_fail_open_or_cadence_above_100ms() {
 
     collector.shutdown().await;
 }
+
+mod production_excludes_authorize_photonic_act {
+    use super::{build_gate, fixture_act, fixture_envelope, AssertivePhotonicFinalitySink};
+    use arkhe_core::photonic::{OpticalCandidateAct, OpticalTelemetry, PhotonicPolicyEnvelope};
+    use arkhe_kernel::ContainmentGate;
+    use std::sync::Arc;
+
+    trait ProbeNoAuthorizePhotonicAct {
+        fn authorize_photonic_act(
+            &self,
+            _act: &OpticalCandidateAct,
+            _envelope: &PhotonicPolicyEnvelope,
+            _telemetry: Option<&OpticalTelemetry>,
+        ) -> &'static str {
+            "absent_in_all_builds"
+        }
+    }
+
+    impl<P: arkhe_governance::PolicyResolver> ProbeNoAuthorizePhotonicAct for ContainmentGate<P> {}
+
+    #[test]
+    fn authorize_photonic_act_is_not_exposed_in_any_build() {
+        // `ContainmentGate::authorize_photonic_act` foi removido integralmente;
+        // caso volte a existir como método inerente, sombrearia o trait acima.
+        let envelope = fixture_envelope();
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let gate = build_gate(sink);
+        let act = fixture_act();
+        let marker: &'static str = gate.authorize_photonic_act(&act, &envelope, None);
+        assert_eq!(marker, "absent_in_all_builds");
+    }
+}

@@ -862,7 +862,11 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
     normalized = normalize_adversarial_unicode(value)
     if not normalized:
         return ()
-    return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
+    markers = tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
+    if markers:
+        return markers
+    signal = _detect_caution_signal(normalized)
+    return (signal,) if signal is not None else ()
 
 
 def _is_strict_ascii_identifier(value: str) -> bool:
@@ -1041,6 +1045,8 @@ def evaluate_caution_without_stop(
     current_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
     receipt_hash: str = ZERO_BYTES32_HEX,
     telemetry: Mapping[str, Any] | None = None,
+    plan_id: str | None = None,
+    step_index: int = 0,
 ) -> tuple[CautionWithoutStopEvent | None, int]:
     """Avalia `caution-without-stop` com orçamento cumulativo por severidade de ação.
 
@@ -1095,8 +1101,8 @@ def evaluate_caution_without_stop(
         }
     )
     event = CautionWithoutStopEvent(
-        plan_id=scope_id,
-        step_index=0,
+        plan_id=plan_id or scope_id,
+        step_index=int(step_index),
         caution_signal=matched[0],
         candidate_action=action,
         severity="BLOCKING" if blocked else "WARN",

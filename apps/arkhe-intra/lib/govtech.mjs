@@ -10,6 +10,7 @@ import {
   createRetentionPolicy,
   deriveSubjectPseudonym,
   generateSubjectKeyMaterial,
+  hasExplicitPii,
   normalizeNowMs,
   redactPiiText,
   redactPiiValue,
@@ -109,30 +110,8 @@ function validate(user,c,cfg=config()) {
   fail(commitment(c)===c.digest,409,'Proposta divergente do compromisso.');
   return {domain:'arkhe-govtech/budget-check/v1',algorithm:'sha256',policyDigest:hash(JSON.stringify(p)),policyRevision:cfg.revision,proposalDigest:c.digest,total,limit:p.limit,humanRequired:true,prefixTotals:c.items.reduce((a,i)=>[...a,a.at(-1)+i.amount],[0]),scope:'Aritmética local; não comprova autenticidade ou legalidade dos insumos.'};
 }
-const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const FORMATTED_CPF_PATTERN = /(?<!\d)\d{3}\.\d{3}\.\d{3}-\d{2}(?!\d)/;
-const LABELED_CPF_PATTERN = /\bcpf\b[^0-9]{0,12}\d{11}(?!\d)/i;
-const RAW_ELEVEN_DIGITS_PATTERN = /(?<!\d)(\d{11})(?!\d)/g;
-function isValidCpfDigits(digits) {
-  if (!/^\d{11}$/.test(digits) || /^(\d)\1{10}$/.test(digits)) return false;
-  let sum = 0;
-  for (let i = 0; i < 9; i++) sum += Number(digits[i]) * (10 - i);
-  let check = (sum * 10) % 11;
-  if (check === 10) check = 0;
-  if (check !== Number(digits[9])) return false;
-  sum = 0;
-  for (let i = 0; i < 10; i++) sum += Number(digits[i]) * (11 - i);
-  check = (sum * 10) % 11;
-  if (check === 10) check = 0;
-  return check === Number(digits[10]);
-}
 function containsExplicitPii(value) {
-  if (typeof value !== 'string' || value.length === 0) return false;
-  if (EMAIL_PATTERN.test(value) || FORMATTED_CPF_PATTERN.test(value) || LABELED_CPF_PATTERN.test(value)) return true;
-  for (const match of value.matchAll(RAW_ELEVEN_DIGITS_PATTERN)) {
-    if (isValidCpfDigits(match[1])) return true;
-  }
-  return false;
+  return hasExplicitPii(value, { categories: ['cpf', 'email'] });
 }
 function rejectExplicitPii(value, name) {
   fail(!containsExplicitPii(value), GOVTECH_PII_GUARD_STATUS, `Campo ${name} não pode conter CPF ou e-mail explícito.`);
@@ -147,6 +126,10 @@ function text(value,min,max,name,{allowPii=false}={}) { fail(typeof value==='str
 export function govEventIntegrity(connection = db()) {
   init(connection);
   return checkGovEventsIntegrity(connection);
+}
+export function govRead(user, id) {
+  init();
+  return read(user, id);
 }
 export function govState(user, { caseLimit = GOV_STATE_CASE_LIMIT, journalLimit = GOV_STATE_JOURNAL_LIMIT, beforeRowid = null } = {}) {
   const parsedCaseLimit = parsePositiveIntOption(caseLimit, 'caseLimit', GOV_STATE_CASE_LIMIT);

@@ -1,4 +1,4 @@
-﻿"""Validacao do registro consolidado F4.5-v1.0.1 (10/10 decisoes adjudicadas, zero assinatura fabricada, C2 bloqueado)."""
+"""Validacao do registro consolidado F4.5-v1.0.1 (10/10 decisoes adjudicadas, zero assinatura fabricada, C2 bloqueado)."""
 from __future__ import annotations
 
 import hashlib
