@@ -647,6 +647,7 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
   }
   if (!Array.isArray(list)) {
     return {
+      verificationMode: 'full',
       valid: false,
       status: 422,
       code: 'invalid_receipt_chain',
@@ -660,6 +661,7 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
   }
   if (list.length === 0) {
     return {
+      verificationMode: 'full',
       valid: true,
       status: 200,
       code: 'empty_chain',
@@ -682,6 +684,7 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
     const check = validateCapabilityEvaluationReceipt(item, manifest);
     if (!check.valid) {
       return {
+        verificationMode: 'full',
         valid: false,
         status: check.status,
         code: check.code,
@@ -695,6 +698,7 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
     }
     if (item.chainSeq !== i + 1) {
       return {
+        verificationMode: 'full',
         valid: false,
         status: 409,
         code: 'chain_sequence_mismatch',
@@ -709,6 +713,7 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
     if (item.prevReceiptDigest !== expectedPrev) {
       const code = i === 0 ? 'chain_genesis_mismatch' : 'chain_link_mismatch';
       return {
+        verificationMode: 'full',
         valid: false,
         status: 409,
         code,
@@ -728,6 +733,7 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
   }
 
   return {
+    verificationMode: 'full',
     valid: true,
     status: 200,
     code: 'ok',
@@ -1407,6 +1413,23 @@ function getChainHead() {
   return { chainSeq: Number(row.chain_seq) || 0, receiptDigest: row.receipt_digest, chainHash: row.chain_hash };
 }
 
+export function getRoleplayChainSummary(connection = db()) {
+  roleplayTables(connection);
+  const stats = connection
+    .prepare('SELECT COUNT(*) AS total, COALESCE(MAX(chain_seq), 0) AS maxChainSeq FROM roleplay_n1_receipts')
+    .get();
+  const head = connection
+    .prepare('SELECT chain_seq, receipt_digest, chain_hash FROM roleplay_n1_receipts ORDER BY chain_seq DESC, rowid DESC LIMIT 1')
+    .get();
+  return {
+    verificationMode: 'summary',
+    length: Number(stats?.total || 0),
+    maxChainSeq: Number(stats?.maxChainSeq || 0),
+    headReceiptDigest: head?.receipt_digest || null,
+    headChainHash: head?.chain_hash || null,
+  };
+}
+
 export function getRoleplayMetrics() {
   roleplayTables();
   const agg = db().prepare(`
@@ -1457,7 +1480,7 @@ export function roleplayOverview(user) {
     .all()
     .map(row => JSON.parse(row.value));
   const metrics = getRoleplayMetrics();
-  const chain = verifyReceiptChain();
+  const chainSummary = getRoleplayChainSummary();
   return {
     protocol: ROLEPLAY_N1_PROTOCOL,
     evaluator: {
@@ -1469,7 +1492,7 @@ export function roleplayOverview(user) {
     manifests,
     receipts,
     metrics,
-    chain,
+    chainSummary,
   };
 }
 
