@@ -158,11 +158,13 @@ impl BlossomHttpFetcher {
 pub const MAX_CHUNK_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChunkRequest {
     pub cid: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChunkResponse {
     pub data: Option<Vec<u8>>,
 }
@@ -747,5 +749,109 @@ mod tests {
         assert!(matches!(missing_err, FetchError::NotFound(_)));
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cbor_chunk_protocol_rejects_unknown_fields() {
+        use futures::io::Cursor;
+        use libp2p_request_response::Codec as _;
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        struct WireChunkRequestWithExtra {
+            cid: String,
+            shadow_field: String,
+        }
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        struct WireChunkResponseWithExtra {
+            data: Option<Vec<u8>>,
+            shadow_field: String,
+        }
+
+        let protocol = StreamProtocol::new(CHUNK_FETCH_PROTOCOL);
+        let mut strict_codec = bounded_chunk_codec();
+
+        // 1. Round-trip válido de ChunkRequest e ChunkResponse via codec CBOR
+        let mut valid_req_buf = Vec::new();
+        strict_codec
+            .write_request(
+                &protocol,
+                &mut Cursor::new(&mut valid_req_buf),
+                ChunkRequest {
+                    cid: "bafk-valid-cid".into(),
+                },
+            )
+            .await
+            .expect("serialização CBOR de ChunkRequest válido");
+        let decoded_req = strict_codec
+            .read_request(&protocol, &mut Cursor::new(valid_req_buf))
+            .await
+            .expect("desserialização CBOR de ChunkRequest válido");
+        assert_eq!(decoded_req.cid, "bafk-valid-cid");
+
+        let mut valid_resp_buf = Vec::new();
+        strict_codec
+            .write_response(
+                &protocol,
+                &mut Cursor::new(&mut valid_resp_buf),
+                ChunkResponse {
+                    data: Some(b"chunk-bytes".to_vec()),
+                },
+            )
+            .await
+            .expect("serialização CBOR de ChunkResponse válido");
+        let decoded_resp = strict_codec
+            .read_response(&protocol, &mut Cursor::new(valid_resp_buf))
+            .await
+            .expect("desserialização CBOR de ChunkResponse válido");
+        assert_eq!(decoded_resp.data, Some(b"chunk-bytes".to_vec()));
+
+        // 2. ChunkRequest CBOR com campo desconhecido deve ser rejeitado
+        let mut extra_codec = request_response::cbor::codec::Codec::<
+            WireChunkRequestWithExtra,
+            WireChunkResponseWithExtra,
+        >::default();
+        let mut bad_req_buf = Vec::new();
+        extra_codec
+            .write_request(
+                &protocol,
+                &mut Cursor::new(&mut bad_req_buf),
+                WireChunkRequestWithExtra {
+                    cid: "bafk-shadow".into(),
+                    shadow_field: "unexpected".into(),
+                },
+            )
+            .await
+            .expect("serialização CBOR de ChunkRequest com campo extra");
+        let req_err = strict_codec
+            .read_request(&protocol, &mut Cursor::new(bad_req_buf))
+            .await
+            .expect_err("ChunkRequest deve rejeitar campos desconhecidos em CBOR");
+        assert!(
+            req_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em ChunkRequest: {req_err}"
+        );
+
+        // 3. ChunkResponse CBOR com campo desconhecido deve ser rejeitado
+        let mut bad_resp_buf = Vec::new();
+        extra_codec
+            .write_response(
+                &protocol,
+                &mut Cursor::new(&mut bad_resp_buf),
+                WireChunkResponseWithExtra {
+                    data: Some(b"chunk-bytes".to_vec()),
+                    shadow_field: "unexpected".into(),
+                },
+            )
+            .await
+            .expect("serialização CBOR de ChunkResponse com campo extra");
+        let resp_err = strict_codec
+            .read_response(&protocol, &mut Cursor::new(bad_resp_buf))
+            .await
+            .expect_err("ChunkResponse deve rejeitar campos desconhecidos em CBOR");
+        assert!(
+            resp_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em ChunkResponse: {resp_err}"
+        );
     }
 }

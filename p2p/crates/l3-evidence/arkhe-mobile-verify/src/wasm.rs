@@ -8,6 +8,7 @@ use wasm_bindgen::prelude::*;
 
 /// Relatório JSON retornado pela verificação criptográfica offline de recibo AFiR em WASM.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirVerificationReport {
     pub valid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,5 +286,126 @@ mod tests {
         )
         .unwrap();
         assert!(!forged_report.valid);
+    }
+
+    fn append_json_object_field(json: &str, field_fragment: &str) -> String {
+        let trimmed = json.trim_end();
+        assert!(
+            trimmed.ends_with('}'),
+            "esperado objeto JSON terminado em '}}'"
+        );
+        let mut out = trimmed[..trimmed.len() - 1].to_string();
+        out.push(',');
+        out.push_str(field_fragment);
+        out.push('}');
+        out
+    }
+
+    #[test]
+    fn verify_bundle_json_rejects_duplicate_keys_and_unknown_trust_root_fields() {
+        let inference_root = arkhe_core::hash_blake3(b"wasm_root");
+        let (valid_bundle, trust_root, _) = make_wasm_bundle(vec![inference_root], true);
+        let valid_bundle_json = serde_json::to_string(&valid_bundle).unwrap();
+        let valid_trust_json = serde_json::to_string(&trust_root).unwrap();
+
+        // 1. Campo desconhecido em OfflineTrustRoot deve ser rejeitado (schema fechado)
+        let unknown_trust_json =
+            append_json_object_field(&valid_trust_json, r#""unexpected_trust_field":true"#);
+        let err = verify_bundle_json(&valid_bundle_json, &unknown_trust_json)
+            .expect_err("OfflineTrustRoot deve rejeitar campos desconhecidos");
+        assert!(
+            err.contains("unknown field"),
+            "erro esperado de campo desconhecido em OfflineTrustRoot: {err}"
+        );
+
+        // 2. Campo desconhecido em OfflineVerificationBundle deve ser rejeitado (schema fechado)
+        let unknown_bundle_json =
+            append_json_object_field(&valid_bundle_json, r#""unexpected_bundle_field":1"#);
+        let err = verify_bundle_json(&unknown_bundle_json, &valid_trust_json)
+            .expect_err("OfflineVerificationBundle deve rejeitar campos desconhecidos");
+        assert!(
+            err.contains("unknown field"),
+            "erro esperado de campo desconhecido em OfflineVerificationBundle: {err}"
+        );
+
+        // 3. Chave JSON duplicada em OfflineVerificationBundle deve ser rejeitada pelo parser estrito
+        let dup_bundle_json = append_json_object_field(
+            &valid_bundle_json,
+            &format!(r#""first_wer_nonce":{}"#, valid_bundle.first_wer_nonce),
+        );
+        let err = verify_bundle_json(&dup_bundle_json, &valid_trust_json)
+            .expect_err("verify_bundle_json deve rejeitar chaves duplicadas no bundle");
+        assert!(
+            err.contains("chave JSON duplicada rejeitada em modo estrito: first_wer_nonce"),
+            "erro esperado de chave duplicada em modo estrito no bundle: {err}"
+        );
+
+        // 4. Chave JSON duplicada em OfflineTrustRoot deve ser rejeitada pelo parser estrito
+        let dup_trust_json =
+            append_json_object_field(&valid_trust_json, r#""require_afir_provenance":true"#);
+        let err = verify_bundle_json(&valid_bundle_json, &dup_trust_json)
+            .expect_err("verify_bundle_json deve rejeitar chaves duplicadas na raiz de confiança");
+        assert!(
+            err.contains("chave JSON duplicada rejeitada em modo estrito: require_afir_provenance"),
+            "erro esperado de chave duplicada em modo estrito na raiz de confiança: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_afir_receipt_json_rejects_duplicate_keys() {
+        let keypair = MlDsa65KeyPair::generate();
+        let trusted_keys = vec![keypair.public.clone()];
+        let signer = AfirSigner::new(keypair);
+
+        let receipt = signer
+            .issue_receipt(
+                "sess-wasm-afir-dup",
+                1,
+                1770000000,
+                [0x7F; 16],
+                "bafk2-blake3-llama",
+                arkhe_core::hash_blake3(b"in"),
+                arkhe_core::hash_blake3(b"out"),
+                arkhe_core::hash_blake3(b"root"),
+            )
+            .unwrap();
+
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        let trusted_keys_json = serde_json::to_string(&trusted_keys).unwrap();
+
+        // 1. Chave JSON duplicada em AfirReceipt deve ser rejeitada pelo parser estrito
+        let dup_receipt_json =
+            append_json_object_field(&receipt_json, r#""session_id":"sess-wasm-afir-dup""#);
+        let err = verify_afir_receipt_json(&dup_receipt_json, &trusted_keys_json)
+            .expect_err("verify_afir_receipt_json deve rejeitar chaves duplicadas no recibo");
+        assert!(
+            err.contains("chave JSON duplicada rejeitada em modo estrito: session_id"),
+            "erro esperado de chave duplicada em modo estrito no recibo: {err}"
+        );
+
+        // 2. Chave JSON duplicada em trusted_keys_json deve ser rejeitada pelo parser estrito
+        let single_key_json = serde_json::to_string(&trusted_keys[0]).unwrap();
+        let key_bytes_json = serde_json::to_string(&trusted_keys[0].key_bytes).unwrap();
+        let dup_key_obj = append_json_object_field(
+            &single_key_json,
+            &format!(r#""key_bytes":{key_bytes_json}"#),
+        );
+        let dup_trusted_keys_json = format!("[{dup_key_obj}]");
+        let err = verify_afir_receipt_json(&receipt_json, &dup_trusted_keys_json).expect_err(
+            "verify_afir_receipt_json deve rejeitar chaves duplicadas nas chaves confiáveis",
+        );
+        assert!(
+            err.contains("chave JSON duplicada rejeitada em modo estrito: key_bytes"),
+            "erro esperado de chave duplicada em modo estrito nas chaves confiáveis: {err}"
+        );
+
+        // 3. Campo desconhecido em AfirVerificationReport deve ser rejeitado (schema fechado)
+        let unknown_report_json = r#"{"valid":true,"unexpected_report_field":1}"#;
+        let err = serde_json::from_str::<AfirVerificationReport>(unknown_report_json)
+            .expect_err("AfirVerificationReport deve rejeitar campos desconhecidos");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em AfirVerificationReport: {err}"
+        );
     }
 }
