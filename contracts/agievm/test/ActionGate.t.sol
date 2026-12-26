@@ -1158,16 +1158,16 @@ contract ActionGateTest is Test {
         uint64 completionTokens
     ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
         return _buildBitLlmReceiptWithAttestation(
-            bitLlmValidator,
-            proposalHash,
-            modelId,
-            weightsClaim,
-            responseBytes,
-            promptTokens,
-            completionTokens,
-            keccak256("bitllm-tee-quote-v1"),
-            keccak256("bitllm-microkernel-policy-allow-v1")
-        );
+                bitLlmValidator,
+                proposalHash,
+                modelId,
+                weightsClaim,
+                responseBytes,
+                promptTokens,
+                completionTokens,
+                keccak256("bitllm-tee-quote-v1"),
+                keccak256("bitllm-microkernel-policy-allow-v1")
+            );
     }
 
     function _buildBitLlmReceiptWithAttestation(
@@ -2510,6 +2510,10 @@ contract ActionGateTest is Test {
             uint256(gate.classifyAgencyThreshold(ActionGate.ActionType.TOOL_CALL)),
             uint256(ActionGate.AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE)
         );
+        assertEq(
+            uint256(gate.classifyAgencyThreshold(ActionGate.ActionType.STATE_TRANSITION)),
+            uint256(ActionGate.AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE)
+        );
 
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
@@ -2809,8 +2813,7 @@ contract ActionGateTest is Test {
         gate.setPolicyRegistry(policyReg);
         gate.setBitLlmReceiptValidator(bitLlmValidator);
 
-        (ActionGate.ActionRequestV2 memory req,) =
-            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         req.actionType = ActionGate.ActionType.TOOL_CALL;
         req.capabilityFlags = gate.CAP_SKILL_PIN();
         req.skillId = skillId;
@@ -3008,6 +3011,177 @@ contract ActionGateTest is Test {
             }
         }
         assertTrue(foundStateTransitionEvent, "ActionReceiptV2Anchored com ActionType.STATE_TRANSITION ausente");
+    }
+
+    /// @notice Regressão OW-G2/OW-G3: `ActionType.STATE_TRANSITION` em modelo open-weight
+    ///         (`bindModelWeightsHash`) exige `CAP_PROOF_ENVELOPE`/`CAP_DUAL_FACTOR_BN254_TEE` com TEE
+    ///         ou recibo BitLLM/TEE ancorado no `WormGraphReceiptAnchor` (sem bypass por `actionType`).
+    function testOpenWeightStateTransitionEnforcesAgencyThresholdAndAttestedAnchoring() public {
+        vm.warp(1_800_000_000);
+
+        bytes32 openWeightModelId = keccak256("open-weight-state-transition-model-v1");
+        bytes32 canonicalWeights = sha256("open-weight-state-transition-canonical-weights-v1");
+        bytes32 skillId = keccak256("skill.openweight.state.v1");
+        bytes32 skillHash = sha256("skill-manifest-openweight-state-v1");
+        bytes32 stateScope = keccak256("scope:openweight:state:v1");
+
+        registry.setModel(openWeightModelId, address(mockModel));
+        registry.bindModelWeightsHash(openWeightModelId, canonicalWeights);
+
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(policyReg);
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // 1. STATE_TRANSITION sem prova V2 e sem recibo BitLLM falha fechado com REASON_AGENCY_THRESHOLD_DENIED.
+        (ActionGate.ActionRequestV2 memory noProofReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, openWeightModelId, 1, PROMPT);
+        noProofReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        noProofReq.actionScope = stateScope;
+        noProofReq.capabilityFlags = gate.CAP_SKILL_PIN();
+        noProofReq.skillId = skillId;
+        noProofReq.skillHash = skillHash;
+        {
+            bytes32 h = gate.computeRequestV2MessageHash(noProofReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, h);
+            noProofReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        // Apenas o controle positivo via CAP_PROOF_ENVELOPE invoca IChatModel.chat() (o caminho BitLLM usa o recibo).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+
+        ActionGate.GateResult memory resNoProof = gate.executeRequestV2(noProofReq);
+        assertFalse(resNoProof.approved);
+        assertEq(resNoProof.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resNoProof.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Controle positivo 1: STATE_TRANSITION com CAP_PROOF_ENVELOPE + prova + atestação TEE válida aprova.
+        AlwaysValidProofVerifier proofVerifier = new AlwaysValidProofVerifier();
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        gate.setProofSchemeRouter(router);
+
+        uint256 attestorPk = 0x7EE9;
+        address attestor = vm.addr(attestorPk);
+        bytes32 mrEnclave = keccak256("state-transition-mrenclave");
+        bytes32 mrSigner = keccak256("state-transition-mrsigner");
+        bytes32 tcbUpToDate = keccak256("UpToDate");
+        bytes memory sampleQuote = hex"0300020000000000aabbccdd";
+
+        WavsSgxTeeVerifier tee = new WavsSgxTeeVerifier(address(this), 3600);
+        MockDcapQuoteVerifier mockDcap = new MockDcapQuoteVerifier(true, tcbUpToDate);
+        tee.setDcapQuoteVerifier(address(mockDcap), true);
+        tee.setPinnedMeasurement(mrEnclave, mrSigner, true);
+        tee.setPinnedMeasurement(mrEnclave, true);
+        tee.setAuthorizedAttestor(attestor, true);
+        gate.setTeeAttestationVerifier(tee);
+
+        bytes32 workloadId = keccak256("state-transition-workload-001");
+        bytes memory proofEnvelope = abi.encode(bytes32(uint256(11)));
+        (ActionGate.ActionRequestV2 memory attestedReq,) =
+            _buildSignedBasicRequestV2(keccak256("prop-st-attested"), openWeightModelId, 1, PROMPT);
+        attestedReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        attestedReq.actionScope = stateScope;
+        attestedReq.capabilityFlags = gate.CAP_SKILL_PIN() | gate.CAP_PROOF_ENVELOPE();
+        attestedReq.skillId = skillId;
+        attestedReq.skillHash = skillHash;
+        attestedReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        attestedReq.workloadId = workloadId;
+        attestedReq.proofEnvelope = proofEnvelope;
+        bytes32 attestedHash = gate.computeRequestV2MessageHash(attestedReq);
+        bytes32[] memory attestedInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, attestedHash, openWeightModelId, workloadId
+        );
+        attestedReq.proofPublicInputs = attestedInputs;
+        bytes32 proofDigest = keccak256(abi.encode(proofEnvelope, attestedInputs));
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, attestedHash);
+            attestedReq.signature = abi.encodePacked(r, s, v);
+        }
+        attestedReq.teeAttestation = _makeV2CoAttestation(
+            tee,
+            attestorPk,
+            mrEnclave,
+            mrSigner,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            attestedHash,
+            proofDigest,
+            workloadId,
+            uint64(block.timestamp),
+            tcbUpToDate,
+            sampleQuote
+        );
+
+        ActionGate.GateResult memory resAttested = gate.executeRequestV2(attestedReq);
+        assertTrue(resAttested.approved);
+        assertEq(resAttested.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // 3. OW-G3 (AttestedEvidentiaryAnchoring) em STATE_TRANSITION:
+        //    sem WormGraphReceiptAnchor reverte; sem recibo BitLLM reverte; com recibo BitLLM/TEE válido aprova e ancora.
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        gate.setBitLlmReceiptValidator(bitLlmValidator);
+
+        bytes32 bitLlmProposal = keccak256("prop-st-bitllm");
+        (ActionGate.ActionRequestV2 memory bitLlmReq,) =
+            _buildSignedBasicRequestV2(bitLlmProposal, openWeightModelId, 2, PROMPT);
+        bitLlmReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        bitLlmReq.actionScope = stateScope;
+        bitLlmReq.capabilityFlags = gate.CAP_SKILL_PIN();
+        bitLlmReq.skillId = skillId;
+        bitLlmReq.skillHash = skillHash;
+        {
+            bytes32 h = gate.computeRequestV2MessageHash(bitLlmReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, h);
+            bitLlmReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory validReceipt = _buildBitLlmReceipt(
+            bitLlmValidator, bitLlmProposal, openWeightModelId, canonicalWeights, bytes("st-bitllm-ok"), 80, 20
+        );
+
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2WithBitLlmReceipt(bitLlmReq, validReceipt);
+
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2(bitLlmReq);
+        assertEq(anchor.sequence(), 0);
+
+        ActionGate.GateResult memory resBitLlm = gate.executeRequestV2WithBitLlmReceipt(bitLlmReq, validReceipt);
+        assertTrue(resBitLlm.approved);
+        assertEq(resBitLlm.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 2);
+        assertEq(anchor.sequence(), 1);
+
+        (
+            bytes32 anchoredReceiptHash,
+            bytes32 anchoredWeights,
+            bytes32 anchoredTeeQuote,
+            bytes32 anchoredPolicy,
+            uint64 anchoredSeq,
+            bytes32 anchoredMmrRoot
+        ) = gate.receiptEvidentiaryAnchoring(resBitLlm.receiptHash);
+        assertEq(anchoredReceiptHash, resBitLlm.receiptHash);
+        assertEq(anchoredWeights, canonicalWeights);
+        assertEq(anchoredTeeQuote, validReceipt.teeQuoteHash);
+        assertEq(anchoredPolicy, validReceipt.microkernelPolicyHash);
+        assertEq(anchoredSeq, 1);
+        assertTrue(anchoredMmrRoot != bytes32(0));
     }
 
     /// @notice Teste consumidor fail-closed: `ActionType.STATE_TRANSITION` em modelo open-weight
