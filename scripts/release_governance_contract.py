@@ -305,11 +305,9 @@ EVIDENCE_AACA_UNEXPECTED_PROPERTIES = "EVIDENCE_AACA_UNEXPECTED_PROPERTIES"
 EVIDENCE_CANONICAL_PAYLOAD_INVALID = "EVIDENCE_CANONICAL_PAYLOAD_INVALID"
 
 SCHEMA_POL_G2 = "arkhe-evidence-political-economy-regime-observation/v1"
-POL_G2_POLICY_GATE = GATE_ID_POL_G2
 POL_G2_EVIDENCE_SCHEMA_REL = (
     "schemas/release-evidence/political-economy-regime-observation.v1.schema.json"
 )
-POL_G2_ALLOWED_TAU_CLASSIFICATIONS: frozenset[str] = frozenset({"DERIVADO", "CONFIRMADO"})
 POL_G2_ALLOWED_REGIMES: frozenset[str] = frozenset(
     {
         "BASELINE_STABLE",
@@ -325,54 +323,8 @@ POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
     "wages",
     "concentration",
 )
-POL_G2_ALLOWED_DIMENSION_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "FAIL"})
-POL_G2_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "schema",
-        "authority",
-        "gate",
-        "policy_gate",
-        "release_tag",
-        "commit_sha",
-        "ci_run_id",
-        "synthetic",
-        "tau_classification",
-        "regime_classification",
-        "measurement_instrument",
-        "economic_dimensions",
-        "report_sha256",
-        "executed_at_utc",
-        "signature",
-    }
-)
-POL_G2_INSTRUMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "instrument_id",
-        "methodology",
-        "data_source",
-        "calibration_period",
-        "instrument_spec_sha256",
-        "independent_evaluator",
-    }
-)
-POL_G2_DIMENSION_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "metric_name",
-        "value",
-        "unit",
-        "threshold",
-        "status",
-        "evidence_sha256",
-    }
-)
 EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
-EVIDENCE_POL_G2_POLICY_GATE_MISMATCH = "EVIDENCE_POL_G2_POLICY_GATE_MISMATCH"
 EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
-EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID = "EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID"
-EVIDENCE_POL_G2_DIMENSION_MISSING = "EVIDENCE_POL_G2_DIMENSION_MISSING"
-EVIDENCE_POL_G2_DIMENSION_INVALID = "EVIDENCE_POL_G2_DIMENSION_INVALID"
-EVIDENCE_POL_G2_DIMENSION_FAILED = "EVIDENCE_POL_G2_DIMENSION_FAILED"
-EVIDENCE_POL_G2_TAU_INVALID = "EVIDENCE_POL_G2_TAU_INVALID"
 
 SCHEMA_POL_G3 = "arkhe-evidence-political-economy-pol-g3/v1"
 POL_G3_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-pol-g3.v1.schema.json"

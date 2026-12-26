@@ -11,22 +11,23 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from arkhe_runtime import viability_observatory as vo
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     ForecastRecord,
     sha256_jcs_canonical,
 )
-from arkhe_runtime.viability_observatory import (
+from arkhe_runtime.political_economy_observatory import (
     POL_G2_EVIDENCE_SCHEMA,
     POL_G2_REQUIRED_DIMENSIONS,
     POL_G2_SCHEMA_VERSION,
     EconomicRegimeKind,
     EconomicRegimeObservation,
-    ForecastMisuseError,
     MeasurementInstrument,
     PoliticalEconomyRegimeError,
     identify_economic_regime_pol_g2,
 )
+from arkhe_runtime.viability_observatory import ForecastMisuseError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_PATH = (
@@ -283,6 +284,11 @@ def test_pol_g2_schema_is_closed_draft_2020_12() -> None:
     assert schema["properties"]["counts_as_forecast"]["const"] is False
     assert schema["properties"]["dimensions"]["additionalProperties"] is False
     assert set(schema["properties"]["dimensions"]["required"]) == set(POL_G2_REQUIRED_DIMENSIONS)
+    assert "trusted_base_manifest" in schema["required"]
+    assert (
+        schema["properties"]["trusted_base_manifest"]["$ref"]
+        == "./trusted-base-manifest.v1.schema.json"
+    )
     assert schema["properties"]["measurement_instrument"]["additionalProperties"] is False
     assert set(schema["properties"]["measurement_instrument"]["required"]) == {
         "instrument_id",
@@ -293,6 +299,31 @@ def test_pol_g2_schema_is_closed_draft_2020_12() -> None:
         "uncertainty_bps",
         "collection_window_utc",
     }
+    # Garante re-export enxuto de compatibilidade em viability_observatory.py apontando para o módulo canônico.
+    assert vo.EconomicRegimeKind is EconomicRegimeKind
+    assert vo.MeasurementInstrument is MeasurementInstrument
+    assert vo.EconomicRegimeObservation is EconomicRegimeObservation
+    assert vo.PoliticalEconomyRegimeError is PoliticalEconomyRegimeError
+    assert vo.identify_economic_regime_pol_g2 is identify_economic_regime_pol_g2
+
+
+def _make_valid_trusted_base_manifest() -> dict[str, Any]:
+    return {
+        "schema": "arkhe-trusted-base-manifest/v1",
+        "gate_id": "POL-G2",
+        "source_hash": "1" * 64,
+        "binary_hash": "2" * 64,
+        "proof_hash": "3" * 64,
+        "compiler_version": "rustc 1.100.1",
+        "trusted_keys": [
+            {
+                "key_id": "independent-observatory-key-01",
+                "algorithm": "ed25519",
+                "public_key_sha256": "4" * 64,
+            }
+        ],
+        "tau_classification": "DERIVADO",
+    }
 
 
 def _build_signed_evidence_bundle(
@@ -301,6 +332,7 @@ def _build_signed_evidence_bundle(
     *,
     filename: str = "pol-g2-evidence.json",
     overrides: dict[str, Any] | None = None,
+    include_tcb: bool = True,
 ) -> Path:
     """Constrói um pacote assinado compatível com scripts/verify_release_evidence.py."""
     import base64
@@ -325,6 +357,8 @@ def _build_signed_evidence_bundle(
         "observed_at_utc": obs.observed_at_utc,
         "executed_at_utc": "2026-12-20T12:05:00Z",
     }
+    if include_tcb:
+        payload["trusted_base_manifest"] = _make_valid_trusted_base_manifest()
     if overrides:
         payload.update(overrides)
 
@@ -431,3 +465,21 @@ def test_pol_g2_offline_verifier_integration_accepts_valid_and_rejects_tampered(
     assert proc_tampered.returncode == 1
     assert report_tampered["ok"] is False
     assert "EVIDENCE_POL_G2_DIGEST_INVALID" in report_tampered["error_codes"]
+
+    # Omissão de trusted_base_manifest deve falhar fechado no verificador offline.
+    no_tcb_path = _build_signed_evidence_bundle(
+        obs,
+        tmp_path,
+        filename="no-tcb-pol-g2.json",
+        include_tcb=False,
+    )
+    proc_no_tcb = subprocess.run(
+        [sys.executable, str(VERIFIER_SCRIPT), "--bundle", str(no_tcb_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report_no_tcb = json.loads(proc_no_tcb.stdout)
+    assert proc_no_tcb.returncode == 1
+    assert report_no_tcb["ok"] is False
+    assert "EVIDENCE_TCB_MANIFEST_MISSING" in report_no_tcb["error_codes"]

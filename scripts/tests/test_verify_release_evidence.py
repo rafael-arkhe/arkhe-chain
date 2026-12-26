@@ -2513,7 +2513,7 @@ def test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb() -> No
     res_ok = ev.verify_evidence_bundle(valid_bundle)
     assert res_ok["ok"] is True, res_ok["errors"]
     assert res_ok["gate"] == rgc.GATE_POL_G2
-    assert res_ok["tcb_verified"] is True
+    assert res_ok["trusted_base_manifest_verified"] is True
     assert "arkhe_runtime.viability_observatory" not in sys.modules
     verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(encoding="utf-8")
     assert "viability_observatory" not in verifier_source
