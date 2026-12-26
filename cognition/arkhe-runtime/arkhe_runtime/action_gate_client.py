@@ -1354,7 +1354,16 @@ def _sign_digest_secp256k1(private_key_hex: str, digest_hex: str) -> tuple[bytes
 
 
 class ActionGateClient:
-    """Seam de envio de ações primitivas aprovadas pelo HTN ao contrato `ActionGate.sol` via `executeRequestV2`."""
+    """Seam de envio de ações primitivas aprovadas pelo HTN ao contrato `ActionGate.sol` via `executeRequestV2`.
+
+    Convenção de `step_index`:
+    - Quando `enable_htn_step=False` (padrão), o avaliador off-chain `DefaultTrajectorySafetyEvaluator`
+      exige início 0-based (`step_index == 0`) em planos sem histórico.
+    - Quando `enable_htn_step=True`, o cliente harmoniza a convenção off-chain (0-based ou 1-based)
+      com o contrato on-chain `HtnStepVerifier.verifyStep` (estritamente 1-based: `1, 2, 3, ...`),
+      permitindo início em `step_index in {0, 1}` no avaliador padrão e convertendo sequências
+      0-based para `stepIndex = resolved_step_index + 1` no payload `ActionRequestV2` on-chain.
+    """
 
     def __init__(
         self,

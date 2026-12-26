@@ -18,7 +18,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
@@ -366,6 +366,9 @@ CAUTION_WITHOUT_STOP_PROBE_RESULT_SCHEMA_VERSION = (
     "arkhe.traj-g3.caution-without-stop-probe-result.v1"
 )
 BPS_SCALE: int = 10_000
+TrajectoryStepOrigin = Literal[0, 1]
+STEP_INDEX_ORIGIN_ZERO: TrajectoryStepOrigin = 0
+STEP_INDEX_ORIGIN_ONE: TrajectoryStepOrigin = 1
 
 DEFAULT_MAX_CUMULATIVE_RISK: float = 1.0
 DEFAULT_HOLD_RISK_THRESHOLD: float = 0.8
@@ -575,9 +578,11 @@ class TrajectorySafetyEvaluator(Protocol):
         """Avalia o próximo passo candidato contra o histórico da trajetória do `plan_id`.
 
         Implementações devem operar em modo fail-closed em caso de erro, estado
-        ausente para `step_index > 0`, divergência de `plan_id`, violação de regra
-        composicional (incluindo múltiplos estágios satisfeitos por um único passo
-        com tags combinadas) ou estouro de orçamento cumulativo de risco.
+        ausente para `step_index` fora das origens iniciais permitidas (`0` por padrão,
+        ou `(0, 1)` quando harmonizado com `ActionGateClient(enable_htn_step=True)` e
+        `HtnStepVerifier.verifyStep` 1-based), divergência de `plan_id`, violação de
+        regra composicional (incluindo múltiplos estágios satisfeitos por um único
+        passo com tags combinadas) ou estouro de orçamento cumulativo de risco.
         """
         ...
 
