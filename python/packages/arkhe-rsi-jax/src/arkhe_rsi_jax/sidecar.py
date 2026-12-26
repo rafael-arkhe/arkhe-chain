@@ -190,21 +190,24 @@ def _validate_closed_mapping(
     context: str,
 ) -> Mapping[str, Any]:
     """Contrato fail-closed (F0.1) para validar objetos JSON com conjunto fechado de chaves."""
-    raise NotImplementedError(
-        f"validação de conjunto fechado pendente para {context} ({sorted(allowed_keys)})"
-    )
+    if not isinstance(mapping, Mapping):
+        raise ValueError(f"{context} deve ser um objeto JSON, recebido {type(mapping).__name__}")
+    non_str_keys = [key for key in mapping if not isinstance(key, str)]
+    if non_str_keys:
+        raise ValueError(f"{context} contém chaves não-string proibidas (F0.1): {non_str_keys!r}")
+    unknown_keys = sorted(set(mapping.keys()) - allowed_keys)
+    if unknown_keys:
+        raise ValueError(f"{context} contém chaves desconhecidas proibidas (F0.1): {unknown_keys}")
+    return mapping
 
 
 def _validate_finite_metric(name: str, value: Any) -> float:
-    """Valida que uma métrica de telemetria é numérica finita (rejeita bool e NaN/Inf)."""
-    if isinstance(value, bool):
-        raise ValueError(f"Métrica de telemetria '{name}' não pode ser booleano: {value!r}")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
+    """Valida que uma métrica de telemetria é numérica finita (rejeita bool, strings/placeholders e NaN/Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
             f"Métrica de telemetria '{name}' deve ser número finito, recebido {value!r}"
-        ) from exc
+        )
+    numeric = float(value)
     if not math.isfinite(numeric):
         raise ValueError(
             f"Métrica de telemetria '{name}' deve ser finita (NaN/Inf proibido), recebido {value!r}"
@@ -215,16 +218,33 @@ def _validate_finite_metric(name: str, value: Any) -> float:
 def _validate_finite_telemetry(
     telemetry: Mapping[str, Any],
 ) -> tuple[float, float, float, float]:
-    """Contrato fail-closed para validar finitude das 4 métricas de telemetria do sidecar.
+    """Contrato fail-closed para validar conjunto fechado e finitude das 4 métricas de telemetria.
 
-    Rejeita booleanos, valores não numéricos e não finitos (``NaN``/``Inf``/``-Inf``)
-    levantando ``ValueError`` antes de computar saturação ou serializar o cenário.
+    Rejeita chaves desconhecidas (F0.1), booleanos, strings/placeholders, valores não numéricos
+    e não finitos (``NaN``/``Inf``/``-Inf``) levantando ``ValueError`` antes de computar
+    saturação ou serializar o cenário.
     """
+    _validate_closed_mapping(
+        telemetry,
+        allowed_keys=ALLOWED_TELEMETRY_KEYS,
+        context="campo 'telemetry'",
+    )
     return (
-        _validate_finite_metric("cpu_usage", telemetry.get("cpu_usage", 0.0)),
-        _validate_finite_metric("network_latency", telemetry.get("network_latency", 0.0)),
-        _validate_finite_metric("active_connections", telemetry.get("active_connections", 0.0)),
-        _validate_finite_metric("memory_usage", telemetry.get("memory_usage", 0.0)),
+        _validate_finite_metric(
+            "cpu_usage", telemetry["cpu_usage"] if "cpu_usage" in telemetry else 0.0
+        ),
+        _validate_finite_metric(
+            "network_latency",
+            telemetry["network_latency"] if "network_latency" in telemetry else 0.0,
+        ),
+        _validate_finite_metric(
+            "active_connections",
+            telemetry["active_connections"] if "active_connections" in telemetry else 0.0,
+        ),
+        _validate_finite_metric(
+            "memory_usage",
+            telemetry["memory_usage"] if "memory_usage" in telemetry else 0.0,
+        ),
     )
 
 
@@ -340,10 +360,19 @@ class ResidentJaxCognitionEngine:
 
     def propose(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Avalia telemetria usando o modelo residente e retorna proposta + ``WorkerExecutionRecord``."""
-        telemetry = payload.get("telemetry")
+        _validate_closed_mapping(
+            payload,
+            allowed_keys=ALLOWED_PROPOSE_KEYS,
+            context="payload de 'propose'",
+        )
+        if "op" in payload and payload["op"] != "propose":
+            raise ValueError(f"campo 'op' inválido em propose: {payload['op']!r}")
+        if "telemetry" not in payload:
+            raise ValueError("campo 'telemetry' obrigatório ausente")
+        telemetry = payload["telemetry"]
         if not isinstance(telemetry, dict):
             raise ValueError("campo 'telemetry' obrigatório deve ser um objeto JSON")
-        external_goal = payload.get("external_goal")
+        external_goal = payload["external_goal"] if "external_goal" in payload else None
         if external_goal is not None and not isinstance(external_goal, str):
             raise ValueError("campo 'external_goal' deve ser string ou null")
 
@@ -443,14 +472,35 @@ class JaxSidecarServer:
         }
 
     def handle_message(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Despacha uma mensagem JSON recebida pelo socket Unix."""
+        """Despacha uma mensagem JSON recebida pelo socket Unix sob semântica fechada (F0.1)."""
         assert self.engine is not None
-        op = payload.get("op", "propose")
+        if not isinstance(payload, Mapping):
+            raise ValueError(
+                f"requisição do sidecar deve ser um objeto JSON, recebido {type(payload).__name__}"
+            )
+        op = payload["op"] if "op" in payload else "propose"
+        if not isinstance(op, str):
+            raise ValueError(f"campo 'op' deve ser string, recebido {op!r}")
         if op == "health":
+            _validate_closed_mapping(
+                payload,
+                allowed_keys=ALLOWED_CONTROL_KEYS,
+                context="requisição 'health'",
+            )
             return self._health_payload()
         if op == "propose":
+            _validate_closed_mapping(
+                payload,
+                allowed_keys=ALLOWED_PROPOSE_KEYS,
+                context="requisição 'propose'",
+            )
             return self.engine.propose(payload)
         if op == "shutdown":
+            _validate_closed_mapping(
+                payload,
+                allowed_keys=ALLOWED_CONTROL_KEYS,
+                context="requisição 'shutdown'",
+            )
             self._stop_requested = True
             return {"status": "shutting_down", "pid": os.getpid()}
         raise ValueError(f"operação não suportada pelo sidecar: {op!r}")
