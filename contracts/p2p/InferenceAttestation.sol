@@ -159,23 +159,20 @@ contract InferenceAttestation {
             revert InvalidProof();
         }
 
-        uint256 sequence = attestationCount;
-        attestationCount = sequence + 1;
-        uint256 version = routeVKeyVersion[pv.provenanceRoute];
-
-        bytes32 attestationId = keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                pv.inferenceRoot,
-                pv.modelWeightsCidHash,
-                uint8(pv.provenanceRoute),
-                pv.proofDigest,
-                pv.measurementDigest,
-                pv.proverPubkeyHash,
-                sequence
-            )
+        bytes32 attestationId = computeAttestationId(
+            block.chainid,
+            address(this),
+            pv.inferenceRoot,
+            pv.modelWeightsCidHash,
+            pv.provenanceRoute,
+            pv.proofDigest,
+            pv.measurementDigest,
+            pv.proverPubkeyHash
         );
+        if (attestations[attestationId].exists) revert AttestationAlreadyRecorded();
+
+        attestationCount += 1;
+        uint256 version = routeVKeyVersion[pv.provenanceRoute];
 
         attestations[attestationId] = Attestation({
             inferenceRoot: pv.inferenceRoot,
