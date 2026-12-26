@@ -35,6 +35,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
+arkhe-memory = { path = "../../evidence/arkhe-memory" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

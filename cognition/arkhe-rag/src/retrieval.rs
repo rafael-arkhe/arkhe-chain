@@ -1106,6 +1106,7 @@ impl Reranker for CalibratedScoreReranker {
 
 /// Documento enviado ao serviço HTTP de cross-encoder para reordenação.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CrossEncoderDocument {
     pub id: String,
     pub text: String,
@@ -1113,6 +1114,7 @@ pub struct CrossEncoderDocument {
 
 /// Requisição JSON para o adaptador [`CrossEncoderHttpReranker`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CrossEncoderRequest {
     pub query: String,
     pub documents: Vec<CrossEncoderDocument>,
@@ -1120,6 +1122,7 @@ pub struct CrossEncoderRequest {
 
 /// Pontuação individual retornada pelo serviço cross-encoder.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CrossEncoderScoredDoc {
     pub id: String,
     pub score: f64,
@@ -1127,6 +1130,7 @@ pub struct CrossEncoderScoredDoc {
 
 /// Resposta JSON esperada do serviço cross-encoder.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CrossEncoderResponse {
     pub results: Vec<CrossEncoderScoredDoc>,
 }

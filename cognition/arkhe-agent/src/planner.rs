@@ -5,6 +5,7 @@
 //! execution or signing authority.
 use crate::{build_plan_record, Plan, PlanStep};
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use arkhe_memory::{BeliefKind, BeliefStateSnapshot};
 use arkhe_metacognition::TauEpistemicStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +77,19 @@ pub enum PlanningError {
     StructuralInvariantViolation(String),
     /// Planejador não implementa avaliação contrafactual (fail-closed).
     CounterfactualNotSupported,
+    /// Snapshot `BeliefStateSnapshot` inválido ou adulterado (INT-03 fail-closed).
+    InvalidBeliefSnapshot(String),
+    /// Premissa de fato verificado exigida para o planejamento não existe em `M1`.
+    BeliefPremiseNotFound(String),
+    /// Premissa exigida possui `tombstone_ref != None` e não pode fundamentar o plano (INT-03).
+    BeliefPremiseTombstoned(String),
+    /// Premissa exigida não possui `kind == VERIFIED_FACT` (inclui `UNKNOWN`, `HYPOTHESIS`, `OBSERVATION`, `INFERENCE`).
+    BeliefPremiseNotVerifiedFact {
+        belief_id: String,
+        kind: BeliefKind,
+    },
+    /// Premissa marcada como `VERIFIED_FACT` sem `provenance_refs` válidos (fail-closed).
+    BeliefPremiseUnprovenanced(String),
 }
 
 impl fmt::Display for PlanningError {
@@ -102,6 +116,30 @@ impl fmt::Display for PlanningError {
             Self::CounterfactualNotSupported => {
                 write!(f, "planejador não suporta avaliação contrafactual")
             }
+            Self::InvalidBeliefSnapshot(reason) => {
+                write!(f, "snapshot M1 BeliefState inválido: {reason}")
+            }
+            Self::BeliefPremiseNotFound(id) => {
+                write!(f, "premissa exigida '{id}' ausente no BeliefStateSnapshot")
+            }
+            Self::BeliefPremiseTombstoned(id) => {
+                write!(
+                    f,
+                    "premissa '{id}' está retratada (tombstone_ref != None) e não pode ser promovida em M2"
+                )
+            }
+            Self::BeliefPremiseNotVerifiedFact { belief_id, kind } => {
+                write!(
+                    f,
+                    "premissa '{belief_id}' possui kind={kind:?} e não pode ser promovida a VERIFIED_FACT em M2"
+                )
+            }
+            Self::BeliefPremiseUnprovenanced(id) => {
+                write!(
+                    f,
+                    "premissa '{id}' não possui provenance_refs válidos para fato verificado"
+                )
+            }
         }
     }
 }
@@ -116,6 +154,25 @@ pub trait Planner {
         intent: &WorkIntent,
         task: &PlanningTask,
     ) -> Result<(Plan, WorkerExecutionRecord), PlanningError>;
+
+    /// Consulta obrigatória de `M1` (`BeliefStateSnapshot` somente leitura) antes do planejamento (`INT-03`).
+    ///
+    /// Rejeita fail-closed qualquer premissa ausente, retratada (`tombstone_ref != None`),
+    /// com `kind == UNKNOWN` ou não classificada como `VERIFIED_FACT` com proveniência.
+    fn plan_task_with_belief_state(
+        &self,
+        intent: &WorkIntent,
+        task: &PlanningTask,
+        belief_snapshot: &BeliefStateSnapshot,
+        required_verified_beliefs: &[String],
+    ) -> Result<(Plan, WorkerExecutionRecord), PlanningError> {
+        validate_belief_premises_for_planning(belief_snapshot, required_verified_beliefs)?;
+        let (plan, mut record) = self.plan_task(intent, task)?;
+        record
+            .evidence_refs
+            .push(belief_snapshot.snapshot_digest_32());
+        Ok((plan, record))
+    }
 
     /// Avalia uma intervenção contrafactual `do(X)` sobre `task`, retornando a
     /// proposta de plano contrafactual (ADR-001), o registro de execução do worker
@@ -367,4 +424,33 @@ fn collect_reachable_nodes(dependencies: &[(String, String)], start: &str) -> BT
         }
     }
     visited
+}
+
+/// Valida fail-closed o `BeliefStateSnapshot` somente leitura consultado por `M2` (`INT-03`).
+pub fn validate_belief_premises_for_planning(
+    belief_snapshot: &BeliefStateSnapshot,
+    required_verified_beliefs: &[String],
+) -> Result<(), PlanningError> {
+    belief_snapshot
+        .verify_canonical_integrity()
+        .map_err(|e| PlanningError::InvalidBeliefSnapshot(e.to_string()))?;
+
+    for belief_id in required_verified_beliefs {
+        let Some(record) = belief_snapshot.get(belief_id) else {
+            return Err(PlanningError::BeliefPremiseNotFound(belief_id.clone()));
+        };
+        if record.is_tombstoned() {
+            return Err(PlanningError::BeliefPremiseTombstoned(belief_id.clone()));
+        }
+        if !record.kind.can_be_verified_fact_premise() {
+            return Err(PlanningError::BeliefPremiseNotVerifiedFact {
+                belief_id: belief_id.clone(),
+                kind: record.kind,
+            });
+        }
+        if record.provenance_refs.is_empty() {
+            return Err(PlanningError::BeliefPremiseUnprovenanced(belief_id.clone()));
+        }
+    }
+    Ok(())
 }
