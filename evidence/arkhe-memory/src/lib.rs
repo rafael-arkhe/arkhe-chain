@@ -161,3 +161,152 @@ pub fn verify_episode_bundle(
     .map_err(|e| format!("episode MMR inclusion proof failed: {e}"))?;
     Ok(())
 }
+
+// ============================================================================
+// Contrato Canônico M1 BeliefState (`arkhe.belief-state.v1`)
+// ============================================================================
+
+/// Versão canônica do schema cross-language `arkhe.belief-state.v1`.
+pub const BELIEF_STATE_SCHEMA_VERSION: &str = "arkhe.belief-state.v1";
+
+/// Limite máximo fail-closed de incerteza em basis points (`0..=10_000`).
+pub const BELIEF_UNCERTAINTY_MAX_BPS: u16 = 10_000;
+
+/// Variantes epistêmicas fechadas do `BeliefState` (`M1`), alinhadas a `AacaEpistemicState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BeliefKind {
+    Observation,
+    Hypothesis,
+    Inference,
+    VerifiedFact,
+    Unknown,
+}
+
+impl BeliefKind {
+    /// Rótulo canônico alinhado a `AacaEpistemicState` sem redefinir enum paralelo divergente.
+    pub fn aaca_epistemic_state_name(self) -> &'static str {
+        match self {
+            Self::Observation => "EMPIRICALLY_MEASURED",
+            Self::Hypothesis => "HYPOTHESIS",
+            Self::Inference => "EMPIRICALLY_TESTED",
+            Self::VerifiedFact => "FORMALLY_VERIFIED",
+            Self::Unknown => "UNVERIFIED",
+        }
+    }
+
+    /// Indica se esta variante pode atuar como premissa de fato verificado em `M2`.
+    pub fn can_be_verified_fact_premise(self) -> bool {
+        matches!(self, Self::VerifiedFact)
+    }
+}
+
+/// Erros determinísticos fail-closed do contrato `arkhe.belief-state.v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeliefStateError {
+    EmptyField(&'static str),
+    InvalidUncertaintyBps { field: &'static str, value: u16 },
+    UnprovenancedVerifiedFact(String),
+    InvalidProvenanceRef(String),
+    DuplicateBeliefId(String),
+    UnknownBeliefId(String),
+    AlreadyTombstoned(String),
+    SilentOverwriteForbidden(String),
+    RetractionFailed(String),
+    SnapshotIntegrityError(String),
+}
+
+impl std::fmt::Display for BeliefStateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyField(field) => write!(f, "campo obrigatório '{field}' não pode ser vazio"),
+            Self::InvalidUncertaintyBps { field, value } => write!(
+                f,
+                "campo '{field}' fora do intervalo fail-closed 0..={BELIEF_UNCERTAINTY_MAX_BPS}: {value}"
+            ),
+            Self::UnprovenancedVerifiedFact(id) => write!(
+                f,
+                "crença VERIFIED_FACT '{id}' exige provenance_refs não vazio vinculado a evidência"
+            ),
+            Self::InvalidProvenanceRef(reference) => {
+                write!(f, "provenance_ref inválido ou zerado: '{reference}'")
+            }
+            Self::DuplicateBeliefId(id) => {
+                write!(f, "belief_id '{id}' já existe; mutação append-only proíbe sobrescrita")
+            }
+            Self::UnknownBeliefId(id) => write!(f, "belief_id '{id}' inexistente no BeliefState"),
+            Self::AlreadyTombstoned(id) => {
+                write!(f, "belief_id '{id}' já possui tombstone_ref ativo")
+            }
+            Self::SilentOverwriteForbidden(id) => write!(
+                f,
+                "sobrescrita silenciosa proibida para belief_id '{id}'; use supersessão ou conflito"
+            ),
+            Self::RetractionFailed(reason) => {
+                write!(f, "falha ao anexar RetractionEvent no MmrWormGraph: {reason}")
+            }
+            Self::SnapshotIntegrityError(reason) => {
+                write!(f, "violação de integridade do BeliefStateSnapshot: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BeliefStateError {}
+
+/// Registro explícito de conflito entre duas crenças sem sobrescrita silenciosa.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeliefConflictRecord {
+    pub conflict_id: String,
+    pub belief_id: String,
+    pub conflicting_belief_id: String,
+    pub reason: String,
+    pub revision_epoch: u64,
+}
+
+/// Registro imutável de crença no contrato `arkhe.belief-state.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeliefRecord {
+    pub belief_id: String,
+    pub kind: BeliefKind,
+    pub content_digest: String,
+    pub provenance_refs: Vec<String>,
+    pub epistemic_uncertainty_bps: u16,
+    pub aleatoric_uncertainty_bps: u16,
+    pub supersedes_belief_id: Option<String>,
+    pub tombstone_ref: Option<String>,
+    pub revision_epoch: u64,
+}
+
+/// Snapshot somente leitura de `M1` (`BeliefState`) consultado por `M2` antes do planejamento (`INT-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeliefStateSnapshot {
+    pub schema_version: String,
+    pub revision_epoch: u64,
+    pub records: Vec<BeliefRecord>,
+    pub conflicts: Vec<BeliefConflictRecord>,
+    pub mmr_root: Option<String>,
+    pub snapshot_digest: String,
+}
+
+/// Contrato canônico append-only para armazenamento e consulta de `BeliefState` (`M1`).
+pub trait BeliefStateStore {
+    fn assert_belief(&mut self, record: BeliefRecord) -> Result<BeliefRecord, BeliefStateError>;
+
+    fn record_conflict(
+        &mut self,
+        belief_id: &str,
+        conflicting_belief_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<BeliefConflictRecord, BeliefStateError>;
+
+    fn retract_belief(
+        &mut self,
+        belief_id: &str,
+        tombstone_ref: impl Into<String>,
+    ) -> Result<BeliefRecord, BeliefStateError>;
+
+    fn get_belief(&self, belief_id: &str) -> Option<&BeliefRecord>;
+
+    fn snapshot(&self) -> BeliefStateSnapshot;
+}

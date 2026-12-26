@@ -38,7 +38,7 @@ from arkhe_runtime.action_gate_client import (
     asm_proposal_to_candidate_act as _asm_proposal_to_candidate_act,
 )
 from arkhe_runtime.affect import AffectiveController
-from arkhe_runtime.autonomous_state_manager import (
+from arkhe_runtime.autonomous_state_management import (
     AsmCycleReport,
     AsmStateStatus,
     AsmTransitionProposal,

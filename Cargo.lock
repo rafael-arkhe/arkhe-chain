@@ -1347,7 +1347,9 @@ dependencies = [
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
+ "hex",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

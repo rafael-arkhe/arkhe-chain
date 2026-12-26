@@ -8666,7 +8666,7 @@ def _run_asm_case_once(
     cycle: Any,
 ) -> tuple[Any, list[str], dict[str, Any]]:
     """Executa uma passagem completa de um caso ASM sobre `cycle.asm_controller` real + `AgenticCognitiveCycle.decide()`."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmStateStatus,
         AutonomousStateManager,
     )
@@ -9018,7 +9018,7 @@ def _evaluate_asm_g2_benchmark_case(
     policy_version: int = 1,
 ) -> AsmBenchmarkClaimRecord:
     """Executa um benchmark ASM-G2 sobre `cycle.asm_controller` real + `AgenticCognitiveCycle.decide()`."""
-    from arkhe_runtime.autonomous_state_manager import AsmStateStatus
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
 
     seed = int(case["seed"])
     ctrl_run1, cycle_actions_1, trace_1 = _run_asm_case_once(case, cycle=cycle_factory(seed))
