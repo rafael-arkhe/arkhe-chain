@@ -8,7 +8,6 @@ dinâmico de chaves com suporte a rotação e revogação sem recompilação dos
 from __future__ import annotations
 
 import hmac
-import json
 import math
 import struct
 import time
@@ -34,9 +33,7 @@ RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 METRIC_SCALE_E6 = 1_000_000
 VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
-EVALUATOR_KEY_FILE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"trusted_pubkeys", "revoked_pubkeys"}
-)
+EVALUATOR_KEY_FILE_ALLOWED_KEYS: frozenset[str] = frozenset({"trusted_pubkeys", "revoked_pubkeys"})
 
 REASON_EXACT_DIGEST_MISMATCH = "exact_digest_mismatch"
 REASON_INVALID_EXACT_DIGEST = "invalid_exact_digest"
@@ -598,17 +595,39 @@ class EvaluatorKeyRegistry:
         return normalized
 
     def reload_from_file(self) -> None:
-        """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado."""
+        """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado sob disciplina F0.1."""
         if self._key_file_path is None:
             return
-        raw = json.loads(self._key_file_path.read_text(encoding="utf-8"))
+        from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
+
+        try:
+            raw = strict_json_loads(self._key_file_path.read_text(encoding="utf-8"))
+        except (ExperimentContractError, OSError, UnicodeError) as exc:
+            raise EvaluationReceiptError(
+                f"Arquivo de chaves do avaliador inválido sob disciplina F0.1: {exc}",
+                reason="invalid_key_file",
+            ) from exc
         if not isinstance(raw, Mapping):
             raise EvaluationReceiptError(
                 "Arquivo de chaves do avaliador deve ser objeto JSON.",
                 reason="invalid_key_file",
             )
-        revoked = {self._normalize_pubkey(pk) for pk in raw.get("revoked_pubkeys", ())}
-        trusted = {self._normalize_pubkey(pk) for pk in raw.get("trusted_pubkeys", ())} - revoked
+        unknown_keys = sorted(set(raw.keys()) - EVALUATOR_KEY_FILE_ALLOWED_KEYS)
+        if unknown_keys:
+            raise EvaluationReceiptError(
+                "Campos desconhecidos proibidos no arquivo de chaves do avaliador "
+                f"(esquema fechado): {', '.join(unknown_keys)}.",
+                reason="invalid_key_file",
+            )
+        raw_revoked = raw.get("revoked_pubkeys", [])
+        raw_trusted = raw.get("trusted_pubkeys", [])
+        if not isinstance(raw_revoked, list) or not isinstance(raw_trusted, list):
+            raise EvaluationReceiptError(
+                "Campos 'trusted_pubkeys' e 'revoked_pubkeys' devem ser listas JSON.",
+                reason="invalid_key_file",
+            )
+        revoked = {self._normalize_pubkey(pk) for pk in raw_revoked}
+        trusted = {self._normalize_pubkey(pk) for pk in raw_trusted} - revoked
         self._revoked = revoked
         self._trusted = trusted
 
