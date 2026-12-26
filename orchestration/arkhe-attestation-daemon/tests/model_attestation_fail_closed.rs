@@ -286,6 +286,8 @@ fn build_request_with_model(
                 kind: ContextKind::AnalysisRecord,
                 hash: worker_hash,
             },
+            arkhe_kernel::phi_c_signal_entry(0.85),
+            arkhe_kernel::constitution_effect_signal_entry("prepare_release"),
         ],
         context_refs: vec![],
         request_identity: RequestIdentity::new(req_id),

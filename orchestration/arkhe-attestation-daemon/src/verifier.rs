@@ -31,7 +31,7 @@ use arkhe_kernel::{
         ConstitutionalAttestationPayload, SignedConstitutionalAttestation,
         CONSTITUTIONAL_ATTESTATION_VERSION, DEFAULT_ATTESTATION_WINDOW_SECS,
     },
-    constitutional::default_constitutional_enforcer,
+    constitutional::strict_constitutional_enforcer,
 };
 use arkhe_tee::{
     verify_model_promotion_receipt, ComputeAttestationPolicy, ComputeMeteringReceipt,
@@ -186,9 +186,10 @@ impl OcspFreshnessEnvelope {
 /// Requisição imutável enviada pelo `arkhe-runtime` ao serviço verificador isolado.
 ///
 /// # Contrato constitucional `INV-ARKHE-17` (modo `Strict` / *fail-closed*)
-/// Para operações cuja [`OperationClass`] exige `INV-ARKHE-17`
-/// (`GovernanceRelease`: `ReleaseSoftware`, `Hire`, `Fire`; e `AutonomousExpansion`:
-/// `AgentRegistration`), `intent.context` **deve** conter explicitamente:
+/// O [`IsolatedAttestationService`] avalia todos os 18 invariantes constitucionais em modo
+/// `Strict` (incluindo `INV-ARKHE-17` para todas as intenções atestadas, em especial
+/// `GovernanceRelease`: `ReleaseSoftware`, `Hire`, `Fire`; e `AutonomousExpansion`:
+/// `AgentRegistration`). Portanto, `intent.context` **deve** conter explicitamente:
 /// - `ContextKind::Named("arkhe:constitutional:phi_c:<valor>")` com `0.577350 < Φ_C <= 0.999900`
 ///   (banda Gap-1, via [`arkhe_kernel::PHI_C_SIGNAL_PREFIX`]);
 /// - `ContextKind::Named("arkhe:constitutional:effect:<efeito>")` com efeito não-predatório e
@@ -305,8 +306,10 @@ pub struct IsolatedAttestationService {
 }
 
 impl IsolatedAttestationService {
-    /// Constrói o serviço verificador com chave privada Ed25519 própria, razão durável
-    /// e portão formal WASM/Lean configurado em modo fail-closed.
+    /// Constrói o serviço verificador com chave privada Ed25519 própria, razão durável,
+    /// enforcer constitucional em modo estrito (`GovernanceGateVerifier::strict()`, sem
+    /// divergência entre `cfg(test)` e produção) e portão formal WASM/Lean configurado
+    /// em modo fail-closed.
     pub fn new(
         signing_key: SigningKey,
         ledger: AttestationLedger,
@@ -316,7 +319,7 @@ impl IsolatedAttestationService {
             signing_key,
             ledger,
             agi_gate: AgiGateBinding::from_env_if_configured(),
-            enforcer: default_constitutional_enforcer(),
+            enforcer: strict_constitutional_enforcer(),
             max_epoch_window_secs: max_epoch_window_secs.max(1),
             model_attestation_policy: ModelAttestationPolicy::default(),
             compute_attestation_policy: None,

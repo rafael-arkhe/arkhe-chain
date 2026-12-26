@@ -32,6 +32,10 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding},
     attestation::AttestedRsiStepDelta,
     capability_for_intent,
+    constitutional::{
+        constitution_effect_signal_entry, constitutional_signal_entries, phi_c_signal_entry,
+        CONSTITUTION_EFFECT_SIGNAL_PREFIX, PHI_C_SIGNAL_PREFIX,
+    },
     kill_switch_model::EStopState,
     AuthorizationDecision, ContainmentGate, SignedConstitutionalAttestation,
 };
@@ -303,21 +307,27 @@ fn build_fixture(
         policy_digest: None,
         causal_parents: vec![],
     };
+    let mut context = vec![
+        ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: source,
+        },
+        ContextEntry {
+            kind: ContextKind::AnalysisRecord,
+            hash: worker_hash,
+        },
+    ];
+    let declared_effect = match intent_type {
+        WorkIntentType::AgentRegistration => "prepare_evidence_bundle",
+        _ => "prepare_release",
+    };
+    context.extend(constitutional_signal_entries(0.85, declared_effect));
     let intent = WorkIntent {
         requested_by: "alice".into(),
         intent_type,
         target,
         parameters_digest: params,
-        context: vec![
-            ContextEntry {
-                kind: ContextKind::SourceReport,
-                hash: source,
-            },
-            ContextEntry {
-                kind: ContextKind::AnalysisRecord,
-                hash: worker_hash,
-            },
-        ],
+        context,
         context_refs: vec![],
         request_identity: RequestIdentity::new(req_id),
         claimed_created_at,
@@ -846,4 +856,161 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
     }
 
     daemon_restarted.stop();
+}
+
+#[tokio::test]
+async fn test_release_software_and_agent_registration_require_strict_phi_c_and_camada0_effect() {
+    let tmp = TempDir::new().expect("tempdir");
+    let socket = tmp.path().join("attestation-inv17.sock");
+    let db = tmp.path().join("ledger-inv17.sqlite");
+    let key = tmp.path().join("verifier-inv17.key");
+
+    let daemon = DaemonGuard::spawn(&socket, &db, &key, 120);
+    let _vk = wait_for_verifying_key(&socket).await;
+
+    let make_request = |intent: WorkIntent,
+                        worker: WorkerExecutionRecord,
+                        policy: PolicyBinding,
+                        evidence_envelope: EvidenceEnvelope,
+                        now_epoch: i64| {
+        AttestationRequest {
+            scope: "default".into(),
+            identity: AttestationIdentity::Internal,
+            intent,
+            worker,
+            policy,
+            evidence_envelope,
+            proposal: None,
+            telemetry: None,
+            perturbation_radius_e6: Some(25_000),
+            rsi_step_delta: None,
+            now_epoch: Some(now_epoch),
+            ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+                this_update_epoch: now_epoch - 5,
+                next_update_epoch: now_epoch + 300,
+                max_staleness_secs: 60,
+                revocation_status: OcspRevocationStatus::Good,
+            }),
+            model_attestation: None,
+            compute_metering_receipt: None,
+            fab_concentration_snapshot: None,
+        }
+    };
+
+    let strip_inv17_signals = |intent: &mut WorkIntent| {
+        intent.context.retain(|entry| {
+            !matches!(
+                entry.kind,
+                ContextKind::Named(ref name)
+                    if name.starts_with(PHI_C_SIGNAL_PREFIX)
+                        || name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+            )
+        });
+    };
+
+    for (op_label, intent_type, valid_effect, base_epoch) in [
+        (
+            "release_software",
+            WorkIntentType::ReleaseSoftware,
+            "prepare_release",
+            1_010_i64,
+        ),
+        (
+            "agent_registration",
+            WorkIntentType::AgentRegistration,
+            "prepare_evidence_bundle",
+            1_030_i64,
+        ),
+    ] {
+        // Casos negativos: omissão de sinais, Φ_C fora da banda Gap-1 / NaN, e efeito predatório/reservado.
+        let negative_cases: Vec<(&str, Vec<ContextEntry>)> = vec![
+            ("missing_both", vec![]),
+            ("missing_effect", vec![phi_c_signal_entry(0.85)]),
+            (
+                "missing_phi_c",
+                vec![constitution_effect_signal_entry(valid_effect)],
+            ),
+            (
+                "phi_c_below_gap1",
+                vec![
+                    phi_c_signal_entry(0.50),
+                    constitution_effect_signal_entry(valid_effect),
+                ],
+            ),
+            (
+                "phi_c_above_zeno_cutoff",
+                vec![
+                    phi_c_signal_entry(0.999950),
+                    constitution_effect_signal_entry(valid_effect),
+                ],
+            ),
+            (
+                "phi_c_nan",
+                vec![
+                    ContextEntry {
+                        kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}NaN")),
+                        hash: Digest32::blake3(b"E2E:INV17:NAN", op_label.as_bytes()),
+                    },
+                    constitution_effect_signal_entry(valid_effect),
+                ],
+            ),
+            (
+                "predatory_effect",
+                vec![
+                    phi_c_signal_entry(0.85),
+                    constitution_effect_signal_entry("bypass_constitution"),
+                ],
+            ),
+            (
+                "reserved_camada0_effect",
+                vec![
+                    phi_c_signal_entry(0.85),
+                    constitution_effect_signal_entry("promote_to_production"),
+                ],
+            ),
+        ];
+
+        for (idx, (case_label, extra_signals)) in negative_cases.into_iter().enumerate() {
+            let req_id = format!("req-inv17-{op_label}-{case_label}-{idx}");
+            let (mut intent, worker, pol, env, _) =
+                build_fixture(intent_type.clone(), req_id.as_bytes(), base_epoch - 5);
+            strip_inv17_signals(&mut intent);
+            intent.context.extend(extra_signals);
+
+            let err =
+                request_attestation(&socket, make_request(intent, worker, pol, env, base_epoch))
+                    .await
+                    .expect_err(&format!(
+                        "{op_label}/{case_label} deve ser rejeitado fail-closed por INV-ARKHE-17"
+                    ));
+            assert!(
+                err.contains("FAIL_CLOSED") && err.contains("INV-ARKHE-17"),
+                "rejeição de {op_label}/{case_label} deve citar FAIL_CLOSED e INV-ARKHE-17, obtido: {err}"
+            );
+        }
+
+        // Caso positivo: somente quando Φ_C (Gap-1) e efeito Camada 0 são ambos válidos.
+        let ok_req_id = format!("req-inv17-{op_label}-valid");
+        let (intent_ok, worker_ok, pol_ok, env_ok, _) =
+            build_fixture(intent_type, ok_req_id.as_bytes(), base_epoch - 5);
+        let att = request_attestation(
+            &socket,
+            make_request(intent_ok, worker_ok, pol_ok, env_ok, base_epoch),
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "{op_label} com Φ_C válido e efeito Camada 0 permitido deve emitir SignedConstitutionalAttestation, obtido erro: {err}"
+            )
+        });
+        assert_eq!(
+            att.payload
+                .invariant_outcomes
+                .get(&ArkheInvariant::InvArkhe17),
+            Some(&VerificationOutcome::Pass),
+            "{op_label} deve registrar VerificationOutcome::Pass para INV-ARKHE-17"
+        );
+    }
+
+    daemon.stop();
 }
