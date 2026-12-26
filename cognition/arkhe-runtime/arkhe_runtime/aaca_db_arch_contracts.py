@@ -534,7 +534,13 @@ class DbAsiEngineProtocol(Protocol):
 
 @runtime_checkable
 class DbArchAdversarialEngineFactoryProtocol(Protocol):
-    """Contrato canônico de fábrica para acoplar o harness adversarial ao motor real DB-ASI."""
+    """Contrato canônico de fábrica para acoplar o harness adversarial ao motor real DB-ASI.
+
+    O protocolo `DbArchEngineProtocol` reexportado por este módulo define os pontos
+    tipados de verificação WAL, MVCC/SSI, JCS/Schema, RLS/Capability, compactação,
+    fencing, checkpoint/PITR, failover e rollback consumidos pelos 31 probes
+    acoplados ao motor real.
+    """
 
     def __call__(self) -> DbArchEngineProtocol:
         """Instancia e retorna um motor compatível com `DbArchEngineProtocol`."""
