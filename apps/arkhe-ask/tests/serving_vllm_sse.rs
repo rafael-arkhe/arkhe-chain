@@ -1150,3 +1150,202 @@ async fn ask_request_and_grounded_answer_reject_unknown_and_duplicate_fields_fai
         "grounded_answer_json_schema deve declarar additionalProperties: false em claims.items"
     );
 }
+
+#[tokio::test]
+async fn ask_request_and_grounded_answer_reject_unknown_fields_fail_closed() {
+    use arkhe_ask::providers::local_serving::OllamaLlmProvider;
+    use arkhe_ask::providers::EchoProvider;
+    use arkhe_ollama::Config as OllamaConfig;
+
+    // 1. POST /v1/ask e POST /v1/ask/stream devem rejeitar fail-closed campos extras em AskRequest.
+    let app = router(
+        Box::new(store_with("Canberra is the capital of Australia.")),
+        Box::new(EchoProvider),
+    );
+    let ask_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/ask")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-tenant-id", "demo-tenant")
+                .body(Body::from(
+                    json!({
+                        "query": "capital of Australia",
+                        "unexpected_field": "bypass"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ask_resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "POST /v1/ask deve rejeitar campo desconhecido em AskRequest com 422"
+    );
+
+    let stream_resp = app
+        .oneshot(
+            Request::post("/v1/ask/stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-tenant-id", "demo-tenant")
+                .body(Body::from(
+                    json!({
+                        "query": "capital of Australia",
+                        "extra_stream_flag": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stream_resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "POST /v1/ask/stream deve rejeitar campo desconhecido em AskRequest com 422"
+    );
+
+    // 2. Resposta grounded do vLLM/OpenAI-compatible com campo extra em AnswerJson ou ClaimData
+    //    deve falhar em modo fail-closed.
+    let chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "Canberra is the capital of Australia.".into(),
+    }];
+
+    for (payload, label) in [
+        (
+            json!({
+                "answer": "Canberra is the capital of Australia.",
+                "claims": [{
+                    "text": "Canberra is the capital of Australia",
+                    "evidence_id": "e1"
+                }],
+                "unexpected_root": "forged"
+            })
+            .to_string(),
+            "campo desconhecido em AnswerJson",
+        ),
+        (
+            json!({
+                "answer": "Canberra is the capital of Australia.",
+                "claims": [{
+                    "text": "Canberra is the capital of Australia",
+                    "evidence_id": "e1",
+                    "unexpected_claim_field": 42
+                }]
+            })
+            .to_string(),
+            "campo desconhecido em ClaimData",
+        ),
+    ] {
+        let (vllm_url, _) = spawn_vllm_openai_mock(payload).await;
+        let remote_cfg = RemoteProviderConfig::new(
+            RemoteProviderKind::OpenAi,
+            SecretKey::new("vllm-deny-unknown-token").unwrap(),
+            "qwen2.5-7b-instruct",
+            "qwen2.5-7b-instruct-awq",
+        )
+        .unwrap()
+        .with_base_url(&vllm_url)
+        .unwrap();
+        let provider = VllmOpenAiCompatibleProvider::new(remote_cfg).unwrap();
+        let err = provider
+            .answer("capital of Australia", &chunks)
+            .await
+            .expect_err(&format!(
+                "VllmOpenAiCompatibleProvider deve rejeitar {label}"
+            ));
+        assert!(
+            err.contains("unknown field"),
+            "erro esperado mencionando unknown field para {label}, obtido: {err}"
+        );
+    }
+
+    // 3. OllamaLlmProvider deve enviar grounded_answer_json_schema() com
+    //    `"additionalProperties": false` nos dois níveis e rejeitar resposta com campo extra.
+    let captured_formats: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_formats_state = Arc::clone(&captured_formats);
+    let digest = "cc".repeat(32);
+    let digest_tags = digest.clone();
+    let ollama_app = Router::new()
+        .route(
+            "/api/tags",
+            get(move || {
+                let digest = digest_tags.clone();
+                async move {
+                    Json(json!({
+                        "models": [{
+                            "name": "llama3.2:3b",
+                            "digest": digest
+                        }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move |Json(body): Json<Value>| {
+                let captured = Arc::clone(&captured_formats_state);
+                async move {
+                    captured.lock().unwrap().push(body["format"].clone());
+                    let content = json!({
+                        "answer": "Canberra is the capital of Australia.",
+                        "claims": [{
+                            "text": "Canberra is the capital of Australia",
+                            "evidence_id": "e1"
+                        }],
+                        "unexpected_ollama_field": true
+                    })
+                    .to_string();
+                    Json(json!({
+                        "model": "llama3.2:3b",
+                        "done": true,
+                        "done_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": content
+                        }
+                    }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, ollama_app).await.unwrap() });
+
+    let ollama_provider = OllamaLlmProvider::new(OllamaConfig {
+        base_url: format!("http://{addr}"),
+        model: "llama3.2:3b".into(),
+        model_digest: digest,
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 256,
+    })
+    .unwrap();
+
+    let ollama_err = ollama_provider
+        .answer("capital of Australia", &chunks)
+        .await
+        .expect_err("OllamaLlmProvider deve rejeitar campo desconhecido na resposta grounded");
+    assert!(
+        ollama_err.contains("unknown field"),
+        "erro esperado mencionando unknown field na resposta Ollama, obtido: {ollama_err}"
+    );
+
+    let formats = captured_formats.lock().unwrap();
+    assert_eq!(formats.len(), 1);
+    assert_eq!(
+        formats[0]["additionalProperties"],
+        json!(false),
+        "nível raiz de grounded_answer_json_schema() deve fechar additionalProperties: false"
+    );
+    assert_eq!(
+        formats[0]["properties"]["claims"]["items"]["additionalProperties"],
+        json!(false),
+        "nível de item em claims de grounded_answer_json_schema() deve fechar additionalProperties: false"
+    );
+}

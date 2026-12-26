@@ -279,6 +279,7 @@ $$ LANGUAGE plpgsql;
                 "apps/arkhe-custody/migrations",
                 "integration/arkhe-ritual/migrations",
                 "packaging/core/deploy/cloud/migrations",
+                "evidence/aaca-evidence-api/migrations",
             ),
         )
         self.assertEqual(len(linter.HISTORICAL_ARKHE_ASK_MIGRATIONS), 16)
@@ -306,6 +307,13 @@ $$ LANGUAGE plpgsql;
             "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
             linter.HISTORICAL_MIGRATIONS_ALLOWLIST,
         )
+        self.assertFalse(
+            any(
+                rel_path.startswith("evidence/aaca-evidence-api/migrations/")
+                for rel_path in linter.HISTORICAL_MIGRATIONS_ALLOWLIST
+            ),
+            "Migrações de evidence/aaca-evidence-api/migrations não devem entrar na allowlist histórica",
+        )
         for rel_path in linter.HISTORICAL_MIGRATIONS_ALLOWLIST:
             self.assertTrue(
                 (ROOT / rel_path).is_file(),
@@ -318,6 +326,13 @@ $$ LANGUAGE plpgsql;
         self.assertIn(
             "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
             report.checked_files,
+        )
+        self.assertTrue(
+            any(
+                rel_path.startswith("evidence/aaca-evidence-api/migrations/")
+                for rel_path in report.checked_files
+            ),
+            "Migrações de evidence/aaca-evidence-api/migrations devem ser auditadas por padrão",
         )
         self.assertEqual(set(report.allowlisted_files), set(linter.HISTORICAL_MIGRATIONS_ALLOWLIST))
         payload = report.to_dict()
@@ -370,6 +385,28 @@ $$ LANGUAGE plpgsql;
             self.assertIn(linter.RULE_MISSING_LOCK_TIMEOUT, rules)
             self.assertIn(linter.RULE_NON_CONCURRENT_INDEX, rules)
 
+    def test_default_dirs_reject_blocking_migrations_in_aaca_evidence_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            mig_dir = repo / "evidence/aaca-evidence-api/migrations"
+            mig_dir.mkdir(parents=True)
+            blocking_rel = "evidence/aaca-evidence-api/migrations/20261225000099_blocking_aaca.sql"
+            (repo / blocking_rel).write_text(
+                "CREATE INDEX idx_blocking_aaca_evidences ON aaca_evidences (tenant_id);\n",
+                encoding="utf-8",
+            )
+
+            report = linter.run_lint(repo)
+            self.assertEqual(report.status, "failed")
+            aaca_violations = [v for v in report.violations if v.file == blocking_rel]
+            self.assertTrue(
+                aaca_violations,
+                f"Execução padrão deve rejeitar migração bloqueante em {blocking_rel}",
+            )
+            aaca_rules = {v.rule for v in aaca_violations}
+            self.assertIn(linter.RULE_MISSING_LOCK_TIMEOUT, aaca_rules)
+            self.assertIn(linter.RULE_NON_CONCURRENT_INDEX, aaca_rules)
+
     def test_default_cli_passes_with_frozen_baseline_and_fails_closed_on_new_violation(
         self,
     ) -> None:
@@ -406,6 +443,54 @@ $$ LANGUAGE plpgsql;
         wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py", wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
+
+        # Extrai explicitamente as entradas sob on.pull_request.paths sem depender de PyYAML.
+        pr_paths: set[str] = set()
+        in_on = False
+        in_pull_request = False
+        in_paths = False
+        paths_indent = -1
+        for raw_line in wf.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if indent == 0:
+                in_on = stripped == "on:"
+                in_pull_request = False
+                in_paths = False
+                continue
+            if not in_on:
+                continue
+            if indent == 2:
+                in_pull_request = stripped == "pull_request:"
+                in_paths = False
+                continue
+            if not in_pull_request:
+                continue
+            if indent == 4 and stripped == "paths:":
+                in_paths = True
+                paths_indent = indent
+                continue
+            if in_paths:
+                if indent <= paths_indent:
+                    in_paths = False
+                    continue
+                if stripped.startswith("- "):
+                    item = stripped[2:].strip().strip("'\"")
+                    pr_paths.add(item)
+
+        self.assertIn(
+            "evidence/aaca-evidence-api/migrations/**",
+            pr_paths,
+            "multicloud-validate.yml deve incluir 'evidence/aaca-evidence-api/migrations/**' em on.pull_request.paths",
+        )
+        for mig_dir in linter.DEFAULT_MIGRATION_DIRS:
+            self.assertIn(
+                f"{mig_dir}/**",
+                pr_paths,
+                f"multicloud-validate.yml on.pull_request.paths omite '{mig_dir}/**'",
+            )
 
     def test_rejects_duplicate_index_definition(self) -> None:
         # 1. Duplicação dentro de uma única migração falha fechado.

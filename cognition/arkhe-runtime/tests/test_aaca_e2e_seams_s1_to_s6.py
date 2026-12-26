@@ -705,3 +705,60 @@ def test_ast_guard_forbids_duplicate_ece_or_conformal_report_definitions() -> No
         "Redefinição paralela de EceReport/ConformalCoverageReport proibida fora de "
         f"{canonical_file}: {violations}"
     )
+
+
+def test_single_source_of_truth_no_duplicate_asm_or_belief_modules() -> None:
+    """Guarda AST F2/M1: garante fonte única de ASM e `BeliefState` em `autonomous_state_management.py`."""
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    canonical_file = "autonomous_state_management.py"
+    deleted_legacy_module = runtime_pkg_dir / "autonomous_state_manager.py"
+
+    assert not deleted_legacy_module.exists(), (
+        f"Módulo paralelo legado deve permanecer deletado: {deleted_legacy_module}"
+    )
+
+    canonical_symbols = {
+        "BeliefKind",
+        "BeliefRecord",
+        "BeliefConflictRecord",
+        "BeliefStateSnapshot",
+        "BeliefStateStore",
+        "BeliefStateError",
+        "InMemoryBeliefStateStore",
+        "AutonomousStateController",
+        "WormGraphAsmStateManager",
+    }
+
+    canonical_defined: set[str] = set()
+    duplicate_definitions: list[str] = []
+    legacy_imports: list[str] = []
+
+    for py_file in sorted(runtime_pkg_dir.rglob("*.py")):
+        rel = py_file.relative_to(runtime_pkg_dir).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in canonical_symbols:
+                if py_file.name == canonical_file:
+                    canonical_defined.add(node.name)
+                else:
+                    duplicate_definitions.append(f"{rel}:{node.lineno}: class {node.name}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "autonomous_state_manager" in alias.name:
+                        legacy_imports.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if "autonomous_state_manager" in mod:
+                    legacy_imports.append(f"{rel}:{node.lineno}: from {mod} import ...")
+
+    assert canonical_symbols.issubset(canonical_defined), (
+        f"Contratos canônicos ASM/BeliefState ausentes em {canonical_file}: "
+        f"faltando {sorted(canonical_symbols - canonical_defined)}"
+    )
+    assert not duplicate_definitions, (
+        f"Definições paralelas de ASM/BeliefState proibidas fora de {canonical_file}: "
+        f"{duplicate_definitions}"
+    )
+    assert not legacy_imports, (
+        f"Imports proibidos do módulo deletado `autonomous_state_manager`: {legacy_imports}"
+    )

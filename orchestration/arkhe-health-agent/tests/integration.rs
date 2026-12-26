@@ -1,7 +1,10 @@
 use arkhe_health_agent::{
     cache::spawn_probe_runner,
     config::{AgentConfig, ProbeScope, ProbeSpec, ProbeTarget},
-    probers::{build_probers, ProbeOutcome, Prober},
+    probers::{
+        build_probers, ProbeOutcome, Prober, MAX_HTTP_PROBE_BODY_BYTES,
+        MAX_UNIX_PROBE_RESPONSE_BYTES,
+    },
     server::{router, AppState, HealthResponse},
 };
 use async_trait::async_trait;
@@ -517,11 +520,217 @@ async fn unix_ipc_and_http_service_manifests_return_503_when_targets_fail() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 503);
-    let body: HealthResponse = resp.json().await.unwrap();
+    let body: HealthResponse = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
     assert_eq!(body.service, "arkhe-jules-safety-sidecar");
     assert_eq!(body.status, "not_ready");
 
     let _ = shutdown_tx.send(true);
     let _ = runner_handle.await;
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn http_probe_rejects_oversized_body_and_redirects_fail_closed() {
+    use axum::http::{header, StatusCode};
+
+    // 1. Upstream HTTP que retorna 302 -> /ok (onde /ok retorna 200 "OK")
+    //    e /oversized que retorna corpo > 64 KiB contendo "OK".
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_app = Router::new()
+        .route(
+            "/redirect",
+            get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/ok")]) }),
+        )
+        .route("/ok", get(|| async { "OK" }))
+        .route(
+            "/oversized",
+            get(|| async { format!("OK{}", "A".repeat(MAX_HTTP_PROBE_BODY_BYTES)) }),
+        );
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    // 2. Upstream HTTP com Transfer-Encoding: chunked (sem Content-Length) enviando > 64 KiB.
+    let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    let chunked_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = chunked_listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if sock.write_all(header).await.is_err() {
+                    return;
+                }
+                let first_chunk = b"2\r\nOK\r\n";
+                if sock.write_all(first_chunk).await.is_err() {
+                    return;
+                }
+                let block = vec![b'B'; 4096];
+                let block_header = format!("{:x}\r\n", block.len());
+                let blocks = (MAX_HTTP_PROBE_BODY_BYTES / block.len()) + 2;
+                for _ in 0..blocks {
+                    if sock.write_all(block_header.as_bytes()).await.is_err()
+                        || sock.write_all(&block).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Caso A: redirecionamento 302 -> /ok deve ser rejeitado (fail-closed -> /readyz 503).
+    let redirect_cfg = AgentConfig {
+        service: "http-redirect-check".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 150,
+        shutdown_grace_ms: 0,
+        probes: vec![ProbeSpec {
+            name: "http-redirect".into(),
+            scope: ProbeScope::Readiness,
+            timeout_ms: 1000,
+            target: ProbeTarget::Http {
+                url: format!("http://{upstream_addr}/redirect"),
+                method: "GET".into(),
+                expected_status_min: 200,
+                expected_status_max: 299,
+                expected_body_contains: Some("OK".into()),
+            },
+        }],
+    };
+    let (redirect_base_url, redirect_shutdown, redirect_runner, redirect_server) =
+        spawn_agent_http(redirect_cfg).await;
+    let res = client
+        .get(format!("{redirect_base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "not_ready");
+    assert!(!body.checks[0].ok);
+    let _ = redirect_shutdown.send(true);
+    let _ = redirect_runner.await;
+    redirect_server.abort();
+
+    // Caso B: corpo > 64 KiB com Content-Length e expected_body_contains deve falhar (/readyz 503).
+    let oversized_cfg = AgentConfig {
+        service: "http-oversized-check".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 150,
+        shutdown_grace_ms: 0,
+        probes: vec![
+            ProbeSpec {
+                name: "http-oversized-cl".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Http {
+                    url: format!("http://{upstream_addr}/oversized"),
+                    method: "GET".into(),
+                    expected_status_min: 200,
+                    expected_status_max: 299,
+                    expected_body_contains: Some("OK".into()),
+                },
+            },
+            ProbeSpec {
+                name: "http-oversized-chunked".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Http {
+                    url: format!("http://{chunked_addr}/oversized-chunked"),
+                    method: "GET".into(),
+                    expected_status_min: 200,
+                    expected_status_max: 299,
+                    expected_body_contains: Some("OK".into()),
+                },
+            },
+        ],
+    };
+    let (oversized_base_url, oversized_shutdown, oversized_runner, oversized_server) =
+        spawn_agent_http(oversized_cfg).await;
+    let res = client
+        .get(format!("{oversized_base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "not_ready");
+    assert!(body.checks.iter().all(|c| !c.ok));
+
+    let _ = oversized_shutdown.send(true);
+    let _ = oversized_runner.await;
+    oversized_server.abort();
+    upstream_handle.abort();
+    chunked_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_probe_rejects_oversized_response_fail_closed() {
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("oversized.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let ipc_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_ok() {
+                    let prefix = br#"{"ok":true,"pad":""#;
+                    if write_half.write_all(prefix).await.is_err() {
+                        return;
+                    }
+                    let payload = vec![b'A'; MAX_UNIX_PROBE_RESPONSE_BYTES + 1024];
+                    let _ = write_half.write_all(&payload).await;
+                    let _ = write_half.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let cfg = AgentConfig {
+        service: "unix-oversized-check".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 150,
+        shutdown_grace_ms: 0,
+        probes: vec![ProbeSpec {
+            name: "unix-oversized".into(),
+            scope: ProbeScope::Readiness,
+            timeout_ms: 1000,
+            target: ProbeTarget::Unix {
+                path: sock_path.display().to_string(),
+                payload: Some(r#"{"command":"status"}"#.into()),
+                expected_response_contains: Some(r#""ok":true"#.into()),
+            },
+        }],
+    };
+
+    let (base_url, shutdown_tx, runner_handle, server_handle) = spawn_agent_http(cfg).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "not_ready");
+    assert!(!body.checks[0].ok);
+
+    let _ = shutdown_tx.send(true);
+    let _ = runner_handle.await;
+    server_handle.abort();
+    ipc_handle.abort();
 }

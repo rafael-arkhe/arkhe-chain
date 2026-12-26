@@ -45,16 +45,16 @@ fn format_grounded_user_prompt(query: &str, chunks: &[StoredChunk]) -> String {
 fn grounded_answer_json_schema() -> serde_json::Value {
     json!({
         "type": "object",
-        "required": ["answer", "claims"],
         "additionalProperties": false,
+        "required": ["answer", "claims"],
         "properties": {
             "answer": { "type": "string" },
             "claims": {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["text", "evidence_id"],
                     "additionalProperties": false,
+                    "required": ["text", "evidence_id"],
                     "properties": {
                         "text": { "type": "string" },
                         "evidence_id": { "type": "string" }
