@@ -29,19 +29,43 @@ EXPECTED_6_STATUSES = {
     "ADJUDICATED_DEFERRED",
 }
 
-EXPECTED_OWNER_BY_PREFIX = (
-    ("C1-", ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft")),
-)
-EXPECTED_V04_INVARIANTS = frozenset({"I-01a", "I-01b", "I-03", "I-04", "I-05", "I-07", "I-09", "I-10", "I-11"})
+EXPECTED_EXACT_SCOPE: dict[str, tuple[str, str]] = {
+    "C1-I03": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
+    "C1-I08": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
+    "C1-I09": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
+    "C1-I10": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
+    "C1-I12": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
+    "C1-I14": ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft"),
+    "I-01a": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-01b": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-03": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-04": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-05": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-07": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-09": ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft"),
+    "I-12": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+    "I-13": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+    "I-15": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+    "I-16": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+    "I-18": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+    "I-19": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+    "I-20": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
+}
+
+NORMATIVE_CORE_EDGES: frozenset[tuple[str, str]] = frozenset({
+    ("F4.5-D01 (2.1)", "F4.5-D03 (2.3)"),
+    ("F4.5-D02 (2.2)", "F4.5-D06 (2.6)"),
+    ("F4.5-D04 (2.4)", "F4.5-D05 (2.5)"),
+    ("F4.5-D04 (2.4)", "F4.5-D09 (2.9)"),
+    ("F4.5-D06 (2.6)", "F4.5-D07 (2.7)"),
+    ("F4.5-D07 (2.7)", "F4.5-D08 (2.8)"),
+})
 
 
 def _expected_scope(inv_id: str) -> tuple[str, str]:
-    for prefix, scope in EXPECTED_OWNER_BY_PREFIX:
-        if inv_id.startswith(prefix):
-            return scope
-    if inv_id in EXPECTED_V04_INVARIANTS:
-        return ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft")
-    return ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft")
+    if inv_id not in EXPECTED_EXACT_SCOPE:
+        raise KeyError(f"UNKNOWN_INVARIANT_ID:{inv_id}")
+    return EXPECTED_EXACT_SCOPE[inv_id]
 
 
 def _parse_tz_aware_utc(ts: Any) -> datetime | None:
@@ -57,7 +81,12 @@ def _parse_tz_aware_utc(ts: Any) -> datetime | None:
 
 
 def _is_finite_non_negative(val: Any) -> bool:
-    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val) and val >= 0
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(val) and val >= 0
+    except OverflowError:
+        return False
 
 
 def is_dag(nodes_list: list[str], edges: list[dict[str, str]]) -> tuple[bool, str]:
@@ -105,7 +134,10 @@ def apply_r06_transition(
         return False, "LIMITATIONS_REQUIRED"
     downstream_record["decision_status"] = new_status
     if limitations:
-        downstream_record.setdefault("consequences_for_other_decisions", []).extend(limitations)
+        existing = downstream_record.setdefault("consequences_for_other_decisions", [])
+        for lim in limitations:
+            if lim not in existing:
+                existing.append(lim)
     return True, "ALLOWED"
 
 
@@ -128,7 +160,7 @@ def validate_observability_policy(
         return False, "INVALID_OR_NAIVE_TIMESTAMP"
     if decl > ws:
         return False, "POLICY_DECLARED_AFTER_WINDOW_START"
-    if target_event_class not in policy["event_class_covered"]:
+    if not isinstance(policy["event_class_covered"], list) or target_event_class not in policy["event_class_covered"]:
         return False, "EVENT_CLASS_NOT_COVERED"
     max_gap = policy["max_tolerable_gap_duration_seconds"]
     if not _is_finite_non_negative(gap_duration_seconds) or not _is_finite_non_negative(max_gap):
@@ -165,8 +197,10 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
         self.assertEqual(is_dag(nodes_list, edges + [edges[0]])[1], "DUPLICATE_EDGE")
         cyclic = edges + [{"from": "F4.5-D10 (2.10)", "to": "F4.5-D01 (2.1)", "reason": "synthetic cycle"}]
         self.assertEqual(is_dag(nodes_list, cyclic)[1], "CYCLE_DETECTED")
-        d10_sources = {e["from"] for e in edges if e["to"] == "F4.5-D10 (2.10)"}
-        self.assertEqual(d10_sources, set(nodes_list[:-1]))
+        actual_edges = {(e["from"], e["to"]) for e in edges}
+        expected_edges = NORMATIVE_CORE_EDGES | {(n, "F4.5-D10 (2.10)") for n in nodes_list[:-1]}
+        self.assertEqual(actual_edges, expected_edges)
+        self.assertEqual(len(edges), 15)
 
     def test_t09_both_digests_and_cell_equality(self) -> None:
         self.assertEqual(hashlib.sha256(V3_HIST_PATH.read_bytes()).hexdigest(), self.v21["source_refs"]["matrix_v0_3_historical_sha256"])
@@ -182,6 +216,9 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
         self.assertEqual(apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=[], upstream_statuses=[])[1], "LIMITATIONS_REQUIRED")
         ok, _ = apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=["low-prevalence"], upstream_statuses=["ADJUDICATED_ACCEPTED"])
         self.assertTrue(ok)
+        # Re-applying the same transition must be idempotent (no duplicate limitations)
+        ok2, _ = apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=["low-prevalence"], upstream_statuses=["ADJUDICATED_ACCEPTED"])
+        self.assertTrue(ok2)
         self.assertEqual(rec["decision_status"], "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS")
         self.assertEqual(rec["consequences_for_other_decisions"], ["low-prevalence"])
 
@@ -196,8 +233,9 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
             "evidence_ref": "ev-pol-01",
         }
         self.assertTrue(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=5)[0])
-        for bad_dur in (-1, math.nan, math.inf, False):
+        for bad_dur in (-1, math.nan, math.inf, False, 10**400):
             self.assertEqual(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=bad_dur)[1], "INVALID_GAP_DURATION")  # type: ignore[arg-type]
+        self.assertEqual(validate_observability_policy(dict(good, event_class_covered="POLICY_VIOLATION"), window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "EVENT_CLASS_NOT_COVERED")
         self.assertEqual(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=6)[1], "GAP_DURATION_EXCEEDS_POLICY_MAX")
         naive = dict(good, declared_at_utc="2026-12-26T09:00:00")
         self.assertEqual(validate_observability_policy(naive, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "INVALID_OR_NAIVE_TIMESTAMP")
