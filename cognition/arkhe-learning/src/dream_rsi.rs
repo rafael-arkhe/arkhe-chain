@@ -31,9 +31,11 @@ use arkhe_world_model::{
     LinearScmBaselineSimulator,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use unicode_normalization::UnicodeNormalization;
 
 pub const SHADOW_EVAL_KIND: &str = "arkhe/shadow-evaluation/v1";
 pub const ROLLBACK_PLAN_KIND: &str = "arkhe/rollback-plan/v1";
@@ -113,6 +115,157 @@ fn verify_evaluator_signature(
         .map_err(|_| "Ed25519 evaluator signature verification failed")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum F01DuplicateKeyKind {
+    Exact,
+    NfcCollision,
+}
+
+struct StrictF01JsonKeyGuard<'a>(&'a mut Option<F01DuplicateKeyKind>);
+
+impl<'de> DeserializeSeed<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("valid F0.1 JSON value without duplicate or NFC-colliding keys")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element_seed(StrictF01JsonKeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen_raw = HashSet::new();
+        let mut seen_nfc = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen_raw.insert(key.clone()) {
+                *self.0 = Some(F01DuplicateKeyKind::Exact);
+                return Err(de::Error::custom("duplicate JSON key"));
+            }
+            let nfc_key: String = key.nfc().collect();
+            if !seen_nfc.insert(nfc_key) {
+                *self.0 = Some(F01DuplicateKeyKind::NfcCollision);
+                return Err(de::Error::custom(
+                    "duplicate JSON key after NFC normalization",
+                ));
+            }
+            map.next_value_seed(StrictF01JsonKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodifica um slice JSON na fronteira de atestação shadow sob a invariante estrita F0.1:
+/// valida UTF-8, rejeita em modo fail-closed chaves JSON duplicadas (exatas ou após
+/// normalização Unicode NFC) em qualquer nível de aninhamento e bytes excedentes após o
+/// valor raiz, antes de desserializar o tipo alvo `T`.
+#[allow(dead_code)]
+pub(crate) fn decode_strict_f01_json_slice<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, DreamRsiError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        DreamRsiError::MalformedAttestationPayload("attestation payload is not valid UTF-8")
+    })?;
+    let mut duplicate = None;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let scan = StrictF01JsonKeyGuard(&mut duplicate).deserialize(&mut deserializer);
+    if let Some(kind) = duplicate {
+        let reason = match kind {
+            F01DuplicateKeyKind::Exact => {
+                "duplicate JSON key in attestation payload (F0.1 violation)"
+            }
+            F01DuplicateKeyKind::NfcCollision => {
+                "duplicate JSON key after NFC normalization in attestation payload (F0.1 violation)"
+            }
+        };
+        return Err(DreamRsiError::MalformedAttestationPayload(reason));
+    }
+    scan.map_err(|_| {
+        DreamRsiError::MalformedAttestationPayload("malformed JSON in attestation payload")
+    })?;
+    deserializer.end().map_err(|_| {
+        DreamRsiError::MalformedAttestationPayload(
+            "trailing bytes after JSON value in attestation payload",
+        )
+    })?;
+    serde_json::from_str(text).map_err(|_| {
+        DreamRsiError::MalformedAttestationPayload("failed to decode attestation payload JSON")
+    })
+}
+
 /// Canonical host-computed evaluation payload for a single shadow case.
 /// Produced and Ed25519-signed by an isolated host evaluator outside `arkhe-learning`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +301,10 @@ pub struct SignedShadowReportAttestation {
     pub evaluator_signature: Vec<u8>,
 }
 
+/// Configuração de comparação da execução sombra Dream-RSI.
+///
+/// Invariante F0.1: deve ser desserializada em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowComparisonConfig {
     pub min_cases: u32,
@@ -168,6 +325,10 @@ impl Default for ShadowComparisonConfig {
     }
 }
 
+/// Relatório agregado da execução sombra Dream-RSI autenticado na fronteira de atestação.
+///
+/// Invariante F0.1: deve ser desserializado em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowRunReport {
     pub baseline_ref: Digest32,
@@ -906,6 +1067,10 @@ pub struct ShadowTraceEntry {
     pub evaluator_signature: Vec<u8>,
 }
 
+/// Entrada estruturada de comparação de traces em execução sombra Dream-RSI.
+///
+/// Invariante F0.1: deve ser desserializada em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowRunInput {
     pub baseline_ref: Digest32,
@@ -917,6 +1082,10 @@ pub struct ShadowRunInput {
     pub max_ece_regression_bps: i32,
 }
 
+/// Métricas agregadas calculadas a partir dos traces autenticados da execução sombra.
+///
+/// Invariante F0.1: deve ser desserializada em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowMetrics {
     pub total_tasks: u32,
