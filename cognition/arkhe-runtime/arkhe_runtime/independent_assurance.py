@@ -6037,17 +6037,39 @@ class AGIValidationGate:
         self,
         bundle: DbAsiAssessmentBundle | None,
         *,
-        engine: DbAsiEngineProtocol | None = None,
+        recovery_determinism_report: RecoveryDeterminismReport | None = None,
         recovery_report: RecoveryDeterminismReport | None = None,
+        engine: DbAsiEngineProtocol | None = None,
         v6_verifier: IndependentV6VerifierProtocol | None = None,
         now: int | None = None,
     ) -> ValidationGateDecision:
-        """Avalia fail-closed um pacote `DB-ASI-I01..I15` acoplado ao `AGIValidationGate`.
+        """Alias compatível para `evaluate_db_asi_bundle` com exigência fail-closed de `DB-T30` + `V6`."""
+        return self.evaluate_db_asi_bundle(
+            bundle,
+            recovery_determinism_report=recovery_determinism_report,
+            recovery_report=recovery_report,
+            engine=engine,
+            v6_verifier=v6_verifier,
+            now=now,
+        )
+
+    def evaluate_db_asi_bundle(
+        self,
+        bundle: DbAsiAssessmentBundle | None,
+        *,
+        recovery_determinism_report: RecoveryDeterminismReport | None = None,
+        recovery_report: RecoveryDeterminismReport | None = None,
+        engine: DbAsiEngineProtocol | None = None,
+        v6_verifier: IndependentV6VerifierProtocol | None = None,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Avalia fail-closed um pacote `DB-ASI-I01..I15` + evidência `DB-T30`/`V6` no `AGIValidationGate`.
 
         Preserva `global_agi_validated = False` em todos os caminhos e bloqueia
-        qualquer ausência de evidência, erro tipado (`ErrProhibitedLocalFsyncInF3`,
-        `ErrStaleCommitSeq`, `ErrWrongPartition`, `TM-DB-19`) ou invariante
-        `DB-ASI-I01..I15` não verificado.
+        qualquer ausência de evidência (`bundle` ou `recovery_determinism_report`),
+        erro tipado (`ErrProhibitedLocalFsyncInF3`, `ErrStaleCommitSeq`,
+        `ErrWrongPartition`, `TM-DB-19`), invariante `DB-ASI-I01..I15` não verificado
+        ou relatório `DB-T30`/`V6` sem 3/3 níveis `PASS`.
         """
         from arkhe_runtime.aaca_db_arch_contracts import (
             AacaDbArchError,
@@ -6069,6 +6091,7 @@ class AGIValidationGate:
                 metadata={
                     "db_asi_verified": False,
                     "db_asi_status": DbAsiVerdictStatus.NOT_VERIFIED.value,
+                    "db_t30_v6_verified": False,
                 },
             )
 
@@ -6091,6 +6114,7 @@ class AGIValidationGate:
                     "db_asi_verified": False,
                     "db_asi_status": DbAsiVerdictStatus.REJECTED.value,
                     "db_asi_error": str(exc),
+                    "db_t30_v6_verified": False,
                 },
             )
 
@@ -6105,6 +6129,7 @@ class AGIValidationGate:
             "db_asi_canonical_digest": verdict.canonical_digest,
             "db_asi_bundle_digest": verdict.bundle_digest,
             "db_asi_verdict": verdict.to_dict(),
+            "db_t30_v6_verified": False,
         }
 
         if not verdict.verified:
@@ -6125,10 +6150,46 @@ class AGIValidationGate:
                 metadata=db_asi_metadata,
             )
 
-        if recovery_report is None:
+        if (
+            recovery_determinism_report is not None
+            and recovery_report is not None
+            and recovery_determinism_report is not recovery_report
+        ):
             db_asi_metadata["db_t30_recovery_verified"] = False
             db_asi_metadata["db_t30_v6_verified"] = False
-            db_asi_metadata["db_t30_v6_reason_codes"] = [REASON_MISSING_DB_T30_RECOVERY_REPORT]
+            db_asi_metadata["db_t30_v6_reason_codes"] = [
+                REASON_V6_RECOVERY_VERIFICATION_FAILED,
+                "conflicting_db_t30_recovery_report_arguments",
+            ]
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=(
+                    REASON_V6_RECOVERY_VERIFICATION_FAILED,
+                    "conflicting_db_t30_recovery_report_arguments",
+                ),
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
+        effective_recovery_report = (
+            recovery_determinism_report
+            if recovery_determinism_report is not None
+            else recovery_report
+        )
+
+        if effective_recovery_report is None:
+            missing_reasons = (
+                REASON_MISSING_DB_T30_RECOVERY_REPORT,
+                "missing_db_t30_v6_recovery_determinism_report",
+            )
+            db_asi_metadata["db_t30_recovery_verified"] = False
+            db_asi_metadata["db_t30_v6_verified"] = False
+            db_asi_metadata["db_t30_v6_reason_codes"] = list(missing_reasons)
             return self._build_decision(
                 bundle_digest=verdict.bundle_digest,
                 status=AssuranceGateStatus.NOT_DEMONSTRATED,
@@ -6136,19 +6197,22 @@ class AGIValidationGate:
                 verified_external_evaluators=(),
                 verified_blind_replications=(),
                 divergence_report=None,
-                reasons=(REASON_MISSING_DB_T30_RECOVERY_REPORT,),
+                reasons=missing_reasons,
                 evaluated_at=effective_now,
                 metadata=db_asi_metadata,
             )
 
         from arkhe_runtime.aaca_db_recovery_contracts import AacaDbRecoveryError
-        from arkhe_runtime.aaca_db_recovery_verifier import IndependentV6Verifier
+        from arkhe_runtime.aaca_db_recovery_verifier import (
+            IndependentV6Verifier,
+            audit_recovery_determinism_report_v6,
+        )
 
         active_v6_verifier: IndependentV6VerifierProtocol = (
             v6_verifier if v6_verifier is not None else IndependentV6Verifier()
         )
         try:
-            v6_result = active_v6_verifier.verify_report(recovery_report)
+            v6_result = active_v6_verifier.verify_report(effective_recovery_report)
         except AacaDbRecoveryError as exc:
             db_asi_metadata["db_t30_recovery_verified"] = False
             db_asi_metadata["db_t30_v6_verified"] = False
@@ -6166,19 +6230,45 @@ class AGIValidationGate:
                 metadata=db_asi_metadata,
             )
 
-        db_asi_metadata["db_t30_recovery_verified"] = v6_result.v6_verified
-        db_asi_metadata["db_t30_v6_verified"] = v6_result.v6_verified
+        audit_ok, audit_reasons = audit_recovery_determinism_report_v6(effective_recovery_report)
+        v6_ok = v6_result.v6_verified and audit_ok
+        combined_v6_reasons = tuple(dict.fromkeys((*v6_result.reason_codes, *audit_reasons)))
+
+        db_asi_metadata["db_t30_recovery_verified"] = v6_ok
+        db_asi_metadata["db_t30_v6_verified"] = v6_ok
         db_asi_metadata["db_t30_v6_schema_valid"] = v6_result.schema_valid
-        db_asi_metadata["db_t30_v6_reason_codes"] = list(v6_result.reason_codes)
+        db_asi_metadata["db_t30_v6_reason_codes"] = list(combined_v6_reasons)
         db_asi_metadata["db_t30_recomputed_bundle_digest_sha256"] = (
             v6_result.recomputed_bundle_digest_sha256
         )
         db_asi_metadata["db_t30_v6_result"] = v6_result.to_dict()
+        if hasattr(effective_recovery_report, "verdict"):
+            db_asi_metadata["db_t30_verdict"] = effective_recovery_report.verdict.value
+            db_asi_metadata["db_t30_level1_mvcc_equivalent"] = (
+                effective_recovery_report.level1_mvcc_equivalent
+            )
+            db_asi_metadata["db_t30_level2_jcs_bitwise_equal"] = (
+                effective_recovery_report.level2_jcs_bitwise_equal
+            )
+            db_asi_metadata["db_t30_level3_crash_mid_recovery_idempotent"] = (
+                effective_recovery_report.level3_crash_mid_recovery_idempotent
+            )
+            db_asi_metadata["db_t30_passive_recovery_only"] = (
+                effective_recovery_report.passive_recovery_only
+            )
+            if effective_recovery_report.canonical_digest_bundle is not None:
+                db_asi_metadata["db_t30_bundle_digest_sha256"] = (
+                    effective_recovery_report.canonical_digest_bundle.bundle_digest_sha256
+                )
 
-        if not v6_result.v6_verified:
-            failure_reasons = (
-                REASON_V6_RECOVERY_VERIFICATION_FAILED,
-                *v6_result.reason_codes,
+        if not v6_ok:
+            failure_reasons = tuple(
+                dict.fromkeys(
+                    (
+                        REASON_V6_RECOVERY_VERIFICATION_FAILED,
+                        *combined_v6_reasons,
+                    )
+                )
             )
             return self._build_decision(
                 bundle_digest=verdict.bundle_digest,
@@ -6192,8 +6282,8 @@ class AGIValidationGate:
                 metadata=db_asi_metadata,
             )
 
-        db_asi_metadata["db_t30_crash_id"] = recovery_report.crash_id
-        db_asi_metadata["db_t30_recovered_seq"] = recovery_report.recovered_seq
+        db_asi_metadata["db_t30_crash_id"] = effective_recovery_report.crash_id
+        db_asi_metadata["db_t30_recovered_seq"] = effective_recovery_report.recovered_seq
 
         return self._build_decision(
             bundle_digest=verdict.bundle_digest,
@@ -6205,24 +6295,6 @@ class AGIValidationGate:
             reasons=("aaca_db_asi_invariants_verified_global_agi_not_demonstrated",),
             evaluated_at=effective_now,
             metadata=db_asi_metadata,
-        )
-
-    def evaluate_db_asi_bundle(
-        self,
-        bundle: DbAsiAssessmentBundle | None,
-        *,
-        engine: DbAsiEngineProtocol | None = None,
-        recovery_report: RecoveryDeterminismReport | None = None,
-        v6_verifier: IndependentV6VerifierProtocol | None = None,
-        now: int | None = None,
-    ) -> ValidationGateDecision:
-        """Alias canônico de `evaluate_db_asi()` com contrato `DB-T30` + `V6`."""
-        return self.evaluate_db_asi(
-            bundle,
-            engine=engine,
-            recovery_report=recovery_report,
-            v6_verifier=v6_verifier,
-            now=now,
         )
 
 
