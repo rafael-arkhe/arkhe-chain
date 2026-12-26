@@ -558,8 +558,8 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         ) {
             revert InvalidAuthorityBinding();
         }
-        if (grant.expiresAt != 0 && grant.expiresAt <= block.timestamp) {
-            revert InvalidAuthorityBinding();
+        if (grant.expiresAt <= block.timestamp) {
+            revert InvalidExpiration();
         }
         _validateOperationalEnvelope(grant.modelId, envelope);
 
@@ -731,7 +731,7 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         if (revokedDigests[record.seamDigest] || revokedDigests[record.tokenDigest]) {
             return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_SEAM_S7_REVOKED, bytes32(0));
         }
-        if (record.expiresAt != 0 && block.timestamp >= record.expiresAt) {
+        if (record.expiresAt == 0 || block.timestamp >= record.expiresAt) {
             return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
         }
         // Fail-closed para registros legados sem digest válido de protocolo de refutação pré-registrado.

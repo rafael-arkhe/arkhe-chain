@@ -847,7 +847,7 @@ contract AegisSafetyPlaneTest is Test {
                 messageHash: messageHash2,
                 signerKey: signerKey,
                 tokenDigest: keccak256("authority-token-l9-002"),
-                expiresAt: 0,
+                expiresAt: uint64(block.timestamp + 3600),
                 preregRefutationHash: preregHash2
             })
         );
