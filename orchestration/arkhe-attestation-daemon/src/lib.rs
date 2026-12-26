@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod ledger;
 pub mod verifier;
 
+pub use arkhe_kernel::ConstitutionalTransitionCheck;
 pub use arkhe_tee::{
     evaluate_window_closing_alert, parse_expected_model_digest, verify_model_promotion_receipt,
     AacaEpistemicState, AacaFormalProofRef, AacaModelBinding, AdversarialVulnerabilityLevel,

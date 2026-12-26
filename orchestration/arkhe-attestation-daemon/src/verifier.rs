@@ -31,7 +31,7 @@ use arkhe_kernel::{
         ConstitutionalAttestationPayload, SignedConstitutionalAttestation,
         CONSTITUTIONAL_ATTESTATION_VERSION, DEFAULT_ATTESTATION_WINDOW_SECS,
     },
-    constitutional::default_constitutional_enforcer,
+    constitutional::{default_constitutional_enforcer, ConstitutionalTransitionCheck},
 };
 use arkhe_tee::{
     verify_model_promotion_receipt, ComputeAttestationPolicy, ComputeMeteringReceipt,
@@ -221,6 +221,11 @@ pub struct AttestationRequest {
     /// automática do alerta `WINDOW_CLOSING` (`COMP-G4`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fab_concentration_snapshot: Option<FabConcentrationSnapshot>,
+    /// Transição constitucional tipada opcional (`Φ_C` e efeito declarado na Camada 0)
+    /// exigida em modo fail-closed para `OperationClass::GovernanceRelease` e
+    /// `OperationClass::AutonomousExpansion` (`INV-ARKHE-17`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constitutional_transition: Option<ConstitutionalTransitionCheck>,
 }
 
 /// Telemetria canônica calculada internamente pelo serviço verificador isolado.
