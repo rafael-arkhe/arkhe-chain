@@ -28,11 +28,13 @@ const {
 } = await import('../lib/client.ts');
 const {
   DEFAULT_TEAM_HUB_QUERY,
+  DEFAULT_TEAM_INVITATION_FILTERS,
   MAX_BULK_CSV_BYTES,
   TEAM_MEMBERS_CSV_HEADERS,
   parseTeamHubQuery,
   serializeTeamHubQuery,
   applyTeamHubFilterChange,
+  hasActiveInvitationFilters,
   formatTeamMembersCsv,
   readValidatedBulkCsvFile,
 } = await import('../lib/team-hub-view.ts');
@@ -927,4 +929,59 @@ test('readValidatedBulkCsvFile rejects empty and oversized CSV files before read
   assert.equal(bulkInputText, 'ana@corp.com,author');
   assert.deepEqual(appliedImports, [{ content: 'ana@corp.com,author', role: 'author' }]);
   assert.equal(batchDrawerError, '');
+});
+
+test('hasActiveInvitationFilters detects active local invitation filters without adding URL params', () => {
+  assert.deepEqual(DEFAULT_TEAM_INVITATION_FILTERS, {
+    q: '',
+    role: 'all',
+    status: 'all',
+  });
+
+  assert.equal(hasActiveInvitationFilters(), false);
+  assert.equal(hasActiveInvitationFilters(null), false);
+  assert.equal(hasActiveInvitationFilters(DEFAULT_TEAM_INVITATION_FILTERS), false);
+  assert.equal(
+    hasActiveInvitationFilters({ q: '   ', role: 'all', status: 'all' }),
+    false,
+  );
+  assert.equal(
+    hasActiveInvitationFilters({ q: '', role: 'ALL', status: 'ALL' }),
+    false,
+  );
+
+  assert.equal(
+    hasActiveInvitationFilters({ q: 'ana@corp.com', role: 'all', status: 'all' }),
+    true,
+  );
+  assert.equal(
+    hasActiveInvitationFilters({ q: '  bruno  ', role: 'all', status: 'all' }),
+    true,
+  );
+  assert.equal(
+    hasActiveInvitationFilters({ q: '', role: 'reviewer', status: 'all' }),
+    true,
+  );
+  assert.equal(
+    hasActiveInvitationFilters({ q: '', role: 'all', status: 'pending' }),
+    true,
+  );
+  assert.equal(
+    hasActiveInvitationFilters({ q: '', role: 'author', status: 'expired' }),
+    true,
+  );
+
+  // URL serializer remains scoped to tab + members filters (no iq/irole/istatus/ipage)
+  const serializedInvitationsTab = serializeTeamHubQuery({
+    tab: 'invitations',
+    q: '',
+    role: 'all',
+    status: 'all',
+    page: 1,
+  });
+  assert.equal(serializedInvitationsTab, 'tab=invitations');
+  assert.equal(serializedInvitationsTab.includes('iq='), false);
+  assert.equal(serializedInvitationsTab.includes('irole='), false);
+  assert.equal(serializedInvitationsTab.includes('istatus='), false);
+  assert.equal(serializedInvitationsTab.includes('ipage='), false);
 });
