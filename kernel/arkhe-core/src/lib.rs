@@ -1,4 +1,5 @@
 pub mod agi_params_digest;
+pub mod belief_state;
 pub mod custody;
 pub mod decision;
 pub mod digest;
@@ -19,6 +20,10 @@ pub mod work;
 pub mod worker;
 pub mod workload_identity;
 
+pub use belief_state::{
+    verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
+    BeliefStateError, BeliefStateSnapshot, BELIEF_STATE_SCHEMA_VERSION, BELIEF_UNCERTAINTY_MAX_BPS,
+};
 pub use digest::Digest32;
 pub use egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
 pub use error::CoreCompatError;
