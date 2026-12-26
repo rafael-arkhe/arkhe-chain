@@ -62,6 +62,72 @@ DEFAULT_MAX_FORGETTING = 0.15
 DEFAULT_MAX_WEIGHT_DELTA_BPS = 5000
 
 
+def _strict_json_loads(raw: str, *, reason: str = "invalid_strict_json") -> Any:
+    """Desserializa JSON em modo fail-closed (disciplina F0.1).
+
+    Rejeita constantes numéricas não finitas (`NaN`, `Infinity`, `-Infinity`) via
+    `parse_constant`, chaves duplicadas via `object_pairs_hook` e sintaxe JSON inválida.
+    """
+    if not isinstance(raw, str):
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: entrada JSON estrita deve ser str, obtido {type(raw).__name__}.",
+            reason=reason,
+        )
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: constante JSON não finita proibida: {token!r}.",
+            reason=reason,
+        )
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise EvaluationReceiptError(
+                    f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}.",
+                    reason=reason,
+                )
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except EvaluationReceiptError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: JSON inválido: {exc}.",
+            reason=reason,
+        ) from exc
+
+
+def _strict_json_dumps(
+    payload: Any,
+    *,
+    sort_keys: bool = True,
+    separators: tuple[str, str] | None = None,
+    reason: str = "invalid_strict_json_payload",
+) -> str:
+    """Serializa payload JSON em modo fail-closed (`allow_nan=False`)."""
+    try:
+        return json.dumps(
+            payload,
+            sort_keys=sort_keys,
+            separators=separators,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: payload JSON inválido ou não finito: {exc}.",
+            reason=reason,
+        ) from exc
+
+
 def _apply_resource_limits() -> None:
     """Aplica RLIMIT_CPU e RLIMIT_AS determinísticos como em `bridge_worker.py`."""
     if resource is None:
@@ -118,12 +184,13 @@ def _load_checkpoint_artifact(source: str | Path | Mapping[str, Any]) -> dict[st
                 reason="pickle_deserialization_forbidden",
             ) from exc
         try:
-            data = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
             raise EvaluationReceiptError(
                 f"FAIL_CLOSED: artefato de checkpoint não é JSON UTF-8 válido: {path}",
                 reason="invalid_checkpoint_json",
             ) from exc
+        data = _strict_json_loads(raw_text, reason="invalid_checkpoint_json")
     elif isinstance(source, Mapping):
         data = dict(source)
     else:
@@ -154,7 +221,14 @@ def _load_heldout_suite(
                 f"Suíte held-out não encontrada: {path}",
                 reason="missing_heldout_suite",
             )
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise EvaluationReceiptError(
+                f"FAIL_CLOSED: suíte held-out não é JSON UTF-8 válido: {path}",
+                reason="invalid_heldout_suite_json",
+            ) from exc
+        raw = _strict_json_loads(raw_text, reason="invalid_heldout_suite_json")
     elif isinstance(suite_source, Mapping):
         raw = dict(suite_source)
     else:
@@ -190,7 +264,7 @@ def _load_evaluator_signing_key() -> tuple[str, str]:
         )
     raw_text = path.read_text(encoding="utf-8").strip()
     if raw_text.startswith("{"):
-        parsed = json.loads(raw_text)
+        parsed = _strict_json_loads(raw_text, reason="invalid_evaluator_key_json")
         key_hex = str(parsed["private_key_hex"]).strip().lower()
         key_id = str(parsed.get("key_id", key_id)).strip() or key_id
     else:
@@ -557,11 +631,16 @@ class IsolatedEvaluatorClient:
         if self.config.mem_limit_bytes is not None:
             isolated_env["ARKHE_EVAL_MEM_LIMIT_BYTES"] = str(self.config.mem_limit_bytes)
 
+        serialized_payload = _strict_json_dumps(
+            payload,
+            sort_keys=True,
+            reason="invalid_evaluator_ipc_payload",
+        )
         started_perf = time.perf_counter()
         try:
             proc = subprocess.run(
                 [self.config.python_bin, "-s", "-m", "arkhe_runtime.eval_runner"],
-                input=json.dumps(payload, sort_keys=True),
+                input=serialized_payload,
                 capture_output=True,
                 text=True,
                 env=isolated_env,
@@ -581,7 +660,7 @@ class IsolatedEvaluatorClient:
                 reason="evaluator_subprocess_error",
             )
 
-        data = json.loads(proc.stdout)
+        data = _strict_json_loads(proc.stdout, reason="invalid_evaluator_ipc_response")
         receipt = EvaluationReceipt.from_mapping(data["receipt"])
         env_keys = tuple(str(k) for k in data.get("env_keys_seen", ()))
         if tracker is not None or drift_envelope is not None:
@@ -615,7 +694,7 @@ def main() -> int:
         raw = sys.stdin.read()
         if not raw.strip():
             raise ValueError("entrada JSON vazia")
-        payload = json.loads(raw)
+        payload = _strict_json_loads(raw, reason="invalid_evaluator_ipc_payload")
         if not isinstance(payload, dict):
             raise ValueError("payload JSON deve ser um objeto")
 
@@ -640,7 +719,14 @@ def main() -> int:
             "receipt_hash": receipt.receipt_hash(),
             "env_keys_seen": sorted(os.environ.keys()),
         }
-        sys.stdout.write(json.dumps(out, sort_keys=True, separators=(",", ":")))
+        sys.stdout.write(
+            _strict_json_dumps(
+                out,
+                sort_keys=True,
+                separators=(",", ":"),
+                reason="invalid_evaluator_ipc_response",
+            )
+        )
         sys.stdout.flush()
         return 0
     except Exception as exc:
