@@ -1,0 +1,2599 @@
+O documento abaixo consolida a proposta como uma especificação normativa de entrega de software. Ele estabelece contratos verificáveis para os pacotes, separa responsabilidades entre os planos AACA, define o formato de release, estabelece gates independentes de homologação e vincula os componentes aos repositórios existentes.
+
+Uma decisão importante foi incorporada: **a confirmação científica de AGI é uma condição externa de qualificação, não uma propriedade que o instalador possa declarar ou conceder a si próprio.**
+
+# `AACA-COMPLETE-SOFTWARE-DELIVERY-SPECIFICATION-v1.0-draft`
+
+**Document ID:** `AACA-COMPLETE-SOFTWARE-DELIVERY-SPECIFICATION`\
+**Version:** `1.0-draft`\
+**Date:** 26 December 2026\
+**Status:** `DRAFT` | `NOT_FROZEN` | `NOT_IMPLEMENTED_AS_A_COMPLETE_PRODUCT` | `NOT_HOMOLOGATED`\
+**Normative Scope:** AACA software packaging, distribution, installation, operation, verification and commercial delivery\
+**Classification:** Normative Engineering Specification\
+**Applies to:** AACA Runtime, Arkhe Control Plane, Arkhe Evidence Plane and their distribution packages
+
+---
+
+# 0. DECLARATION AND EPISTEMIC BOUNDARIES
+
+## 0.1 Purpose
+
+This specification defines the requirements for transforming AACA into a complete, distributable, installable, operable, maintainable and independently verifiable software product.
+
+The specification covers:
+
+1. Software package contracts.
+2. System architecture and component authority.
+3. Installation and deployment.
+4. Release structure and artifact provenance.
+5. Security, governance and containment.
+6. Data persistence and recovery.
+7. Evaluation and verification.
+8. Homologation and release approval.
+9. Repository traceability.
+10. Commercial delivery requirements.
+
+## 0.2 Fundamental distinction
+
+The following states MUST remain separate:
+
+| State                          | Meaning                                                                                     |
+| ------------------------------ | ------------------------------------------------------------------------------------------- |
+| `AGI_SCIENTIFICALLY_CONFIRMED` | Independent scientific evidence supports the declared AGI claim within a defined scope.     |
+| `SOFTWARE_IMPLEMENTED`         | The required software components exist in executable form.                                  |
+| `SOFTWARE_INTEGRATED`          | The components operate together through defined contracts.                                  |
+| `SOFTWARE_VERIFIED`            | Required verification procedures have passed and evidence is available.                     |
+| `SOFTWARE_HOMOLOGATED`         | An authorized homologation process has approved the specified release and deployment scope. |
+| `SOFTWARE_RELEASED`            | The approved release has been published and distributed.                                    |
+| `SOFTWARE_SUPPORTED`           | Maintenance, incident response and support obligations are active.                          |
+
+No state MUST be inferred from another.
+
+In particular:
+
+- Scientific AGI confirmation MUST NOT imply software completeness.
+- Software completeness MUST NOT imply scientific AGI confirmation.
+- A successful build MUST NOT imply operational verification.
+- A successful test MUST NOT imply independent replication.
+- A signed release MUST NOT imply scientific validity.
+- A model card MUST NOT be treated as an AGI certificate.
+
+## 0.3 Normative language
+
+The terms MUST, MUST NOT, SHOULD, SHOULD NOT and MAY express requirements and recommendations.
+
+A requirement is not considered satisfied by documentation alone unless its acceptance criterion explicitly concerns documentation.
+
+## 0.4 Initial status
+
+This specification is a design contract.
+
+It does not assert that:
+
+- AACA is a scientifically confirmed AGI.
+- All AACA modules are implemented.
+- All repositories are integrated.
+- All deployment targets are supported.
+- Security controls have passed independent testing.
+- A complete commercial release exists.
+
+---
+
+# 1. SYSTEM DELIVERY MODEL
+
+## 1.1 Product identity
+
+The proposed product identity is:
+
+**ARKHE AACA — Governed General Intelligence Platform**
+
+The platform is divided into three independently versioned but interoperable planes.
+
+### 1.1.1 AACA Runtime
+
+Responsible for cognitive execution.
+
+Includes:
+
+- BeliefState.
+- CognitiveCore.
+- Neural Substrate.
+- Orchestration.
+- Memory and continuity.
+- Planning and task execution.
+- Model and inference adapters.
+
+### 1.1.2 Arkhe Control Plane
+
+Responsible for authority and operational control.
+
+Includes:
+
+- RootPolicy.
+- Installation identity.
+- User and service identities.
+- Permissions.
+- ActionGate.
+- Execution authorization.
+- Isolation.
+- Revocation.
+- Kill switch.
+- Deployment and lifecycle management.
+
+### 1.1.3 Arkhe Evidence Plane
+
+Responsible for evidence and verification.
+
+Includes:
+
+- EffectLedger.
+- Audit records.
+- Provenance.
+- Cryptographic verification.
+- Evaluation records.
+- Release attestations.
+- Exportable evidence packages.
+
+## 1.2 Product boundary
+
+The product MUST distinguish:
+
+1. Cognitive proposal.
+2. Authorization decision.
+3. Execution.
+4. Observed effect.
+5. Evidence recording.
+6. Evaluation.
+7. Promotion of changes.
+
+The cognitive core MUST NOT be the sole authority for its own permissions, verification or promotion.
+
+## 1.3 Reference architecture
+
+```
+                    ADMINISTRATOR / USER
+                             |
+                     APPLICATION INTERFACE
+                             |
+                       API / SDK / CLI
+                             |
+        +--------------------+--------------------+
+        |                    |                    |
+   AACA RUNTIME         CONTROL PLANE        EVIDENCE PLANE
+        |                    |                    |
+    M1 BeliefState       M0 RootPolicy          M5 EffectLedger
+        |                    |                    |
+    M2 CognitiveCore     Identity / IAM          Audit
+        |                    |                    |
+    M3 Neural Substrate  M4 ActionGate           Verification
+        |                    |                    |
+    Orchestration        Containment             Provenance
+        |                    |                    |
+        +---------- Authorized Execution --------+
+                             |
+                      EXTERNAL ENVIRONMENT
+                             |
+                       OBSERVED EFFECTS
+                             |
+                        M5 EffectLedger
+                             |
+                         M1 BeliefState
+
+                    M6 ShadowForge
+                    ISOLATED EXPERIMENTS
+                             |
+                     VALIDATION / REVIEW
+                             |
+                    CONTROLLED PROMOTION
+```
+
+The diagram is conceptual. Actual interfaces, protocols, process boundaries and failure semantics MUST be defined in implementation contracts before integration is considered verified.
+
+---
+
+# 2. GLOBAL INVARIANTS
+
+The following invariants apply to every distribution modality.
+
+## 2.1 Invariant registry
+
+| ID            | Invariant                      | Formal condition                                                                                                  |
+| ------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `AACA-SD-I01` | Epistemic honesty              | `claim_status ≠ implementation_status`                                                                            |
+| `AACA-SD-I02` | Traceable provenance           | Every released artifact has an identifiable source and build provenance.                                          |
+| `AACA-SD-I03` | Authority separation           | Cognitive proposals cannot independently authorize protected actions.                                             |
+| `AACA-SD-I04` | Fail-closed authorization      | An unavailable or invalid authorization mechanism MUST NOT authorize protected actions.                           |
+| `AACA-SD-I05` | Evidence integrity             | Existing committed evidence MUST NOT be silently overwritten or rewritten.                                        |
+| `AACA-SD-I06` | Version identity               | Every deployment MUST identify its exact software and model versions.                                             |
+| `AACA-SD-I07` | Recovery consistency           | Recovery MUST detect invalid or divergent state before protected operation resumes.                               |
+| `AACA-SD-I08` | Controlled promotion           | Experimental changes MUST NOT enter production without validation and approval.                                   |
+| `AACA-SD-I09` | Least privilege                | Every identity receives only explicitly granted permissions.                                                      |
+| `AACA-SD-I10` | Independent verification       | A system MUST NOT be the sole verifier of its own critical claims.                                                |
+| `AACA-SD-I11` | Reproducible release           | Release inputs and build procedures MUST be recorded sufficiently to reproduce or independently verify the build. |
+| `AACA-SD-I12` | Explicit capability boundaries | Only capabilities declared and enabled in the approved deployment scope may be exposed.                           |
+| `AACA-SD-I13` | Tenant isolation               | One tenant MUST NOT access another tenant's protected data or authority.                                          |
+| `AACA-SD-I14` | Safe shutdown                  | Protected execution MUST be stoppable independently of cognitive cooperation.                                     |
+| `AACA-SD-I15` | No implicit inheritance        | Approval of a previous version MUST NOT automatically approve a changed version.                                  |
+
+## 2.2 Threat model
+
+| Invariant | Threat if violated                                                   |
+| --------- | -------------------------------------------------------------------- |
+| I01       | Marketing or technical claims exceed demonstrated capabilities.      |
+| I02       | Artifacts cannot be attributed to a trustworthy source.              |
+| I03       | An agent grants itself authority or bypasses external controls.      |
+| I04       | An authorization outage becomes an unintended permission grant.      |
+| I05       | Audit history can be manipulated or erased.                          |
+| I06       | Operators cannot establish which system actually ran.                |
+| I07       | Recovery restores inconsistent or corrupted state.                   |
+| I08       | Untested self-modifications enter production.                        |
+| I09       | Compromised identities gain excessive authority.                     |
+| I10       | Circular or self-referential verification produces false confidence. |
+| I11       | Release provenance becomes unverifiable.                             |
+| I12       | An installation exposes unapproved capabilities.                     |
+| I13       | Customer information crosses tenant boundaries.                      |
+| I14       | Shutdown depends on the system being shut down.                      |
+| I15       | Regressions or malicious changes inherit old approval.               |
+
+## 2.3 Enforcement and verification
+
+Every invariant MUST have:
+
+- An implementation owner.
+- An enforcement location.
+- At least one positive verification procedure.
+- At least one negative test where applicable.
+- A recorded result.
+- A defined failure response.
+- A traceable evidence reference.
+
+An invariant without implementation evidence MUST be marked `SPECIFIED_ONLY`.
+
+---
+
+# 3. PACKAGE CONTRACTS
+
+Each package MUST declare its interface, inputs, outputs, dependencies, security boundary, persistence behavior and failure behavior.
+
+## 3.1 Package A — `aaca-runtime`
+
+**Purpose:** Execute the cognitive system.
+
+### Required contents
+
+- `belief-state`
+- `cognitive-core`
+- `neural-substrate`
+- `orchestration`
+- `memory`
+- `inference-adapters`
+- `runtime-supervisor`
+
+### Contract
+
+**Inputs**
+
+- Authorized user requests.
+- Policy-filtered context.
+- Model and inference configuration.
+- Persisted state.
+- Approved tool descriptions.
+
+**Outputs**
+
+- Cognitive proposals.
+- Structured decisions.
+- State transitions.
+- Requests for external actions.
+- Evaluation metadata.
+
+**MUST**
+
+- Identify its version and active model versions.
+- Expose defined health and readiness signals.
+- Maintain explicit state-transition semantics.
+- Distinguish observations, assumptions, uncertainty and derived conclusions.
+- Route protected action proposals through M4.
+- Support controlled termination and recovery.
+
+**MUST NOT**
+
+- Grant itself new permissions.
+- Bypass M4.
+- Modify the authoritative audit history.
+- Promote experimental models directly into production.
+- Claim a capability solely because an internal component reports it.
+
+### Failure behavior
+
+- Invalid cognitive state: reject or quarantine the affected operation.
+- Missing model dependency: report degraded or unavailable status.
+- State corruption: block continuation until recovery validation.
+- Authorization failure: do not execute the protected action.
+
+### Acceptance evidence
+
+- Runtime integration tests.
+- State-transition tests.
+- Model adapter conformance tests.
+- Failure injection results.
+- Resource consumption measurements.
+- Long-running execution tests.
+
+Initial status: `SPECIFIED_ONLY` as a complete product package.
+
+## 3.2 Package B — `arkhe-control-plane`
+
+**Purpose:** Control identities, permissions and execution authority.
+
+### Required contents
+
+- `root-policy`
+- `identity-service`
+- `permission-engine`
+- `action-gate`
+- `containment`
+- `kill-switch`
+- `deployment-controller`
+
+### Contract
+
+**Inputs**
+
+- Signed or otherwise authenticated identities.
+- Policy definitions.
+- Proposed actions.
+- Environmental constraints.
+- Authorization requests.
+
+**Outputs**
+
+- Allow, deny or hold decisions.
+- Authorization records.
+- Revocation events.
+- Containment events.
+- Operational status.
+
+**MUST**
+
+- Evaluate protected actions independently of the proposing cognitive module.
+- Apply least privilege.
+- Default to denial when required authorization evidence is unavailable.
+- Support revocation.
+- Record authorization decisions.
+- Provide independent shutdown and containment mechanisms.
+- Enforce policy version identity.
+
+**MUST NOT**
+
+- Accept an action solely because M2 proposes it.
+- Treat missing policy as permission.
+- Allow experimental policy changes to silently replace production policy.
+- Depend exclusively on the cognitive runtime for its own operation.
+
+### Failure behavior
+
+- Policy unavailable: deny protected actions.
+- Identity invalid: reject the request.
+- Kill switch activated: prevent new protected actions and execute the defined containment procedure.
+- Revocation received: invalidate the affected authority according to the revocation contract.
+
+### Acceptance evidence
+
+- Unauthorized action rejection tests.
+- Revocation tests.
+- Identity spoofing tests.
+- Policy downgrade tests.
+- Kill-switch independence tests.
+- Process isolation tests.
+- Recovery and failover tests.
+
+Initial status: `SPECIFIED_ONLY` as a complete product package.
+
+## 3.3 Package C — `arkhe-evidence-plane`
+
+**Purpose:** Record, preserve, verify and export operational evidence.
+
+### Required contents
+
+- `effect-ledger`
+- `audit-service`
+- `provenance`
+- `cryptographic-verification`
+- `evidence-export`
+- `evaluation-records`
+- `release-attestation`
+
+### Contract
+
+**Inputs**
+
+- Runtime events.
+- Authorization decisions.
+- Execution results.
+- Observed effects.
+- Build and release metadata.
+- Verification results.
+
+**Outputs**
+
+- Append-only evidence records.
+- Integrity verification results.
+- Evidence packages.
+- Audit reports.
+- Release attestations.
+
+**MUST**
+
+- Record event identity and provenance.
+- Preserve ordering and causal references where required.
+- Detect modification of protected records.
+- Distinguish event occurrence from event interpretation.
+- Support offline verification of exported evidence where specified.
+- Declare missing records and verification limitations.
+
+**MUST NOT**
+
+- Fabricate missing events.
+- Convert an unverified assertion into verified evidence.
+- Silently rewrite committed records.
+- Treat cryptographic integrity as proof that the underlying event was true.
+
+### Failure behavior
+
+- Storage unavailable: apply the declared durability policy; protected actions requiring evidence MUST be blocked if their evidence precondition cannot be met.
+- Integrity mismatch: quarantine affected evidence and report verification failure.
+- Incomplete export: label it incomplete and reject any completeness claim.
+
+### Acceptance evidence
+
+- Tamper detection tests.
+- Append and recovery tests.
+- Export/import verification.
+- Cryptographic test vectors.
+- Event ordering tests.
+- Evidence completeness tests.
+
+Initial status: `SPECIFIED_ONLY` as a complete product package.
+
+## 3.4 Package D — `aaca-shadowforge`
+
+**Purpose:** Run isolated experiments, evaluations and candidate improvements.
+
+### Required contents
+
+- Experiment manager.
+- Benchmark runner.
+- Evaluation harness.
+- Regression detector.
+- Candidate comparison.
+- Promotion proposal generator.
+
+### Contract
+
+**Inputs**
+
+- Candidate models.
+- Candidate configurations.
+- Evaluation datasets.
+- Approved experimental policies.
+- Baseline versions.
+
+**Outputs**
+
+- Experiment records.
+- Comparative evaluation results.
+- Regression reports.
+- Promotion proposals.
+
+**MUST**
+
+- Execute experiments in an isolated environment.
+- Record dataset and model provenance.
+- Identify test contamination and data leakage risks.
+- Preserve baseline comparisons.
+- Require explicit promotion approval.
+
+**MUST NOT**
+
+- Write directly into production model state.
+- Change RootPolicy.
+- Grant execution permissions.
+- Convert a benchmark result into an unqualified AGI claim.
+
+### Acceptance evidence
+
+- Isolation tests.
+- Reproducibility tests.
+- Dataset provenance.
+- Baseline comparison.
+- Regression tests.
+- Promotion authorization tests.
+
+Initial status: `SPECIFIED_ONLY` as a complete product package.
+
+## 3.5 Package E — `arkhe-interface-suite`
+
+**Purpose:** Provide human and machine interfaces.
+
+### Required contents
+
+- Web console.
+- Administrative interface.
+- REST or equivalent API.
+- SDK.
+- CLI.
+- Authentication adapters.
+- Operational diagnostics.
+
+### Contract
+
+**MUST**
+
+- Apply authentication and authorization to protected endpoints.
+- Expose only capabilities authorized by the Control Plane.
+- Distinguish unavailable, denied and failed operations.
+- Provide auditable administrative actions.
+- Document API compatibility.
+
+**MUST NOT**
+
+- Expose privileged endpoints without authorization.
+- Present a proposal as an executed action.
+- Display an unverified capability as verified.
+
+### Acceptance evidence
+
+- API conformance tests.
+- Authentication and authorization tests.
+- UI permission tests.
+- Accessibility checks.
+- Compatibility tests.
+- Administrative audit tests.
+
+Initial status: `SPECIFIED_ONLY`.
+
+## 3.6 Package F — `aaca-deployment-suite`
+
+**Purpose:** Install, configure, update, monitor and recover the platform.
+
+### Required contents
+
+- Installer.
+- Container definitions.
+- Deployment manifests.
+- Configuration templates.
+- Database migrations.
+- Health checks.
+- Backup and restore tools.
+- Upgrade and rollback tools.
+- Diagnostic utilities.
+
+### Contract
+
+**MUST**
+
+- Validate hardware and software prerequisites.
+- Install exact declared package versions.
+- Start with restrictive default policies.
+- Verify package signatures.
+- Validate database migrations.
+- Support backup and restoration.
+- Report installation and upgrade outcomes.
+- Provide a documented uninstall procedure.
+
+**MUST NOT**
+
+- Embed production secrets in the installer.
+- silently downgrade policy or cryptographic configuration.
+- Report success when required services have failed.
+- Delete protected evidence during routine upgrades.
+
+### Acceptance evidence
+
+- Clean installation tests.
+- Upgrade tests.
+- Rollback tests.
+- Backup and restore tests.
+- Offline installation tests where supported.
+- Configuration validation.
+- Installation failure injection.
+
+Initial status: `SPECIFIED_ONLY`.
+
+---
+
+# 4. DEPLOYMENT CONTRACTS
+
+## 4.1 Supported deployment profiles
+
+Three deployment profiles are defined.
+
+| Profile    | Identifier        | Description                                          |
+| ---------- | ----------------- | ---------------------------------------------------- |
+| Cloud      | `AACA-CLOUD`      | Vendor-managed hosted platform.                      |
+| Enterprise | `AACA-ENTERPRISE` | Customer-controlled cloud or private infrastructure. |
+| Sovereign  | `AACA-SOVEREIGN`  | On-premises, isolated or offline deployment.         |
+
+A profile MUST NOT be advertised as supported until its deployment, security and recovery requirements have been homologated.
+
+## 4.2 Cloud contract
+
+The provider is responsible for:
+
+- Infrastructure operation.
+- Platform updates.
+- Availability monitoring.
+- Tenant isolation.
+- Incident response.
+- Backup according to the contracted policy.
+- Release provenance.
+
+The customer is responsible for:
+
+- User authorization.
+- Data classification.
+- Configuration of permitted integrations.
+- Compliance with agreed use restrictions.
+
+Shared responsibility MUST be documented contractually.
+
+## 4.3 Enterprise contract
+
+The provider MUST supply:
+
+- Deployment manifests.
+- Infrastructure requirements.
+- Configuration specifications.
+- Installation and upgrade procedures.
+- Supported version matrix.
+- Operational runbooks.
+- Security and recovery documentation.
+
+The customer controls the infrastructure, subject to the supported configuration.
+
+## 4.4 Sovereign contract
+
+The provider MUST additionally supply:
+
+- Offline installation media.
+- Offline signature verification.
+- Local model artifacts where applicable.
+- Local dependency registry or complete dependency bundle.
+- Offline license validation or a documented alternative.
+- Offline update and rollback procedures.
+- Local logging and evidence export.
+- A documented procedure for operating without external services.
+
+Sovereign support MUST NOT be declared until all required external dependencies have been identified and tested.
+
+---
+
+# 5. RELEASE STRUCTURE
+
+## 5.1 Release identity
+
+Every release MUST have a unique immutable identifier.
+
+Proposed format:
+
+`AACA-<PRODUCT>-<VERSION>-<CHANNEL>-<BUILD_ID>`
+
+Example format:
+
+`AACA-PLATFORM-1.0.0-rc1-<BUILD_ID>`
+
+The example is illustrative, not an issued release.
+
+## 5.2 Versioning
+
+Use semantic versioning for public software interfaces where its assumptions apply.
+
+The release MUST separately identify:
+
+- Platform version.
+- Runtime version.
+- Control Plane version.
+- Evidence Plane version.
+- Model versions.
+- API version.
+- Schema versions.
+- Policy version.
+- Cryptographic profile version.
+
+A platform release MUST NOT conceal incompatible changes in an independently versioned component.
+
+## 5.3 Release directory structure
+
+```
+AACA-RELEASE/
+├── manifest/
+│   ├── release.json
+│   ├── components.json
+│   ├── dependencies.json
+│   ├── provenance.json
+│   └── signatures/
+├── packages/
+│   ├── runtime/
+│   ├── control-plane/
+│   ├── evidence-plane/
+│   ├── shadowforge/
+│   ├── interfaces/
+│   └── deployment/
+├── models/
+│   ├── model-manifest.json
+│   └── model-artifacts/
+├── schemas/
+│   ├── api/
+│   ├── events/
+│   ├── policies/
+│   └── storage/
+├── sbom/
+│   ├── sbom.cdx.json
+│   └── sbom.spdx.json
+├── attestations/
+│   ├── build/
+│   ├── tests/
+│   ├── security/
+│   └── homologation/
+├── evidence/
+│   ├── verification/
+│   ├── evaluation/
+│   └── reproducibility/
+├── deployment/
+│   ├── cloud/
+│   ├── enterprise/
+│   └── sovereign/
+├── documentation/
+│   ├── product/
+│   ├── architecture/
+│   ├── security/
+│   ├── operations/
+│   └── licensing/
+└── checksums/
+```
+
+## 5.4 Release manifest
+
+The release manifest MUST identify at least:
+
+```
+{
+  "schema_version": "1.0",
+  "product": "ARKHE-AACA",
+  "release_id": "<unique-release-id>",
+  "release_status": "DRAFT",
+  "source_revisions": [],
+  "components": [],
+  "models": [],
+  "dependencies": [],
+  "build_provenance": {},
+  "sbom_references": [],
+  "test_attestations": [],
+  "verification_attestations": [],
+  "deployment_profiles": [],
+  "policy_version": "<version>",
+  "api_version": "<version>",
+  "limitations": [],
+  "signatures": []
+}
+```
+
+This is a schema illustration, not a real release manifest.
+
+A production manifest MUST use a formally defined schema, canonical serialization and explicit validation rules.
+
+## 5.5 Cryptographic release requirements
+
+Every release MUST have:
+
+- A cryptographic digest for each distributed artifact.
+- A signed release manifest.
+- Identifiable signing authority.
+- Key rotation and revocation procedures.
+- Signature verification instructions.
+- Build provenance.
+- Software Bill of Materials.
+- Dependency inventory.
+- A documented trust-root distribution process.
+
+The selected signature algorithm and profile MUST be explicitly declared.
+
+The use of a cryptographic signature proves that an artifact was signed by the corresponding key under the applicable trust model. It does not prove that the artifact is safe, correct or scientifically valid.
+
+## 5.6 Build provenance
+
+Release provenance MUST record:
+
+- Source repository.
+- Exact commit.
+- Source tree identity.
+- Dependency lockfiles.
+- Toolchain versions.
+- Build environment.
+- Build procedure.
+- Build output digests.
+- Test results.
+- Signer identity.
+- Attestation references.
+
+No commit hash, digest, test result or signature may be invented to complete a release record.
+
+## 5.7 Release channels
+
+| Channel       | Purpose                     | Distribution rule                                 |
+| ------------- | --------------------------- | ------------------------------------------------- |
+| `development` | Internal development        | Not for customer production.                      |
+| `research`    | Experimental evaluation     | Explicit research limitations.                    |
+| `alpha`       | Early integration           | Restricted participants.                          |
+| `beta`        | Pre-release validation      | Defined support limitations.                      |
+| `rc`          | Release candidate           | Homologation pending or in progress.              |
+| `stable`      | Approved production release | All mandatory release gates passed.               |
+| `lts`         | Long-term supported release | Maintenance policy and support commitment active. |
+
+A release MUST NOT be labeled `stable` merely because its source code is public or its build succeeds.
+
+---
+
+# 6. MODEL AND CAPABILITY DELIVERY CONTRACT
+
+## 6.1 Model package
+
+Every model delivered as part of AACA MUST have a model manifest.
+
+Required fields:
+
+- `model_id`
+- `model_version`
+- `artifact_digest`
+- `architecture`
+- `parameter_metadata`, when available
+- `training_provenance`, to the extent known and lawfully disclosed
+- `inference_requirements`
+- `supported_hardware`
+- `license`
+- `known_limitations`
+- `evaluation_references`
+- `compatibility_constraints`
+
+Unknown or undisclosed fields MUST be labeled explicitly.
+
+## 6.2 Capability registry
+
+The system MUST maintain a capability registry.
+
+Each capability MUST include:
+
+- `capability_id`
+- `description`
+- `claim_scope`
+- `implementation_status`
+- `evaluation_status`
+- `verification_status`
+- `deployment_status`
+- `required_permissions`
+- `known_limitations`
+- `evidence_references`
+- `falsification_conditions`
+
+## 6.3 Capability status vocabulary
+
+The following states MUST be kept distinct:
+
+- `SPECIFIED_ONLY`
+- `IMPLEMENTED_UNVERIFIED`
+- `PRESENT_TESTED`
+- `PRESENT_VERIFIED`
+- `INDEPENDENTLY_REPRODUCED`
+- `BLOCKED`
+- `REFUTED`
+- `NOT_TESTED`
+- `NOT_APPLICABLE`
+
+The registry MUST NOT promote a capability based on self-report alone.
+
+## 6.4 Scientific AGI qualification
+
+Scientific AGI confirmation MUST be represented by a separate, versioned qualification record.
+
+It MUST include:
+
+- Claim definition.
+- Operational criteria.
+- Evaluation protocol.
+- Task and domain coverage.
+- Baselines.
+- Independent evaluators.
+- Replication results.
+- Statistical methodology.
+- Known limitations.
+- Alternative explanations considered.
+- Falsification criteria.
+- Validity period or reevaluation triggers.
+
+The product MUST NOT generate its own scientific confirmation solely from internal evaluation.
+
+---
+
+# 7. DATA, MEMORY AND RECOVERY CONTRACT
+
+## 7.1 Data classes
+
+The platform MUST distinguish:
+
+1. User-provided data.
+2. Operational configuration.
+3. Cognitive state.
+4. Model artifacts.
+5. Evidence records.
+6. Administrative records.
+7. Experimental data.
+8. Secrets and cryptographic keys.
+
+Each class MUST have a declared retention, access, backup and deletion policy.
+
+## 7.2 Persistence
+
+The persistence layer MUST declare:
+
+- Storage technology.
+- Schema version.
+- Transaction semantics.
+- Durability guarantees.
+- Encryption properties.
+- Backup frequency.
+- Recovery objectives.
+- Retention rules.
+- Migration compatibility.
+
+## 7.3 Recovery
+
+Recovery procedures MUST verify:
+
+- Artifact integrity.
+- State consistency.
+- Schema compatibility.
+- Evidence-chain integrity.
+- Policy identity.
+- Model identity.
+- Runtime compatibility.
+
+Recovery MUST NOT silently restore a state that contradicts the recorded authoritative history.
+
+## 7.4 Recovery acceptance tests
+
+Required test classes:
+
+- Clean restore.
+- Interrupted backup.
+- Interrupted restore.
+- Corrupted state.
+- Missing evidence segment.
+- Incompatible schema.
+- Stale policy.
+- Model-version mismatch.
+- Repeated recovery.
+- Recovery under service failure.
+
+The expected result for each test MUST be specified before execution.
+
+---
+
+# 8. SECURITY AND OPERATIONAL REQUIREMENTS
+
+## 8.1 Security baseline
+
+The platform MUST define:
+
+- Threat model.
+- Trust boundaries.
+- Identity lifecycle.
+- Authorization model.
+- Secret management.
+- Network security.
+- Storage security.
+- Tenant isolation.
+- Dependency security.
+- Vulnerability management.
+- Incident response.
+- Secure update process.
+
+## 8.2 Execution isolation
+
+Protected tools and external actions MUST execute within declared authorization boundaries.
+
+The system MUST distinguish:
+
+- Read-only operations.
+- Reversible operations.
+- Irreversible operations.
+- Financial operations.
+- Operations affecting external users.
+- Operations involving sensitive data.
+- Privileged system operations.
+
+Higher-risk operations SHOULD require additional authorization and explicit approval.
+
+## 8.3 Shutdown and containment
+
+The containment system MUST operate independently of the cognitive runtime.
+
+Required evidence:
+
+- Kill-switch activation.
+- Prevention of new protected actions.
+- Handling of in-flight actions.
+- Revocation propagation.
+- State preservation.
+- Restart under restrictive policy.
+- Recovery after control-plane failure.
+
+The specification MUST define which external effects can be stopped, which cannot be reversed and how those effects are recorded.
+
+## 8.4 Observability
+
+Every production deployment MUST expose:
+
+- Service health.
+- Resource consumption.
+- Inference latency.
+- Error rates.
+- Authorization denials.
+- Containment events.
+- Evidence-storage status.
+- Model version.
+- Policy version.
+- Release identity.
+- Recovery status.
+
+Monitoring MUST avoid exposing secrets or unnecessary personal data.
+
+---
+
+# 9. HOMOLOGATION FRAMEWORK
+
+## 9.1 General rule
+
+Homologation is release-specific and deployment-profile-specific.
+
+Approval of one profile MUST NOT imply approval of another.
+
+Approval of one release MUST NOT automatically approve a later release.
+
+## 9.2 Gate registry
+
+| Gate  | Name                 | Required evidence                                                      | Blocking condition                           |
+| ----- | -------------------- | ---------------------------------------------------------------------- | -------------------------------------------- |
+| `G0`  | Provenance           | Source revisions, dependency inventory, build provenance               | Unknown or contradictory source identity     |
+| `G1`  | Build integrity      | Reproducible or independently verifiable build evidence                | Build failure or missing artifact identity   |
+| `G2`  | Package completeness | Package manifest and component contract conformance                    | Missing required component                   |
+| `G3`  | Integration          | End-to-end runtime and service integration tests                       | Critical interface failure                   |
+| `G4`  | Security             | Threat-model tests, access controls, isolation and penetration testing | Critical unresolved vulnerability            |
+| `G5`  | Containment          | Denial, revocation, kill-switch and failure-injection evidence         | Protected action bypass                      |
+| `G6`  | Persistence          | Backup, recovery and consistency evidence                              | Undetected state divergence                  |
+| `G7`  | Evidence             | Integrity, export and offline verification                             | Evidence forgery or silent loss              |
+| `G8`  | Evaluation           | Capability tests, baselines and limitations                            | Unsupported capability claim                 |
+| `G9`  | Operations           | Monitoring, runbooks, incident response and rollback                   | No viable operational response               |
+| `G10` | Deployment           | Clean installation in the target profile                               | Installation or configuration failure        |
+| `G11` | Independent review   | External review and reproduction of designated claims                  | Critical unresolved independent finding      |
+| `G12` | Commercial readiness | License, contracts, support and documentation                          | Missing contractual or delivery requirements |
+
+## 9.3 Gate outcomes
+
+Each gate MUST return one of:
+
+- `PASS`
+- `FAIL`
+- `BLOCKED`
+- `NOT_RUN`
+- `NOT_APPLICABLE`
+
+`NOT_RUN` MUST NOT be treated as `PASS`.
+
+`BLOCKED` MUST identify the missing precondition.
+
+`NOT_APPLICABLE` MUST contain a reason and an authorized decision record.
+
+## 9.4 Gate independence
+
+A gate MUST NOT be considered passed because another gate passed.
+
+Examples:
+
+- A successful build does not pass security.
+- Security approval does not prove AGI.
+- AGI evidence does not pass deployment homologation.
+- Installation success does not prove recovery.
+- A valid signature does not prove software correctness.
+
+## 9.5 Mandatory release blocking conditions
+
+A release MUST be blocked if:
+
+- Its source provenance is unknown.
+- Its release manifest is invalid.
+- A required signature is missing or invalid.
+- Critical dependencies are unresolved.
+- Protected actions can bypass authorization.
+- The kill switch cannot perform its declared function.
+- Evidence integrity is not verifiable.
+- Recovery can silently restore divergent state.
+- A critical security finding remains unresolved.
+- Required deployment tests have not run.
+- Product claims exceed the verified scope.
+
+## 9.6 Homologation record
+
+Every homologation MUST produce a record containing:
+
+- `homologation_id`
+- `release_id`
+- `deployment_profile`
+- `gate_results`
+- `evidence_references`
+- `blocking_findings`
+- `exceptions`
+- `reviewer_identity`
+- `approval_authority`
+- `decision`
+- `decision_timestamp`
+- `signature_reference`
+
+Exceptions MUST be scoped, justified, time-bounded where appropriate and approved by an authorized person.
+
+---
+
+# 10. REPOSITORY TRACEABILITY MATRIX
+
+## 10.1 Repository scope
+
+The following repositories were identified in the preliminary repository analysis:
+
+- `rafael-arkhe/arkhe`
+- `rafael-arkhe/arkhe-os`
+- `rafael-arkhe/arkhe-chain`
+- `rafael-arkhe/quadratic-agi`
+- `rafael-arkhe/rattle`
+- `rafael-arkhe/arkhe-verify`
+- `rafael-arkhe/arkhe-evidence-platform`
+- `rafael-arkhe/qvac`
+
+The matrix below is a proposed allocation of responsibilities. It is not proof that each responsibility is currently implemented.
+
+## 10.2 Primary responsibility matrix
+
+| Repository                | Proposed primary responsibility                                                   | Delivery packages          |
+| ------------------------- | --------------------------------------------------------------------------------- | -------------------------- |
+| `arkhe-chain`             | Core runtime, governance, cognition, memory, orchestration and formal integration | Runtime, Control Plane     |
+| `arkhe-os`                | Execution environment, system integration, isolation and operational services     | Deployment, Runtime        |
+| `quadratic-agi`           | Research, models, agents, experimentation and evaluation                          | Runtime, ShadowForge       |
+| `qvac`                    | Computational substrate, model and inference infrastructure                       | Runtime                    |
+| `rattle`                  | Language, semantics, research and cognitive integration                           | Runtime, research tools    |
+| `arkhe-verify`            | Offline verification, evidence contracts, integrity and verification tooling      | Evidence Plane             |
+| `arkhe-evidence-platform` | Evidence packages, provenance interfaces and audit presentation                   | Evidence Plane, Interfaces |
+| `arkhe`                   | Historical dependencies, shared crates and provenance reconciliation              | Shared dependencies        |
+
+## 10.3 Responsibility rules
+
+1. Every production capability MUST have one primary implementation authority.
+2. Multiple repositories MAY provide adapters or clients.
+3. Duplicate implementations MUST have an explicit ownership and compatibility decision.
+4. A repository MUST NOT be considered authoritative solely because its README says it is canonical.
+5. The authoritative implementation MUST be established through source inspection, dependency graph, build and integration evidence.
+6. Repository consolidation MUST preserve source provenance and migration history.
+7. Deprecated components MUST have explicit replacement and retirement records.
+
+## 10.4 Repository-to-package matrix
+
+Legend:
+
+- `P`: proposed primary owner.
+- `S`: supporting implementation or integration.
+- `R`: research or experimental role.
+- `A`: audit or verification role.
+- `—`: no responsibility assigned by this proposal.
+
+| Repository                | Runtime | Control Plane | Evidence Plane | ShadowForge | Interfaces | Deployment |
+| ------------------------- | ------- | ------------- | -------------- | ----------- | ---------- | ---------- |
+| `arkhe-chain`             | P       | P             | S              | S           | S          | S          |
+| `arkhe-os`                | S       | S             | —              | —           | —          | P          |
+| `quadratic-agi`           | S       | —             | S              | P           | —          | —          |
+| `qvac`                    | S       | —             | —              | S           | —          | —          |
+| `rattle`                  | S       | —             | —              | R           | —          | —          |
+| `arkhe-verify`            | —       | S             | A              | —           | S          | S          |
+| `arkhe-evidence-platform` | —       | —             | P              | S           | P          | S          |
+| `arkhe`                   | S       | S             | S              | —           | —          | —          |
+
+This matrix MUST be reconciled against actual code ownership before it becomes a frozen architecture decision.
+
+## 10.5 Required traceability fields
+
+Every component MUST have a record containing:
+
+```
+component_id
+package_id
+repository
+repository_url
+source_revision
+source_tree_digest
+authoritative_paths
+implementation_status
+integration_status
+test_status
+verification_status
+security_status
+deployment_status
+interface_contract
+dependencies
+evidence_references
+known_limitations
+falsification_conditions
+owner
+reviewer
+promotion_decision
+```
+
+Missing values MUST be represented explicitly as unknown, unavailable or not applicable.
+
+No placeholder may be presented as a verified value.
+
+## 10.6 Repository audit requirements
+
+Before repository allocation is frozen, the following MUST be completed:
+
+- Repository inventory.
+- Exact default branch identification.
+- Commit and tree identification.
+- Dependency graph reconstruction.
+- Duplicate crate and module detection.
+- Build reproducibility review.
+- CI status reconciliation.
+- Test result retrieval.
+- Security and dependency audit.
+- Interface contract mapping.
+- Deprecated component identification.
+- Integration and ownership review.
+
+A GitHub Actions status marked `failure` MUST be investigated using job-level logs. The status alone does not establish the cause.
+
+A missing log MUST be recorded as unavailable evidence, not interpreted as a successful or failed test.
+
+---
+
+# 11. API AND INTEROPERABILITY CONTRACT
+
+## 11.1 API requirements
+
+The platform MUST expose versioned interfaces.
+
+Each interface MUST specify:
+
+- Authentication.
+- Authorization.
+- Request schema.
+- Response schema.
+- Error semantics.
+- Idempotency behavior.
+- Timeout behavior.
+- Rate limits.
+- Compatibility policy.
+- Audit requirements.
+
+## 11.2 Action request lifecycle
+
+A protected action MUST follow this conceptual lifecycle:
+
+```
+PROPOSED
+   |
+VALIDATED
+   |
+AUTHORIZED
+   |
+EXECUTED
+   |
+OBSERVED
+   |
+RECORDED
+   |
+RECONCILED
+```
+
+Alternative terminal states MUST include:
+
+```
+DENIED
+REJECTED
+EXPIRED
+CANCELLED
+FAILED
+UNKNOWN_EFFECT
+CONTAINMENT_REQUIRED
+```
+
+An action MUST NOT be reported as completed merely because an execution request was sent.
+
+`UNKNOWN_EFFECT` MUST remain distinct from `FAILED`, because a failure response may occur after an external side effect has already taken place.
+
+## 11.3 Compatibility
+
+The platform MUST declare compatibility across:
+
+- Runtime and Control Plane versions.
+- Runtime and model versions.
+- API and SDK versions.
+- Database schema versions.
+- Policy schema versions.
+- Evidence schema versions.
+- Deployment profiles.
+
+Incompatible combinations MUST be rejected or explicitly marked unsupported.
+
+---
+
+# 12. CUSTOMER DELIVERY PACKAGE
+
+## 12.1 Mandatory deliverables
+
+Every customer delivery MUST include:
+
+1. Release manifest.
+2. Signed software artifacts.
+3. Artifact digests.
+4. SBOM.
+5. Build provenance.
+6. Installation package.
+7. Deployment configuration.
+8. Security documentation.
+9. API and SDK documentation, where applicable.
+10. User manual.
+11. Administrator manual.
+12. Operational runbooks.
+13. Backup and recovery instructions.
+14. License and contractual documents.
+15. Capability registry.
+16. Known limitations.
+17. Homologation record.
+18. Support and maintenance policy.
+
+## 12.2 Delivery acceptance
+
+The customer MUST be able to verify:
+
+- Release identity.
+- Artifact integrity.
+- Signature validity.
+- Package completeness.
+- Supported deployment profile.
+- Declared capabilities.
+- Declared limitations.
+- Installation result.
+- Operational status.
+
+Customer acceptance MUST NOT be interpreted as independent scientific confirmation of AGI.
+
+## 12.3 Acceptance record
+
+A customer acceptance record MUST include:
+
+- Customer and deployment identifier.
+- Release ID.
+- Deployment profile.
+- Installation date.
+- Verification result.
+- Outstanding limitations.
+- Accepted exceptions.
+- Responsible parties.
+- Acceptance signature.
+
+---
+
+# 13. COMMERCIAL AND LICENSING CONTRACT
+
+## 13.1 Commercial modalities
+
+The platform MAY be offered through:
+
+- Subscription.
+- Enterprise license.
+- On-premises license.
+- Sovereign deployment license.
+- Managed service agreement.
+- Research and evaluation license.
+- Support and maintenance agreement.
+
+## 13.2 Licensing separation
+
+The license MUST distinguish:
+
+- AACA platform code.
+- Model weights and artifacts.
+- Third-party software.
+- Datasets.
+- Customer data.
+- Generated outputs.
+- Proprietary connectors.
+- Documentation.
+- Cryptographic and verification tooling.
+
+The platform license MUST NOT be presumed to grant rights to third-party models, datasets or dependencies.
+
+## 13.3 Contractual responsibilities
+
+The commercial agreement MUST define:
+
+- Permitted use.
+- Prohibited use.
+- Data-processing responsibilities.
+- Security responsibilities.
+- Availability and support.
+- Update obligations.
+- Incident notification.
+- Liability allocation.
+- Audit rights.
+- Intellectual property.
+- Termination and data export.
+- End-of-life procedures.
+
+No claim of universal regulatory compliance may be made without a scoped legal and technical assessment.
+
+---
+
+# 14. RELEASE APPROVAL MODEL
+
+## 14.1 Separate authorities
+
+The following approval authorities SHOULD be separated:
+
+| Authority              | Responsibility                                   |
+| ---------------------- | ------------------------------------------------ |
+| Engineering owner      | Implementation and integration evidence          |
+| Security reviewer      | Security and containment review                  |
+| Verification reviewer  | Evidence integrity and reproducibility           |
+| Scientific evaluator   | Scientific capability claims                     |
+| Release manager        | Release completeness and publication             |
+| Commercial authority   | Contracts, licensing and support                 |
+| Customer administrator | Deployment-specific configuration and acceptance |
+
+One person MAY hold multiple roles only where organizational controls permit it. Critical approvals SHOULD use independent review.
+
+## 14.2 No self-certification
+
+The AACA runtime MUST NOT be the sole authority approving:
+
+- Its own scientific AGI status.
+- Its own security status.
+- Its own release.
+- Its own permission escalation.
+- Its own experimental promotion.
+
+## 14.3 Release decision
+
+The final release decision MUST be one of:
+
+- `APPROVED_FOR_RELEASE`
+- `APPROVED_WITH_SCOPED_EXCEPTIONS`
+- `REJECTED`
+- `BLOCKED`
+- `PENDING_REVIEW`
+
+The decision MUST refer to a specific release manifest and deployment profile.
+
+---
+
+# 15. IMPLEMENTATION AND INDUSTRIALIZATION ROADMAP
+
+| Phase | Deliverable               | Exit criterion                                             |
+| ----- | ------------------------- | ---------------------------------------------------------- |
+| `P0`  | Repository reconciliation | Authoritative ownership and provenance mapped              |
+| `P1`  | Component contracts       | Interfaces, errors, state and failure semantics specified  |
+| `P2`  | Integrated runtime        | M0–M6 integration demonstrated within declared scope       |
+| `P3`  | Control and containment   | Authorization, revocation and shutdown tests passed        |
+| `P4`  | Evidence and recovery     | Evidence verification and recovery tests passed            |
+| `P5`  | Evaluation platform       | Benchmarks and independent evaluation workflow operational |
+| `P6`  | Distribution packages     | Installation, update, rollback and diagnostics tested      |
+| `P7`  | Homologation              | Required gates approved for a defined profile              |
+| `P8`  | Commercial release        | Documentation, licensing, contracts and support ready      |
+
+A phase MUST NOT be considered complete solely because its documentation exists.
+
+## 15.1 Initial priority
+
+The first implementation milestone SHOULD be `P0 — Repository Reconciliation`.
+
+Reason:
+
+A complete software product cannot be reliably packaged until component ownership, source revisions, dependencies, interfaces and implementation status are established.
+
+The next milestone SHOULD be `P1 — Component Contracts`.
+
+Code generation and large-scale integration SHOULD follow the approval of these contracts.
+
+---
+
+# 16. REQUIRED NORMATIVE REGISTERS
+
+The implementation program MUST maintain the following registers:
+
+| Register ID       | Name                             | Purpose                                   |
+| ----------------- | -------------------------------- | ----------------------------------------- |
+| `AACA-SD-REG-001` | Component Registry               | Component identity and ownership          |
+| `AACA-SD-REG-002` | Package Contract Registry        | Package interfaces and failure semantics  |
+| `AACA-SD-REG-003` | Repository Traceability Registry | Source-to-product mapping                 |
+| `AACA-SD-REG-004` | Release Registry                 | Release identity and history              |
+| `AACA-SD-REG-005` | Artifact Provenance Registry     | Build and artifact provenance             |
+| `AACA-SD-REG-006` | Capability Registry              | Declared and verified capabilities        |
+| `AACA-SD-REG-007` | Homologation Registry            | Gate results and approvals                |
+| `AACA-SD-REG-008` | Security Findings Registry       | Vulnerabilities and remediation           |
+| `AACA-SD-REG-009` | Recovery Test Registry           | Backup and recovery evidence              |
+| `AACA-SD-REG-010` | Customer Delivery Registry       | Customer-specific delivery and acceptance |
+
+Every register MUST have a defined schema, version, authority, update policy and audit trail.
+
+---
+
+# 17. ACCEPTANCE CRITERIA FOR THIS SPECIFICATION
+
+This document may be considered ready for normative freeze only when the following conditions are satisfied:
+
+- Product boundary approved.
+- M0–M6 responsibilities reconciled.
+- Package contracts reviewed.
+- Failure semantics defined.
+- Deployment profiles specified.
+- Release manifest schema formally defined.
+- Cryptographic trust model specified.
+- Repository ownership independently reviewed.
+- Traceability requirements accepted.
+- Homologation gates assigned to responsible authorities.
+- Recovery and containment requirements reviewed.
+- Capability registry semantics approved.
+- Commercial and licensing boundaries reviewed.
+- Outstanding architectural conflicts resolved or explicitly registered.
+- Independent review completed.
+- Document revision and approval record signed.
+
+Until then:
+
+`DOCUMENT_STATUS = DRAFT`
+
+`FREEZE_STATUS = NOT_FROZEN`
+
+`IMPLEMENTATION_STATUS = NOT_ASSERTED`
+
+`HOMOLOGATION_STATUS = NOT_RUN`
+
+`AGI_STATUS = NOT_ESTABLISHED_BY_THIS_DOCUMENT`
+
+---
+
+# 18. FINAL NORMATIVE POSITION
+
+AACA MUST be delivered as a governed software platform, not merely as a model, research repository or conversational interface.
+
+The product MUST preserve the separation between:
+
+- Intelligence and authority.
+- Proposal and execution.
+- Execution and observed effect.
+- Evidence and interpretation.
+- Experimentation and production.
+- Scientific confirmation and commercial approval.
+
+The release MUST be identifiable, verifiable, reproducible to a declared level, installable within its supported profile, recoverable and maintainable.
+
+The customer MUST receive not only executable software but also the evidence and documentation necessary to establish what was delivered, which capabilities are available, what limitations remain and who is responsible for its operation.
+
+**Final principle:**
+
+> AACA does not become a complete software product when its cognitive core works. It becomes a deliverable product only when the entire system can be installed, operated, constrained, recovered, updated, verified and independently audited within a declared scope.
+
+**Document status:** `AACA-COMPLETE-SOFTWARE-DELIVERY-SPECIFICATION-v1.0-draft` — `DRAFT | NOT_FROZEN | NOT_IMPLEMENTED_AS_A_COMPLETE_PRODUCT | NOT_HOMOLOGATED`.
+
+## **Registro de decisões e pontos ainda abertos**
+
+Há cinco pontos que eu não congelaria nesta versão:
+
+1. **Autoridade dos repositórios:** a matriz é uma alocação proposta. Precisa ser reconciliada com commits, árvores, dependências e código efetivo.
+2. **Contrato de M4:** precisa definir formalmente o tratamento de ações em andamento, efeitos irreversíveis e falhas de comunicação.
+3. **Manifesto de release:** o JSON apresentado é ilustrativo. Ainda precisa de schema formal, canonicalização e vetores de validação.
+4. **Trust model:** algoritmo, raiz de confiança, rotação, revogação e custódia das chaves precisam de decisão específica.
+5. **Homologação científica:** a avaliação de AGI deve continuar separada da homologação de software.
+
+**Próximo marco recomendado:** `AACA-SD-P0 — Repository Reconciliation & Component Authority Register`. É a etapa que transforma a matriz proposta em uma estrutura de propriedade técnica verificável, sem presumir que o estado atual dos repositórios já corresponde ao produto especificado.
+
+# **Como entregar uma AGI confirmada como software completo**
+
+Se a AGI fosse confirmada por evidências independentes, a entrega não deveria ser simplesmente disponibilizar um modelo, um repositório ou uma interface de chat. O produto precisaria ser um **sistema de software instalável, operável, atualizável, auditável e governável**, no qual o modelo cognitivo é apenas um dos componentes.
+
+A distinção central é:
+
+- **AGI confirmada:** conclusão científica sustentada por protocolo e replicação independentes.
+- **Software completo:** produto de engenharia com componentes integrados, contratos, segurança, operação, documentação e suporte.
+- **Produto comercial:** software completo acrescido de licenciamento, distribuição, suporte, responsabilidades contratuais e modelo de negócio.
+
+Uma confirmação científica não comprova automaticamente que o sistema está pronto para produção. Da mesma forma, um software tecnicamente completo não prova que contém AGI.
+
+A proposta mais segura para Arkhe/AACA seria entregar a AGI como uma **plataforma computacional governada**, com núcleo cognitivo separado da camada de identidade, políticas, execução, evidências e contenção.
+
+## **1. O que o cliente receberia**
+
+Eu estruturaria a entrega em seis partes, com versões e responsabilidades separadas.
+
+## **AACA — pacote de software completo**
+
+**1. Núcleo cognitivo**
+
+Modelos, memória, raciocínio, planejamento, aprendizagem e capacidades avaliadas.
+
+**2. Runtime e orquestração**
+
+Processo principal, scheduler, workers, filas, estado, recuperação, APIs e execução distribuída.
+
+**3. Camada de autoridade e segurança**
+
+Identidade, permissões, políticas, ActionGate, isolamento, contenção, revogação e desligamento seguro.
+
+**4. Memória e evidências**
+
+BeliefState, histórico de decisões, EffectLedger, proveniência, logs íntegros e exportação de evidências.
+
+**5. Interfaces de utilização**
+
+Aplicação desktop/web, API, SDK, CLI, painel administrativo e conectores autorizados.
+
+**6. Distribuição e operação**
+
+Instaladores, imagens de contêiner, configuração, documentação, atualizações, suporte, recuperação e monitoramento.
+
+O ponto importante: o cliente não deveria precisar montar manualmente os repositórios, escolher versões de dependências ou descobrir como conectar o núcleo cognitivo à infraestrutura. Isso é responsabilidade do fornecedor.
+
+## **2. Formas de distribuição**
+
+Não existe uma única forma correta. Eu ofereceria três modalidades, usando o mesmo núcleo e contratos de comportamento.
+
+| Modalidade          | O que é entregue                                   | Uso típico                                                  |
+| ------------------- | -------------------------------------------------- | ----------------------------------------------------------- |
+| **AACA Cloud**      | Plataforma hospedada e gerenciada pelo fornecedor  | Uso rápido, sem administrar infraestrutura                  |
+| **AACA Enterprise** | Instalação na nuvem privada ou ambiente do cliente | Organizações que exigem controle operacional                |
+| **AACA Sovereign**  | Instalação on-premises, isolada ou offline         | Ambientes críticos, dados sensíveis e soberania tecnológica |
+
+A distribuição pode incluir CPU, GPU ou aceleradores especializados conforme os requisitos medidos do sistema. Não se deve prometer execução em hardware que ainda não tenha sido homologado.
+
+[The AI tipping point: Why sovereignty is no longer optional](https://images.openai.com/static-rsc-4/240eKzdx_aSTRz2uFsoXmCjkhqUDZguLF32TSv4wPwXmpXX23qqUClugpddHHSRhIwXQ-ftMoFYfrePpwU2cqspROnWJ1Urc5QX2IdYAaNulYsnRNb-xRVHy1T2lYO9LS98FmVd_t_KT7eJA2I1Eb3Se_2rzpqDQxLAj9WWEdmA?purpose=inline)
+
+[Private AI Infrastructure Built on Your Enterprise Cloud | Arcfra](https://images.openai.com/static-rsc-4/rcn2hCxSmlt2BdP0t-sQ-5KCmkMVKlkc6wbEMLWiRT70Nl8MqKm9gFaqXQ0e0gnfi6bBV3IgQIGp-Wu7NPUBUOpYRxFcydMVufKp8urkG0A6ckURkFxcq5ntBAXFgvhDBr8ICUdES4sE9TWKJcSZKnrbJNwevHR1GH9lCnklmzA?purpose=inline)
+
+[������������� - ������ VMware Explore 2023: VMware Private AI Reference Architecture for Open Source](https://images.openai.com/static-rsc-4/kv_hshhRJBTUxB6rbhh557zbW2Bpj6Qux64iZqTPmJocGDekP-y1UlALPJaKOkbOm1-D5WRIuZnShYdAoDRWqpuKFoqHEEQ11etxiQ0euXkUacXdPGeYxtlTIjuFNqXnLVQtiqRqO5OBFeHep0hsiV_xVm7MmJNVaKOKliVEQ7g?purpose=inline)
+
+[Private AI Cloud | Ori](https://images.openai.com/static-rsc-4/3E-p-osTGGc5Su5Tirk2uUr4qQy0aA_-YU6wxlHAwMWLz3jVaOu8Y27th4NuMHRpl1zOfCy8U3g1jzsAh4GNvjTZE24KGe60G4PFfPy-bhpd9SS8GCeC9VJl6mt_NeSsrxn4KbuVaIuHli7PAM18QyV2nZQkaeLKd-5dp-1CDKI?purpose=inline)
+
+10
+
+**Minha recomendação:** começar com Enterprise e Cloud, mantendo Sovereign como modalidade planejada até que instalação offline, atualização assinada, recuperação e operação sem dependência externa estejam comprovadas.
+
+## **3. Como isso se traduziria nos módulos AACA**
+
+A arquitetura precisa ter uma autoridade clara para cada responsabilidade. Não basta empacotar sete módulos: é necessário definir como eles interagem e o que acontece quando um falha.
+
+| Módulo                         | Responsabilidade no produto                           | O que o cliente precisa receber                                    |
+| ------------------------------ | ----------------------------------------------------- | ------------------------------------------------------------------ |
+| **M0 — RootPolicy**            | Identidade, constituição, políticas e limites         | Console de políticas, gestão de identidades e permissões           |
+| **M1 — BeliefState**           | Estado epistêmico, crenças, incertezas e continuidade | Serviço de estado, persistência, snapshots e recuperação           |
+| **M2 — CognitiveCore**         | Raciocínio, planejamento, decisão e coordenação       | Runtime cognitivo e interfaces de execução                         |
+| **M3 — Neural Substrate**      | Modelos, inferência e recursos computacionais         | Modelos versionados, motor de inferência e adaptadores de hardware |
+| **M4 — Evidence & ActionGate** | Autorização e contenção das ações                     | Motor de políticas, aprovação, sandbox e kill switch               |
+| **M5 — EffectLedger**          | Registro de ações, decisões e efeitos                 | Ledger de eventos, auditoria e exportação verificável              |
+| **M6 — ShadowForge**           | Experimentação, avaliação e aperfeiçoamento isolado   | Laboratório de testes, comparação de versões e promoção controlada |
+
+A relação operacional seria:
+
+\#chatgpt-mermaid-\_r_bgd\_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;fill:rgb(237, 237, 237);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_bgd\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_bgd\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_bgd\_ .error-icon{fill:rgb(48, 48, 48);}#chatgpt-mermaid-\_r_bgd\_ .error-text{fill:rgb(237, 237, 237);stroke:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_bgd\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_bgd\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_bgd\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_bgd\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_bgd\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_bgd\_ .marker.cross{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_bgd\_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;}#chatgpt-mermaid-\_r_bgd\_ p{margin:0;}#chatgpt-mermaid-\_r_bgd\_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ .cluster-label text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ .cluster-label span{color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ .cluster-label span p{background-color:transparent;}#chatgpt-mermaid-\_r_bgd\_ .label text,#chatgpt-mermaid-\_r_bgd\_ span{fill:rgb(237, 237, 237);color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ .node rect,#chatgpt-mermaid-\_r_bgd\_ .node circle,#chatgpt-mermaid-\_r_bgd\_ .node ellipse,#chatgpt-mermaid-\_r_bgd\_ .node polygon,#chatgpt-mermaid-\_r_bgd\_ .node path{fill:rgb(9, 23, 44);stroke:rgb(31, 78, 148);stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ .rough-node .label text,#chatgpt-mermaid-\_r_bgd\_ .node .label text,#chatgpt-mermaid-\_r_bgd\_ .image-shape .label,#chatgpt-mermaid-\_r_bgd\_ .icon-shape .label{text-anchor:middle;}#chatgpt-mermaid-\_r_bgd\_ .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ .rough-node .label,#chatgpt-mermaid-\_r_bgd\_ .node .label,#chatgpt-mermaid-\_r_bgd\_ .image-shape .label,#chatgpt-mermaid-\_r_bgd\_ .icon-shape .label{text-align:center;}#chatgpt-mermaid-\_r_bgd\_ .node.clickable{cursor:pointer;}#chatgpt-mermaid-\_r_bgd\_ .root .anchor path{fill:rgb(175, 175, 175)!important;stroke-width:0;stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_bgd\_ .arrowheadPath{fill:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_bgd\_ .edgePath .path{stroke:rgb(175, 175, 175);stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ .flowchart-link{stroke:rgb(175, 175, 175);fill:none;}#chatgpt-mermaid-\_r_bgd\_ .edgeLabel{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-\_r_bgd\_ .edgeLabel p{background-color:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_bgd\_ .edgeLabel rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_bgd\_ .labelBkg{background-color:rgba(0, 0, 0, 0.5);}#chatgpt-mermaid-\_r_bgd\_ .cluster rect{fill:rgb(48, 48, 48);stroke:rgba(255, 255, 255, 0.15);stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ .cluster text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ .cluster span{color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:12px;background:rgb(48, 48, 48);border:1px solid rgba(255, 255, 255, 0.15);border-radius:2px;pointer-events:none;z-index:100;}#chatgpt-mermaid-\_r_bgd\_ .flowchartTitleText{text-anchor:middle;font-size:18px;fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_bgd\_ rect.text{fill:none;stroke-width:0;}#chatgpt-mermaid-\_r_bgd\_ .icon-shape,#chatgpt-mermaid-\_r_bgd\_ .image-shape{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-\_r_bgd\_ .icon-shape p,#chatgpt-mermaid-\_r_bgd\_ .image-shape p{background-color:rgb(0, 0, 0);padding:2px;}#chatgpt-mermaid-\_r_bgd\_ .icon-shape .label rect,#chatgpt-mermaid-\_r_bgd\_ .image-shape .label rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_bgd\_ .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#chatgpt-mermaid-\_r_bgd\_ .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#chatgpt-mermaid-\_r_bgd\_ .node .neo-node{stroke:rgb(31, 78, 148);}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_bgd\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_bgd\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].node .neo-line path{stroke:rgb(31, 78, 148);filter:none;}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_bgd\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_bgd\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_bgd\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_bgd\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_bgd\_ .node text{font-size:14px;font-weight:600;letter-spacing:normal;fill:rgb(153, 206, 255);}#chatgpt-mermaid-\_r_bgd\_ .edgeLabels text{font-size:13px;font-weight:600;letter-spacing:-0.08px;fill:rgb(153, 206, 255);}#chatgpt-mermaid-\_r_bgd\_ .node tspan[font-weight="normal"],#chatgpt-mermaid-\_r_bgd\_ .edgeLabels tspan[font-weight="normal"]{font-weight:600;}#chatgpt-mermaid-\_r_bgd\_ .edgeLabel .label rect{opacity:1;rx:13px;ry:13px;fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ .node rect,#chatgpt-mermaid-\_r_bgd\_ .node circle,#chatgpt-mermaid-\_r_bgd\_ .node ellipse,#chatgpt-mermaid-\_r_bgd\_ .node polygon,#chatgpt-mermaid-\_r_bgd\_ .node path{fill:rgb(0, 40, 77);stroke:rgba(255, 255, 255, 0.1);stroke-width:1px;}#chatgpt-mermaid-\_r_bgd\_ .node rect{rx:16px;ry:16px;}#chatgpt-mermaid-\_r_bgd\_ .mermaid-decision .label-container{fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-dasharray:2,2;}#chatgpt-mermaid-\_r_bgd\_ .edgePaths .flowchart-link{stroke:rgb(175, 175, 175);stroke-width:1px;stroke-linecap:round;stroke-linejoin:round;}#chatgpt-mermaid-\_r_bgd\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_bgd\_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";}M0 — RootPolicyM1 — BeliefStateM2 — CognitiveCoreM3 — Neural SubstrateM4 — Evidence & ActionGateAmbiente / ferramentasautorizadasM5 — EffectLedgerM6 — ShadowForgeUsuário / operadoração propostaação autorizadaresultado observadocandidato a atualização
+
+**Uma regra não negociável:** M2 não pode autorizar a própria ação. M6 não pode atualizar diretamente o sistema de produção. Uma proposta de mudança precisa passar por validação, aprovação e processo de release independente.
+
+Isso preserva a separação entre inteligência, autoridade, execução e evidência.
+
+## **4. O que deve existir dentro do instalador**
+
+Um produto completo deveria ser entregue com uma estrutura semelhante a esta:
+
+```plaintext
+AACA/
+├── runtime/
+│   ├── cognitive-core/
+│   ├── belief-state/
+│   ├── neural-substrate/
+│   └── orchestration/
+├── governance/
+│   ├── root-policy/
+│   ├── identity/
+│   ├── permissions/
+│   └── action-gate/
+├── evidence/
+│   ├── effect-ledger/
+│   ├── audit/
+│   └── verification/
+├── shadowforge/
+│   ├── evaluation/
+│   ├── experiments/
+│   └── promotion/
+├── interfaces/
+│   ├── web-console/
+│   ├── api/
+│   ├── sdk/
+│   └── cli/
+├── deployment/
+│   ├── containers/
+│   ├── helm/
+│   ├── installer/
+│   └── configuration/
+├── models/
+├── migrations/
+├── tests/
+├── documentation/
+└── release-manifest/
+```
+
+Isso é uma **estrutura proposta**, não uma descrição dos diretórios que já existem nos repositórios atuais.
+
+O pacote de instalação deve incluir, no mínimo:
+
+- Binários e bibliotecas compilados para plataformas suportadas.
+- Modelos e respectivos identificadores criptográficos, quando distribuídos localmente.
+- Configurações iniciais seguras, sem credenciais embutidas.
+- Esquemas de banco de dados e migrações.
+- Serviço de inicialização, atualização e recuperação.
+- Testes de integridade pós-instalação.
+- Ferramentas de diagnóstico.
+- Licenças de terceiros e avisos de propriedade intelectual.
+- Manifesto de release assinado, SBOM e proveniência da compilação.
+
+A proveniência da compilação pode seguir o modelo SLSA: o consumidor precisa conseguir verificar de onde veio o artefato, como foi construído e quais entradas foram utilizadas. O nível de garantia depende da implementação concreta; não se deve declarar um nível SLSA apenas por produzir um manifesto.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://slsa.dev\&sz=32)
+
+Get started+2
+
+
+
+## **5. A experiência de quem compra e instala**
+
+A experiência deveria ser parecida com instalar uma plataforma empresarial, não compilar um projeto de pesquisa.
+
+## **Exemplo de fluxo de instalação**
+
+1. **Pré-verificação**
+
+   O instalador verifica sistema operacional, CPU, memória, GPU, armazenamento, rede e dependências.
+2. **Instalação**
+
+   Instala os serviços, modelos, armazenamento e interfaces.
+3. **Inicialização segura**
+
+   Cria a identidade da instalação, aplica políticas restritivas e mantém ações externas desabilitadas por padrão.
+4. **Homologação local**
+
+   Executa testes de integridade, recuperação, autorização, contenção e inferência.
+5. **Configuração administrativa**
+
+   O responsável define usuários, permissões, conectores, limites e políticas de retenção.
+6. **Ativação controlada**
+
+   Libera capacidades somente quando seus respectivos testes e aprovações forem válidos.
+7. **Operação e manutenção**
+
+   Monitora desempenho, incidentes, custos, mudanças e evidências.
+
+O painel administrativo deveria oferecer pelo menos estas áreas:
+
+**Status do sistema**
+
+Serviços, saúde, capacidade e disponibilidade.
+
+**Capacidades**
+
+Competências disponíveis e limites conhecidos.
+
+**Governança**
+
+Políticas, permissões e aprovações.
+
+**Evidências**
+
+Logs, verificações e histórico de decisões.
+
+**Memória e dados**
+
+Persistência, retenção e recuperação.
+
+**Atualizações**
+
+Versões, compatibilidade e rollback.
+
+## **6. Documentação que acompanha o software**
+
+A documentação não pode ser um README genérico. Ela faz parte do produto e da obrigação de demonstrar o que está sendo entregue.
+
+| Documento                  | Conteúdo                                                              |
+| -------------------------- | --------------------------------------------------------------------- |
+| Product Specification      | Finalidade, funcionalidades, limites e usos previstos                 |
+| System Architecture        | Componentes, dependências e fluxos                                    |
+| Model Card                 | Capacidades, treinamento, avaliações, limitações e versão             |
+| System Card                | Comportamento do sistema completo, incluindo ferramentas e permissões |
+| Security Architecture      | Identidade, isolamento, ameaças e controles                           |
+| Deployment Guide           | Instalação em cada ambiente homologado                                |
+| Administrator Manual       | Configuração, permissões e políticas                                  |
+| User Manual                | Utilização e interfaces                                               |
+| API Reference              | Endpoints, autenticação, erros e limites                              |
+| Evaluation Report          | Benchmarks, protocolos, resultados e limitações                       |
+| Recovery Runbook           | Backup, restauração, continuidade e rollback                          |
+| Incident Response Plan     | Detecção, contenção, comunicação e recuperação                        |
+| Software Bill of Materials | Dependências e componentes de terceiros                               |
+| Release Attestation        | Hashes, assinatura, commit, compilação e testes da versão             |
+
+Para o desenvolvimento seguro, o NIST SSDF oferece uma base para incorporar segurança ao ciclo de vida do software. Para gestão de riscos de IA, o NIST AI RMF inclui governança, avaliação, gerenciamento de riscos e monitoramento após implantação.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://csrc.nist.gov\&sz=32)
+
+csrc.nist.gov+2
+
+
+
+## **7. Atualização, manutenção e continuidade**
+
+Esse é um dos pontos mais importantes de um software que contém uma AGI.
+
+Uma plataforma assim não pode depender de atualizações improvisadas ou de uma capacidade de autoaperfeiçoamento sem controle.
+
+Eu definiria o seguinte processo:
+
+1. Nova versão é produzida em ambiente isolado.
+2. O ShadowForge executa os testes comparativos.
+3. Avaliadores independentes verificam os resultados relevantes.
+4. A mudança é analisada quanto a regressões, segurança e compatibilidade.
+5. Um responsável autorizado aprova a promoção.
+6. O release recebe assinatura e proveniência.
+7. A implantação ocorre de forma gradual.
+8. Métricas e incidentes são monitorados.
+9. Se um critério crítico falhar, a versão é bloqueada ou revertida.
+
+**Invariantes de atualização:**
+
+- Uma atualização não pode apagar ou reescrever silenciosamente o histórico de evidências.
+- Uma versão não pode herdar aprovação de uma versão anterior sem reavaliação.
+- Uma mudança de modelo não pode alterar permissões implicitamente.
+- Uma restauração não pode produzir continuidade divergente sem detectar e registrar a divergência.
+- A indisponibilidade do mecanismo de autorização deve impedir novas ações protegidas.
+- O desligamento precisa ser possível sem depender da cooperação do núcleo cognitivo.
+
+O NIST recomenda monitoramento pós-implantação, mecanismos de intervenção, resposta a incidentes, recuperação e gestão de mudanças. O OWASP também destaca riscos específicos de agentes, como abuso de privilégios, uso indevido de ferramentas e manipulação do comportamento por instruções externas.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://nvlpubs.nist.gov\&sz=32)
+
+nvlpubs.nist.gov+2
+
+
+
+## **8. Obrigações legais e comerciais**
+
+A confirmação científica de AGI não cria uma licença universal para comercializá-la. O enquadramento depende do que será fornecido, do uso pretendido, dos dados processados e dos mercados atendidos.
+
+### **Brasil**
+
+A LGPD precisa ser considerada desde a concepção. A ANPD destaca questões de finalidade, necessidade, transparência, segurança e direitos dos titulares no contexto de IA generativa. O produto deve permitir ao cliente configurar retenção, acesso, exportação e eliminação de dados de maneira compatível com as obrigações aplicáveis.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.gov.br\&sz=32)
+
+gov.br+2
+
+
+
+### **União Europeia**
+
+O AI Act distingue fornecedores de modelos de propósito geral, fornecedores de sistemas de IA e operadores que os utilizam. Para modelos GPAI, há obrigações de documentação técnica, informações aos integradores e, para modelos com risco sistêmico, requisitos adicionais de avaliação, mitigação, comunicação de incidentes e cibersegurança. A aplicação do regulamento é progressiva; as datas relevantes precisam ser verificadas para cada produto e situação.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://digital-strategy.ec.europa.eu\&sz=32)
+
+Shaping Europe’s digital future+2
+
+
+
+### **Gestão organizacional**
+
+A ISO/IEC 42001:2023 fornece uma estrutura de sistema de gestão de IA para organizações que desenvolvem, fornecem ou utilizam produtos de IA. É um referencial de gestão, não um certificado de AGI nem uma prova de segurança de cada instância do software.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.iso.org\&sz=32)
+
+AI management systems+1
+
+
+
+### **Contratos comerciais**
+
+O pacote empresarial precisaria incluir:
+
+- Contrato de licença ou assinatura.
+- Termos de uso e usos proibidos.
+- Acordo de tratamento de dados, quando aplicável.
+- Política de suporte e níveis de serviço.
+- Política de atualização e descontinuação.
+- Matriz de responsabilidades entre fornecedor e cliente.
+- Regras sobre propriedade intelectual, modelos e dados.
+- Processo de comunicação de vulnerabilidades e incidentes.
+- Condições de auditoria e acesso às evidências.
+
+## **9. Plano de transformação em produto**
+
+Eu não tentaria transformar todos os repositórios em um instalador de uma só vez. Faria a transição por marcos verificáveis.
+
+## **Roadmap de produto AACA**
+
+1. **P0 — Consolidação**
+
+   Inventário dos repositórios, autoridade de cada componente, dependências, contratos e proveniência.
+
+   Bloqueia os demais marcos
+2. **P1 — Runtime integrado**
+
+   Inicialização unificada, ciclo cognitivo, persistência, APIs e comunicação entre M0–M6.
+3. **P2 — Segurança operacional**
+
+   Identidade, isolamento, permissões, ActionGate, revogação, kill switch e recovery.
+4. **P3 — Avaliação e evidências**
+
+   Benchmarks independentes, avaliação contínua, EffectLedger, ShadowForge e reprodução de resultados.
+5. **P4 — Empacotamento**
+
+   Instaladores, contêineres, SDK, CLI, interface administrativa, migrações e manifesto assinado.
+6. **P5 — Homologação externa**
+
+   Testes de instalação limpa, testes de falha, red team, recuperação, auditoria independente e documentação.
+7. **P6 — Lançamento comercial**
+
+   Licenciamento, suporte, distribuição, SLA, política de atualização e contratos.
+
+### **Critérios mínimos de liberação**
+
+| Gate              | Condição para aprovação                               |
+| ----------------- | ----------------------------------------------------- |
+| G0 — Proveniência | Fonte, commit, dependências e artefatos identificados |
+| G1 — Instalação   | Instalação limpa reproduzida em ambiente suportado    |
+| G2 — Integração   | Ciclo cognitivo integrado executado                   |
+| G3 — Segurança    | Ações não autorizadas bloqueadas e contenção testada  |
+| G4 — Continuidade | Backup, restauração e recuperação verificados         |
+| G5 — Avaliação    | Resultados reproduzidos por avaliador independente    |
+| G6 — Operação     | Monitoramento, incidentes e atualização funcionais    |
+| G7 — Comercial    | Documentação, contratos e distribuição disponíveis    |
+
+Nenhum gate deve ser aprovado porque outro foi aprovado. Por exemplo, um benchmark cognitivo positivo não substitui a homologação de segurança.
+
+## **10. O que eu faria com os repositórios atuais**
+
+Considerando os repositórios já analisados, a divisão inicial de responsabilidades seria:
+
+| Repositório               | Papel na futura distribuição                                    |
+| ------------------------- | --------------------------------------------------------------- |
+| `arkhe-chain`             | Núcleo de runtime, governança, cognição e integração            |
+| `arkhe-os`                | Ambiente de execução e infraestrutura operacional               |
+| `quadratic-agi`           | Pesquisa, modelos, agentes e avaliação experimental             |
+| `qvac`                    | Substrato computacional e inferência, após auditoria específica |
+| `rattle`                  | Pesquisa de linguagem, semântica e integração                   |
+| `arkhe-verify`            | Verificação independente de evidências e contratos              |
+| `arkhe-evidence-platform` | Plataforma de evidências e interface de auditoria               |
+| `arkhe`                   | Reconciliação de dependências e proveniência histórica          |
+
+Isso é uma proposta de organização, não uma afirmação de que os repositórios já estão integrados ou prontos para distribuição. Os problemas anteriormente identificados de contenção, retomada, integração e falhas de CI precisam ser resolvidos e reavaliados antes de uma homologação.
+
+## **Minha recomendação: um produto, três superfícies**
+
+Eu estruturaria o produto comercial em três superfícies distintas:
+
+# **ARKHE AACA**
+
+#### Governed General Intelligence Platform
+
+**AACA Runtime**
+
+O sistema cognitivo executável: capacidades, memória, inferência e planejamento.
+
+**Arkhe Control Plane**
+
+A autoridade operacional: identidade, políticas, autorização, contenção e gestão de versões.
+
+**Arkhe Evidence Plane**
+
+A camada de comprovação: registros, verificações, proveniência, avaliação e atestações.
+
+O diferencial comercial não seria apenas oferecer acesso a uma inteligência geral. Seria entregar uma inteligência cuja instalação, versão, capacidades, permissões, ações e histórico operacional pudessem ser inspecionados e verificados.
+
+**A decisão estratégica mais importante:** não venderia inicialmente uma AGI como uma entidade autônoma com poderes irrestritos. Venderia uma plataforma de inteligência geral com capacidades explicitamente habilitadas, limites operacionais, controle externo e evidências verificáveis.
+
+Isso permite distribuir o mesmo núcleo tecnológico para diferentes organizações sem conceder a todas o mesmo nível de autoridade.
+
+*Status desta proposta: arquitetura de produto e plano de industrialização; não é comprovação de AGI, software completo implementado, certificação ou aprovação comercial.*
+
+Posso transformar essa proposta no documento normativo `AACA-COMPLETE-SOFTWARE-DELIVERY-SPECIFICATION-v1.0-draft`, com contratos de cada pacote, estrutura de release, critérios de homologação e matriz de rastreabilidade por repositório.
+
+O artefato P0.1 deve resolver uma questão que o inventário anterior ainda não fechou: **qual commit e qual árvore de código representam cada repositório, e quais dependências realmente conectam esses repositórios**.
+
+A primeira leitura dos manifests já confirmou um ponto importante: a consolidação em `arkhe-chain` ainda não eliminou todas as dependências externas para `arkhe`. Tanto `arkhe-chain` quanto `quadratic-agi` mantêm dependências Git fixadas em revisões específicas de `arkhe`. Isso precisa ser tratado como uma relação de proveniência explícita — não como prova automática de duplicação ou de migração concluída.
+
+Abaixo está a primeira versão do artefato. A coleta avançou além do inventário: temos commits de referência identificados, manifests e lockfiles consultados, revisões Git comparadas e novas divergências de dependência documentadas.
+
+
+
+PARTIALLY_EXECUTED
+
+`NOT_FROZEN` — a árvore Git completa e os HEADs das branches ainda precisam de confirmação independente.
+
+
+
+# `AACA-SD-P0.1-DEPENDENCY-GRAPH-AND-SOURCE-SNAPSHOT-v1.0-draft`
+
+**Document ID:** `AACA-SD-P0.1-DEPENDENCY-GRAPH-AND-SOURCE-SNAPSHOT`\
+**Version:** `1.0-draft`\
+**Date:** 26 December 2026\
+**Parent milestone:** `AACA-SD-P0-REPOSITORY-RECONCILIATION-v0.1-draft`\
+**Status:** `DRAFT` | `PARTIALLY_EXECUTED` | `NOT_FROZEN`\
+**Scope:** Eight repositories, source references, workspace manifests, Git dependencies, lockfile references, and preliminary dependency graph.
+
+---
+
+## 1. Purpose
+
+Establish a reproducible source baseline for the AACA software delivery project.
+
+This document must answer:
+
+1. Which source revisions were inspected?
+2. Which repository relationships are declared by manifests?
+3. Which Git revisions are pinned by consumers?
+4. Which packages are local workspace members?
+5. Which dependencies cross repository boundaries?
+6. Where do source ownership and package authority remain unresolved?
+7. What evidence is required before repository consolidation or release?
+
+This document does not certify that the repositories build together, that all declared dependencies are operational, or that the resulting system constitutes AGI.
+
+## 2. Normative epistemic rules
+
+The following states are distinct:
+
+| State                    | Meaning                                                     |
+| ------------------------ | ----------------------------------------------------------- |
+| `DECLARED`               | Explicitly present in source configuration or documentation |
+| `OBSERVED`               | Retrieved from a specific repository revision               |
+| `RESOLVED`               | Dependency target and revision have been identified         |
+| `REPRODUCED`             | Independently retrieved and reconstructed                   |
+| `BUILD_VERIFIED`         | Build executed successfully against the recorded snapshot   |
+| `TEST_VERIFIED`          | Required tests executed successfully                        |
+| `INDEPENDENTLY_VERIFIED` | Reproduced by an independent reviewer                       |
+
+A declared dependency is not automatically a verified dependency.
+
+A successful GitHub API retrieval is not equivalent to a local checkout, clean build, or reproducible release.
+
+No SHA-256 source-tree digest is asserted in this document. Git commit identifiers and Git blob identifiers are recorded in their own namespaces and must not be mislabeled as SHA-256 content digests.
+
+## 3. Repository source snapshot register
+
+The following commits were returned as the most recent commit-search results for each repository during this inspection. They are **observed commit candidates**, not independently proven default-branch HEADs.
+
+| Repository                | Observed commit candidate                  | Default branch previously inventoried            | Snapshot confidence |
+| ------------------------- | ------------------------------------------ | ------------------------------------------------ | ------------------- |
+| `arkhe`                   | `115c8963fc10813ed286e0be7a61607d3ad4a1b7` | `main`                                           | `COMMIT_OBSERVED`   |
+| `arkhe-os`                | `d1b714031c9e0aed58a61fc25356c561bdb6b31a` | `main`                                           | `COMMIT_OBSERVED`   |
+| `arkhe-chain`             | `3b48659b982dd8d6ffcdcb6468efb881e9135c39` | `main`                                           | `COMMIT_OBSERVED`   |
+| `quadratic-agi`           | `8eb79634b6b7a366f25f30669a80063548954528` | `create-quadratic-agi-repo-10910192364603196741` | `COMMIT_OBSERVED`   |
+| `rattle`                  | `3237c1496bb7566637d2bacf51c67d8c984d4e56` | `main`                                           | `COMMIT_OBSERVED`   |
+| `arkhe-verify`            | `143246b722dc102c762f2cdd7fa41989439c7838` | `main`                                           | `COMMIT_OBSERVED`   |
+| `arkhe-evidence-platform` | `6a43e8aef9b9d37e0281a15c8821c3920ca65c76` | `main`                                           | `COMMIT_OBSERVED`   |
+| `qvac`                    | `60e1c0a342b20b9e2f68c7ea2ccf300e83ff5529` | `main`                                           | `COMMIT_OBSERVED`   |
+
+### 3.1 Commit references
+
+- `arkhe`: [https://github.com/rafael-arkhe/arkhe/commit/115c8963fc10813ed286e0be7a61607d3ad4a1b7](https://github.com/rafael-arkhe/arkhe/commit/115c8963fc10813ed286e0be7a61607d3ad4a1b7)
+- `arkhe-os`: [https://github.com/rafael-arkhe/arkhe-os/commit/d1b714031c9e0aed58a61fc25356c561bdb6b31a](https://github.com/rafael-arkhe/arkhe-os/commit/d1b714031c9e0aed58a61fc25356c561bdb6b31a)
+- `arkhe-chain`: [https://github.com/rafael-arkhe/arkhe-chain/commit/3b48659b982dd8d6ffcdcb6468efb881e9135c39](https://github.com/rafael-arkhe/arkhe-chain/commit/3b48659b982dd8d6ffcdcb6468efb881e9135c39)
+- `quadratic-agi`: [https://github.com/rafael-arkhe/quadratic-agi/commit/8eb79634b6b7a366f25f30669a80063548954528](https://github.com/rafael-arkhe/quadratic-agi/commit/8eb79634b6b7a366f25f30669a80063548954528)
+- `rattle`: [https://github.com/rafael-arkhe/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56](https://github.com/rafael-arkhe/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56)
+- `arkhe-verify`: [https://github.com/rafael-arkhe/arkhe-verify/commit/143246b722dc102c762f2cdd7fa41989439c7838](https://github.com/rafael-arkhe/arkhe-verify/commit/143246b722dc102c762f2cdd7fa41989439c7838)
+- `arkhe-evidence-platform`: [https://github.com/rafael-arkhe/arkhe-evidence-platform/commit/6a43e8aef9b9d37e0281a15c8821c3920a65c76](https://github.com/rafael-arkhe/arkhe-evidence-platform/commit/6a43e8aef9b9d37e0281a15c8821c3920a65c76)
+- `qvac`: [https://github.com/rafael-arkhe/qvac/commit/60e1c0a342b20b9e2f68c7ea2ccf300e83ff5529](https://github.com/rafael-arkhe/qvac/commit/60e1c0a342b20b9e2f68c7ea2ccf300e83ff5529)
+
+**Important limitation:** the connector exposed commit metadata and file contents but did not expose the Git tree SHA in the returned commit structure. Therefore, `tree_sha = NOT_OBSERVED`, not a fabricated value.
+
+## 4. Retrieved manifest and lockfile evidence
+
+### 4.1 Manifest snapshot identifiers
+
+These are Git blob identifiers returned by the file retrieval operation.
+
+| Repository                | File           | Git blob ID                                |
+| ------------------------- | -------------- | ------------------------------------------ |
+| `arkhe`                   | `Cargo.toml`   | `40cb3707d0424f763e0fd799f44f429b07098fee` |
+| `arkhe-os`                | `Cargo.toml`   | `4a2b0bd63298738e5ffd2c099910423ab573b492` |
+| `arkhe-chain`             | `Cargo.toml`   | `f75a9fd77de902821ffb5a4366d4ebe3520a2c2e` |
+| `quadratic-agi`           | `Cargo.toml`   | `62d96ff82007082acd792a9c1e6911c5d590bd1d` |
+| `arkhe-verify`            | `Cargo.toml`   | `56156d410c13ecb51e4515acdae3f144d8a29305` |
+| `arkhe-evidence-platform` | `Cargo.toml`   | `15216e754d0b988b5948af0cabfb3979119845cb` |
+| `qvac`                    | `package.json` | `de29b9316c76bc96bde92dbd1ed98a402022297e` |
+| `rattle`                  | `README.md`    | `5577fa036f0353fc485451c99d62ad8ed332d6de` |
+
+### 4.2 Lockfile snapshot identifiers
+
+| Repository      | File         | Git blob ID                                |
+| --------------- | ------------ | ------------------------------------------ |
+| `arkhe`         | `Cargo.lock` | `ecd9037bab2d14b703870696b1dae9047e905b7d` |
+| `arkhe-os`      | `Cargo.lock` | `e1f0bc91667c22068f41c480e16e52aefaaedc4f` |
+| `arkhe-chain`   | `Cargo.lock` | `83b37c82484af4c394db14aab13ffdbf3f101119` |
+| `quadratic-agi` | `Cargo.lock` | `08960985b93f1f41f6ef309f09fa040ec6dd0cbf` |
+
+The lockfile contents were retrieved, but this pass did not parse every package record or independently validate every locked Git source. Full lockfile reconciliation remains open.
+
+## 5. Workspace topology
+
+### 5.1 `arkhe-chain`
+
+Observed as the broadest consolidated Rust workspace.
+
+Its root workspace declares members in:
+
+- `kernel/`
+- `barrier/`
+- `state/`
+- `probes/`
+- `evidence/`
+- `governance/`
+- `work/`
+- `cognition/`
+- `orchestration/`
+- `storage/`
+- `verification/`
+- `packaging/`
+- `integration/`
+- `p2p/`
+- `formal/`
+
+The manifest declares internal path dependencies for several canonical components, including:
+
+- `arkhe-safety-transport`
+- `arkhe-health`
+- `arkhe-supervisor`
+- `arkhe-runtime-client`
+- `arkhe-observability`
+- `arkhe-telemetry`
+- `arkhe-p2p-guard`
+- `arkhe-safety-protocol`
+- `arkhe-consensus-core`
+- `arkhe-agi-invariant-plane`
+
+This supports the classification of `arkhe-chain` as the primary consolidation candidate. It does not establish that every workspace member is complete or production-ready.
+
+### 5.2 `arkhe`
+
+The root manifest declares a large Rust workspace with:
+
+- kernel and safety crates;
+- Python and WASM bindings;
+- `arkhe-monorepo`;
+- `safe-core-monorepo`;
+- verification and evidence crates;
+- identity, cryptography, MMR, and related components.
+
+Notably, the workspace contains local paths for `arkhe-pqc-core` and `arkhe-verify-primitives`, while also declaring a Git dependency on `arkhe-chain` for `arkhe-l10n`.
+
+This means that the repository is not merely a historical archive: its observed manifest still defines a substantial workspace and an external dependency on the proposed consolidated repository.
+
+### 5.3 `arkhe-os`
+
+The workspace declares operating-system, verification, MCP, execution, replay, and evaluation crates.
+
+Its shared dependencies include external Git references to both `arkhe` and `arkhe-chain`.
+
+This is consistent with a repository in transition, rather than a fully isolated historical source.
+
+### 5.4 `quadratic-agi`
+
+The workspace contains:
+
+- verification and cryptography crates;
+- Jules runtime components;
+- a Linux host verifier.
+
+Its root manifest declares a number of internal Git dependencies on `arkhe-chain` and `arkhe`, including core, kernel, governance, WormGraph, verification, PQC, evidence, and safety components.
+
+This makes `quadratic-agi` a consumer of multiple infrastructure repositories, not an independent implementation of all of those authorities.
+
+### 5.5 `arkhe-verify`
+
+The root manifest declares a separate Rust workspace containing:
+
+- `kernel/arkhe-core`
+- `integration/auth-md`
+- `verification/crates/arkhe-verify-core`
+- `verification/crates/arkhe-verify-cli`
+- `verification/crates/arkhe-verify-wasm`
+
+This overlaps conceptually and structurally with the verification packages declared in `arkhe-chain`.
+
+The correct classification remains `PORTABLE_DISTRIBUTION_CANDIDATE`, pending proof of source equivalence and release synchronization.
+
+### 5.6 `arkhe-evidence-platform`
+
+The manifest declares a compact workspace:
+
+- `crates/evidence-core`
+- `crates/evidence-cli`
+- `crates/evidence-wasm`
+
+Its scope is evidence-platform delivery, not the full AACA runtime.
+
+### 5.7 `qvac`
+
+The inspected root file is `package.json`, not `Cargo.toml`.
+
+It declares a private JavaScript/TypeScript workspace with `pnpm`, Nx, TypeScript, ESLint, and dependency-cruiser tooling.
+
+It must therefore be modeled as a separate runtime/provider ecosystem, not as a Rust workspace member.
+
+### 5.8 `rattle`
+
+The inspected README explicitly classifies the project as a research preview, not maintained, and not security-audited for deployment or verification of untrusted code.
+
+It describes a language/compiler and proof-assistant ecosystem involving Rattle, AnTT, and an x86 processor model.
+
+Its status remains `RESEARCH_ONLY`. It must not be treated as a production dependency or as evidence that AACA's Rust/C/Lean implementations are verified.
+
+## 6. Cross-repository dependency graph
+
+### 6.1 Declared graph
+
+The following graph represents manifest-level declarations observed in the inspected revisions. It is not a fully resolved build graph.
+
+```
+                    ┌────────────────────┐
+                    │    arkhe-chain     │
+                    │  consolidation     │
+                    │     candidate      │
+                    └─────────┬──────────┘
+                              │
+                 Git dependencies pinned
+                              │
+                              ▼
+                    ┌────────────────────┐
+                    │       arkhe        │
+                    │ historical/shared  │
+                    │ source workspace   │
+                    └────────────────────┘
+                              ▲
+                              │
+                     Git dependencies
+                              │
+                    ┌─────────┴──────────┐
+                    │                    │
+             ┌──────┴──────┐      ┌──────┴──────┐
+             │ quadratic-  │      │  arkhe-os   │
+             │    agi      │      │             │
+             └─────────────┘      └─────────────┘
+
+     ┌─────────────────┐       ┌────────────────────┐
+     │  arkhe-verify   │       │ arkhe-evidence-    │
+     │ portable        │       │ platform           │
+     │ verifier        │       │ standalone product │
+     └─────────────────┘       └────────────────────┘
+
+     ┌─────────────────┐       ┌────────────────────┐
+     │      qvac       │       │      rattle        │
+     │ inference       │       │ formal research    │
+     │ provider        │       │ ecosystem          │
+     └─────────────────┘       └────────────────────┘
+```
+
+### 6.2 `arkhe-chain` → `arkhe`
+
+The observed `arkhe-chain/Cargo.toml` declares:
+
+| Dependency                | Pinned revision                            |
+| ------------------------- | ------------------------------------------ |
+| `arkhe-agi-lean-bridge`   | `87a797ab8e59ee154ad3166c1c81bb6ead721e76` |
+| `arkhe-mmr`               | `19278761d4f84f319fc48601d936894675e31edc` |
+| `arkhe-pqc-core`          | `90beb63a0c843be5e8375bbaa1d5537535155192` |
+| `arkhe-safety-lease-core` | `949bb637baf63a2fc12280e78b7ef317a9c591e9` |
+
+The declared relationship is:
+
+`arkhe-chain → arkhe`
+
+### 6.3 `quadratic-agi` → `arkhe-chain`
+
+The observed `quadratic-agi/Cargo.toml` declares:
+
+| Dependency              | Pinned revision                            |
+| ----------------------- | ------------------------------------------ |
+| `arkhe-core`            | `ed9f2a4918998b196b3b2b1ad0be9043c8968412` |
+| `arkhe-kernel`          | `ed9f2a4918998b196b3b2b1ad0be9043c8968412` |
+| `arkhe-governance`      | `ed9f2a4918998b196b3b2b1ad0be9043c8968412` |
+| `arkhe-wormgraph`       | `ed9f2a4918998b196b3b2b1ad0be9043c8968412` |
+| `arkhe-verify-core`     | `ed9f2a4918998b196b3b2b1ad0be9043c8968412` |
+| `arkhe-health`          | `2c7c96cb364e222a035395651a3e5b111caa56fd` |
+| `arkhe-supervisor`      | `2c7c96cb364e222a035395651a3e5b111caa56fd` |
+| `arkhe-l10n`            | `230d672c33345c74e6629334532247ffc350f3b6` |
+| `arkhe-safety-protocol` | `d7119d81d8ba831ee51a143df80da2b92a36cae0` |
+| `arkhe-telemetry`       | `7e7bd10cf9052acaa17bca9fcac039c250f9e66f` |
+
+The same manifest also declares dependencies on `arkhe`:
+
+| Dependency                | Pinned revision                            |
+| ------------------------- | ------------------------------------------ |
+| `arkhe-mmr`               | `19278761d4f84f319fc48601d936894675e31edc` |
+| `arkhe-pqc-core`          | `90beb63a0c843be5e8375bbaa1d5537535155192` |
+| `arkhe-verify-primitives` | `90beb63a0c843be5e8375bbaa1d5537535155192` |
+| `arkhe-evidence-client`   | `90beb63a0c843be5e8375bbaa1d5537535155192` |
+| `arkhe-evidence-service`  | `90beb63a0c843be5e8375bbaa1d5537535155192` |
+| `arkhe-tee`               | `137a0be12491696a2005e636ef8ae7aee22590bd` |
+| `arkhe-safety-lease-core` | `949bb637baf63a2fc12280e78b7ef317a9c591e9` |
+
+### 6.4 `arkhe-os` → `arkhe` and `arkhe-chain`
+
+The observed `arkhe-os/Cargo.toml` declares:
+
+| Dependency                | Repository    | Pinned revision                            |
+| ------------------------- | ------------- | ------------------------------------------ |
+| `arkhe-mmr`               | `arkhe`       | `19278761d4f84f319fc48601d936894675e31edc` |
+| `arkhe-pqc-core`          | `arkhe`       | `90beb63a0c843be5e8375bbaa1d5537535155192` |
+| `arkhe-verify-primitives` | `arkhe`       | `90beb63a0c843be5e8375bbaa1d5537535155192` |
+| `arkhe-core`              | `arkhe-chain` | `ed9f2a4918998b196b3b2b1ad0be9043c8968412` |
+| `arkhe-health`            | `arkhe-chain` | `a2d594136f80ee9dc187e20aacb3eb8a61740a3a` |
+| `arkhe-l10n`              | `arkhe-chain` | `230d672c33345c74e6629334532247ffc350f3b6` |
+| `arkhe-observability`     | `arkhe-chain` | `9bec1318f54ec7c3583da385bb09c257c3e6e184` |
+| `arkhe-telemetry`         | `arkhe-chain` | `7e7bd10cf9052acaa17bca9fcac039c250f9e66f` |
+| `arkhe-runtime-client`    | `arkhe-chain` | `233faf80c5cb27573519b7e07a8a6c13c92377ca` |
+
+### 6.5 Cross-repository dependency conclusions
+
+The observed manifests establish three important facts:
+
+1. The repositories are not yet dependency-isolated.
+2. The proposed consolidated repository still imports source from `arkhe`.
+3. Two separate consumers (`arkhe-os` and `quadratic-agi`) use different pinned revisions for `arkhe-health`.
+
+These are migration and provenance concerns. They do not, by themselves, prove that the code is defective.
+
+## 7. Revision divergence analysis
+
+GitHub compare operations were performed between the pinned revisions and the observed current commit candidates.
+
+| Repository    | Pinned revision                            | Observed candidate                         | Candidate commits ahead |
+| ------------- | ------------------------------------------ | ------------------------------------------ | ----------------------- |
+| `arkhe-chain` | `ed9f2a4918998b196b3b2b1ad0be9043c8968412` | `3b48659b982dd8d6ffcdcb6468efb881e9135c39` | 8,041                   |
+| `arkhe-chain` | `230d672c33345c74e6629334532247ffc350f3b6` | same                                       | 3,259                   |
+| `arkhe-chain` | `2c7c96cb364e222a035395651a3e5b111caa56fd` | same                                       | 8,064                   |
+| `arkhe-chain` | `d7119d81d8ba831ee51a143df80da2b92a36cae0` | same                                       | 645                     |
+| `arkhe`       | `90beb63a0c843be5e8375bbaa1d5537535155192` | `115c8963fc10813ed286e0be7a61607d3ad4a1b7` | 228                     |
+| `arkhe`       | `19278761d4f84f319fc48601d936894675e31edc` | same                                       | 890                     |
+| `arkhe`       | `949bb637baf63a2fc12280e78b7ef317a9c591e9` | same                                       | 271                     |
+
+All comparisons returned `ahead`, with zero commits behind for the observed candidate.
+
+**Interpretation:** the pinned revisions are ancestors of the respective observed candidates according to the GitHub comparison operation. They are not necessarily equivalent to the current source implementation, and the comparison does not establish API or behavioral compatibility.
+
+The large revision distances in `arkhe-chain` make it particularly important to identify which exact package contents the consumer expects.
+
+## 8. Findings
+
+### F-P01-01 — Cross-repository dependency cycle
+
+**Evidence:** `arkhe` declares a Git dependency on `arkhe-chain` for `arkhe-l10n`; `arkhe-chain` declares Git dependencies on `arkhe` for multiple shared crates.
+
+**Risk:** repository-level coupling can create migration complexity, ambiguous package authority, and synchronization requirements.
+
+**Status:** `OBSERVED`.
+
+**Required action:** establish crate-level dependency direction and ensure no actual package dependency cycle exists.
+
+### F-P01-02 — Multiple pinned versions of `arkhe-health`
+
+**Evidence:**
+
+- `arkhe-os` pins `a2d594136f80ee9dc187e20aacb3eb8a61740a3a`.
+- `quadratic-agi` pins `2c7c96cb364e222a035395651a3e5b111caa56fd`.
+
+**Risk:** consumers may build against different APIs or behavioral contracts.
+
+**Status:** `OBSERVED`.
+
+**Required action:** compare the crate manifests, source trees, public APIs, features, and tests at both revisions. Decide whether the difference is intentional.
+
+### F-P01-03 — Historical dependency revisions remain active
+
+**Evidence:** multiple dependencies still point to `arkhe` at historical commits.
+
+**Risk:** consolidation documentation may be interpreted as complete even though consumers continue to resolve packages from historical repository revisions.
+
+**Status:** `OBSERVED`.
+
+**Required action:** create an explicit migration record for each dependency: retain, migrate, replace, or deprecate.
+
+### F-P01-04 — Verification package duplication
+
+**Evidence:** `arkhe-chain` declares `verification/crates/arkhe-verify-core`, while `arkhe-verify` separately declares a verification workspace.
+
+**Risk:** independent changes may cause source divergence, incompatible vectors, or inconsistent release behavior.
+
+**Status:** `OBSERVED`.
+
+**Required action:** designate one source authority and define a reproducible distribution procedure.
+
+### F-P01-05 — Different build ecosystems
+
+**Evidence:** `qvac` is a pnpm/Nx/TypeScript workspace, while the principal infrastructure repositories are Rust workspaces.
+
+**Risk:** a single Rust build command cannot establish full product integration.
+
+**Status:** `OBSERVED`.
+
+**Required action:** specify an adapter protocol, version contract, and cross-runtime integration tests.
+
+### F-P01-06 — Formal research boundary
+
+**Evidence:** Rattle README explicitly describes the project as a research preview and not security-audited.
+
+**Risk:** formal-language research could be incorrectly presented as production verification of AACA components.
+
+**Status:** `OBSERVED`.
+
+**Required action:** maintain a strict distinction between research tooling, proof artifacts, trusted computing base, and deployed implementation.
+
+### F-P01-07 — Incomplete source snapshot identity
+
+**Evidence:** commit candidates and manifest blob IDs were retrieved, but tree SHAs and exact branch HEADs were not established.
+
+**Risk:** a release could be built from a different source state than the one documented.
+
+**Status:** `OPEN`.
+
+**Required action:** obtain exact branch refs, tree identifiers, and a locally reproduced source snapshot.
+
+## 9. Proposed component authority mapping
+
+| Component                           | Proposed source authority                 | Current classification            |
+| ----------------------------------- | ----------------------------------------- | --------------------------------- |
+| Core contracts                      | `arkhe-chain/kernel/arkhe-core`           | `DOCUMENTED_AUTHORITY`            |
+| Kernel and transition authorization | `arkhe-chain/kernel/arkhe-kernel`         | `DOCUMENTED_AUTHORITY`            |
+| Governance and policy               | `arkhe-chain/governance/arkhe-governance` | `DOCUMENTED_AUTHORITY`            |
+| Cognition runtime                   | `arkhe-chain/cognition/`                  | `IMPLEMENTATION_SCOPE_IDENTIFIED` |
+| Neural inference provider           | QVAC adapter boundary                     | `AUTHORITY_UNRESOLVED`            |
+| Evidence and WormGraph              | `arkhe-chain/evidence/`                   | `IMPLEMENTATION_SCOPE_IDENTIFIED` |
+| Execution barrier                   | `arkhe-chain/barrier/`                    | `INCOMPLETE`                      |
+| State recovery                      | `arkhe-chain/state/`                      | `INCOMPLETE`                      |
+| Artifact verification               | `arkhe-chain/verification/`               | `DOCUMENTED_AUTHORITY`            |
+| Portable verifier                   | `arkhe-verify`                            | `DISTRIBUTION_CANDIDATE`          |
+| Evidence demonstration              | `arkhe-evidence-platform`                 | `DEMO_ONLY`                       |
+| Formal research language            | `rattle`                                  | `RESEARCH_ONLY`                   |
+| Research/AGIEVM consumer            | `quadratic-agi`                           | `RESEARCH_AND_CONSUMER_SCOPE`     |
+| Historical shared crates            | `arkhe`                                   | `MIGRATION_SOURCE`                |
+| Historical OS components            | `arkhe-os`                                | `CONSOLIDATION_SOURCE`            |
+| Inference provider                  | `qvac`                                    | `ADAPTER_CANDIDATE`               |
+
+`DOCUMENTED_AUTHORITY` means that the repository documentation and structure identify the component as an authority candidate. It does not mean the component has passed implementation, integration, or independent verification.
+
+## 10. Required dependency record schema
+
+Every internal dependency must eventually have a machine-readable record with these fields:
+
+```
+{
+  "dependency_id": "string",
+  "package_name": "string",
+  "consumer_repository": "string",
+  "consumer_commit": "string",
+  "consumer_manifest_path": "string",
+  "dependency_source_repository": "string",
+  "dependency_source_revision": "string",
+  "dependency_manifest_path": "string",
+  "dependency_type": "path | git | workspace | registry | external",
+  "features_enabled": [],
+  "default_features": true,
+  "authority_status": "unresolved",
+  "migration_status": "open",
+  "compatibility_evidence": [],
+  "build_evidence": [],
+  "test_evidence": [],
+  "review_status": "not_reviewed"
+}
+```
+
+No dependency record may be marked `verified` merely because a revision is pinned.
+
+## 11. P0.1 closure criteria
+
+P0.1 cannot be frozen until all of the following are satisfied:
+
+- Exact default branch HEAD established for all eight repositories.
+- Exact commit and tree identifiers recorded for every source snapshot.
+- Full manifests retrieved at those exact revisions.
+- Full lockfiles parsed, including Git source revisions.
+- All internal Git dependencies mapped to package-level source paths.
+- Cross-repository dependency graph reconstructed.
+- All duplicate package names and overlapping implementations inventoried.
+- `arkhe-health` revision divergence reconciled.
+- `arkhe-verify` source authority and distribution model decided.
+- `arkhe` ↔ `arkhe-chain` dependency direction resolved.
+- Build reproduction performed from the recorded source snapshots.
+- Build and test evidence attached to exact commits.
+- Independent review completed.
+- Source snapshot manifest generated and verified.
+
+## 12. Current execution state
+
+```
+P0.1_STATUS                    = PARTIALLY_EXECUTED
+REPOSITORY_COUNT               = 8
+COMMIT_CANDIDATES_OBSERVED      = 8
+DEFAULT_BRANCH_HEADS_VERIFIED  = 0
+TREE_IDENTIFIERS_VERIFIED      = 0
+ROOT_MANIFESTS_RETRIEVED       = 7
+LOCKFILES_RETRIEVED            = 4
+CROSS_REPOSITORY_PINS_IDENTIFIED = PARTIAL
+REVISION_COMPARISONS           = 7
+DEPENDENCY_GRAPH               = PARTIAL
+FULL_LOCKFILE_RECONCILIATION   = NOT_RUN
+LOCAL_SOURCE_REPRODUCTION      = NOT_RUN
+BUILD_VERIFICATION             = NOT_RUN
+TEST_VERIFICATION              = NOT_RUN
+INDEPENDENT_REVIEW             = NOT_RUN
+FREEZE_STATUS                  = NOT_FROZEN
+```
+
+The counts above describe the inspection performed for this draft, not the maturity of the repositories.
+
+## 13. Decision
+
+**Decision: `CONTINUE_SOURCE_RECONCILIATION — DO NOT FREEZE`.**
+
+The observed dependency structure supports `arkhe-chain` as the primary consolidation candidate, but it does not yet justify declaring the source architecture fully consolidated.
+
+The most important unresolved issues are:
+
+1. The reciprocal repository-level dependency between `arkhe` and `arkhe-chain`.
+2. Different pinned revisions of `arkhe-health`.
+3. Historical Git dependencies still used by consumers.
+4. Potentially duplicated verification implementations.
+5. Missing exact source-tree identity and independent build reproduction.
+
+No repository reorganization, source deletion, dependency replacement, or release promotion should be authorized solely on the basis of this draft.
+
+## 14. Next milestone
+
+`AACA-SD-P0.2 — Canonical Package Authority & Migration Decision Register`
+
+P0.2 should turn the dependency graph into explicit decisions:
+
+- one authoritative source per package;
+- permitted consumers;
+- migration or retention decision;
+- version and feature compatibility;
+- deprecation policy;
+- distribution and synchronization rules;
+- acceptance evidence.
+
+Only after those decisions should the project proceed to a consolidated release workspace and product packaging.
+
+---
+
+**Final status:** `DRAFT | PARTIALLY_EXECUTED | NOT_FROZEN | NO_BUILD_CLAIM | NO_AGI_CLAIM`
+
+## **Leitura executiva**
+
+O resultado mais relevante não é simplesmente que existem oito repositórios. É que a arquitetura ainda tem **acoplamento entre repositórios que já deveriam estar em processo de consolidação**.
+
+Três decisões técnicas merecem prioridade:
+
+1. **Resolver a dependência circular entre&#x20;**`arkhe`**&#x20;e&#x20;**`arkhe-chain`**&#x20;no nível de pacotes.** Não basta mudar a documentação: é necessário estabelecer uma direção de dependência que possa ser verificada.
+2. **Reconciliar&#x20;**`arkhe-health`**.** Os dois consumidores usam revisões diferentes, e isso precisa ser resolvido por comparação de API, features e testes.
+3. **Escolher a autoridade de&#x20;**`arkhe-verify`**.** O código integrado e o repositório de distribuição não podem evoluir como duas fontes independentes sem uma regra de sincronização verificável.
+
+**Minha recomendação:** não mover nem apagar código ainda. O próximo passo deve ser P0.2, mas somente depois de completar a identidade exata das fontes e reconciliar os lockfiles. Isso evita transformar uma consolidação documental em uma migração técnica sem proveniência.
