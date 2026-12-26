@@ -2306,4 +2306,3 @@ def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_
     assert r_unknown.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
     assert len(gateway_calls) == gateway_before_unknown
     assert len(bitllm_exec_calls) == bitllm_exec_before_unknown
-
