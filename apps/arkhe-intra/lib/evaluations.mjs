@@ -52,12 +52,12 @@ function aggregateComputeAccounting(entries) {
     wallTimeMs:normalized.reduce((acc,item)=>acc+item.wallTimeMs,0),
   });
 }
-export function evaluationOverview(user) {
+export function evaluationOverview(user,resolveEvaluator=evaluator) {
   owner(user);evaluationTables();
   const studies=db().prepare('SELECT value FROM evaluation_studies ORDER BY rowid DESC LIMIT 30').all().map(row=>{
     const study=JSON.parse(row.value);if(study.state==='measuring'&&study.boot!==boot){study.state='interrupted';saveStudy(study);}
     const failure=localizeFailure(study.failure,study.state),progress=localizeProgress(study.progress);
-    return {...study,...(failure!==undefined?{failure}:{}),...(progress!==undefined?{progress}:{}),canonicalState:mapIntraStateToTaskState(study.state),globalAgiValidated:false,compatible:study.evaluator===evaluator()};
+    return {...study,...(failure!==undefined?{failure}:{}),...(progress!==undefined?{progress}:{}),canonicalState:mapIntraStateToTaskState(study.state),globalAgiValidated:false,compatible:study.evaluator===resolveEvaluator()};
   });
   const cycles=db().prepare('SELECT value FROM evaluation_cycles ORDER BY rowid DESC LIMIT 100').all().map(row=>{
     const cycle=JSON.parse(row.value);if(cycle.state==='measuring'&&cycle.boot!==boot){cycle.state='interrupted';saveCycle(cycle);}
