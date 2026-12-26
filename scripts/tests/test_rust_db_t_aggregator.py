@@ -27,11 +27,13 @@ MAPPED_FILES: tuple[str, ...] = (
 )
 
 EXPECTED_MAPPED_PROTOCOLS: list[str] = [
+    "DB-T02",
     "DB-T03",
     "DB-T08",
     "DB-T11",
     "DB-T12",
     "DB-T13",
+    "DB-T14b",
     "DB-T15",
     "DB-T21",
     "DB-T23",
@@ -125,7 +127,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
             entry["protocol_id"] for entry in doc["protocols"] if entry["status"] == "NOT_RUN"
         ]
         self.assertEqual(mapped_ids, EXPECTED_MAPPED_PROTOCOLS)
-        self.assertEqual(len(not_run_ids), 21)
+        self.assertEqual(len(not_run_ids), 19)
 
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -136,9 +138,9 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["schema_version"], "1.1")
         self.assertEqual(report["summary"]["total_protocols"], 32)
-        self.assertEqual(report["summary"]["mapped_protocols"], 11)
-        self.assertEqual(report["summary"]["unmapped_protocols"], 21)
-        self.assertEqual(report["summary"]["mapped_coverage"], round(11 / 32, 6))
+        self.assertEqual(report["summary"]["mapped_protocols"], 13)
+        self.assertEqual(report["summary"]["unmapped_protocols"], 19)
+        self.assertEqual(report["summary"]["mapped_coverage"], round(13 / 32, 6))
         self.assertEqual(report["summary"]["failure_injection_coverage"], 0.0)
 
         by_id = {entry["protocol_id"]: entry for entry in report["protocols"]}
@@ -300,7 +302,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 msg=f"Esperada rejeição de DB-T32 / ausência de DB-T14b; obtido: {violations}",
             )
 
-        # Caso 6: remoção de qualquer teste Rust mapeado dos PRs #2330 e #2331 falha fechado
+        # Caso 6: remoção de qualquer teste Rust mapeado dos PRs #2330, #2331 e DB-T02/DB-T14b falha fechado
         pr_2330_2331_cases: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             (
                 "evidence/arkhe-wormgraph/src/fencing.rs",
@@ -310,7 +312,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
                 "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http",
-                ("DB-T11", "DB-T12"),
+                ("DB-T02", "DB-T11", "DB-T12"),
             ),
             (
                 "evidence/arkhe-wormgraph/src/retention.rs",
@@ -320,7 +322,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
                 "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation",
-                ("DB-T27",),
+                ("DB-T14b", "DB-T27"),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
@@ -358,7 +360,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = _copy_real_fixture_repo(Path(td))
 
-            # Sem --include-ignored: 10 protocolos passam; DB-T29 fica IGNORED (10/32 = 31.25%)
+            # Sem --include-ignored: 12 protocolos passam; DB-T29 fica IGNORED (12/32 = 37.5%)
             cmds_default: list[list[str]] = []
             report_default = agg.collect_results(
                 repo,
@@ -369,20 +371,20 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(report_default["status"], "PASS")
             summary_default = report_default["summary"]
             self.assertEqual(summary_default["total_protocols"], 32)
-            self.assertEqual(summary_default["mapped_protocols"], 11)
-            self.assertEqual(summary_default["unmapped_protocols"], 21)
-            self.assertEqual(summary_default["passed_protocols"], 10)
+            self.assertEqual(summary_default["mapped_protocols"], 13)
+            self.assertEqual(summary_default["unmapped_protocols"], 19)
+            self.assertEqual(summary_default["passed_protocols"], 12)
             self.assertEqual(summary_default["failed_protocols"], 0)
             self.assertEqual(summary_default["ignored_protocols"], 1)
-            self.assertEqual(summary_default["not_run_protocols"], 21)
-            self.assertEqual(summary_default["mapped_coverage"], round(11 / 32, 6))
-            self.assertEqual(summary_default["failure_injection_coverage"], round(10 / 32, 6))
+            self.assertEqual(summary_default["not_run_protocols"], 19)
+            self.assertEqual(summary_default["mapped_coverage"], round(13 / 32, 6))
+            self.assertEqual(summary_default["failure_injection_coverage"], round(12 / 32, 6))
             by_id_default = {entry["protocol_id"]: entry for entry in report_default["protocols"]}
             self.assertEqual(by_id_default["DB-T29"]["execution_status"], "IGNORED")
             self.assertEqual(
                 by_id_default["DB-T29"]["external_dependencies"], ["postgres", "kafka"]
             )
-            self.assertEqual(len(cmds_default), 19)
+            self.assertEqual(len(cmds_default), 21)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
             self.assertEqual(len(lib_cmds), 6)
             for cmd in lib_cmds:
@@ -390,7 +392,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 self.assertEqual(cmd[5], "--lib")
                 self.assertEqual(cmd[7:], ["--", "--exact"])
 
-            # Com --include-ignored: todos os 11 passam (11/32 = 34.375%) e DB-T29 recebe --ignored
+            # Com --include-ignored: todos os 13 passam (13/32 = 40.625%) e DB-T29 recebe --ignored
             cmds_all: list[list[str]] = []
             report_all = agg.collect_results(
                 repo,
@@ -400,11 +402,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
             )
             self.assertEqual(report_all["status"], "PASS")
             summary_all = report_all["summary"]
-            self.assertEqual(summary_all["passed_protocols"], 11)
+            self.assertEqual(summary_all["passed_protocols"], 13)
             self.assertEqual(summary_all["ignored_protocols"], 0)
-            self.assertEqual(summary_all["not_run_protocols"], 21)
-            self.assertEqual(summary_all["failure_injection_coverage"], round(11 / 32, 6))
-            self.assertEqual(len(cmds_all), 20)
+            self.assertEqual(summary_all["not_run_protocols"], 19)
+            self.assertEqual(summary_all["failure_injection_coverage"], round(13 / 32, 6))
+            self.assertEqual(len(cmds_all), 22)
             crash_cmds = [cmd for cmd in cmds_all if "crash_recovery" in cmd]
             self.assertEqual(len(crash_cmds), 1)
             self.assertIn("--ignored", crash_cmds[0])
@@ -419,10 +421,10 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ),
             )
             self.assertEqual(report_fail["status"], "FAIL")
-            self.assertEqual(report_fail["summary"]["passed_protocols"], 10)
+            self.assertEqual(report_fail["summary"]["passed_protocols"], 12)
             self.assertEqual(report_fail["summary"]["failed_protocols"], 1)
             self.assertEqual(
-                report_fail["summary"]["failure_injection_coverage"], round(10 / 32, 6)
+                report_fail["summary"]["failure_injection_coverage"], round(12 / 32, 6)
             )
 
     def test_manifest_rejects_protocol_gaps_path_traversal_and_ignore_drift(self) -> None:
@@ -441,8 +443,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 _, _, violations = agg.validate_manifest(repo)
                 self.assertTrue(any(v.code == agg.ERR_PROTOCOL_SET_MISMATCH for v in violations))
 
-            # Caso 1b: substituição de DB-T14b pelo legado DB-T32 é rejeitada fail-closed
-            with self.subTest(case="legacy_db_t32_rejected"):
+            # Caso 1b: substituição indevida de DB-T14b por DB-T32 deve falhar fechado
+            with self.subTest(case="unexpected_db_t32_replaces_db_t14b"):
                 broken = json.loads(json.dumps(base_doc))
                 for entry in broken["protocols"]:
                     if entry["protocol_id"] == "DB-T14b":
