@@ -79,7 +79,7 @@
             "REVIEW_REQUIRED",
             "CHANGES_REQUESTED",
             "REJECTED",
-            "APPROVED"
+            "ELIGIBLE_PENDING_EXECUTION"
           ]
         },
         "gates": {

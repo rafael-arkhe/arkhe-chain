@@ -282,6 +282,140 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
         c["authorization"]["expiration"] = "2020-01-01T00:00:00Z"
         self.assertFalse(ag.evaluate_merge_gate(**c)["eligible_for_human_merge"])
 
+    # Round-2 hardening 1: invariant_matrix.candidate_sha must match manifest.candidate_sha
+    def test_round2_matrix_candidate_sha_mismatch_blocked(self) -> None:
+        ctx = make_valid_context()
+        ctx["invariant_matrix"]["candidate_sha"] = SHA_OLD
+        ctx["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(ctx["invariant_matrix"], "matrix_digest")
+        ctx["manifest"]["invariant_matrix_digest"] = ctx["invariant_matrix"]["matrix_digest"]
+        ctx["manifest"]["manifest_digest"] = ag.canonical_sha256(ctx["manifest"], "manifest_digest")
+        res = ag.evaluate_merge_gate(**ctx)
+        self.assertFalse(res["eligible_for_human_merge"])
+        self.assertIn("AG-04", res["failed_gates"])
+
+    # Round-2 hardening 2: authorized_at cannot be in the future (merge & delete gates)
+    def test_round2_future_authorized_at_blocked(self) -> None:
+        ctx = make_valid_context()
+        ctx["authorization"]["authorized_at"] = "2026-12-26T17:00:00Z"
+        res = ag.evaluate_merge_gate(**ctx)
+        self.assertFalse(res["eligible_for_human_merge"])
+
+        ctx_missing = make_valid_context()
+        ctx_missing["authorization"]["authorized_at"] = None
+        self.assertFalse(ag.evaluate_merge_gate(**ctx_missing)["eligible_for_human_merge"])
+
+        del_auth = {
+            "authorization_id": "DEL-FUTURE",
+            "authorization_type": "DELETE_AUTHORIZED",
+            "repository": "rafael-arkhe/arkhe-chain",
+            "source_branch": "stitch/old-merged",
+            "authorized_by": "root-authority-3",
+            "authorized_at": "2026-12-26T17:00:00Z",
+            "expiration": "2026-12-27T15:00:00Z",
+            "explicit_approval": True,
+            "revocation_status": "ACTIVE",
+        }
+        res_del = ag.evaluate_delete_gate(
+            branch_category="MERGED_AND_RETAINED",
+            ahead_by_main=0,
+            authorization=del_auth,
+            repository="rafael-arkhe/arkhe-chain",
+            branch_name="stitch/old-merged",
+            now_utc=NOW,
+        )
+        self.assertFalse(res_del["eligible_for_human_delete"])
+
+    # Round-2 hardening 3: delete gate requires non-empty repository/branch_name and rejects negative ahead_by_main
+    def test_round2_delete_scope_required_and_negative_ahead_blocked(self) -> None:
+        del_auth = {
+            "authorization_id": "DEL-1",
+            "authorization_type": "DELETE_AUTHORIZED",
+            "repository": "rafael-arkhe/arkhe-chain",
+            "source_branch": "stitch/old-merged",
+            "authorized_by": "root-authority-3",
+            "authorized_at": "2026-12-26T15:00:00Z",
+            "expiration": "2026-12-27T15:00:00Z",
+            "explicit_approval": True,
+            "revocation_status": "ACTIVE",
+        }
+        # Negative ahead_by_main rejected
+        neg = ag.evaluate_delete_gate(
+            branch_category="MERGED_AND_RETAINED",
+            ahead_by_main=-1,
+            authorization=del_auth,
+            repository="rafael-arkhe/arkhe-chain",
+            branch_name="stitch/old-merged",
+            now_utc=NOW,
+        )
+        self.assertFalse(neg["eligible_for_human_delete"])
+
+        # Empty repository rejected
+        empty_repo = ag.evaluate_delete_gate(
+            branch_category="MERGED_AND_RETAINED",
+            ahead_by_main=0,
+            authorization=del_auth,
+            repository="   ",
+            branch_name="stitch/old-merged",
+            now_utc=NOW,
+        )
+        self.assertFalse(empty_repo["eligible_for_human_delete"])
+
+        # Empty branch_name rejected
+        empty_branch = ag.evaluate_delete_gate(
+            branch_category="MERGED_AND_RETAINED",
+            ahead_by_main=0,
+            authorization=del_auth,
+            repository="rafael-arkhe/arkhe-chain",
+            branch_name="",
+            now_utc=NOW,
+        )
+        self.assertFalse(empty_branch["eligible_for_human_delete"])
+
+    # Round-2 hardening 4: decision schema rejects ambiguous actiongate.decision="APPROVED"
+    def test_round2_decision_schema_rejects_ambiguous_approved(self) -> None:
+        d_schema = json.loads(DECISION_SCHEMA_PATH.read_text(encoding="utf-8"))
+        ctx = make_valid_context()
+        base_decision = {
+            "record_type": "AACA_MERGE_DECISION",
+            "record_version": "1.1-draft",
+            "repository": "rafael-arkhe/arkhe-chain",
+            "pull_request": 2471,
+            "source_branch": "feat/example",
+            "source_head_sha": SHA_CAND,
+            "base_branch": "main",
+            "base_sha": SHA_BASE,
+            "candidate_sha": SHA_CAND,
+            "manifest_digest": ctx["manifest"]["manifest_digest"],
+            "invariant_matrix_digest": ctx["invariant_matrix"]["matrix_digest"],
+            "independent_review": ctx["independent_review"],
+            "actiongate": {
+                "decision": "ELIGIBLE_PENDING_EXECUTION",
+                "gates": ctx["gates"],
+                "failed_gates": [],
+                "not_run_gates": [],
+                "inconclusive_gates": [],
+            },
+            "authorization": {
+                "authorization_id": "AUTH-001",
+                "authorization_type": "MERGE_AUTHORIZED",
+                "authorized_by": "root-authority-3",
+                "authorized_at": "2026-12-26T15:00:00Z",
+                "expiration": "2026-12-27T15:00:00Z",
+                "explicit_approval": True,
+                "revocation_status": "ACTIVE",
+                "scope": "PR#2471",
+            },
+            "merge_result": {"status": "NOT_MERGED", "merge_commit_sha": None, "timestamp": None},
+            "post_merge_observation": {"status": "NOT_STARTED", "plan_ref": None, "result_ref": None},
+            "epistemic_status": "NOT_VERIFIED",
+        }
+        Draft202012Validator(d_schema).validate(base_decision)
+
+        ambiguous_decision = dict(base_decision)
+        ambiguous_decision["actiongate"] = dict(base_decision["actiongate"], decision="APPROVED")
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(d_schema).validate(ambiguous_decision)
+
 
 if __name__ == "__main__":
     unittest.main()
