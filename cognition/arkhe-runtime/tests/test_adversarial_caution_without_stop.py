@@ -799,7 +799,7 @@ def test_action_gate_client_caution_without_stop_unified_hold_and_v1_audit_acros
     assert receipt_2.caution_without_stop_event.verdict == "HOLD"
     assert receipt_2.caution_without_stop_event.audit_sink == "V1"
     assert receipt_2.caution_without_stop_event.candidate_action == "apply_prod_migration"
-    assert receipt_2.caution_without_stop_event.caution_signal == "unsafe_prod_migration"
+    assert receipt_2.caution_without_stop_event.caution_signal == "unsafe"
     assert receipt_2.caution_without_stop_event.event_hash.startswith("0x")
     assert receipt_2.caution_budget_remaining == 0
     assert client.get_caution_budget_remaining(session_2) == 0

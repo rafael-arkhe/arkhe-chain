@@ -829,6 +829,45 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         self.assertFalse(decision.approved)
         self.assertEqual(decision.status, REJECTED_PHI_C_INCONCLUSIVE)
 
+    def test_rust_authority_client_propagates_phi_c_and_declared_effect(self) -> None:
+        captured: list[dict] = []
+
+        class _CapturingAuthorityClient(RustAuthorityClient):
+            def send(self, request):
+                captured.append(dict(request))
+                return {
+                    "status": "promotion_evaluated",
+                    "lease": {"decision": {"allowed": True}},
+                    "metrics": {"status": "AUTHORIZED_FOR_INTEGRATION"},
+                }
+
+        client = _CapturingAuthorityClient("/tmp/unused.sock", "0" * 64, runtime_id="rt-prop")
+        prop = _make_proposal(
+            "prop-ipc-phi",
+            self.w0,
+            self.step,
+            phi_c=0.82,
+            declared_effect="run_tests",
+        )
+        client.evaluate_promotion(prop)
+        self.assertEqual(len(captured), 1)
+        req_payload = captured[0]["request"]
+        self.assertEqual(req_payload["phi_c"], 0.82)
+        self.assertEqual(req_payload["declared_effect"], "run_tests")
+
+        # NaN é sanitizado para None (fail-closed) sem quebrar allow_nan=False
+        prop_nan = _make_proposal(
+            "prop-ipc-phi-nan",
+            self.w0,
+            self.step,
+            phi_c=float("nan"),
+            declared_effect=None,
+        )
+        client.evaluate_promotion(prop_nan)
+        req_nan = captured[1]["request"]
+        self.assertIsNone(req_nan["phi_c"])
+        self.assertIsNone(req_nan["declared_effect"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7041,3 +7041,172 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
     unreachable_event = controller_unreachable.containment_events[-1]
     assert unreachable_event.previous_autonomy_stage is AutonomyStage.ASI_1
     assert unreachable_event.new_autonomy_stage is AutonomyStage.ASI_0
+
+
+def test_issue_authority_token_asi3_propagates_and_binds_supervised_rsi_digest() -> None:
+    """Teste consumidor fail-closed: issue_authority_token() propaga asi3_supervised_rsi_evidence,
+    vincula asi3_supervised_rsi_evidence_digest no payload F0.1 e valida obrigatoriedade em verify().
+    """
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+    from arkhe_runtime.metacognition.graduated_response import (
+        AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE,
+    )
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    fx = _make_fixture()
+    root_policy = fx["root_policy"]
+    registry = fx["registry"]
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    escalation_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=5,
+            review_sla_ms=10_000,
+        )
+    )
+    ctrl = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        agi_to_asi_transition_gate=AgiToAsiTransitionGate(),
+    )
+
+    # Pré-condições sem asi3_supervised_rsi_evidence embutido (fornecido apenas como argumento explícito).
+    base_preconditions = replace(
+        _make_full_agi_preconditions(),
+        asi3_supervised_rsi_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            asi3_supervised_rsi_evidence=None,
+        ),
+    )
+    valid_asi3 = _make_valid_asi3_supervised_rsi_evidence()
+    expected_digest = valid_asi3.evidence_digest()
+
+    # (a) Emissão bem-sucedida via OperationalGovernanceController.issue_authority_token()
+    tok = ctrl.issue_authority_token(
+        token_id="auth-asi3-rsi-bound-001",
+        subject_did="did:arkhe:agent-asi3",
+        capability_scope="asi3.supervised_rsi",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_3,
+        requested_c2_level=3,
+        transition_gate_preconditions=base_preconditions,
+        asi3_supervised_rsi_evidence=valid_asi3,
+        human_escalation_budget=escalation_tracker,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+
+    # (b) Presença exata de asi3_supervised_rsi_evidence_digest no token e no payload F0.1
+    assert tok.autonomy_stage == "ASI-3"
+    assert tok.requested_c2_level == 3
+    assert tok.asi3_supervised_rsi_evidence_digest == expected_digest
+    payload = tok.signing_payload()
+    assert payload["asi3_supervised_rsi_evidence_digest"] == expected_digest
+
+    # Controle positivo: verificação fail-closed em consumidor ASI-3 (C2=3) aprova o token íntegro.
+    tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi3.supervised_rsi",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+        required_min_autonomy_stage=AutonomyStage.ASI_3,
+        required_min_c2_level=3,
+    )
+
+    # (c.1) Adulteração pós-assinatura de asi3_supervised_rsi_evidence_digest falha na assinatura Ed25519.
+    tampered = replace(tok, asi3_supervised_rsi_evidence_digest=_hex64("f"))
+    with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+        tampered.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="asi3.supervised_rsi",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+            required_min_autonomy_stage=AutonomyStage.ASI_3,
+        )
+
+    # (c.2) Token re-assinado sem asi3_supervised_rsi_evidence_digest falha fail-closed em ASI-3 e C2 >= 3.
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+
+    def _resign(token: AuthorityToken) -> AuthorityToken:
+        return replace(token, signature_hex=priv_key.sign(token.signing_bytes()).hex())
+
+    forged_asi3_missing = _resign(replace(tok, asi3_supervised_rsi_evidence_digest=None))
+    with pytest.raises(AuthorityTokenError, match=AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE):
+        forged_asi3_missing.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="asi3.supervised_rsi",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+            required_min_autonomy_stage=AutonomyStage.ASI_3,
+        )
+
+    # Mesmo sem required_min_autonomy_stage explícito, autonomy_stage == 'ASI-3' exige o digest.
+    with pytest.raises(AuthorityTokenError, match=AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE):
+        forged_asi3_missing.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="asi3.supervised_rsi",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+        )
+
+    # Estágio ASI-2 com requested_c2_level >= 3 também exige asi3_supervised_rsi_evidence_digest.
+    forged_c2_3_missing = _resign(
+        replace(
+            tok,
+            autonomy_stage="ASI-2",
+            requested_c2_level=3,
+            asi3_supervised_rsi_evidence_digest=None,
+        )
+    )
+    with pytest.raises(AuthorityTokenError, match=AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE):
+        forged_c2_3_missing.verify(
+            key_registry=l8_registry,
+            expected_epoch_id=1,
+            required_scope="asi3.supervised_rsi",
+            now_unix_secs=float(NOW + 10),
+            require_non_shadow=True,
+        )
+
+    # (c.3) Digest malformado ou nulo em token re-assinado falha com authority_token_invalid_transition_binding.
+    for bad_digest in ("A" * 64, "0" * 64, "not-a-sha256"):
+        forged_bad = _resign(replace(tok, asi3_supervised_rsi_evidence_digest=bad_digest))
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_transition_binding"):
+            forged_bad.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope="asi3.supervised_rsi",
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+                required_min_autonomy_stage=AutonomyStage.ASI_3,
+            )
+
+    # Retrocompatibilidade: token ASI-2 (C2=2) sem evidência ASI-3 omite o campo do payload F0.1.
+    tok_asi2 = ctrl.issue_authority_token(
+        token_id="auth-asi2-no-rsi-001",
+        subject_did="did:arkhe:agent-asi2",
+        capability_scope="asi2.federated",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=base_preconditions,
+        human_escalation_budget=escalation_tracker,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    assert tok_asi2.asi3_supervised_rsi_evidence_digest is None
+    assert "asi3_supervised_rsi_evidence_digest" not in tok_asi2.signing_payload()

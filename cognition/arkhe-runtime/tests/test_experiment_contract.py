@@ -2615,6 +2615,8 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         negative_boundary_digest=HEX_D,
         generalization_hypothesis_digest=HEX_A,
         generalization_gate_passed=True,
+        training_data_provenance_digest=HEX_B,
+        versioned_data_card_digest=HEX_C,
         global_agi_validated=False,
     )
 
