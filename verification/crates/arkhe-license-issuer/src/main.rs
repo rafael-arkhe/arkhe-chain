@@ -639,8 +639,19 @@ mod tests {
         use axum::response::IntoResponse;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        // 1. Validação de CREEM_API_BASE (rejeita HTTP não-loopback e credenciais embutidas).
+        // 1. Validação de CREEM_API_BASE (rejeita HTTP não-loopback, SSRF/IPs privados/metadata e credenciais embutidas).
         assert!(validate_creem_base("http://169.254.169.254").is_err());
+        assert!(validate_creem_base("https://169.254.169.254").is_err());
+        assert!(validate_creem_base("https://10.0.0.1").is_err());
+        assert!(validate_creem_base("https://172.16.0.1").is_err());
+        assert!(validate_creem_base("https://192.168.1.1").is_err());
+        assert!(validate_creem_base("https://100.64.0.1").is_err());
+        assert!(validate_creem_base("https://[fe80::1]").is_err());
+        assert!(validate_creem_base("https://[fc00::1]").is_err());
+        assert!(validate_creem_base("https://[fd00:ec2::254]").is_err());
+        assert!(validate_creem_base("https://[::ffff:169.254.169.254]").is_err());
+        assert!(validate_creem_base("https://metadata.google.internal").is_err());
+        assert!(validate_creem_base("https://metadata.aws.internal").is_err());
         assert!(validate_creem_base("https://user:pass@api.creem.io").is_err());
         assert!(validate_creem_base("https://user@api.creem.io").is_err());
         assert!(validate_creem_base("ftp://api.creem.io").is_err());

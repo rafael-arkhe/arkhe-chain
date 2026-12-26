@@ -199,9 +199,17 @@ mod tests {
             "http://localhost.evil.com/api",
             "https://169.254.169.254/latest/meta-data/",
             "http://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/api",
+            "https://172.16.0.1/api",
+            "https://192.168.1.1/api",
+            "https://100.64.0.1/api",
+            "https://[fc00::1]/api",
+            "https://[fd00:ec2::254]/latest/meta-data/",
             "https://[fe80::1]/api",
             "https://[::ffff:169.254.169.254]/api",
+            "https://[::ffff:10.0.0.1]/api",
             "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.aws.internal/latest/meta-data/",
             "https://user:pass@example.com/api",
             "https://",
             "https://./api",
@@ -272,6 +280,11 @@ mod tests {
         });
 
         let client = build_hardened_http_client(Some(Duration::from_secs(5)), "test").unwrap();
+
+        assert!(
+            client.get("http://metadata.google.internal/").send().await.is_err(),
+            "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver"
+        );
 
         let resp = client
             .get(format!("http://{addr}/redirect"))
