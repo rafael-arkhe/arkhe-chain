@@ -24,6 +24,7 @@ import {
   GOV_EMPTY_BUNDLE_ERROR,
   GOV_EMPTY_PEM_ERROR,
   GOV_EMPTY_SOURCE_ERROR,
+  GOV_EVIDENCE_ACTION_LABELS,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -36,6 +37,8 @@ import {
   formatGovDraftSavedTime,
   formatGovEvidenceCsv,
   hasGovCaseDraftContent,
+  hasGovVerifyState,
+  isGovEvidenceAction,
   isGovSaveShortcut,
   parseGovTechQueryState,
   parseGovTechTab,
@@ -161,6 +164,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: 'contrato merenda',
     agency: 'semed',
     status: 'review',
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   };
 
   const builtUrl = buildGovTechQueryUrl(fullState);
@@ -201,6 +206,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: 'contrato merenda',
     agency: 'semed',
     status: 'review',
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Clearing queue filters removes q, agency, and status from URL
@@ -215,6 +222,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Safe fallback for invalid or missing parameters
@@ -224,6 +233,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
   assert.deepEqual(
     parseGovTechQueryState('?tab=cases&case=%20%20&q=%20%20&agency=all&status=invalido'),
@@ -233,6 +244,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
       q: '',
       agency: DEFAULT_GOVTECH_FILTER_ALL,
       status: DEFAULT_GOVTECH_FILTER_ALL,
+      evQ: '',
+      evAction: DEFAULT_GOVTECH_FILTER_ALL,
     },
   );
   assert.deepEqual(parseGovTechQueryState('?tab=overview&case=case-2026-001'), {
@@ -241,6 +254,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Canonical case share link omits unrelated filters when built without currentParams
@@ -1812,5 +1827,70 @@ test('GovtechApp consome caseCount, nextCursor e paginação explícita por befo
   assert.ok(
     appSrc.includes('Carregar mais processos') && appSrc.includes('disabled={loadingMore || busy}'),
     'GovtechApp deve oferecer botão explícito para carregar mais processos sem reentrância',
+  );
+});
+
+test('test_govtech_evidence_url_sync_and_verify_state_contract', () => {
+  // Round-trip de evQ e todas as ações válidas de evidência
+  for (const action of Object.keys(GOV_EVIDENCE_ACTION_LABELS)) {
+    assert.equal(isGovEvidenceAction(action), true);
+    const url = buildGovTechQueryUrl({ tab: 'evidence', evQ: 'Ana Silva', evAction: action });
+    assert.equal(url, `/?tab=evidence&evQ=Ana+Silva&evAction=${encodeURIComponent(action)}`);
+    const parsed = parseGovTechQueryState(url);
+    assert.equal(parsed.tab, 'evidence');
+    assert.equal(parsed.evQ, 'Ana Silva');
+    assert.equal(parsed.evAction, action);
+  }
+
+  // Sanitização fail-closed para evAction inválido ou chave de protótipo -> fallback 'all'
+  for (const invalidAction of ['invalida', 'all', '  ', 'toString', '__proto__', 'constructor']) {
+    assert.equal(isGovEvidenceAction(invalidAction), false);
+    const parsed = parseGovTechQueryState(`?tab=evidence&evQ=%20%20&evAction=${encodeURIComponent(invalidAction)}`);
+    assert.equal(parsed.evQ, '');
+    assert.equal(parsed.evAction, DEFAULT_GOVTECH_FILTER_ALL);
+
+    const built = buildGovTechQueryUrl({ tab: 'evidence', evQ: '   ', evAction: invalidAction });
+    assert.equal(built, '/?tab=evidence');
+  }
+
+  // Limpeza de evQ e evAction remove ambos os parâmetros da URL preservando tab=evidence
+  const activeEvidenceUrl = buildGovTechQueryUrl({ tab: 'evidence', evQ: 'hash-42', evAction: 'approve' });
+  assert.equal(activeEvidenceUrl, '/?tab=evidence&evQ=hash-42&evAction=approve');
+  const clearedEvidenceUrl = buildGovTechQueryUrl(
+    { tab: 'evidence', evQ: '', evAction: DEFAULT_GOVTECH_FILTER_ALL },
+    new URLSearchParams(activeEvidenceUrl.slice(2)),
+  );
+  assert.equal(clearedEvidenceUrl, '/?tab=evidence');
+
+  // Helper puro hasGovVerifyState
+  assert.equal(hasGovVerifyState(undefined), false);
+  assert.equal(hasGovVerifyState(null), false);
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: '', success: '' }),
+    false,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: undefined, checkpoint: '   ', verification: '  ', error: ' ', success: '' }),
+    false,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: { events: [] }, checkpoint: '', verification: '', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: 'a'.repeat(64), verification: '', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '2 eventos verificados', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: 'Pacote JSON inválido.', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: '', success: 'Pacote carregado.' }),
+    true,
   );
 });
