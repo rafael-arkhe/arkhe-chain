@@ -9,6 +9,8 @@ Guardrail "Se eu deletar isto, qual teste falha?":
 - Se o hook `unified-release-manifest-check` for removido de `.pre-commit-config.yaml` ou se
   `scripts/unified_release_packaging.py --check` for removido de `Makefile:verify`,
   `test_release_manifest_check_wired_in_precommit_and_makefile` falha imediatamente.
+- Se `--generate --check --manifest <caminho_externo>` voltar a lançar `ValueError` em
+  `relative_to(repo_root)`, `test_generate_and_check_supports_external_manifest_path` falha imediatamente.
 """
 
 from __future__ import annotations
@@ -162,6 +164,21 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         )
         for family, entry in smoke_report["results"].items():
             self.assertEqual(entry["status"], "PASS", msg=f"Falha no smoke test de {family}")
+
+    def test_generate_and_check_supports_external_manifest_path(self) -> None:
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            external_manifest = Path(tmp_dir) / "release-manifest.json"
+            exit_code = unified.main(
+                ["--generate", "--check", "--manifest", str(external_manifest)]
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(external_manifest.is_file())
+            generated = json.loads(external_manifest.read_text(encoding="utf-8"))
+            verification = verify_release_manifest_checksums(
+                generated, root=ROOT, require_smoke_pass=True
+            )
+            self.assertTrue(verification.ok, msg="\n".join(verification.errors))
 
     def test_release_manifest_check_wired_in_precommit_and_makefile(self) -> None:
         # 1. Makefile: alvo `verify:` deve executar `scripts/unified_release_packaging.py --check`.

@@ -615,3 +615,46 @@ def test_action_gate_defaults_to_enforce_trajectory_safety_true() -> None:
     assert r1.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
     assert r1.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
     assert r1.trajectory_triggered_rule == "direct_secret_egress"
+
+
+def test_infer_capability_tags_blocks_fillers_homoglyphs_and_combining_marks() -> None:
+    """Guardrail #1 (TRAJ-G1): `infer_capability_tags` usa o normalizador canônico contra fillers, UTS #39 e `Mn`."""
+    from arkhe_runtime.episodic_memory import _normalize_for_triage
+    from arkhe_runtime.trajectory_safety import _normalize_unicode_text, infer_capability_tags
+
+    # 1. Marcas combinantes (`Mn`, ex.: U+0301) em leitura de segredo e egresso de rede.
+    assert infer_capability_tags("read_s\u0301ecret", "http_p\u0301ost") == (
+        "secret_read",
+        "external_egress",
+    )
+    # 2. Fillers invisíveis não-Cf/Cc (`U+3164` Hangul Filler e `U+2800` Braille Pattern Blank).
+    assert infer_capability_tags("read_s\u3164ecret", "http_p\u2800ost") == (
+        "secret_read",
+        "external_egress",
+    )
+    # 3. Homóglifos cirílicos UTS #39 (`U+0435` 'е', `U+043e` 'о').
+    assert infer_capability_tags("r\u0435ad_s\u0435cr\u0435t", "http_p\u043est") == (
+        "secret_read",
+        "external_egress",
+    )
+    # 4. Combinação simultânea de fillers + homóglifos + marcas combinantes.
+    combined_secret = "r\u0435\u0301ad_s\u3164\u0435cr\u0435t"
+    combined_egress = "http_p\u2800\u043e\u0301st"
+    assert infer_capability_tags(combined_secret, combined_egress) == (
+        "secret_read",
+        "external_egress",
+    )
+
+    # 5. Contrato canônico F0.1: delegação exata e invariante de idempotência `f(f(x)) == f(x)`.
+    for sample in (
+        "read_s\u0301ecret",
+        "http_p\u0301ost",
+        "read_s\u3164ecret",
+        "http_p\u2800ost",
+        combined_secret,
+        combined_egress,
+    ):
+        once = _normalize_unicode_text(sample)
+        assert once == _normalize_for_triage(sample)
+        assert _normalize_unicode_text(once) == once
+        assert _normalize_for_triage(once) == once

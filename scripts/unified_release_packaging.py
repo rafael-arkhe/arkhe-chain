@@ -594,8 +594,13 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
             newline="\n",
         )
+        manifest_display = (
+            manifest_path.relative_to(repo_root)
+            if manifest_path.is_relative_to(repo_root)
+            else manifest_path
+        )
         print(
-            f"PASS: manifesto único gerado em {manifest_path.relative_to(repo_root)} "
+            f"PASS: manifesto único gerado em {manifest_display} "
             f"({manifest['checksum_verification']['artifact_count']} artefatos, "
             f"digest={manifest['checksum_verification']['manifest_content_sha256'][:16]}...)"
         )
