@@ -1,0 +1,12 @@
+{
+  "timestamp_utc": "2026-12-26T22:22:04.857332+00:00",
+  "host_profile": "NVIDIA GB10 (aarch64, 121Gi unified, 40G overlay)",
+  "ollama_version": "ollama version is 0.40.26",
+  "ollama_ps": "NAME           ID              SIZE      PROCESSOR    CONTEXT    RUNNER      UNTIL   \nqwen2.5:14b    7cdf5a0187d5    15 GB     100% GPU     32768      llamacpp    Forever    \nqwen2.5:7b     845dbda0ea48    6.6 GB    100% GPU     32768      llamacpp    Forever    \nqwen2.5:3b     357c53fb659c    3.4 GB    100% GPU     32768      llamacpp    Forever    ",
+  "mem_free": "               total        used        free      shared  buff/cache   available\nMem:     130594156544 30530310144  2573971456  1567965184 97489874944 97316929536\nSwap:    17179865088   454877184 16724987904",
+  "disk_root": "Filesystem      Size  Used Avail Use% Mounted on\noverlay          40G   18G   23G  43% /",
+  "z3_version": "4.8.12",
+  "p2_obligation_unsat_check": "unsat",
+  "p2_counterexample_sat_check": "sat",
+  "scope": "SCOPE_LIMITED_GB10_AARCH64_OLLAMA_0_40_26"
+}
