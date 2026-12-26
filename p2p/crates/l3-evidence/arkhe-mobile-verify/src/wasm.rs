@@ -18,10 +18,12 @@ pub struct AfirVerificationReport {
 /// WASM export interface for lightweight web/embedded verification
 #[wasm_bindgen]
 pub fn verify_bundle_json(bundle_json: &str, trust_root_json: &str) -> Result<String, String> {
-    let bundle: OfflineVerificationBundle = serde_json::from_str(bundle_json)
-        .map_err(|e| format!("Failed to parse OfflineVerificationBundle JSON: {}", e))?;
-    let trust_root: OfflineTrustRoot = serde_json::from_str(trust_root_json)
-        .map_err(|e| format!("Failed to parse OfflineTrustRoot JSON: {}", e))?;
+    let bundle: OfflineVerificationBundle =
+        arkhe_core::from_strict_json_slice(bundle_json.as_bytes())
+            .map_err(|e| format!("Failed to parse OfflineVerificationBundle JSON: {}", e))?;
+    let trust_root: OfflineTrustRoot =
+        arkhe_core::from_strict_json_slice(trust_root_json.as_bytes())
+            .map_err(|e| format!("Failed to parse OfflineTrustRoot JSON: {}", e))?;
     let report: VerificationReport = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     serde_json::to_string(&report)
         .map_err(|e| format!("Failed to serialize VerificationReport JSON: {}", e))
@@ -33,10 +35,11 @@ pub fn verify_afir_receipt_json(
     receipt_json: &str,
     trusted_keys_json: &str,
 ) -> Result<String, String> {
-    let receipt: AfirReceipt = serde_json::from_str(receipt_json)
+    let receipt: AfirReceipt = arkhe_core::from_strict_json_slice(receipt_json.as_bytes())
         .map_err(|e| format!("Falha ao desserializar AfirReceipt JSON: {}", e))?;
-    let trusted_keys: Vec<MlDsa65PublicKey> = serde_json::from_str(trusted_keys_json)
-        .map_err(|e| format!("Falha ao desserializar chaves confiáveis AFiR JSON: {}", e))?;
+    let trusted_keys: Vec<MlDsa65PublicKey> =
+        arkhe_core::from_strict_json_slice(trusted_keys_json.as_bytes())
+            .map_err(|e| format!("Falha ao desserializar chaves confiáveis AFiR JSON: {}", e))?;
 
     let report = if trusted_keys.is_empty() {
         AfirVerificationReport {
