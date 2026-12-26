@@ -2889,3 +2889,39 @@ async fn custody_anchor_batch_inserts_in_single_unnest_statement_and_fails_close
     server.abort();
     cleanup(&base_journal, admin, schema).await;
 }
+
+#[tokio::test]
+async fn batch_prepare_concurrency_validates_bounds_and_enforces_offset_index_contract() {
+    use arkhe_ask::events::{
+        prepare_candidates_ordered, BatchPrepareConcurrency, DEFAULT_BATCH_PREPARE_CONCURRENCY,
+        MAX_BATCH_PREPARE_CONCURRENCY,
+    };
+
+    assert!(
+        DEFAULT_BATCH_PREPARE_CONCURRENCY >= 2,
+        "concorrência padrão de preparação deve ser >= 2"
+    );
+    assert_eq!(
+        BatchPrepareConcurrency::default().get(),
+        DEFAULT_BATCH_PREPARE_CONCURRENCY
+    );
+    assert_eq!(BatchPrepareConcurrency::sequential().get(), 1);
+
+    let zero_err = BatchPrepareConcurrency::new(0)
+        .expect_err("BatchPrepareConcurrency(0) deve falhar fechado");
+    assert!(zero_err.starts_with("FAIL_CLOSED:"));
+
+    let overflow_err = BatchPrepareConcurrency::new(MAX_BATCH_PREPARE_CONCURRENCY + 1)
+        .expect_err("BatchPrepareConcurrency acima do teto deve falhar fechado");
+    assert!(overflow_err.starts_with("FAIL_CLOSED:"));
+
+    let valid = BatchPrepareConcurrency::new(4).expect("concorrência válida deve ser aceita");
+    assert_eq!(valid.get(), 4);
+
+    // Contrato fail-closed: índices de offset fora de sequência devem ser rejeitados.
+    let bad_indices = vec![(1usize, 10i64, "a"), (0usize, 11i64, "b")];
+    let order_err = prepare_candidates_ordered(bad_indices, valid, |item| async move { item })
+        .await
+        .expect_err("índices de offset fora de sequência devem falhar fechado");
+    assert!(order_err.starts_with("FAIL_CLOSED:"));
+}
