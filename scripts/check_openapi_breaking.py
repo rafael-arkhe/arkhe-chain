@@ -14,9 +14,60 @@ import json
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from openapi_breaking_diff import (  # noqa: E402
+    ALL_BREAKING_CODES,
+    CODE_INVALID_BASE_REF,
+    CODE_METHOD_REMOVED,
+    CODE_PATH_REMOVED,
+    CODE_REQUEST_BODY_BECAME_REQUIRED,
+    CODE_REQUEST_MEDIA_TYPE_REMOVED,
+    CODE_REQUEST_REQUIRED_FIELD_ADDED,
+    CODE_REQUEST_REQUIRED_PARAM_ADDED,
+    CODE_REQUEST_TYPE_INCOMPATIBLE,
+    CODE_RESPONSE_2XX_REMOVED,
+    CODE_RESPONSE_FIELD_REMOVED,
+    CODE_RESPONSE_MEDIA_TYPE_REMOVED,
+    CODE_RESPONSE_TYPE_INCOMPATIBLE,
+    CODE_SPEC_INVALID,
+    CODE_SPEC_MISSING,
+    HTTP_METHODS,
+    OpenApiBreakingDiff,
+    diff_openapi_compatibility,
+)
+
+__all__ = [
+    "ALL_BREAKING_CODES",
+    "BREAKING_OVERRIDE_LABEL",
+    "CODE_INVALID_BASE_REF",
+    "CODE_METHOD_REMOVED",
+    "CODE_PATH_REMOVED",
+    "CODE_REQUEST_BODY_BECAME_REQUIRED",
+    "CODE_REQUEST_MEDIA_TYPE_REMOVED",
+    "CODE_REQUEST_REQUIRED_FIELD_ADDED",
+    "CODE_REQUEST_REQUIRED_PARAM_ADDED",
+    "CODE_REQUEST_TYPE_INCOMPATIBLE",
+    "CODE_RESPONSE_2XX_REMOVED",
+    "CODE_RESPONSE_FIELD_REMOVED",
+    "CODE_RESPONSE_MEDIA_TYPE_REMOVED",
+    "CODE_RESPONSE_TYPE_INCOMPATIBLE",
+    "CODE_SPEC_INVALID",
+    "CODE_SPEC_MISSING",
+    "DEFAULT_BASE_REF",
+    "DEFAULT_OPENAPI_SPECS",
+    "HTTP_METHODS",
+    "OPENAPI_BREAKING_SCHEMA_VERSION",
+    "OpenApiBreakingDiff",
+    "check_openapi_breaking_against_ref",
+    "diff_openapi_compatibility",
+    "main",
+]
 
 OPENAPI_BREAKING_SCHEMA_VERSION = "arkhe-openapi-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
@@ -29,69 +80,6 @@ DEFAULT_OPENAPI_SPECS: tuple[str, ...] = (
     "integrations/arkhe-python-runtime/openapi.json",
     "schemas/aaca/aaca-evidence-api.openapi.v1.json",
 )
-
-HTTP_METHODS: tuple[str, ...] = (
-    "get",
-    "put",
-    "post",
-    "delete",
-    "options",
-    "head",
-    "patch",
-    "trace",
-)
-
-CODE_PATH_REMOVED = "OPENAPI_PATH_REMOVED"
-CODE_METHOD_REMOVED = "OPENAPI_METHOD_REMOVED"
-CODE_REQUEST_REQUIRED_PARAM_ADDED = "OPENAPI_REQUEST_REQUIRED_PARAM_ADDED"
-CODE_REQUEST_BODY_BECAME_REQUIRED = "OPENAPI_REQUEST_BODY_BECAME_REQUIRED"
-CODE_REQUEST_MEDIA_TYPE_REMOVED = "OPENAPI_REQUEST_MEDIA_TYPE_REMOVED"
-CODE_REQUEST_REQUIRED_FIELD_ADDED = "OPENAPI_REQUEST_REQUIRED_FIELD_ADDED"
-CODE_REQUEST_TYPE_INCOMPATIBLE = "OPENAPI_REQUEST_TYPE_INCOMPATIBLE"
-CODE_RESPONSE_2XX_REMOVED = "OPENAPI_RESPONSE_2XX_REMOVED"
-CODE_RESPONSE_MEDIA_TYPE_REMOVED = "OPENAPI_RESPONSE_MEDIA_TYPE_REMOVED"
-CODE_RESPONSE_FIELD_REMOVED = "OPENAPI_RESPONSE_FIELD_REMOVED"
-CODE_RESPONSE_TYPE_INCOMPATIBLE = "OPENAPI_RESPONSE_TYPE_INCOMPATIBLE"
-CODE_SPEC_MISSING = "OPENAPI_SPEC_MISSING"
-CODE_SPEC_INVALID = "OPENAPI_SPEC_INVALID"
-CODE_INVALID_BASE_REF = "OPENAPI_INVALID_BASE_REF"
-
-ALL_BREAKING_CODES: frozenset[str] = frozenset(
-    {
-        CODE_PATH_REMOVED,
-        CODE_METHOD_REMOVED,
-        CODE_REQUEST_REQUIRED_PARAM_ADDED,
-        CODE_REQUEST_BODY_BECAME_REQUIRED,
-        CODE_REQUEST_MEDIA_TYPE_REMOVED,
-        CODE_REQUEST_REQUIRED_FIELD_ADDED,
-        CODE_REQUEST_TYPE_INCOMPATIBLE,
-        CODE_RESPONSE_2XX_REMOVED,
-        CODE_RESPONSE_MEDIA_TYPE_REMOVED,
-        CODE_RESPONSE_FIELD_REMOVED,
-        CODE_RESPONSE_TYPE_INCOMPATIBLE,
-        CODE_SPEC_MISSING,
-        CODE_SPEC_INVALID,
-        CODE_INVALID_BASE_REF,
-    }
-)
-
-
-@dataclass(frozen=True)
-class OpenApiBreakingDiff:
-    """Divergência incompatível detectada entre o contrato OpenAPI 3.1 base e o atual."""
-
-    code: str
-    spec: str
-    symbol: str
-    detail: str
-
-    def to_dict(self) -> dict[str, str]:
-        return {
-            "code": self.code,
-            "spec": self.spec,
-            "symbol": self.symbol,
-            "detail": self.detail,
-        }
 
 
 def _resolve_pointer(doc: Mapping[str, Any], ref: str) -> Mapping[str, Any] | None:
@@ -467,233 +455,6 @@ def _is_2xx_status(status_code: str) -> bool:
     if normalized == "2XX":
         return True
     return len(normalized) == 3 and normalized.isdigit() and normalized.startswith("2")
-
-
-def diff_openapi_compatibility(
-    spec_path: str,
-    base_doc: Mapping[str, Any],
-    head_doc: Mapping[str, Any],
-) -> list[OpenApiBreakingDiff]:
-    """Compara dois documentos OpenAPI 3.1 (base vs head) sob regras fail-closed."""
-    diffs: list[OpenApiBreakingDiff] = []
-
-    base_paths = base_doc.get("paths")
-    head_paths = head_doc.get("paths")
-    if not isinstance(base_paths, Mapping) or not isinstance(head_paths, Mapping):
-        diffs.append(
-            OpenApiBreakingDiff(
-                code=CODE_SPEC_INVALID,
-                spec=spec_path,
-                symbol="paths",
-                detail=f"seção `paths` ausente ou inválida em `{spec_path}`",
-            )
-        )
-        return diffs
-
-    for route, base_path_item in sorted(base_paths.items()):
-        if not isinstance(base_path_item, Mapping):
-            continue
-        head_path_item = head_paths.get(route)
-        if not isinstance(head_path_item, Mapping):
-            diffs.append(
-                OpenApiBreakingDiff(
-                    code=CODE_PATH_REMOVED,
-                    spec=spec_path,
-                    symbol=route,
-                    detail=f"rota removida em `{spec_path}`: {route}",
-                )
-            )
-            continue
-
-        for method in HTTP_METHODS:
-            base_op = base_path_item.get(method)
-            if not isinstance(base_op, Mapping):
-                continue
-            op_symbol = f"{method.upper()} {route}"
-            head_op = head_path_item.get(method)
-            if not isinstance(head_op, Mapping):
-                diffs.append(
-                    OpenApiBreakingDiff(
-                        code=CODE_METHOD_REMOVED,
-                        spec=spec_path,
-                        symbol=op_symbol,
-                        detail=f"método HTTP removido em `{spec_path}`: {op_symbol}",
-                    )
-                )
-                continue
-
-            # 1. Parâmetros de request (path/query/header/cookie).
-            base_params = _collect_parameters(base_doc, base_path_item, base_op)
-            head_params = _collect_parameters(head_doc, head_path_item, head_op)
-            for (location, norm_name), head_param in sorted(head_params.items()):
-                head_required = bool(head_param.get("required", False)) or location == "path"
-                base_param = base_params.get((location, norm_name))
-                param_symbol = f"{op_symbol} param[{location}:{norm_name}]"
-                if base_param is None:
-                    if head_required:
-                        diffs.append(
-                            OpenApiBreakingDiff(
-                                code=CODE_REQUEST_REQUIRED_PARAM_ADDED,
-                                spec=spec_path,
-                                symbol=param_symbol,
-                                detail=f"parâmetro obrigatório adicionado em {op_symbol}: `{location}:{norm_name}`",
-                            )
-                        )
-                    continue
-                base_required = bool(base_param.get("required", False)) or location == "path"
-                if head_required and not base_required:
-                    diffs.append(
-                        OpenApiBreakingDiff(
-                            code=CODE_REQUEST_REQUIRED_PARAM_ADDED,
-                            spec=spec_path,
-                            symbol=param_symbol,
-                            detail=(
-                                f"parâmetro opcional promovido para obrigatório em {op_symbol}: "
-                                f"`{location}:{norm_name}`"
-                            ),
-                        )
-                    )
-                base_param_schema = base_param.get("schema")
-                head_param_schema = head_param.get("schema")
-                if isinstance(base_param_schema, Mapping) and isinstance(
-                    head_param_schema, Mapping
-                ):
-                    _diff_schemas(
-                        spec_path,
-                        param_symbol,
-                        base_doc,
-                        head_doc,
-                        base_param_schema,
-                        head_param_schema,
-                        direction="request",
-                        diffs=diffs,
-                    )
-
-            # 2. Corpo de requisição (`requestBody`).
-            base_rb_raw = base_op.get("requestBody")
-            head_rb_raw = head_op.get("requestBody")
-            base_rb = (
-                _resolve_ref(base_doc, base_rb_raw)[0] if isinstance(base_rb_raw, Mapping) else None
-            )
-            head_rb = (
-                _resolve_ref(head_doc, head_rb_raw)[0] if isinstance(head_rb_raw, Mapping) else None
-            )
-
-            base_rb_required = (
-                bool(base_rb.get("required", False)) if base_rb is not None else False
-            )
-            head_rb_required = (
-                bool(head_rb.get("required", False)) if head_rb is not None else False
-            )
-            if head_rb_required and not base_rb_required:
-                diffs.append(
-                    OpenApiBreakingDiff(
-                        code=CODE_REQUEST_BODY_BECAME_REQUIRED,
-                        spec=spec_path,
-                        symbol=f"{op_symbol} requestBody",
-                        detail=f"requestBody passou a ser obrigatório em {op_symbol}",
-                    )
-                )
-
-            if base_rb is not None and isinstance(base_rb.get("content"), Mapping):
-                head_content = (
-                    head_rb.get("content")
-                    if head_rb is not None and isinstance(head_rb.get("content"), Mapping)
-                    else {}
-                )
-                for media_type, base_media in sorted(base_rb["content"].items()):
-                    if not isinstance(base_media, Mapping):
-                        continue
-                    head_media = head_content.get(media_type)
-                    if not isinstance(head_media, Mapping):
-                        diffs.append(
-                            OpenApiBreakingDiff(
-                                code=CODE_REQUEST_MEDIA_TYPE_REMOVED,
-                                spec=spec_path,
-                                symbol=f"{op_symbol} requestBody[{media_type}]",
-                                detail=f"media type de request removido em {op_symbol}: `{media_type}`",
-                            )
-                        )
-                        continue
-                    base_schema = base_media.get("schema")
-                    head_schema = head_media.get("schema")
-                    if isinstance(base_schema, Mapping) and isinstance(head_schema, Mapping):
-                        _diff_schemas(
-                            spec_path,
-                            f"{op_symbol} requestBody[{media_type}]",
-                            base_doc,
-                            head_doc,
-                            base_schema,
-                            head_schema,
-                            direction="request",
-                            diffs=diffs,
-                        )
-
-            # 3. Respostas `2xx`.
-            base_responses = base_op.get("responses")
-            head_responses = head_op.get("responses")
-            if isinstance(base_responses, Mapping):
-                head_resp_map = head_responses if isinstance(head_responses, Mapping) else {}
-                for status_code, base_resp_raw in sorted(base_responses.items()):
-                    if not isinstance(status_code, str) or not _is_2xx_status(status_code):
-                        continue
-                    if not isinstance(base_resp_raw, Mapping):
-                        continue
-                    head_resp_raw = head_resp_map.get(status_code)
-                    if not isinstance(head_resp_raw, Mapping):
-                        diffs.append(
-                            OpenApiBreakingDiff(
-                                code=CODE_RESPONSE_2XX_REMOVED,
-                                spec=spec_path,
-                                symbol=f"{op_symbol} response[{status_code}]",
-                                detail=f"código de resposta 2xx removido em {op_symbol}: HTTP {status_code}",
-                            )
-                        )
-                        continue
-
-                    base_resp = _resolve_ref(base_doc, base_resp_raw)[0]
-                    head_resp = _resolve_ref(head_doc, head_resp_raw)[0]
-                    base_content = base_resp.get("content")
-                    if not isinstance(base_content, Mapping):
-                        continue
-                    head_content = (
-                        head_resp.get("content")
-                        if isinstance(head_resp.get("content"), Mapping)
-                        else {}
-                    )
-                    for media_type, base_media in sorted(base_content.items()):
-                        if not isinstance(base_media, Mapping):
-                            continue
-                        head_media = head_content.get(media_type)
-                        if not isinstance(head_media, Mapping):
-                            diffs.append(
-                                OpenApiBreakingDiff(
-                                    code=CODE_RESPONSE_MEDIA_TYPE_REMOVED,
-                                    spec=spec_path,
-                                    symbol=f"{op_symbol} response[{status_code}][{media_type}]",
-                                    detail=(
-                                        f"media type de response {status_code} removido em "
-                                        f"{op_symbol}: `{media_type}`"
-                                    ),
-                                )
-                            )
-                            continue
-                        base_schema = base_media.get("schema")
-                        head_schema = head_media.get("schema")
-                        if isinstance(base_schema, Mapping) and isinstance(head_schema, Mapping):
-                            _diff_schemas(
-                                spec_path,
-                                f"{op_symbol} response[{status_code}][{media_type}]",
-                                base_doc,
-                                head_doc,
-                                base_schema,
-                                head_schema,
-                                direction="response",
-                                diffs=diffs,
-                            )
-
-    diffs.sort(key=lambda item: (item.spec, item.symbol, item.code, item.detail))
-    return diffs
 
 
 def _sha256_file(path: Path) -> str:
