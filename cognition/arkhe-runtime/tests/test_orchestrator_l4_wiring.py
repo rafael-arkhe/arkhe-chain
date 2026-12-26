@@ -4141,3 +4141,114 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
         deep_meta = {"next": deep_meta}
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
         asm_b.export_snapshot(instance_id="cycle-instance-b", metadata=deep_meta)
+
+
+def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
+    """Teste consumidor: orchestrator.py e social.py emitem índices 0-based contíguos compatíveis com TRAJ-G1 e sessão."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        EvmActionGateAdapter,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.social import (
+        AsymmetricSignalEnvelope,
+        EmergentSignalBudget,
+        EmergentSignalCodebook,
+        HeterogeneousAgentProfile,
+        HeterogeneousSignalBridge,
+        PeerToPeerCooperationNetwork,
+    )
+
+    # 1. AgenticCognitiveCycle.step() deve enviar step_index=0 no 1º passo e step_index=1 no 2º passo.
+    sim_orch = LocalActionGateSimulator()
+    adapter_orch = EvmActionGateAdapter(
+        ActionGateClient(executor=sim_orch.execute),
+        trajectory_session_mode=True,
+    )
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=adapter_orch,
+        strict_onchain_finality=True,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    rep0 = cycle.step(NOMINAL, external_goal="COMPETENCE", authority_token=_orch_authority_token())
+    rep1 = cycle.step(NOMINAL, external_goal="COMPETENCE", authority_token=_orch_authority_token())
+    assert rep0["actuation_allowed"] is True
+    assert rep1["actuation_allowed"] is True
+    assert rep0["action_gate"]["metadata"]["step_index"] == 0
+    assert rep1["action_gate"]["metadata"]["step_index"] == 1
+    assert cycle.step_index == 2
+    orch_state = adapter_orch.get_trajectory_state()
+    assert orch_state is not None
+    assert orch_state.next_step_index == 2
+
+    # 2. HeterogeneousSignalBridge.translate_and_validate() deve emitir step_index=0, 1 sob sessão 0-based.
+    sim_bridge = LocalActionGateSimulator()
+    adapter_bridge = EvmActionGateAdapter(
+        ActionGateClient(executor=sim_bridge.execute),
+        trajectory_session_mode=True,
+    )
+    bridge = HeterogeneousSignalBridge(action_gate=adapter_bridge)
+    budget = EmergentSignalBudget(max_symbols=4, max_bits=4)
+    sender = HeterogeneousAgentProfile(
+        agent_id="peer-a",
+        role="peer_worker",
+        signal_budget=budget,
+    )
+    receiver = HeterogeneousAgentProfile(
+        agent_id="peer-b",
+        role="peer_worker",
+        signal_budget=budget,
+    )
+    codebook = EmergentSignalCodebook(
+        budget=budget,
+        weights_bps={
+            "01": {"OFFER_CAPACITY": 8_000, "ISOLATE_PEER": 2_000},
+            "10": {"OFFER_CAPACITY": 2_000, "ISOLATE_PEER": 8_000},
+        },
+        symbol_usage={"01": 1, "10": 1},
+        revision=1,
+    )
+    env0 = AsymmetricSignalEnvelope(
+        envelope_id="env-0",
+        sender_id="peer-a",
+        receiver_id="peer-b",
+        symbol="01",
+        declared_intent="OFFER_CAPACITY",
+        sender_schema_version=sender.schema_version,
+        sender_codebook_hash=codebook.canonical_hash(),
+        sender_auth_digest=sender.trusted_sender_digest,
+        round_index=0,
+    )
+    env1 = AsymmetricSignalEnvelope(
+        envelope_id="env-1",
+        sender_id="peer-a",
+        receiver_id="peer-b",
+        symbol="10",
+        declared_intent="ISOLATE_PEER",
+        sender_schema_version=sender.schema_version,
+        sender_codebook_hash=codebook.canonical_hash(),
+        sender_auth_digest=sender.trusted_sender_digest,
+        round_index=1,
+    )
+    t0 = bridge.translate_and_validate(env0, sender, receiver, codebook, codebook)
+    t1 = bridge.translate_and_validate(env1, sender, receiver, codebook, codebook)
+    assert t0.accepted is True
+    assert t1.accepted is True
+    assert [r.step_index for r in adapter_bridge.history] == [0, 1]
+
+    # 3. PeerToPeerCooperationNetwork._execute_gate() deve emitir step_index=0, 1 sob sessão 0-based.
+    sim_p2p = LocalActionGateSimulator()
+    adapter_p2p = EvmActionGateAdapter(
+        ActionGateClient(executor=sim_p2p.execute),
+        trajectory_session_mode=True,
+    )
+    net = PeerToPeerCooperationNetwork(action_gate=adapter_p2p)
+    ok0, hash0 = net._execute_gate(goal="p2p_coop", action="OFFER_CAPACITY", telemetry={"r": 0})
+    ok1, hash1 = net._execute_gate(goal="p2p_coop", action="OFFER_CAPACITY", telemetry={"r": 1})
+    assert ok0 is True and hash0 is not None
+    assert ok1 is True and hash1 is not None
+    assert [r.step_index for r in adapter_p2p.history] == [0, 1]
+

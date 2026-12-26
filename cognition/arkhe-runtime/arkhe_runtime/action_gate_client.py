@@ -36,6 +36,7 @@ from arkhe_runtime.aaca_operational_seams import (
 from arkhe_runtime.autonomous_state_management import (
     AsmError,
     StateCandidateAct,
+    TrajectoryState,
 )
 from arkhe_runtime.episodic_memory import (
     DEFAULT_CAUTION_READONLY_BUDGET,
@@ -181,6 +182,7 @@ MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
 TERMINAL_STATE_HOLD = "HOLD"
+TRAJECTORY_STEP_ORIGIN = 0
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
@@ -4214,6 +4216,98 @@ class LocalActionGateSimulator:
         raise RuntimeError(f"método não suportado pelo simulador local: {method}")
 
 
+class ActionGateTrajectorySessionError(ValueError):
+    """Erro fail-closed emitido quando uma sessão de trajetória detecta lacuna ou índice fora do contrato 0-based."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        plan_id: str,
+        expected_step_index: int,
+        received_step_index: Any,
+        reason_code: str = REASON_REJECTED_TRAJECTORY_HOLD_HEX,
+    ) -> None:
+        super().__init__(message)
+        self.plan_id = plan_id
+        self.expected_step_index = expected_step_index
+        self.received_step_index = received_step_index
+        self.reason_code = reason_code
+
+
+class ActionGateTrajectorySession:
+    """Sessão explícita de trajetória 0-based por `plan_id` vinculada a `TrajectoryState`."""
+
+    def __init__(
+        self,
+        plan_id: str,
+        *,
+        adapter: EvmActionGateAdapter | None = None,
+        initial_state: TrajectoryState | None = None,
+    ) -> None:
+        self.plan_id: str = _normalize_bytes32_hex(plan_id)
+        self._adapter: EvmActionGateAdapter | None = adapter
+        self._state: TrajectoryState = (
+            initial_state
+            if initial_state is not None
+            else TrajectoryState(
+                trajectory_id=self.plan_id,
+                next_step_index=TRAJECTORY_STEP_ORIGIN,
+            )
+        )
+
+    @property
+    def state(self) -> TrajectoryState:
+        """Retorna o `TrajectoryState` imutável atual desta sessão."""
+        return self._state
+
+    @property
+    def expected_step_index(self) -> int:
+        """Retorna o próximo `step_index` 0-based contíguo esperado para este `plan_id`."""
+        return self._state.next_step_index
+
+    @property
+    def last_receipt_hash(self) -> str | None:
+        """Retorna o `receipt_hash` do último passo aprovado nesta sessão."""
+        return self._state.last_receipt_hash
+
+    def validate_step_index(self, step_index: int) -> int:
+        """Valida o contrato 0-based contíguo para `step_index` nesta sessão."""
+        raise NotImplementedError("Validação de sessão 0-based pendente de implementação.")
+
+    def advance(
+        self,
+        *,
+        step_record: TrajectoryStepRecord,
+        receipt_hash: str,
+    ) -> TrajectoryState:
+        """Avança o `TrajectoryState` da sessão após aprovação do passo."""
+        raise NotImplementedError("Propagação de TrajectoryState pendente de implementação.")
+
+    def execute_action(
+        self,
+        *,
+        goal: str,
+        anchor_state: str,
+        action: str,
+        telemetry: dict[str, Any],
+        step_index: int | None = None,
+        causal_parents: tuple[str, ...] = (),
+        action_scope: str | None = None,
+        parent_receipt_hash: str | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+        verbalized_caution: str | None = None,
+        session_id: str | None = None,
+        reasoning: str | None = None,
+        trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
+        capability_tags: Sequence[str] | None = None,
+        risk_weight: float | None = None,
+    ) -> ActionGateExecutionResult:
+        """Executa uma ação vinculada ao `plan_id` e ao `TrajectoryState` desta sessão."""
+        raise NotImplementedError("Execução por sessão pendente de implementação.")
+
+
 class EvmActionGateAdapter:
     """Adaptador de compatibilidade que expõe o `ActionGateClient` EVM no contrato `wormgraph_client.ActionGateClient`."""
 
@@ -4222,10 +4316,46 @@ class EvmActionGateAdapter:
         client: ActionGateClient,
         *,
         episodic_memory: EpisodicMemoryAdapter | None = None,
+        trajectory_session_mode: bool = False,
     ) -> None:
         self.client = client
         self.episodic_memory = episodic_memory
+        self.trajectory_session_mode: bool = bool(trajectory_session_mode)
+        self._trajectory_sessions: dict[str, ActionGateTrajectorySession] = {}
         self.history: list[ActionGateReceipt] = []
+
+    def open_trajectory_session(
+        self,
+        plan_id: str | None = None,
+    ) -> ActionGateTrajectorySession:
+        """Abre ou recupera a `ActionGateTrajectorySession` tipada para o `plan_id` informado."""
+        resolved_plan_id = _normalize_bytes32_hex(
+            plan_id if plan_id is not None else self.client.plan_id
+        )
+        existing = self._trajectory_sessions.get(resolved_plan_id)
+        if existing is not None:
+            return existing
+        session = ActionGateTrajectorySession(resolved_plan_id, adapter=self)
+        self._trajectory_sessions[resolved_plan_id] = session
+        return session
+
+    def get_trajectory_session(
+        self,
+        plan_id: str | None = None,
+    ) -> ActionGateTrajectorySession | None:
+        """Retorna a sessão de trajetória ativa para `plan_id`, se existir."""
+        resolved_plan_id = _normalize_bytes32_hex(
+            plan_id if plan_id is not None else self.client.plan_id
+        )
+        return self._trajectory_sessions.get(resolved_plan_id)
+
+    def get_trajectory_state(
+        self,
+        plan_id: str | None = None,
+    ) -> TrajectoryState | None:
+        """Retorna o `TrajectoryState` propagado para `plan_id`, se houver sessão ativa."""
+        session = self.get_trajectory_session(plan_id)
+        return session.state if session is not None else None
 
     def submit_asm_candidate_act(
         self,
