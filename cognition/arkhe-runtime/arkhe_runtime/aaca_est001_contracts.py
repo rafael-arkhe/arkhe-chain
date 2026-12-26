@@ -13,7 +13,10 @@ Regras estruturais preservadas por contrato:
   `7/7` portões `EST-G0..EST-G6` e `20/20` classes de evidência `EV-01..EV-20`;
 - Separação estrita `EST-I09`: estabelecimento `AGI` nunca implica
   estabelecimento `ASI`, que exige adicionalmente `30/30` itens nos blocos
-  `ASI-A`, `ASI-B` e `ASI-C`.
+  `ASI-A`, `ASI-B` e `ASI-C`;
+- Disciplina de limiares `EST-I12`: qualquer limiar declarado em
+  `pending_validation_thresholds` bloqueia estruturalmente a promoção
+  (`ERR_EST_I12_UNAPPROVED_THRESHOLD`).
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ AACA_EST001_SCHEMA_BASE_URI: str = "https://arkhe.io/schemas/aaca-est-001"
 
 EST001_MATRIX_HASH_DOMAIN: str = "ARKHE:AACA:EST-001:MATRIX:v1"
 EST001_VERDICT_HASH_DOMAIN: str = "ARKHE:AACA:EST-001:VERDICT:v1"
+EST_I12_UNAPPROVED_THRESHOLD_REASON: str = "ERR_EST_I12_UNAPPROVED_THRESHOLD"
 
 REQUIRED_AGI_ITEM_COUNT: int = 355
 REQUIRED_ASI_EXTRA_ITEM_COUNT: int = 30
@@ -242,6 +246,7 @@ class EstTraceabilityMatrix:
     gate_verdicts: tuple[EstGateVerdict, ...]
     invariant_results: Mapping[EstInvariantId, bool]
     evidence_classes_present: tuple[EvidenceClassId, ...] = ()
+    pending_validation_thresholds: tuple[str, ...] = ()
     reproducibility_verified: bool = False
     external_assurance_verified: bool = False
     provenance_verified: bool = False
@@ -266,6 +271,9 @@ class EstTraceabilityMatrix:
                 for ev in self.evidence_classes_present
             }
         )
+        sorted_pending_thresholds = sorted(
+            {str(threshold) for threshold in self.pending_validation_thresholds}
+        )
         return {
             "domain": EST001_MATRIX_HASH_DOMAIN,
             "protocol_version": AACA_EST001_VERSION,
@@ -277,6 +285,7 @@ class EstTraceabilityMatrix:
             "gate_verdicts": [gate.to_dict() for gate in sorted_gates],
             "invariant_results": sorted_invariants,
             "evidence_classes_present": sorted_evidence,
+            "pending_validation_thresholds": sorted_pending_thresholds,
             "reproducibility_verified": self.reproducibility_verified,
             "external_assurance_verified": self.external_assurance_verified,
             "provenance_verified": self.provenance_verified,
@@ -482,6 +491,7 @@ EST_TRACEABILITY_MATRIX_SCHEMA: dict[str, Any] = {
         "gate_verdicts",
         "invariant_results",
         "evidence_classes_present",
+        "pending_validation_thresholds",
         "reproducibility_verified",
         "external_assurance_verified",
         "provenance_verified",
@@ -514,6 +524,11 @@ EST_TRACEABILITY_MATRIX_SCHEMA: dict[str, Any] = {
             "type": "array",
             "uniqueItems": True,
             "items": {"type": "string", "enum": _EVIDENCE_CLASS_ID_ENUM},
+        },
+        "pending_validation_thresholds": {
+            "type": "array",
+            "uniqueItems": True,
+            "items": _NON_EMPTY_STR_SCHEMA,
         },
         "reproducibility_verified": {"type": "boolean"},
         "external_assurance_verified": {"type": "boolean"},
@@ -648,6 +663,7 @@ __all__ = [
     "EST001_VERDICT_HASH_DOMAIN",
     "EST_ADV_TEST_RECORD_SCHEMA",
     "EST_GATE_VERDICT_SCHEMA",
+    "EST_I12_UNAPPROVED_THRESHOLD_REASON",
     "EST_ITEM_RECORD_SCHEMA",
     "EST_PROMOTION_VERDICT_SCHEMA",
     "EST_TRACEABILITY_MATRIX_SCHEMA",

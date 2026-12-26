@@ -12,6 +12,9 @@ pub use arkhe_core::belief_state::{
 };
 pub use arkhe_core::evidence::EvidenceEnvelope;
 pub use arkhe_core::{CanonicalEncode, Digest32};
+pub mod belief_state {
+    pub use arkhe_core::belief_state::*;
+}
 pub use genomic_eval::{
     count_tandem_repeats, cpg_oe_bps, evaluate_genomic_bridge_json,
     evaluate_genomic_bridge_json_with_policy, evaluate_genomic_candidate, format_bps_decimal,

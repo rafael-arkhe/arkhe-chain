@@ -11,6 +11,8 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+pub use arkhe_core::belief_state::*;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Episode {
     pub episode_hash: Digest32,
@@ -167,10 +169,8 @@ pub fn verify_episode_bundle(
 }
 
 // ============================================================================
-// Contrato Canônico M1 BeliefState (`arkhe.belief-state.v1`)
+// Armazenamento Append-Only M1 BeliefState (`arkhe.belief-state.v1`)
 // ============================================================================
-
-pub use arkhe_core::belief_state::*;
 
 /// Contrato canônico append-only para armazenamento e consulta de `BeliefState` (`M1`).
 pub trait BeliefStateStore {

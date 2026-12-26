@@ -1,9 +1,9 @@
-//! Contrato canônico puro (Level 0) de leitura e validação de `BeliefState` (`arkhe.belief-state.v1`).
+//! Contrato canônico puro (Level 0) somente leitura de `M1 BeliefState` (`arkhe.belief-state.v1`).
 //!
-//! Este módulo define apenas tipos imutáveis, constantes e validação determinística
-//! fail-closed sem autoridade de escrita, persistência ou assinatura, permitindo que
-//! camadas `evidence/` e `cognition/` compartilhem o mesmo contrato sem violar
-//! a fronteira `cognition-proposes`.
+//! Define exclusivamente tipos puros de dados, invariantes de validação fail-closed
+//! e verificação de integridade SHA-256 canônica — sem autoridade de escrita,
+//! persistência ou assinatura, permitindo que camadas `evidence/` e `cognition/`
+//! compartilhem o mesmo contrato sem violar a fronteira `cognition-proposes`.
 
 use crate::Digest32;
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,12 @@ pub struct BeliefStateSnapshot {
     pub snapshot_digest: String,
 }
 
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().into()
+}
+
 /// Verifica se uma referência textual ou hexadecimal está vazia ou zerada (fail-closed).
 pub fn is_empty_or_zero_hex_ref(value: &str) -> bool {
     let trimmed = value.trim();
@@ -142,12 +148,6 @@ pub fn is_empty_or_zero_hex_ref(value: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     let hex_body = lower.strip_prefix("0x").unwrap_or(&lower);
     !hex_body.is_empty() && hex_body.chars().all(|c| c == '0')
-}
-
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().into()
 }
 
 fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
@@ -253,10 +253,10 @@ impl BeliefStateSnapshot {
             .map_err(|e| BeliefStateError::SnapshotIntegrityError(e.to_string()))
     }
 
-    /// Calcula o digest SHA-256 canônico idêntico a `arkhe-verify-core::hash::sha256`.
+    /// Calcula o digest SHA-256 canônico sobre o payload JSON ordenado.
     pub fn compute_snapshot_digest(&self) -> Result<String, BeliefStateError> {
         let payload_json = self.canonical_payload_json()?;
-        Ok(hex::encode(sha256_bytes(payload_json.as_bytes())))
+        Ok(Digest32::new(sha256_bytes(payload_json.as_bytes())).to_hex())
     }
 
     /// Serializa o snapshot completo em JSON canônico `arkhe.belief-state.v1`.
@@ -310,18 +310,14 @@ impl BeliefStateSnapshot {
 
     /// Converte `snapshot_digest` em `Digest32` para vinculação em `WorkerExecutionRecord`.
     pub fn snapshot_digest_32(&self) -> Digest32 {
-        if let Ok(bytes) = hex::decode(&self.snapshot_digest) {
-            if bytes.len() == 32 {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&bytes);
-                return Digest32(arr);
-            }
+        if let Ok(digest) = Digest32::from_hex(&self.snapshot_digest) {
+            return digest;
         }
-        Digest32(sha256_bytes(self.snapshot_digest.as_bytes()))
+        Digest32::new(sha256_bytes(self.snapshot_digest.as_bytes()))
     }
 }
 
-/// Verifica offline um JSON `arkhe.belief-state.v1` com integridade SHA-256 canônica.
+/// Verifica offline um JSON `arkhe.belief-state.v1` usando SHA-256 canônico.
 pub fn verify_belief_state_snapshot_json(
     raw_json: &str,
 ) -> Result<BeliefStateSnapshot, BeliefStateError> {
@@ -337,10 +333,10 @@ mod tests {
 
     fn sample_verified_fact() -> BeliefRecord {
         BeliefRecord {
-            belief_id: "fact-01".to_string(),
+            belief_id: "fact-core-1".into(),
             kind: BeliefKind::VerifiedFact,
-            content_digest: "aa".repeat(32),
-            provenance_refs: vec!["bb".repeat(32)],
+            content_digest: "a".repeat(64),
+            provenance_refs: vec!["1".repeat(64)],
             epistemic_uncertainty_bps: 100,
             aleatoric_uncertainty_bps: 50,
             supersedes_belief_id: None,
@@ -350,24 +346,30 @@ mod tests {
     }
 
     #[test]
-    fn canonical_snapshot_roundtrip_and_tamper_rejection() {
-        let mut snap = BeliefStateSnapshot {
+    fn snapshot_canonical_integrity_roundtrip_and_tamper_detection() {
+        let mut snapshot = BeliefStateSnapshot {
             schema_version: BELIEF_STATE_SCHEMA_VERSION.to_string(),
             revision_epoch: 1,
             records: vec![sample_verified_fact()],
             conflicts: vec![],
-            mmr_root: Some("cc".repeat(32)),
+            mmr_root: Some("f".repeat(64)),
             snapshot_digest: String::new(),
         };
-        snap.snapshot_digest = snap.compute_snapshot_digest().unwrap();
-        let canonical = snap.to_canonical_json().unwrap();
-        let verified = verify_belief_state_snapshot_json(&canonical).unwrap();
-        assert_eq!(verified, snap);
-        assert!(verified.is_admissible_fact_premise("fact-01"));
-        assert_eq!(verified.verified_facts().len(), 1);
-        assert_ne!(verified.snapshot_digest_32(), Digest32::ZERO);
+        snapshot.snapshot_digest = snapshot.compute_snapshot_digest().expect("digest");
+        snapshot.verify_canonical_integrity().expect("valid");
+        assert!(snapshot.is_admissible_fact_premise("fact-core-1"));
+        assert_eq!(snapshot.verified_facts().len(), 1);
+        assert_ne!(snapshot.snapshot_digest_32(), Digest32::ZERO);
+        assert_eq!(
+            snapshot.snapshot_digest_32().to_hex(),
+            snapshot.snapshot_digest
+        );
 
-        let tampered = canonical.replace("fact-01", "fact-tampered");
+        let json = snapshot.to_canonical_json().expect("json");
+        let parsed = verify_belief_state_snapshot_json(&json).expect("verified");
+        assert_eq!(parsed, snapshot);
+
+        let tampered = json.replace("fact-core-1", "fact-tampered");
         assert!(matches!(
             verify_belief_state_snapshot_json(&tampered),
             Err(BeliefStateError::SnapshotIntegrityError(_))
@@ -375,24 +377,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unprovenanced_verified_fact_and_out_of_range_uncertainty() {
-        let mut fact = sample_verified_fact();
-        fact.provenance_refs.clear();
+    fn record_validate_enforces_fail_closed_invariants() {
+        let mut unprovenanced = sample_verified_fact();
+        unprovenanced.provenance_refs.clear();
         assert_eq!(
-            fact.validate(),
-            Err(BeliefStateError::UnprovenancedVerifiedFact(
-                "fact-01".to_string()
-            ))
+            unprovenanced.validate().unwrap_err(),
+            BeliefStateError::UnprovenancedVerifiedFact("fact-core-1".into())
         );
 
         let mut bad_bps = sample_verified_fact();
         bad_bps.epistemic_uncertainty_bps = BELIEF_UNCERTAINTY_MAX_BPS + 1;
         assert_eq!(
-            bad_bps.validate(),
-            Err(BeliefStateError::InvalidUncertaintyBps {
+            bad_bps.validate().unwrap_err(),
+            BeliefStateError::InvalidUncertaintyBps {
                 field: "epistemic_uncertainty_bps",
                 value: BELIEF_UNCERTAINTY_MAX_BPS + 1,
-            })
+            }
         );
     }
 }
