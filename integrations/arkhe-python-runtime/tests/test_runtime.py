@@ -65,6 +65,9 @@ def test_signed_gate_and_guard():
 
 
 def test_signed_gate_receipt_verification():
+    from arkhe_attestation.gate import MAX_AUTHORIZATION_REQUEST_BYTES
+    from arkhe_native import blake3_hex, sign_ed25519
+
     gate = SignedAttestationGate()
 
     async def run():
@@ -86,6 +89,114 @@ def test_signed_gate_receipt_verification():
             intent_type="Simulate",
             arguments_json='{"value":8}',
             request_id="req-1",
+            receipt=receipt,
+        )
+
+        # operation_id adulterado, ausente ou com tipo inválido deve falhar fechado
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+            receipt={**receipt, "operation_id": "0" * 64},
+        )
+        missing_op = {k: v for k, v in receipt.items() if k != "operation_id"}
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+            receipt=missing_op,
+        )
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+            receipt={**receipt, "operation_id": 123},  # type: ignore[dict-item]
+        )
+
+        # authorization_ref adulterado, ausente ou com tipo inválido deve falhar fechado
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+            receipt={**receipt, "authorization_ref": "f" * 64},
+        )
+        missing_ref = {k: v for k, v in receipt.items() if k != "authorization_ref"}
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+            receipt=missing_ref,
+        )
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json='{"value":7}',
+            request_id="req-1",
+            receipt={**receipt, "authorization_ref": None},  # type: ignore[dict-item]
+        )
+
+        # intent_type fora de allowed_intents deve ser rejeitado mesmo com assinatura válida
+        permissive_gate = SignedAttestationGate(
+            secret_key=gate._secret_key,
+            allowed_intents=("Simulate", "Publish"),
+        )
+        publish_receipt = await permissive_gate.authorize(
+            tool="publish",
+            intent_type="Publish",
+            arguments_json='{"value":7}',
+            request_id="req-publish",
+        )
+        assert not gate.verify_receipt(
+            tool="publish",
+            intent_type="Publish",
+            arguments_json='{"value":7}',
+            request_id="req-publish",
+            receipt=publish_receipt,
+        )
+
+        # Payload acima de MAX_AUTHORIZATION_REQUEST_BYTES deve ser rejeitado em verify_receipt
+        oversized_args = '"' + ("a" * (MAX_AUTHORIZATION_REQUEST_BYTES + 1)) + '"'
+        oversized_payload = gate._canonical_payload(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json=oversized_args,
+            request_id="req-oversized",
+        )
+        assert len(oversized_payload) > MAX_AUTHORIZATION_REQUEST_BYTES
+        oversized_sig = sign_ed25519(gate._secret_key, oversized_payload)
+        oversized_receipt = {
+            "decision": "Allow",
+            "operation_id": blake3_hex(oversized_payload),
+            "authorization_ref": blake3_hex(oversized_sig + gate.public_key),
+            "signature_hex": oversized_sig.hex(),
+            "public_key_hex": gate.public_key.hex(),
+        }
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json=oversized_args,
+            request_id="req-oversized",
+            receipt=oversized_receipt,
+        )
+
+        # Valores não finitos (NaN/Infinity) devem ser rejeitados pelo JSON canônico RFC 8259
+        with pytest.raises(ValueError):
+            gate._canonical_payload(
+                tool="simulate",
+                intent_type="Simulate",
+                arguments_json=float("nan"),  # type: ignore[arg-type]
+                request_id="req-nan",
+            )
+        assert not gate.verify_receipt(
+            tool="simulate",
+            intent_type="Simulate",
+            arguments_json=float("inf"),  # type: ignore[arg-type]
+            request_id="req-inf",
             receipt=receipt,
         )
 

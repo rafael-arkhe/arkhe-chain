@@ -2811,10 +2811,13 @@ def test_rollback_verify_checkpoint_row_rejects_duplicate_keys_and_nan():
     dup_live_digest = _compute_live_digest(dup_last_wins)
     dup_token = _compute_handle_token(state_id, dup_digest)
 
-    nfc_last_wins = {"layer1": {"caf\u00e9": 1, "cafe\u0301": 2}}
     nfc_payload_json = '{"layer1":{"caf\\u00e9":1,"cafe\\u0301":2}}'
-    nfc_digest = _compute_digest_v2(state_id, ["layer1"], nfc_last_wins)
-    nfc_live_digest = _compute_live_digest(nfc_last_wins)
+    # Sob F0.1 JCS, o próprio serializador canônico também rejeita colisão NFC fail-closed.
+    with pytest.raises(ValueError, match="NFC"):
+        _compute_digest_v2(state_id, ["layer1"], {"layer1": {"caf\u00e9": 1, "cafe\u0301": 2}})
+    nfc_collapsed = {"layer1": {"caf\u00e9": 2}}
+    nfc_digest = _compute_digest_v2(state_id, ["layer1"], nfc_collapsed)
+    nfc_live_digest = _compute_live_digest(nfc_collapsed)
     nfc_token = _compute_handle_token(state_id, nfc_digest)
 
     nan_payload_json = '{"layer1":{"x":NaN}}'
@@ -2882,3 +2885,86 @@ def test_rollback_verify_checkpoint_row_rejects_duplicate_keys_and_nan():
                 dup_live_digest,
                 _CHECKPOINT_SCHEMA_V2,
             )
+
+
+def test_rollback_manager_checkpoint_digest_conforms_to_f01_nfc_jcs(tmp_path):
+    """Valida contrato F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`) nos digests de checkpoint e diagnóstico."""
+    from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+    from arkhe_runtime.metacognition.rollback import (
+        _DOMAIN_CHECKPOINT_V2,
+        _DOMAIN_LAYER_STATE,
+        _canonical_json_bytes,
+        _compute_diagnostic_live_digest,
+        _compute_digest_v2,
+        _domain_hash,
+    )
+
+    # 1. Equivalência Unicode NFC vs NFD ("café" vs "cafe\u0301") gera o mesmo digest
+    nfc_state = {"layer1": {"caf\u00e9": 1}}
+    nfd_state = {"layer1": {"cafe\u0301": 1}}
+
+    live_nfc: dict[str, dict] = {"layer1": {}}
+    mgr_nfc = RollbackManager(
+        db_path=tmp_path / "nfc.sqlite",
+        restore_hooks={"layer1": lambda s: live_nfc.__setitem__("layer1", dict(s))},
+        capture_hooks={"layer1": lambda: dict(live_nfc["layer1"])},
+    )
+    live_nfd: dict[str, dict] = {"layer1": {}}
+    mgr_nfd = RollbackManager(
+        db_path=tmp_path / "nfd.sqlite",
+        restore_hooks={"layer1": lambda s: live_nfd.__setitem__("layer1", dict(s))},
+        capture_hooks={"layer1": lambda: dict(live_nfd["layer1"])},
+    )
+
+    handle_nfc = mgr_nfc.save_checkpoint("ckpt-nfc", nfc_state)
+    handle_nfd = mgr_nfd.save_checkpoint("ckpt-nfc", nfd_state)
+    assert handle_nfc.digest == handle_nfd.digest
+    assert handle_nfc.handle_token == handle_nfd.handle_token
+    assert _compute_digest_v2("ckpt-nfc", ["layer1"], nfc_state) == _compute_digest_v2(
+        "ckpt-nfc", ["layer1"], nfd_state
+    )
+    assert _compute_diagnostic_live_digest(nfc_state) == _compute_diagnostic_live_digest(nfd_state)
+
+    # 2. Normalização numérica JCS: -0.0 -> 0
+    neg_zero_state = {"layer1": {"z": -0.0}}
+    pos_zero_state = {"layer1": {"z": 0}}
+    assert _canonical_json_bytes({"z": -0.0}) == b'{"z":0}'
+    assert _canonical_json_bytes({"z": -0.0}) == jcs_canonical_bytes({"z": -0.0})
+
+    handle_neg_zero = mgr_nfc.save_checkpoint("ckpt-zero", neg_zero_state)
+    handle_pos_zero = mgr_nfd.save_checkpoint("ckpt-zero", pos_zero_state)
+    assert handle_neg_zero.digest == handle_pos_zero.digest
+    assert _compute_digest_v2("ckpt-zero", ["layer1"], neg_zero_state) == _compute_digest_v2(
+        "ckpt-zero", ["layer1"], pos_zero_state
+    )
+
+    # 3. Chaves suplementares (\ue000 vs \U0001f600) seguem ordem UTF-16-BE sem escape ASCII
+    supp_payload = {"\ue000": 1, "\U0001f600": 2}
+    expected_supp_bytes = jcs_canonical_bytes(supp_payload)
+    assert _canonical_json_bytes(supp_payload) == expected_supp_bytes
+    assert expected_supp_bytes == '{"\U0001f600":2,"\ue000":1}'.encode("utf-8")
+
+    supp_state = {"layer1": supp_payload}
+    expected_v2_digest = _domain_hash(
+        _DOMAIN_CHECKPOINT_V2,
+        jcs_canonical_bytes(
+            {
+                "checkpoint_id": "ckpt-utf16",
+                "layer_names": ["layer1"],
+                "layer_states": supp_state,
+            }
+        ),
+    )
+    handle_supp = mgr_nfc.save_checkpoint("ckpt-utf16", supp_state)
+    assert handle_supp.digest == expected_v2_digest
+    assert _compute_digest_v2("ckpt-utf16", ["layer1"], supp_state) == expected_v2_digest
+
+    expected_diag_digest = _domain_hash(_DOMAIN_LAYER_STATE, jcs_canonical_bytes(supp_state))
+    assert _compute_diagnostic_live_digest(supp_state) == expected_diag_digest
+
+    # 4. Colisão de chaves após normalização NFC falha fechado
+    with pytest.raises(ExperimentContractError):
+        _compute_digest_v2(
+            "ckpt-collision", ["layer1"], {"layer1": {"caf\u00e9": 1, "cafe\u0301": 2}}
+        )
+

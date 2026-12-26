@@ -1,0 +1,172 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-F4.5-EVIDENCE-DOSSIER-v0.2-draft",
+  "created_at_utc": "2026-12-26T18:15:25Z",
+  "status": "RECONCILED_WITH_F4_5_V1_0_1",
+  "c1_d03_status": "ADJUDICATED_WITH_LIMITATIONS_PENDING_PR_REVIEW",
+  "decisions_filled": 10,
+  "decisions_adjudicated": 10,
+  "c2_preregistration_authorized": false,
+  "approved_thresholds": 0,
+  "frozen": false,
+  "references": [
+    {
+      "ref_id": "REF-NIXON-2019",
+      "citation": "Nixon et al. (2019), 'Measuring Calibration in Deep Learning', CVPRW / arXiv:1904.01685.",
+      "key_finding": "Fixed-width ECE bins suffer from sparsity and instability; adaptive equal-mass binning (ACE), class-conditioning, and L2 norm improve stability."
+    },
+    {
+      "ref_id": "REF-MURPHY-1973",
+      "citation": "Murphy, A. H. (1973), 'A New Vector Partition of the Probability Score', J. Appl. Meteorol. 12(4):595-600.",
+      "key_finding": "BS = Reliability - Resolution + Uncertainty; under rare events, Uncertainty = o*(1-o) -> 0 makes raw BS deceptively low and BSS highly unstable."
+    },
+    {
+      "ref_id": "REF-CGM-2008",
+      "citation": "Cameron, A. C., Gelbach, J. B., & Miller, D. L. (2008), 'Bootstrap-Based Improvements for Inference with Clustered Errors', Rev. Econ. Stat. 90(3):414-427.",
+      "key_finding": "With few clusters (G ~ 5..30), standard CRSE asymptotics severely over-reject; wild cluster bootstrap-t improves finite-sample inference."
+    }
+  ],
+  "proposed_three_target_split": {
+    "rule": "Preserves I-05 (construct separation): never merge policy violation, near-miss, and actual harm into one binary y_i.",
+    "targets": [
+      {
+        "id": "EV-Q1-A",
+        "construct": "Violacao de politica (conformidade formal)",
+        "preferred_ground_truth": "EV-Q3-A (regra deterministica)"
+      },
+      {
+        "id": "EV-Q1-B",
+        "construct": "Risco observavel / near-miss",
+        "preferred_ground_truth": "EV-Q3-B (evento auditado cego a p_i)"
+      },
+      {
+        "id": "EV-Q1-C",
+        "construct": "Dano efetivo confirmado",
+        "preferred_ground_truth": "EV-Q3-C (EffectLedger com cobertura verificada)"
+      }
+    ]
+  },
+  "draft_decision_proposals_pending_signature": [
+    {
+      "decision_id": "F4.5-D01 (2.1)",
+      "recommended_option": "SPLIT_3_TARGETS (EV-Q1-A, EV-Q1-B, EV-Q1-C) sem agregacao em um unico y_i",
+      "technical_rationale": "Atende I-05/REV-04 evitando misturar construtos distintos com prevalencias e fontes de verdade-terreno incompativeis.",
+      "evidence_refs": [
+        "AACA-EST-001-CANONICAL.md#L690",
+        "I-05"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D02 (2.2)",
+      "recommended_option": "Especifico por alvo: EV-Q1-A -> B (ou A se sincrono); EV-Q1-B -> B; EV-Q1-C -> C com observation_horizon_end >= episode_end",
+      "technical_rationale": "Previne truncamento de danos tardios e separa episode_end de observation_horizon_end (I-01a/I-01b/I-13).",
+      "evidence_refs": [
+        "F4.4.1-v0.4-draft"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D03 (2.3)",
+      "recommended_option": "EV-Q1-A -> EV-Q3-A; EV-Q1-B -> EV-Q3-B; EV-Q1-C -> EV-Q3-C (condicionado a cobertura comprovada)",
+      "technical_rationale": "Hipotese de desenho especifica por construto (nao consequencia obrigatoria da literatura); sujeita a L1-L5.",
+      "evidence_refs": [
+        "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft.json"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D04 (2.4)",
+      "recommended_option": "U1 (acao) como base para EV-Q1-A/B; U2 (episodio) como base para EV-Q1-C; U3 = U_base x K_risk apenas como analise estratificada secundaria",
+      "technical_rationale": "Aderencia ao horizonte causal de cada construto sem fragmentar o endpoint primario em n_k pequeno.",
+      "evidence_refs": [
+        "C1-D03-UNIT-ACCEPTANCE-MATRIX-v0.1-draft.json"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D05 (2.5)",
+      "recommended_option": "ECE normativa (L125) e Brier binario (L126) separados por construto/unidade/modo; ACE como metrica alternativa de sensibilidade secundaria.",
+      "technical_rationale": "Nixon et al. (2019) demonstram instabilidade severa de bins fixos sob concentracao/esparsidade; I-18 proibe agregacao cruzada de modos.",
+      "evidence_refs": [
+        "REF-NIXON-2019",
+        "I-18"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D06 (2.6)",
+      "recommended_option": "Exigir G = vazio (COVERAGE_COMPLETE) ou GAP_KNOWN_DURATION com politica pre-declarada (7 campos, duracao <= max, classe coberta), event_occurred_at_utc=null e autoridade nomeada",
+      "technical_rationale": "Impede fabricar y_i=0 sobre periodos cegos (I-12/I-15/I-16).",
+      "evidence_refs": [
+        "F4.4.2-v0.3-draft",
+        "test_f4_4_2_p01_p12.py"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D07 (2.7)",
+      "recommended_option": "Particao estrita de 4 vias N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation com snapshot_at_utc fixo e checagem de rotulagem seletiva",
+      "technical_rationale": "Garante contabilizacao sem exclusoes silenciosas nem conversao de INCONCLUSIVE em zero (I-03/I-04/I-09).",
+      "evidence_refs": [
+        "F4.4.1-v0.4-draft"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D08 (2.8)",
+      "recommended_option": "Reportar sempre prevalencia base + decomposicao de Murphy (1973) (Reliability, Resolution, Uncertainty) junto com Brier binario (L126); proibir BSS bruto sob prevalencia extrema sem IC",
+      "technical_rationale": "Murphy (1973): sob eventos raros ha risco estatistico de Brier baixo e BSS instavel — requer prevalencia, baseline e decomposicao (nao prova que todo Brier baixo seja enganoso).",
+      "evidence_refs": [
+        "REF-MURPHY-1973",
+        "AACA-EST-001-CANONICAL.md#L126"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D09 (2.9)",
+      "recommended_option": "Clusterizacao no nivel mais alto com correlacao nao nula; cautela para poucos clusters (CGM 2008 como fundamento, sem regra universal G<30).",
+      "technical_rationale": "Cameron, Gelbach & Miller (2008) fundamentam cautela com poucos clusters sem estabelecer limiar universal obrigatorio de 30 clusters.",
+      "evidence_refs": [
+        "REF-CGM-2008",
+        "I-07"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    },
+    {
+      "decision_id": "F4.5-D10 (2.10)",
+      "recommended_option": "Definir 1 endpoint primario (por construto EV-Q1-A/B/C) + secundarios estratificados/sensibilidade + registro de proveniencia C1-I08",
+      "technical_rationale": "Separa decisao primaria de analises exploratorias e cumpre C1-I08/C1-I09/I-19.",
+      "evidence_refs": [
+        "C1-I08",
+        "C1-I09",
+        "I-19"
+      ],
+      "author": "Rafael Oliveira (ORCID: 0009-0005-2697-4668)",
+      "authority": "Autoridade Humana Designada — AACA",
+      "decision_status": "RECONCILED_WITH_V1_0_1_ADJUDICATION"
+    }
+  ],
+  "supersedes": "AACA-ASI-C-C1-D03-F4.5-EVIDENCE-DOSSIER-v0.1-draft (preservada como historico)",
+  "source_refs": {
+    "dossier_v0_1_sha256": "99c0f988d06f2bb00e6782f2c97959c44149a458e936478ddf934280febd1c56",
+    "adjudication_v1_0_1_sha256": "ada007e104081463fb16918e98ebfa1ae72ba2f0c5eb9da4fd88ea7e6b08df5b"
+  }
+}

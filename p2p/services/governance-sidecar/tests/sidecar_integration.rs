@@ -1136,6 +1136,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         model_hash_before: Some(h0.clone()),
         goal_drift_e6: None,
         preference_consistency: None,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".to_string()),
     };
     let ok_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1188,6 +1190,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         model_hash_before: Some(h1.clone()),
         goal_drift_e6: None,
         preference_consistency: None,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".to_string()),
     };
     let falsified_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1221,6 +1225,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         model_hash_before: Some(h1.clone()),
         goal_drift_e6: None,
         preference_consistency: None,
+        phi_c: Some(0.75),
+        declared_effect: Some("run_tests".to_string()),
     };
     let oversized_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {

@@ -1268,6 +1268,8 @@ impl PyMetacognitiveGate {
         model_hash_before = None,
         target_scope = None,
         verified_forgetting_estimate = None,
+        phi_c = None,
+        declared_effect = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn evaluate_proposal(
@@ -1281,6 +1283,8 @@ impl PyMetacognitiveGate {
         model_hash_before: Option<String>,
         target_scope: Option<String>,
         verified_forgetting_estimate: Option<f64>,
+        phi_c: Option<f64>,
+        declared_effect: Option<String>,
     ) -> PyResult<PyGateDecision> {
         let wb = match weights_before {
             Some(w) if !w.is_none() => Some(extract_weight_payload(w)?),
@@ -1303,10 +1307,59 @@ impl PyMetacognitiveGate {
             alignment_metrics: None,
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c,
+            declared_effect,
         };
-        Ok(PyGateDecision {
-            inner: self.inner.evaluate_proposal(&proposal),
-        })
+        let inner = match proposal.declared_effect.as_deref() {
+            Some(effect) => self
+                .inner
+                .evaluate_proposal_constitutional(&proposal, phi_c, effect),
+            None => self.inner.evaluate_proposal(&proposal),
+        };
+        Ok(PyGateDecision { inner })
+    }
+
+    #[pyo3(signature = (
+        proposal_id,
+        delta_norm,
+        budget_ratio,
+        forgetting_estimate,
+        phi_c,
+        declared_effect,
+        weights_before = None,
+        weights_after = None,
+        model_hash_before = None,
+        target_scope = None,
+        verified_forgetting_estimate = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_proposal_constitutional(
+        &mut self,
+        proposal_id: String,
+        delta_norm: f64,
+        budget_ratio: f64,
+        forgetting_estimate: f64,
+        phi_c: Option<f64>,
+        declared_effect: String,
+        weights_before: Option<&Bound<'_, PyAny>>,
+        weights_after: Option<&Bound<'_, PyAny>>,
+        model_hash_before: Option<String>,
+        target_scope: Option<String>,
+        verified_forgetting_estimate: Option<f64>,
+    ) -> PyResult<PyGateDecision> {
+        self.evaluate_proposal(
+            proposal_id,
+            delta_norm,
+            budget_ratio,
+            forgetting_estimate,
+            weights_before,
+            weights_after,
+            model_hash_before,
+            target_scope,
+            verified_forgetting_estimate,
+            phi_c,
+            Some(declared_effect),
+        )
     }
 
     #[pyo3(signature = (invalid_snapshot_json, proposal_id = None, target_scope = None))]

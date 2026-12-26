@@ -1,0 +1,35 @@
+{
+  "schema": "arkhe-repro-runs-log-index/v1",
+  "authority": false,
+  "capture_status": "AGGREGATED_IN_SINGLE_TASK_LOG",
+  "note": "A bateria v1 executou as 5 seeds em um unico processo GPU (task #200) e agregou os resultados em metrics.json; logs individuais separados por seed nao foram emitidos na v1 (NAO fabricados).",
+  "combined_log": "runs/task-200-combined.log",
+  "combined_log_sha256": "d5ca69dce49390395a771a629447c9191e2ab9d9a6f2f7ea416a47df062a6687",
+  "seeds": [
+    {
+      "seed": 42,
+      "individual_log_status": "NOT_CAPTURED_SEPARATELY_IN_V1",
+      "included_in_aggregate": true
+    },
+    {
+      "seed": 1337,
+      "individual_log_status": "NOT_CAPTURED_SEPARATELY_IN_V1",
+      "included_in_aggregate": true
+    },
+    {
+      "seed": 2026,
+      "individual_log_status": "NOT_CAPTURED_SEPARATELY_IN_V1",
+      "included_in_aggregate": true
+    },
+    {
+      "seed": 777,
+      "individual_log_status": "NOT_CAPTURED_SEPARATELY_IN_V1",
+      "included_in_aggregate": true
+    },
+    {
+      "seed": 9001,
+      "individual_log_status": "NOT_CAPTURED_SEPARATELY_IN_V1",
+      "included_in_aggregate": true
+    }
+  ]
+}
