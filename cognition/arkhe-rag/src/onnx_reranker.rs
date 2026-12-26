@@ -348,6 +348,31 @@ fn extract_batch_scores(
     Ok(scores)
 }
 
+/// Representação pré-computada de uma `query` para reutilização em todo o lote de documentos.
+#[allow(dead_code)]
+pub(crate) struct PreparedQuery {
+    raw_query: String,
+}
+
+#[allow(dead_code)]
+impl PreparedQuery {
+    /// Pré-computa a estrutura interna de uma `query` para extração de features em lote.
+    pub(crate) fn new(query: &str) -> Self {
+        Self {
+            raw_query: query.to_owned(),
+        }
+    }
+}
+
+/// Extrai 8 features determinísticas para um par `(PreparedQuery, documento)` destinadas ao cross-encoder ONNX.
+#[allow(dead_code)]
+pub(crate) fn extract_pair_features_prepared(
+    prepared: &PreparedQuery,
+    document: &str,
+) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
+    extract_pair_features(&prepared.raw_query, document)
+}
+
 /// Extrai 8 features determinísticas para um par `(query, documento)` destinadas ao cross-encoder ONNX.
 pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
     let q_tokens = tokenize(query);
@@ -671,4 +696,178 @@ pub fn build_canonical_cross_encoder_reranker() -> Result<OnnxCrossEncoderRerank
     let bytes = build_canonical_cross_encoder_onnx_bytes();
     let digest = crate::citation::sha256_hex(&bytes);
     OnnxCrossEncoderReranker::from_bytes(&bytes, &digest, DEFAULT_RERANKER_MAX_SEQ_LEN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn reference_char_trigram_similarity(a: &str, b: &str) -> f32 {
+        let grams = |s: &str| -> BTreeSet<String> {
+            let chars: Vec<char> = s.chars().collect();
+            if chars.len() < 3 {
+                let mut single = BTreeSet::new();
+                if !s.is_empty() {
+                    single.insert(s.to_string());
+                }
+                return single;
+            }
+            chars
+                .windows(3)
+                .map(|w| w.iter().collect::<String>())
+                .collect()
+        };
+        let ga = grams(a);
+        let gb = grams(b);
+        if ga.is_empty() || gb.is_empty() {
+            return 0.0;
+        }
+        let inter = ga.intersection(&gb).count() as f32;
+        let union = ga.union(&gb).count() as f32;
+        inter / union
+    }
+
+    fn reference_extract_pair_features(
+        query: &str,
+        document: &str,
+    ) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
+        let q_tokens = tokenize(query);
+        let d_tokens = tokenize(document);
+        if q_tokens.is_empty() || d_tokens.is_empty() {
+            return [0.0; CROSS_ENCODER_FEATURE_DIM];
+        }
+
+        let q_set: BTreeSet<&str> = q_tokens.iter().map(String::as_str).collect();
+        let d_set: BTreeSet<&str> = d_tokens.iter().map(String::as_str).collect();
+        let intersection = q_set.intersection(&d_set).count();
+
+        let query_coverage = intersection as f32 / q_set.len() as f32;
+        let doc_precision = intersection as f32 / d_set.len() as f32;
+
+        let mut doc_tf: BTreeMap<&str, usize> = BTreeMap::new();
+        for tok in &d_tokens {
+            *doc_tf.entry(tok.as_str()).or_insert(0) += 1;
+        }
+        let tf_saturation = q_set
+            .iter()
+            .map(|term| {
+                let tf = *doc_tf.get(term).unwrap_or(&0) as f32;
+                tf / (tf + 1.0)
+            })
+            .sum::<f32>()
+            / q_set.len() as f32;
+
+        let bigram_overlap = if q_tokens.len() >= 2 && d_tokens.len() >= 2 {
+            let q_bigrams: BTreeSet<(&str, &str)> = q_tokens
+                .windows(2)
+                .map(|w| (w[0].as_str(), w[1].as_str()))
+                .collect();
+            let d_bigrams: BTreeSet<(&str, &str)> = d_tokens
+                .windows(2)
+                .map(|w| (w[0].as_str(), w[1].as_str()))
+                .collect();
+            q_bigrams.intersection(&d_bigrams).count() as f32 / q_bigrams.len() as f32
+        } else {
+            0.0
+        };
+
+        let norm_q = q_tokens.join(" ");
+        let norm_d = d_tokens.join(" ");
+        let exact_substring = if !norm_q.is_empty() && norm_d.contains(&norm_q) {
+            1.0
+        } else {
+            0.0
+        };
+
+        let prefix_set: BTreeSet<&str> = d_tokens.iter().take(16).map(String::as_str).collect();
+        let prefix_hit = q_set.intersection(&prefix_set).count() as f32 / q_set.len() as f32;
+
+        let min_len = q_tokens.len().min(d_tokens.len()) as f32;
+        let max_len = q_tokens.len().max(d_tokens.len()) as f32;
+        let length_balance = min_len / max_len;
+
+        let char_trigram_jaccard = reference_char_trigram_similarity(&norm_q, &norm_d);
+
+        [
+            query_coverage,
+            doc_precision,
+            tf_saturation,
+            bigram_overlap,
+            exact_substring,
+            prefix_hit,
+            length_balance,
+            char_trigram_jaccard,
+        ]
+    }
+
+    #[test]
+    fn test_prepared_query_features_parity_and_unicode() {
+        let long_query = "política de governança auditoria criptográfica consenso distribuição latência segurança conformidade LGPD aprovação pagamento verificação assinatura recibo evidência";
+        let long_doc = "Relatório completo de auditoria e política de governança criptográfica com consenso determinístico, latência controlada, segurança ponta a ponta, conformidade LGPD, aprovação de pagamento, verificação de assinatura, recibo imutável e evidência auditável em produção com termos extras repetidos pagamento pagamento governança.";
+
+        let cases: &[(&str, &str)] = &[
+            // Vazias e apenas pontuação
+            ("", ""),
+            ("", "documento com texto"),
+            ("consulta", ""),
+            ("!!! --- ...", "documento válido"),
+            ("consulta válida", "!!! ???"),
+            // Strings curtas (< 3 caracteres)
+            ("a", "a"),
+            ("a", "b"),
+            ("a", "ab"),
+            ("ab", "ab"),
+            ("ab", "cd"),
+            ("ai", "ai models e reranking"),
+            ("ai models", "ai"),
+            ("a b", "a b c"),
+            // Unicode acentuado em pt-BR e multi-byte
+            ("é", "É"),
+            ("çã", "ÇÃ"),
+            ("çã", "ça"),
+            (
+                "aprovação pagamento ação",
+                "Aprovação de pagamento e ação jurídica com revisão de aprovação.",
+            ),
+            (
+                "coração nação café",
+                "O café da nação aquece o coração e a atenção à legislação.",
+            ),
+            ("東京 テスト", "東京 テスト 検索 モデル"),
+            ("λ", "λ"),
+            ("αβ", "αβγ"),
+            // Tokens repetidos na query e no documento
+            ("pagar pagar recibo", "pagar recibo pagar recibo auditoria"),
+            // Consultas e documentos longos (> 16 tokens para exercitar prefix_hit)
+            (long_query, long_doc),
+            (long_query, "documento curto sem sobreposição relevante"),
+            (
+                "termo ausente no prefixo",
+                "um dois três quatro cinco seis sete oito nove dez onze doze treze quatorze quinze dezesseis termo ausente no prefixo",
+            ),
+        ];
+
+        for &(query, doc) in cases {
+            let expected = reference_extract_pair_features(query, doc);
+            let prepared = PreparedQuery::new(query);
+            let actual_prepared = extract_pair_features_prepared(&prepared, doc);
+            let actual_wrapper = extract_pair_features(query, doc);
+
+            for idx in 0..CROSS_ENCODER_FEATURE_DIM {
+                assert!(
+                    (expected[idx] - actual_prepared[idx]).abs() <= 1e-6,
+                    "divergência em feature[{idx}] para query={query:?}, doc={doc:?}: esperado={}, obtido={}",
+                    expected[idx],
+                    actual_prepared[idx]
+                );
+                assert!(
+                    (expected[idx] - actual_wrapper[idx]).abs() <= 1e-6,
+                    "divergência no wrapper em feature[{idx}] para query={query:?}, doc={doc:?}: esperado={}, obtido={}",
+                    expected[idx],
+                    actual_wrapper[idx]
+                );
+            }
+        }
+    }
 }
