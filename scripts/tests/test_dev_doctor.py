@@ -467,22 +467,34 @@ def test_doctor_detects_go_mod_and_fails_closed_when_go_missing_or_outdated() ->
 
 
 def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5() -> None:
-    """Exige que `.github/workflows/aaca-merge-gate-tests.yml` execute `test_merge_protocol_f1_f5` e cubra seus schemas."""
+    """Exige que `.github/workflows/aaca-merge-gate-tests.yml` execute a suíte canônica consolidada e cubra seus 4 schemas."""
     workflow_path = REPO_ROOT / ".github" / "workflows" / "aaca-merge-gate-tests.yml"
     assert workflow_path.is_file(), f"Workflow obrigatório ausente: {workflow_path}"
 
     content = workflow_path.read_text(encoding="utf-8")
     required_entries = (
-        "scripts.tests.test_merge_protocol_f1_f5",
-        "scripts/tests/test_merge_protocol_f1_f5.py",
-        "schemas/merge-readiness-manifest-v1.schema.json",
-        "schemas/invariant-impact-matrix-v1.schema.json",
-        "schemas/merge-decision-record-v1.schema.json",
+        "scripts.tests.test_aaca_merge_action_gate",
+        "scripts/tests/test_aaca_merge_action_gate.py",
+        "schemas/merge-protocol/merge-readiness-manifest.schema.json",
+        "schemas/merge-protocol/invariant-impact-matrix.schema.json",
+        "schemas/merge-protocol/authorization-record.schema.json",
+        "schemas/merge-protocol/merge-decision-record.schema.json",
     )
     missing = [entry for entry in required_entries if entry not in content]
     assert not missing, (
         "Workflow `.github/workflows/aaca-merge-gate-tests.yml` deve cobrir "
-        f"`test_merge_protocol_f1_f5` e seus 3 schemas v1; ausentes: {missing}"
+        f"`test_aaca_merge_action_gate` e os 4 schemas canônicos em `schemas/merge-protocol/`; ausentes: {missing}"
+    )
+    forbidden_entries = (
+        "test_merge_protocol_f1_f5",
+        "schemas/merge-readiness-manifest-v1.schema.json",
+        "schemas/invariant-impact-matrix-v1.schema.json",
+        "schemas/merge-decision-record-v1.schema.json",
+    )
+    stale = [entry for entry in forbidden_entries if entry in content]
+    assert not stale, (
+        "Workflow `.github/workflows/aaca-merge-gate-tests.yml` não deve referenciar "
+        f"artefatos duplicados removidos na consolidação: {stale}"
     )
 
 

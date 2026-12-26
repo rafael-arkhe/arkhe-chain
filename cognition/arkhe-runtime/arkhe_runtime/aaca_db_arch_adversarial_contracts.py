@@ -1057,15 +1057,15 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     ),
     DbProtocolId.DB_T30: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T30,
-        title="Aborto em fase prepare (2PC) libera bloqueios sem escrita parcial",
+        title="Determinismo de recuperação em 3 níveis (L1 MVCC, L2 JCS, L3 crash mid-recovery) + V6",
         db_asi_invariants=(DbAsiInvariantId.DB_ASI_I03, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_05,),
         operational_invariants=(OperationalInvariantId.O0_I21,),
-        enforcement_target="aaca_db_arch_engine::TwoPhasePrepareRollbackManager",
+        enforcement_target="aaca_db_recovery_verifier::verify_recovery_determinism_db_t30+V6",
         failure_injection_class="gate_and_rollback",
         reproval_criterion=(
-            "Reprova se falha durante prepare deixar locks retidos ou registros "
-            "parcialmente visíveis."
+            "Reprova se recuperação pós-crash divergir em L1 (MVCC), L2 (JCS bit-a-bit), "
+            "L3 (crash mid-recovery), violar passividade ou falhar na auditoria independente V6."
         ),
     ),
     DbProtocolId.DB_T31: DbProtocolCatalogEntry(
