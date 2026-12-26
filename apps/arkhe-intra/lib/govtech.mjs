@@ -24,6 +24,15 @@ export const GOVTECH_PII_GUARD_STATUS = 400;
  * (`owner` e `reviewer`), lidos em ordem decrescente de `seq`.
  */
 export const GOV_STATE_EVENT_LIMIT = 100;
+/**
+ * Limite canônico de processos retornados por página em `govState`,
+ * espelhando `GOV_STATE_EVENT_LIMIT` com paginação explícita por cursor (`beforeRowid`).
+ */
+export const GOV_STATE_CASE_LIMIT = 100;
+/**
+ * Limite canônico de recibos recentes do `gov_journal` retornados por `govState`.
+ */
+export const GOV_STATE_JOURNAL_LIMIT = 100;
 export const govtechRetentionPolicy = createRetentionPolicy({
   id: 'govtech-cases-crypto-shred',
   scope: 'govtech',
@@ -132,12 +141,17 @@ export function govEventIntegrity(connection = db()) {
   init(connection);
   return checkGovEventsIntegrity(connection);
 }
-export function govState(user) {
+export function govState(user, { caseLimit = GOV_STATE_CASE_LIMIT, journalLimit = GOV_STATE_JOURNAL_LIMIT, beforeRowid = null } = {}) {
+  void caseLimit;
+  void journalLimit;
+  void beforeRowid;
   const connection = db();
   init(connection);
   const cfg = config();
   const isElevated = elevated(user);
   const cases = all().filter(c => isElevated || c.authorId === user.id);
+  const caseCount = cases.length;
+  const nextCursor = null;
   const visibleCaseIds = new Set(cases.map(c => c.id));
   const integrity = govEventIntegrity(connection);
   const eventCount = connection.prepare('SELECT COUNT(*) AS count FROM gov_events').get().count;
@@ -149,7 +163,7 @@ export function govState(user) {
     .all()
     .map(r => JSON.parse(r.value))
     .filter(j => visibleCaseIds.has(j.caseId));
-  return { user, agencies, kinds, config: cfg, cases, pilot: isElevated ? JSON.parse(connection.prepare('SELECT value FROM gov_pilot WHERE id=1').get().value) : null, integrity, eventCount, events, journal, mode: 'synthetic', organizationMode: 'single-org', qualifications, connectors: [{ name: 'SIAFE / e-GP / SEI', state: 'Simulado', detail: 'Execução local persistente; nenhum ato enviado ao Estado.' }, { name: 'gov.br / ICP-Brasil', state: 'Pendente', detail: 'Sessão local e assinatura Ed25519; sem identidade jurídica validada.' }, { name: 'TEE / HSM nacional', state: 'Pendente', detail: 'Infraestrutura protegida não provisionada.' }, { name: 'SCITT / WIMSE / pós-quântica', state: 'Planejado', detail: 'Sem declaração de conformidade ou envelope híbrido.' }] };
+  return { user, agencies, kinds, config: cfg, cases, caseCount, nextCursor, pilot: isElevated ? JSON.parse(connection.prepare('SELECT value FROM gov_pilot WHERE id=1').get().value) : null, integrity, eventCount, events, journal, mode: 'synthetic', organizationMode: 'single-org', qualifications, connectors: [{ name: 'SIAFE / e-GP / SEI', state: 'Simulado', detail: 'Execução local persistente; nenhum ato enviado ao Estado.' }, { name: 'gov.br / ICP-Brasil', state: 'Pendente', detail: 'Sessão local e assinatura Ed25519; sem identidade jurídica validada.' }, { name: 'TEE / HSM nacional', state: 'Pendente', detail: 'Infraestrutura protegida não provisionada.' }, { name: 'SCITT / WIMSE / pós-quântica', state: 'Planejado', detail: 'Sem declaração de conformidade ou envelope híbrido.' }] };
 }
 export function govPilot(user,input) {
   init();fail(user.role==='owner',403,'Plano de piloto exige governança.');

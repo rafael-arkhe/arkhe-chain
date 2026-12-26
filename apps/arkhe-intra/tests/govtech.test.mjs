@@ -12,11 +12,11 @@ const cwd=fileURLToPath(new URL('..',import.meta.url));
 execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
 const {handle}=await import('../lib/http.mjs');
 const {db,transaction}=await import('../lib/store.mjs');
-const {govEventIntegrity,GOV_STATE_EVENT_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
+const {govEventIntegrity,govState,GOV_STATE_EVENT_LIMIT,GOV_STATE_CASE_LIMIT,GOV_STATE_JOURNAL_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
 const {verifyGovBundle}=await import('../public/govtech/verify.mjs');
 const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
 const cookies={},origin='http://127.0.0.1:3003';
-async function request(path,role,data,source=origin){const response=await handle(new Request(origin+'/api/'+path,{method:data===undefined?'GET':'POST',headers:{Origin:source,'Content-Type':'application/json',Cookie:cookies[role]||''},...(data===undefined?{}:{body:JSON.stringify(data)})}),path.split('/'));return {status:response.status,value:await response.json(),response};}
+async function request(path,role,data,source=origin){const response=await handle(new Request(origin+'/api/'+path,{method:data===undefined?'GET':'POST',headers:{Origin:source,'Content-Type':'application/json',Cookie:cookies[role]||''},...(data===undefined?{}:{body:JSON.stringify(data)})}),path.split('?')[0].split('/'));return {status:response.status,value:await response.json(),response};}
 const proposal={title:'Equipamentos para laboratório público',reference:'SYNTH-2026/001',agency:'inovacao',kind:'despesa',body:'Conferência sintética dos itens entregues no laboratório.',sourceDigest:createHash('sha256').update('synthetic source').digest('hex'),items:[{label:'Equipamento A',amount:20000},{label:'Equipamento B',amount:30000}]};
 async function action(c,role,action,extra={}){return request(`govtech/cases/${c.id}/action`,role,{revision:c.revision,action,...extra});}
 async function approve(c){const ch=await request(`govtech/cases/${c.id}/challenge`,'reviewer');assert.equal(ch.status,200,ch.value.error);const signature=sign(null,Buffer.from(ch.value.statement),readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'reviewer.private.pem'))).toString('base64');return action(c,'reviewer','approve',{statement:ch.value.statement,signature});}
@@ -372,6 +372,122 @@ test('GovTech: blocks explicit CPF/email fail-closed, redacts residual PII and e
  assert.equal(retentionEvents.length,1);
  assert.equal(JSON.parse(retentionEvents[0].payload).receiptDigest,receipt.digest);
  assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
+});
+
+test('GovTech: expression indexes (EXPLAIN QUERY PLAN) and cursor pagination in govState',async()=>{
+ assert.equal(GOV_STATE_CASE_LIMIT,100);
+ assert.equal(GOV_STATE_JOURNAL_LIMIT,100);
+
+ // Guardrail mecânico: helper ilimitado all() deve ser removido de lib/govtech.mjs
+ const govtechSrc=readFileSync(join(cwd,'lib/govtech.mjs'),'utf8');
+ assert.equal(/\bconst\s+all\s*=/.test(govtechSrc),false,'lib/govtech.mjs não deve manter o helper ilimitado all()');
+
+ // 1. EXPLAIN QUERY PLAN deve usar índices de expressão em gov_cases (authorId e (status, agency))
+ const explain=(sql)=>db().prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(r=>r.detail).join(' | ');
+ const authorCasesPlan=explain("SELECT rowid, value FROM gov_cases WHERE json_extract(value, '$.authorId') = ? AND rowid < ? ORDER BY rowid DESC LIMIT ?");
+ assert.match(authorCasesPlan,/USING INDEX gov_cases_author_id/i);
+ const authorCountPlan=explain("SELECT COUNT(*) AS count FROM gov_cases WHERE json_extract(value, '$.authorId') = ?");
+ assert.match(authorCountPlan,/USING COVERING INDEX gov_cases_author_id/i);
+ const policyInvalidationPlan=explain("SELECT value FROM gov_cases WHERE json_extract(value, '$.status') = 'authorized' AND json_extract(value, '$.agency') = ? ORDER BY rowid DESC");
+ assert.match(policyInvalidationPlan,/USING INDEX gov_cases_status_agency/i);
+ const stopInvalidationPlan=explain("SELECT value FROM gov_cases WHERE json_extract(value, '$.status') = 'authorized' ORDER BY rowid DESC");
+ assert.match(stopInvalidationPlan,/USING INDEX gov_cases_status_agency/i);
+ const authorJournalPlan=explain("SELECT j.value FROM gov_journal j INNER JOIN gov_cases c ON c.id = j.case_id WHERE json_extract(c.value, '$.authorId') = ? ORDER BY j.rowid DESC LIMIT ?");
+ assert.match(authorJournalPlan,/USING INDEX gov_cases_author_id/i);
+
+ // 2. Popula mais de GOV_STATE_CASE_LIMIT (100) processos entre owner e author para validar paginação sem truncamento silencioso
+ const ownerUser=(await request('govtech','owner')).value.user;
+ const authorUser=(await request('govtech','author')).value.user;
+ const existingTotal=db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n;
+ const toSeed=Math.max(12,GOV_STATE_CASE_LIMIT+15-existingTotal);
+ transaction(()=>{
+  const stmt=db().prepare('INSERT INTO gov_cases(id,value,expires_at) VALUES(?,?,?)');
+  for(let i=0;i<toSeed;i++){
+   const isAuthorCase=i%3===0;
+   const id=`00000000-0000-4000-8000-${String(100000000000+i).slice(-12)}`;
+   const record={
+    ...proposal,
+    id,
+    title:`Processo paginado ${i}`,
+    reference:`PAG-2026/${String(i).padStart(4,'0')}`,
+    authorId:isAuthorCase?authorUser.id:ownerUser.id,
+    createdAt:new Date(Date.now()+i*1000).toISOString(),
+    revision:1,
+    status:'draft',
+    review:null,
+    receipt:null,
+    digest:'a'.repeat(64),
+   };
+   stmt.run(id,JSON.stringify(record),null);
+  }
+ });
+
+ const totalCases=db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n;
+ const authorTotalCases=db().prepare("SELECT COUNT(*) AS n FROM gov_cases WHERE json_extract(value, '$.authorId') = ?").get(authorUser.id).n;
+ assert.ok(totalCases>GOV_STATE_CASE_LIMIT,'base de teste deve exceder GOV_STATE_CASE_LIMIT');
+ assert.ok(authorTotalCases>=5,'autor deve possuir múltiplos processos visíveis');
+
+ // 3. Papéis elevados (owner e reviewer) recebem no máximo GOV_STATE_CASE_LIMIT por página com caseCount e nextCursor explícitos
+ for(const role of ['owner','reviewer']){
+  const firstPage=await request('govtech',role);
+  assert.equal(firstPage.status,200);
+  assert.equal(firstPage.value.caseCount,totalCases);
+  assert.equal(firstPage.value.cases.length,GOV_STATE_CASE_LIMIT);
+  assert.ok(typeof firstPage.value.nextCursor==='string'&&/^\d+$/.test(firstPage.value.nextCursor),'nextCursor deve ser rowid numérico em string');
+
+  // Percorrer todas as páginas via cursor deve recuperar 100% dos casos sem duplicatas nem truncamento silencioso
+  const seenIds=[];
+  let cursor=null;
+  let pages=0;
+  do {
+   const url=cursor?`govtech?limit=35&beforeRowid=${encodeURIComponent(cursor)}`:'govtech?limit=35';
+   const page=await request(url,role);
+   assert.equal(page.status,200);
+   assert.equal(page.value.caseCount,totalCases);
+   assert.ok(page.value.cases.length<=35);
+   seenIds.push(...page.value.cases.map(item=>item.id));
+   cursor=page.value.nextCursor;
+   pages++;
+   assert.ok(pages<=10,'paginação por cursor não deve entrar em laço infinito');
+  } while(cursor!==null);
+  assert.equal(seenIds.length,totalCases,`papel ${role} deve recuperar todos os ${totalCases} processos visíveis`);
+  assert.equal(new Set(seenIds).size,totalCases,`papel ${role} não deve receber processos duplicados entre páginas`);
+ }
+
+ // 4. Autor só enxerga seus próprios processos e pagina sem truncamento silencioso
+ const authorSeen=[];
+ let authorCursor=null;
+ do {
+  const url=authorCursor?`govtech?limit=3&beforeRowid=${encodeURIComponent(authorCursor)}`:'govtech?limit=3';
+  const page=await request(url,'author');
+  assert.equal(page.status,200);
+  assert.equal(page.value.caseCount,authorTotalCases);
+  assert.ok(page.value.cases.length<=3);
+  for(const item of page.value.cases){
+   assert.equal(item.authorId,authorUser.id,'autor não pode visualizar processos de terceiros');
+  }
+  authorSeen.push(...page.value.cases.map(item=>item.id));
+  authorCursor=page.value.nextCursor;
+ } while(authorCursor!==null);
+ assert.equal(authorSeen.length,authorTotalCases);
+ assert.equal(new Set(authorSeen).size,authorTotalCases);
+
+ // 5. Limite explícito de gov_journal via journalLimit (API direta e HTTP)
+ const journalTotal=db().prepare('SELECT COUNT(*) AS n FROM gov_journal').get().n;
+ assert.ok(journalTotal>=2);
+ const limitedJournalDirect=govState(ownerUser,{caseLimit:5,journalLimit:1});
+ assert.equal(limitedJournalDirect.cases.length,5);
+ assert.equal(limitedJournalDirect.journal.length,1);
+ const limitedJournalHttp=await request('govtech?limit=5&journalLimit=1','owner');
+ assert.equal(limitedJournalHttp.status,200);
+ assert.equal(limitedJournalHttp.value.cases.length,5);
+ assert.equal(limitedJournalHttp.value.journal.length,1);
+
+ // 6. Validação fail-closed (HTTP 400) para parâmetros de paginação inválidos
+ for(const badQuery of ['limit=0','limit=-1','limit=101','limit=abc','beforeRowid=0','beforeRowid=-5','beforeRowid=abc','journalLimit=0','journalLimit=101']){
+  const res=await request(`govtech?${badQuery}`,'owner');
+  assert.equal(res.status,400,`esperado HTTP 400 para ?${badQuery}`);
+ }
 });
 
 test('GovTech: init executa DDL uma única vez por (connection, key) e permanece seguro sob rollback transacional',()=>{
