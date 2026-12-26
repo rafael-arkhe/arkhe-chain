@@ -1294,6 +1294,52 @@ def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManife
     return PatchworkEvidenceManifest.from_dict(parsed)
 
 
+def load_execution_receipts_from_manifest(path: Path) -> tuple[ExecutionEvidenceReceipt, ...]:
+    """Carrega e valida os `ExecutionEvidenceReceipt` de um `PatchworkEvidenceManifest` F0.1."""
+    raise NotImplementedError(
+        "load_execution_receipts_from_manifest será implementado no Commit 2"
+    )
+
+
+def derive_required_test_ids_by_item() -> Mapping[str, tuple[str, ...]]:
+    """Deriva o mapa canônico `item_id -> tuple[test_id, ...]` dos 29 itens em `RECEIPT_PROMOTABLE_PATCHWORK_ITEMS`."""
+    raise NotImplementedError("derive_required_test_ids_by_item será implementado no Commit 2")
+
+
+def build_execution_receipt_from_junit_xml(
+    junit_xml_path: Path,
+    *,
+    item_ids: tuple[str, ...],
+    git_commit: str,
+    suite_name: str,
+    command: str,
+    multi_seed: bool = True,
+    cross_domain: bool = False,
+) -> ExecutionEvidenceReceipt:
+    """Constrói fail-closed um `ExecutionEvidenceReceipt` determinístico a partir de relatório JUnit XML do pytest."""
+    raise NotImplementedError(
+        "build_execution_receipt_from_junit_xml será implementado no Commit 2"
+    )
+
+
+def build_manifest_from_junit_xml(
+    junit_xml_paths: Path | Sequence[Path],
+    *,
+    item_ids: Sequence[str] | None = None,
+    git_commit: str | None = None,
+    suite_name: str = "pytest",
+    command: str | None = None,
+    multi_seed: bool = True,
+    cross_domain: bool = False,
+    aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
+    | None = None,
+    derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
+    repo_root: Path | None = None,
+) -> PatchworkEvidenceManifest:
+    """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML."""
+    raise NotImplementedError("build_manifest_from_junit_xml será implementado no Commit 2")
+
+
 def load_aaca_bundles_file(
     path: Path,
 ) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
@@ -3499,11 +3545,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"({CANONICAL_PATCHWORK_V2_SPEC_ID})."
         )
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
         "--check",
         action="store_true",
-        required=True,
         help="Executa validação fail-closed da taxonomia 1:1 (A1–H4), C2=0, trava global, recibos SHA-256 e evidências em disco.",
+    )
+    mode_group.add_argument(
+        "--emit-manifest",
+        action="store_true",
+        help="Gera um PatchworkEvidenceManifest canônico F0.1 (NFC+JCS) a partir de relatórios JUnit XML.",
     )
     parser.add_argument(
         "--repo-root",
@@ -3529,7 +3580,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Arquivo JSON opcional mapeando item_id AACA -> {bundle, key_registry} verificáveis.",
     )
+    parser.add_argument(
+        "--junit-xml",
+        type=Path,
+        action="append",
+        default=None,
+        help="Caminho de relatório JUnit XML do pytest para --emit-manifest (pode ser repetido).",
+    )
+    parser.add_argument(
+        "--git-commit",
+        type=str,
+        default=None,
+        help="Hash de commit Git opcional para --emit-manifest (padrão: git rev-parse --short HEAD).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Arquivo de saída opcional para gravação do manifesto F0.1 gerado por --emit-manifest.",
+    )
+    parser.add_argument(
+        "--item-ids",
+        type=str,
+        default=None,
+        help="Lista opcional de item_ids separados por vírgula para --emit-manifest (ex.: E1,E3,E4).",
+    )
+    parser.add_argument(
+        "--suite-name",
+        type=str,
+        default="pytest",
+        help="Nome lógico da suíte de testes para --emit-manifest.",
+    )
+    parser.add_argument(
+        "--command",
+        type=str,
+        default=None,
+        help="Comando da suíte de testes registrado nos recibos emitidos por --emit-manifest.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.emit_manifest:
+        raise NotImplementedError("modo CLI --emit-manifest será implementado no Commit 2")
     try:
         if args.receipts_manifest is not None and args.execution_receipts is not None:
             raise PatchworkAuditError(
