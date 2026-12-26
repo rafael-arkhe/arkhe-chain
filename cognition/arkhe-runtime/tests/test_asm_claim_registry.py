@@ -390,7 +390,7 @@ def test_claim_registry_invalidation_and_fail_closed_guards() -> None:
 
 def test_claim_registry_evaluates_snapshot_generated_by_real_asm_controller() -> None:
     """Acopla o Claim Registry a snapshots construídos a partir do `cycle.asm_controller` real."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmStateStatus,
         AutonomousStateManager,
     )

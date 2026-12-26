@@ -971,3 +971,136 @@ def test_softspace2_recovery_rejects_corrupted_envelope_and_deep_nesting_above_m
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
         wg.recover_from_crash()
     assert wg._last_anchor == anchor_good
+
+
+def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr(
+    tmp_path: Path,
+) -> None:
+    """F2/M1: retração via tombstone LGPD bloqueia premissa obsoleta em `M2` (`INT-03`)
+    e preserva integralmente a imutabilidade append-only das folhas e provas do MMR.
+    """
+    from arkhe_runtime.autonomous_state_management import (
+        BeliefKind,
+        BeliefRecord,
+        BeliefStateError,
+        InMemoryBeliefStateStore,
+    )
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle, SimulatedBody
+
+    storage_dir = tmp_path / "belief_tombstone_mmr"
+    replay_secret = b"arkhe-f2-m1-belief-tombstone-32b"
+    _, memory, receipt_hashes = _seed_anchored_receipts(count=3)
+    target_hash = receipt_hashes[1]
+
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-belief-tombstone",
+        replay_secret=replay_secret,
+    )
+    wg.commit_atomic_snapshot(timestamp_unix=1_000)
+    wg.store_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id="titular-belief-001",
+        pii_payload={"consentimento": "ativo", "documento": "doc-123"},
+        timestamp_unix=1_100,
+    )
+
+    leaves_before = wg.leaf_hashes()
+    mmr_root_before = wg.current_mmr_root()
+    assert len(leaves_before) == 3
+
+    store = InMemoryBeliefStateStore(mmr_root=mmr_root_before)
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="fact-consentimento-ativo",
+            kind=BeliefKind.VERIFIED_FACT,
+            content_digest=keccak256_hex(b"consentimento-titular-belief-001"),
+            provenance_refs=(target_hash,),
+            epistemic_uncertainty_bps=120,
+            aleatoric_uncertainty_bps=80,
+        )
+    )
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="fact-estavel",
+            kind=BeliefKind.VERIFIED_FACT,
+            content_digest=keccak256_hex(b"fato-estavel-nao-retratado"),
+            provenance_refs=(receipt_hashes[0],),
+            epistemic_uncertainty_bps=50,
+            aleatoric_uncertainty_bps=25,
+        )
+    )
+
+    # Antes da retração, ambas as premissas são admissíveis em M2.
+    cycle = AgenticCognitiveCycle(
+        identity="f2-m1-tombstone-node",
+        encoder_seed=77,
+        body=SimulatedBody(),
+        belief_state_store=store,
+    )
+    telemetry = {
+        "cpu_usage": 30.0,
+        "memory_usage": 40.0,
+        "network_latency": 20.0,
+        "active_connections": 110,
+    }
+    decision_before = cycle.decide(
+        telemetry=telemetry,
+        required_verified_beliefs=("fact-consentimento-ativo", "fact-estavel"),
+    )
+    assert (
+        decision_before["belief_state_snapshot"].is_admissible_fact_premise(
+            "fact-consentimento-ativo"
+        )
+        is True
+    )
+
+    # Aplica tombstone LGPD append-only no WormGraph e vincula ao BeliefStateStore.
+    tombstone = wg.apply_lgpd_tombstone(
+        target_record_hash=target_hash,
+        subject_id="titular-belief-001",
+        reason="LGPD Art. 18 VI: revogação de consentimento",
+        timestamp_unix=2_000,
+    )
+    retracted = store.retract_belief_with_lgpd_tombstone(
+        belief_id="fact-consentimento-ativo",
+        tombstone=tombstone,
+    )
+    assert retracted.is_tombstoned is True
+    assert retracted.tombstone_ref == tombstone.tombstone_hash
+    assert retracted.is_admissible_verified_fact_premise is False
+
+    # Folhas históricas do MMR permanecem intactas e a prova de consistência append-only passa.
+    leaves_after = wg.leaf_hashes()
+    assert len(leaves_after) == 4
+    assert leaves_after[:3] == leaves_before
+    assert leaves_after[3] == tombstone.tombstone_hash
+    assert compute_mmr_root(leaves_after[:3]) == mmr_root_before
+    assert compute_mmr_root(leaves_after) == tombstone.mmr_root_after
+    assert wg.verify_append_only_consistency(
+        previous_leaf_count=3,
+        previous_mmr_root=mmr_root_before,
+    )
+
+    # Snapshot pós-retração inclui mmr_root atualizado, bloqueia premissa retratada e mantém fato ativo.
+    snap_after = store.snapshot()
+    snap_after.verify_canonical_integrity()
+    assert snap_after.mmr_root == tombstone.mmr_root_after
+    assert snap_after.is_admissible_fact_premise("fact-consentimento-ativo") is False
+    assert snap_after.is_admissible_fact_premise("fact-estavel") is True
+    assert [r.belief_id for r in snap_after.verified_facts()] == ["fact-estavel"]
+
+    with pytest.raises(BeliefStateError, match="retratada"):
+        cycle.decide(
+            telemetry=telemetry,
+            required_verified_beliefs=("fact-consentimento-ativo",),
+        )
+
+    # Premissa não retratada continua operando normalmente em M2.
+    decision_after = cycle.decide(
+        telemetry=telemetry,
+        required_verified_beliefs=("fact-estavel",),
+    )
+    assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest

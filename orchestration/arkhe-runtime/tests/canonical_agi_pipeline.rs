@@ -1162,3 +1162,183 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     assert!(!snap_2.metacognition_active);
     assert_eq!(snap_2.monitoring_authority, "observational_only");
 }
+
+#[test]
+fn test_m2_planner_consults_m1_belief_state_and_honors_unknown_and_tombstones() {
+    use arkhe_agent::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+    use arkhe_core::{WorkloadAttestationKind, WorkloadIdentity};
+    use arkhe_memory::{BeliefKind, BeliefRecord, BeliefStateStore, MemoryBeliefStateStore};
+    use arkhe_wormgraph::akg_mmr::MmrWormGraph;
+    use std::collections::BTreeSet;
+
+    let workload = WorkloadIdentity {
+        workload_id: "spiffe://arkhe.local/ns/runtime/sa/m2-planner-f2".into(),
+        binary_digest: Digest32::blake3(b"TEST:BIN", b"arkhe-runtime-m2"),
+        model_digest: None,
+        attestation_kind: WorkloadAttestationKind::Zkml,
+        attestation_quote_digest: Digest32::blake3(b"TEST:QUOTE", b"quote-m2"),
+    };
+
+    let mut wormgraph = MmrWormGraph::new();
+    let leaf_active = wormgraph
+        .append(workload.clone(), b"fact-active-evidence".to_vec(), 1_000)
+        .expect("append active leaf");
+    let leaf_retracted = wormgraph
+        .append(workload.clone(), b"fact-retracted-evidence".to_vec(), 1_100)
+        .expect("append retracted leaf");
+
+    let mut store = MemoryBeliefStateStore::new();
+    store.set_mmr_root(wormgraph.root());
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "fact-active".into(),
+            kind: BeliefKind::VerifiedFact,
+            content_digest: "a".repeat(64),
+            provenance_refs: vec![hex::encode(leaf_active)],
+            epistemic_uncertainty_bps: 100,
+            aleatoric_uncertainty_bps: 50,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert fact-active");
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "fact-retracted".into(),
+            kind: BeliefKind::VerifiedFact,
+            content_digest: "b".repeat(64),
+            provenance_refs: vec![hex::encode(leaf_retracted)],
+            epistemic_uncertainty_bps: 100,
+            aleatoric_uncertainty_bps: 50,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert fact-retracted");
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "belief-unknown".into(),
+            kind: BeliefKind::Unknown,
+            content_digest: "c".repeat(64),
+            provenance_refs: vec![],
+            epistemic_uncertainty_bps: 10_000,
+            aleatoric_uncertainty_bps: 10_000,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert belief-unknown");
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "belief-hypothesis".into(),
+            kind: BeliefKind::Hypothesis,
+            content_digest: "d".repeat(64),
+            provenance_refs: vec![],
+            epistemic_uncertainty_bps: 5_000,
+            aleatoric_uncertainty_bps: 1_500,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert belief-hypothesis");
+
+    // Retrata fact-retracted via MmrWormGraph preservando integridade append-only.
+    store
+        .retract_belief_with_wormgraph(
+            "fact-retracted",
+            &mut wormgraph,
+            workload,
+            leaf_retracted,
+            "premissa invalidada antes do planejamento M2",
+            2_000,
+        )
+        .expect("retract fact-retracted");
+    wormgraph.verify_chain().expect("mmr chain intact");
+
+    let snapshot = store.snapshot();
+    let planner = TopologicalDagPlanner;
+    let intent = WorkIntent {
+        requested_by: "spiffe://arkhe.local/ns/runtime/sa/caller".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32::blake3(b"f2-m1-target", b"plan-m2"),
+        parameters_digest: Digest32::blake3(b"f2-m1-params", b"arkhe.belief-state.v1"),
+        context: vec![ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: snapshot.snapshot_digest_32(),
+        }],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-f2-m1-m2"),
+        claimed_created_at: 2_000,
+    };
+    let task = PlanningTask {
+        task_id: "task-f2-m1".into(),
+        nodes: vec!["collect".into(), "verify".into(), "propose".into()],
+        dependencies: vec![
+            ("collect".into(), "verify".into()),
+            ("verify".into(), "propose".into()),
+        ],
+        protected_nodes: BTreeSet::from(["propose".into()]),
+    };
+
+    // 1. Premissa VERIFIED_FACT ativa e comprovada: M2 planeja e vincula digest do snapshot em evidence_refs.
+    let (plan, record) = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["fact-active".into()])
+        .expect("VERIFIED_FACT ativo deve fundamentar plano M2");
+    assert_eq!(plan.steps.len(), 3);
+    assert!(record
+        .evidence_refs
+        .contains(&snapshot.snapshot_digest_32()));
+
+    // 2. Premissa UNKNOWN: M2 rejeita fail-closed (proibido promover UNKNOWN a fato).
+    let err_unknown = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["belief-unknown".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_unknown,
+        PlanningError::BeliefPremiseNotVerifiedFact {
+            belief_id: "belief-unknown".into(),
+            kind: BeliefKind::Unknown,
+        }
+    );
+
+    // 3. Premissa HYPOTHESIS: M2 rejeita fail-closed.
+    let err_hyp = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["belief-hypothesis".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_hyp,
+        PlanningError::BeliefPremiseNotVerifiedFact {
+            belief_id: "belief-hypothesis".into(),
+            kind: BeliefKind::Hypothesis,
+        }
+    );
+
+    // 4. Premissa retratada (tombstone_ref != None): M2 rejeita fail-closed.
+    let err_tombstone = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["fact-retracted".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_tombstone,
+        PlanningError::BeliefPremiseTombstoned("fact-retracted".into())
+    );
+
+    // 5. Premissa ausente: M2 rejeita fail-closed.
+    let err_missing = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["fact-inexistente".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_missing,
+        PlanningError::BeliefPremiseNotFound("fact-inexistente".into())
+    );
+
+    // 6. Snapshot adulterado: M2 rejeita fail-closed antes de planejar.
+    let mut tampered_snapshot = snapshot.clone();
+    tampered_snapshot.snapshot_digest = "0".repeat(64);
+    let err_tampered = planner
+        .plan_task_with_belief_state(&intent, &task, &tampered_snapshot, &["fact-active".into()])
+        .unwrap_err();
+    assert!(matches!(
+        err_tampered,
+        PlanningError::InvalidBeliefSnapshot(_)
+    ));
+}

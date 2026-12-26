@@ -3389,7 +3389,7 @@ def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
 
 def test_cycle_decide_invokes_asm_without_destructive_delete():
     from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3520,7 +3520,7 @@ def test_cycle_decide_blocks_asm_retirement_without_action_gate_receipt() -> Non
         ActionType,
         LocalActionGateSimulator,
     )
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -4182,7 +4182,7 @@ def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
         filter_suite_cases_by_domain,
         load_asm_benchmark_suite,
     )
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.orchestrator import SimulatedBody
 
     # Fonte única ASM: `suite.jsonl` não deve conter casos duplicados de `asm_working_memory`.
