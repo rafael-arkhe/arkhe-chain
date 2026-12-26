@@ -28,7 +28,8 @@ use arkhe_core::{
         PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
         PhotonicH5V1EnvelopeView, PhotonicIetfProfile, PhotonicPolicyEnvelope,
         PhotonicRejectionCode, RevocationState, GNMI_TELEMETRY_CADENCE_MS,
-        PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_RING6_CHAIN_DOMAIN,
+        MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA,
+        PHOTONIC_RING6_CHAIN_DOMAIN,
         PHOTONIC_V1_H5_EVIDENCE_DOMAIN, PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
         RING6_PHOTONIC_ESCALATION_PATH, RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
     },
@@ -1158,13 +1159,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
 
-        // 3. Validação de frescor temporal do descritor (interseção fail-closed envelope ∩ policy bundle).
+        // 3. Validação de frescor temporal do descritor (interseção fail-closed envelope ∩ policy bundle ∩ teto canônico).
         let policy_max_freshness_ns = u64::try_from(policy_rules.max_freshness_secs)
             .unwrap_or(0)
             .saturating_mul(1_000_000_000);
         let effective_freshness_window_ns = envelope
             .max_freshness_window_ns
-            .min(policy_max_freshness_ns);
+            .min(policy_max_freshness_ns)
+            .min(MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS);
         if envelope.now_ns < act.freshness_ns
             || envelope.now_ns.saturating_sub(act.freshness_ns) > effective_freshness_window_ns
         {
@@ -1378,15 +1380,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
 
-        // 7. Proteção contra replay de nonce antes da emissão no sink.
+        // 7. Reserva atômica pré-commit do nonce contra replay e TOCTOU antes de .await ou sink.
         {
-            let nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
+            let mut nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
                 PhotonicFinalityError::new(
                     PhotonicRejectionCode::RejectedInvalidReceipt,
                     "lock de nonces fotônicos envenenado (fail-closed)",
                 )
             })?;
-            if nonces.contains(&act.nonce) {
+            if !nonces.insert(act.nonce.clone()) {
                 return Err(PhotonicFinalityError::new(
                     PhotonicRejectionCode::RejectedReplay,
                     format!("replay detectado para nonce fotônico '{}'", act.nonce),
@@ -1444,27 +1446,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         )?;
         handle.verify_binding(act, envelope, route_commitment)?;
 
-        {
-            let handles = self.consumed_photonic_handles.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock de handles fotônicos envenenado (fail-closed)",
-                )
-            })?;
-            if handles.contains(&handle.handle_id) {
-                return Err(PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedReplay,
-                    format!(
-                        "replay detectado para ExecutionHandle '{}'",
-                        handle.handle_id
-                    ),
-                ));
-            }
-        }
-
-        let receipt = sink.commit_execution(act, &handle)?;
-        receipt.verify_binding(act, &handle, envelope, route_commitment)?;
-
+        // Reserva atômica pré-commit do ExecutionHandle SINGLE_USE antes de sink.commit_execution.
         {
             let mut handles = self.consumed_photonic_handles.lock().map_err(|_| {
                 PhotonicFinalityError::new(
@@ -1476,24 +1458,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 return Err(PhotonicFinalityError::new(
                     PhotonicRejectionCode::RejectedReplay,
                     format!(
-                        "ExecutionHandle '{}' já consumido (SINGLE_USE)",
+                        "replay detectado para ExecutionHandle '{}' (SINGLE_USE)",
                         handle.handle_id
                     ),
                 ));
             }
-            let mut nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock de nonces fotônicos envenenado (fail-closed)",
-                )
-            })?;
-            if !nonces.insert(act.nonce.clone()) {
-                return Err(PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedReplay,
-                    format!("nonce '{}' já consumido (SINGLE_USE)", act.nonce),
-                ));
-            }
         }
+
+        let receipt = sink.commit_execution(act, &handle)?;
+        receipt.verify_binding(act, &handle, envelope, route_commitment)?;
 
         self.safety_plane_client
             .record_post_execution(&act_digest_hex, &receipt.digest().to_hex(), "ALLOW")

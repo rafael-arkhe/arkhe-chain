@@ -378,8 +378,8 @@ use arkhe_core::photonic::{
     PhotonicFinalityError, PhotonicFinalityReceipt, PhotonicFinalitySink, PhotonicIetfProfile,
     PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicProfile, PhotonicReceiptH5BundleV1,
     PhotonicRejectionCode, RevocationState, Ring6ChainLink, EXECUTION_HANDLE_SINGLE_USE,
-    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS, PHOTONIC_POLICY_SCHEMA,
-    PHOTONIC_RECEIPT_H5_BUNDLE_SCHEMA,
+    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS, MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
+    PHOTONIC_POLICY_SCHEMA, PHOTONIC_RECEIPT_H5_BUNDLE_SCHEMA,
 };
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
@@ -1029,35 +1029,428 @@ async fn test_handle_replay_rejected() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
 
     let act = fixture_act();
-    let telemetry = fixture_telemetry();
 
     let outcome = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect(
-            "primeira execução autorizada deve emitir ExecutionHandle SINGLE_USE e FinalityReceipt",
+            "primeira execução autorizada via authorize_photonic_act_with_evidence deve emitir ExecutionHandle SINGLE_USE e FinalityReceipt",
         );
+    assert_eq!(outcome.handle.semantics, HandleSemantics::SingleUse);
+    assert_eq!(sink.issued_count(), 1);
+    assert_eq!(sink.consumed_count(), 1);
 
-    // 1. Tentativa de replay direto do mesmo ExecutionHandle SINGLE_USE.
-    let replay_handle_err = gate
-        .commit_photonic_handle(&act, &outcome.handle, &envelope)
+    // 1. Tentativa de replay do mesmo ato/nonce pelo único ponto de efetivação com evidência.
+    let replay_act_err = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
-        .expect_err("reuso do mesmo ExecutionHandle SINGLE_USE deve falhar com REJECTED_REPLAY");
+        .expect_err("reuso do mesmo nonce/ato deve falhar com REJECTED_REPLAY");
+    assert_eq!(replay_act_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.issued_count(), 1);
+    assert_eq!(sink.consumed_count(), 1);
+
+    // 2. Tentativa de replay de ExecutionHandle SINGLE_USE mesmo com nonce distinto
+    //    (sink reemitindo handle_id já consumido) deve ser bloqueada antes de commit_execution.
+    struct FixedHandleReplaySink {
+        fixed_handle_id: String,
+        now_ns: u64,
+        commit_attempts: AtomicU64,
+    }
+
+    impl PhotonicFinalitySink for FixedHandleReplaySink {
+        fn issue_execution_handle(
+            &self,
+            act: &OpticalCandidateAct,
+            wavelength_id: &str,
+            switch_port: &str,
+            safety_plane_epoch: u64,
+            route_commitment: Digest32,
+        ) -> Result<ExecutionHandle, PhotonicFinalityError> {
+            Ok(ExecutionHandle {
+                handle_id: self.fixed_handle_id.clone(),
+                act_id: act.act_id.clone(),
+                semantics: HandleSemantics::SingleUse,
+                wavelength_id: wavelength_id.to_string(),
+                switch_port: switch_port.to_string(),
+                route: act.route.clone(),
+                tenant: act.tenant.clone(),
+                policy_epoch: act.policy_epoch,
+                safety_plane_epoch,
+                route_commitment,
+                nonce: act.nonce.clone(),
+            })
+        }
+
+        fn commit_execution(
+            &self,
+            act: &OpticalCandidateAct,
+            handle: &ExecutionHandle,
+        ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+            self.commit_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(FinalityReceipt {
+                act_id: act.act_id.clone(),
+                handle_id: handle.handle_id.clone(),
+                policy_epoch: handle.policy_epoch,
+                safety_plane_epoch: handle.safety_plane_epoch,
+                route_commitment: handle.route_commitment,
+                wavelength_id: handle.wavelength_id.clone(),
+                switch_port: handle.switch_port.clone(),
+                route: handle.route.clone(),
+                tenant: handle.tenant.clone(),
+                issued_at_ns: self.now_ns,
+            })
+        }
+    }
+
+    let colliding_sink = Arc::new(FixedHandleReplaySink {
+        fixed_handle_id: "hdl-single-use-fixed-000001".into(),
+        now_ns: envelope.now_ns,
+        commit_attempts: AtomicU64::new(0),
+    });
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let mut colliding_gate = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::new(NominalPhotonicSafetyPlaneClient::nominal()))
+        .with_photonic_finality_sink(Arc::clone(&colliding_sink) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    colliding_gate
+        .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle de política fotônica válido deve ser acoplado");
+
+    let mut first_act = fixture_act();
+    first_act.nonce = "nonce-handle-replay-1".into();
+    colliding_gate
+        .authorize_photonic_act_with_evidence(&first_act, &envelope)
+        .await
+        .expect("primeira efetivação do handle SINGLE_USE deve suceder");
+    assert_eq!(colliding_sink.commit_attempts.load(Ordering::SeqCst), 1);
+
+    let mut second_act = fixture_act();
+    second_act.nonce = "nonce-handle-replay-2".into();
+    let replay_handle_err = colliding_gate
+        .authorize_photonic_act_with_evidence(&second_act, &envelope)
+        .await
+        .expect_err("reuso de ExecutionHandle SINGLE_USE deve falhar com REJECTED_REPLAY");
     assert_eq!(
         replay_handle_err.code,
         PhotonicRejectionCode::RejectedReplay
     );
+    assert_eq!(
+        colliding_sink.commit_attempts.load(Ordering::SeqCst),
+        1,
+        "handle repetido deve ser rejeitado antes de sink.commit_execution"
+    );
+}
 
-    // 2. Tentativa de replay do mesmo ato/nonce pelo ActionGate.
-    let replay_act_err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
-        .await
-        .expect_err("reuso do mesmo nonce/ato deve falhar com REJECTED_REPLAY");
-    assert_eq!(replay_act_err.code, PhotonicRejectionCode::RejectedReplay);
-    assert_eq!(sink.consumed_count(), 1);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_single_use_handle_and_nonce_allow_exactly_one_commit() {
+    use tokio::sync::Barrier;
+
+    struct YieldingSafetyPlaneClient {
+        inner: NominalPhotonicSafetyPlaneClient,
+        pre_dispatch_calls: AtomicU64,
+    }
+
+    impl YieldingSafetyPlaneClient {
+        fn new() -> Self {
+            Self {
+                inner: NominalPhotonicSafetyPlaneClient::nominal(),
+                pre_dispatch_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CapabilityChecker for YieldingSafetyPlaneClient {
+        async fn check_capability(
+            &self,
+            principal: &str,
+            action: &str,
+            scope: &str,
+            now: u64,
+        ) -> GateDecision {
+            self.inner
+                .check_capability(principal, action, scope, now)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl SafetyPlaneClient for YieldingSafetyPlaneClient {
+        async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+            tokio::task::yield_now().await;
+            self.inner.fetch_status().await
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &PreDispatchActuatorCommand,
+        ) -> Result<PreDispatchClampResult, SafetyClientError> {
+            self.inner.check_pre_dispatch_clamp(cmd).await
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            receipt: &SignedSafetyReceipt,
+        ) -> Result<(), SafetyClientError> {
+            self.inner.verify_signed_receipt(receipt)
+        }
+
+        async fn pre_dispatch(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.inner
+                .pre_dispatch(intent_digest, action, principal)
+                .await
+        }
+
+        async fn record_post_execution(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            tokio::task::yield_now().await;
+            self.inner
+                .record_post_execution(intent_digest, authorization_ref, outcome)
+                .await
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .pre_dispatch_blocking(intent_digest, action, principal)
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .record_post_execution_blocking(intent_digest, authorization_ref, outcome)
+        }
+    }
+
+    struct CollidingHandleSink {
+        fixed_handle_id: String,
+        now_ns: u64,
+        commit_attempts: AtomicU64,
+    }
+
+    impl PhotonicFinalitySink for CollidingHandleSink {
+        fn issue_execution_handle(
+            &self,
+            act: &OpticalCandidateAct,
+            wavelength_id: &str,
+            switch_port: &str,
+            safety_plane_epoch: u64,
+            route_commitment: Digest32,
+        ) -> Result<ExecutionHandle, PhotonicFinalityError> {
+            Ok(ExecutionHandle {
+                handle_id: self.fixed_handle_id.clone(),
+                act_id: act.act_id.clone(),
+                semantics: HandleSemantics::SingleUse,
+                wavelength_id: wavelength_id.to_string(),
+                switch_port: switch_port.to_string(),
+                route: act.route.clone(),
+                tenant: act.tenant.clone(),
+                policy_epoch: act.policy_epoch,
+                safety_plane_epoch,
+                route_commitment,
+                nonce: act.nonce.clone(),
+            })
+        }
+
+        fn commit_execution(
+            &self,
+            act: &OpticalCandidateAct,
+            handle: &ExecutionHandle,
+        ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+            self.commit_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(FinalityReceipt {
+                act_id: act.act_id.clone(),
+                handle_id: handle.handle_id.clone(),
+                policy_epoch: handle.policy_epoch,
+                safety_plane_epoch: handle.safety_plane_epoch,
+                route_commitment: handle.route_commitment,
+                wavelength_id: handle.wavelength_id.clone(),
+                switch_port: handle.switch_port.clone(),
+                route: handle.route.clone(),
+                tenant: handle.tenant.clone(),
+                issued_at_ns: self.now_ns,
+            })
+        }
+    }
+
+    const CONCURRENCY: usize = 8;
+    let envelope = fixture_envelope();
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+
+    // Cenário A: N chamadas concorrentes com o mesmo nonce em authorize_photonic_act_with_evidence
+    // devem permitir exatamente 1 efetivação e 1 pre_dispatch (sem TOCTOU antes de .await).
+    let safety_a = Arc::new(YieldingSafetyPlaneClient::new());
+    let sink_a = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let mut gate_a = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety_a) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink_a) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    gate_a
+        .with_photonic_policy_bundle(&bundle, trust.clone(), 1, FIXTURE_NOW_SECS)
+        .expect("bundle válido deve acoplar em gate_a");
+    let gate_a = Arc::new(gate_a);
+
+    let act_a = fixture_act();
+    let barrier_a = Arc::new(Barrier::new(CONCURRENCY));
+    let mut handles_a = Vec::with_capacity(CONCURRENCY);
+    for _ in 0..CONCURRENCY {
+        let g = Arc::clone(&gate_a);
+        let a = act_a.clone();
+        let e = envelope.clone();
+        let b = Arc::clone(&barrier_a);
+        handles_a.push(tokio::spawn(async move {
+            b.wait().await;
+            g.authorize_photonic_act_with_evidence(&a, &e).await
+        }));
+    }
+    let mut results_a = Vec::with_capacity(CONCURRENCY);
+    for h in handles_a {
+        results_a.push(
+            h.await
+                .expect("task concorrente A não deve entrar em pânico"),
+        );
+    }
+
+    let ok_a = results_a.iter().filter(|r| r.is_ok()).count();
+    let replay_a = results_a
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Err(err) if err.code == PhotonicRejectionCode::RejectedReplay
+            )
+        })
+        .count();
+    assert_eq!(
+        ok_a, 1,
+        "exatamente 1 chamada concorrente com mesmo nonce deve suceder"
+    );
+    assert_eq!(
+        replay_a,
+        CONCURRENCY - 1,
+        "todas as demais chamadas concorrentes devem falhar com REJECTED_REPLAY"
+    );
+    assert_eq!(
+        safety_a.pre_dispatch_calls.load(Ordering::SeqCst),
+        1,
+        "reserva atômica pré-commit deve impedir múltiplas chamadas concorrentes a SafetyPlane::pre_dispatch"
+    );
+    assert_eq!(sink_a.issued_count(), 1);
+    assert_eq!(sink_a.consumed_count(), 1);
+
+    // Cenário B: N chamadas concorrentes com nonces distintos, porém sink retornando o mesmo
+    // handle_id SINGLE_USE, devem permitir exatamente 1 commit_execution.
+    let safety_b = Arc::new(YieldingSafetyPlaneClient::new());
+    let sink_b = Arc::new(CollidingHandleSink {
+        fixed_handle_id: "hdl-single-use-concurrent-0001".into(),
+        now_ns: envelope.now_ns,
+        commit_attempts: AtomicU64::new(0),
+    });
+    let mut gate_b = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety_b) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink_b) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    gate_b
+        .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle válido deve acoplar em gate_b");
+    let gate_b = Arc::new(gate_b);
+
+    let barrier_b = Arc::new(Barrier::new(CONCURRENCY));
+    let mut handles_b = Vec::with_capacity(CONCURRENCY);
+    for idx in 0..CONCURRENCY {
+        let g = Arc::clone(&gate_b);
+        let mut a = fixture_act();
+        a.nonce = format!("nonce-concurrent-handle-{idx:02}");
+        let e = envelope.clone();
+        let b = Arc::clone(&barrier_b);
+        handles_b.push(tokio::spawn(async move {
+            b.wait().await;
+            g.authorize_photonic_act_with_evidence(&a, &e).await
+        }));
+    }
+    let mut results_b = Vec::with_capacity(CONCURRENCY);
+    for h in handles_b {
+        results_b.push(
+            h.await
+                .expect("task concorrente B não deve entrar em pânico"),
+        );
+    }
+
+    let ok_b = results_b.iter().filter(|r| r.is_ok()).count();
+    let replay_b = results_b
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Err(err) if err.code == PhotonicRejectionCode::RejectedReplay
+            )
+        })
+        .count();
+    assert_eq!(
+        ok_b, 1,
+        "exatamente 1 chamada concorrente com mesmo handle_id SINGLE_USE deve suceder"
+    );
+    assert_eq!(
+        replay_b,
+        CONCURRENCY - 1,
+        "todas as demais chamadas concorrentes com handle_id repetido devem falhar com REJECTED_REPLAY"
+    );
+    assert_eq!(
+        sink_b.commit_attempts.load(Ordering::SeqCst),
+        1,
+        "reserva atômica pré-commit deve impedir múltiplas invocações a sink.commit_execution"
+    );
 }
 
 #[tokio::test]
@@ -2814,7 +3207,8 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         "esperado código UNTRUSTED_SIGNER_PUBKEY: {v_wrong_pin}"
     );
 
-    // Passo 7a-quinquies: Expiração descriptor.freshness_ns > gnmi_evidence.observed_at_now_ns deve falhar fechado
+    // Passo 7a-quinquies: Expiração descriptor.freshness_ns > gnmi_evidence.observed_at_now_ns
+    // e idade acima de MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS devem falhar fechado com FRESHNESS_EXPIRED
     let mut tampered_freshness = bundle.clone();
     tampered_freshness.descriptor.freshness_ns =
         tampered_freshness.gnmi_evidence.observed_at_now_ns + 1;
@@ -2824,7 +3218,19 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         v_fresh["rejection_codes"]
             .as_array()
             .is_some_and(|codes| codes.iter().any(|c| c == "FRESHNESS_EXPIRED")),
-        "esperado código FRESHNESS_EXPIRED: {v_fresh}"
+        "esperado código FRESHNESS_EXPIRED para timestamp futuro: {v_fresh}"
+    );
+
+    let mut aged_freshness = bundle.clone();
+    aged_freshness.descriptor.freshness_ns =
+        aged_freshness.gnmi_evidence.observed_at_now_ns - MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS - 1;
+    let (ok_aged, v_aged) = run_verifier(&serde_json::to_string(&aged_freshness).unwrap());
+    assert!(!ok_aged && v_aged["status"] == "FAIL_CLOSED");
+    assert!(
+        v_aged["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "FRESHNESS_EXPIRED")),
+        "esperado código FRESHNESS_EXPIRED para descriptor.freshness_ns antigo: {v_aged}"
     );
 
     // Passo 7b: Adulterações obrigatórias devem falhar fechado (exit != 0 + FAIL_CLOSED)
