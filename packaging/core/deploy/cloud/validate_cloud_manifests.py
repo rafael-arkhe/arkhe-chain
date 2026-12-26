@@ -2,7 +2,6 @@
 """Validate managed cloud Kubernetes manifests and PostgreSQL RLS/append-only migration."""
 
 import hashlib
-import json
 import re
 import sys
 import tomllib
@@ -10,6 +9,12 @@ from pathlib import Path
 
 CLOUD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CLOUD_DIR.parents[3]
+_MULTICLOUD_SCRIPTS_DIR = str(REPO_ROOT / "ops" / "multicloud" / "scripts")
+if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
+
 CLOUD_MIGRATIONS_REL = "packaging/core/deploy/cloud/migrations"
 RUST_BUILDER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io/library/)?rust:([^\s@]+)",
@@ -1077,8 +1082,8 @@ def main() -> int:
         errors.append("missing config/migrations.lock.json")
     else:
         try:
-            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
-        except Exception as exc:
+            lock_data = strict_json_load_object(lock_path)
+        except (OSError, StrictParseError) as exc:
             errors.append(f"invalid config/migrations.lock.json: {exc}")
             lock_data = {}
         cloud_suite = lock_data.get("suites", {}).get("cloud-billing", {})

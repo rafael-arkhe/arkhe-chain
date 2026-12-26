@@ -152,7 +152,7 @@ def _make_fixture(
     verifier_priv, verifier_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({auth_pub, verifier_pub}))
     manifest = _make_manifest()
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-int-g1",
         policy_authority_id="policy-authority-root",
         allowed_scopes=("sandbox-eval",),
@@ -787,7 +787,7 @@ def _setup_controller_and_execution(
     policy_priv, policy_pub = generate_evaluator_keypair()
     verifier_priv, verifier_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=[policy_pub, verifier_pub])
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-int-g1",
         policy_authority_id="policy-authority",
         allowed_scopes=("inner_probing_gate",),

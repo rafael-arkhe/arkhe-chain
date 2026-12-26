@@ -16,83 +16,24 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/arkhe-broker/ethercat-bridge.sock";
 /// Tamanho máximo de quadro JSON trocado por requisição/resposta IPC (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 262_144;
 
-/// Payload assinado de atuação enviado em `IpcRequest::StepAction`.
-///
-/// Toda atuação via IPC deve carregar um token Ed25519 emitido pelo
-/// `AuthorizedActionExecutor` e passar obrigatoriamente pela ordem
-/// `safety -> token -> execution` na `SafetyMcuEtherCatBridge`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedStepActionRequest {
-    pub sequence: u64,
-    pub intent_digest: [u8; 32],
-    pub policy_digest: [u8; 32],
-    pub nonce: u64,
-    pub issued_at_ms: u64,
-    pub expires_at_ms: u64,
-    /// Assinatura Ed25519 de 64 bytes codificada em hexadecimal (128 caracteres).
-    pub signature_hex: String,
-    /// Comandos articulares solicitados (exatamente `DOF_COUNT = 33` entradas).
-    pub commands: Vec<JointCommand>,
-}
-
-impl SignedStepActionRequest {
-    /// Constrói um payload assinado a partir de um [`ProceedToken`] e do vetor de 33 comandos.
-    pub fn from_proceed_token(
-        sequence: u64,
-        token: &ProceedToken,
-        commands: [JointCommand; DOF_COUNT],
-    ) -> Self {
-        Self {
-            sequence,
-            intent_digest: token.intent_digest,
-            policy_digest: token.policy_digest,
-            nonce: token.nonce,
-            issued_at_ms: token.issued_at_ms,
-            expires_at_ms: token.expires_at_ms,
-            signature_hex: hex::encode(token.signature),
-            commands: commands.to_vec(),
-        }
+/// Desserializa um quadro JSON do protocolo IPC EtherCAT em modo fail-closed:
+/// impõe o limite [`MAX_IPC_FRAME_BYTES`] e delega para [`arkhe_safety_protocol::decode_json_line`]
+/// para rejeitar chaves JSON duplicadas em qualquer nível de aninhamento e campos desconhecidos.
+pub fn decode_ethercat_ipc_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_IPC_FRAME_BYTES {
+        return Err(format!(
+            "quadro IPC excede limite máximo de {MAX_IPC_FRAME_BYTES} bytes (recebido {})",
+            trimmed.len()
+        ));
     }
-
-    /// Converte e valida estruturalmente o payload em `(CanFdIntentFrame, [JointCommand; DOF_COUNT])`.
-    /// Falha em modo fail-closed se o tamanho de comandos ou da assinatura for inválido.
-    pub fn into_mcu_frame_and_commands(
-        &self,
-    ) -> Result<(CanFdIntentFrame, [JointCommand; DOF_COUNT]), &'static str> {
-        if self.commands.len() != DOF_COUNT {
-            return Err("StepAction deve conter exatamente 33 comandos articulares");
-        }
-        let sig_bytes = hex::decode(self.signature_hex.trim())
-            .map_err(|_| "assinatura Ed25519 hexadecimal inválida")?;
-        if sig_bytes.len() != 64 {
-            return Err("assinatura Ed25519 deve ter exatamente 64 bytes");
-        }
-        let mut signature = [0u8; 64];
-        signature.copy_from_slice(&sig_bytes);
-
-        let token = ProceedToken {
-            intent_digest: self.intent_digest,
-            policy_digest: self.policy_digest,
-            nonce: self.nonce,
-            issued_at_ms: self.issued_at_ms,
-            expires_at_ms: self.expires_at_ms,
-            signature,
-        };
-        let frame = CanFdIntentFrame {
-            kind: CanFdCommandKind::Actuate33Dof,
-            sequence: self.sequence,
-            intent_digest: self.intent_digest,
-            proceed_token: Some(token),
-        };
-        let mut arr = [JointCommand::default(); DOF_COUNT];
-        arr.copy_from_slice(&self.commands);
-        Ok((frame, arr))
-    }
+    arkhe_safety_protocol::decode_json_line(trimmed).map_err(|err| err.to_string())
 }
 
 /// Payload de autorização enviado pelo chamador para verificação contra a chave pública
 /// configurada no daemon (sem auto-assinatura em produção).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizationRequest {
     pub effect_id: Vec<u8>,
     pub binding: ChannelPolicyBinding,
@@ -105,6 +46,7 @@ pub struct AuthorizationRequest {
 /// Requisição de atuação autorizada (`safety -> token -> execution`) contendo os 33 comandos
 /// articulares e o token Ed25519 `ProceedToken` emitido pelo `AuthorizedActionExecutor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizedStepRequest {
     pub sequence: u64,
     pub intent_digest: [u8; 32],
@@ -180,6 +122,7 @@ impl AuthorizedStepRequest {
 
 /// Resumo serializável de uma preempção executada pela `arkhe-barrier`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreemptionSummary {
     pub status: String,
     pub requires_reconciliation: bool,
@@ -189,7 +132,7 @@ pub struct PreemptionSummary {
 }
 
 /// Requisições aceitas pelo servidor IPC do `arkhe-ethercat-daemon`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
     /// Verifica `BarrierQualification` e `ChannelPolicyBinding` contra a chave verificadora
@@ -226,8 +169,76 @@ pub enum IpcRequest {
     },
 }
 
+/// Representação wire estrita de [`IpcRequest`] com `deny_unknown_fields`.
+///
+/// Usa variantes struct vazias (`Heartbeat {}`, `GetSnapshot {}`, `AcknowledgeReconciliation {}`)
+/// para contornar a limitação do `serde` em variantes unitárias de enums com tag interna
+/// (`#[serde(tag = "op")]`), preservando a API pública de [`IpcRequest`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum IpcRequestWire {
+    Authorize {
+        payload: Box<AuthorizationRequest>,
+    },
+    StepAction {
+        request: Box<AuthorizedStepRequest>,
+    },
+    Heartbeat {},
+    GetSnapshot {},
+    TriggerPreemption {
+        cause: String,
+        #[serde(default)]
+        mode: Option<SafeStopMode>,
+    },
+    AcknowledgeReconciliation {},
+    #[cfg(feature = "sim-test-only")]
+    InjectCableBreak {
+        #[serde(default)]
+        domain: Option<RingDomain>,
+        segment: usize,
+    },
+    #[cfg(feature = "sim-test-only")]
+    RepairCable {
+        #[serde(default)]
+        domain: Option<RingDomain>,
+        segment: usize,
+    },
+}
+
+impl From<IpcRequestWire> for IpcRequest {
+    fn from(wire: IpcRequestWire) -> Self {
+        match wire {
+            IpcRequestWire::Authorize { payload } => Self::Authorize { payload },
+            IpcRequestWire::StepAction { request } => Self::StepAction { request },
+            IpcRequestWire::Heartbeat {} => Self::Heartbeat,
+            IpcRequestWire::GetSnapshot {} => Self::GetSnapshot,
+            IpcRequestWire::TriggerPreemption { cause, mode } => {
+                Self::TriggerPreemption { cause, mode }
+            }
+            IpcRequestWire::AcknowledgeReconciliation {} => Self::AcknowledgeReconciliation,
+            #[cfg(feature = "sim-test-only")]
+            IpcRequestWire::InjectCableBreak { domain, segment } => {
+                Self::InjectCableBreak { domain, segment }
+            }
+            #[cfg(feature = "sim-test-only")]
+            IpcRequestWire::RepairCable { domain, segment } => {
+                Self::RepairCable { domain, segment }
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IpcRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        IpcRequestWire::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Respostas retornadas pelo servidor IPC do `arkhe-ethercat-daemon`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
     Authorized {
@@ -245,6 +256,50 @@ pub enum IpcResponse {
         code: String,
         message: String,
     },
+}
+
+/// Representação wire estrita de [`IpcResponse`] com `deny_unknown_fields` inclusive nas
+/// variantes unitárias (`Reconciled {}`, `Ok {}`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum IpcResponseWire {
+    Authorized {
+        telemetry: Box<BusTelemetrySnapshot>,
+    },
+    Telemetry {
+        telemetry: Box<BusTelemetrySnapshot>,
+    },
+    Preempted {
+        summary: PreemptionSummary,
+    },
+    Reconciled {},
+    Ok {},
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl From<IpcResponseWire> for IpcResponse {
+    fn from(wire: IpcResponseWire) -> Self {
+        match wire {
+            IpcResponseWire::Authorized { telemetry } => Self::Authorized { telemetry },
+            IpcResponseWire::Telemetry { telemetry } => Self::Telemetry { telemetry },
+            IpcResponseWire::Preempted { summary } => Self::Preempted { summary },
+            IpcResponseWire::Reconciled {} => Self::Reconciled,
+            IpcResponseWire::Ok {} => Self::Ok,
+            IpcResponseWire::Error { code, message } => Self::Error { code, message },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IpcResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        IpcResponseWire::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// Constrói um `AuthorizationRequest` assinado para testes determinísticos de simulação.

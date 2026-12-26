@@ -1,6 +1,7 @@
 use arkhe_core::{work::WorkIntent, Digest32};
 pub mod activation;
 pub mod authenticated;
+pub mod authority_snapshot;
 pub mod compliance_card;
 pub mod license_policy;
 pub mod mandate;

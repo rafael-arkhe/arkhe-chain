@@ -7724,22 +7724,9 @@ def _commit_asm_proposal_via_cycle(
     goal: str = "asm:working_memory",
 ) -> tuple[Any, str]:
     """Medeia `AsmTransitionProposal` no `ActionGate` real e efetiva em `cycle.asm_controller`."""
-    from arkhe_runtime.autonomous_state_manager import AsmDecisionKind
-    from arkhe_runtime.operational_governance import AsmCandidateAct, AsmTransitionKind
+    from arkhe_runtime.action_gate_client import asm_proposal_to_candidate_act
 
-    decision_to_kind: dict[AsmDecisionKind, AsmTransitionKind] = {
-        AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
-        AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
-        AsmDecisionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
-        AsmDecisionKind.RETRO_REWEIGHT: AsmTransitionKind.ASM_RETRO_REWEIGHT,
-    }
-    candidate_act = AsmCandidateAct(
-        transition_kind=decision_to_kind[proposal.decision],
-        target_keys=(proposal.slot_id,),
-        rationale_digest=proposal.canonical_digest,
-        action_scope="scope:asm:working-memory:v1",
-        causal_parents=proposal.provenance_refs,
-    )
+    candidate_act = asm_proposal_to_candidate_act(proposal)
     step_index = int(getattr(cycle, "_asm_gate_step_seq", 0))
     cycle._asm_gate_step_seq = step_index + 1
     gate_outcome = cycle.propose_asm_state_transition(

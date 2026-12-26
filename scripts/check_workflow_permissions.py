@@ -401,6 +401,7 @@ CI_REQUIRED_EVIDENCE_JOBS: tuple[str, ...] = (
     "pnpm-lockfile-guard",
     "arkhe-rf-tests",
     "openapi-contracts",
+    "go-evidence-api",
 )
 # Jobs de atestação OIDC com permissões de escrita excluídos de pull_request.
 CI_EXCLUDED_NON_PR_JOBS: tuple[str, ...] = (

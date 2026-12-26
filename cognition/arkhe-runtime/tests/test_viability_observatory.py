@@ -1816,7 +1816,7 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
     assert promo_decision.global_agi_validated is False
 
     # 4. Governança Operacional F5 acoplada ao fitter F4 (`evaluate_isoflop_f4_gate`)
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-f4-isoflop",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("bounded_operational_execution",),
@@ -1977,7 +1977,7 @@ def test_operational_governance_rejects_unfitted_isoflop_forecast() -> None:
     manifest = _make_manifest(experiment_id="exp-f5-isoflop-fitter-gate")
     now = 1_700_002_000
 
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-f5-isoflop-v1",
         policy_authority_id="f5-governance-authority",
         allowed_scopes=("bounded_operational_execution",),

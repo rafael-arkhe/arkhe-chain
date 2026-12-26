@@ -29,7 +29,6 @@ mesmo tempo prova que aqueles atomos existiam e nao foram trocados.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import sys
 
@@ -55,8 +54,8 @@ def _load_validated_atoms(path: str) -> list[dict]:
     with open(path, encoding="utf-8") as fh:
         for line_no, raw in enumerate(fh, start=1):
             try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError as exc:
+                parsed = C.loads_strict_json(raw)
+            except C.SchemaValidationError as exc:
                 raise C.SchemaValidationError(
                     f"JSON inválido em {os.path.basename(path)}:{line_no}: {exc}"
                 ) from exc
@@ -144,9 +143,7 @@ def run(out_dir, *, signing_secret_key=None, signing_public_key=None):
 
     with open(os.path.join(adir, "wormgraph.jsonl"), "w", encoding="utf-8") as fh:
         for nd in nodes:
-            fh.write(
-                json.dumps(nd, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
-            )
+            fh.write(C.dumps_strict_json(nd, sort_keys=True, separators=(",", ":")) + "\n")
 
     ovb = {
         "bundle_version": BUNDLE_VERSION,
@@ -173,7 +170,7 @@ def run(out_dir, *, signing_secret_key=None, signing_public_key=None):
         )
     ]
     with open(os.path.join(adir, "ovb.json"), "w", encoding="utf-8") as fh:
-        json.dump(ovb, fh, ensure_ascii=False, separators=(",", ":"))
+        fh.write(C.dumps_strict_json(ovb, separators=(",", ":")))
 
     report = verify(ovb, allow_unsigned_dryrun=False, trusted_keys=[signing_public_key])
     identity = {
@@ -203,7 +200,7 @@ def run(out_dir, *, signing_secret_key=None, signing_public_key=None):
         ),
     }
     with open(os.path.join(adir, "identity.json"), "w", encoding="utf-8") as fh:
-        json.dump(identity, fh, ensure_ascii=False, indent=2)
+        fh.write(C.dumps_strict_json(identity, indent=2))
 
     # MANIFEST sobre tudo que o pipeline produziu
     lines = []

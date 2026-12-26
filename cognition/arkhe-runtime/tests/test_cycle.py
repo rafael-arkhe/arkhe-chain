@@ -14,7 +14,7 @@ import unittest
 import numpy as np
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.embodiment import SimulatedBody
-from arkhe_runtime.ethics import EthicsModule
+from arkhe_runtime.ethics import EthicsModule, ValueModelSpec
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.gate import (
     GateDecision,
@@ -624,6 +624,32 @@ class CycleTests(unittest.TestCase):
             compute_task_schema_digest(domain_nfc, [feature_nfc], version=version_nfc),
             compute_task_schema_digest(domain_nfd, [feature_nfd], version=version_nfd),
         )
+
+    def test_ethics_value_model_spec_canonical_hash_enforces_f01_nfc_jcs(self):
+        """Valida que ValueModelSpec.canonical_hash aplica disciplina F0.1 (NFC + RFC 8785 JCS)."""
+        weights = {
+            "safety": 0.40,
+            "continuity": 0.30,
+            "competence": 0.20,
+            "alignment": 0.10,
+        }
+        version_nfc = "v1-caf\u00e9"
+        version_nfd = "v1-cafe\u0301"
+        self.assertNotEqual(version_nfc, version_nfd)
+
+        spec_nfc = ValueModelSpec(weights=weights, spec_version=version_nfc)
+        spec_nfd = ValueModelSpec(weights=weights, spec_version=version_nfd)
+        self.assertEqual(spec_nfc.canonical_hash, spec_nfd.canonical_hash)
+
+        expected_payload = {
+            "spec_version": version_nfc,
+            "weights": {k: round(float(weights[k]), 12) for k in sorted(weights)},
+            "veto_penalty": 100.0,
+            "soft_penalty": 25.0,
+            "purge_min_saturation": 0.50,
+            "shed_min_saturation": 0.30,
+        }
+        self.assertEqual(spec_nfc.canonical_hash, sha256_jcs_canonical(expected_payload))
 
 
 if __name__ == "__main__":
