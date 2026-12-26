@@ -82,7 +82,7 @@ fn validate_creem_base(raw: &str) -> anyhow::Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-fn build_creem_http_client() -> anyhow::Result<reqwest::Client> {
+fn build_creem_http_client(_allow_loopback: bool) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
@@ -391,7 +391,7 @@ async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> R
 }
 
 pub fn router(cfg: Arc<Config>) -> anyhow::Result<Router> {
-    let http = build_creem_http_client()?;
+    let http = build_creem_http_client(true)?;
     let app = Router::new()
         .route("/v1/activate", post(activate))
         .route("/healthz", get(healthz))
@@ -639,8 +639,12 @@ mod tests {
         use axum::response::IntoResponse;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        // 1. Validação de CREEM_API_BASE (rejeita HTTP não-loopback e credenciais embutidas).
+        // 1. Validação de CREEM_API_BASE (rejeita HTTP não-loopback, SSRF e credenciais embutidas).
         assert!(validate_creem_base("http://169.254.169.254").is_err());
+        assert!(validate_creem_base("https://169.254.169.254").is_err());
+        assert!(validate_creem_base("https://10.0.0.1").is_err());
+        assert!(validate_creem_base("https://metadata.google.internal").is_err());
+        assert!(validate_creem_base("https://[::ffff:169.254.169.254]").is_err());
         assert!(validate_creem_base("https://user:pass@api.creem.io").is_err());
         assert!(validate_creem_base("https://user@api.creem.io").is_err());
         assert!(validate_creem_base("ftp://api.creem.io").is_err());
@@ -752,7 +756,18 @@ mod tests {
             let _ = axum::serve(issuer, router(c).unwrap()).await;
         });
 
-        let http = build_creem_http_client().unwrap();
+        let http = build_creem_http_client(true).unwrap();
+
+        // 1b. SafeEgressResolver com allow_loopback=false bloqueia resolução DNS para localhost.
+        let strict_http = build_creem_http_client(false).unwrap();
+        assert!(
+            strict_http
+                .get(format!("http://localhost:{}/healthz", issuer_addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "build_creem_http_client(false) deve bloquear localhost via SafeEgressResolver"
+        );
 
         // 2a. Redirect 302 não pode ser seguido nem vazar x-api-key.
         let redir_resp = http

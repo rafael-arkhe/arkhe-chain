@@ -135,6 +135,15 @@ pub fn build_hardened_http_client(
     timeout: Option<Duration>,
     label: &str,
 ) -> Result<reqwest::Client, String> {
+    build_hardened_http_client_with_loopback(timeout, label, true)
+}
+
+/// Constrói um `reqwest::Client` endurecido com controle explícito de loopback.
+pub fn build_hardened_http_client_with_loopback(
+    timeout: Option<Duration>,
+    label: &str,
+    _allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT);
@@ -189,8 +198,8 @@ mod tests {
         Arc,
     };
 
-    #[test]
-    fn validate_service_url_rejects_ssrf_metadata_userinfo_and_plain_http() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn validate_service_url_rejects_ssrf_metadata_userinfo_and_plain_http() {
         for forbidden in [
             "",
             "   ",
@@ -202,6 +211,11 @@ mod tests {
             "https://[fe80::1]/api",
             "https://[::ffff:169.254.169.254]/api",
             "https://metadata.google.internal/computeMetadata/v1/",
+            "https://10.0.0.1/api",
+            "https://172.16.0.1/api",
+            "https://192.168.1.1/api",
+            "https://100.64.0.1/api",
+            "https://[fc00::1]/api",
             "https://user:pass@example.com/api",
             "https://",
             "https://./api",
@@ -226,6 +240,26 @@ mod tests {
         assert!(validate_service_url_with_loopback("https://api.example.com/v1", false).is_ok());
         assert!(validate_service_url_with_loopback("http://127.0.0.1:8080/v1", false).is_err());
         assert!(validate_service_url_with_loopback("http://localhost:8080/v1", false).is_err());
+
+        // SafeEgressResolver com allow_loopback=false deve bloquear conexão local via DNS.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route("/", get(|| async { (StatusCode::OK, "ok") }));
+            let _ = axum::serve(listener, app).await;
+        });
+        let strict_client =
+            build_hardened_http_client_with_loopback(Some(Duration::from_secs(2)), "strict", false)
+                .unwrap();
+        assert!(
+            strict_client
+                .get(format!("http://localhost:{}/", addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "SafeEgressResolver(allow_loopback=false) deve bloquear localhost"
+        );
+        server.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]

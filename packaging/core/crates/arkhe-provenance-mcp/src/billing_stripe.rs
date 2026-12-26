@@ -472,6 +472,11 @@ impl HttpStripeClient {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     async fn get_json(
         &self,
         path: &str,
