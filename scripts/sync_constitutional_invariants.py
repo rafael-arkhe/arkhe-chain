@@ -16,6 +16,7 @@ Uso (a partir da raiz de ``arkhe-chain``):
     python3 scripts/sync_constitutional_invariants.py --generate
     python3 scripts/sync_constitutional_invariants.py --check
     python3 scripts/sync_constitutional_invariants.py --check --quadratic-agi-root ../quadratic-agi
+    python3 scripts/sync_constitutional_invariants.py --check --quadratic-agi-only --quadratic-agi-root ../quadratic-agi
     python3 scripts/sync_constitutional_invariants.py --print-hashes
 """
 
@@ -550,8 +551,20 @@ def main(argv: list[str] | None = None) -> int:
             "(em --check, falha fechado se o diretório não contiver os 3 alvos esperados)."
         ),
     )
+    parser.add_argument(
+        "--quadratic-agi-only",
+        action="store_true",
+        help="Sincroniza/valida apenas os alvos de quadratic-agi (exige --quadratic-agi-root; não requer kernel/).",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
+
+    if args.quadratic_agi_only and not args.print_hashes and args.quadratic_agi_root is None:
+        print(
+            "::error::FAIL_CLOSED: --quadratic-agi-only exige --quadratic-agi-root.",
+            file=sys.stderr,
+        )
+        return 1
 
     manifest, manifest_sha256 = load_manifest(root / MANIFEST_REL)
 
@@ -564,32 +577,33 @@ def main(argv: list[str] | None = None) -> int:
     check_only = bool(args.check)
     all_ok = True
 
-    rust_expected = render_rust_invariants(manifest, manifest_sha256)
-    all_ok &= _check_or_write(
-        root / RUST_MODULE_REL,
-        rust_expected,
-        check_only,
-        str(RUST_MODULE_REL),
-        normalize_rust_legacy_sources=True,
-    )
-
     pt_entries = build_invariant_locale_entries(manifest, "pt-BR")
     en_entries = build_invariant_locale_entries(manifest, "en-US")
 
-    l10n_pt_path = root / L10N_PT_BR_REL
-    l10n_en_path = root / L10N_EN_US_REL
-    all_ok &= _check_or_write(
-        l10n_pt_path,
-        merge_locale_catalog(l10n_pt_path, pt_entries),
-        check_only,
-        str(L10N_PT_BR_REL),
-    )
-    all_ok &= _check_or_write(
-        l10n_en_path,
-        merge_locale_catalog(l10n_en_path, en_entries),
-        check_only,
-        str(L10N_EN_US_REL),
-    )
+    if not args.quadratic_agi_only:
+        rust_expected = render_rust_invariants(manifest, manifest_sha256)
+        all_ok &= _check_or_write(
+            root / RUST_MODULE_REL,
+            rust_expected,
+            check_only,
+            str(RUST_MODULE_REL),
+            normalize_rust_legacy_sources=True,
+        )
+
+        l10n_pt_path = root / L10N_PT_BR_REL
+        l10n_en_path = root / L10N_EN_US_REL
+        all_ok &= _check_or_write(
+            l10n_pt_path,
+            merge_locale_catalog(l10n_pt_path, pt_entries),
+            check_only,
+            str(L10N_PT_BR_REL),
+        )
+        all_ok &= _check_or_write(
+            l10n_en_path,
+            merge_locale_catalog(l10n_en_path, en_entries),
+            check_only,
+            str(L10N_EN_US_REL),
+        )
 
     if args.quadratic_agi_root is not None:
         qroot = args.quadratic_agi_root.resolve()

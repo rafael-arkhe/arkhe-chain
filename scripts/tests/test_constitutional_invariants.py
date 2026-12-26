@@ -249,6 +249,87 @@ class ConstitutionalManifestTests(unittest.TestCase):
                     self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
                     self.assertIn(rel.as_posix(), stderr_buf.getvalue())
 
+    def test_quadratic_agi_only_check_detects_locale_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            sparse_chain_root = tmp_dir / "arkhe-chain-sparse"
+            (sparse_chain_root / "formal").mkdir(parents=True)
+            shutil.copy2(
+                ROOT / "formal/constitutional_invariants.json",
+                sparse_chain_root / "formal/constitutional_invariants.json",
+            )
+
+            q_root = tmp_dir / "quadratic-agi"
+            (q_root / "locales").mkdir(parents=True)
+            (q_root / "docs").mkdir(parents=True)
+            (q_root / "docs/ARCHITECTURE.md").write_text(
+                "# Arquitetura\n\n## 4. Invariantes\n\n"
+                f"{sync_constitutional_invariants.ARCH_SECTION_START}\n"
+                "   - placeholder\n"
+                f"{sync_constitutional_invariants.ARCH_SECTION_END_MARKER} Próxima seção\n",
+                encoding="utf-8",
+            )
+
+            rc_missing_root = sync_constitutional_invariants.main(
+                ["--check", "--root", str(sparse_chain_root), "--quadratic-agi-only"]
+            )
+            self.assertEqual(rc_missing_root, 1)
+
+            rc_gen = sync_constitutional_invariants.main(
+                [
+                    "--generate",
+                    "--root",
+                    str(sparse_chain_root),
+                    "--quadratic-agi-only",
+                    "--quadratic-agi-root",
+                    str(q_root),
+                ]
+            )
+            self.assertEqual(rc_gen, 0)
+
+            rc_aligned = sync_constitutional_invariants.main(
+                [
+                    "--check",
+                    "--root",
+                    str(sparse_chain_root),
+                    "--quadratic-agi-only",
+                    "--quadratic-agi-root",
+                    str(q_root),
+                ]
+            )
+            self.assertEqual(rc_aligned, 0)
+
+            rc_without_flag = sync_constitutional_invariants.main(
+                [
+                    "--check",
+                    "--root",
+                    str(sparse_chain_root),
+                    "--quadratic-agi-root",
+                    str(q_root),
+                ]
+            )
+            self.assertEqual(rc_without_flag, 1)
+
+            pt_path = q_root / "locales/pt-BR.json"
+            drifted_pt = json.loads(pt_path.read_text(encoding="utf-8"))
+            drifted_pt["invariant.INV-ARKHE-01.title"] = "Título adulterado fora do manifesto"
+            pt_path.write_text(
+                json.dumps(drifted_pt, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+            rc_drifted = sync_constitutional_invariants.main(
+                [
+                    "--check",
+                    "--root",
+                    str(sparse_chain_root),
+                    "--quadratic-agi-only",
+                    "--quadratic-agi-root",
+                    str(q_root),
+                ]
+            )
+            self.assertEqual(rc_drifted, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
