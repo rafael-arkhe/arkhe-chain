@@ -279,10 +279,13 @@ fn fold_confusable_char(ch: char) -> char {
     }
 }
 
-/// Normaliza texto de entrada para varredura DLP/canários/PII/Markdown aplicando:
-/// 1. Normalização canônica de compatibilidade (`NFKC`),
-/// 2. Remoção de caracteres invisíveis, formatadores `Cf` e fillers (`U+200B`, `U+2800`, `U+3164`),
-/// 3. Folding determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável.
+/// Normaliza texto de entrada para varredura DLP/canários/PII/Markdown preservando a invariante
+/// idempotente (`f(f(x)) == f(x)`):
+/// 1. Decomposição canônica `NFD` (via pipeline compatível `NFKD` -> `NFKC`),
+/// 2. Filtragem de marcas combinantes Unicode (`Mn` / combining diacritical marks, ex. `U+0301`)
+///    e caracteres invisíveis, formatadores `Cf` e fillers (`U+200B`, `U+2800`, `U+3164`),
+/// 3. Recomposição de compatibilidade `NFKC`,
+/// 4. Folding determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável.
 pub fn normalize_for_dlp_scan(input: &str) -> String {
     input
         .nfkc()
@@ -291,8 +294,10 @@ pub fn normalize_for_dlp_scan(input: &str) -> String {
         .collect()
 }
 
-/// Variante de [`normalize_for_dlp_scan`] que retorna também, para cada byte da string normalizada,
-/// o intervalo `(orig_start, orig_end)` em bytes UTF-8 da string original `input`.
+/// Variante de [`normalize_for_dlp_scan`] que aplica a mesma invariante idempotente
+/// (`NFD -> filtrar Mn + is_invisible_or_filler -> NFKC -> fold_confusable_char`) e retorna
+/// também, para cada byte da string normalizada, o intervalo `(orig_start, orig_end)` em bytes
+/// UTF-8 da string original `input` por grapheme/char para substituição exata em [`EgressDlpPolicy::redact_pii`].
 pub(crate) fn normalize_for_dlp_scan_with_offsets(input: &str) -> (String, Vec<(usize, usize)>) {
     let mut normalized = String::with_capacity(input.len());
     let mut orig_ranges = Vec::with_capacity(input.len());
@@ -320,13 +325,17 @@ pub(crate) fn normalize_for_dlp_scan_with_offsets(input: &str) -> (String, Vec<(
 ///
 /// # Contrato de invariante Unicode/confusables (Anti-Evasão)
 /// Toda varredura (`scan_bytes`) e redação (`redact_pii`) nesta fronteira de egresso deve aplicar
-/// previamente normalização Unicode canônica antes do casamento de padrões:
-/// 1. `NFKC` (colapsando dígitos, letras e pontuação fullwidth/compatíveis para ASCII);
-/// 2. Remoção de caracteres invisíveis, formatadores `Cf`, fillers e controles bidirecionais
+/// previamente a normalização Unicode canônica idempotente (`f(f(x)) == f(x)`) antes do casamento
+/// de padrões:
+/// 1. `NFD` -> filtragem de marcas combinantes Unicode (`Mn`, ex. `U+0301`) e formas pré-compostas
+///    (`U+1E30`), além de caracteres invisíveis, formatadores `Cf`, fillers e controles bidirecionais
 ///    (`U+200B`, `U+2800`, `U+3164`, `U+2060`, `U+00AD`, controles bidi e controles ASCII não-whitespace);
+/// 2. `NFKC` (colapsando dígitos, letras e pontuação fullwidth/compatíveis para ASCII);
 /// 3. Folding determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável;
 /// 4. Para URLs Markdown (`GOV1`), a validação de allowlist deve permanecer fail-closed contra
-///    spoofing homóglifo de hostnames permitidos.
+///    spoofing homóglifo de hostnames permitidos, esquemas em maiúsculas/mistas (`HTTPS://`,
+///    `Http://`), destinos CommonMark entre colchetes angulares (`<https://...>`) e URLs
+///    protocol-relative (`//host/path`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressDlpPolicy {
     pub policy_epoch: u64,
@@ -356,8 +365,8 @@ impl Default for EgressDlpPolicy {
 
 impl EgressDlpPolicy {
     /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo,
-    /// aplicando normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding UTS #39)
-    /// com mapeamento para os offsets originais de bytes.
+    /// aplicando a invariante idempotente (`NFD` + remoção de `Mn`/invisíveis/fillers + `NFKC` +
+    /// folding UTS #39) com mapeamento para os offsets originais de bytes por grapheme/char.
     pub fn redact_pii(&self, text: &str) -> String {
         if !self.block_pii {
             return text.to_string();
@@ -384,8 +393,8 @@ impl EgressDlpPolicy {
     }
 
     /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário
-    /// e URLs Markdown exfiltrantes após normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers
-    /// `U+200B`/`U+2800`/`U+3164`/`U+2060`/`U+00AD` + folding UTS #39 de homóglifos cirílicos/gregos).
+    /// e URLs Markdown exfiltrantes após normalização Unicode idempotente (`NFD` + remoção de `Mn` e
+    /// invisíveis/fillers `U+200B`/`U+2800`/`U+3164`/`U+2060`/`U+00AD` + `NFKC` + folding UTS #39).
     pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
         let raw_text = String::from_utf8_lossy(payload);
         let text = normalize_for_dlp_scan(&raw_text);
