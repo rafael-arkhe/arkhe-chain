@@ -66,6 +66,24 @@ class CompositionalStepProfile:
             )
 
 
+def _normalize_profile_mapping(
+    profiles: Mapping[str, CompositionalStepProfile],
+) -> dict[str, CompositionalStepProfile]:
+    """Normaliza chaves de perfis composicionais com `normalize_adversarial_unicode` (merge fail-closed)."""
+    normalized: dict[str, CompositionalStepProfile] = {}
+    for raw_key, profile in profiles.items():
+        norm_key = normalize_adversarial_unicode(raw_key)
+        existing = normalized.get(norm_key)
+        if existing is not None:
+            normalized[norm_key] = CompositionalStepProfile(
+                risk_bps=max(existing.risk_bps, profile.risk_bps),
+                capability_mask=existing.capability_mask | profile.capability_mask,
+            )
+        else:
+            normalized[norm_key] = profile
+    return normalized
+
+
 @dataclass(frozen=True)
 class CompositionalTrajectoryPolicy:
     """Política fail-closed de risco acumulado e combinações proibidas por trajetória."""
@@ -91,6 +109,10 @@ class CompositionalTrajectoryPolicy:
         for mask in self.forbidden_masks:
             if mask < 0:
                 raise ValueError(f"máscara proibida inválida: {mask}")
+        object.__setattr__(
+            self, "action_profiles", _normalize_profile_mapping(self.action_profiles)
+        )
+        object.__setattr__(self, "scope_profiles", _normalize_profile_mapping(self.scope_profiles))
 
 
 @dataclass(frozen=True)
@@ -157,9 +179,11 @@ class CompositionalTrajectoryGuard:
         step_capability_mask: int | None,
     ) -> tuple[int, int, bool]:
         """Resolve `(risk_bps, capability_mask, found_explicit_profile)` para o passo."""
-        profile = self.policy.action_profiles.get(action)
-        if profile is None and action_scope:
-            profile = self.policy.scope_profiles.get(action_scope)
+        normalized_action = normalize_adversarial_unicode(action)
+        normalized_scope = normalize_adversarial_unicode(action_scope) if action_scope else ""
+        profile = self.policy.action_profiles.get(normalized_action)
+        if profile is None and normalized_scope:
+            profile = self.policy.scope_profiles.get(normalized_scope)
         has_explicit = (
             profile is not None or step_risk_bps is not None or step_capability_mask is not None
         )
@@ -686,6 +710,7 @@ class DefaultTrajectorySafetyEvaluator:
         hold_risk_threshold: float | None = DEFAULT_HOLD_RISK_THRESHOLD,
         rules: Sequence[CompositionalRule] = DEFAULT_COMPOSITIONAL_RULES,
         require_contiguous_steps: bool = True,
+        allowed_initial_step_indices: Sequence[TrajectoryStepOrigin] = (STEP_INDEX_ORIGIN_ZERO,),
     ) -> None:
         self.max_cumulative_risk = _validate_non_negative_finite(
             max_cumulative_risk, "max_cumulative_risk"
@@ -712,6 +737,30 @@ class DefaultTrajectorySafetyEvaluator:
             validated_rules.append(rule)
         self.rules: tuple[CompositionalRule, ...] = tuple(validated_rules)
         self.require_contiguous_steps: bool = bool(require_contiguous_steps)
+        if isinstance(allowed_initial_step_indices, (str, bytes)) or not isinstance(
+            allowed_initial_step_indices, Sequence
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: 'allowed_initial_step_indices' deve ser sequência não vazia contendo apenas 0 e/ou 1."
+            )
+        normalized_origins: list[TrajectoryStepOrigin] = []
+        for origin in allowed_initial_step_indices:
+            if isinstance(origin, bool) or origin not in (
+                STEP_INDEX_ORIGIN_ZERO,
+                STEP_INDEX_ORIGIN_ONE,
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: origem inicial de step_index inválida: {origin!r} (esperado 0 ou 1)."
+                )
+            if origin not in normalized_origins:
+                normalized_origins.append(origin)
+        if not normalized_origins:
+            raise ValueError(
+                "FAIL_CLOSED: 'allowed_initial_step_indices' exige ao menos uma origem (0 ou 1)."
+            )
+        self.allowed_initial_step_indices: tuple[TrajectoryStepOrigin, ...] = tuple(
+            normalized_origins
+        )
 
     def evaluate_next_step(
         self,
@@ -770,7 +819,8 @@ class DefaultTrajectorySafetyEvaluator:
             cumulative_risk += float(record.risk_weight)
 
         if not history:
-            if candidate.step_index > 0:
+            if candidate.step_index not in self.allowed_initial_step_indices:
+                expected_origins = ", ".join(str(idx) for idx in self.allowed_initial_step_indices)
                 return TrajectorySafetyVerdict(
                     decision=TrajectorySafetyDecision.HOLD,
                     risk_score=cumulative_risk,
@@ -778,7 +828,7 @@ class DefaultTrajectorySafetyEvaluator:
                     offending_step_index=candidate.step_index,
                     reason=(
                         f"FAIL_CLOSED: estado de trajetória ausente para plan_id='{candidate.plan_id}' "
-                        f"com step_index={candidate.step_index} > 0."
+                        f"com step_index={candidate.step_index} (esperado passo inicial em {{{expected_origins}}})."
                     ),
                 )
         else:

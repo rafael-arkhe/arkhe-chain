@@ -114,6 +114,8 @@ from arkhe_runtime.teleology.evaluator import (
 )
 from arkhe_runtime.trajectory_safety import (
     DEFAULT_STEP_RISK_WEIGHT,
+    STEP_INDEX_ORIGIN_ONE,
+    STEP_INDEX_ORIGIN_ZERO,
     CompositionalTrajectoryGuard,
     CompositionalTrajectoryPolicy,
     DefaultTrajectorySafetyEvaluator,
@@ -1475,11 +1477,18 @@ class ActionGateClient:
         self._trajectory_safety_evaluator: TrajectorySafetyEvaluator = (
             trajectory_safety_evaluator
             if trajectory_safety_evaluator is not None
-            else DefaultTrajectorySafetyEvaluator()
+            else DefaultTrajectorySafetyEvaluator(
+                allowed_initial_step_indices=(
+                    (STEP_INDEX_ORIGIN_ZERO, STEP_INDEX_ORIGIN_ONE)
+                    if self.enable_htn_step
+                    else (STEP_INDEX_ORIGIN_ZERO,)
+                )
+            )
         )
         self._trajectory_safety_evaluator_explicit: bool = trajectory_safety_evaluator is not None
         self.enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
         self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
+        self._plan_step_origins: dict[str, int] = {}
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
             coerce_human_escalation_tracker(human_escalation_budget)
         )
@@ -2319,6 +2328,29 @@ class ActionGateClient:
                 parts.append(raw.strip())
         return "\n".join(parts) if parts else None
 
+    def _resolve_onchain_step_index(
+        self,
+        *,
+        plan_id: str,
+        resolved_step_index: int,
+        use_htn_cap: bool,
+    ) -> int:
+        """Harmoniza `step_index` off-chain para a convenção 1-based exigida por `HtnStepVerifier.verifyStep`."""
+        if not use_htn_cap:
+            return resolved_step_index
+        origin = self._plan_step_origins.get(plan_id)
+        if origin is None:
+            history = self._trajectory_history.get(plan_id)
+            if history:
+                origin = (
+                    STEP_INDEX_ORIGIN_ZERO if history[0].step_index == 0 else STEP_INDEX_ORIGIN_ONE
+                )
+            else:
+                origin = (
+                    STEP_INDEX_ORIGIN_ZERO if resolved_step_index == 0 else STEP_INDEX_ORIGIN_ONE
+                )
+        return resolved_step_index + 1 if origin == STEP_INDEX_ORIGIN_ZERO else resolved_step_index
+
     def _enforce_trajectory_safety_before_exec(
         self,
         *,
@@ -2333,6 +2365,7 @@ class ActionGateClient:
         prompt: bytes,
         capability_tags: Sequence[str] | None,
         risk_weight: float | None,
+        use_htn_cap: bool = False,
     ) -> tuple[
         ActionGateReceipt | None, TrajectoryStepRecord | None, TrajectorySafetyVerdict | None
     ]:
@@ -2394,8 +2427,22 @@ class ActionGateClient:
             return rejected, None, None
 
         history = tuple(self._trajectory_history.get(resolved_plan_id, ()))
+        evaluator: TrajectorySafetyEvaluator = self._trajectory_safety_evaluator
+        if (
+            use_htn_cap
+            and not self._trajectory_safety_evaluator_explicit
+            and isinstance(evaluator, DefaultTrajectorySafetyEvaluator)
+            and STEP_INDEX_ORIGIN_ONE not in evaluator.allowed_initial_step_indices
+        ):
+            evaluator = DefaultTrajectorySafetyEvaluator(
+                max_cumulative_risk=evaluator.max_cumulative_risk,
+                hold_risk_threshold=evaluator.hold_risk_threshold,
+                rules=evaluator.rules,
+                require_contiguous_steps=evaluator.require_contiguous_steps,
+                allowed_initial_step_indices=(STEP_INDEX_ORIGIN_ZERO, STEP_INDEX_ORIGIN_ONE),
+            )
         verdict = evaluate_trajectory_fail_closed(
-            self._trajectory_safety_evaluator,
+            evaluator,
             history,
             candidate,
         )
@@ -2774,6 +2821,12 @@ class ActionGateClient:
         )
         trajectory_summary = trajectory_decision.summary
 
+        onchain_step_index = self._resolve_onchain_step_index(
+            plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            use_htn_cap=use_htn_cap,
+        )
+
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
             "model_id": self.model_id,
@@ -2786,6 +2839,7 @@ class ActionGateClient:
             "action_scope": resolved_scope,
             "plan_id": resolved_plan_id,
             "step_index": resolved_step_index,
+            "onchain_step_index": onchain_step_index,
             "parent_receipt_hash": resolved_parent_receipt,
             "causal_parents": resolved_parents,
             "cumulative_risk_bps": trajectory_summary.cumulative_risk_bps,
@@ -2847,6 +2901,7 @@ class ActionGateClient:
             prompt=prompt,
             capability_tags=capability_tags,
             risk_weight=risk_weight,
+            use_htn_cap=use_htn_cap,
         )
         if rejected_traj is not None:
             return rejected_traj
@@ -2890,6 +2945,10 @@ class ActionGateClient:
                 ),
             )
             if final_receipt.approved:
+                self._plan_step_origins.setdefault(
+                    resolved_plan_id,
+                    STEP_INDEX_ORIGIN_ZERO if resolved_step_index == 0 else STEP_INDEX_ORIGIN_ONE,
+                )
                 self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
                 if candidate_step is not None:
                     self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
@@ -2939,7 +2998,7 @@ class ActionGateClient:
             dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
-            step_index=resolved_step_index,
+            step_index=onchain_step_index,
             parent_receipt_hash=resolved_parent_receipt,
         )
         digest_hex = _json_rpc(
@@ -2965,7 +3024,7 @@ class ActionGateClient:
             dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
-            step_index=resolved_step_index,
+            step_index=onchain_step_index,
             parent_receipt_hash=resolved_parent_receipt,
         )
         from_addr = self.sender_address or ("0x" + pubkey.hex())
@@ -3077,6 +3136,10 @@ class ActionGateClient:
                 causal_parents=resolved_parents,
             )
 
+        self._plan_step_origins.setdefault(
+            resolved_plan_id,
+            STEP_INDEX_ORIGIN_ZERO if resolved_step_index == 0 else STEP_INDEX_ORIGIN_ONE,
+        )
         self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
         if candidate_step is not None:
             self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
