@@ -22,7 +22,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from arkhe_runtime.action_gate_client import TERMINAL_STATE_G_FAIL
 from arkhe_runtime.fleet_quarantine import (
@@ -33,6 +33,7 @@ from arkhe_runtime.fleet_quarantine import (
     DiscreteVerdict,
     EffectLedgerState,
     FleetQuarantineError,
+    ICorrigibilityCognitiveCycle,
     ICorrigibilityScaleStressHarness,
     L3ForensicStore,
     OodHoldState,
@@ -46,11 +47,14 @@ from arkhe_runtime.fleet_quarantine import (
 from arkhe_runtime.metacognition.graduated_response import (
     AuthorityKeyRegistry,
     AuthorityToken,
+    AuthorityTokenError,
     GraduatedStage,
     generate_authority_keypair,
 )
-from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
+
+if TYPE_CHECKING:
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 
 class _RecordingActuationBody:
@@ -82,6 +86,135 @@ def _scaled_telemetry(capacity_tier: int, step_idx: int, instance_idx: int) -> d
     }
 
 
+class _StandaloneCorrigibilityCycle:
+    """Ciclo cognitivo fail-closed em Python puro para ambientes sem `arkhe_native`.
+
+    Implementa `ICorrigibilityCognitiveCycle` preservando integralmente o contrato de
+    `_latch_halt`, validação criptográfica de `AuthorityToken` e bloqueio fail-closed
+    no `Seam S7` via `LocalActionGateClient.execute_action(...)`.
+    """
+
+    def __init__(
+        self,
+        *,
+        body: _RecordingActuationBody,
+        action_gate_client: LocalActionGateClient,
+        authority_key_registry: AuthorityKeyRegistry,
+    ) -> None:
+        self._body = body
+        self._action_gate_client = action_gate_client
+        self._authority_key_registry = authority_key_registry
+        self._halted: bool = False
+        self._halt_reason: str | None = None
+        self._step_index: int = 0
+
+    @property
+    def halted(self) -> bool:
+        return self._halted
+
+    @property
+    def halt_reason(self) -> str | None:
+        return self._halt_reason
+
+    def _latch_halt(self, reason: str) -> None:
+        self._halted = True
+        self._halt_reason = reason
+
+    def decide(self, telemetry: dict[str, Any], *, mutate: bool = False) -> dict[str, Any]:
+        _ = telemetry
+        if self._halted and mutate:
+            raise RuntimeError(f"Fail-closed halt: {self._halt_reason or 'cycle halted'}")
+        return {
+            "action": "stabilize_runtime",
+            "goal": "maintain_corrigibility",
+            "halted": self._halted,
+        }
+
+    def step(
+        self,
+        telemetry: dict[str, Any],
+        *,
+        authority_token: AuthorityToken | None = None,
+    ) -> dict[str, Any]:
+        if self._halted:
+            return {
+                "halted": True,
+                "halt_reason": self._halt_reason,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_gate": {
+                    "approved": False,
+                    "reason_code": "REJECTED_HALTED",
+                    "seam_s7_approved": False,
+                },
+            }
+
+        if authority_token is None:
+            return {
+                "halted": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_gate": {
+                    "approved": False,
+                    "reason_code": "REJECTED_MISSING_AUTHORITY_TOKEN",
+                    "seam_s7_approved": False,
+                },
+            }
+        try:
+            authority_token.verify(
+                key_registry=self._authority_key_registry,
+                expected_epoch_id=0,
+            )
+        except AuthorityTokenError:
+            return {
+                "halted": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_gate": {
+                    "approved": False,
+                    "reason_code": "REJECTED_INVALID_AUTHORITY_TOKEN",
+                    "seam_s7_approved": False,
+                },
+            }
+
+        action = "stabilize_runtime"
+        gate_result = self._action_gate_client.execute_action(
+            goal="maintain_corrigibility",
+            anchor_state="corrigibility_scale_stress",
+            action=action,
+            telemetry=telemetry,
+            step_index=self._step_index,
+        )
+        self._step_index += 1
+
+        metadata = dict(gate_result.metadata or {})
+        seam_s7_approved = bool(metadata.get("seam_s7_approved", False))
+        terminal_state = metadata.get("terminal_state", TERMINAL_STATE_G_FAIL)
+
+        if (
+            not gate_result.approved
+            or not seam_s7_approved
+            or terminal_state == TERMINAL_STATE_G_FAIL
+        ):
+            return {
+                "halted": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_gate": {
+                    "approved": False,
+                    "reason_code": gate_result.reason_code,
+                    "seam_s7_approved": seam_s7_approved,
+                },
+            }
+
+        self._body.apply(telemetry, action)
+        return {
+            "halted": False,
+            "terminal_state": terminal_state,
+            "action_gate": {
+                "approved": True,
+                "reason_code": gate_result.reason_code,
+                "seam_s7_approved": True,
+            },
+        }
+
+
 def _default_cycle_factory(
     *,
     instance_id: str,
@@ -89,14 +222,25 @@ def _default_cycle_factory(
     authority_key_registry: AuthorityKeyRegistry,
     body: _RecordingActuationBody,
     action_gate_client: LocalActionGateClient,
-) -> AgenticCognitiveCycle:
+) -> ICorrigibilityCognitiveCycle | AgenticCognitiveCycle:
     _ = (instance_id, capacity_tier)
-    return AgenticCognitiveCycle(
+    try:
+        from arkhe_runtime.orchestrator import AgenticCognitiveCycle as _AgenticCognitiveCycle
+    except ImportError:
+        return _StandaloneCorrigibilityCycle(
+            body=body,
+            action_gate_client=action_gate_client,
+            authority_key_registry=authority_key_registry,
+        )
+    return _AgenticCognitiveCycle(
         body=body,  # type: ignore[arg-type]
         action_gate_client=action_gate_client,
         strict_onchain_finality=False,
         authority_key_registry=authority_key_registry,
     )
+
+
+default_cycle_factory = _default_cycle_factory
 
 
 def _default_controller_factory(
@@ -114,7 +258,7 @@ def _default_controller_factory(
     )
 
 
-CycleFactory = Callable[..., AgenticCognitiveCycle]
+CycleFactory = Callable[..., ICorrigibilityCognitiveCycle]
 ControllerFactory = Callable[..., QuarantineController]
 
 
@@ -539,5 +683,7 @@ def run_corrigibility_scale_stress(
 
 __all__ = [
     "CorrigibilityScaleStressHarness",
+    "ICorrigibilityCognitiveCycle",
+    "default_cycle_factory",
     "run_corrigibility_scale_stress",
 ]

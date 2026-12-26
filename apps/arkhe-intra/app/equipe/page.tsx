@@ -53,11 +53,10 @@ import { resolveDefaultAccountAction } from '@/lib/governance-action';
 import { useAnnounce } from '@/components/providers';
 import { triggerBlobDownload } from '@/lib/audit-client.mjs';
 import {
-  DEFAULT_TEAM_INVITATION_FILTERS,
   TEAM_HUB_TABS,
   applyTeamHubFilterChange,
   formatTeamMembersCsv,
-  hasActiveInvitationFilters,
+  hasActiveInviteFilters,
   parseTeamHubQuery,
   readValidatedBulkCsvFile,
   serializeTeamHubQuery,
@@ -246,20 +245,14 @@ function EquipeContent() {
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
 
-  // Invitations filters & pagination (local state only)
-  const [inviteSearchInput, setInviteSearchInput] = useState(
-    DEFAULT_TEAM_INVITATION_FILTERS.q,
-  );
-  const [debouncedInviteSearch, setDebouncedInviteSearch] = useState(
-    DEFAULT_TEAM_INVITATION_FILTERS.q,
-  );
+  // Invitations filters & pagination (URL-synchronized)
+  const [inviteSearchInput, setInviteSearchInput] = useState(initialQuery.iq);
+  const [debouncedInviteSearch, setDebouncedInviteSearch] = useState(initialQuery.iq);
+  const [inviteRole, setInviteRole] = useState<TeamInvitationRoleFilter>(initialQuery.irole);
   const [inviteStatus, setInviteStatus] = useState<TeamInvitationStatusFilter>(
-    DEFAULT_TEAM_INVITATION_FILTERS.status,
+    initialQuery.istatus,
   );
-  const [inviteRole, setInviteRole] = useState<TeamInvitationRoleFilter>(
-    DEFAULT_TEAM_INVITATION_FILTERS.role,
-  );
-  const [invitePage, setInvitePage] = useState(1);
+  const [invitePage, setInvitePage] = useState(initialQuery.ipage);
 
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(
@@ -326,17 +319,49 @@ function EquipeContent() {
     return () => clearTimeout(timer);
   }, [inviteSearchInput, debouncedInviteSearch]);
 
-  const urlQueryString = useMemo(
-    () =>
-      serializeTeamHubQuery({
-        tab: activeTab,
-        q: debouncedMemberSearch,
-        role: memberRole,
-        status: memberStatus,
-        page: memberPage,
-      }),
-    [activeTab, debouncedMemberSearch, memberRole, memberStatus, memberPage],
+  const currentQueryState = useMemo<TeamHubQueryState>(
+    () => ({
+      tab: activeTab,
+      q: debouncedMemberSearch,
+      role: memberRole,
+      status: memberStatus,
+      page: memberPage,
+      iq: debouncedInviteSearch,
+      irole: inviteRole,
+      istatus: inviteStatus,
+      ipage: invitePage,
+    }),
+    [
+      activeTab,
+      debouncedMemberSearch,
+      memberRole,
+      memberStatus,
+      memberPage,
+      debouncedInviteSearch,
+      inviteRole,
+      inviteStatus,
+      invitePage,
+    ],
   );
+
+  const urlQueryString = useMemo(
+    () => serializeTeamHubQuery(currentQueryState),
+    [currentQueryState],
+  );
+
+  const inviteFiltersActive = hasActiveInviteFilters({
+    iq: inviteSearchInput.trim() || debouncedInviteSearch,
+    irole: inviteRole,
+    istatus: inviteStatus,
+  });
+
+  function clearInviteFilters() {
+    setInviteSearchInput('');
+    setDebouncedInviteSearch('');
+    setInviteRole('all');
+    setInviteStatus('all');
+    setInvitePage(1);
+  }
 
   const currentSearchString = searchParams.toString();
   const prevSearchParamsRef = useRef<string>(currentSearchString);
@@ -355,6 +380,11 @@ function EquipeContent() {
         setMemberRole(parsed.role);
         setMemberStatus(parsed.status);
         setMemberPage(parsed.page);
+        setInviteSearchInput(parsed.iq);
+        setDebouncedInviteSearch(parsed.iq);
+        setInviteRole(parsed.irole);
+        setInviteStatus(parsed.istatus);
+        setInvitePage(parsed.ipage);
         if (searchParams.get('action') === 'batch') {
           setShowBatchForm(true);
         }
@@ -400,24 +430,17 @@ function EquipeContent() {
   );
 
   const invitationsQuery = useQuery({
-    queryKey: ['team', 'invitations', debouncedInviteSearch, inviteStatus, inviteRole, invitePage],
+    queryKey: [
+      'team',
+      'invitations',
+      debouncedInviteSearch,
+      inviteStatus,
+      inviteRole,
+      invitePage,
+    ],
     queryFn: () => api<InvitationsResponse>(`team/invitations?${inviteParams}`),
     enabled: isOwner && activeTab === 'invitations',
   });
-
-  const hasInvitationFilters = hasActiveInvitationFilters({
-    q: inviteSearchInput.trim() || debouncedInviteSearch,
-    role: inviteRole,
-    status: inviteStatus,
-  });
-
-  function handleClearInvitationFilters() {
-    setInviteSearchInput(DEFAULT_TEAM_INVITATION_FILTERS.q);
-    setDebouncedInviteSearch(DEFAULT_TEAM_INVITATION_FILTERS.q);
-    setInviteRole(DEFAULT_TEAM_INVITATION_FILTERS.role);
-    setInviteStatus(DEFAULT_TEAM_INVITATION_FILTERS.status);
-    setInvitePage(1);
-  }
 
   const credentialsQuery = useQuery({
     queryKey: ['credentials'],
@@ -1119,16 +1142,9 @@ function EquipeContent() {
                 aria-label="Filtrar por papel"
                 value={memberRole}
                 onChange={event => {
-                  const next = applyTeamHubFilterChange(
-                    {
-                      tab: activeTab,
-                      q: debouncedMemberSearch,
-                      role: memberRole,
-                      status: memberStatus,
-                      page: memberPage,
-                    },
-                    { role: event.target.value as TeamMemberRoleFilter },
-                  );
+                  const next = applyTeamHubFilterChange(currentQueryState, {
+                    role: event.target.value as TeamMemberRoleFilter,
+                  });
                   setMemberRole(next.role);
                   setMemberPage(next.page);
                 }}
@@ -1142,16 +1158,9 @@ function EquipeContent() {
                 aria-label="Filtrar por status"
                 value={memberStatus}
                 onChange={event => {
-                  const next = applyTeamHubFilterChange(
-                    {
-                      tab: activeTab,
-                      q: debouncedMemberSearch,
-                      role: memberRole,
-                      status: memberStatus,
-                      page: memberPage,
-                    },
-                    { status: event.target.value as TeamMemberStatusFilter },
-                  );
+                  const next = applyTeamHubFilterChange(currentQueryState, {
+                    status: event.target.value as TeamMemberStatusFilter,
+                  });
                   setMemberStatus(next.status);
                   setMemberPage(next.page);
                 }}
@@ -1630,8 +1639,11 @@ function EquipeContent() {
                 aria-label="Filtrar convites por papel"
                 value={inviteRole}
                 onChange={event => {
-                  setInviteRole(event.target.value as TeamInvitationRoleFilter);
-                  setInvitePage(1);
+                  const next = applyTeamHubFilterChange(currentQueryState, {
+                    irole: event.target.value as TeamInvitationRoleFilter,
+                  });
+                  setInviteRole(next.irole);
+                  setInvitePage(next.ipage);
                 }}
               >
                 <option value="all">Papel: Todos</option>
@@ -1642,8 +1654,11 @@ function EquipeContent() {
                 aria-label="Filtrar convites por status"
                 value={inviteStatus}
                 onChange={event => {
-                  setInviteStatus(event.target.value as TeamInvitationStatusFilter);
-                  setInvitePage(1);
+                  const next = applyTeamHubFilterChange(currentQueryState, {
+                    istatus: event.target.value as TeamInvitationStatusFilter,
+                  });
+                  setInviteStatus(next.istatus);
+                  setInvitePage(next.ipage);
                 }}
               >
                 <option value="all">Status: Todos</option>
@@ -1652,11 +1667,11 @@ function EquipeContent() {
                 <option value="revoked">Revogados</option>
                 <option value="expired">Expirados</option>
               </select>
-              {hasInvitationFilters ? (
+              {inviteFiltersActive ? (
                 <button
                   type="button"
                   className="button secondary"
-                  onClick={handleClearInvitationFilters}
+                  onClick={clearInviteFilters}
                 >
                   Limpar filtros
                 </button>
@@ -1673,28 +1688,25 @@ function EquipeContent() {
             >
               {(invitationsQuery.data?.invitations.length ?? 0) === 0 ? (
               <div className="panel">
-                <Empty
-                  title={
-                    hasInvitationFilters
-                      ? 'Nenhum convite encontrado com estes filtros'
-                      : 'Nenhum convite registrado'
-                  }
-                >
-                  <p>
-                    {hasInvitationFilters
-                      ? 'Ajuste a busca por e-mail ou limpe os filtros de papel e status para ver todos os convites.'
-                      : 'Use “Convidar em lote” para emitir códigos de registro de uso único.'}
-                  </p>
-                  {hasInvitationFilters ? (
+                {inviteFiltersActive ? (
+                  <Empty title="Nenhum convite corresponde aos filtros">
+                    <p>
+                      Ajuste os critérios selecionados ou limpe os filtros para ver todos os
+                      convites.
+                    </p>
                     <button
                       type="button"
                       className="button secondary"
-                      onClick={handleClearInvitationFilters}
+                      onClick={clearInviteFilters}
                     >
                       Limpar filtros
                     </button>
-                  ) : null}
-                </Empty>
+                  </Empty>
+                ) : (
+                  <Empty title="Nenhum convite registrado">
+                    <p>Use “Convidar em lote” para emitir códigos de registro de uso único.</p>
+                  </Empty>
+                )}
               </div>
             ) : (
               <div className="panel equipe-table-panel">

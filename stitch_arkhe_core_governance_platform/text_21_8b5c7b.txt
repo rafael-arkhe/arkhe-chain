@@ -1,0 +1,39 @@
+"threat": "Unauthorized external side effects.",
+      "enforcement": "Default deny at actual effect boundary.",
+      "verification": "Adversarial tests across direct, delegated, replay, concurrent and retry paths."
+    },
+    {
+      "id": "I-08",
+      "condition": "No digest, signature, commit, score or execution result is fabricated.",
+      "threat": "False provenance and unverifiable claims.",
+      "enforcement": "Values are populated only from captured artifacts and actual execution.",
+      "verification": "Schema permits null/unavailable values; audit all provenance fields."
+    }
+  ],
+  "audit": {
+    "generated_from": "Available conversation context and retrieved Library documents; not an exhaustive re-audit of every historical artifact.",
+    "known_limitations": [
+      "The full contents of every prior architecture, addendum, repository and experiment were not all available for this consolidation.",
+      "A1-A23 names and family assignments are intentionally not fabricated; the registry contains stable slots only.",
+      "The 11-domain to 13-domain mapping remains unreconciled.",
+      "Canonical unit_id identity and claim projection remain open.",
+      "No code, experiment, benchmark, cryptographic verification or independent reproduction was executed by this JSON generation."
+    ],
+    "verification_performed": [
+      "JSON parse",
+      "required top-level section presence",
+      "unique ID checks",
+      "internal layer-to-domain references",
+      "algorithm registry cardinality check",
+      "AGI/ASI demonstration flags check"
+    ],
+    "verification_not_performed": [
+      "JSON Schema validation against an approved schema",
+      "F0.0/F0.1 implementation validation",
+      "runtime enforcement",
+      "formal proof",
+      "benchmark execution",
+      "independent reproduction"
+    ]
+  }
+}

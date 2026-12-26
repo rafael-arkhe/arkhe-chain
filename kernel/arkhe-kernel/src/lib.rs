@@ -50,7 +50,8 @@ pub use attestation::{
 pub use constitutional::{
     default_constitutional_enforcer, evaluate_phi_c_boundary, phi_c_verdict_to_outcome,
     AntiExpansionVerifier, Camada0ConstitutionAnchor, ConfinementVerifier,
-    ConstitutionalTransitionCheck, EpistemicEconomicVerifier, GovernanceGateVerifier,
+    ConstitutionalEnforcementMode, ConstitutionalTransitionCheck, EpistemicEconomicVerifier,
+    GovernanceGateVerifier,
     NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
     TcbEpistemicVerifier, CAMADA0_CONSTITUTION_PATH, CAMADA0_CONSTITUTION_POLICY_ID,
     CAMADA0_CONSTITUTION_SCHEMA, CAMADA0_CONSTITUTION_V1_JSON, CONSTITUTION_EFFECT_SIGNAL_PREFIX,

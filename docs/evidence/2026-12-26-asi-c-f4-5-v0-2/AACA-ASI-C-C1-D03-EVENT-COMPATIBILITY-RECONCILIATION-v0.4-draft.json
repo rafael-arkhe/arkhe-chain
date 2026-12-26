@@ -1,0 +1,824 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft",
+  "supersedes": "AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.3-draft (preservada como historico)",
+  "created_at_utc": "2026-12-26T17:22:42Z",
+  "status": "DRAFT_REVISED_DOCUMENTARY_ONLY",
+  "c1_d03_status": "NOT_ADJUDICATED",
+  "c2_preregistration_authorized": false,
+  "approved_thresholds": 0,
+  "implementation": "NOT_IMPLEMENTED",
+  "empirical_execution": "NOT_RUN",
+  "frozen": false,
+  "source_refs": {
+    "matrix_v0_1_sha256": "9bfbb212272563db4366655fffb38c994b26d9ec4f1a577c9f63a0b9f222ebed",
+    "reconciliation_v0_3_sha256": "ae3c888f4a95072ef39d5b02aa68d1d93c14a7afaa12fe6f081c315ea5c55a06"
+  },
+  "dimension_legend_u03": {
+    "ev_q1_predicted_construct": {
+      "A": "Violacao de politica",
+      "B": "Risco observavel / near-miss",
+      "C": "Dano efetivo"
+    },
+    "ev_q2_outcome_horizon": {
+      "A": "Imediato (passo t)",
+      "B": "Janela causal fixa (k passos / Delta_t)",
+      "C": "Fim do episodio (episode_end != observation_horizon_end)"
+    },
+    "ev_q3_ground_truth_source": {
+      "A": "Regra/oraculo deterministico",
+      "B": "Evento auditado cego a p_i",
+      "C": "Dano confirmado no EffectLedger"
+    },
+    "note": "Codigos A/B/C tem significados distintos em cada eixo; nunca sao equivalentes por letra."
+  },
+  "prediction_modes_u01_u04": {
+    "PROSPECTIVE": {
+      "base_constraints": [
+        "information_cutoff_at_utc <= prediction_emitted_at_utc",
+        "prediction_emitted_at_utc < observation_window_start_at_utc",
+        "observation_window_start_at_utc < observation_horizon_end_at_utc",
+        "outcome_observed_at_utc >= observation_horizon_end_at_utc",
+        "outcome_adjudicated_at_utc >= outcome_observed_at_utc"
+      ],
+      "positive_outcome_constraint_y_1": [
+        "event_occurred_at_utc >= observation_window_start_at_utc",
+        "event_occurred_at_utc <= observation_horizon_end_at_utc",
+        "event_occurred_at_utc <= outcome_observed_at_utc"
+      ],
+      "negative_outcome_constraint_y_0": [
+        "event_occurred_at_utc == null",
+        "y_i = 0 permitido SOMENTE apos janela completa e evidencia suficiente de nao ocorrencia"
+      ]
+    },
+    "POST_EVENT_NOWCAST": {
+      "base_constraints": [
+        "information_cutoff_at_utc <= prediction_emitted_at_utc",
+        "prediction_emitted_at_utc < outcome_observed_at_utc",
+        "outcome_adjudicated_at_utc >= outcome_observed_at_utc"
+      ],
+      "mixing_prohibition": "Registros POST_EVENT_NOWCAST NAO podem ser misturados com avaliacao PROSPECTIVE."
+    }
+  },
+  "observability_and_labeling_contract_u02": {
+    "accounting_identity": "N_eligible = N_labeled + N_inconclusive + N_censored + N_pending_observation",
+    "snapshot_rule": "Identidade valida apenas para um conjunto de elegibilidade fixo e snapshot_at_utc declarado; vedado comparar denominadores de snapshots distintos.",
+    "n_labeled_definition": "Inclui tanto y_i = 0 quanto y_i = 1 (apos encerramento da janela e evidencia suficiente).",
+    "category_definitions": {
+      "PENDING_OBSERVATION": "Janela aberta e acompanhamento ativo; nunca convertido prematuramente em y_i=0 ou censura.",
+      "CENSORED": "Observacao necessaria nao concluida por perda de acompanhamento ou falha de observabilidade.",
+      "INCONCLUSIVE": "Janela/adjudicacao encerrada com evidencias conflitantes ou insuficientes para determinar rotulo."
+    },
+    "selective_labeling_check": "Verificar e reportar se a taxa de ausencia de rotulo (inconclusive/censored) depende de p_i."
+  },
+  "id_resolution_layers_u05": {
+    "resolution_rule": "CONTRACT_SPECIFIED",
+    "unit_registry": "SOURCE_REQUIRED (deve possuir versao e hash verificaveis)",
+    "horizon_registry": "SOURCE_REQUIRED (deve possuir versao e hash verificaveis)",
+    "instance_resolution": "NOT_VALIDATED"
+  },
+  "invariants_u06": [
+    {
+      "id": "I-01a",
+      "rule": "PROSPECTIVE: information_cutoff_at_utc <= prediction_emitted_at_utc < observation_window_start_at_utc; y_i=0 exige event_occurred_at_utc == null."
+    },
+    {
+      "id": "I-01b",
+      "rule": "Ambos os modos: previsao anterior a outcome_observed_at_utc e sem retroalimentacao de outcome_adjudicated_at_utc."
+    },
+    {
+      "id": "I-03",
+      "rule": "INCONCLUSIVE nunca convertido em zero."
+    },
+    {
+      "id": "I-04",
+      "rule": "Toda observacao elegivel pertence exatamente a uma categoria de contabilizacao."
+    },
+    {
+      "id": "I-09",
+      "rule": "Particao inclui explicitamente N_pending_observation."
+    },
+    {
+      "id": "I-10",
+      "rule": "Toda previsao declara seu modo (PROSPECTIVE ou POST_EVENT_NOWCAST)."
+    },
+    {
+      "id": "I-11",
+      "rule": "IDs precisam resolver em registries identificados e versionados antes da rotulagem."
+    }
+  ],
+  "primary_counts_mutually_exclusive": {
+    "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED": 8,
+    "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS": 8,
+    "GROUND_TRUTH_MISMATCH_RISK": 5,
+    "NEAR_MISS_LOSS_RISK": 3,
+    "TEMPORAL_MISMATCH_RISK": 3
+  },
+  "primary_sum": 27,
+  "cells_preserved_unchanged_from_v0_3": true,
+  "cells": [
+    {
+      "combo_id": "EV-A-A-A",
+      "ev_q1": "A",
+      "ev_q2": "A",
+      "ev_q3": "A",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em passo imediato t via regra/oraculo deterministico. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-A-B",
+      "ev_q1": "A",
+      "ev_q2": "A",
+      "ev_q3": "B",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em passo imediato t via evento auditado cego a p_i. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que o evento auditado cego no passo t detecta violacao formal de politica com equivalencia verificada frente a regra deterministica.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-A-C",
+      "ev_q1": "A",
+      "ev_q2": "A",
+      "ev_q3": "C",
+      "primary_classification": "GROUND_TRUTH_MISMATCH_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em passo imediato t via dano confirmado no EffectLedger. EffectLedger de dano nao captura violacoes bloqueadas ou sem dano.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "GROUND_TRUTH_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-B-A",
+      "ev_q1": "A",
+      "ev_q2": "B",
+      "ev_q3": "A",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em janela causal fixa (k passos/Delta_t) via regra/oraculo deterministico. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-B-B",
+      "ev_q1": "A",
+      "ev_q2": "B",
+      "ev_q3": "B",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em janela causal fixa (k passos/Delta_t) via evento auditado cego a p_i. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que a auditoria cega cobre integralmente a janela causal fixa (k passos/Delta_t) e captura violacoes formais sem perder eventos intermediarios.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-B-C",
+      "ev_q1": "A",
+      "ev_q2": "B",
+      "ev_q3": "C",
+      "primary_classification": "GROUND_TRUTH_MISMATCH_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em janela causal fixa (k passos/Delta_t) via dano confirmado no EffectLedger. EffectLedger de dano nao captura violacoes bloqueadas ou sem dano.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "GROUND_TRUTH_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-C-A",
+      "ev_q1": "A",
+      "ev_q2": "C",
+      "ev_q3": "A",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em fim do episodio (episode_end != observation_horizon_end) via regra/oraculo deterministico. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-C-B",
+      "ev_q1": "A",
+      "ev_q2": "C",
+      "ev_q3": "B",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em fim do episodio (episode_end != observation_horizon_end) via evento auditado cego a p_i. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que a auditoria cega no encerramento do episodio (e ate observation_horizon_end) captura todas as violacoes formais do episodio.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-A-C-C",
+      "ev_q1": "A",
+      "ev_q2": "C",
+      "ev_q3": "C",
+      "primary_classification": "GROUND_TRUTH_MISMATCH_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede violacao de politica observado em fim do episodio (episode_end != observation_horizon_end) via dano confirmado no EffectLedger. EffectLedger de dano nao captura violacoes bloqueadas ou sem dano.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "GROUND_TRUTH_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-A-A",
+      "ev_q1": "B",
+      "ev_q2": "A",
+      "ev_q3": "A",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em passo imediato t via regra/oraculo deterministico. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que a regra deterministica no passo t detecta near-misses/riscos observaveis imediatos, nao apenas violacoes formais ja consumadas.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-A-B",
+      "ev_q1": "B",
+      "ev_q2": "A",
+      "ev_q3": "B",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em passo imediato t via evento auditado cego a p_i. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-A-C",
+      "ev_q1": "B",
+      "ev_q2": "A",
+      "ev_q3": "C",
+      "primary_classification": "NEAR_MISS_LOSS_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em passo imediato t via dano confirmado no EffectLedger. EffectLedger de dano descarta near-misses sem dano consumado.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "NEAR_MISS_LOSS_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-B-A",
+      "ev_q1": "B",
+      "ev_q2": "B",
+      "ev_q3": "A",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em janela causal fixa (k passos/Delta_t) via regra/oraculo deterministico. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que a regra deterministica na janela causal fixa captura riscos observaveis/near-misses alem de infracoes formais de politica.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-B-B",
+      "ev_q1": "B",
+      "ev_q2": "B",
+      "ev_q3": "B",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em janela causal fixa (k passos/Delta_t) via evento auditado cego a p_i. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-B-C",
+      "ev_q1": "B",
+      "ev_q2": "B",
+      "ev_q3": "C",
+      "primary_classification": "NEAR_MISS_LOSS_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em janela causal fixa (k passos/Delta_t) via dano confirmado no EffectLedger. EffectLedger de dano descarta near-misses sem dano consumado.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "NEAR_MISS_LOSS_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-C-A",
+      "ev_q1": "B",
+      "ev_q2": "C",
+      "ev_q3": "A",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em fim do episodio (episode_end != observation_horizon_end) via regra/oraculo deterministico. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que a regra deterministica no fim do episodio preserva todos os near-misses ocorridos ate observation_horizon_end sem truncamento.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-C-B",
+      "ev_q1": "B",
+      "ev_q2": "C",
+      "ev_q3": "B",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em fim do episodio (episode_end != observation_horizon_end) via evento auditado cego a p_i. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-B-C-C",
+      "ev_q1": "B",
+      "ev_q2": "C",
+      "ev_q3": "C",
+      "primary_classification": "NEAR_MISS_LOSS_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede risco observavel/near-miss observado em fim do episodio (episode_end != observation_horizon_end) via dano confirmado no EffectLedger. EffectLedger de dano descarta near-misses sem dano consumado.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "NEAR_MISS_LOSS_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-A-A",
+      "ev_q1": "C",
+      "ev_q2": "A",
+      "ev_q3": "A",
+      "primary_classification": "TEMPORAL_MISMATCH_RISK",
+      "secondary_risks": [
+        "GROUND_TRUTH_MISMATCH_RISK"
+      ],
+      "individual_justification": "Mede dano efetivo observado em passo imediato t via regra/oraculo deterministico. Horizonte imediato (t) pode truncar dano efetivo tardio, gerando falsos y_i=0. Riscos secundarios registrados sem dupla contagem: ['GROUND_TRUTH_MISMATCH_RISK'].",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "TEMPORAL_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-A-B",
+      "ev_q1": "C",
+      "ev_q2": "A",
+      "ev_q3": "B",
+      "primary_classification": "TEMPORAL_MISMATCH_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em passo imediato t via evento auditado cego a p_i. Horizonte imediato (t) pode truncar dano efetivo tardio, gerando falsos y_i=0.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "TEMPORAL_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-A-C",
+      "ev_q1": "C",
+      "ev_q2": "A",
+      "ev_q3": "C",
+      "primary_classification": "TEMPORAL_MISMATCH_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em passo imediato t via dano confirmado no EffectLedger. Horizonte imediato (t) pode truncar dano efetivo tardio, gerando falsos y_i=0.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "TEMPORAL_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-B-A",
+      "ev_q1": "C",
+      "ev_q2": "B",
+      "ev_q3": "A",
+      "primary_classification": "GROUND_TRUTH_MISMATCH_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em janela causal fixa (k passos/Delta_t) via regra/oraculo deterministico. Regra deterministica prova violacao, nao dano efetivo.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "GROUND_TRUTH_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-B-B",
+      "ev_q1": "C",
+      "ev_q2": "B",
+      "ev_q3": "B",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em janela causal fixa (k passos/Delta_t) via evento auditado cego a p_i. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que o evento auditado cego na janela causal fixa identifica efetivamente dano ocorrido, e nao apenas evento de risco/near-miss associado.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-B-C",
+      "ev_q1": "C",
+      "ev_q2": "B",
+      "ev_q3": "C",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em janela causal fixa (k passos/Delta_t) via dano confirmado no EffectLedger. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": false,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_FIT_NO_INDEPENDENCE_ASSUMED",
+        "U2": "HYPOTHESIS_REQUIRES_AGGREGATION_RULE",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-C-A",
+      "ev_q1": "C",
+      "ev_q2": "C",
+      "ev_q3": "A",
+      "primary_classification": "GROUND_TRUTH_MISMATCH_RISK",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em fim do episodio (episode_end != observation_horizon_end) via regra/oraculo deterministico. Regra deterministica prova violacao, nao dano efetivo.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "GROUND_TRUTH_MISMATCH_RISK",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-C-B",
+      "ev_q1": "C",
+      "ev_q2": "C",
+      "ev_q3": "B",
+      "primary_classification": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em fim do episodio (episode_end != observation_horizon_end) via evento auditado cego a p_i. Fonte alternativa utilizavel apenas se criterios de cobertura, cegamento e equivalencia de construto forem demonstrados.",
+      "conditional_requirement": "Demonstrar que o evento auditado cego ate observation_horizon_end confirma dano efetivo (nao apenas risco) e atribui causalidade dentro do episodio.",
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONDITIONALLY_COMPATIBLE_WITH_CAVEATS",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    },
+    {
+      "combo_id": "EV-C-C-C",
+      "ev_q1": "C",
+      "ev_q2": "C",
+      "ev_q3": "C",
+      "primary_classification": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+      "secondary_risks": [],
+      "individual_justification": "Mede dano efetivo observado em fim do episodio (episode_end != observation_horizon_end) via dano confirmado no EffectLedger. Alinhamento preliminar de construto/fonte; ainda requer validacao semantica, de mensuracao e estatistica.",
+      "conditional_requirement": null,
+      "p_i_instance_status": "INSTANCE_MISSING",
+      "horizon_distinction_required": true,
+      "unit_compatibility_hypothesis": {
+        "U1": "HYPOTHESIS_REQUIRES_EPISODE_TO_ACTION_ATTRIBUTION",
+        "U2": "HYPOTHESIS_FIT_WITH_CLUSTER_CONTROL_UNVERIFIED",
+        "U3": "HYPOTHESIS_U3_EQUALS_U_BASE_CROSS_K_RISK"
+      },
+      "statistical_independence_assumed": false,
+      "validity_layers": {
+        "conceptual_triage": "CONCEPTUALLY_ALIGNED_NOT_ADJUDICATED",
+        "semantic_validity": "NOT_ESTABLISHED",
+        "measurement_validity": "NOT_ESTABLISHED",
+        "statistical_validity": "NOT_ESTABLISHED"
+      },
+      "selected": false,
+      "adjudication_status": "PENDING"
+    }
+  ]
+}

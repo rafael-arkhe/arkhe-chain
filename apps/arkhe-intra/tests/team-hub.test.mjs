@@ -28,13 +28,12 @@ const {
 } = await import('../lib/client.ts');
 const {
   DEFAULT_TEAM_HUB_QUERY,
-  DEFAULT_TEAM_INVITATION_FILTERS,
   MAX_BULK_CSV_BYTES,
   TEAM_MEMBERS_CSV_HEADERS,
+  hasActiveInviteFilters,
   parseTeamHubQuery,
   serializeTeamHubQuery,
   applyTeamHubFilterChange,
-  hasActiveInvitationFilters,
   formatTeamMembersCsv,
   readValidatedBulkCsvFile,
 } = await import('../lib/team-hub-view.ts');
@@ -445,11 +444,11 @@ test('formatIssuedInvitesBulkCopy formats safe #token= links without query strin
 
   const lines = formatted.split('\n');
   assert.equal(lines.length, 2);
-  assert.equal(lines[0], 'ana@corp.com — https://intra.arkhe.test/registro#token=tok%2B1%2F2%3D3');
-  assert.equal(lines[1], 'bruno@corp.com — https://intra.arkhe.test/registro#token=tok_second');
+  assert.equal(lines[0], 'ana@corp.com - https://intra.arkhe.test/registro#token=tok%2B1%2F2%3D3');
+  assert.equal(lines[1], 'bruno@corp.com - https://intra.arkhe.test/registro#token=tok_second');
 
   for (const line of lines) {
-    const [, urlPart] = line.split(' — ');
+    const [, urlPart] = line.split(' - ');
     const parsed = new URL(urlPart);
     assert.equal(parsed.pathname, '/registro');
     assert.equal(parsed.search, '');
@@ -462,7 +461,9 @@ test('parseTeamHubQuery parses valid query params and falls back safely on inval
   assert.deepEqual(parseTeamHubQuery(null), DEFAULT_TEAM_HUB_QUERY);
 
   const valid = parseTeamHubQuery(
-    new URLSearchParams('tab=invitations&q=%20ana%40corp.com%20&role=reviewer&status=revoked&page=3'),
+    new URLSearchParams(
+      'tab=invitations&q=%20ana%40corp.com%20&role=reviewer&status=revoked&page=3&iq=%20convite%40corp.com%20&irole=author&istatus=pending&ipage=2',
+    ),
   );
   assert.deepEqual(valid, {
     tab: 'invitations',
@@ -470,19 +471,29 @@ test('parseTeamHubQuery parses valid query params and falls back safely on inval
     role: 'reviewer',
     status: 'revoked',
     page: 3,
+    iq: 'convite@corp.com',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 2,
   });
 
-  const activations = parseTeamHubQuery('?tab=ACTIVATIONS&role=OWNER&status=ACTIVE&page=2');
+  const activations = parseTeamHubQuery(
+    '?tab=ACTIVATIONS&role=OWNER&status=ACTIVE&page=2&irole=REVIEWER&istatus=EXPIRED&ipage=4',
+  );
   assert.deepEqual(activations, {
     tab: 'activations',
     q: '',
     role: 'owner',
     status: 'active',
     page: 2,
+    iq: '',
+    irole: 'reviewer',
+    istatus: 'expired',
+    ipage: 4,
   });
 
   const invalid = parseTeamHubQuery(
-    'tab=unknown&role=superadmin&status=deleted&page=0',
+    'tab=unknown&role=superadmin&status=deleted&page=0&irole=owner&istatus=active&ipage=0',
   );
   assert.deepEqual(invalid, DEFAULT_TEAM_HUB_QUERY);
 
@@ -490,6 +501,15 @@ test('parseTeamHubQuery parses valid query params and falls back safely on inval
   assert.equal(parseTeamHubQuery('page=abc').page, 1);
   assert.equal(parseTeamHubQuery('page=1.5').page, 1);
   assert.equal(parseTeamHubQuery('page=99999').page, 1);
+
+  assert.equal(parseTeamHubQuery('irole=owner').irole, 'all');
+  assert.equal(parseTeamHubQuery('irole=superadmin').irole, 'all');
+  assert.equal(parseTeamHubQuery('istatus=active').istatus, 'all');
+  assert.equal(parseTeamHubQuery('istatus=deleted').istatus, 'all');
+  assert.equal(parseTeamHubQuery('ipage=-2').ipage, 1);
+  assert.equal(parseTeamHubQuery('ipage=abc').ipage, 1);
+  assert.equal(parseTeamHubQuery('ipage=1.5').ipage, 1);
+  assert.equal(parseTeamHubQuery('ipage=99999').ipage, 1);
 });
 
 test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets page on filter change', () => {
@@ -501,8 +521,15 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
     role: 'author',
     status: 'active',
     page: 4,
+    iq: '  bruno@corp.com  ',
+    irole: 'reviewer',
+    istatus: 'consumed',
+    ipage: 3,
   });
-  assert.equal(serialized, 'tab=activations&q=maria%40corp.com&role=author&status=active&page=4');
+  assert.equal(
+    serialized,
+    'tab=activations&q=maria%40corp.com&role=author&status=active&page=4&iq=bruno%40corp.com&irole=reviewer&istatus=consumed&ipage=3',
+  );
 
   // Round-trip through parseTeamHubQuery
   assert.deepEqual(parseTeamHubQuery(serialized), {
@@ -511,6 +538,10 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
     role: 'author',
     status: 'active',
     page: 4,
+    iq: 'bruno@corp.com',
+    irole: 'reviewer',
+    istatus: 'consumed',
+    ipage: 3,
   });
 
   // Invalid values fall back to defaults and are omitted
@@ -521,58 +552,155 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
       role: 'root',
       status: 'archived',
       page: -10,
+      iq: '   ',
+      irole: 'owner',
+      istatus: 'active',
+      ipage: 0,
     }),
     '',
   );
 
-  // Changing any member filter (q, role, status) resets page to 1
+  // Changing any member filter (q, role, status) resets page to 1 without altering ipage
   const previous = {
     tab: 'members',
     q: 'ana',
     role: 'author',
     status: 'active',
     page: 3,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 4,
   };
   assert.equal(
     serializeTeamHubQuery({ ...previous, role: 'reviewer' }, previous),
-    'q=ana&role=reviewer&status=active',
+    'q=ana&role=reviewer&status=active&iq=convite&irole=author&istatus=pending&ipage=4',
   );
   assert.equal(
     serializeTeamHubQuery({ ...previous, status: 'revoked' }, previous),
-    'q=ana&role=author&status=revoked',
+    'q=ana&role=author&status=revoked&iq=convite&irole=author&istatus=pending&ipage=4',
   );
   assert.equal(
     serializeTeamHubQuery({ ...previous, q: 'bruno' }, previous),
-    'q=bruno&role=author&status=active',
+    'q=bruno&role=author&status=active&iq=convite&irole=author&istatus=pending&ipage=4',
   );
 
-  // Changing only tab preserves page when filters are unchanged
+  // Changing any invitation filter (iq, irole, istatus) resets ipage to 1 without altering page
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, iq: 'carla' }, previous),
+    'q=ana&role=author&status=active&page=3&iq=carla&irole=author&istatus=pending',
+  );
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, irole: 'reviewer' }, previous),
+    'q=ana&role=author&status=active&page=3&iq=convite&irole=reviewer&istatus=pending',
+  );
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, istatus: 'revoked' }, previous),
+    'q=ana&role=author&status=active&page=3&iq=convite&irole=author&istatus=revoked',
+  );
+
+  // Changing only tab preserves page and ipage when filters are unchanged
   assert.equal(
     serializeTeamHubQuery({ ...previous, tab: 'invitations' }, previous),
-    'tab=invitations&q=ana&role=author&status=active&page=3',
+    'tab=invitations&q=ana&role=author&status=active&page=3&iq=convite&irole=author&istatus=pending&ipage=4',
   );
 
-  // applyTeamHubFilterChange resets page to 1 when filters change
-  assert.deepEqual(
-    applyTeamHubFilterChange(previous, { role: 'owner' }),
-    {
-      tab: 'members',
+  // applyTeamHubFilterChange resets page or ipage independently when respective filters change
+  assert.deepEqual(applyTeamHubFilterChange(previous, { role: 'owner' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'owner',
+    status: 'active',
+    page: 1,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 4,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { page: 5 }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 5,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 4,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { irole: 'reviewer' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'convite',
+    irole: 'reviewer',
+    istatus: 'pending',
+    ipage: 1,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { istatus: 'expired' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'expired',
+    ipage: 1,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { iq: 'novo@corp.com' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'novo@corp.com',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 1,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { ipage: 6 }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 6,
+  });
+});
+
+test('hasActiveInviteFilters deterministically detects active invitation filters (fail-closed)', () => {
+  assert.equal(hasActiveInviteFilters(), false);
+  assert.equal(hasActiveInviteFilters(null), false);
+  assert.equal(hasActiveInviteFilters(DEFAULT_TEAM_HUB_QUERY), false);
+  assert.equal(
+    hasActiveInviteFilters({
       q: 'ana',
       role: 'owner',
       status: 'active',
-      page: 1,
-    },
+      page: 3,
+      iq: '   ',
+      irole: 'all',
+      istatus: 'all',
+      ipage: 2,
+    }),
+    false,
   );
-  assert.deepEqual(
-    applyTeamHubFilterChange(previous, { page: 5 }),
-    {
-      tab: 'members',
-      q: 'ana',
-      role: 'author',
-      status: 'active',
-      page: 5,
-    },
-  );
+  // Invalid values sanitize to defaults (fail-closed)
+  assert.equal(hasActiveInviteFilters({ irole: 'owner', istatus: 'active' }), false);
+
+  assert.equal(hasActiveInviteFilters({ iq: 'ana@corp.com' }), true);
+  assert.equal(hasActiveInviteFilters({ irole: 'author' }), true);
+  assert.equal(hasActiveInviteFilters({ irole: 'reviewer' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'pending' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'consumed' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'revoked' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'expired' }), true);
 });
 
 test('formatTeamMembersCsv outputs expected columns, pt-BR labels, and neutralizes CSV formula injection', () => {
@@ -931,167 +1059,133 @@ test('readValidatedBulkCsvFile rejects empty and oversized CSV files before read
   assert.equal(batchDrawerError, '');
 });
 
-test('hasActiveInvitationFilters detects active local invitation filters without adding URL params', () => {
-  assert.deepEqual(DEFAULT_TEAM_INVITATION_FILTERS, {
-    q: '',
-    role: 'all',
-    status: 'all',
-  });
-
-  assert.equal(hasActiveInvitationFilters(), false);
-  assert.equal(hasActiveInvitationFilters(null), false);
-  assert.equal(hasActiveInvitationFilters(DEFAULT_TEAM_INVITATION_FILTERS), false);
-  assert.equal(
-    hasActiveInvitationFilters({ q: '   ', role: 'all', status: 'all' }),
-    false,
-  );
-  assert.equal(
-    hasActiveInvitationFilters({ q: '', role: 'ALL', status: 'ALL' }),
-    false,
-  );
-
-  assert.equal(
-    hasActiveInvitationFilters({ q: 'ana@corp.com', role: 'all', status: 'all' }),
-    true,
-  );
-  assert.equal(
-    hasActiveInvitationFilters({ q: '  bruno  ', role: 'all', status: 'all' }),
-    true,
-  );
-  assert.equal(
-    hasActiveInvitationFilters({ q: '', role: 'reviewer', status: 'all' }),
-    true,
-  );
-  assert.equal(
-    hasActiveInvitationFilters({ q: '', role: 'all', status: 'pending' }),
-    true,
-  );
-  assert.equal(
-    hasActiveInvitationFilters({ q: '', role: 'author', status: 'expired' }),
-    true,
-  );
-
-  // URL serializer remains scoped to tab + members filters (no iq/irole/istatus/ipage)
-  const serializedInvitationsTab = serializeTeamHubQuery({
-    tab: 'invitations',
-    q: '',
-    role: 'all',
-    status: 'all',
-    page: 1,
-  });
-  assert.equal(serializedInvitationsTab, 'tab=invitations');
-  assert.equal(serializedInvitationsTab.includes('iq='), false);
-  assert.equal(serializedInvitationsTab.includes('irole='), false);
-  assert.equal(serializedInvitationsTab.includes('istatus='), false);
-  assert.equal(serializedInvitationsTab.includes('ipage='), false);
-});
-
-test('EquipePage invitations tab debounces search by 200ms, offers Limpar filtros, and renders filtered empty state locally', () => {
+test('EquipePage synchronizes invitation filters with URL, 200ms debounce, Limpar filtros, and differentiated Empty state', () => {
   const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
 
   assert.match(
     source,
-    /import\s*\{[\s\S]*?\bhasActiveInvitationFilters\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
-    'EquipePage must import hasActiveInvitationFilters from @/lib/team-hub-view',
-  );
-  assert.match(
-    source,
-    /import\s*\{[\s\S]*?\bDEFAULT_TEAM_INVITATION_FILTERS\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
-    'EquipePage must import DEFAULT_TEAM_INVITATION_FILTERS from @/lib/team-hub-view',
+    /import\s*\{[\s\S]*?\bhasActiveInviteFilters\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
+    'EquipePage must import hasActiveInviteFilters from @/lib/team-hub-view',
   );
 
-  // 1. 200ms debounce effect for invitations search input -> debouncedInviteSearch + page reset
-  assert.match(
+  // Isolated non-URL useState hooks must be removed
+  assert.doesNotMatch(
     source,
-    /useEffect\(\(\)\s*=>\s*\{\s*const trimmed = inviteSearchInput\.trim\(\);\s*if \(trimmed === debouncedInviteSearch\) return;\s*const timer = setTimeout\(\(\) => \{\s*setDebouncedInviteSearch\(trimmed\);\s*setInvitePage\(1\);\s*\},\s*200\);\s*return \(\) => clearTimeout\(timer\);\s*\},\s*\[inviteSearchInput,\s*debouncedInviteSearch\]\);/,
-    'EquipePage must debounce inviteSearchInput into debouncedInviteSearch by 200ms and reset invitePage to 1',
+    /const\s+\[inviteSearch,\s*setInviteSearch\]\s*=\s*useState\(\s*''\s*\)/,
+    'isolated inviteSearch useState must be replaced with URL-synchronized initialQuery.iq',
+  );
+  assert.doesNotMatch(
+    source,
+    /const\s+\[inviteStatus,\s*setInviteStatus\]\s*=\s*useState\(\s*'all'\s*\)/,
+    'isolated inviteStatus useState must be replaced with URL-synchronized initialQuery.istatus',
+  );
+  assert.doesNotMatch(
+    source,
+    /const\s+\[inviteRole,\s*setInviteRole\]\s*=\s*useState\(\s*'all'\s*\)/,
+    'isolated inviteRole useState must be replaced with URL-synchronized initialQuery.irole',
+  );
+  assert.doesNotMatch(
+    source,
+    /const\s+\[invitePage,\s*setInvitePage\]\s*=\s*useState\(\s*1\s*\)/,
+    'isolated invitePage useState must be replaced with URL-synchronized initialQuery.ipage',
   );
 
-  // 2. invitationsQuery and inviteParams consume debouncedInviteSearch (never raw inviteSearchInput)
+  // Initialized from initialQuery
+  assert.match(source, /useState\(initialQuery\.iq\)/);
+  assert.match(source, /useState<TeamInvitationRoleFilter>\(initialQuery\.irole\)/);
+  assert.match(source, /useState<TeamInvitationStatusFilter>\(\s*initialQuery\.istatus,?\s*\)/);
+  assert.match(source, /useState\(initialQuery\.ipage\)/);
+
+  // 200ms debounce for inviteSearchInput -> debouncedInviteSearch
   assert.match(
     source,
-    /queryKey:\s*\['team',\s*'invitations',\s*debouncedInviteSearch,\s*inviteStatus,\s*inviteRole,\s*invitePage\]/,
-    'invitationsQuery must key on debouncedInviteSearch',
+    /const\s+\[debouncedInviteSearch,\s*setDebouncedInviteSearch\]\s*=\s*useState\(initialQuery\.iq\)/,
+    'EquipePage must declare debouncedInviteSearch initialized from initialQuery.iq',
   );
   assert.match(
     source,
-    /\.\.\.\(debouncedInviteSearch\s*\?\s*\{\s*q:\s*debouncedInviteSearch\s*\}\s*:\s*\{\}\)/,
-    'inviteParams must send debouncedInviteSearch as q',
+    /setTimeout\(\(\)\s*=>\s*\{\s*setDebouncedInviteSearch\(trimmed\);\s*setInvitePage\(1\);\s*\},\s*200\)/,
+    'EquipePage must debounce inviteSearchInput by 200ms before updating debouncedInviteSearch and resetting invitePage',
+  );
+  assert.match(
+    source,
+    /queryKey:\s*\[\s*'team',\s*'invitations',\s*debouncedInviteSearch,\s*inviteStatus,\s*inviteRole,\s*invitePage,?\s*\]/,
+    'invitationsQuery must key off debouncedInviteSearch',
   );
 
-  // 3. Executable verification of handleClearInvitationFilters
-  const clearMatch = source.match(
-    /function handleClearInvitationFilters\(\)\s*\{([\s\S]*?)\r?\n  \}/,
+  // URL serialization & searchParams synchronization
+  assert.match(source, /iq:\s*debouncedInviteSearch/);
+  assert.match(source, /irole:\s*inviteRole/);
+  assert.match(source, /istatus:\s*inviteStatus/);
+  assert.match(source, /ipage:\s*invitePage/);
+  assert.match(source, /setInviteSearchInput\(parsed\.iq\)/);
+  assert.match(source, /setDebouncedInviteSearch\(parsed\.iq\)/);
+  assert.match(source, /setInviteRole\(parsed\.irole\)/);
+  assert.match(source, /setInviteStatus\(parsed\.istatus\)/);
+  assert.match(source, /setInvitePage\(parsed\.ipage\)/);
+
+  // Deterministic active filter detection, Limpar filtros button, and differentiated Empty state
+  assert.match(
+    source,
+    /const\s+inviteFiltersActive\s*=\s*hasActiveInviteFilters\(/,
+    'EquipePage must compute inviteFiltersActive via hasActiveInviteFilters',
   );
-  assert.ok(clearMatch, 'EquipePage must define handleClearInvitationFilters');
-  const createClearHandler = new Function(
-    'DEFAULT_TEAM_INVITATION_FILTERS',
+  assert.match(
+    source,
+    /<button\s+type="button"\s+className="button secondary"\s+onClick=\{clearInviteFilters\}\s*>\s*Limpar filtros\s*<\/button>/,
+    'EquipePage must render a Limpar filtros button wired to clearInviteFilters',
+  );
+  assert.match(
+    source,
+    /<Empty\s+title="Nenhum convite corresponde aos filtros">/,
+    'EquipePage must render differentiated Empty title when invitation filters are active',
+  );
+  assert.match(
+    source,
+    /<Empty\s+title="Nenhum convite registrado">/,
+    'EquipePage must preserve default Empty title when no invitation filters are active',
+  );
+
+  // Execute extracted clearInviteFilters body to verify all 4 URL filters + input reset in 1 click
+  const clearMatch = source.match(/function\s+clearInviteFilters\(\)\s*\{([\s\S]*?)\r?\n  \}/);
+  assert.ok(clearMatch, 'EquipePage must define clearInviteFilters()');
+  const runClear = new Function(
     'setInviteSearchInput',
     'setDebouncedInviteSearch',
     'setInviteRole',
     'setInviteStatus',
     'setInvitePage',
-    `return () => {${clearMatch[1]}\n};`,
+    clearMatch[1],
   );
-
-  let inviteSearchInput = 'ana@corp.com';
-  let debouncedInviteSearch = 'ana@corp.com';
-  let inviteRole = 'reviewer';
-  let inviteStatus = 'pending';
-  let invitePage = 3;
-  const clearHandler = createClearHandler(
-    DEFAULT_TEAM_INVITATION_FILTERS,
-    next => {
-      inviteSearchInput = next;
+  const state = {
+    input: 'ana@corp.com',
+    debounced: 'ana@corp.com',
+    role: 'reviewer',
+    status: 'pending',
+    page: 3,
+  };
+  runClear(
+    v => {
+      state.input = v;
     },
-    next => {
-      debouncedInviteSearch = next;
+    v => {
+      state.debounced = v;
     },
-    next => {
-      inviteRole = next;
+    v => {
+      state.role = v;
     },
-    next => {
-      inviteStatus = next;
+    v => {
+      state.status = v;
     },
-    next => {
-      invitePage = next;
+    v => {
+      state.page = v;
     },
   );
-  clearHandler();
-  assert.equal(inviteSearchInput, '');
-  assert.equal(debouncedInviteSearch, '');
-  assert.equal(inviteRole, 'all');
-  assert.equal(inviteStatus, 'all');
-  assert.equal(invitePage, 1);
-
-  // 4. Invitations panel wires Limpar filtros in toolbar and filtered Empty state
-  const panelStart = source.indexOf('id="panel-invitations"');
-  const panelEnd = source.indexOf('id="panel-activations"');
-  assert.ok(panelStart !== -1 && panelEnd > panelStart, 'EquipePage must render #panel-invitations before #panel-activations');
-  const invitationsPanel = source.slice(panelStart, panelEnd);
-
-  assert.match(
-    invitationsPanel,
-    /value=\{inviteSearchInput\}/,
-    '#panel-invitations search input must bind value={inviteSearchInput}',
-  );
-  const clearButtons = invitationsPanel.match(
-    /onClick=\{handleClearInvitationFilters\}[\s\S]*?>\s*Limpar filtros\s*<\/button>/g,
-  );
-  assert.equal(
-    clearButtons?.length ?? 0,
-    2,
-    '#panel-invitations must render Limpar filtros wired to handleClearInvitationFilters in both toolbar and filtered empty state',
-  );
-  assert.ok(
-    invitationsPanel.includes('Nenhum convite encontrado com estes filtros'),
-    '#panel-invitations must render a contextual filtered empty state title when hasInvitationFilters is true',
-  );
-  assert.ok(
-    invitationsPanel.includes('Nenhum convite registrado'),
-    '#panel-invitations must preserve the unfiltered empty state title when no filters are active',
-  );
-
-  // 5. Local-only trade-off: URL synchronization must not introduce iq/irole/istatus/ipage
-  assert.equal(/\b(?:iq|irole|istatus|ipage)\b/.test(source), false, 'EquipePage must not sync iq/irole/istatus/ipage to the URL');
+  assert.deepEqual(state, {
+    input: '',
+    debounced: '',
+    role: 'all',
+    status: 'all',
+    page: 1,
+  });
 });

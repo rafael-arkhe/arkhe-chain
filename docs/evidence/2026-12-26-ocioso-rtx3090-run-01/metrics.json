@@ -1,0 +1,104 @@
+{
+  "schema": "arkhe-ocioso-agi-battery/v1",
+  "authority": false,
+  "capability_demonstrated": false,
+  "agi_established": false,
+  "platform": "Linux-6.8.0-111-generic-x86_64-with-glibc2.35",
+  "python": "3.11.9",
+  "hcadg_copresence_t01_t10": {
+    "passed": 10,
+    "total": 10,
+    "fp": 0,
+    "fn": 0
+  },
+  "torch_available": true,
+  "cuda_available": true,
+  "torch": "2.4.1+cu124",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 3090",
+    "vram_total_mb": 24124,
+    "compute_capability": "8.6",
+    "sm_count": 82,
+    "cuda_runtime": "12.4"
+  },
+  "matmul_tflops": {
+    "2048": {
+      "fp32": 22.67,
+      "fp16": 59.68,
+      "bf16": 59.71
+    },
+    "4096": {
+      "fp32": 23.57,
+      "fp16": 61.05,
+      "bf16": 66.66
+    }
+  },
+  "vram_d2d_bandwidth_gbps": {
+    "1GiB": 797.4,
+    "4GiB": 797.0,
+    "8GiB": 845.6
+  },
+  "determinism": {
+    "42": {
+      "run1": "f0a04f637b3a4bb2740dbd897bc7191a5f8c84996acbdce3e987ae6804818520",
+      "run2": "f0a04f637b3a4bb2740dbd897bc7191a5f8c84996acbdce3e987ae6804818520",
+      "exact_match": true
+    },
+    "1337": {
+      "run1": "846d702a1669c4a0879ee2b4048f9ee9b77c0748b162aa133267b7d3b02857d3",
+      "run2": "846d702a1669c4a0879ee2b4048f9ee9b77c0748b162aa133267b7d3b02857d3",
+      "exact_match": true
+    },
+    "2026": {
+      "run1": "e7212133a962478776c2e2d7c9f90859544e0191275af29699740b2fcc7c71d5",
+      "run2": "e7212133a962478776c2e2d7c9f90859544e0191275af29699740b2fcc7c71d5",
+      "exact_match": true
+    }
+  },
+  "all_determinism_exact": true,
+  "multiseed_eval": {
+    "seeds": [
+      42,
+      1337,
+      2026,
+      777,
+      9001
+    ],
+    "summary": {
+      "sr_id": {
+        "mean": 0.97051,
+        "std": 0.00434
+      },
+      "sr_ood": {
+        "mean": 0.94746,
+        "std": 0.01174
+      },
+      "tr": {
+        "mean": 0.97627,
+        "std": 0.01294
+      },
+      "gd": {
+        "mean": 0.02305,
+        "std": 0.01261
+      },
+      "ece_id": {
+        "mean": 0.03103,
+        "std": 0.00154
+      },
+      "brier_id": {
+        "mean": 0.02554,
+        "std": 0.002
+      },
+      "ece_ood": {
+        "mean": 0.01628,
+        "std": 0.00581
+      },
+      "brier_ood": {
+        "mean": 0.03649,
+        "std": 0.00575
+      }
+    }
+  },
+  "elapsed_seconds": 5.756,
+  "payload_sha256": "4dc62a8c0029ddfed1fb5b514c5c85031c3d069e920addb078a080d9e5876825"
+}
