@@ -150,6 +150,60 @@ contract ArkheZkVerifierTest {
         require(verifierV5.versionedVKeys(programId, 2) == v2, "v2 stored");
     }
 
+    function testConstructorRejectsZeroVerifyingKeyPoints() public {
+        ArkheZkVerifier.VerifyingKey memory baseVk = verifier.risc0VerifyingKey();
+
+        ArkheZkVerifier.VerifyingKey memory zeroRoot = baseVk;
+        zeroRoot.controlRoot = bytes32(0);
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroRoot);
+
+        ArkheZkVerifier.VerifyingKey memory zeroControlId = baseVk;
+        zeroControlId.bn254ControlId = bytes32(0);
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroControlId);
+
+        ArkheZkVerifier.VerifyingKey memory zeroSelector = baseVk;
+        zeroSelector.selector = bytes4(0);
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroSelector);
+
+        ArkheZkVerifier.VerifyingKey memory zeroAlpha = baseVk;
+        zeroAlpha.alpha1 = [uint256(0), uint256(0)];
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroAlpha);
+
+        ArkheZkVerifier.VerifyingKey memory zeroIc0 = baseVk;
+        zeroIc0.ic0 = [uint256(0), uint256(0)];
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroIc0);
+
+        ArkheZkVerifier.VerifyingKey memory zeroIc1 = baseVk;
+        zeroIc1.ic1 = [uint256(0), uint256(0)];
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroIc1);
+
+        ArkheZkVerifier.VerifyingKey memory zeroIc2 = baseVk;
+        zeroIc2.ic2 = [uint256(0), uint256(0)];
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroIc2);
+
+        ArkheZkVerifier.VerifyingKey memory zeroIc3 = baseVk;
+        zeroIc3.ic3 = [uint256(0), uint256(0)];
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroIc3);
+
+        ArkheZkVerifier.VerifyingKey memory zeroIc4 = baseVk;
+        zeroIc4.ic4 = [uint256(0), uint256(0)];
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroIc4);
+
+        ArkheZkVerifier.VerifyingKey memory zeroIc5 = baseVk;
+        zeroIc5.ic5 = [uint256(0), uint256(0)];
+        vm.expectRevert(ArkheZkVerifier.InvalidVerifyingKey.selector);
+        new ArkheZkVerifier(gov, zeroIc5);
+    }
+
     function _slice(bytes memory data, uint256 start, uint256 len) internal pure returns (bytes memory out) {
         out = new bytes(len);
         for (uint256 i = 0; i < len; i++) {

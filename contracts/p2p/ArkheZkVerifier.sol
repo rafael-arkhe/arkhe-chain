@@ -111,6 +111,15 @@ contract ArkheZkVerifier is IZkVerifier {
 
     constructor(address initialGovernance, VerifyingKey memory vk) {
         if (initialGovernance == address(0)) revert ZeroAddress();
+        if (vk.controlRoot == bytes32(0) || vk.bn254ControlId == bytes32(0) || vk.selector == bytes4(0)) {
+            revert InvalidVerifyingKey();
+        }
+        if (
+            _isZeroPoint(vk.alpha1) || _isZeroPoint(vk.ic0) || _isZeroPoint(vk.ic1) || _isZeroPoint(vk.ic2)
+                || _isZeroPoint(vk.ic3) || _isZeroPoint(vk.ic4) || _isZeroPoint(vk.ic5)
+        ) {
+            revert InvalidVerifyingKey();
+        }
         if (
             vk.alpha1[0] >= PRIME_Q || vk.alpha1[1] >= PRIME_Q || vk.ic0[0] >= PRIME_Q || vk.ic0[1] >= PRIME_Q
                 || vk.ic1[0] >= PRIME_Q || vk.ic1[1] >= PRIME_Q || vk.ic2[0] >= PRIME_Q || vk.ic2[1] >= PRIME_Q
@@ -400,6 +409,10 @@ contract ArkheZkVerifier is IZkVerifier {
             success := staticcall(gas(), 0x08, input, 768, out, 32)
         }
         return success && out[0] == 1;
+    }
+
+    function _isZeroPoint(uint256[2] memory p) internal pure returns (bool) {
+        return p[0] == 0 && p[1] == 0;
     }
 
     function _ecAdd(uint256[2] memory p1, uint256[2] memory p2)
