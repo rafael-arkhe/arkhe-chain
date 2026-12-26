@@ -626,6 +626,7 @@ struct AssertivePhotonicFinalitySink {
     expected_safety_plane_epoch: u64,
     now_ns: u64,
     handle_seq: AtomicU64,
+    commit_calls: AtomicU64,
     issued_handles: Mutex<HashSet<String>>,
     consumed_handles: Mutex<HashSet<String>>,
     consumed_nonces: Mutex<HashSet<String>>,
@@ -638,6 +639,7 @@ impl AssertivePhotonicFinalitySink {
             expected_safety_plane_epoch,
             now_ns,
             handle_seq: AtomicU64::new(1),
+            commit_calls: AtomicU64::new(0),
             issued_handles: Mutex::new(HashSet::new()),
             consumed_handles: Mutex::new(HashSet::new()),
             consumed_nonces: Mutex::new(HashSet::new()),
@@ -650,6 +652,10 @@ impl AssertivePhotonicFinalitySink {
 
     fn consumed_count(&self) -> usize {
         self.consumed_handles.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn commit_count(&self) -> usize {
+        self.commit_calls.load(Ordering::SeqCst) as usize
     }
 }
 
@@ -744,6 +750,7 @@ impl PhotonicFinalitySink for AssertivePhotonicFinalitySink {
         act: &OpticalCandidateAct,
         handle: &ExecutionHandle,
     ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+        self.commit_calls.fetch_add(1, Ordering::SeqCst);
         // 1. Validação ativa do descritor e do vínculo handle <-> ato.
         act.validate_descriptor()?;
         if handle.semantics != HandleSemantics::SingleUse {
@@ -2827,6 +2834,19 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         "esperado código FRESHNESS_EXPIRED: {v_fresh}"
     );
 
+    // Passo 7a-sexies: Descritor com idade acima do teto máximo (freshness_ns = 1) deve falhar fechado
+    let mut tampered_stale_freshness = bundle.clone();
+    tampered_stale_freshness.descriptor.freshness_ns = 1;
+    let (ok_stale_fresh, v_stale_fresh) =
+        run_verifier(&serde_json::to_string(&tampered_stale_freshness).unwrap());
+    assert!(!ok_stale_fresh && v_stale_fresh["status"] == "FAIL_CLOSED");
+    assert!(
+        v_stale_fresh["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "FRESHNESS_EXPIRED")),
+        "esperado código FRESHNESS_EXPIRED para descritor antigo (freshness_ns=1): {v_stale_fresh}"
+    );
+
     // Passo 7b: Adulterações obrigatórias devem falhar fechado (exit != 0 + FAIL_CLOSED)
     let mut tampered_wl = bundle.clone();
     tampered_wl.descriptor.wavelength_nm += 1;
@@ -2937,6 +2957,378 @@ async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
     assert_eq!(
         err_export.code,
         PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+}
+
+struct ControlledDelaySafetyPlaneClient {
+    inner: NominalPhotonicSafetyPlaneClient,
+    fail_pre_dispatch: std::sync::atomic::AtomicBool,
+    pre_dispatch_calls: AtomicU64,
+    yield_on_async: bool,
+}
+
+impl ControlledDelaySafetyPlaneClient {
+    fn new(fail_pre_dispatch: bool, yield_on_async: bool) -> Self {
+        Self {
+            inner: NominalPhotonicSafetyPlaneClient::nominal(),
+            fail_pre_dispatch: std::sync::atomic::AtomicBool::new(fail_pre_dispatch),
+            pre_dispatch_calls: AtomicU64::new(0),
+            yield_on_async,
+        }
+    }
+
+    fn set_fail_pre_dispatch(&self, fail: bool) {
+        self.fail_pre_dispatch.store(fail, Ordering::SeqCst);
+    }
+
+    fn pre_dispatch_calls(&self) -> u64 {
+        self.pre_dispatch_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CapabilityChecker for ControlledDelaySafetyPlaneClient {
+    async fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision {
+        self.inner
+            .check_capability(principal, action, scope, now)
+            .await
+    }
+}
+
+#[async_trait]
+impl SafetyPlaneClient for ControlledDelaySafetyPlaneClient {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        if self.yield_on_async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        self.inner.fetch_status().await
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        self.inner.check_pre_dispatch_clamp(cmd).await
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        self.inner.verify_signed_receipt(receipt)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+        if self.yield_on_async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        if self.fail_pre_dispatch.load(Ordering::SeqCst) {
+            return Err(SafetyClientError::Rejected(
+                "pre_dispatch vetado pelo SafetyPlane de teste".into(),
+            ));
+        }
+        self.inner
+            .pre_dispatch(intent_digest, action, principal)
+            .await
+    }
+
+    async fn record_post_execution(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.inner
+            .record_post_execution(intent_digest, authorization_ref, outcome)
+            .await
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_pre_dispatch.load(Ordering::SeqCst) {
+            return Err(SafetyClientError::Rejected(
+                "pre_dispatch vetado pelo SafetyPlane de teste".into(),
+            ));
+        }
+        self.inner
+            .pre_dispatch_blocking(intent_digest, action, principal)
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.inner
+            .record_post_execution_blocking(intent_digest, authorization_ref, outcome)
+    }
+}
+
+#[tokio::test]
+async fn test_commit_photonic_handle_enforces_signed_policy_bundle_and_pre_dispatch() {
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+
+    // 1. Gate sem SignedPolicyBundle acoplado deve rejeitar commit_photonic_handle fail-closed.
+    let gate_without_bundle = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::new(NominalPhotonicSafetyPlaneClient::nominal()))
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+    let act_no_bundle = fixture_act();
+    let rc_no_bundle =
+        act_no_bundle.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+    let handle_no_bundle = sink
+        .issue_execution_handle(
+            &act_no_bundle,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+            envelope.safety_plane_epoch,
+            rc_no_bundle,
+        )
+        .expect("sink emite handle válido para teste");
+    let err_no_bundle = gate_without_bundle
+        .commit_photonic_handle(&act_no_bundle, &handle_no_bundle, &envelope)
+        .await
+        .expect_err("commit_photonic_handle sem SignedPolicyBundle deve falhar fechado");
+    assert_eq!(
+        err_no_bundle.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(sink.commit_count(), 0);
+
+    // 2. data_class fora da allowlist da política assinada deve ser rejeitado em commit_photonic_handle.
+    let gate_policy = build_gate(Arc::clone(&sink));
+    let mut bad_class_act = fixture_act();
+    bad_class_act.nonce = "nonce-commit-bad-class".into();
+    bad_class_act.data_class = "top-secret-exfil".into();
+    let rc_bad_class =
+        bad_class_act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+    let handle_bad_class = sink
+        .issue_execution_handle(
+            &bad_class_act,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+            envelope.safety_plane_epoch,
+            rc_bad_class,
+        )
+        .expect("sink emite handle para teste de data_class");
+    let err_bad_class = gate_policy
+        .commit_photonic_handle(&bad_class_act, &handle_bad_class, &envelope)
+        .await
+        .expect_err("commit_photonic_handle com data_class fora da allowlist deve falhar fechado");
+    assert_eq!(
+        err_bad_class.code,
+        PhotonicRejectionCode::RejectedDataClassNotAllowed
+    );
+    assert_eq!(sink.commit_count(), 0);
+
+    // 3. Dispositivo revogado no SignedPolicyBundle deve ser rejeitado em commit_photonic_handle.
+    let mut revoked_act = fixture_act();
+    revoked_act.nonce = "nonce-commit-revoked-dev".into();
+    revoked_act.package_id = "pkg-revoked-01".into();
+    let rc_revoked = revoked_act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+    let handle_revoked = sink
+        .issue_execution_handle(
+            &revoked_act,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+            envelope.safety_plane_epoch,
+            rc_revoked,
+        )
+        .expect("sink emite handle para teste de dispositivo revogado");
+    let err_revoked = gate_policy
+        .commit_photonic_handle(&revoked_act, &handle_revoked, &envelope)
+        .await
+        .expect_err("commit_photonic_handle para dispositivo revogado deve falhar fechado");
+    assert_eq!(err_revoked.code, PhotonicRejectionCode::RejectedStalePolicy);
+    assert_eq!(sink.commit_count(), 0);
+
+    // 4. SafetyPlane::pre_dispatch obrigatório: veto falha fechado e faz rollback pré-atuação;
+    //    após recuperação, a mesma reserva pode concluir exatamente 1 vez com pre_dispatch invocado.
+    let safety = Arc::new(ControlledDelaySafetyPlaneClient::new(true, false));
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let mut gate_safety = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+    gate_safety
+        .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle de política válido");
+
+    let mut act_ok = fixture_act();
+    act_ok.nonce = "nonce-commit-pre-dispatch-01".into();
+    let rc_ok = act_ok.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+    let handle_ok = sink
+        .issue_execution_handle(
+            &act_ok,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+            envelope.safety_plane_epoch,
+            rc_ok,
+        )
+        .expect("sink emite handle válido");
+
+    let err_veto = gate_safety
+        .commit_photonic_handle(&act_ok, &handle_ok, &envelope)
+        .await
+        .expect_err("veto de SafetyPlane::pre_dispatch deve bloquear commit_photonic_handle");
+    assert_eq!(err_veto.code, PhotonicRejectionCode::RejectedInvalidReceipt);
+    assert_eq!(safety.pre_dispatch_calls(), 1);
+    assert_eq!(
+        sink.commit_count(),
+        0,
+        "sink.commit_execution não pode ser chamado quando SafetyPlane::pre_dispatch veta"
+    );
+
+    // Recupera SafetyPlane: como a falha ocorreu ANTES de sink.commit_execution, o rollback
+    // da reserva pré-commit permite a execução nominal subsequente.
+    safety.set_fail_pre_dispatch(false);
+    let receipt = gate_safety
+        .commit_photonic_handle(&act_ok, &handle_ok, &envelope)
+        .await
+        .expect("commit_photonic_handle nominal após recuperação de pre_dispatch deve passar");
+    assert_eq!(receipt.handle_id, handle_ok.handle_id);
+    assert_eq!(safety.pre_dispatch_calls(), 2);
+    assert_eq!(sink.commit_count(), 1);
+}
+
+#[tokio::test]
+async fn test_concurrent_single_use_handle_and_nonce_allow_exactly_one_commit() {
+    let envelope = fixture_envelope();
+    let telemetry = fixture_telemetry();
+
+    // Parte A: duas chamadas concorrentes em authorize_photonic_act com o mesmo nonce.
+    let sink_auth = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let safety_auth = Arc::new(ControlledDelaySafetyPlaneClient::new(false, true));
+    let signer = fixture_policy_signer();
+    let trust_auth = fixture_policy_trust_store(&signer);
+    let bundle_auth = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let mut gate_auth = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety_auth) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink_auth) as Arc<dyn PhotonicFinalitySink>);
+    gate_auth
+        .with_photonic_policy_bundle(&bundle_auth, trust_auth, 1, FIXTURE_NOW_SECS)
+        .expect("bundle válido");
+
+    let mut act_race_nonce = fixture_act();
+    act_race_nonce.nonce = "nonce-concurrent-race-001".into();
+
+    let (r1, r2) = tokio::join!(
+        gate_auth.authorize_photonic_act(&act_race_nonce, &envelope, Some(&telemetry)),
+        gate_auth.authorize_photonic_act(&act_race_nonce, &envelope, Some(&telemetry)),
+    );
+    let auth_results = [r1, r2];
+    let ok_count = auth_results.iter().filter(|r| r.is_ok()).count();
+    let replay_count = auth_results
+        .iter()
+        .filter(|r| matches!(r, Err(err) if err.code == PhotonicRejectionCode::RejectedReplay))
+        .count();
+    assert_eq!(
+        ok_count, 1,
+        "exatamente 1 chamada concorrente com mesmo nonce deve ter sucesso"
+    );
+    assert_eq!(
+        replay_count, 1,
+        "segunda chamada concorrente com mesmo nonce deve retornar REJECTED_REPLAY"
+    );
+    assert_eq!(
+        sink_auth.commit_count(),
+        1,
+        "sink.commit_execution deve ser invocado exatamente 1 vez (anti-TOCTOU)"
+    );
+
+    // Parte B: duas chamadas concorrentes em commit_photonic_handle com o mesmo handle e nonce.
+    let sink_commit = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let safety_commit = Arc::new(ControlledDelaySafetyPlaneClient::new(false, true));
+    let trust_commit = fixture_policy_trust_store(&signer);
+    let mut gate_commit = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety_commit) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink_commit) as Arc<dyn PhotonicFinalitySink>);
+    gate_commit
+        .with_photonic_policy_bundle(&bundle_auth, trust_commit, 1, FIXTURE_NOW_SECS)
+        .expect("bundle válido");
+
+    let mut act_race_handle = fixture_act();
+    act_race_handle.nonce = "nonce-concurrent-handle-race-002".into();
+    let rc_race = act_race_handle.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+    let shared_handle = sink_commit
+        .issue_execution_handle(
+            &act_race_handle,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+            envelope.safety_plane_epoch,
+            rc_race,
+        )
+        .expect("sink emite ExecutionHandle SINGLE_USE para corrida concorrente");
+
+    let (c1, c2) = tokio::join!(
+        gate_commit.commit_photonic_handle(&act_race_handle, &shared_handle, &envelope),
+        gate_commit.commit_photonic_handle(&act_race_handle, &shared_handle, &envelope),
+    );
+    let commit_results = [c1, c2];
+    let commit_ok_count = commit_results.iter().filter(|r| r.is_ok()).count();
+    let commit_replay_count = commit_results
+        .iter()
+        .filter(|r| matches!(r, Err(err) if err.code == PhotonicRejectionCode::RejectedReplay))
+        .count();
+    assert_eq!(
+        commit_ok_count, 1,
+        "exatamente 1 chamada concorrente em commit_photonic_handle deve ter sucesso"
+    );
+    assert_eq!(
+        commit_replay_count, 1,
+        "segunda chamada concorrente em commit_photonic_handle deve retornar REJECTED_REPLAY"
+    );
+    assert_eq!(
+        sink_commit.commit_count(),
+        1,
+        "sink.commit_execution deve ser invocado exatamente 1 vez em commit_photonic_handle (anti-TOCTOU)"
     );
 }
 

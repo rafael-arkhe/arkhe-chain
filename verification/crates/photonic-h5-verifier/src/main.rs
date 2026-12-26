@@ -24,6 +24,7 @@ const PHOTONIC_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + OPTICAL_IO + V1
 const PHOTONIC_FS_STATE_CONSUMED: &str = "consumed";
 const PHOTONIC_G0_DECISION_ALLOW: &str = "allow";
 const MAX_ALLOWED_BIAS_DRIFT_CEILING_PPM: u64 = 10_000;
+const MAX_DESCRIPTOR_FRESHNESS_WINDOW_SECS: u64 = 5;
 const RING6_GENESIS_PREV_DIGEST_HEX: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -1024,9 +1025,14 @@ pub fn verify_bundle_json_text(raw_json: &str, pubkey_hex: &str) -> Value {
     if let (Some(r_ts), Some(a_ts)) = (rcpt_issued_at, act_issued_at) {
         if r_ts < a_ts {
             errors.push(
-                "FAIL_CLOSED: finality_receipt.issued_at_unix anterior a candidate_act.issued_at_unix"
+                "FAIL_CLOSED [FRESHNESS_EXPIRED]: finality_receipt.issued_at_unix anterior a candidate_act.issued_at_unix"
                     .to_string(),
             );
+        } else if r_ts.saturating_sub(a_ts) > MAX_DESCRIPTOR_FRESHNESS_WINDOW_SECS {
+            errors.push(format!(
+                "FAIL_CLOSED [FRESHNESS_EXPIRED]: idade do descritor ({} s) excede teto máximo ({MAX_DESCRIPTOR_FRESHNESS_WINDOW_SECS} s)",
+                r_ts.saturating_sub(a_ts)
+            ));
         }
     }
     if !is_valid_ascii_token(rcpt_key_id, 128) {
@@ -1427,5 +1433,19 @@ mod tests {
         let (_, other_pub) = build_valid_bundle("IETF-204", [2u8; 32]);
         let verdict_wrong_key = verify_bundle_json_text(&bundle.to_string(), &other_pub);
         assert_eq!(verdict_wrong_key["status"], "FAIL_CLOSED");
+    }
+
+    #[test]
+    fn rejects_expired_descriptor_age_above_ceiling() {
+        let (mut bundle, pubkey) = build_valid_bundle("IETF-204", [3u8; 32]);
+        bundle["candidate_act"]["issued_at_unix"] = Value::from(1u64);
+        let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
+        assert_eq!(verdict["status"], "FAIL_CLOSED", "{verdict}");
+        let errs = verdict["errors"].as_array().expect("errors deve ser array");
+        assert!(
+            errs.iter()
+                .any(|e| { e.as_str().is_some_and(|s| s.contains("FRESHNESS_EXPIRED")) }),
+            "esperado erro FRESHNESS_EXPIRED: {verdict}"
+        );
     }
 }
