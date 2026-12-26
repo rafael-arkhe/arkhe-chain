@@ -457,18 +457,21 @@ test('GovTech: expression indexes (EXPLAIN QUERY PLAN) and cursor pagination in 
  // 4. Autor só enxerga seus próprios processos e pagina sem truncamento silencioso
  const authorSeen=[];
  let authorCursor=null;
+ let authorPages=0;
  do {
-  const url=authorCursor?`govtech?limit=3&beforeRowid=${encodeURIComponent(authorCursor)}`:'govtech?limit=3';
+  const url=authorCursor?`govtech?limit=15&beforeRowid=${encodeURIComponent(authorCursor)}`:'govtech?limit=15';
   const page=await request(url,'author');
   assert.equal(page.status,200);
   assert.equal(page.value.caseCount,authorTotalCases);
-  assert.ok(page.value.cases.length<=3);
+  assert.ok(page.value.cases.length<=15);
   for(const item of page.value.cases){
    assert.equal(item.authorId,authorUser.id,'autor não pode visualizar processos de terceiros');
   }
   authorSeen.push(...page.value.cases.map(item=>item.id));
   authorCursor=page.value.nextCursor;
+  authorPages++;
  } while(authorCursor!==null);
+ assert.ok(authorPages>=2,'autor deve percorrer múltiplas páginas via nextCursor');
  assert.equal(authorSeen.length,authorTotalCases);
  assert.equal(new Set(authorSeen).size,authorTotalCases);
 
@@ -484,8 +487,11 @@ test('GovTech: expression indexes (EXPLAIN QUERY PLAN) and cursor pagination in 
  assert.equal(limitedJournalHttp.value.journal.length,1);
 
  // 6. Validação fail-closed (HTTP 400) para parâmetros de paginação inválidos
- for(const badQuery of ['limit=0','limit=-1','limit=101','limit=abc','beforeRowid=0','beforeRowid=-5','beforeRowid=abc','journalLimit=0','journalLimit=101']){
-  const res=await request(`govtech?${badQuery}`,'owner');
+ for(const badOpts of [{caseLimit:0},{caseLimit:-1},{caseLimit:101},{caseLimit:'abc'},{beforeRowid:0},{beforeRowid:-5},{beforeRowid:'abc'},{journalLimit:0},{journalLimit:101}]){
+  assert.throws(()=>govState(ownerUser,badOpts),err=>err?.status===400,`esperado status 400 em govState para ${JSON.stringify(badOpts)}`);
+ }
+ for(const badQuery of ['limit=101','beforeRowid=abc','journalLimit=0']){
+  const res=await request(`govtech?${badQuery}`,'reviewer');
   assert.equal(res.status,400,`esperado HTTP 400 para ?${badQuery}`);
  }
 });

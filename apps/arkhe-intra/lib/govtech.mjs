@@ -68,6 +68,8 @@ function init(connection = db()) {
       conn.exec('ALTER TABLE gov_cases ADD COLUMN expires_at INTEGER');
     }
     conn.exec(`CREATE INDEX IF NOT EXISTS gov_cases_expires_at ON gov_cases(expires_at);
+      CREATE INDEX IF NOT EXISTS gov_cases_author_id ON gov_cases(json_extract(value, '$.authorId'));
+      CREATE INDEX IF NOT EXISTS gov_cases_status_agency ON gov_cases(json_extract(value, '$.status'), json_extract(value, '$.agency'));
       CREATE INDEX IF NOT EXISTS gov_subject_keys_expires_at ON gov_subject_keys(expires_at);`);
     const value = { revision:1, stopped:false, policies:agencies.map(a => ({ agency:a.id, limit:10000000, humanAbove:500000, maxItems:256 })) };
     conn.prepare('INSERT OR IGNORE INTO gov_config VALUES(1,?)').run(JSON.stringify(value));
@@ -78,7 +80,12 @@ const config = () => JSON.parse(db().prepare('SELECT value FROM gov_config WHERE
 const save = (c, expiresAtMs = c.expiresAt ? Date.parse(c.expiresAt) : null, connection = db()) =>
   connection.prepare('INSERT INTO gov_cases(id,value,expires_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, expires_at=COALESCE(excluded.expires_at, gov_cases.expires_at)')
     .run(c.id, JSON.stringify(c), Number.isFinite(expiresAtMs) ? expiresAtMs : null);
-const all = () => db().prepare('SELECT value FROM gov_cases ORDER BY rowid DESC').all().map(r=>JSON.parse(r.value));
+function parsePositiveIntOption(value, name, max = Number.MAX_SAFE_INTEGER) {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+  fail(Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= max, 400, `Parâmetro ${name} inválido.`);
+  return parsed;
+}
 function read(user, id) {
   const row = db().prepare('SELECT value FROM gov_cases WHERE id = ?').get(id);
   const c = row ? JSON.parse(row.value) : null;
@@ -142,27 +149,40 @@ export function govEventIntegrity(connection = db()) {
   return checkGovEventsIntegrity(connection);
 }
 export function govState(user, { caseLimit = GOV_STATE_CASE_LIMIT, journalLimit = GOV_STATE_JOURNAL_LIMIT, beforeRowid = null } = {}) {
-  void caseLimit;
-  void journalLimit;
-  void beforeRowid;
+  const parsedCaseLimit = parsePositiveIntOption(caseLimit, 'caseLimit', GOV_STATE_CASE_LIMIT);
+  fail(parsedCaseLimit !== null, 400, 'Parâmetro caseLimit inválido.');
+  const parsedJournalLimit = parsePositiveIntOption(journalLimit, 'journalLimit', GOV_STATE_JOURNAL_LIMIT);
+  fail(parsedJournalLimit !== null, 400, 'Parâmetro journalLimit inválido.');
+  const parsedBeforeRowid = parsePositiveIntOption(beforeRowid, 'beforeRowid');
   const connection = db();
   init(connection);
   const cfg = config();
   const isElevated = elevated(user);
-  const cases = all().filter(c => isElevated || c.authorId === user.id);
-  const caseCount = cases.length;
-  const nextCursor = null;
-  const visibleCaseIds = new Set(cases.map(c => c.id));
+  const caseCount = isElevated
+    ? connection.prepare('SELECT COUNT(*) AS count FROM gov_cases').get().count
+    : connection.prepare("SELECT COUNT(*) AS count FROM gov_cases WHERE json_extract(value, '$.authorId') = ?").get(user.id).count;
+  const caseRows = isElevated
+    ? (parsedBeforeRowid !== null
+        ? connection.prepare('SELECT rowid, value FROM gov_cases WHERE rowid < ? ORDER BY rowid DESC LIMIT ?').all(parsedBeforeRowid, parsedCaseLimit + 1)
+        : connection.prepare('SELECT rowid, value FROM gov_cases ORDER BY rowid DESC LIMIT ?').all(parsedCaseLimit + 1))
+    : (parsedBeforeRowid !== null
+        ? connection.prepare("SELECT rowid, value FROM gov_cases WHERE json_extract(value, '$.authorId') = ? AND rowid < ? ORDER BY rowid DESC LIMIT ?").all(user.id, parsedBeforeRowid, parsedCaseLimit + 1)
+        : connection.prepare("SELECT rowid, value FROM gov_cases WHERE json_extract(value, '$.authorId') = ? ORDER BY rowid DESC LIMIT ?").all(user.id, parsedCaseLimit + 1));
+  const hasMoreCases = caseRows.length > parsedCaseLimit;
+  const pageRows = hasMoreCases ? caseRows.slice(0, parsedCaseLimit) : caseRows;
+  const cases = pageRows.map(r => JSON.parse(r.value));
+  const nextCursor = hasMoreCases && pageRows.length > 0 ? String(pageRows.at(-1).rowid) : null;
   const integrity = govEventIntegrity(connection);
   const eventCount = connection.prepare('SELECT COUNT(*) AS count FROM gov_events').get().count;
   const events = isElevated
     ? connection.prepare('SELECT * FROM gov_events ORDER BY seq DESC LIMIT ?').all(GOV_STATE_EVENT_LIMIT).map(e => ({ ...e, event: JSON.parse(e.payload) }))
     : [];
-  const journal = connection
-    .prepare('SELECT value FROM gov_journal ORDER BY rowid DESC')
-    .all()
-    .map(r => JSON.parse(r.value))
-    .filter(j => visibleCaseIds.has(j.caseId));
+  const journal = isElevated
+    ? connection.prepare('SELECT value FROM gov_journal ORDER BY rowid DESC LIMIT ?').all(parsedJournalLimit).map(r => JSON.parse(r.value))
+    : connection
+        .prepare("SELECT j.value FROM gov_journal j INNER JOIN gov_cases c ON c.id = j.case_id WHERE json_extract(c.value, '$.authorId') = ? ORDER BY j.rowid DESC LIMIT ?")
+        .all(user.id, parsedJournalLimit)
+        .map(r => JSON.parse(r.value));
   return { user, agencies, kinds, config: cfg, cases, caseCount, nextCursor, pilot: isElevated ? JSON.parse(connection.prepare('SELECT value FROM gov_pilot WHERE id=1').get().value) : null, integrity, eventCount, events, journal, mode: 'synthetic', organizationMode: 'single-org', qualifications, connectors: [{ name: 'SIAFE / e-GP / SEI', state: 'Simulado', detail: 'Execução local persistente; nenhum ato enviado ao Estado.' }, { name: 'gov.br / ICP-Brasil', state: 'Pendente', detail: 'Sessão local e assinatura Ed25519; sem identidade jurídica validada.' }, { name: 'TEE / HSM nacional', state: 'Pendente', detail: 'Infraestrutura protegida não provisionada.' }, { name: 'SCITT / WIMSE / pós-quântica', state: 'Planejado', detail: 'Sem declaração de conformidade ou envelope híbrido.' }] };
 }
 export function govPilot(user,input) {
@@ -210,7 +230,11 @@ export function govSettings(user,input) {
       p.limit=input.limit;p.humanAbove=input.humanAbove;
     } else fail(false,400,'Ação inválida.');
     cfg.revision++;db().prepare('UPDATE gov_config SET value=? WHERE id=1').run(JSON.stringify(cfg));append(user,input.action==='stop'?'emergency-stop':'policy-updated',null,{revision:cfg.revision,stopped:cfg.stopped,agency:input.agency||null});
-    for(const c of all().filter(c=>c.status==='authorized'&&(input.action==='stop'||c.agency===input.agency))) {
+    const authorizedRows = input.action === 'stop'
+      ? db().prepare("SELECT value FROM gov_cases WHERE json_extract(value, '$.status') = 'authorized' ORDER BY rowid DESC").all()
+      : db().prepare("SELECT value FROM gov_cases WHERE json_extract(value, '$.status') = 'authorized' AND json_extract(value, '$.agency') = ? ORDER BY rowid DESC").all(input.agency);
+    for (const row of authorizedRows) {
+      const c = JSON.parse(row.value);
       c.status='revalidation_required';c.review=null;c.revision++;save(c);
       append(user,'authorization-invalidated',c,{status:c.status,proposalDigest:c.digest,policyDigest:c.proof?.policyDigest||null,review:null,receipt:c.receipt,policyRevision:cfg.revision,reason:input.action==='stop'?'emergency-stop':'policy-updated'});
     }

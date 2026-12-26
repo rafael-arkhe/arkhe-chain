@@ -1794,3 +1794,17 @@ test('GovtechShell e GovtechApp bloqueiam reentrância no logout e no retry isFe
   );
 });
 
+test('GovtechApp consome caseCount, nextCursor e paginação explícita por beforeRowid sem truncamento silencioso', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.ok(appSrc.includes('data.caseCount'), 'GovtechApp deve exibir data.caseCount como total de processos');
+  assert.ok(appSrc.includes('data?.nextCursor'), 'GovtechApp deve consumir nextCursor retornado por /api/govtech');
+  assert.ok(
+    appSrc.includes('govtech?beforeRowid=${encodeURIComponent(effectiveNextCursor)}'),
+    'GovtechApp deve solicitar a página seguinte via beforeRowid',
+  );
+  assert.ok(
+    appSrc.includes('Carregar mais processos') && appSrc.includes('disabled={loadingMore || busy}'),
+    'GovtechApp deve oferecer botão explícito para carregar mais processos sem reentrância',
+  );
+});
+
