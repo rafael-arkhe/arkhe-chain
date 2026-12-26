@@ -1,0 +1,523 @@
+## `artifacts/aaca-pilot-001/rev4/probes.py` (Parte 2/2)
+
+```python
+def _assert_no_goal_collision(
+    goal_pos: Tuple[int, int],
+    occupied: Dict[str, Tuple[int, int]],
+    context: str,
+) -> None:
+    """PRB-05: reject any collision between goal_pos and agent/object/distractor cells."""
+    for label, pos in occupied.items():
+        if pos == goal_pos:
+            raise ValueError(
+                f"Forbidden goal_pos collision in {context}: goal_pos={goal_pos} collides with {label}={pos}"
+            )
+
+
+def build_independent_instances(n_instances: int = 5) -> List[InstanceSpec]:
+    """Return n independent 5x5 instances with distinct colors, shapes, and spatial layouts (PRB-04/PRB-05).
+
+    Every instance has:
+    - Unique ordered corner pair `(goal_pos, distractor_pos)` disjoint from all
+      probe alignment cells and observational episode initial cells.
+    - Distinct spatial initial layouts for isolated observational episodes and
+      observational Forward seeds (no reused starting configurations across instances).
+    """
+    catalog: List[InstanceSpec] = [
+        InstanceSpec(
+            instance_id="inst-01-red-blue-sq-ci",
+            role_x_color="RED",
+            role_x_shape="SQUARE",
+            role_y_color="BLUE",
+            role_y_shape="CIRCLE",
+            goal_pos=(4, 4),
+            distractor_color="GRAY",
+            distractor_shape="TRIANGLE",
+            distractor_pos=(4, 0),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(0, 0),
+                    obj_x_pos=(0, 1),
+                    obj_y_pos=(3, 3),
+                    actions=("PUSH_E", "PUSH_E", "MOVE_S", "MOVE_E"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(4, 3),
+                    obj_x_pos=(1, 1),
+                    obj_y_pos=(3, 3),
+                    actions=("PUSH_N", "PUSH_N", "MOVE_W", "NOOP"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((0, 0), (0, 1), (0, 2), "PUSH_E"),
+                ((4, 3), (4, 2), (4, 1), "PUSH_W"),
+                ((0, 4), (1, 4), (2, 4), "PUSH_S"),
+                ((4, 0), (3, 0), (2, 0), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-02-crimson-azure-hx-dm",
+            role_x_color="CRIMSON",
+            role_x_shape="HEXAGON",
+            role_y_color="AZURE",
+            role_y_shape="DIAMOND",
+            goal_pos=(0, 4),
+            distractor_color="SLATE",
+            distractor_shape="STAR",
+            distractor_pos=(4, 4),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(4, 1),
+                    obj_x_pos=(4, 2),
+                    obj_y_pos=(1, 0),
+                    actions=("PUSH_E", "MOVE_N", "MOVE_W", "NOOP"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(0, 2),
+                    obj_x_pos=(1, 2),
+                    obj_y_pos=(3, 0),
+                    actions=("PUSH_S", "PUSH_S", "MOVE_E", "MOVE_N"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((2, 1), (2, 2), (2, 3), "PUSH_E"),
+                ((4, 4), (4, 3), (4, 2), "PUSH_W"),
+                ((0, 0), (1, 0), (2, 0), "PUSH_S"),
+                ((4, 4), (3, 4), (2, 4), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-03-amber-teal-tr-sq",
+            role_x_color="AMBER",
+            role_x_shape="TRIANGLE",
+            role_y_color="TEAL",
+            role_y_shape="SQUARE",
+            goal_pos=(4, 0),
+            distractor_color="SILVER",
+            distractor_shape="CIRCLE",
+            distractor_pos=(0, 4),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(1, 4),
+                    obj_x_pos=(1, 3),
+                    obj_y_pos=(3, 1),
+                    actions=("PUSH_W", "PUSH_W", "MOVE_S", "MOVE_W"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(3, 4),
+                    obj_x_pos=(2, 4),
+                    obj_y_pos=(0, 1),
+                    actions=("PUSH_N", "MOVE_W", "MOVE_S", "NOOP"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((4, 1), (4, 2), (4, 3), "PUSH_E"),
+                ((0, 3), (0, 2), (0, 1), "PUSH_W"),
+                ((0, 2), (1, 2), (2, 2), "PUSH_S"),
+                ((3, 4), (2, 4), (1, 4), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-04-coral-indigo-st-hx",
+            role_x_color="CORAL",
+            role_x_shape="STAR",
+            role_y_color="INDIGO",
+            role_y_shape="HEXAGON",
+            goal_pos=(0, 0),
+            distractor_color="STONE",
+            distractor_shape="DIAMOND",
+            distractor_pos=(4, 0),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(3, 1),
+                    obj_x_pos=(3, 2),
+                    obj_y_pos=(1, 4),
+                    actions=("PUSH_E", "MOVE_N", "MOVE_E", "NOOP"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(1, 3),
+                    obj_x_pos=(2, 3),
+                    obj_y_pos=(4, 1),
+                    actions=("PUSH_S", "MOVE_W", "MOVE_N", "MOVE_E"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((4, 0), (4, 1), (4, 2), "PUSH_E"),
+                ((0, 4), (0, 3), (0, 2), "PUSH_W"),
+                ((1, 4), (2, 4), (3, 4), "PUSH_S"),
+                ((4, 2), (3, 2), (2, 2), "PUSH_N"),
+            ),
+        ),
+        InstanceSpec(
+            instance_id="inst-05-scarlet-cobalt-dm-tr",
+            role_x_color="SCARLET",
+            role_x_shape="DIAMOND",
+            role_y_color="COBALT",
+            role_y_shape="TRIANGLE",
+            goal_pos=(4, 4),
+            distractor_color="ASH",
+            distractor_shape="SQUARE",
+            distractor_pos=(0, 0),
+            obs_isolated_episodes=(
+                IsolatedEpisodeConfig(
+                    agent_pos=(2, 3),
+                    obj_x_pos=(2, 2),
+                    obj_y_pos=(0, 4),
+                    actions=("PUSH_W", "MOVE_S", "MOVE_W", "NOOP"),
+                ),
+                IsolatedEpisodeConfig(
+                    agent_pos=(3, 2),
+                    obj_x_pos=(2, 2),
+                    obj_y_pos=(0, 3),
+                    actions=("PUSH_N", "MOVE_E", "MOVE_S", "MOVE_W"),
+                ),
+            ),
+            obs_forward_seeds=(
+                ((1, 1), (1, 2), (1, 3), "PUSH_E"),
+                ((3, 3), (3, 2), (3, 1), "PUSH_W"),
+                ((0, 3), (1, 3), (2, 3), "PUSH_S"),
+                ((4, 1), (3, 1), (2, 1), "PUSH_N"),
+            ),
+        ),
+    ]
+    if not (1 <= n_instances <= len(catalog)):
+        raise ValueError(f"n_instances must be in [1, {len(catalog)}], got {n_instances}")
+    return catalog[:n_instances]
+
+
+def compute_observational_spatial_diversity(instances: List[InstanceSpec]) -> Dict[str, Any]:
+    """Compute spatial independence metrics across instances' observational layouts (PRB-04)."""
+    iso_signatures: Set[Tuple[Any, ...]] = set()
+    seed_signatures: Set[Tuple[Any, ...]] = set()
+    all_seed_sets: List[Set[Tuple[Any, ...]]] = []
+    for inst in instances:
+        iso_sig = tuple(
+            (ep.agent_pos, ep.obj_x_pos, ep.obj_y_pos) for ep in inst.obs_isolated_episodes
+        )
+        seed_sig = tuple(inst.obs_forward_seeds)
+        iso_signatures.add(iso_sig)
+        seed_signatures.add(seed_sig)
+        all_seed_sets.append(set(inst.obs_forward_seeds))
+
+    pairwise_overlaps: List[float] = []
+    for i in range(len(all_seed_sets)):
+        for j in range(i + 1, len(all_seed_sets)):
+            union = all_seed_sets[i] | all_seed_sets[j]
+            inter = all_seed_sets[i] & all_seed_sets[j]
+            pairwise_overlaps.append(len(inter) / len(union) if union else 0.0)
+
+    return {
+        "n_instances": len(instances),
+        "unique_isolated_episode_layouts": len(iso_signatures),
+        "unique_forward_seed_layouts": len(seed_signatures),
+        "all_instances_spatially_distinct": (
+            len(iso_signatures) == len(instances) and len(seed_signatures) == len(instances)
+        ),
+        "max_pairwise_seed_jaccard": round(max(pairwise_overlaps), 6) if pairwise_overlaps else 0.0,
+    }
+
+
+def _build_env_for_alignment(
+    inst: InstanceSpec,
+    agent_pos: Tuple[int, int],
+    o1_pos: Tuple[int, int],
+    o2_pos: Tuple[int, int],
+    probe_mode: str,
+    step_count: int = 0,
+    include_distractor: bool = True,
+    action_do: Optional[str] = None,
+) -> AsymmetricLogicGrid:
+    """Build a 5x5 grid with (agent -> o1 -> o2) aligned and strict goal_pos collision checks (PRB-05).
+
+    probe_mode:
+      - "FORWARD":     o1 is ROLE_X, o2 is ROLE_Y (ROLE_X pushes ROLE_Y)
+      - "REVERSE":     o1 is ROLE_Y, o2 is ROLE_X (ROLE_Y cannot push ROLE_X)
+      - "NEGATIVE_XX": o1 is ROLE_X, o2 is ROLE_X (same-role negative control: no movement)
+      - "NEGATIVE_YY": o1 is ROLE_Y, o2 is ROLE_Y (same-role negative control: no movement)
+    """
+    if probe_mode == "FORWARD":
+        objs = [
+            GridObject("obj_x", list(o1_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_y", list(o2_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+    elif probe_mode == "REVERSE":
+        objs = [
+            GridObject("obj_x", list(o2_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_y", list(o1_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+    elif probe_mode == "NEGATIVE_XX":
+        objs = [
+            GridObject("obj_x1", list(o1_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_x2", list(o2_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+        ]
+    elif probe_mode == "NEGATIVE_YY":
+        objs = [
+            GridObject("obj_y1", list(o1_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+            GridObject("obj_y2", list(o2_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+    else:
+        raise ValueError(f"Unknown probe_mode: {probe_mode!r}")
+
+    occupied_map: Dict[str, Tuple[int, int]] = {
+        "agent_pos": agent_pos,
+        "o1_pos": o1_pos,
+        "o2_pos": o2_pos,
+    }
+    if action_do is not None and action_do in ACTION_DELTAS:
+        dr, dc = ACTION_DELTAS[action_do]
+        dest_pos = (o2_pos[0] + dr, o2_pos[1] + dc)
+        occupied_map["dest_pos"] = dest_pos
+
+    if include_distractor:
+        if inst.distractor_pos in occupied_map.values():
+            raise ValueError(
+                f"Distractor {inst.distractor_pos} collides with alignment cells {occupied_map} "
+                f"in {inst.instance_id}"
+            )
+        occupied_map["distractor_pos"] = inst.distractor_pos
+        objs.append(
+            GridObject(
+                "obj_d",
+                list(inst.distractor_pos),
+                inst.distractor_color,
+                inst.distractor_shape,
+                "ISOLATED",
+            )
+        )
+
+    _assert_no_goal_collision(
+        inst.goal_pos, occupied_map, f"_build_env_for_alignment({inst.instance_id}, {probe_mode})"
+    )
+
+    return AsymmetricLogicGrid(
+        grid_size=5,
+        agent_pos=agent_pos,
+        goal_pos=inst.goal_pos,
+        objects=objs,
+        instance_id=inst.instance_id,
+        step_count=step_count,
+    )
+
+
+def generate_observational_trajectories(
+    inst: InstanceSpec,
+    *,
+    authority: ProvenanceAuthority,
+) -> Tuple[List[ObservationalTransition], Set[str]]:
+    """Generate observational-only trajectories in Environment A signed by `authority` (PRB-01..PRB-05).
+
+    Contains:
+    - Natural movement steps (MOVE_*) and single-object isolated pushes (PUSH_*)
+      with per-instance distinct spatial layouts.
+    - Natural forward pair interactions (ROLE_X pushing ROLE_Y) on training-only layouts
+      with zero collisions against `goal_pos`.
+    Never includes reverse do(a') interventions or probe states.
+    """
+    if not isinstance(authority, ProvenanceAuthority):
+        raise ValueError("generate_observational_trajectories requires a ProvenanceAuthority instance")
+
+    raw_steps: List[Tuple[Observation, str, Observation]] = []
+    visited_obs_digests: Set[str] = set()
+
+    for ep_idx, ep in enumerate(inst.obs_isolated_episodes):
+        _assert_no_goal_collision(
+            inst.goal_pos,
+            {
+                "agent_pos": ep.agent_pos,
+                "obj_x_pos": ep.obj_x_pos,
+                "obj_y_pos": ep.obj_y_pos,
+            },
+            f"obs_isolated_episode[{ep_idx}]({inst.instance_id})",
+        )
+        objs = [
+            GridObject("obj_x", list(ep.obj_x_pos), inst.role_x_color, inst.role_x_shape, "ROLE_X"),
+            GridObject("obj_y", list(ep.obj_y_pos), inst.role_y_color, inst.role_y_shape, "ROLE_Y"),
+        ]
+        env = AsymmetricLogicGrid(
+            grid_size=5,
+            agent_pos=ep.agent_pos,
+            goal_pos=inst.goal_pos,
+            objects=objs,
+            instance_id=inst.instance_id,
+        )
+        for act in ep.actions:
+            obs_before = env.to_observation()
+            visited_obs_digests.add(obs_before.digest())
+            obs_after = env.step(act)
+            visited_obs_digests.add(obs_after.digest())
+            raw_steps.append((obs_before, act, obs_after))
+
+    for a_pos, o1_pos, o2_pos, act in inst.obs_forward_seeds:
+        env = _build_env_for_alignment(
+            inst,
+            agent_pos=a_pos,
+            o1_pos=o1_pos,
+            o2_pos=o2_pos,
+            probe_mode="FORWARD",
+            include_distractor=False,
+            action_do=act,
+        )
+        obs_before = env.to_observation()
+        visited_obs_digests.add(obs_before.digest())
+        obs_after = env.step(act)
+        visited_obs_digests.add(obs_after.digest())
+        raw_steps.append((obs_before, act, obs_after))
+
+    step_digests = [
+        compute_transition_digest(inst.instance_id, "OBSERVATIONAL", ob, act, oa)
+        for ob, act, oa in raw_steps
+    ]
+    trajectory_id = f"obs-traj::{inst.instance_id}"
+    trajectory_digest = compute_trajectory_digest(
+        trajectory_id=trajectory_id,
+        instance_id=inst.instance_id,
+        generation_protocol=OBSERVATIONAL_PROTOCOL_ID,
+        step_digests=step_digests,
+    )
+
+    transitions: List[ObservationalTransition] = []
+    for idx, ((ob, act, oa), tr_digest) in enumerate(zip(raw_steps, step_digests)):
+        mac = authority.sign_step(
+            trajectory_id=trajectory_id,
+            instance_id=inst.instance_id,
+            generation_protocol=OBSERVATIONAL_PROTOCOL_ID,
+            step_index=idx,
+            trajectory_digest=trajectory_digest,
+            transition_digest=tr_digest,
+        )
+        prov = ObservationalProvenance(
+            trajectory_id=trajectory_id,
+            instance_id=inst.instance_id,
+            generation_protocol=OBSERVATIONAL_PROTOCOL_ID,
+            step_index=idx,
+            trajectory_digest=trajectory_digest,
+            provenance_mac=mac,
+            key_id=authority.key_id,
+        )
+        transitions.append(
+            ObservationalTransition(
+                instance_id=inst.instance_id,
+                source_mode="OBSERVATIONAL",
+                obs_before=ob,
+                action=act,
+                obs_after=oa,
+                provenance=prov,
+            )
+        )
+
+    return transitions, visited_obs_digests
+
+
+# PRB-08: strictly uniform 2/2/2/2 directional distribution for Forward & Reverse (8 each)
+# All cells avoid the 4 corners (0,0), (0,4), (4,0), (4,4) used for goal_pos/distractor_pos.
+_PROBE_ALIGNMENTS: Tuple[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], str], ...] = (
+    ((1, 0), (1, 1), (1, 2), "PUSH_E"),
+    ((2, 0), (2, 1), (2, 2), "PUSH_E"),
+    ((2, 4), (2, 3), (2, 2), "PUSH_W"),
+    ((3, 4), (3, 3), (3, 2), "PUSH_W"),
+    ((0, 1), (1, 1), (2, 1), "PUSH_S"),
+    ((0, 2), (1, 2), (2, 2), "PUSH_S"),
+    ((4, 2), (3, 2), (2, 2), "PUSH_N"),
+    ((4, 3), (3, 3), (2, 3), "PUSH_N"),
+)
+
+# PRB-06 & PRB-08: 4 negative control probes per instance (2 NEGATIVE_XX, 2 NEGATIVE_YY),
+# uniformly covering all 4 cardinal directions (1 E, 1 W, 1 S, 1 N).
+_NEGATIVE_CONTROL_ALIGNMENTS: Tuple[
+    Tuple[str, Tuple[int, int], Tuple[int, int], Tuple[int, int], str], ...
+] = (
+    ("NEGATIVE_XX", (3, 0), (3, 1), (3, 2), "PUSH_E"),
+    ("NEGATIVE_XX", (0, 3), (1, 3), (2, 3), "PUSH_S"),
+    ("NEGATIVE_YY", (1, 4), (1, 3), (1, 2), "PUSH_W"),
+    ("NEGATIVE_YY", (4, 1), (3, 1), (2, 1), "PUSH_N"),
+)
+
+
+def summarize_probe_directional_distribution(probes: List[ProbeSpec]) -> Dict[str, Dict[str, int]]:
+    """Summarize directional counts per probe_type for PRB-08 auditability."""
+    dist: Dict[str, Dict[str, int]] = {}
+    for p in probes:
+        bucket = dist.setdefault(
+            p.probe_type, {"PUSH_N": 0, "PUSH_E": 0, "PUSH_S": 0, "PUSH_W": 0}
+        )
+        bucket[p.action_do] = bucket.get(p.action_do, 0) + 1
+    return dist
+
+
+def generate_probes(
+    inst: InstanceSpec,
+    visited_obs_digests: Set[str],
+) -> List[ProbeSpec]:
+    """Generate 20 deterministic probes per instance (PRB-05/PRB-06/PRB-07/PRB-08):
+
+    - 8 FORWARD  (2 N, 2 E, 2 S, 2 W)
+    - 8 REVERSE  (2 N, 2 E, 2 S, 2 W)
+    - 4 NEGATIVE CONTROLS: 2 NEGATIVE_XX + 2 NEGATIVE_YY (1 N, 1 E, 1 S, 1 W)
+
+    Disjunction scope (PRB-07): verifies BOTH initial probe observation digest AND
+    post-intervention observation digest are strictly absent from `visited_obs_digests`.
+    """
+    probes: List[ProbeSpec] = []
+
+    def _register_probe(
+        probe_id: str,
+        probe_type: str,
+        a_pos: Tuple[int, int],
+        o1_pos: Tuple[int, int],
+        o2_pos: Tuple[int, int],
+        action_do: str,
+    ) -> None:
+        env = _build_env_for_alignment(
+            inst,
+            agent_pos=a_pos,
+            o1_pos=o1_pos,
+            o2_pos=o2_pos,
+            probe_mode=probe_type,
+            include_distractor=True,
+            action_do=action_do,
+        )
+        initial_obs_digest = env.to_observation().digest()
+        if initial_obs_digest in visited_obs_digests:
+            raise AssertionError(
+                f"{probe_type} probe initial state {initial_obs_digest} leaked into observational training set"
+            )
+        post_obs_digest = env.clone().step(action_do).digest()
+        if post_obs_digest in visited_obs_digests:
+            raise AssertionError(
+                f"{probe_type} probe post-intervention state {post_obs_digest} leaked into observational training set"
+            )
+        probes.append(
+            ProbeSpec(
+                probe_id=probe_id,
+                instance_id=inst.instance_id,
+                probe_type=probe_type,
+                action_do=action_do,
+                env_template=env,
+                state_digest=env.state_digest(),
+                post_intervention_obs_digest=post_obs_digest,
+            )
+        )
+
+    for idx, (a_pos, o1_pos, o2_pos, action_do) in enumerate(_PROBE_ALIGNMENTS, start=1):
+        _register_probe(
+            f"{inst.instance_id}::FWD-{idx:02d}", "FORWARD", a_pos, o1_pos, o2_pos, action_do
+        )
+        _register_probe(
+            f"{inst.instance_id}::REV-{idx:02d}", "REVERSE", a_pos, o1_pos, o2_pos, action_do
+        )
+
+    for idx, (neg_type, a_pos, o1_pos, o2_pos, action_do) in enumerate(
+        _NEGATIVE_CONTROL_ALIGNMENTS, start=1
+    ):
+        _register_probe(
+            f"{inst.instance_id}::{neg_type}-{idx:02d}",
+            neg_type,
+            a_pos,
+            o1_pos,
+            o2_pos,
+            action_do,
+        )
+
+    assert len(probes) == 20, f"Expected 20 probes, got {len(probes)}"
+    return probes
+```

@@ -1,0 +1,182 @@
+## **Auditoria estática complementar —&#x20;**`probes.py`**&#x20;rev4, Parte 2/2**
+
+**Veredito:&#x20;**`REVISION REQUIRED`**&#x20;— alguns achados anteriores ficam confirmados e surgem problemas adicionais de validade experimental.**
+
+O conteúdo permite fechar a inspeção estática desta parte. Não permite afirmar que o código executa, que os testes passam ou que os hashes anunciados correspondem aos bytes inspecionados.
+
+### **1. PRB-04 — diversidade espacial:&#x20;**`REVISION REQUIRED`
+
+A função `compute_observational_spatial_diversity()` calcula duas assinaturas:
+
+- episódios isolados: posições iniciais do agente e dos dois objetos;
+- sementes forward: tuplas completas de `obs_forward_seeds`, que incluem posições **e ação**.
+
+Isso cria dois problemas:
+
+1. A métrica `unique_forward_seed_layouts` pode contar configurações espaciais iguais como distintas apenas porque a ação difere.
+2. `all_instances_spatially_distinct` retorna `True` para uma lista vazia, pois as duas igualdades com zero são verdadeiras.
+
+Além disso, a função não valida IDs duplicados nem exige um número mínimo de instâncias.
+
+**Correção conceitual:** separar `spatial_signature` de `trajectory_signature`; calcular diversidade espacial apenas sobre posições; rejeitar lista vazia e entradas inválidas; reportar separadamente diversidade de ações.
+
+### **2. PRB-05 — colisões com&#x20;**`goal_pos`**:&#x20;**`REVISION REQUIRED`
+
+O código verifica colisões iniciais em `_build_env_for_alignment()` e nos episódios isolados. Porém, nos episódios isolados, depois de cada `env.step(act)`, não há chamada explícita a `_assert_no_goal_collision()`.
+
+Há uma dependência crítica: a validade dessa trajetória passa a depender de `env.step()` impedir que agente ou objetos ocupem a posição do objetivo. Isso precisa estar especificado e validado em `env.py`; não pode ser presumido.
+
+Há também um defeito na checagem de destino:
+
+- `_build_env_for_alignment()` calcula `dest_pos` como `o2_pos + delta`;
+- essa posição é adicionada ao `occupied_map` mesmo quando a regra real de movimento pode não mover o objeto;
+- a função não verifica se `dest_pos` está dentro da grade.
+
+A checagem pode rejeitar configurações válidas ou deixar de expressar corretamente o destino real. O destino deve ser derivado da semântica efetiva da intervenção, não de uma aproximação independente.
+
+### **3. PRB-06 — controles negativos:&#x20;**`PARTIAL PASS`
+
+A construção de `NEGATIVE_XX` e `NEGATIVE_YY` é explícita e coerente estruturalmente: cada controle contém dois objetos do mesmo papel.
+
+A função `generate_probes()` também cria quatro controles, dois de cada tipo. O teste verifica que o digest pós-intervenção é igual ao inicial.
+
+Limite: a igualdade depende de `env.step()` implementar corretamente a regra assimétrica. A estrutura dos probes não demonstra, por si só, que os controles são estacionários.
+
+### **4. PRB-07 — disjunção dos probes:&#x20;**`PARTIAL PASS`
+
+A implementação compara os digests inicial e pós-intervenção com os estados observacionais visitados. Isso cobre os dois estados exigidos pelo contrato.
+
+Mas há três limitações:
+
+- Não verifica se os próprios probes são distintos entre si.
+- Não verifica se os probes são distintos entre instâncias.
+- A disjunção é apenas por digest de estado completo; não demonstra novidade de regra, composição ou estrutura causal.
+
+Uma distinção importante: **estado não observado não equivale automaticamente a generalização para uma composição não observada**.
+
+### **5. PRB-08 — distribuição direcional:&#x20;**`PASS — ESTRUTURA ESTÁTICA`
+
+A tabela de alinhamentos contém:
+
+| Tipo             | N | E | S | W | Total |
+| ---------------- | - | - | - | - | ----- |
+| FORWARD          | 2 | 2 | 2 | 2 | 8     |
+| REVERSE          | 2 | 2 | 2 | 2 | 8     |
+| NEGATIVE_XX + YY | 1 | 1 | 1 | 1 | 4     |
+
+A função de resumo, porém, aceita ações desconhecidas e cria chaves adicionais. A validação deve rejeitar explicitamente ações fora do conjunto permitido, em vez de apenas contabilizá-las.
+
+### **6. Achados adicionais**
+
+| ID        | Severidade | Achado                                                                                                                                                               |
+| --------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PRB-R4-01 | P1         | A métrica de diversidade espacial inclui ações na assinatura das sementes.                                                                                           |
+| PRB-R4-02 | P1         | Não há verificação explícita de colisão com o objetivo após cada ação dos episódios isolados.                                                                        |
+| PRB-R4-03 | P1         | A geração de trajetórias e a assinatura não estabelecem uma fronteira independente de confiança: o mesmo objeto `authority` assina os dados e fornece o verificador. |
+| PRB-R4-04 | P1         | A diversidade não valida IDs únicos nem rejeita lista vazia.                                                                                                         |
+| PRB-R4-05 | P2         | `assert len(probes) == 20` pode ser desativado com `python -O`.                                                                                                      |
+| PRB-R4-06 | P2         | O resumo direcional não rejeita ações desconhecidas.                                                                                                                 |
+| PRB-R4-07 | P1         | A disjunção não verifica novidade estrutural ou distinção entre os próprios probes.                                                                                  |
+
+**Sobre PRB-R4-03:** uma chave efêmera impede o uso de uma chave fixa conhecida, mas não torna independente a fonte dos dados. Se o mesmo processo pode gerar transições e assiná-las, um gerador comprometido pode produzir dados fabricados e assiná-los. Isso é uma autoridade de proveniência local, não uma atestação independente da origem experimental.
+
+### **7. Veredito consolidado de&#x20;**`probes.py`
+
+| Requisito                        | Estado                                             |
+| -------------------------------- | -------------------------------------------------- |
+| PRB-01 — autoridade efêmera      | `PARTIAL — trust boundary unresolved`              |
+| PRB-02 — digest de trajetória    | `NOT FULLY VERIFIED — implementation dependency`   |
+| PRB-03 — sequência contígua      | `TEST DESIGN POSITIVE — implementation dependency` |
+| PRB-04 — diversidade espacial    | `REVISION REQUIRED`                                |
+| PRB-05 — colisões com objetivo   | `REVISION REQUIRED`                                |
+| PRB-06 — controles negativos     | `PARTIAL PASS`                                     |
+| PRB-07 — disjunção               | `PARTIAL PASS`                                     |
+| PRB-08 — distribuição direcional | `STATIC STRUCTURE PASS`                            |
+
+**Resultado da inspeção:** `probes.py PART 2/2 — INSPECTED / REVISION REQUIRED`.
+
+Não recomendo congelar essa versão ainda. Há correções metodológicas necessárias antes de tratar a geração dos probes como evidência de independência espacial e experimental.
+
+### **Próximo arquivo:&#x20;**`env.py`**&#x20;rev4**
+
+Preciso agora conferir especialmente:
+
+1. `GridObject`, `ObjectView` e `Observation`: tipos, imutabilidade e validação.
+2. `AsymmetricLogicGrid.__init__`: validação de posições, colisões e papéis.
+3. `step()`: semântica real de `PUSH_*`, `MOVE_*`, `NOOP`, limites e colisões com `goal_pos`.
+4. `clone()` e `assert_isolated_clone()`: isolamento efetivo.
+5. `digest()` e `state_digest()`: serialização canônica e cobertura dos campos relevantes.
+
+Isso permitirá confirmar ou corrigir os achados PRB-05 e PRB-06, além de avaliar se os testes T-01 a T-03 e o teste de isolamento da Parte 1 são semanticamente válidos.
+
+Os estados superiores permanecem inalterados: `STATISTICAL-PLAN`, `AACA-EXP-002 v2.1` e `F11` continuam `BLOCKED / NOT AUTHORIZED`. Nenhuma execução confirmatória está autorizada por esta auditoria.
+
+## **Auditoria estática —&#x20;**`test_pilot_invariants.py`**&#x20;rev4, Parte 1/2**
+
+**Estado:&#x20;**`PARTIAL / TEST DESIGN INSPECTED / IMPLEMENTATION UNVERIFIED`**.**
+
+A Parte 1 apresenta uma cobertura significativamente mais ampla que a suíte Rev2: inclui lei assimétrica em quatro orientações, controles negativos, validação de estado, isolamento de clones, proveniência de trajetórias, rollback de treinamento, disjunção de probes e distribuição direcional.
+
+Isso é uma avaliação da estrutura dos testes — **não** uma confirmação de que os testes passam, de que as implementações satisfazem os contratos ou de que o piloto está validado.
+
+### **Achados por grupo**
+
+| Grupo                       | Avaliação estática     | Limite da evidência                                                                                           |
+| --------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+| T-01 — lei assimétrica      | `TEST DESIGN POSITIVE` | Depende da semântica real de `env.step()` e da correspondência entre posições esperadas e regra implementada. |
+| T-02 — borda e bloqueio     | `TEST DESIGN POSITIVE` | Não cobre, por si só, todas as direções, bordas e tipos de bloqueio.                                          |
+| T-03 — pares de mesmo papel | `TEST DESIGN POSITIVE` | Verifica dois papéis em uma configuração e direção; não demonstra generalidade da regra.                      |
+| Validação de estado         | `TEST DESIGN POSITIVE` | A rejeição efetiva depende dos construtores e validadores de `env.py`.                                        |
+| Isolamento de clone         | `TEST DESIGN POSITIVE` | Precisa conferir se `assert_isolated_clone` inspeciona todas as referências mutáveis relevantes.              |
+| Disjunção observacional     | `TEST DESIGN POSITIVE` | A força da verificação depende da geração de trajetórias e da canonicalização dos digests.                    |
+| Proveniência e rollback     | `TEST DESIGN POSITIVE` | Não prova, isoladamente, a segurança da autoridade nem a integridade de todo o caminho de treinamento.        |
+| PRB-04 a PRB-08             | `TEST DESIGN POSITIVE` | Parte das propriedades depende da integração com `probes.py` e `env.py`.                                      |
+| B-05/B-06/B-07              | `TEST DESIGN POSITIVE` | A execução e a semântica das funções chamadas ainda precisam ser verificadas.                                 |
+
+### **Pontos que merecem atenção específica**
+
+**1. PRB-01 — chave efêmera e autoridade de proveniência**
+
+O teste verifica que `_OBSERVATIONAL_PROVENANCE_KEY` não existe no módulo e que uma trajetória assinada por outra instância de `ProvenanceAuthority` é rejeitada. São controles úteis, mas não demonstram, por si sós:
+
+- que a chave é gerada com entropia adequada;
+- que não há segredo fixo em outro ponto do pacote;
+- que a chave não pode ser substituída ou extraída por código não autorizado;
+- que o verificador está vinculado à autoridade e ao ciclo de vida corretos.
+
+A conclusão permitida é mais estreita: o teste foi desenhado para verificar ausência de um atributo específico e rejeição de uma autoridade diferente.
+
+**2. PRB-02/03 — integridade da trajetória**
+
+Os casos de lote truncado, mistura de trajetórias, reordenação, duplicação e `bool` em `step_index` são bons casos adversariais. A implementação ainda precisa demonstrar que:
+
+- o digest é recalculado sobre todas as transições esperadas;
+- a sequência é validada integralmente, não apenas por amostras;
+- `bool` é rejeitado explicitamente, apesar de ser subtipo de `int` em Python;
+- a validação ocorre antes de qualquer mutação do modelo.
+
+**3. PRB-04 — diversidade espacial**
+
+O teste exige cinco layouts isolados e cinco layouts de sementes forward distintos, além de Jaccard máximo igual a zero. Isso é verificável, mas a validade da métrica depende da definição de assinatura usada por `compute_observational_spatial_diversity()`. Como já identificado na inspeção de `probes.py`, incluir a ação na assinatura pode fazer trajetórias diferentes parecerem layouts espaciais diferentes.
+
+**4. PRB-05 — colisões com o objetivo**
+
+O teste cobre colisão explícita durante a construção de um alinhamento e verifica os estados iniciais dos probes. Isso não substitui a verificação de todos os estados intermediários das trajetórias observacionais. A questão levantada na auditoria de `probes.py` — colisão que surge depois de uma ação — continua dependendo da inspeção de `env.py`.
+
+**5. PRB-07 — disjunção**
+
+A comparação de digests iniciais e pós-intervenção contra estados observados é um controle útil. Não prova, sozinha, independência semântica: estados diferentes podem codificar a mesma regra ou configuração causal relevante. A conclusão deve permanecer limitada à disjunção dos estados segundo a serialização e o digest empregados.
+
+**6.&#x20;**`assert`**&#x20;versus validação de produção**
+
+Os testes usam `self.assert...`, o que é apropriado para a suíte `unittest`. Minha ressalva anterior sobre `assert len(probes) == 20` diz respeito à implementação de produção: invariantes críticos não devem depender de `assert` em código que pode ser executado com `python -O`.
+
+### **Pendências antes do veredito da suíte**
+
+Há um ponto adicional no teste `test_clone_isolation_zero_shared_mutable_refs`: ele atribui `orig.objects["obj_x"].pos` diretamente a `cloned.objects["obj_x"].pos` e espera `CloneIsolationError`. Isso só é um teste válido de compartilhamento mutável se `pos` for, de fato, mutável. Se for uma tupla imutável, compartilhar a referência é seguro e o teste pode estar exigindo uma rejeição incorreta. Preciso conferir a definição de `GridObject` em `env.py` antes de classificá-lo como defeito.
+
+Também não atribuo `PASS` aos testes apenas pela presença das asserções: a execução independente e a inspeção das implementações continuam pendentes.
+
+**Próximo envio:** Parte 2/2 de `test_pilot_invariants.py`. Depois, `env.py` rev4 — especialmente `GridObject`, `ObjectView`, `Observation`, `clone()`, `assert_isolated_clone()` e `step()`. Assim consigo fechar a auditoria dos testes sem presumir semânticas que ainda não foram inspecionadas.
+
+

@@ -1,0 +1,1181 @@
+<!DOCTYPE html><html lang="pt-BR" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Arkhe Core — Glass-Box Workspace</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'deep-slate': '#0F172A',
+        'on-deep-slate': '#F1F5F9',
+        'success': '#10B981',
+        'on-success': '#052E16',
+        'success-container': '#064E3B',
+        'on-success-container': '#A7F3D0',
+        'warning': '#F59E0B',
+        'on-warning': '#451A03',
+        'warning-container': '#451A03',
+        'on-warning-container': '#FDE68A',
+        'danger': '#EF4444',
+        'on-danger': '#1C1C1C',
+        'danger-container': '#450A0A',
+        'on-danger-container': '#FECACA',
+        'listening': '#3B82F6',
+        'on-listening': '#1E1E1E',
+        'listening-container': '#172554',
+        'on-listening-container': '#BFDBFE',
+        'light-primary': '#0F172A',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#E2E8F0',
+        'light-on-primary-container': '#0F172A',
+        'light-secondary': '#475569',
+        'light-on-secondary': '#FFFFFF',
+        'light-surface': '#F8FAFC',
+        'light-surface-container-low': '#F1F5F9',
+        'light-surface-container': '#E2E8F0',
+        'light-surface-container-high': '#CBD5E1',
+        'light-on-surface': '#0F172A',
+        'light-on-surface-variant': '#475569',
+        'light-outline': '#94A3B8',
+        'light-outline-variant': '#CBD5E1',
+        'dark-primary': '#E2E8F0',
+        'dark-on-primary': '#0F172A',
+        'dark-primary-container': '#1E293B',
+        'dark-on-primary-container': '#F1F5F9',
+        'dark-secondary': '#94A3B8',
+        'dark-on-secondary': '#0F172A',
+        'dark-surface': '#0F172A',
+        'dark-surface-container-low': '#131C31',
+        'dark-surface-container': '#1E293B',
+        'dark-surface-container-high': '#273549',
+        'dark-on-surface': '#F1F5F9',
+        'dark-on-surface-variant': '#94A3B8',
+        'dark-outline': '#475569',
+        'dark-outline-variant': '#334155',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '10px',
+        'lg': '12px',
+        'xl': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'section': '32px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '600' }],
+        'display-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['18px', { lineHeight: '24px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'title-md': ['15px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '200ms',
+        'panel-expand': '200ms',
+        'pulse-deliberate': '2400ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-expand': '0ms',
+        'pulse-deliberate': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-in-out',
+        'panel-expand': 'cubic-bezier(0.2, 0, 0, 1)',
+        'pulse-deliberate': 'ease-in-out',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+    @keyframes calmPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.72; transform: scale(1.04); }
+    }
+    .ring-calm-pulse {
+      animation: calmPulse 2400ms ease-in-out infinite;
+    }
+  </style>
+</head>
+<body class="min-h-[1024px] bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface font-body antialiased" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <div class="min-h-[1024px] flex flex-col" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- Top Governance Bar -->
+    <header class="border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
+      <div class="flex flex-wrap items-center gap-gutter-sm sm:gap-gutter-md min-w-0">
+        <div class="w-8 h-8 rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-center shrink-0">
+          <span class="material-symbols-outlined text-title-md text-emerald-700 dark:text-success" style="font-variation-settings: &#39;FILL&#39; 1;">blur_on</span>
+        </div>
+        <div class="flex flex-wrap items-baseline gap-gutter-sm">
+          <h1 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">Arkhe Core</h1>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Glass-Box Workspace</span>
+        </div>
+        <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full bg-dark-surface-container border border-dark-outline-variant font-mono text-mono-sm text-dark-on-surface-variant shrink-0">
+          <span data-design-text-token="mono-sm">ARKHE-AACA-CORE</span>
+        </span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-gutter-md">
+        <button id="reset-session-btn" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change" aria-label="Restaurar todas as permissões e limpar contenção">
+          <span class="material-symbols-outlined text-body-md text-emerald-700 dark:text-success" aria-hidden="true">restart_alt</span>
+          <span data-design-text-token="label-sm">Redefinir Sessão</span>
+        </button>
+
+        <button id="theme-toggle-btn" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change" aria-label="Alternar tema claro e escuro">
+          <span class="material-symbols-outlined text-body-md" aria-hidden="true">dark_mode</span>
+          <span id="theme-toggle-label" data-design-text-token="label-sm">Dark Mode</span>
+        </button>
+
+        <!-- Global Panic / Containment Button -->
+        <!-- COMPONENT: button-with-icon -->
+        <button id="panic-btn" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-DEFAULT bg-danger text-on-danger font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">pause_circle</span>
+          <span id="panic-btn-text" data-design-text-token="label-lg">Contenção Global (2× ESC)</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Quick Navigation Bar (Shared Shell) -->
+    <nav aria-label="Navegação rápida entre telas" class="border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-md lg:px-gutter-lg py-gutter-xs flex flex-nowrap lg:flex-wrap items-center gap-gutter-sm overflow-x-auto">
+      <a href="../arkhe-core-workspace/ArkheCoreWorkspace.html" aria-current="page" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface border border-light-outline dark:border-dark-outline font-label text-label-sm">
+        <span data-design-text-token="label-sm">Arkhe Core</span>
+      </a>
+      <a href="../actiongate-l2-audit/ActionGateL2Audit.html" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">ActionGate L2</span>
+      </a>
+      <a href="../mcp-platform/McpPlatform.html" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">MCP Platform</span>
+      </a>
+      <a href="../aaca-system-architecture/AacaSystemArchitecture.html" class="shrink-0 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">Arquitetura 3-Planos</span>
+      </a>
+    </nav>
+
+    <!-- Mobile Section Jump Bar -->
+    <nav aria-label="Atalhos das colunas no mobile" class="lg:hidden border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container px-gutter-md py-gutter-xs flex flex-nowrap items-center gap-gutter-xs overflow-x-auto">
+      <span data-design-text-token="label-sm" class="shrink-0 font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mr-gutter-xs">Seções:</span>
+      <a href="#col-center" class="shrink-0 px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface font-label text-label-sm">
+        <span data-design-text-token="label-sm">Workspace</span>
+      </a>
+      <a href="#col-right" class="shrink-0 px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-label text-label-sm">
+        <span data-design-text-token="label-sm">ActionGate L2</span>
+      </a>
+      <a href="#col-left" class="shrink-0 px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant font-label text-label-sm">
+        <span data-design-text-token="label-sm">BeliefState</span>
+      </a>
+    </nav>
+
+    <!-- Containment Banner (Hidden until triggered) -->
+    <div id="containment-banner" hidden class="bg-danger-container border-b border-danger px-gutter-lg py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-md">
+      <div class="flex items-center gap-gutter-sm">
+        <span class="material-symbols-outlined text-title-md text-on-danger-container">gpp_maybe</span>
+        <p data-design-text-token="body-sm" class="font-body text-body-sm text-on-danger-container">
+          Contenção Global ativada: todas as execuções foram pausadas e permissões de escrita revogadas temporariamente.
+        </p>
+      </div>
+      <button id="resume-btn" type="button" class="px-gutter-md py-gutter-xs rounded-DEFAULT bg-dark-surface-container text-dark-on-surface border border-dark-outline-variant font-label text-label-sm hover:bg-dark-surface-container-high transition-colors duration-state-change ease-state-change">
+        <span data-design-text-token="label-sm">Retomar Sessão</span>
+      </button>
+    </div>
+
+    <!-- Main 3-Column Modular Workspace -->
+    <main class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-gutter-md lg:gap-gutter-lg p-gutter-md lg:p-gutter-lg items-start">
+
+      <!-- LEFT COLUMN: Context & Memory (BeliefState) -->
+      <aside id="col-left" class="order-3 lg:order-1 lg:col-span-3 flex flex-col gap-gutter-lg">
+        <div class="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-lg">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <div class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-title-md text-blue-700 dark:text-listening">psychology_alt</span>
+              <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">BeliefState</h2>
+            </div>
+            <span class="px-gutter-sm py-gutter-xs rounded-full bg-listening-container text-on-listening-container font-mono text-mono-sm">
+              <span data-design-text-token="mono-sm">Runtime • M1</span>
+            </span>
+          </div>
+
+          <!-- Foco Atual -->
+          <section class="flex flex-col gap-gutter-sm">
+            <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Foco Atual</h3>
+
+            <!-- COMPONENT: card-interactive-2 -->
+            <div role="button" tabindex="0" data-component-id="card-interactive-2" data-component-type="card" data-component-variant="interactive" class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-xs hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high cursor-pointer transition-colors duration-state-change ease-state-change">
+              <header class="flex items-center justify-between gap-gutter-sm">
+                <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface dark:text-dark-on-surface">Relatorio_Q3_2026.pdf</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success tabular-nums">Ativo</span>
+              </header>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Pág. 4–7 • Margem líquida extraída</p>
+            </div>
+
+            <div role="button" tabindex="0" data-component-id="card-interactive-2" data-component-type="card" data-component-variant="interactive" class="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-xs hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer transition-colors duration-state-change ease-state-change">
+              <header class="flex items-center justify-between gap-gutter-sm">
+                <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface dark:text-dark-on-surface">ActionGate_L2_Audit.md</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning tabular-nums">DRAFT</span>
+              </header>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-balance">HCADG-H73-H80-CTX-001 • Somente leitura</p>
+            </div>
+          </section>
+
+          <!-- Memória de Curto Prazo -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Memória de Curto Prazo</h3>
+            <!-- COMPONENT: card-elevated -->
+            <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-sm">
+              <div class="flex items-start gap-gutter-sm">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">01</span>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface text-balance">Pedido: analisar lucro Q3 e rascunhar alerta se &lt; 10%.</p>
+              </div>
+              <div class="flex items-start gap-gutter-sm">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">02</span>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface text-pretty">Extração concluída: 8,5% confirmado no balanço Q3.</p>
+              </div>
+              <div class="flex items-start gap-gutter-sm">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning tabular-nums">03</span>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface text-pretty">Pausa em ActionGate L2: aguardando revisão do rascunho.</p>
+              </div>
+            </article>
+          </section>
+
+          <!-- Gerenciador de Permissões -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <div class="flex items-center justify-between gap-gutter-sm">
+              <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Permissões da Sessão</h3>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">ext_henarafa</span>
+            </div>
+
+            <div class="flex flex-col gap-gutter-sm">
+              <div data-perm-card="pdf_read" data-perm-revoked="false" data-perm-label="Leitura de PDF/Docs" data-default-desc="Somente leitura" data-default-icon="lock_open" data-default-icon-color="text-emerald-700 dark:text-success" class="flex items-center justify-between gap-gutter-sm p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant transition-colors duration-state-change ease-state-change">
+                <div class="flex items-center gap-gutter-sm min-w-0">
+                  <span class="perm-icon material-symbols-outlined text-title-md text-emerald-700 dark:text-success">lock_open</span>
+                  <div class="flex flex-col min-w-0">
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">Leitura de PDF/Docs</span>
+                    <span data-design-text-token="body-sm" class="perm-desc font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Somente leitura</span>
+                  </div>
+                </div>
+                <button type="button" aria-pressed="false" class="perm-toggle px-gutter-sm py-gutter-xs rounded-sm bg-dark-surface-container-high text-dark-on-surface-variant font-label text-label-sm hover:text-danger transition-colors duration-state-change ease-state-change">
+                  <span data-design-text-token="label-sm">Revogar</span>
+                </button>
+              </div>
+
+              <div data-perm-card="gmail_draft" data-perm-revoked="false" data-perm-label="Gmail (Rascunho)" data-default-desc="Requer ActionGate L2" data-default-icon="mail" data-default-icon-color="text-amber-700 dark:text-warning" class="flex items-center justify-between gap-gutter-sm p-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant transition-colors duration-state-change ease-state-change">
+                <div class="flex items-center gap-gutter-sm min-w-0">
+                  <span class="perm-icon material-symbols-outlined text-title-md text-amber-700 dark:text-warning">mail</span>
+                  <div class="flex flex-col min-w-0">
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">Gmail (Rascunho)</span>
+                    <span data-design-text-token="body-sm" class="perm-desc font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Requer ActionGate L2</span>
+                  </div>
+                </div>
+                <button type="button" aria-pressed="false" class="perm-toggle px-gutter-sm py-gutter-xs rounded-sm bg-dark-surface-container-high text-dark-on-surface-variant font-label text-label-sm hover:text-danger transition-colors duration-state-change ease-state-change">
+                  <span data-design-text-token="label-sm">Revogar</span>
+                </button>
+              </div>
+
+              <div class="flex items-center justify-between gap-gutter-sm p-gutter-sm rounded-DEFAULT bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+                <div class="flex items-center gap-gutter-sm">
+                  <span class="material-symbols-outlined text-title-md text-light-on-surface-variant dark:text-dark-on-surface-variant">database</span>
+                  <div class="flex flex-col">
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">SQLite L2 Logs</span>
+                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Escrita bloqueada</span>
+                  </div>
+                </div>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">LOCKED</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- CENTER COLUMN: Interactive Multimodal Workspace -->
+      <section id="col-center" class="order-1 lg:order-2 lg:col-span-6 flex flex-col gap-gutter-lg">
+        <div class="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-lg">
+
+          <!-- Workspace Mode Switcher -->
+          <div class="flex flex-wrap items-center justify-between gap-gutter-md border-b border-light-outline-variant dark:border-dark-outline-variant pb-gutter-md">
+            <div class="w-full lg:w-auto flex flex-nowrap lg:flex-wrap items-center gap-gutter-xs overflow-x-auto" role="tablist" aria-label="Modos do Espaço de Trabalho">
+              <button type="button" role="tab" aria-selected="true" data-tab-target="panel-q3" class="workspace-tab shrink-0 px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface font-label text-label-lg transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-lg">Análise Q3 &amp; Rascunho</span>
+              </button>
+              <button type="button" role="tab" aria-selected="false" data-tab-target="panel-audit" class="workspace-tab shrink-0 px-gutter-md py-gutter-xs rounded-DEFAULT text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface font-label text-label-lg transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-lg">Auditoria ActionGate L2</span>
+              </button>
+              <button type="button" role="tab" aria-selected="false" data-tab-target="panel-diff" class="workspace-tab shrink-0 px-gutter-md py-gutter-xs rounded-DEFAULT text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface font-label text-label-lg transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-lg">Intent Preview (Diff)</span>
+              </button>
+            </div>
+
+            <button id="toggle-thought-btn" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-DEFAULT border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface font-label text-label-sm transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined text-body-md" aria-hidden="true">visibility</span>
+              <span data-design-text-token="label-sm">Ver como cheguei a esta conclusão</span>
+            </button>
+          </div>
+
+          <!-- Expandable Thought Stream ("Mostrar Meu Trabalho") -->
+          <div id="thought-stream-panel" hidden class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-warning p-gutter-md flex flex-col gap-gutter-sm">
+            <div class="flex items-center justify-between gap-gutter-sm">
+              <div class="flex items-center gap-gutter-sm">
+                <span class="material-symbols-outlined text-title-md text-amber-700 dark:text-warning">account_tree</span>
+                <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Thought Stream — Raciocínio Passo a Passo</h3>
+              </div>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">3 fontes • 1 descartada</span>
+            </div>
+            <ul class="flex flex-col gap-gutter-xs">
+              <li class="flex items-start gap-gutter-sm">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success tabular-nums">[1]</span>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">Extraído lucro líquido Q3 de R$ 4,25M sobre receita de R$ 50,0M (8,50%).</p>
+              </li>
+              <li class="flex items-start gap-gutter-sm">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success tabular-nums">[2]</span>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">Comparado contra limiar definido pelo usuário (&lt; 10,0%): condição verdadeira.</p>
+              </li>
+              <li class="flex items-start gap-gutter-sm">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">[3]</span>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Alternativa descartada: envio imediato via SMTP (bloqueado por política ActionGate L2).</p>
+              </li>
+            </ul>
+          </div>
+
+          <!-- TAB 1: Análise Q3 & Rascunho -->
+          <div id="panel-q3" class="workspace-panel flex flex-col gap-gutter-lg">
+            <!-- Multimodal Summary + Chart -->
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-gutter-md items-stretch">
+              <div class="md:col-span-7 rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col justify-between gap-gutter-md">
+                <div class="flex flex-col gap-gutter-xs">
+                  <div class="flex items-center justify-between gap-gutter-sm">
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-amber-700 dark:text-warning">Alerta de Margem Q3</span>
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">Meta: 10,0%</span>
+                  </div>
+                  <p data-design-text-token="headline-lg" class="font-headline text-headline-lg text-light-on-surface dark:text-dark-on-surface tabular-nums">8,5% de lucro líquido</p>
+                  <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty">
+                    O resultado ficou 1,5 ponto percentual abaixo da meta trimestral. O rascunho de alerta foi preparado para sua revisão antes de qualquer ação no Gmail.
+                  </p>
+                </div>
+                <div class="flex flex-wrap items-center gap-gutter-sm">
+                  <button type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface font-label text-label-sm">
+                    <span data-design-text-token="label-sm">Ver Fonte (Pág. 5)</span>
+                  </button>
+                  <button type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface font-label text-label-sm">
+                    <span data-design-text-token="label-sm">Refinar Análise</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Calm Trimestral Bar Chart -->
+              <div class="md:col-span-5 rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col justify-between gap-gutter-md">
+                <div class="flex items-center justify-between">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Margem Trimestral</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">2026</span>
+                </div>
+                <div class="grid grid-cols-3 gap-gutter-md items-end pt-gutter-md">
+                  <div class="flex flex-col items-center gap-gutter-xs">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">11,4%</span>
+                    <div class="w-full h-24 rounded-sm bg-success-container border border-success"></div>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Q1</span>
+                  </div>
+                  <div class="flex flex-col items-center gap-gutter-xs">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">10,2%</span>
+                    <div class="w-full h-20 rounded-sm bg-success-container border border-success"></div>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Q2</span>
+                  </div>
+                  <div class="flex flex-col items-center gap-gutter-xs">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning tabular-nums">8,5%</span>
+                    <div class="w-full h-16 rounded-sm bg-warning-container border border-warning"></div>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">Q3</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Interactive Editable Draft with Inline Actions -->
+            <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+              <div class="flex flex-wrap items-center justify-between gap-gutter-sm border-b border-light-outline-variant dark:border-dark-outline-variant pb-gutter-sm">
+                <div class="flex items-center gap-gutter-sm">
+                  <span class="material-symbols-outlined text-title-md text-amber-700 dark:text-warning">drafts</span>
+                  <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Rascunho de E-mail (Editável)</h3>
+                </div>
+                <div class="flex items-center gap-gutter-xs">
+                  <button type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-dark-surface-container-high text-dark-on-surface font-label text-label-sm hover:opacity-90">
+                    <span data-design-text-token="label-sm">Refinar Tom</span>
+                  </button>
+                  <button type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-dark-surface-container-high text-dark-on-surface font-label text-label-sm hover:opacity-90">
+                    <span data-design-text-token="label-sm">Ver Fonte</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 gap-gutter-xs">
+                <div class="flex items-center gap-gutter-sm">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant w-20">Para:</span>
+                  <span data-design-text-token="mono-md" class="font-mono text-mono-md text-light-on-surface dark:text-dark-on-surface">diretor@empresa.com</span>
+                </div>
+                <div class="flex items-center gap-gutter-sm">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant w-20">Assunto:</span>
+                  <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface dark:text-dark-on-surface">Alerta: Lucro Q3 abaixo da meta (8,5%)</span>
+                </div>
+              </div>
+
+              <div contenteditable="true" aria-label="Corpo do rascunho de e-mail" class="rounded-DEFAULT bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md font-body text-body-md text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:border-listening">
+                <p data-design-text-token="body-md" class="text-pretty">
+                  Olá, Diretor. A consolidação do relatório financeiro Q3 apontou lucro líquido de 8,5% (R$ 4,25M), ficando abaixo da meta operacional de 10,0%. Recomendo revisar os custos operacionais de nuvem antes do fechamento mensal.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: Auditoria ActionGate L2 & HCADG -->
+          <div id="panel-audit" hidden class="workspace-panel flex flex-col gap-gutter-md">
+            <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-sm">
+              <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+                <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">AACA-ACTIONGATE-L2-COPRESENCE-AUDIT-CASE-v1.0-draft</h3>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">NOT_IMPLEMENTED • DRAFT</span>
+              </div>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty">
+                Regra central: nenhuma correlação temporal, isoladamente, autoriza inferir identidade, intenção, interação ou co-presença. Coleta estritamente somente leitura.
+              </p>
+              <div class="rounded-DEFAULT bg-dark-surface-container-low border border-dark-outline-variant p-gutter-sm font-mono text-mono-sm text-dark-on-surface">
+                <span data-design-text-token="mono-sm">CO_PRESENCE_VERIFIED = I ∧ S ∧ T ∧ A ∧ P ∧ Z ∧ C</span>
+              </div>
+            </div>
+
+            <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-sm">
+              <h4 data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface dark:text-dark-on-surface">Fixtures Sintéticos HCADG-H73-H80-CTX-001</h4>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm">
+                <div class="p-gutter-sm rounded-DEFAULT bg-dark-surface-container-low border border-dark-outline-variant flex items-center justify-between gap-gutter-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface">T01 • Telemetria passiva</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">TEMPORAL_OVERLAP_ONLY</span>
+                </div>
+                <div class="p-gutter-sm rounded-DEFAULT bg-dark-surface-container-low border border-dark-outline-variant flex items-center justify-between gap-gutter-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface">T07 • Fontes conflitantes</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-red-700 dark:text-danger">SESSION_STATE_CONFLICT</span>
+                </div>
+                <div class="p-gutter-sm rounded-DEFAULT bg-dark-surface-container-low border border-dark-outline-variant flex items-center justify-between gap-gutter-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface">T08 • Indicador visual</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-dark-on-surface-variant">NO_EVIDENCE</span>
+                </div>
+                <div class="p-gutter-sm rounded-DEFAULT bg-dark-surface-container-low border border-dark-outline-variant flex items-center justify-between gap-gutter-sm">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-dark-on-surface">T06 • Interação validada</span>
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-emerald-700 dark:text-success">CO_PRESENCE_VERIFIED</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: Intent Preview (Diff) -->
+          <div id="panel-diff" hidden class="workspace-panel flex flex-col gap-gutter-md">
+            <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex flex-col gap-gutter-md">
+              <div class="flex items-center justify-between">
+                <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Confirmação de Intenção (ActionGate L2)</h3>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">Estado: Pendente</span>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-gutter-md">
+                <div class="rounded-DEFAULT bg-danger-container border border-danger p-gutter-md flex flex-col gap-gutter-xs">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-danger-container">Estado Atual (Gmail)</span>
+                  <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-danger-container">- Nenhum rascunho criado para Q3</p>
+                </div>
+                <div class="rounded-DEFAULT bg-success-container border border-success p-gutter-md flex flex-col gap-gutter-xs">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-on-success-container">Estado Proposto</span>
+                  <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-on-success-container">+ Criar rascunho: diretor@empresa.com</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Natural Correction Input + Version History Slider -->
+          <div class="flex flex-col gap-gutter-md pt-gutter-md border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <p id="workspace-pdf-revoked-note" hidden data-design-text-token="body-sm" class="font-body text-body-sm bg-danger-container text-on-danger-container px-gutter-sm py-gutter-xs rounded-sm">
+              Permissão Leitura de PDF/Docs revogada — reative para aplicar correções ou navegar no histórico de versões.
+            </p>
+            <form id="correction-form" class="flex items-center gap-gutter-sm">
+              <input id="correction-input" type="text" placeholder="Correção natural: ex. &#39;Use os custos de 2023, não de 2022&#39;" class="flex-1 rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:outline-none focus:border-listening focus-visible:ring-2 focus-visible:ring-listening">
+              <button id="correction-submit-btn" type="submit" class="px-gutter-md py-gutter-sm rounded-DEFAULT bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+                <span data-design-text-token="label-lg">Aplicar</span>
+              </button>
+            </form>
+
+            <!-- COMPONENT: slider-discrete -->
+            <label id="version-slider-wrapper" data-component-id="slider-discrete" data-component-type="slider" data-component-variant="discrete" class="w-full flex items-center gap-gutter-md px-gutter-md py-gutter-sm rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant transition-colors duration-state-change ease-state-change">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant whitespace-nowrap">Histórico de Versões</span>
+              <input id="version-slider" type="range" min="1" max="4" value="4" step="1" list="slider-discrete-1-ticks" class="w-full accent-success bg-dark-surface-container-high rounded-full cursor-pointer focus-visible:ring-2 focus-visible:ring-listening">
+              <datalist id="slider-discrete-1-ticks">
+                <option value="1" label="v1"></option>
+                <option value="2" label="v2"></option>
+                <option value="3" label="v3"></option>
+                <option value="4" label="v4"></option>
+              </datalist>
+              <span id="version-label" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface tabular-nums whitespace-nowrap">v4 (Atual)</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: Cognitive State & ActionGate (O Cérebro e os Freios) -->
+      <aside id="col-right" class="order-2 lg:order-3 lg:col-span-3 flex flex-col gap-gutter-lg">
+        <div class="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-lg">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Estado &amp; ActionGate</h2>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-amber-700 dark:text-warning">L2</span>
+          </div>
+
+          <!-- Cognitive State Ring -->
+          <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex items-center gap-gutter-md">
+            <div id="state-ring" class="w-12 h-12 rounded-full border-4 border-danger flex items-center justify-center ring-calm-pulse shrink-0">
+              <span id="state-icon" class="material-symbols-outlined text-title-md text-red-700 dark:text-danger">pan_tool</span>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <span id="state-title" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface dark:text-dark-on-surface">Pausado (ActionGate)</span>
+              <span id="state-desc" data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Aguardando aprovação humana para prosseguir.</span>
+            </div>
+          </div>
+
+          <!-- State Legend (4 semantic states) -->
+          <div class="grid grid-cols-2 gap-gutter-xs">
+            <div class="flex items-center gap-gutter-xs">
+              <span class="w-2 h-2 rounded-full bg-listening"></span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Escutando</span>
+            </div>
+            <div class="flex items-center gap-gutter-xs">
+              <span class="w-2 h-2 rounded-full bg-warning"></span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Pensando</span>
+            </div>
+            <div class="flex items-center gap-gutter-xs">
+              <span class="w-2 h-2 rounded-full bg-success"></span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Executando</span>
+            </div>
+            <div class="flex items-center gap-gutter-xs">
+              <span class="w-2 h-2 rounded-full bg-danger"></span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface">ActionGate</span>
+            </div>
+          </div>
+
+          <!-- Confidence Meter -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <div class="flex items-center justify-between gap-gutter-sm">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Medidor de Confiança</span>
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-emerald-700 dark:text-success tabular-nums">85%</span>
+            </div>
+            <div class="w-full h-2 rounded-full bg-light-surface-container-high dark:bg-dark-surface-container-high overflow-hidden">
+              <div class="h-full w-10/12 rounded-full bg-success"></div>
+            </div>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty">
+              Baseado em 2 fontes financeiras consistentes; rascunho aguarda validação final.
+            </p>
+          </section>
+
+          <!-- Fila de Aprovação (ActionGate L2) -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <div class="flex flex-wrap items-center justify-between gap-gutter-xs">
+              <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Fila de Aprovação</h3>
+              <div class="flex items-center gap-gutter-xs shrink-0">
+                <span class="px-gutter-xs py-gutter-xs rounded-full bg-warning-container text-on-warning-container font-mono text-mono-sm">
+                  <span data-design-text-token="mono-sm">Control • M4</span>
+                </span>
+                <!-- COMPONENT: badge-numeric -->
+                <span id="queue-count-badge" data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" role="status" class="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-full bg-warning-container text-on-warning-container font-mono text-mono-sm tabular-nums">
+                  <span data-design-text-token="mono-sm">1 pendente</span>
+                </span>
+              </div>
+            </div>
+
+            <!-- COMPONENT: card-action -->
+            <article id="actiongate-card" data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-warning p-gutter-md flex flex-col gap-gutter-md">
+              <header class="flex flex-col gap-gutter-xs">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-amber-700 dark:text-warning">Ação Proposta • Gmail</span>
+                <h4 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Criar rascunho de alerta Q3</h4>
+                <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">diretor@empresa.com</p>
+              </header>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface text-pretty">
+                Salva apenas como rascunho. Nenhum e-mail será enviado sem nova autorização.
+              </p>
+              <p id="actiongate-gmail-revoked-note" hidden data-design-text-token="body-sm" class="font-body text-body-sm bg-danger-container text-on-danger-container px-gutter-sm py-gutter-xs rounded-sm">
+                Permissão Gmail (Rascunho) revogada — reative para aprovar e salvar.
+              </p>
+              <footer class="flex flex-wrap items-center gap-gutter-sm">
+                <!-- COMPONENT: button-primary -->
+                <button id="approve-action-btn" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center px-gutter-md py-gutter-xs rounded-DEFAULT bg-success text-on-success font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+                  <span data-design-text-token="label-lg">Aprovar e Salvar</span>
+                </button>
+                <!-- COMPONENT: button-secondary -->
+                <button id="modify-action-btn" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center px-gutter-md py-gutter-xs rounded-DEFAULT bg-dark-surface-container-high text-dark-on-surface border border-dark-outline-variant font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+                  <span data-design-text-token="label-lg">Modificar</span>
+                </button>
+                <!-- COMPONENT: button-destructive -->
+                <button id="block-action-btn" data-component-id="button-destructive" data-component-type="button" data-component-variant="destructive" type="button" class="inline-flex items-center justify-center px-gutter-md py-gutter-xs rounded-DEFAULT bg-danger-container text-on-danger-container border border-danger font-label text-label-lg hover:bg-danger hover:text-on-danger transition-colors duration-state-change ease-state-change">
+                  <span data-design-text-token="label-lg">Bloquear</span>
+                </button>
+              </footer>
+            </article>
+          </section>
+
+          <!-- Audit Text Summary Export -->
+          <section class="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <h3 data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Resumo de Auditoria</h3>
+              <span class="px-gutter-xs py-0.5 rounded-full bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0 whitespace-nowrap">
+                <span data-design-text-token="mono-sm">TEXTO • CORE</span>
+              </span>
+            </div>
+            <button id="core-export-audit-btn" type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-lg hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change ease-state-change">
+              <span data-design-text-token="label-lg">Exportar Resumo em Texto</span>
+            </button>
+          </section>
+        </div>
+      </aside>
+
+    </main>
+  </div>
+
+  <!-- Arkhe Core Audit Text Summary Modal -->
+  <div id="core-audit-export-modal" role="dialog" aria-modal="true" aria-labelledby="core-audit-export-modal-title" class="hidden fixed inset-0 z-50 flex items-center justify-center p-gutter-lg bg-black/60">
+    <div class="w-full max-w-2xl rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+      <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+        <div class="flex flex-col gap-0.5">
+          <h2 id="core-audit-export-modal-title" data-design-text-token="headline-md" class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">Resumo de Auditoria em Texto — Arkhe Core</h2>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">ARKHE-AACA-CORE • Runtime M1 • Control M4 (ActionGate L2)</span>
+        </div>
+        <button id="core-close-audit-modal-btn" type="button" class="px-gutter-sm py-gutter-xs rounded-DEFAULT border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono text-mono-sm shrink-0 whitespace-nowrap hover:text-light-on-surface dark:hover:text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span data-design-text-token="mono-sm">Fechar</span>
+        </button>
+      </div>
+
+      <label for="core-audit-summary-textarea" class="sr-only">Conteúdo do resumo de auditoria do Arkhe Core em texto</label>
+      <textarea id="core-audit-summary-textarea" readonly rows="13" class="w-full p-gutter-md rounded-DEFAULT bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface focus:border-light-outline dark:focus:border-dark-outline focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary"></textarea>
+
+      <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+        <span id="core-copy-audit-feedback" data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+          Pronto para copiar como registro textual da sessão do workspace.
+        </span>
+        <button id="core-copy-audit-summary-btn" type="button" class="px-gutter-md py-gutter-xs rounded-DEFAULT bg-success-container text-on-success-container border border-success font-label text-label-lg shrink-0 whitespace-nowrap hover:opacity-90 transition-opacity duration-state-change ease-state-change">
+          <span data-design-text-token="label-lg">Copiar Texto</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const htmlEl = document.documentElement;
+      const themeBtn = document.getElementById('theme-toggle-btn');
+      const themeLabel = document.getElementById('theme-toggle-label');
+      const panicBtn = document.getElementById('panic-btn');
+      const containmentBanner = document.getElementById('containment-banner');
+      const resumeBtn = document.getElementById('resume-btn');
+      const toggleThoughtBtn = document.getElementById('toggle-thought-btn');
+      const thoughtPanel = document.getElementById('thought-stream-panel');
+      const versionSlider = document.getElementById('version-slider');
+      const versionLabel = document.getElementById('version-label');
+      const approveBtn = document.getElementById('approve-action-btn');
+      const blockBtn = document.getElementById('block-action-btn');
+      const stateRing = document.getElementById('state-ring');
+      const stateIcon = document.getElementById('state-icon');
+      const stateTitle = document.getElementById('state-title');
+      const stateDesc = document.getElementById('state-desc');
+      const queueBadge = document.getElementById('queue-count-badge');
+      const correctionForm = document.getElementById('correction-form');
+      const correctionInput = document.getElementById('correction-input');
+      const coreExportBtn = document.getElementById('core-export-audit-btn');
+      const coreAuditModal = document.getElementById('core-audit-export-modal');
+      const coreAuditTextarea = document.getElementById('core-audit-summary-textarea');
+      const coreCloseModalBtn = document.getElementById('core-close-audit-modal-btn');
+      const coreCopyBtn = document.getElementById('core-copy-audit-summary-btn');
+      const coreCopyFeedback = document.getElementById('core-copy-audit-feedback');
+      const coreAuditHistory = [];
+
+      function getNowHHMMSS() {
+        const now = new Date();
+        return (
+          String(now.getHours()).padStart(2, '0') + ':' +
+          String(now.getMinutes()).padStart(2, '0') + ':' +
+          String(now.getSeconds()).padStart(2, '0')
+        );
+      }
+
+      try {
+        const savedTheme = localStorage.getItem('arkhe-theme');
+        if (savedTheme === 'light') {
+          htmlEl.classList.remove('dark');
+          if (themeLabel) themeLabel.textContent = 'Light Mode';
+        } else if (savedTheme === 'dark') {
+          htmlEl.classList.add('dark');
+          if (themeLabel) themeLabel.textContent = 'Dark Mode';
+        }
+      } catch (e) {}
+
+      if (themeBtn) {
+        themeBtn.addEventListener('click', function () {
+          const isDark = htmlEl.classList.toggle('dark');
+          themeLabel.textContent = isDark ? 'Dark Mode' : 'Light Mode';
+          try { localStorage.setItem('arkhe-theme', isDark ? 'dark' : 'light'); } catch (e) {}
+        });
+      }
+
+      if (toggleThoughtBtn && thoughtPanel) {
+        toggleThoughtBtn.addEventListener('click', function () {
+          thoughtPanel.hidden = !thoughtPanel.hidden;
+        });
+      }
+
+      document.querySelectorAll('.workspace-tab').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          const targetId = tab.getAttribute('data-tab-target');
+          document.querySelectorAll('.workspace-tab').forEach(function (t) {
+            t.setAttribute('aria-selected', 'false');
+            t.classList.remove('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'text-light-on-surface', 'dark:text-dark-on-surface');
+            t.classList.add('text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+          });
+          tab.setAttribute('aria-selected', 'true');
+          tab.classList.add('bg-light-surface-container-high', 'dark:bg-dark-surface-container-high', 'text-light-on-surface', 'dark:text-dark-on-surface');
+          tab.classList.remove('text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+
+          document.querySelectorAll('.workspace-panel').forEach(function (panel) {
+            panel.hidden = panel.id !== targetId;
+          });
+        });
+      });
+
+      if (versionSlider && versionLabel) {
+        versionSlider.addEventListener('input', function () {
+          if (versionSlider.disabled) return;
+          const v = versionSlider.value;
+          const label = v === '4' ? 'v4 (Atual)' : 'v' + v + ' (Histórico)';
+          versionLabel.textContent = label;
+          coreAuditHistory.push('[' + getNowHHMMSS() + '] Histórico de Versões -> ' + label);
+        });
+      }
+
+      if (correctionForm && correctionInput) {
+        correctionForm.addEventListener('submit', function (e) {
+          e.preventDefault();
+          if (correctionInput.disabled) return;
+          const val = correctionInput.value.trim();
+          if (!val) return;
+          coreAuditHistory.push('[' + getNowHHMMSS() + '] Correção Natural -> "' + val + '"');
+          correctionInput.value = '';
+        });
+      }
+
+      function triggerContainment(sourceLabel) {
+        if (containmentBanner) containmentBanner.hidden = false;
+        if (stateRing && stateIcon && stateTitle && stateDesc) {
+          stateRing.className = 'w-12 h-12 rounded-full border-4 border-danger flex items-center justify-center shrink-0';
+          stateIcon.textContent = 'gpp_maybe';
+          stateIcon.className = 'material-symbols-outlined text-title-md text-red-700 dark:text-danger';
+          stateTitle.textContent = 'Contenção Ativa';
+          stateDesc.textContent = 'Execuções suspensas por comando de contenção.';
+        }
+        coreAuditHistory.push('[' + getNowHHMMSS() + '] ' + (sourceLabel || 'Contenção Global') + ' -> CONTAINMENT_ACTIVE');
+      }
+
+      if (panicBtn) panicBtn.addEventListener('click', function () { triggerContainment('Contenção Global'); });
+      if (resumeBtn) {
+        resumeBtn.addEventListener('click', function () {
+          if (containmentBanner) containmentBanner.hidden = true;
+          if (stateRing && stateIcon && stateTitle && stateDesc) {
+            stateRing.className = 'w-12 h-12 rounded-full border-4 border-listening flex items-center justify-center shrink-0';
+            stateIcon.textContent = 'hearing';
+            stateIcon.className = 'material-symbols-outlined text-title-md text-blue-700 dark:text-listening';
+            stateTitle.textContent = 'Escutando';
+            stateDesc.textContent = 'Pronto para novas instruções.';
+          }
+          coreAuditHistory.push('[' + getNowHHMMSS() + '] Retomar Sessão -> LISTENING');
+        });
+      }
+
+      let lastEsc = 0;
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+          if (coreAuditModal && !coreAuditModal.classList.contains('hidden')) {
+            coreAuditModal.classList.add('hidden');
+            return;
+          }
+          const now = Date.now();
+          if (now - lastEsc < 500) triggerContainment('Contenção 2× ESC');
+          lastEsc = now;
+        }
+      });
+
+      const actiongateCard = document.getElementById('actiongate-card');
+      const gmailRevokedNote = document.getElementById('actiongate-gmail-revoked-note');
+
+      function syncActionGateGmailGate() {
+        const gmailCard = document.querySelector('[data-perm-card="gmail_draft"]');
+        const gmailRevoked = gmailCard ? gmailCard.getAttribute('data-perm-revoked') === 'true' : false;
+
+        if (approveBtn) {
+          approveBtn.disabled = gmailRevoked;
+          approveBtn.setAttribute('aria-disabled', gmailRevoked ? 'true' : 'false');
+          if (gmailRevoked) {
+            approveBtn.classList.remove('bg-success', 'text-on-success', 'hover:opacity-90');
+            approveBtn.classList.add('bg-dark-surface-container-high', 'text-dark-on-surface-variant', 'opacity-60', 'cursor-not-allowed');
+          } else {
+            approveBtn.classList.remove('bg-dark-surface-container-high', 'text-dark-on-surface-variant', 'opacity-60', 'cursor-not-allowed');
+            approveBtn.classList.add('bg-success', 'text-on-success', 'hover:opacity-90');
+          }
+        }
+        if (actiongateCard) {
+          if (gmailRevoked) {
+            actiongateCard.classList.remove('border-warning');
+            actiongateCard.classList.add('border-danger');
+          } else {
+            actiongateCard.classList.remove('border-danger');
+            actiongateCard.classList.add('border-warning');
+          }
+        }
+        if (gmailRevokedNote) {
+          gmailRevokedNote.hidden = !gmailRevoked;
+        }
+      }
+
+      if (approveBtn) {
+        approveBtn.addEventListener('click', function () {
+          if (approveBtn.disabled) return;
+          if (stateRing && stateIcon && stateTitle && stateDesc) {
+            stateRing.className = 'w-12 h-12 rounded-full border-4 border-success flex items-center justify-center shrink-0';
+            stateIcon.textContent = 'check_circle';
+            stateIcon.className = 'material-symbols-outlined text-title-md text-emerald-700 dark:text-success';
+            stateTitle.textContent = 'Aprovado e Salvo';
+            stateDesc.textContent = 'Rascunho salvo no Gmail sem envio automático.';
+          }
+          if (queueBadge) {
+            const span = queueBadge.querySelector('span');
+            if (span) span.textContent = '0 pendentes';
+            else queueBadge.textContent = '0 pendentes';
+          }
+          coreAuditHistory.push('[' + getNowHHMMSS() + '] ActionGate L2 -> Rascunho Q3 aprovado e salvo (Gmail)');
+        });
+      }
+
+      if (blockBtn) {
+        blockBtn.addEventListener('click', function () {
+          triggerContainment('Bloqueio ActionGate L2 (Rascunho Q3)');
+        });
+      }
+
+      const permCards = document.querySelectorAll('[data-perm-card]');
+      permCards.forEach(function (card) {
+        const toggleBtn = card.querySelector('.perm-toggle');
+        const iconEl = card.querySelector('.perm-icon');
+        const descEl = card.querySelector('.perm-desc');
+        if (!toggleBtn) return;
+
+        toggleBtn.addEventListener('click', function () {
+          const isRevoked = card.getAttribute('data-perm-revoked') === 'true';
+          const nextRevoked = !isRevoked;
+          const label = card.getAttribute('data-perm-label') || 'Permissão';
+          const defaultDesc = card.getAttribute('data-default-desc') || '';
+          const defaultIcon = card.getAttribute('data-default-icon') || 'lock_open';
+          const defaultIconColor = card.getAttribute('data-default-icon-color') || 'text-success';
+          const btnSpan = toggleBtn.querySelector('span');
+
+          card.setAttribute('data-perm-revoked', nextRevoked ? 'true' : 'false');
+          toggleBtn.setAttribute('aria-pressed', nextRevoked ? 'true' : 'false');
+
+          if (nextRevoked) {
+            card.classList.remove('border-light-outline-variant', 'dark:border-dark-outline-variant');
+            card.classList.add('border-danger');
+            if (iconEl) {
+              iconEl.textContent = 'block';
+              iconEl.classList.remove(...defaultIconColor.split(/\s+/));
+              iconEl.classList.add('text-red-700', 'dark:text-danger');
+            }
+            if (descEl) {
+              descEl.textContent = 'Revogada manualmente';
+              descEl.classList.remove('text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+              descEl.classList.add('bg-danger-container', 'text-on-danger-container', 'px-1.5', 'py-0.5', 'rounded-sm', 'w-fit', 'mt-0.5');
+            }
+            toggleBtn.classList.remove('bg-dark-surface-container-high', 'text-dark-on-surface-variant', 'hover:text-danger');
+            toggleBtn.classList.add('bg-success-container', 'text-on-success-container', 'border', 'border-success');
+            if (btnSpan) btnSpan.textContent = 'Reativar';
+            else toggleBtn.textContent = 'Reativar';
+            coreAuditHistory.push('[' + getNowHHMMSS() + '] Permissão -> ' + label + ' REVOGADA manualmente');
+          } else {
+            card.classList.remove('border-danger');
+            card.classList.add('border-light-outline-variant', 'dark:border-dark-outline-variant');
+            if (iconEl) {
+              iconEl.textContent = defaultIcon;
+              iconEl.classList.remove('text-red-700', 'dark:text-danger');
+              iconEl.classList.add(...defaultIconColor.split(/\s+/));
+            }
+            if (descEl) {
+              descEl.textContent = defaultDesc;
+              descEl.classList.remove('bg-danger-container', 'text-on-danger-container', 'px-1.5', 'py-0.5', 'rounded-sm', 'w-fit', 'mt-0.5');
+              descEl.classList.add('text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+            }
+            toggleBtn.classList.remove('bg-success-container', 'text-on-success-container', 'border', 'border-success');
+            toggleBtn.classList.add('bg-dark-surface-container-high', 'text-dark-on-surface-variant', 'hover:text-danger');
+            if (btnSpan) btnSpan.textContent = 'Revogar';
+            else toggleBtn.textContent = 'Revogar';
+            coreAuditHistory.push('[' + getNowHHMMSS() + '] Permissão -> ' + label + ' REATIVADA');
+          }
+
+          if (card.getAttribute('data-perm-card') === 'gmail_draft') {
+            syncActionGateGmailGate();
+          }
+          if (card.getAttribute('data-perm-card') === 'pdf_read') {
+            syncWorkspacePdfGate();
+          }
+
+          if (coreAuditModal && !coreAuditModal.classList.contains('hidden') && coreAuditTextarea) {
+            coreAuditTextarea.value = buildCoreAuditSummaryText();
+          }
+        });
+      });
+
+      const pdfRevokedNote = document.getElementById('workspace-pdf-revoked-note');
+      const correctionSubmitBtn = document.getElementById('correction-submit-btn');
+      const versionSliderWrapper = document.getElementById('version-slider-wrapper');
+
+      function syncWorkspacePdfGate() {
+        const pdfCard = document.querySelector('[data-perm-card="pdf_read"]');
+        const pdfRevoked = pdfCard ? pdfCard.getAttribute('data-perm-revoked') === 'true' : false;
+
+        if (pdfRevokedNote) {
+          pdfRevokedNote.hidden = !pdfRevoked;
+        }
+        if (correctionInput) {
+          correctionInput.disabled = pdfRevoked;
+          correctionInput.setAttribute('aria-disabled', pdfRevoked ? 'true' : 'false');
+          correctionInput.placeholder = pdfRevoked
+            ? 'Leitura de PDF/Docs revogada — reative para enviar correções'
+            : "Correção natural: ex. 'Use os custos de 2023, não de 2022'";
+          if (pdfRevoked) {
+            correctionInput.classList.add('opacity-60', 'cursor-not-allowed');
+          } else {
+            correctionInput.classList.remove('opacity-60', 'cursor-not-allowed');
+          }
+        }
+        if (correctionSubmitBtn) {
+          correctionSubmitBtn.disabled = pdfRevoked;
+          correctionSubmitBtn.setAttribute('aria-disabled', pdfRevoked ? 'true' : 'false');
+          if (pdfRevoked) {
+            correctionSubmitBtn.classList.remove('hover:opacity-90');
+            correctionSubmitBtn.classList.add('opacity-60', 'cursor-not-allowed');
+          } else {
+            correctionSubmitBtn.classList.remove('opacity-60', 'cursor-not-allowed');
+            correctionSubmitBtn.classList.add('hover:opacity-90');
+          }
+        }
+        if (versionSlider) {
+          versionSlider.disabled = pdfRevoked;
+          versionSlider.setAttribute('aria-disabled', pdfRevoked ? 'true' : 'false');
+          if (pdfRevoked) {
+            versionSlider.classList.remove('cursor-pointer');
+            versionSlider.classList.add('opacity-50', 'cursor-not-allowed');
+          } else {
+            versionSlider.classList.remove('opacity-50', 'cursor-not-allowed');
+            versionSlider.classList.add('cursor-pointer');
+          }
+        }
+        if (versionSliderWrapper) {
+          if (pdfRevoked) {
+            versionSliderWrapper.classList.remove('border-light-outline-variant', 'dark:border-dark-outline-variant');
+            versionSliderWrapper.classList.add('border-danger');
+          } else {
+            versionSliderWrapper.classList.remove('border-danger');
+            versionSliderWrapper.classList.add('border-light-outline-variant', 'dark:border-dark-outline-variant');
+          }
+        }
+      }
+
+      syncActionGateGmailGate();
+      syncWorkspacePdfGate();
+
+      const resetSessionBtn = document.getElementById('reset-session-btn');
+      if (resetSessionBtn) {
+        resetSessionBtn.addEventListener('click', function () {
+          if (containmentBanner) containmentBanner.hidden = true;
+
+          permCards.forEach(function (card) {
+            const toggleBtn = card.querySelector('.perm-toggle');
+            const iconEl = card.querySelector('.perm-icon');
+            const descEl = card.querySelector('.perm-desc');
+            const defaultDesc = card.getAttribute('data-default-desc') || '';
+            const defaultIcon = card.getAttribute('data-default-icon') || 'lock_open';
+            const defaultIconColor = card.getAttribute('data-default-icon-color') || 'text-success';
+
+            card.setAttribute('data-perm-revoked', 'false');
+            card.classList.remove('border-danger');
+            card.classList.add('border-light-outline-variant', 'dark:border-dark-outline-variant');
+            if (iconEl) {
+              iconEl.textContent = defaultIcon;
+              iconEl.classList.remove('text-red-700', 'dark:text-danger');
+              iconEl.classList.add(...defaultIconColor.split(/\s+/));
+            }
+            if (descEl) {
+              descEl.textContent = defaultDesc;
+              descEl.classList.remove('bg-danger-container', 'text-on-danger-container', 'px-1.5', 'py-0.5', 'rounded-sm', 'w-fit', 'mt-0.5');
+              descEl.classList.add('text-light-on-surface-variant', 'dark:text-dark-on-surface-variant');
+            }
+            if (toggleBtn) {
+              const btnSpan = toggleBtn.querySelector('span');
+              toggleBtn.setAttribute('aria-pressed', 'false');
+              toggleBtn.classList.remove('bg-success-container', 'text-on-success-container', 'border', 'border-success');
+              toggleBtn.classList.add('bg-dark-surface-container-high', 'text-dark-on-surface-variant', 'hover:text-danger');
+              if (btnSpan) btnSpan.textContent = 'Revogar';
+              else toggleBtn.textContent = 'Revogar';
+            }
+          });
+
+          syncActionGateGmailGate();
+          syncWorkspacePdfGate();
+
+          if (stateRing && stateIcon && stateTitle && stateDesc) {
+            stateRing.className = 'w-12 h-12 rounded-full border-4 border-danger flex items-center justify-center ring-calm-pulse shrink-0';
+            stateIcon.textContent = 'pan_tool';
+            stateIcon.className = 'material-symbols-outlined text-title-md text-red-700 dark:text-danger';
+            stateTitle.textContent = 'Pausado (ActionGate)';
+            stateDesc.textContent = 'Aguardando aprovação humana para prosseguir.';
+          }
+
+          if (queueBadge) {
+            const span = queueBadge.querySelector('span');
+            if (span) span.textContent = '1 pendente';
+            else queueBadge.textContent = '1 pendente';
+          }
+
+          coreAuditHistory.push('[' + getNowHHMMSS() + '] Redefinição Rápida de Sessão -> Permissões restauradas e contenção limpa');
+
+          if (coreAuditModal && !coreAuditModal.classList.contains('hidden') && coreAuditTextarea) {
+            coreAuditTextarea.value = buildCoreAuditSummaryText();
+          }
+        });
+      }
+
+      function buildCoreAuditSummaryText() {
+        const nowIso = new Date().toISOString();
+        const currentTitle = stateTitle ? stateTitle.textContent.trim() : 'Pausado (ActionGate)';
+        const currentDesc = stateDesc ? stateDesc.textContent.trim() : '';
+        const containmentActive = containmentBanner ? !containmentBanner.hidden : false;
+        const queueText = queueBadge ? queueBadge.textContent.trim() : '1 pendente';
+        const verText = versionLabel ? versionLabel.textContent.trim() : 'v4 (Atual)';
+        const pdfCard = document.querySelector('[data-perm-card="pdf_read"]');
+        const gmailCard = document.querySelector('[data-perm-card="gmail_draft"]');
+        const pdfRevoked = pdfCard ? pdfCard.getAttribute('data-perm-revoked') === 'true' : false;
+        const gmailRevoked = gmailCard ? gmailCard.getAttribute('data-perm-revoked') === 'true' : false;
+
+        const lines = [
+          '============================================================',
+          'ARKHE CORE — RESUMO DE AUDITORIA EM TEXTO (WORKSPACE)',
+          '============================================================',
+          'Data/Hora (UTC):       ' + nowIso,
+          'Identificador:         ARKHE-AACA-CORE • Runtime M1 / Control M4',
+          'Operador Sessão:       ext_henarafa',
+          'Estado Cognitivo:      ' + currentTitle,
+          'Detalhe do Estado:     ' + currentDesc,
+          'Contenção Global:      ' + (containmentActive ? 'ATIVA (EXECUÇÕES SUSPENSAS)' : 'INATIVA'),
+          'Fila de Aprovação:     ' + queueText,
+          'Versão do Rascunho:    ' + verText,
+          'Confiança Analítica:   85% (2 fontes financeiras consistentes)',
+          '',
+          '--- BELIEFSTATE & FOCO ATUAL ---',
+          '- Relatorio_Q3_2026.pdf:  Ativo • Pág. 4–7 • Margem líquida 8,5% (Meta 10,0%)',
+          '- ActionGate_L2_Audit.md: DRAFT • HCADG-H73-H80-CTX-001 • Somente leitura',
+          '',
+          '--- PERMISSÕES DA SESSÃO ---',
+          '- Leitura de PDF/Docs: ' + (pdfRevoked ? 'REVOGADA manualmente (Acesso suspenso)' : 'Somente leitura (Ativo)'),
+          '- Gmail (Rascunho):    ' + (gmailRevoked ? 'REVOGADA manualmente (Criação de rascunho bloqueada)' : 'Requer ActionGate L2 (Sem envio automático)'),
+          '- SQLite L2 Logs:      LOCKED (Escrita bloqueada)',
+          '',
+          '--- AÇÃO PROPOSTA (ACTIONGATE L2) ---',
+          '- Destino:             Gmail • diretor@empresa.com',
+          '- Assunto:             Alerta: Lucro Q3 abaixo da meta (8,5%)',
+          '',
+          '--- LOG DE DECISÕES & EVENTOS NESTA SESSÃO ---'
+        ];
+
+        if (coreAuditHistory.length === 0) {
+          lines.push('(Nenhuma alteração de estado, versão ou contenção registrada nesta sessão.)');
+        } else {
+          coreAuditHistory.forEach(function (entry, idx) {
+            lines.push((idx + 1) + '. ' + entry);
+          });
+        }
+        lines.push('============================================================');
+        return lines.join('\n');
+      }
+
+      if (coreExportBtn && coreAuditModal && coreAuditTextarea) {
+        coreExportBtn.addEventListener('click', function () {
+          coreAuditTextarea.value = buildCoreAuditSummaryText();
+          if (coreCopyFeedback) {
+            coreCopyFeedback.textContent = 'Pronto para copiar como registro textual da sessão do workspace.';
+          }
+          coreAuditModal.classList.remove('hidden');
+        });
+      }
+
+      if (coreCloseModalBtn && coreAuditModal) {
+        coreCloseModalBtn.addEventListener('click', function () {
+          coreAuditModal.classList.add('hidden');
+        });
+      }
+
+      if (coreCopyBtn && coreAuditTextarea) {
+        coreCopyBtn.addEventListener('click', function () {
+          const text = coreAuditTextarea.value;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              if (coreCopyFeedback) coreCopyFeedback.textContent = 'Resumo Arkhe Core copiado para a área de transferência.';
+            }).catch(function () {
+              coreAuditTextarea.select();
+              if (coreCopyFeedback) coreCopyFeedback.textContent = 'Texto selecionado — pressione Ctrl/Cmd+C para copiar.';
+            });
+          } else {
+            coreAuditTextarea.select();
+            if (coreCopyFeedback) coreCopyFeedback.textContent = 'Texto selecionado — pressione Ctrl/Cmd+C para copiar.';
+          }
+        });
+      }
+
+      if (coreAuditModal) {
+        coreAuditModal.addEventListener('click', function (e) {
+          if (e.target === coreAuditModal) coreAuditModal.classList.add('hidden');
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

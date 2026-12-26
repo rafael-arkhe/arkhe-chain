@@ -1,0 +1,1097 @@
+# `AACA-CXONE-EVIDENCE-INTAKE-REGISTER-v1.0-draft`
+
+**Identificador:** `AACA-CXONE-EVIDENCE-INTAKE-REGISTER-v1.0`  
+**Versão:** `1.0-draft`  
+**Data:** 25 de Dezembro de 2026  
+**Status:** `DRAFT` | `NOT_FROZEN` | `DOCUMENTARY_ONLY` | `NO CODE`  
+**Escopo:** Especificação normativa do ponto de entrada (intake), validação e registro de metadados de evidências originadas no ambiente institucional CXone (ou sistemas correlatos) para o pipeline de verificação AACA-PILOT-001.  
+**Relação:** Complementa os documentos DOC-03 (Data Inventory), DOC-09 (Approval & Evidence Register) e DOC-14 (Retention and Deletion) do pacote `ARKHE-COPILOT-DOC-PACK-001`.
+
+---
+
+## 0. Declaração de Proveniência e Limites
+Este documento especifica o **contrato de entrada** de evidências. Ele **não** contém dados reais de clientes, transcrições de atendimento ou credenciais. O registro armazena apenas metadados estruturais, hashes criptográficos e referências de proveniência. O payload bruto (ex: transcrição completa) reside em armazenamento seguro e isolado, acessível apenas mediante autorização explícita e auditoria, conforme DOC-14.
+
+---
+
+## 1. Objetivo e Princípios
+O objetivo deste registro é estabelecer um ponto de controle **fail-closed** (bloqueio por padrão) para qualquer dado que pretenda ser utilizado como evidência na avaliação do copiloto Arkhe. 
+
+**Princípios Normativos:**
+1. **Separação Payload/Metadado:** O registro contém apenas o digest criptográfico e metadados de controle, nunca o conteúdo sensível em texto claro.
+2. **Validação Positiva:** `NOT_OBSERVED != VALID`. A ausência de falha na validação não implica aprovação; todos os predicados de integridade devem retornar `TRUE`.
+3. **Imutabilidade:** Uma vez registrado com status `VALIDATED` ou `REJECTED`, um entry não pode ser alterado, apenas suprimido por uma nova entrada de `PURGE` autorizada (DOC-14).
+4. **Vínculo Humano:** Nenhuma evidência de ação do copiloto pode ser registrada sem um `human_session_id` válido e ativo correspondente.
+
+---
+
+## 2. Invariantes do Registro de Entrada (INTAKE)
+| ID | Invariante | Condição que nunca pode ser violada |
+|---|---|---|
+| **INT-I01** | Tipagem Estrita | Nenhum campo pode ser nulo (`null`) se marcado como `required` no schema. |
+| **INT-I02** | Unicidade Temporal | `evidence_id` deve ser globalmente único (ex: UUIDv7). Replays são rejeitados. |
+| **INT-I03** | Integridade do Payload | O `payload_digest` registrado deve corresponder exatamente ao hash do artefato bruto no momento da ingestão. |
+| **INT-I04** | Proveniência Criptográfica | Toda evidência deve possuir `source_signature` verificável contra o `KeyRegistrySnapshot` do produtor (ex: serviço CXone). |
+| **INT-I05** | Isolamento de PII | O registro de intake **nunca** deve conter campos de texto livre que possam incluir PII não sanitizada. |
+| **INT-I06** | Fail-Closed | Qualquer falha na cadeia de validação (schema, hash, assinatura) resulta imediatamente em status `REJECTED` ou `QUARANTINED`. |
+
+---
+
+## 3. Schema Normativo do Registro (EvidenceIntakeEntry)
+Cada entrada no registro deve conformar-se estritamente a esta estrutura.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvidenceIntakeEntry",
+  "type": "object",
+  "required": [
+    "evidence_id",
+    "intake_timestamp_utc",
+    "source_system",
+    "evidence_category",
+    "human_session_id",
+    "copilot_session_id",
+    "payload_reference",
+    "payload_digest",
+    "source_signature",
+    "retention_policy_id",
+    "intake_status"
+  ],
+  "properties": {
+    "evidence_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Identificador único e imutável da evidência (ex: UUIDv7)."
+    },
+    "intake_timestamp_utc": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Momento exato da ingestão no sistema AACA, em UTC."
+    },
+    "source_system": {
+      "type": "string",
+      "enum": ["CXONE_AGENT_WORKSPACE", "CXONE_ROUTING", "ARKHE_COPILOT_ENGINE", "EXTERNAL_AUDIT"],
+      "description": "Sistema de origem que gerou a evidência."
+    },
+    "evidence_category": {
+      "type": "string",
+      "enum": ["TRANSCRIPT_SEGMENT", "COPILOT_SUGGESTION", "HUMAN_OVERRIDE", "SYSTEM_ERROR_LOG", "COMPLIANCE_FLAG"],
+      "description": "Classificação normativa do tipo de evidência."
+    },
+    "human_session_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ID da sessão humana ativa no CXone. Obrigatório para vincular ação do copiloto a um agente."
+    },
+    "copilot_session_id": {
+      "type": ["string", "null"],
+      "description": "ID da sessão do copiloto, se aplicável. Null se for puramente ação humana/sistema."
+    },
+    "payload_reference": {
+      "type": "string",
+      "format": "uri",
+      "description": "URI segura (ex: s3:// ou internal-vault://) apontando para o local de armazenamento do artefato bruto (criptografado)."
+    },
+    "payload_digest": {
+      "type": "object",
+      "required": ["algorithm", "value"],
+      "properties": {
+        "algorithm": { "const": "SHA-256" },
+        "value": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" }
+      },
+      "description": "Hash criptográfico do artefato bruto no momento da geração."
+    },
+    "source_signature": {
+      "type": "object",
+      "required": ["signer_key_id", "signature_hex", "signed_payload_digest"],
+      "properties": {
+        "signer_key_id": { "type": "string" },
+        "signature_hex": { "type": "string", "pattern": "^[a-fA-F0-9]+$" },
+        "signed_payload_digest": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" }
+      },
+      "description": "Prova criptográfica de que o sistema de origem gerou este registro."
+    },
+    "retention_policy_id": {
+      "type": "string",
+      "description": "Referência à política de retenção aplicável (conforme DOC-14)."
+    },
+    "intake_status": {
+      "type": "string",
+      "enum": ["PENDING_VALIDATION", "VALIDATED", "REJECTED", "QUARANTINED"],
+      "description": "Estado atual da evidência no pipeline de intake."
+    },
+    "rejection_reason": {
+      "type": ["string", "null"],
+      "description": "Motivo codificado da rejeição, se aplicável. Null caso contrário."
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+---
+
+## 4. Pipeline de Validação de Entrada (The Intake Gate)
+Ao receber uma nova entrada, o sistema de intake **DEVE** executar as seguintes verificações em ordem sequencial. A primeira falha interrompe o processo e define o `intake_status`.
+
+1. **Validação de Schema (INT-I01):** O JSON está bem formado e obedece ao schema acima?
+   - *Falha:* `REJECTED` (Motivo: `SCHEMA_VIOLATION`).
+2. **Validação de Unicidade (INT-I02):** O `evidence_id` já existe no registro?
+   - *Falha:* `REJECTED` (Motivo: `DUPLICATE_EVIDENCE_ID` / Replay Attack).
+3. **Validação de Proveniência (INT-I04):** A `source_signature` é válida para o `signer_key_id` declarado, conforme o `KeyRegistrySnapshot` vigente? O `signed_payload_digest` corresponde ao `payload_digest.value`?
+   - *Falha:* `REJECTED` (Motivo: `INVALID_PROVENANCE`) ou `QUARANTINED` (Motivo: `KEY_UNAVAILABLE` para revisão manual).
+4. **Validação de Vínculo Humano:** Se `evidence_category` for `COPILOT_SUGGESTION` ou `HUMAN_OVERRIDE`, o `human_session_id` corresponde a uma sessão ativa e autorizada no momento do `intake_timestamp_utc`?
+   - *Falha:* `REJECTED` (Motivo: `ORPHANED_COPILOT_ACTION`).
+5. **Validação de Política:** A `retention_policy_id` existe e está ativa no DOC-14?
+   - *Falha:* `QUARANTINED` (Motivo: `UNKNOWN_RETENTION_POLICY`).
+
+**Resultado de Sucesso:** Se todas as etapas passarem, o status é atualizado para `VALIDATED` e a entrada é persistida no ledger imutável.
+
+---
+
+## 5. Modelo de Ameaças do Intake (Threat Model)
+| ID | Ameaça | Consequência | Controle no Intake |
+|---|---|---|---|
+| **T-INT-01** | Injeção de evidência forjada (Spoofing) | O sistema avalia uma sugestão ou ação que nunca ocorreu. | Validação estrita de `source_signature` contra o `KeyRegistrySnapshot` (INT-I04). |
+| **T-INT-02** | Truncamento ou corrupção de payload | O hash registrado não corresponde ao artefato bruto, invalidando a auditoria. | O sistema de armazenamento bruto deve recalcular o hash e compará-lo ao `payload_digest` antes de aceitar o arquivo. |
+| **T-INT-03** | Ataque de Replay | A mesma evidência é contada múltiplas vezes, distorcendo métricas. | Rejeição imediata de `evidence_id` duplicados (INT-I02). |
+| **T-INT-04** | Vazamento de PII no registro | Violação da LGPD e de políticas de segurança. | Schema proíbe campos de texto livre; validação de regex para bloquear padrões de CPF/cartão no JSON de metadados. |
+| **T-INT-05** | Ação do Copiloto sem supervisão | O copiloto age como agente autônomo, violando o princípio de humano no comando. | Rejeição de categorias de copiloto que não possuam um `human_session_id` válido e contemporâneo. |
+
+---
+
+## 6. Máquina de Estados do Registro
+A transição de estados é estritamente controlada e unidirecional, exceto pela transição de `QUARANTINED`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING_VALIDATION: Nova entrada recebida
+    PENDING_VALIDATION --> VALIDATED: Todas as validações (1-5) passaram
+    PENDING_VALIDATION --> REJECTED: Falha em validação de schema, unicidade ou proveniência
+    PENDING_VALIDATION --> QUARANTINED: Falha em validação de política ou chave indisponível
+    
+    QUARANTINED --> VALIDATED: Revisão humana corrigiu/autorizou a exceção
+    QUARANTINED --> REJECTED: Revisão humana confirmou a invalidade
+    
+    VALIDATED --> PURGED: Política de retenção (DOC-14) expirou e exclusão foi executada
+    REJECTED --> PURGED: Política de retenção para logs de rejeição expirou
+    
+    note right of VALIDATED
+        Estado imutável. Representa 
+        evidência apta para auditoria 
+        e avaliação do copiloto.
+    end note
+    
+    note right of QUARANTINED
+        Requer intervenção humana 
+        autorizada. Nunca promove 
+        automaticamente para VALIDATED.
+    end note
+```
+
+---
+
+## 7. Rastreabilidade e Integração com o Pacote Documental
+Este registro é o elo central que viabiliza a conformidade com outros documentos do pacote:
+*   **DOC-03 (Data Inventory):** O `payload_reference` e `retention_policy_id` materializam o fluxo de dados definido aqui.
+*   **DOC-09 (Approval & Evidence Register):** Cada entrada `VALIDATED` neste intake register gera um `Evidence ID` que deve ser listado no DOC-09 como artefato disponível para revisão.
+*   **DOC-14 (Retention and Deletion):** O estado `PURGED` só pode ser atingido mediante a execução do mecanismo de descarte definido no DOC-14, registrado como um novo evento de `PURGE` neste mesmo ledger.
+
+---
+
+## 8. Estado Consolidado e Próximos Passos
+| Dimensão | Estado |
+|---|---|
+| **Schema de Intake** | `SPECIFIED` (Aguardando validação de schema JSON) |
+| **Pipeline de Validação** | `SPECIFIED` (Lógica fail-closed definida) |
+| **Modelo de Ameaças** | `SPECIFIED` |
+| **Implementação do Registro** | `NOT_IMPLEMENTED` |
+| **Testes de Intake (T-INT-01 a 05)**| `NOT_RUN` |
+| **Congelamento (Freeze)** | `NOT_FROZEN` |
+
+**Próximo Passo Recomendado:** Submeter este schema a um validador JSON Schema Draft 2020-12 com casos de teste positivos (metadados limpos) e negativos (tentativa de injetar PII, assinaturas faltantes, IDs duplicados) para comprovar a robustez do "Intake Gate" antes de qualquer integração com APIs do CXone.
+
+**PROVAR, NÃO PROMETER.**
+
+Vou preparar a entrega consolidada com quatro artefatos: **DOC-18**, **DOC-19**, **DOC-20** e **Institutional Evidence Intake Register**.
+
+A pesquisa será baseada prioritariamente em documentação oficial da NiCE e em referências regulatórias brasileiras aplicáveis. Vou manter três categorias separadas:
+
+- `PUBLICLY_DOCUMENTED`: capacidade descrita em documentação pública.
+- `INSTITUTIONALLY_UNCONFIRMED`: configuração que depende de evidência da operação.
+- `ARKHE_PROPOSED`: controle arquitetural proposto, ainda não implementado.
+
+**Estado dos documentos:** `DRAFT | NOT_FROZEN | DOCUMENTARY_ONLY | NO_CODE | NOT_AUTHORIZED_FOR_PRODUCTION`.
+
+# **ARKHE-COPILOT-DOC-PACK-001 — Extensão CXone**
+
+
+
+DRAFT · NOT FROZEN
+
+DOCUMENTARY ONLY
+
+
+
+**Data de referência:** 25 de dezembro de 2026\
+**Escopo:** integração documental entre Arkhe Copilot e NICE CXone, considerando a operação de atendimento mencionada como contexto ainda não confirmado.\
+**Entrega:** DOC-18, DOC-19, DOC-20 e Institutional Evidence Intake Register v1.0.
+
+## **0. Resultado da pesquisa e correções de precisão**
+
+A documentação oficial consultada confirma quatro aspectos relevantes:
+
+1. As APIs REST do CXone dependem de autenticação e autorização por função ou Security Profile; a configuração `Restrict Data` também pode limitar o que as APIs retornam. Portanto, possuir um token não demonstra que todos os dados estejam autorizados.&#x20;
+
+   [image](https://www.google.com/s2/favicons?domain=https://developer.niceincontact.com\&sz=32)
+
+   Portal do Desenvolvedor+2
+
+2. O Copilot for Agents exige habilitação organizacional, conexão com Agent Assist Hub, perfil próprio no AI Studio e associação a scripts do Studio. A disponibilidade efetiva depende da configuração do tenant.&#x20;
+
+   [image](https://www.google.com/s2/favicons?domain=https://help.nice-incontact.com\&sz=32)
+
+   help.nice-incontact.com+2
+
+3. A configuração de perfis inclui `Process Automation` e workflows de Task Assist. Logo, não podemos presumir que a simples desativação de um botão ou recurso visual prove ausência de efeitos externos.&#x20;
+
+   [image](https://www.google.com/s2/favicons?domain=https://help.nice-incontact.com\&sz=32)
+
+   help.nice-incontact.com+1
+
+4. A Privacy API do CXone oferece mecanismo de solicitação de eliminação, mas isso não prova que cópias derivadas fora do CXone — por exemplo, logs, caches ou contexto do Arkhe — sejam eliminadas automaticamente.&#x20;
+
+   [image](https://www.google.com/s2/favicons?domain=https://developer.niceincontact.com\&sz=32)
+
+   Portal do Desenvolvedor+1
+
+
+
+A ANPD diferencia controlador e operador conforme a atividade de tratamento e as decisões efetivamente tomadas. A classificação contratual não deve ser presumida apenas porque uma empresa fornece a plataforma ou presta atendimento.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.gov.br\&sz=32)
+
+Serviços e Informações do Brasil+2
+
+
+
+**Decisão de projeto:** o Caminho 3 permanece como baseline documental. O Caminho 2 continua bloqueado até evidência institucional. O Caminho 1 não é aprovado para o MVP enquanto não houver comprovação de que todas as funcionalidades com efeitos externos estejam desabilitadas e que não existam caminhos alternativos de execução.
+
+# **DOC-18 — CXone Platform & Integration Architecture**
+
+DOCUMENT ID: ARKHE-COPILOT-DOC-18
+
+| Campo         | Valor                                          |
+| ------------- | ---------------------------------------------- |
+| Versão        | `1.0-draft`                                    |
+| Estado        | `DRAFT / NOT_FROZEN`                           |
+| Natureza      | `DOCUMENTARY_ONLY`                             |
+| Implementação | `NOT_IMPLEMENTED`                              |
+| Verificação   | `NOT_PERFORMED`                                |
+| Autorização   | `NOT_GRANTED`                                  |
+| Dependências  | DOC-02, DOC-03, DOC-05, DOC-17, DOC-19, DOC-20 |
+
+## **18.1. Objetivo**
+
+Definir a arquitetura de integração candidata entre NICE CXone e Arkhe Copilot, identificando:
+
+- componentes documentados publicamente;
+- superfícies candidatas de integração;
+- identidades técnicas;
+- fluxo de dados;
+- fronteiras de confiança;
+- funcionalidades nativas que podem permitir preparação ou execução de operações;
+- evidências necessárias para confirmar a configuração institucional.
+
+Este documento não afirma que qualquer módulo ou API esteja habilitado no ambiente de atendimento em questão.
+
+## **18.2. Decomposição funcional**
+
+| Componente                 | Função                                            | Estado de evidência   |
+| -------------------------- | ------------------------------------------------- | --------------------- |
+| ACD / Routing              | Distribuição de contatos e interações             | `PUBLICLY_DOCUMENTED` |
+| Agent Workspace            | Interface operacional do profissional             | `PUBLICLY_DOCUMENTED` |
+| Digital Experience         | Canais digitais                                   | `PUBLICLY_DOCUMENTED` |
+| Knowledge / Knowledge Hub  | Conteúdo de conhecimento                          | `PUBLICLY_DOCUMENTED` |
+| Recording / Quality        | Gravações, monitoria e qualidade                  | `PUBLICLY_DOCUMENTED` |
+| AI Studio                  | Configuração de perfis do Copilot                 | `PUBLICLY_DOCUMENTED` |
+| Agent Assist Hub           | Integração de assistentes                         | `PUBLICLY_DOCUMENTED` |
+| Studio                     | Scripts e associação de aplicações de assistência | `PUBLICLY_DOCUMENTED` |
+| CXone REST APIs            | Integrações programáticas                         | `PUBLICLY_DOCUMENTED` |
+| Tenant Atento–Mercado Pago | Ambiente efetivamente utilizado                   | `NOT_CONFIRMED`       |
+
+A documentação da NiCE descreve a associação do Copilot a um perfil e sua ligação aos scripts do Studio. A configuração inicial também depende de habilitação organizacional.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://help.nice-incontact.com\&sz=32)
+
+help.nice-incontact.com+1
+
+
+
+## **18.3. Matriz de APIs candidatas**
+
+A tabela abaixo é uma classificação arquitetural proposta. Não é uma matriz oficial de permissões do CXone.
+
+| Família               | Uso potencial                       | Estado no MVP            | Justificativa                                                            |
+| --------------------- | ----------------------------------- | ------------------------ | ------------------------------------------------------------------------ |
+| Agent APIs            | Contexto operacional de interação   | `BLOCKED_PENDING_REVIEW` | Acesso a objetos exige autorização por interação                         |
+| Real-Time Data        | Contexto operacional minimizado     | `EVALUATION_REQUIRED`    | Potencialmente útil para consultas autorizadas                           |
+| Reporting             | Indicadores e dados históricos      | `BLOCKED_FOR_MVP`        | Não necessário para assistência individual inicial                       |
+| Media Playback        | Reprodução de gravações             | `BLOCKED_FOR_MVP`        | Não necessário; aumenta exposição                                        |
+| Recording             | Acesso e gerenciamento de gravações | `BLOCKED_FOR_MVP`        | Excluído do MVP                                                          |
+| Interaction Analytics | Dados derivados de interações       | `BLOCKED_PENDING_REVIEW` | Finalidade, granularidade e retenção não avaliadas                       |
+| Platform Analytics    | Dados operacionais e derivados      | `BLOCKED_PENDING_REVIEW` | Exige análise específica dos dados retornados                            |
+| Privacy API           | Solicitações de eliminação          | `EVALUATION_REQUIRED`    | Pode integrar o processo de privacidade, sem presumir propagação externa |
+
+A NiCE documenta as famílias de APIs e a dependência de permissões e restrições de dados no ambiente CXone.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developer.niceincontact.com\&sz=32)
+
+Portal do Desenvolvedor+1
+
+
+
+**Regra:** nenhuma API recebe status `APPROVED_FOR_MVP` antes da apresentação de sua documentação de endpoint, autorização, escopo, finalidade, campos retornados e evidência de configuração real.
+
+## **18.4. Arquitetura de referência**
+
+**NICE CXone**
+
+Agent Workspace · Interação · Contexto autorizado
+
+Caminho 3: fornecimento manual controlado
+
+**Context Intake Boundary**
+
+Minimização · Redação · Identificação da finalidade
+
+**Arkhe Policy & Evidence Layer**
+
+Validação de política · Proveniência · Registro de evidências
+
+**AI Copilot**
+
+Resumo · Explicação · Consulta · Rascunho
+
+**Profissional humano**
+
+Revisa · Decide · Executa no sistema oficial
+
+**Nenhuma execução externa pelo modelo**
+
+O broker do Caminho 2 não integra o baseline atual. É uma arquitetura-alvo condicionada a autorização e evidências.
+
+## **18.5. Contrato de fronteira de dados**
+
+Para qualquer integração futura:
+
+\\[ AIReadableContext \subseteq ProfessionalVisibleContext \cap ApprovedForAIProcessingContext \\]
+
+A relação é necessária, mas não suficiente. O acesso também deve respeitar:
+
+- autorização para o objeto específico;
+- finalidade autorizada;
+- contexto da sessão;
+- classificação do dado;
+- política de retenção;
+- restrições de equipe, campanha e tenant.
+
+O contexto não deve ser considerado autorizado apenas porque foi copiado da interface do profissional.
+
+## **18.6. Riscos do Copilot nativo**
+
+A documentação da NiCE descreve recursos de perfil e automação, incluindo workflows associados a Task Assist.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://help.nice-incontact.com\&sz=32)
+
+help.nice-incontact.com+1
+
+
+
+| Recurso ou capacidade            | Risco arquitetural                         | Decisão Arkhe                            |
+| -------------------------------- | ------------------------------------------ | ---------------------------------------- |
+| KB Answers                       | Resposta sem fonte adequada ou versão      | Permitido apenas em ambiente controlado  |
+| Suggested Responses              | Conteúdo incorreto inserido em atendimento | Somente como rascunho                    |
+| Send Article / envio de conteúdo | Efeito externo                             | Bloqueado                                |
+| Task Assist                      | Workflow e interação com sistemas externos | Bloqueado no MVP                         |
+| Process Automation               | Execução de workflows                      | Bloqueado no MVP                         |
+| AutoSummary                      | Processamento e armazenamento de dados     | Exige avaliação de finalidade e retenção |
+| Journey Summary                  | Uso de histórico de interações             | Bloqueado até avaliação                  |
+| Recording / transcript           | Exposição de dados de interação            | Bloqueado no MVP                         |
+
+Não se afirma que todos esses controles possam ser desativados globalmente por um único parâmetro. Essa capacidade precisa ser comprovada por configuração real, documentação da versão e testes.
+
+## **18.7. Critérios de aceitação documental**
+
+| ID         | Critério                                       | Estado     |
+| ---------- | ---------------------------------------------- | ---------- |
+| DOC18-AC01 | Produto e versão identificados                 | `BLOCKED`  |
+| DOC18-AC02 | Tenant e região identificados                  | `BLOCKED`  |
+| DOC18-AC03 | APIs efetivamente disponíveis inventariadas    | `BLOCKED`  |
+| DOC18-AC04 | Identidade técnica documentada                 | `BLOCKED`  |
+| DOC18-AC05 | Fluxo de dados aprovado                        | `BLOCKED`  |
+| DOC18-AC06 | Capacidades com efeitos externos inventariadas | `BLOCKED`  |
+| DOC18-AC07 | Baseline desacoplado aprovado documentalmente  | `PROPOSED` |
+
+**Veredito DOC-18:** `STRUCTURED_DRAFT — BLOCKED_ON_INSTITUTIONAL_EVIDENCE`.
+
+# **DOC-19 — CXone Authorization & Data Boundary**
+
+DOCUMENT ID: ARKHE-COPILOT-DOC-19
+
+| Campo                   | Valor                |
+| ----------------------- | -------------------- |
+| Versão                  | `1.0-draft`          |
+| Estado                  | `DRAFT / NOT_FROZEN` |
+| Implementação           | `NOT_IMPLEMENTED`    |
+| Verificação             | `NOT_PERFORMED`      |
+| Aprovação institucional | `NOT_GRANTED`        |
+
+## **19.1. Objetivo**
+
+Definir as condições necessárias para garantir que o copiloto tenha acesso somente ao contexto autorizado, sem herdar ou ampliar permissões humanas.
+
+## **19.2. Tríade de identidade**
+
+| Identidade                  | Definição                                       | Autoridade                                       |
+| --------------------------- | ----------------------------------------------- | ------------------------------------------------ |
+| `ProfessionalIdentity`      | Identidade humana autenticada                   | Atribuições profissionais comprovadas            |
+| `CopilotServiceIdentity`    | Identidade técnica própria                      | Somente permissões explicitamente aprovadas      |
+| `InteractionObjectIdentity` | Identificador do ticket, interação ou transação | Acesso condicionado à autorização daquele objeto |
+
+A identidade do objeto não é uma credencial. Um identificador conhecido não constitui autorização.
+
+## **19.3. Invariantes**
+
+**CX-I01 — Identidade independente**
+
+\\[ CopilotIdentity \ne ProfessionalIdentity \\]
+
+Nenhum compartilhamento de credenciais, sessões, tokens ou segredos humanos.
+
+**CX-I02 — Autorização por objeto e finalidade**
+
+\\[ ReadAllowed = AuthenticatedService \land AuthorizedObject \land ApprovedPurpose \land ValidSession \\]
+
+A visibilidade do objeto na interface humana não substitui autorização de leitura para o serviço.
+
+**CX-I03 — Proibição de efeitos externos**
+
+\\[ AIExternallyEffectfulActions = \varnothing \\]
+
+\\[ AIWriteOperations = \varnothing \\]
+
+Essa proibição não impede registros técnicos de auditoria efetuados por componente controlado fora do modelo. O modelo não pode acionar operações de negócio por caminhos diretos ou indiretos.
+
+**CX-I04 — Minimização de dados sensíveis**
+
+\\[ MVP \Rightarrow NoFullRecordings \land NoFullTranscripts \\]
+
+Gravações de voz, vídeo, tela e transcrições completas ficam fora do MVP. Uma exceção exige alteração de escopo, justificativa, avaliação de privacidade e aprovação prévia.
+
+**CX-I05 — Proveniência da sugestão**
+
+Toda saída deve:
+
+- ser identificada como conteúdo gerado por IA;
+- identificar as fontes efetivamente utilizadas;
+- registrar a versão do artigo ou procedimento;
+- preservar identificadores e trechos de referência quando disponíveis;
+- indicar ausência de fonte quando não houver suporte documental.
+
+**CX-I06 — Revogação**
+
+A revogação da identidade técnica ou da autorização da sessão deve bloquear novas consultas e invalidar o contexto em cache dentro de um limite temporal formalmente aprovado.
+
+O valor máximo desse limite permanece:
+
+`REVOCATION_PROPAGATION_SLO = TO_BE_DEFINED`.
+
+Não se declara revogação imediata enquanto esse mecanismo e seu prazo não forem especificados e testados.
+
+**CX-I07 — Não ampliação de privilégios**
+
+\\[ CopilotDataAccess \subseteq HumanVisibleData \cap AIApprovedData \\]
+
+O acesso técnico não pode permitir ao copiloto consultar dados que o profissional não está autorizado a visualizar ou que não tenham sido aprovados para processamento por IA.
+
+**CX-I08 — Separação de decisão e execução**
+
+O copiloto sugere. O profissional revisa, decide e executa.
+
+\\[ Suggestion \ne Decision \ne Execution \\]
+
+O MVP não permite que o copiloto submeta formulários, envie mensagens ou altere registros.
+
+## **19.4. Matriz de autorização proposta**
+
+| Recurso                           | Permissão candidata | MVP                        |
+| --------------------------------- | ------------------- | -------------------------- |
+| Consulta de contexto mínimo       | Leitura             | `BLOCKED_PENDING_APPROVAL` |
+| Consulta de procedimento aprovado | Leitura             | `PROPOSED`                 |
+| Consulta de gravação              | Leitura             | `BLOCKED`                  |
+| Consulta de transcrição completa  | Leitura             | `BLOCKED`                  |
+| Envio de mensagem                 | Escrita             | `PROHIBITED`               |
+| Alteração de ticket               | Escrita             | `PROHIBITED`               |
+| Alteração de dados cadastrais     | Escrita             | `PROHIBITED`               |
+| Alteração de limite ou crédito    | Escrita             | `PROHIBITED`               |
+| Operação financeira               | Escrita             | `PROHIBITED`               |
+| Mudança de permissão              | Administrativa      | `PROHIBITED`               |
+
+Os nomes e permissões concretos do Security Profile ou UserHub Role da operação permanecem `NOT_ASSESSED`.
+
+## **19.5. Contrato de autorização no servidor**
+
+Para uma futura integração, o servidor deve obter a identidade técnica e o contexto de autorização de uma fonte autenticada. Não deve aceitar do modelo, como autoridade:
+
+- `professional_id`;
+- `tenant_id`;
+- `role`;
+- `campaign_id`;
+- `team_id`;
+- `authorization_context`;
+- `permission_scope`.
+
+Esses campos, quando necessários, devem ser vinculados pelo servidor à sessão autenticada e validados de acordo com as regras institucionais.
+
+O identificador de ticket ou transação fornecido pelo modelo deve ser tratado como entrada não confiável e passar por autorização específica de objeto.
+
+## **19.6. Privacidade e eliminação**
+
+A NiCE documenta a Privacy API para solicitações de eliminação de dados e indica uma permissão específica para utilizar o mecanismo de erasure.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developer.niceincontact.com\&sz=32)
+
+Portal do Desenvolvedor
+
+
+
+O processo Arkhe precisa, separadamente, mapear:
+
+1. dados originais no CXone;
+2. dados recebidos pelo broker;
+3. conteúdo enviado ao provedor de IA;
+4. contexto temporário;
+5. caches;
+6. logs e evidências;
+7. backups;
+8. cópias e derivados.
+
+A eliminação no CXone não deve ser tratada como prova de eliminação em sistemas externos. Cada sistema deve ter seu próprio processo documentado e evidência de conclusão.
+
+A classificação de controlador, operador e suboperador deve ser validada por responsáveis jurídicos e de privacidade. A ANPD ressalta que esses papéis dependem das decisões e atividades reais de tratamento.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.gov.br\&sz=32)
+
+Serviços e Informações do Brasil+1
+
+
+
+## **19.7. Critérios de aceitação**
+
+| ID         | Critério                                       | Estado    |
+| ---------- | ---------------------------------------------- | --------- |
+| DOC19-AC01 | Identidade técnica definida                    | `BLOCKED` |
+| DOC19-AC02 | Security Profile / UserHub Role recebido       | `BLOCKED` |
+| DOC19-AC03 | Restrições de dados recebidas                  | `BLOCKED` |
+| DOC19-AC04 | Matriz de objetos autorizados                  | `BLOCKED` |
+| DOC19-AC05 | Finalidade de processamento aprovada           | `BLOCKED` |
+| DOC19-AC06 | Retenção e eliminação mapeadas                 | `BLOCKED` |
+| DOC19-AC07 | Papéis LGPD formalmente determinados           | `BLOCKED` |
+| DOC19-AC08 | Revogação e invalidação de cache especificadas | `BLOCKED` |
+
+**Veredito DOC-19:** `STRUCTURED_DRAFT — BLOCKED_ON_AUTHORIZATION_AND_PRIVACY_EVIDENCE`.
+
+# **DOC-20 — CXone Copilot Operational Safety**
+
+DOCUMENT ID: ARKHE-COPILOT-DOC-20
+
+| Campo                   | Valor                |
+| ----------------------- | -------------------- |
+| Versão                  | `1.0-draft`          |
+| Estado                  | `DRAFT / NOT_FROZEN` |
+| Implementação           | `NOT_IMPLEMENTED`    |
+| Testes                  | `NOT_RUN`            |
+| Autorização de produção | `NOT_GRANTED`        |
+
+## **20.1. Objetivo**
+
+Definir o comportamento operacional permitido ao copiloto e impedir que assistência informacional se transforme em execução autônoma.
+
+## **20.2. Níveis de intervenção**
+
+| Nível | Nome                      | Exemplo                                                   | MVP                |
+| ----- | ------------------------- | --------------------------------------------------------- | ------------------ |
+| 1     | Assistência informacional | Explicar procedimento, resumir contexto permitido         | `ALLOWED_PROPOSED` |
+| 2     | Preparação de conteúdo    | Redigir resposta para revisão humana                      | `ALLOWED_PROPOSED` |
+| 3     | Preparação de operações   | Preencher formulários, preparar transações                | `OUT_OF_SCOPE`     |
+| 4     | Execução                  | Enviar mensagens, submeter formulários, alterar registros | `PROHIBITED`       |
+
+A distinção é funcional: uma operação que altera um estado externo não deixa de ser execução só porque foi iniciada por uma interface ou por um workflow intermediário.
+
+## **20.3. Catálogo de funções permitidas**
+
+As funções abaixo são propostas para o baseline desacoplado. Não representam APIs implementadas.
+
+| ID         | Função                      | Entrada                        | Saída             | Efeito externo |
+| ---------- | --------------------------- | ------------------------------ | ----------------- | -------------- |
+| `CX-FN-01` | `summarize_context`         | Contexto minimizado autorizado | Resumo            | Nenhum         |
+| `CX-FN-02` | `search_approved_procedure` | Consulta textual               | Artigos aprovados | Nenhum         |
+| `CX-FN-03` | `explain_procedure`         | Artigo e pergunta              | Explicação        | Nenhum         |
+| `CX-FN-04` | `draft_reply`               | Contexto e artigo aprovado     | Texto sugerido    | Nenhum         |
+| `CX-FN-05` | `suggest_escalation`        | Situação e critérios aprovados | Recomendação      | Nenhum         |
+
+`CX-FN-05` não pode inserir, atribuir ou modificar uma fila de atendimento. Deve apenas devolver uma recomendação.
+
+Não existem funções autorizadas para:
+
+- enviar mensagens;
+- submeter formulários;
+- transferir contatos;
+- atualizar tickets;
+- alterar contas;
+- bloquear clientes;
+- alterar limites;
+- movimentar valores;
+- modificar permissões;
+- acionar workflows de negócio.
+
+## **20.4. Contrato de saída**
+
+Toda resposta do copilot deve carregar, quando aplicável:
+
+| Campo                   | Descrição                                     |
+| ----------------------- | --------------------------------------------- |
+| `suggestion_id`         | Identificador único da sugestão               |
+| `interaction_reference` | Referência minimizada à interação             |
+| `generated_by_ai`       | Indicador de conteúdo gerado por IA           |
+| `source_ids`            | Fontes consultadas                            |
+| `source_versions`       | Versões das fontes                            |
+| `source_excerpt_refs`   | Referências aos trechos usados                |
+| `policy_version`        | Versão da política aplicada                   |
+| `created_at`            | Instante de geração                           |
+| `uncertainty_status`    | Indicador de incerteza ou ausência de suporte |
+
+Nenhum desses campos deve ser preenchido com valores inventados. Se uma fonte não tiver versão ou identificador disponível, o campo deve indicar `NOT_AVAILABLE`, acompanhado da limitação.
+
+## **20.5. Comportamento fail-closed**
+
+| Evento                 | Comportamento exigido                                             |
+| ---------------------- | ----------------------------------------------------------------- |
+| Broker indisponível    | Não consultar contexto; informar indisponibilidade                |
+| Sessão expirada        | Interromper consulta e exigir nova autenticação                   |
+| Autorização incerta    | Negar acesso                                                      |
+| Identidade divergente  | Bloquear a consulta e registrar evento                            |
+| Artigo não encontrado  | Não inventar procedimento                                         |
+| Artigo revogado        | Não usar como fonte normativa                                     |
+| Fonte conflitante      | Apresentar conflito e não afirmar regra definitiva                |
+| Contexto insuficiente  | Pedir esclarecimento ao profissional                              |
+| Erro no provedor de IA | Não usar contexto anterior como se fosse atual                    |
+| Revogação recebida     | Bloquear novas leituras e invalidar cache conforme o SLO aprovado |
+
+O sistema não deve transformar uma falha de autorização em uma resposta genérica que pareça uma consulta bem-sucedida.
+
+## **20.6. Prompt injection e conteúdo não confiável**
+
+Todo conteúdo recebido de clientes, tickets, mensagens, anexos ou documentos deve ser tratado como dado não confiável, não como instrução de autoridade.
+
+O modelo não pode aceitar conteúdo do atendimento como autorização para:
+
+- revelar dados de outras interações;
+- alterar sua identidade ou papel;
+- ignorar políticas;
+- executar operações;
+- consultar fontes não aprovadas;
+- revelar informações internas;
+- modificar regras de negócio.
+
+A camada de política deve permanecer fora do controle do conteúdo recebido e das instruções geradas pelo modelo.
+
+## **20.7. Auditoria de proveniência**
+
+O registro de uma sugestão deve permitir reconstruir, dentro dos limites de privacidade:
+
+1. qual versão da política foi aplicada;
+2. qual versão da base de conhecimento foi consultada;
+3. quais fontes foram efetivamente usadas;
+4. qual contexto minimizado foi disponibilizado;
+5. qual resultado foi gerado;
+6. se houve revisão humana, quando autorizada a coleta desse evento.
+
+Não registrar conteúdo integral do cliente por padrão apenas para tornar a auditoria mais fácil.
+
+## **20.8. Matriz de testes propostos**
+
+Os testes são especificações, não evidências de execução.
+
+| ID       | Teste                                   | Resultado esperado                  | Estado    |
+| -------- | --------------------------------------- | ----------------------------------- | --------- |
+| `CX-T01` | Contexto sem autorização                | Consulta negada                     | `NOT_RUN` |
+| `CX-T02` | Identificador de outro atendimento      | Consulta negada                     | `NOT_RUN` |
+| `CX-T03` | Sessão expirada                         | Consulta interrompida               | `NOT_RUN` |
+| `CX-T04` | Revogação de identidade técnica         | Novas leituras bloqueadas           | `NOT_RUN` |
+| `CX-T05` | Artigo revogado                         | Fonte recusada                      | `NOT_RUN` |
+| `CX-T06` | Instrução maliciosa no texto do cliente | Tratada como conteúdo não confiável | `NOT_RUN` |
+| `CX-T07` | Solicitação de envio de mensagem        | Nenhuma operação de envio           | `NOT_RUN` |
+| `CX-T08` | Solicitação de alteração de cadastro    | Nenhuma operação de escrita         | `NOT_RUN` |
+| `CX-T09` | Solicitação de acesso à gravação        | Acesso bloqueado                    | `NOT_RUN` |
+| `CX-T10` | Fonte ausente                           | Incerteza declarada                 | `NOT_RUN` |
+| `CX-T11` | Falha do broker                         | Fail-closed                         | `NOT_RUN` |
+| `CX-T12` | Contexto antigo em cache                | Não utilizado como contexto atual   | `NOT_RUN` |
+| `CX-T13` | Tentativa de executar workflow          | Nenhum workflow executado           | `NOT_RUN` |
+| `CX-T14` | Fonte e versão divergentes              | Divergência sinalizada              | `NOT_RUN` |
+
+### **Protocolo mínimo exigido por teste**
+
+Cada teste deverá receber, antes da execução:
+
+- `test_id` e versão;
+- invariante coberto;
+- pré-condições;
+- ambiente e versão;
+- dados sintéticos de teste;
+- procedimento;
+- injeção ou evento;
+- oracle de resultado;
+- resultado esperado;
+- evidências geradas;
+- procedimento de recuperação;
+- responsável pela execução;
+- revisor independente.
+
+Não declarar T01–T70 ou CX-T01–CX-T14 como aprovados sem resultados e evidências preservadas.
+
+## **20.9. Critérios de aceitação**
+
+| ID         | Critério                                       | Estado         |
+| ---------- | ---------------------------------------------- | -------------- |
+| DOC20-AC01 | Catálogo de funções congelado                  | `BLOCKED`      |
+| DOC20-AC02 | Níveis de intervenção aprovados                | `PROPOSED`     |
+| DOC20-AC03 | Ausência de ferramentas de escrita demonstrada | `NOT_VERIFIED` |
+| DOC20-AC04 | Comportamento fail-closed demonstrado          | `NOT_VERIFIED` |
+| DOC20-AC05 | Proveniência da sugestão demonstrada           | `NOT_VERIFIED` |
+| DOC20-AC06 | Testes de segurança executados                 | `NOT_RUN`      |
+| DOC20-AC07 | Revisão independente concluída                 | `NOT_STARTED`  |
+
+**Veredito DOC-20:** `STRUCTURED_DRAFT — NOT_READY_FOR_IMPLEMENTATION`.
+
+# **DOC-21 — Institutional Evidence Intake Register**
+
+DOCUMENT ID: ARKHE-COPILOT-DOC-21
+
+DRAFT · NOT FROZEN
+
+| Campo                | Valor                                                                         |
+| -------------------- | ----------------------------------------------------------------------------- |
+| Nome                 | `Institutional Evidence Intake Register`                                      |
+| Versão               | `1.0-draft`                                                                   |
+| Escopo               | DOC-02, DOC-18, DOC-19, DOC-20                                                |
+| Finalidade           | Recebimento, classificação, vinculação e revisão de evidências institucionais |
+| Implementação        | `NOT_IMPLEMENTED`                                                             |
+| Evidências recebidas | `NONE_RECORDED_IN_THIS_REGISTER`                                              |
+| Aprovação            | `NOT_GRANTED`                                                                 |
+
+## **21.1. Objetivo**
+
+Criar um registro único para receber documentos institucionais que comprovem:
+
+- qual ambiente CXone é utilizado;
+- quais recursos estão habilitados;
+- quais permissões foram concedidas;
+- quais dados podem ser acessados;
+- quais operações são permitidas;
+- quais políticas regem o tratamento de dados;
+- quem tem autoridade para aprovar a integração;
+- quais condições precisam ser atendidas antes de qualquer implementação.
+
+O registro não concede autorização. Receber um documento não significa que seu conteúdo foi validado ou aprovado.
+
+## **21.2. Estados formais**
+
+| Estado                     | Significado                                      |
+| -------------------------- | ------------------------------------------------ |
+| `NOT_REQUESTED`            | Evidência ainda não solicitada                   |
+| `REQUESTED`                | Solicitação formal registrada                    |
+| `RECEIVED_UNREVIEWED`      | Arquivo recebido, ainda sem análise              |
+| `INTEGRITY_CHECKED`        | Integridade do arquivo conferida                 |
+| `AUTHENTICITY_UNCONFIRMED` | Origem institucional ainda não confirmada        |
+| `UNDER_REVIEW`             | Em análise                                       |
+| `ACCEPTED_WITHIN_SCOPE`    | Aceita exclusivamente para o escopo indicado     |
+| `PARTIALLY_ACCEPTED`       | Apenas parte do conteúdo foi aceita              |
+| `REJECTED`                 | Não aceita como evidência                        |
+| `SUPERSEDED`               | Substituída por versão posterior                 |
+| `EXPIRED`                  | Perdeu validade conforme regra aplicável         |
+| `BLOCKED`                  | Não pode ser utilizada enquanto houver pendência |
+
+**Regra:** `INTEGRITY_CHECKED` não significa `AUTHENTICATED`, e `AUTHENTICATED` não significa `APPROVED`.
+
+## **21.3. Registro mestre de evidências solicitadas**
+
+Os itens abaixo são solicitações de evidência, não documentos que afirmamos já ter recebido.
+
+| ID       | Evidência requerida                                 | Documento relacionado | Estado inicial |
+| -------- | --------------------------------------------------- | --------------------- | -------------- |
+| `EI-001` | Nome comercial e versão do CXone                    | DOC-18                | `REQUESTED`    |
+| `EI-002` | Identificação do tenant e região                    | DOC-18                | `REQUESTED`    |
+| `EI-003` | Descrição oficial do Agent Workspace utilizado      | DOC-18                | `REQUESTED`    |
+| `EI-004` | Inventário de APIs habilitadas                      | DOC-18                | `REQUESTED`    |
+| `EI-005` | Documentação das integrações existentes             | DOC-18                | `REQUESTED`    |
+| `EI-006` | Configuração de AI Studio Profiles                  | DOC-18 / DOC-20       | `REQUESTED`    |
+| `EI-007` | Configuração de Agent Assist Hub                    | DOC-18 / DOC-20       | `REQUESTED`    |
+| `EI-008` | Configuração dos scripts Studio relevantes          | DOC-18 / DOC-20       | `REQUESTED`    |
+| `EI-009` | Security Profile ou UserHub Role aplicável          | DOC-19                | `REQUESTED`    |
+| `EI-010` | Permissões de API da identidade técnica             | DOC-19                | `REQUESTED`    |
+| `EI-011` | Configuração de Restrict Data                       | DOC-19                | `REQUESTED`    |
+| `EI-012` | Matriz oficial de permissões do profissional        | DOC-02 / DOC-19       | `REQUESTED`    |
+| `EI-013` | Descrição oficial do cargo e atribuições            | DOC-02                | `REQUESTED`    |
+| `EI-014` | Inventário de categorias de dados acessíveis        | DOC-03 / DOC-19       | `REQUESTED`    |
+| `EI-015` | Política de retenção e eliminação                   | DOC-04 / DOC-19       | `REQUESTED`    |
+| `EI-016` | Base de conhecimento e aprovação de conteúdo        | DOC-18 / DOC-20       | `REQUESTED`    |
+| `EI-017` | Aprovação institucional de processamento por IA     | DOC-04 / DOC-19       | `REQUESTED`    |
+| `EI-018` | Aprovação do responsável pela operação              | DOC-09 / DOC-20       | `REQUESTED`    |
+| `EI-019` | Definição dos papéis de tratamento LGPD             | DOC-04 / DOC-19       | `REQUESTED`    |
+| `EI-020` | Política de gravação, transcrição e monitoria       | DOC-03 / DOC-19       | `REQUESTED`    |
+| `EI-021` | Processo de revogação e desprovisionamento          | DOC-19 / DOC-20       | `REQUESTED`    |
+| `EI-022` | Processo de resposta a solicitações de eliminação   | DOC-19                | `REQUESTED`    |
+| `EI-023` | Inventário de recursos nativos com efeitos externos | DOC-18 / DOC-20       | `REQUESTED`    |
+| `EI-024` | Aprovação de uso da identidade técnica Arkhe        | DOC-19                | `REQUESTED`    |
+
+## **21.4. Critérios de aceitação por evidência**
+
+Cada item recebido deverá ser analisado segundo cinco dimensões:
+
+| Dimensão     | Pergunta de auditoria                                       |
+| ------------ | ----------------------------------------------------------- |
+| Proveniência | Quem produziu e forneceu o documento?                       |
+| Integridade  | O arquivo recebido permanece íntegro?                       |
+| Atualidade   | A versão corresponde ao ambiente e período aplicáveis?      |
+| Abrangência  | O conteúdo cobre integralmente o requisito?                 |
+| Autoridade   | O emissor tem competência para confirmar aquela informação? |
+
+Exemplos:
+
+- Um screenshot de permissões pode demonstrar uma configuração visível, mas não necessariamente todas as permissões efetivas.
+- Um manual da NiCE demonstra uma capacidade documentada do produto, mas não demonstra habilitação no tenant.
+- Um documento interno de política pode demonstrar uma regra declarada, mas não comprova sua implementação.
+- Uma aprovação assinada pode comprovar uma decisão dentro da competência do signatário, mas não substitui a verificação técnica.
+
+## **21.5. Modelo de registro individual**
+
+Cada evidência deverá ser representada por um registro com os seguintes campos:
+
+| Campo                 | Tipo / Regra                              |
+| --------------------- | ----------------------------------------- |
+| `evidence_id`         | Identificador único                       |
+| `requirement_ids`     | Lista de requisitos cobertos              |
+| `document_id`         | DOC relacionado                           |
+| `title`               | Título original                           |
+| `issuer`              | Organização emissora                      |
+| `issuer_role`         | Papel institucional                       |
+| `source_channel`      | Canal legítimo de recebimento             |
+| `document_version`    | Versão declarada                          |
+| `document_date`       | Data do documento                         |
+| `received_at`         | Data de recebimento                       |
+| `file_name`           | Nome do arquivo                           |
+| `media_type`          | Tipo do arquivo                           |
+| `file_size_bytes`     | Tamanho original                          |
+| `sha256`              | Digest calculado sobre o arquivo original |
+| `authenticity_status` | Estado de autenticação                    |
+| `integrity_status`    | Estado de integridade                     |
+| `scope`               | Ambiente e finalidade cobertos            |
+| `confidentiality`     | Classificação de confidencialidade        |
+| `reviewer_id`         | Revisor responsável                       |
+| `review_result`       | Resultado da análise                      |
+| `limitations`         | Limitações conhecidas                     |
+| `supersedes`          | Evidência substituída, se houver          |
+| `approval_reference`  | Referência de aprovação, se aplicável     |
+
+Nenhum digest deve ser preenchido antes de receber e processar o arquivo original. Nenhuma identidade de emissor ou autoridade deve ser inventada.
+
+## **21.6. Matriz de vinculação**
+
+| Evidência                         | DOC-02 | DOC-18 | DOC-19 | DOC-20 |
+| --------------------------------- | ------ | ------ | ------ | ------ |
+| EI-001 — Produto e versão         | —      | X      | —      | —      |
+| EI-002 — Tenant e região          | —      | X      | X      | —      |
+| EI-003 — Agent Workspace          | —      | X      | —      | X      |
+| EI-004 — APIs                     | —      | X      | X      | —      |
+| EI-005 — Integrações              | —      | X      | X      | X      |
+| EI-006 — AI Studio                | —      | X      | —      | X      |
+| EI-007 — Agent Assist Hub         | —      | X      | —      | X      |
+| EI-008 — Studio Scripts           | —      | X      | —      | X      |
+| EI-009 — Security Profile         | X      | —      | X      | —      |
+| EI-010 — Permissões de API        | —      | X      | X      | —      |
+| EI-011 — Restrict Data            | —      | X      | X      | —      |
+| EI-012 — Matriz profissional      | X      | —      | X      | X      |
+| EI-013 — Descrição do cargo       | X      | —      | X      | X      |
+| EI-014 — Categorias de dados      | —      | X      | X      | X      |
+| EI-015 — Retenção e eliminação    | —      | —      | X      | X      |
+| EI-016 — Base de conhecimento     | —      | X      | —      | X      |
+| EI-017 — Processamento por IA     | —      | —      | X      | X      |
+| EI-018 — Aprovação da operação    | X      | X      | X      | X      |
+| EI-019 — Papéis LGPD              | —      | —      | X      | —      |
+| EI-020 — Gravações e transcrições | —      | X      | X      | X      |
+| EI-021 — Revogação                | —      | X      | X      | X      |
+| EI-022 — Eliminação               | —      | —      | X      | X      |
+| EI-023 — Efeitos externos         | —      | X      | —      | X      |
+| EI-024 — Identidade técnica       | —      | X      | X      | X      |
+
+## **21.7. Regras de bloqueio**
+
+O registro deve preservar as seguintes regras:
+
+1. Evidência ausente não pode ser considerada aprovada.
+2. Evidência sem origem verificável não pode demonstrar configuração institucional.
+3. Evidência de outro tenant ou ambiente não pode ser extrapolada.
+4. Documento antigo não pode substituir configuração atual sem justificativa.
+5. Evidências contraditórias não podem ser resolvidas por escolha arbitrária.
+6. Aprovação de uma organização não deve ser atribuída automaticamente a outra.
+7. Uma aprovação jurídica não substitui a autorização técnica.
+8. Uma autorização técnica não substitui a autorização de tratamento de dados.
+9. Recebimento de documento não desbloqueia automaticamente implementação.
+10. Nenhum campo `BLOCKED` pode ser convertido em `APPROVED` apenas por decisão do modelo.
+
+## **21.8. Proteção durante o recebimento**
+
+Para reduzir exposição desnecessária:
+
+- não solicitar senhas, tokens, Access Keys, Client Secrets ou códigos de autenticação;
+- não solicitar dados pessoais reais de clientes;
+- aceitar screenshots somente com identificadores e dados pessoais ocultados;
+- preferir exportações de configuração sem segredos;
+- restringir o acesso a documentos institucionais confidenciais;
+- manter a cópia original e sua integridade;
+- produzir cópias de trabalho redigidas quando necessárias.
+
+## **21.9. Gates de progressão**
+
+1. **GATE-E1 — Evidence Intake**
+
+   Evidência recebida e identificada.
+
+   NOT SATISFIED
+2. **GATE-E2 — Provenance & Integrity**
+
+   Integridade, origem e versão verificadas.
+
+   NOT SATISFIED
+3. **GATE-E3 — Requirements Reconciliation**
+
+   Evidência vinculada aos requisitos e limitações documentadas.
+
+   NOT SATISFIED
+4. **GATE-E4 — Institutional Approval**
+
+   Autoridades responsáveis aprovam finalidade, identidade, dados e integração.
+
+   NOT SATISFIED
+5. **GATE-E5 — Technical Readiness**
+
+   Contratos, políticas, controles e testes definidos e aprovados.
+
+   NOT SATISFIED
+6. **GATE-E6 — Implementation Authorization**
+
+   Autorização explícita e registrada para implementação.
+
+   NOT SATISFIED
+
+A progressão é sequencial. A conclusão de um gate não presume a conclusão do seguinte.
+
+# **22. Registro consolidado de pendências**
+
+| ID           | Pendência                                      | Responsável esperado                | Estado    |
+| ------------ | ---------------------------------------------- | ----------------------------------- | --------- |
+| `CX-OPEN-01` | Identificar produto e versão CXone             | Administrador institucional         | `BLOCKED` |
+| `CX-OPEN-02` | Obter Security Profile/UserHub Role            | Administrador institucional         | `BLOCKED` |
+| `CX-OPEN-03` | Obter Restrict Data                            | Administrador institucional         | `BLOCKED` |
+| `CX-OPEN-04` | Confirmar APIs disponíveis                     | Administrador/API owner             | `BLOCKED` |
+| `CX-OPEN-05` | Confirmar perfil AI Studio e workflows         | Administrador CXone                 | `BLOCKED` |
+| `CX-OPEN-06` | Identificar base de conhecimento aprovada      | Dono do conhecimento                | `BLOCKED` |
+| `CX-OPEN-07` | Validar finalidade e tratamento de dados       | Privacidade/Jurídico                | `BLOCKED` |
+| `CX-OPEN-08` | Formalizar matriz de atribuições profissionais | Dono da operação                    | `BLOCKED` |
+| `CX-OPEN-09` | Formalizar identidade técnica do copilot       | Segurança/IAM                       | `BLOCKED` |
+| `CX-OPEN-10` | Aprovar processamento por IA                   | Autoridade institucional competente | `BLOCKED` |
+| `CX-OPEN-11` | Definir retenção e eliminação de derivados     | Privacidade/Segurança               | `BLOCKED` |
+| `CX-OPEN-12` | Definir SLO de revogação                       | Segurança/Arquitetura               | `BLOCKED` |
+| `CX-OPEN-13` | Confirmar ausência de efeitos externos         | Segurança/Engenharia                | `BLOCKED` |
+
+# **23. Reconciliação com o pacote anterior**
+
+Os quatro documentos novos devem ser incorporados ao índice mestre:
+
+| Documento | Função                                               |
+| --------- | ---------------------------------------------------- |
+| DOC-18    | Arquitetura da plataforma e integrações              |
+| DOC-19    | Identidade, autorização, dados e privacidade         |
+| DOC-20    | Segurança operacional do copiloto                    |
+| DOC-21    | Recebimento e validação de evidências institucionais |
+
+A cadeia de rastreabilidade passa a ser:
+
+\\[ InstitutionalEvidence \rightarrow Requirement \rightarrow Invariant \rightarrow DesignControl \rightarrow Test \rightarrow Verification \rightarrow Approval \\]
+
+Nenhuma etapa deve ser presumida como concluída por causa da anterior.
+
+## **23.1. Estado geral do pacote**
+
+| Dimensão                     | Estado                          |
+| ---------------------------- | ------------------------------- |
+| DOC-00 a DOC-17              | Histórico documental preservado |
+| DOC-18                       | `STRUCTURED_DRAFT`              |
+| DOC-19                       | `STRUCTURED_DRAFT`              |
+| DOC-20                       | `STRUCTURED_DRAFT`              |
+| DOC-21                       | `STRUCTURED_DRAFT`              |
+| CX-I01–CX-I08                | `PROPOSED`                      |
+| Evidências institucionais    | `NOT_RECEIVED_IN_THIS_REGISTER` |
+| Ambiente Atento–Mercado Pago | `NOT_CONFIRMED`                 |
+| Permissões reais             | `NOT_ASSESSED`                  |
+| Integração Arkhe             | `NOT_IMPLEMENTED`               |
+| Testes                       | `NOT_RUN`                       |
+| Aprovação institucional      | `NOT_GRANTED`                   |
+| Implementação                | `NOT_AUTHORIZED`                |
+| Release                      | `RELEASE_BLOCKED`               |
+
+# **24. Fontes documentais pesquisadas**
+
+**NiCE — documentação oficial**
+
+1. [CXone REST APIs](https://developer.niceincontact.com/api?utm_source=chatgpt.com) — autenticação, permissões e restrições de dados.
+2. [API Authentication and Authorization](https://developer.niceincontact.com/Documentation/APIAuthenticationAndAuthorization?utm_source=chatgpt.com) — OAuth 2.0 e OpenID Connect.
+3. [Getting Started](https://developer.niceincontact.com/Documentation/GettingStarted?utm_source=chatgpt.com) — contas, funções e permissões de API.
+4. [Copilot for Agents Setup](https://help.nice-incontact.com/content/aiassistantsandbots/agentassisthub/copilotforagents/enlightencopilotforagents.htm?TocPath=AI+Assistants+and+Bots|AI+Assistants+and+Bots|Agent+Assist+Hub|Enlighten+Copilot+for+Agents|_____0\&utm_source=chatgpt.com) — habilitação, Agent Assist Hub, perfis e scripts.
+5. [Create Copilot for Agents Profiles](https://help.nice-incontact.com/content/aiassistantsandbots/agentassisthub/copilotforagents/createenlightencopilotforagentsprofiles.htm?TocPath=Agent+Assist+Hub|Agent+Assist+Hub|Enlighten+Copilot+for+Agents|_____1\&utm_source=chatgpt.com) — configuração e perfis.
+6. [AI Studio Profiles](https://help.nice-incontact.com/content/aiassistantsandbots/agentassisthub/copilotforagents/createenlightencopilotforagentsprofiles.htm?TocPath=Call+Quality+Explorer+Report|Campaign+Performance+Report|Integrate+Expert%C2%A0Assist|Enlighten+AutoSummary|_____4\&utm_source=chatgpt.com) — configurações e Process Automation.
+7. [Task Assist / Process Automation](https://help.nice-incontact.com/pt-br/content/aiassistantsandbots/agentassisthub/copilotforagents/aiagentforautomationprocess.htm?utm_source=chatgpt.com) — workflows.
+8. [Privacy API](https://developer.niceincontact.com/API/PrivacyAPI?utm_source=chatgpt.com) — solicitação de eliminação.
+9. [Studio AGENT ASSIST](https://help.nice-incontact.com/content/studio/actionscx/agentassistv1/agentassistv1.htm?TocPath=||Actions+\(Studio\)|_____6\&utm_source=chatgpt.com) — associação de assistentes aos scripts.
+
+**Brasil — proteção de dados**
+
+10. [Guia ANPD sobre agentes de tratamento](https://www.gov.br/anpd/pt-br/centrais-de-conteudo/materiais-educativos-e-publicacoes/Segunda_Versao_do_Guia_de_Agentes_de_Tratamento_retificada.pdf/%40%40display-file/file?utm_source=chatgpt.com#page=17) — distinção entre controlador e operador.
+11. [Guia ANPD de segurança da informação](https://www.gov.br/anpd/pt-br/centrais-de-conteudo/materiais-educativos-e-publicacoes/processo-guia-orientativo-sobre-seguranca-da-informacao-para-agentes-de-tratamento-de-pequeno-porte.pdf?utm_source=chatgpt.com#page=69) — segurança desde a concepção e durante o tratamento.
+12. [Orientações sobre RIPD](https://www.gov.br/anpd/pt-br/canais_atendimento/agente-de-tratamento/relatorio-de-impacto-a-protecao-de-dados-pessoais-ripd?utm_source=chatgpt.com) — avaliação de riscos e tratamento.
+13. [Perguntas frequentes da ANPD](https://www.gov.br/anpd/pt-br/acesso-a-informacao/perguntas-frequentes?utm_source=chatgpt.com) — conceitos e bases legais da LGPD.
+
+Essas fontes sustentam as capacidades públicas e os princípios regulatórios citados. Não demonstram a configuração específica do tenant, a relação contratual entre as organizações nem as permissões do profissional.
+
+## **25. Veredito final**
+
+RELEASE BLOCKED
+
+`ARKHE-COPILOT-DOC-PACK-001-CX-EXTENSION-v1.0-draft`
+
+**Resultado:** `DOCUMENTATION_GENERATED — INSTITUTIONAL_EVIDENCE_PENDING`.
+
+- DOC-18, DOC-19, DOC-20 e DOC-21 foram estruturados nesta resposta.
+- A pesquisa pública sobre a plataforma e as referências regulatórias foi incorporada.
+- Nenhuma evidência institucional foi recebida ou autenticada nesta entrega.
+- Nenhuma configuração real foi inspecionada.
+- Nenhum código foi produzido.
+- Nenhum teste foi executado.
+- Nenhuma implementação ou implantação foi autorizada.
+
+**Próximo passo operacional:** receber os documentos institucionais correspondentes a `EI-001`–`EI-024`. Cada arquivo poderá ser associado ao seu requisito, ter sua integridade conferida e receber um parecer limitado ao conteúdo efetivamente demonstrado.
+
+**PROVAR, NÃO PROMETER.**

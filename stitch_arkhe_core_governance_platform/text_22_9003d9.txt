@@ -1,0 +1,869 @@
+from docx import Document
+from docx.shared import Inches, Pt, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.enum.section import WD_SECTION
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, KeepTogether
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfbase import pdfmetrics
+from reportlab.lib.colors import HexColor
+import os, re, textwrap, json, math
+
+outdir = "/mnt/data"
+docx_path = os.path.join(outdir, "AACA-ASI-UNIFIED-ARCHITECTURE-v1.0-draft.docx")
+pdf_path = os.path.join(outdir, "AACA-ASI-UNIFIED-ARCHITECTURE-v1.0-draft.pdf")
+
+# ---------- Content model ----------
+title = "AACA-ASI UNIFIED ARCHITECTURE"
+subtitle = "Software Architecture, Storage, Transactions, Evidence & Governance"
+version = "AACA-ASI-UNIFIED-ARCHITECTURE-v1.0-draft"
+status_lines = [
+    ("Document ID", version),
+    ("Related master baseline", "AACA-MASTER-ARCHITECTURE-v1.0.2-draft"),
+    ("Version", "1.0-draft — consolidated research and architecture proposal"),
+    ("Date", "25 December 2026"),
+    ("Status", "DRAFT | NOT_FROZEN | DOCUMENTARY_ONLY | NO_CODE"),
+    ("Source closure", "SOURCE_CLOSED_BLOCKED"),
+    ("Implementation", "NOT_AUTHORIZED"),
+    ("Verification", "NOT_PERFORMED"),
+    ("AGI/ASI demonstration", "NOT_ESTABLISHED"),
+]
+
+sections = []
+
+def add_section(h, paras=None, bullets=None, table=None):
+    sections.append({"h":h, "paras":paras or [], "bullets":bullets or [], "table":table})
+
+add_section("0. Executive declaration and epistemic boundary", [
+    "This document consolidates the supplied AACA-MASTER-ARCHITECTURE-v1.0.2-draft baseline with two additional architecture domains: (1) software architecture and design principles, and (2) database, storage, transaction and recovery systems. It is a documentary architecture proposal. It does not claim that an AGI or ASI system has been implemented, validated, independently reproduced, or demonstrated.",
+    "The phrase “ASI-grade” denotes an intended engineering rigor target, not a recognized certification, standardized maturity level, proof of superintelligence, or evidence that a system possesses ASI capabilities.",
+    "The master baseline is preserved as a related historical/governance input. This unified document does not rewrite the v1.0.2 master, does not retroactively change its 59-invariant inventory, and does not silently promote proposed software/storage invariants into the master inventory.",
+    "The supplied baseline states that ACVR × O0 has 30 rows and seven columns, but the actual 30 × 7 classification table was not included in the supplied text. Therefore this document includes the 30 domain names and marks all 210 relationship cells NOT_ASSESSED. It does not invent PRIMARY/SECONDARY relations or N/A justifications.",
+    "The supplied baseline date of 26 December 2026 is later than the current preparation date. This document uses 25 December 2026; the source date discrepancy is retained as a reconciliation note rather than silently copied."
+], bullets=[
+    "PROVAR, NÃO PROMETER.",
+    "Documentary completeness is not source reconciliation.",
+    "Source reconciliation is not implementation.",
+    "Implementation is not testing.",
+    "Testing is not independent verification.",
+    "Technical verification is not institutional approval.",
+    "No claim of exactly-once execution, harness independence, institutional authority, AGI, or ASI is established here."
+])
+
+add_section("1. Document identity, scope and status", [
+    "Scope: a unified architecture reference spanning the AACA Foundation Plane, five functional layers, cross-cutting test harness, software architecture principles, and database/storage architecture.",
+    "Out of scope: implementation code; selection of a production database; endorsement of a specific consensus protocol; declaration of a complete operational AGI definition; certification of ASI; approval of institutional authorities; and claims of deployed reliability.",
+    "Normative language in this draft is used to express proposed requirements. Unless explicitly tagged SOURCE_REFERENCE and reconciled, it must not be interpreted as an already approved external standard or an implemented control."
+], table=[
+    ["Field","Value"],
+    ["Document","AACA-ASI-UNIFIED-ARCHITECTURE-v1.0-draft"],
+    ["Baseline","AACA-MASTER-ARCHITECTURE-v1.0.2-draft"],
+    ["Status","DRAFT / NOT_FROZEN / DOCUMENTARY_ONLY / NO_CODE"],
+    ["Source closure","SOURCE_CLOSED_BLOCKED"],
+    ["Implementation","NOT_AUTHORIZED"],
+    ["Verification","NOT_PERFORMED"],
+    ["AGI/ASI","NOT_DEMONSTRATED / NOT_ESTABLISHED"],
+    ["Prepared","25 December 2026"]
+])
+
+add_section("2. Evidence, provenance and maturity model", [
+    "Every architectural element must carry a provenance label. A label describes epistemic status; it does not itself prove truth or correctness.",
+    "Maturity is represented as six independent coordinates: M(a) = (prov, spec, schema, test, verify, approve). No coordinate may be inferred from another. A schema-valid artifact can still be semantically wrong; a tested artifact can still lack independent verification; a technically verified artifact can still lack institutional approval."
+], table=[
+    ["Tag / axis","Meaning"],
+    ["SOURCE_REFERENCE","A named source or source passage is identified; reconciliation may still be pending."],
+    ["SOURCE_CLAIM","A claim is present in a source but has not been independently validated."],
+    ["SOURCE_RECONCILED","The relevant source text has been compared and reconciled within a declared scope."],
+    ["PROPOSED_DESIGN","A design introduced by this document; not an inherited fact."],
+    ["NOT_RECONCILED","Source reconciliation has not been completed."],
+    ["NOT_ASSESSED","The relationship or property has not been assessed."],
+    ["prov","Provenance: SOURCE_CLAIM / SOURCE_RECONCILED / PROPOSED_DESIGN, as applicable."],
+    ["spec","NOT_SPECIFIED / SPECIFIED_PARTIAL / SPECIFIED."],
+    ["schema","NOT_VALIDATED / SCHEMA_VALIDATED / SCHEMA_INVALID / NOT_APPLICABLE."],
+    ["test","NOT_RUN / PASS / FAIL / INCONCLUSIVE."],
+    ["verify","NOT_VERIFIED / INDEPENDENTLY_VERIFIED / VERIFICATION_FAILED."],
+    ["approve","NOT_APPROVED / APPROVED / REJECTED."]
+])
+
+add_section("3. Unified architecture overview", [
+    "The architecture retains the Foundation Plane and five functional layers from the AACA master baseline. Software and storage are not inserted as an additional cognitive layer. They are cross-cutting engineering domains that support all five layers.",
+    "The storage domain is a platform capability. It does not become an authority for policy, action authorization, claim promotion, or institutional decisions. Persistence of an authorization record does not itself grant authorization to resume an action.",
+    "The independent test harness remains transversal and outside the five functional layers. Its independence is not demonstrated."
+], bullets=[
+    "FOUNDATION PLANE: master invariant inventory, threat model, ACIR, provenance, promotion rules.",
+    "LAYER 1 — COMPUTE & INFRASTRUCTURE (ACVR): 30 technical domains.",
+    "LAYER 2 — CONTROL & EVIDENCE (O0): inherited O0-I15 through O0-I21 remain SOURCE_CLAIM pending reconciliation.",
+    "LAYER 3 — COGNITIVE EVALUATION: 75 criteria INVENTORIED; zero promoted to SPECIFIED in the supplied baseline.",
+    "LAYER 4 — OPERATIONAL AGI DEFINITION: pipeline A→E; NORMATIVE_DETAILS_PENDING.",
+    "LAYER 5 — GOVERNANCE: institutional roles and human authority require formal definition.",
+    "TRANSVERSAL SOFTWARE ARCHITECTURE: design principles, contracts, component boundaries, change control.",
+    "TRANSVERSAL STORAGE ARCHITECTURE: state persistence, transactions, indexes, recovery, replication and retention.",
+    "INDEPENDENT TEST HARNESS: REQUIREMENTS_INVENTORIED — CONTRACT_INCOMPLETE — INDEPENDENCE_NOT_DEMONSTRATED."
+])
+
+add_section("4. Foundation Plane: master invariants and threat model", [
+    "The supplied master baseline inventories 59 identifiers across five families: AACA (15), ACVR (12), O0 (7), AGI (12), and AGI-AI (13). This is an identifier count only. It does not establish that all definitions are reconciled, complete, enforceable, or traceable.",
+    "Current state remains IDENTIFIERS_INVENTORIED. DEFINITIONS_RECONCILED is PENDING. TRACEABILITY_COMPLETE is PENDING.",
+    "The baseline mentions 22 threats as inventoried, but the threat coverage is not demonstrated. A complete threat record should identify assets, actors, trust boundaries, preconditions, attack/failure path, prevention, detection, response, tests, and residual risk.",
+    "Threat modeling is iterative and should be maintained as architecture and system boundaries change. OWASP describes threat modeling as a repeatable process involving system modeling, threat identification, mitigation, and review; it does not provide a universal one-size-fits-all method. [R6]"
+], bullets=[
+    "Do not relabel a source claim as a specification merely because it appears in a consolidated document.",
+    "Do not suppress negative evidence when a gate fails; evidence capture, evidence admissibility, and claim promotion are separate operations.",
+    "A failure to establish a property must remain visible as NOT_ESTABLISHED, INCONCLUSIVE, or FAILED as applicable."
+])
+
+add_section("5. ACVR infrastructure and ACVR × O0 traceability", [
+    "The 30 ACVR domains are preserved from the supplied AACA baseline. The seven O0 columns are O0-I15 through O0-I21.",
+    "Because the supplied source text omitted the actual relationship assignments, all 210 cells below are NOT_ASSESSED. This preserves row coverage without inventing traceability. The global state is ROW_COVERAGE_COMPLETE — RELATIONSHIPS_NOT_ASSESSED. The earlier phrase RELATIONSHIPS_PROPOSED must not be used until proposed cell assignments are actually supplied and labeled.",
+    "NOT_APPLICABLE may be used only with a domain-scope justification. NOT_ASSESSED is not equivalent to NOT_APPLICABLE."
+], table=[
+    ["ID","ACVR domain","I15","I16","I17","I18","I19","I20","I21"]
+] + [
+    [f"ACVR-{i:02d}", name, "NOT_ASSESSED","NOT_ASSESSED","NOT_ASSESSED","NOT_ASSESSED","NOT_ASSESSED","NOT_ASSESSED","NOT_ASSESSED"]
+    for i,name in enumerate([
+        "VRAM","KV Cache","Prefill / Decode","Batching","Prefix Cache","Speculative Decoding",
+        "Disaggregated Serving","Quantization","Inference Engines","Latency","Parallelism",
+        "Utilization","Autoscaling","Cold Starts","Scheduling","Resource Sharing",
+        "DDP / FSDP","LoRA / QLoRA","NCCL","Checkpointing","Model Formats","Retrieval",
+        "AI Gateway","Fallbacks","Retries","Load Testing","Observability","Evals CI/CD",
+        "Secrets","Unit Economics"
+    ],1)
+])
+
+add_section("6. O0 control and evidence contracts", [
+    "O0-I15 through O0-I21 remain SOURCE_CLAIM until source-by-source reconciliation is completed. This unified document does not assert that their semantics have been verified.",
+    "O0-I21 responsibility decomposition is represented only as logical roles. No operational authority, mechanism, or institutional independence is assigned."
+], table=[
+    ["Proposed logical role","Responsible authority","Mechanism","Evidence required","Status"],
+    ["Sequence issuance","To be defined during source reconciliation","To be defined","Monotonicity, uniqueness and provenance evidence","NOT_RECONCILED"],
+    ["EXECUTION_STARTED persistence","To be defined during source reconciliation","To be defined","Durability and recovery evidence","NOT_RECONCILED"],
+    ["Authorization validation","To be defined during source reconciliation","To be defined","Policy and authorization validation evidence","NOT_RECONCILED"],
+    ["Dispatch consumption recording","To be defined during source reconciliation","To be defined","Consumption record and concurrency evidence","NOT_RECONCILED"],
+    ["External effect verification","To be defined during source reconciliation","To be defined","Independent, attributable effect evidence","NOT_RECONCILED"]
+])
+
+add_section("7. O0-I21 state model: unresolved execution semantics", [
+    "State: SOURCE_CLAIM — STATE_MACHINE_INCOMPLETE — EXACTLY_ONCE_NOT_ESTABLISHED.",
+    "The following labels are candidate states only: AUTHORIZATION_ISSUED, LP_COMMITTED, DISPATCH_AUTHORIZED, DISPATCH_CONSUMED, DISPATCHED, EFFECT_CONFIRMED, EFFECT_UNKNOWN, EFFECT_FAILED, REVOCATION_REQUESTED, REVOCATION_COMMITTED.",
+    "No complete transition relation, linearization point, durable commit definition, epoch/fencing semantics, destination-side idempotency, deduplication, or concurrent revocation/consumption/effect protocol is established.",
+    "Two fundamental ambiguity windows remain: (a) consumption persisted before the external effect, causing a lost action; and (b) external effect occurs before durable confirmation, causing a possible duplicate on retry. Therefore exactly-once must not be claimed. At-most-once and at-least-once semantics also require precise scope and failure assumptions."
+], bullets=[
+    "LP_COMMITTED requires a source-grounded definition of the canonical record and durability boundary.",
+    "Revocation requires a defined linearization point relative to dispatch authorization, consumption and external effect.",
+    "A database commit is not proof that an external side effect occurred.",
+    "A recovered record is not an authorization to resume execution."
+])
+
+add_section("8. Software Architecture & Design Principles", [
+    "This section translates conventional design principles into proposed engineering requirements. These principles are heuristics and design lenses, not universal laws. NIST SP 800-160 explicitly cautions that trustworthy design principles should not be treated as rigid compliance rules; their applicability and conflicts must be understood in context. [R3]",
+    "SOLID, DRY, KISS, OOP and GoF patterns do not by themselves prove safety, correctness, security, or maintainability. Their use must be justified by requirements, constraints, risks and evidence."
+], table=[
+    ["Principle / pattern","ASI-oriented interpretation","Required guardrail"],
+    ["SOLID","Maintainable modularity while preserving component contracts","No abstraction may weaken invariants or hide authority."],
+    ["DRY","Avoid duplicated semantics and inconsistent policy copies","Do not centralize unrelated behavior or create hidden coupling."],
+    ["KISS","Minimize accidental complexity","Keep failure modes, state transitions and trust boundaries explicit."],
+    ["OOP","Model responsibilities, state and behavior","Object boundaries must align with ownership and authority."],
+    ["Encapsulation","Control state mutation","No unmediated mutation of protected state."],
+    ["Abstraction","Expose stable contracts","Do not conceal side effects, uncertainty or failure behavior."],
+    ["Inheritance","Reuse behavior where substitutability holds","Derived types must preserve behavioral contracts."],
+    ["Polymorphism","Swap implementations behind contracts","All implementations must satisfy the same observable semantics."],
+    ["Composition","Build systems from explicit components","Composition must not silently amplify privileges or weaken guarantees."],
+    ["Interfaces","Define component contracts","Specify inputs, outputs, errors, side effects, preconditions and versioning."],
+    ["UML","Describe structure and behavior","Models are descriptions, not proof of implementation; use OMG UML 2.5.1 as a notation reference. [R5]"],
+    ["Singleton","Shared instance with explicit scope","Avoid implicit global authority, hidden lifecycle and cross-tenant state."],
+    ["Factory","Controlled object creation","Validate configuration, identity, provenance and policy at creation."],
+    ["Builder","Stepwise construction","Incomplete objects must not enter operational states."],
+    ["Strategy","Selectable algorithms","Selection criteria, bounds, fallback and decision records must be explicit."],
+    ["Observer","Event notification","Specify ordering, delivery, replay, deduplication and failure semantics."],
+    ["Decorator","Behavior extension","Additional effects must be observable and contract-preserving."],
+    ["Adapter","Interface translation","Preserve units, error semantics, identity, security context and meaning."]
+])
+
+add_section("9. Software architecture invariants — proposed register", [
+    "The following identifiers are local to this unified proposal. They are not added to or counted within the 59 master invariants. Each requires a formal card, threat mapping, enforcement point, test oracle, and source/approval decision before promotion."
+], table=[
+    ["ID","Proposed invariant","Acceptance condition (to be specified and tested)"]
+] + [
+    ["ASI-SW-I01","Contract Integrity","Every operation conforms to its declared interface and behavioral contract."],
+    ["ASI-SW-I02","State Ownership","Every mutable state has an explicit owner and authorized mutation path."],
+    ["ASI-SW-I03","Authority Confinement","A component cannot exercise authority beyond its explicit grant."],
+    ["ASI-SW-I04","Composition Safety","Composition preserves required component invariants."],
+    ["ASI-SW-I05","Failure Containment","Failure propagation is bounded and specified."],
+    ["ASI-SW-I06","Deterministic Critical Semantics","Critical operations have defined semantics under declared inputs and state."],
+    ["ASI-SW-I07","Evidence Integrity","Evidence retains provenance, integrity and scope."],
+    ["ASI-SW-I08","Version Integrity","Breaking changes cannot be represented as compatible without justification."],
+    ["ASI-SW-I09","Recovery Integrity","Recovery does not create unauthorized actions or untracked effects."],
+    ["ASI-SW-I10","Verification Traceability","Each invariant maps to enforcement, tests and verification evidence."]
+])
+
+add_section("10. Database, storage and transaction architecture", [
+    "The storage plane is responsible for preserving data according to explicit transaction, consistency, durability, recovery and retention contracts. It is not the source of policy authority.",
+    "No single storage architecture is universally correct. B-Trees, LSM trees, WAL, MVCC, indexes, buffer pools, locking, replication and compaction are implementation mechanisms with workload- and failure-model-dependent trade-offs.",
+    "PostgreSQL documentation describes WAL as requiring log records to be flushed before corresponding data-file changes, enabling redo recovery; SQLite WAL has different operational constraints, including same-host shared-memory assumptions. These are implementation-specific examples, not universal WAL guarantees. [R7][R8]",
+    "RocksDB documents an LSM design with memtables, SSTables and compaction; compaction re-organizes files and removes overwritten/deleted bindings, with performance and deletion timing affected by configuration. [R9]",
+    "PostgreSQL documents MVCC and transaction isolation behavior; its VACUUM process reclaims/reuses space and maintains visibility/statistics, with operational consequences that must be understood. [R10][R11]",
+    "Distributed consensus is distinct from replication. Raft is one consensus algorithm for replicated logs, with leader election, log replication and safety rules; it is not a universal mandate for every database. [R12]"
+], table=[
+    ["Domain","ASI-oriented requirement","Critical failure to analyze"],
+    ["B-Trees / B+ Trees","Maintain ordered index structure and table-index correspondence","Torn page, interrupted split/merge, stale pointer"],
+    ["LSM Trees","Preserve write visibility across memtable flush and SSTable compaction","Lost acknowledged write, tombstone resurrection, stale read"],
+    ["WAL","Define durable commit boundary and recovery semantics","Acknowledged commit lost after crash"],
+    ["MVCC","Define snapshot visibility, version retention and transaction semantics","Dirty/inconsistent snapshot, premature version reclamation"],
+    ["Indexing / scans","Indexed execution must be semantically equivalent to reference evaluation","False omission, stale index, incorrect range scan"],
+    ["Buffer pool / page cache","Specify dirty-page, writeback, eviction and coherence behavior","Lost dirty page, stale or torn read"],
+    ["ACID","Declare which ACID properties are guaranteed and under what assumptions","Partial commit, invariant violation, non-durable success"],
+    ["Isolation / serializability","Specify isolation level and permitted anomalies","Write skew, phantom, lost update"],
+    ["Locking / deadlocks","Specify lock ownership, ordering, timeout and deadlock response","Deadlock, starvation, unsafe retry"],
+    ["Query planning / execution","Optimization must preserve query semantics and bounded resource policy","Wrong result, plan instability, resource exhaustion"],
+    ["Replication / consensus","Specify consistency model, quorum, leader/fencing and failover","Split-brain, stale leader, divergent committed history"],
+    ["Sharding / partitioning","Define ownership, routing, migration and epoch semantics","Dual ownership, lost routing, stale writer"],
+    ["Checkpoint / crash recovery","Specify checkpoint/WAL coordination and replay boundaries","Missing or duplicated state after restart"],
+    ["Bloom filters","False positives may cost work; false negatives must not omit valid results","Incorrect negative result due to invalid filter"],
+    ["Compaction / vacuum","Reclaim only versions no longer required by active snapshots or declared retention","Premature deletion of needed history"]
+])
+
+add_section("11. Database invariants — proposed register", [
+    "The following 15 identifiers are proposal-local and are not part of the 59 master invariants. Their wording is a design target, not a verified property of any selected database engine."
+], table=[
+    ["ID","Proposed invariant","Required evidence"],
+    ["ASI-DB-I01","Ordered Index Integrity","Structural checks and table/index equivalence tests"],
+    ["ASI-DB-I02","LSM Visibility Integrity","Crash tests across flush, manifest publication and compaction"],
+    ["ASI-DB-I03","WAL Durability","Crash tests at each persistence boundary and documented durability assumptions"],
+    ["ASI-DB-I04","Snapshot Consistency","Concurrent transaction histories and snapshot tests"],
+    ["ASI-DB-I05","Index–Table Equivalence","Differential comparison against full scans/reference evaluator"],
+    ["ASI-DB-I06","Cache Coherence","Dirty-page, eviction, writeback and crash-injection tests"],
+    ["ASI-DB-I07","ACID Contract","Transaction tests against explicitly declared ACID scope"],
+    ["ASI-DB-I08","Isolation Correctness","Anomaly tests for each declared isolation level"],
+    ["ASI-DB-I09","Lock Safety","Deadlock, starvation, timeout and cancellation tests"],
+    ["ASI-DB-I10","Query Semantic Integrity","Differential tests across optimizer plans"],
+    ["ASI-DB-I11","Replication Consistency","Partition, failover, leader change and stale replica tests"],
+    ["ASI-DB-I12","Partition Ownership","Fencing and migration tests under concurrent writers"],
+    ["ASI-DB-I13","Recovery Correctness","Crash/restart/replay tests with known committed and uncommitted histories"],
+    ["ASI-DB-I14","Probabilistic Filter Safety","Comparison against exact lookup, including adversarial filter states"],
+    ["ASI-DB-I15","Reclamation Safety","Vacuum/compaction tests with active snapshots, retention and recovery dependencies"]
+])
+
+add_section("12. Cross-domain safety and correctness rules", [
+    "The software and storage domains interact. A correct interface cannot compensate for a database that violates its durability contract; a durable record cannot compensate for an authorization check that was skipped; a correct transaction cannot prove an external effect."
+], bullets=[
+    "A committed database transaction does not prove that a remote side effect occurred.",
+    "A successful dispatch record does not prove that the destination executed the effect.",
+    "A recovered authorization record does not grant renewed authorization.",
+    "Exactly-once external effects require destination-aware idempotency/deduplication or a protocol that proves equivalent semantics under a stated failure model; this document establishes neither.",
+    "Event observers, queues and retries must declare delivery and duplication semantics.",
+    "Compaction and vacuum must preserve versions needed by active snapshots, recovery, legal retention, and evidence policies.",
+    "Probabilistic indexes/filters may optimize work but must not alter authoritative query semantics.",
+    "The system must distinguish authoritative state, derived state, cache state, evidence state and externally observed effects."
+])
+
+add_section("13. Proposed integrated component model", [
+    "The following is a conceptual model, not an implementation topology. Components may be co-located or distributed only after explicit trust-boundary, failure-domain and authority analysis."
+], bullets=[
+    "Cognitive components: Belief State, Memory/Retrieval, Decision Log, Effect Ledger.",
+    "Policy and control: Root Policy, Authorization Gate, revocation handling and claim governance.",
+    "Software architecture services: contract registry, component lifecycle, configuration validation and event semantics.",
+    "Storage services: transaction manager, MVCC/locking, WAL/recovery, query/index layer, replication/partition ownership, retention/compaction.",
+    "Evidence services: evidence capture, admissibility evaluation, provenance and publication controls.",
+    "Independent harness: test execution, fault injection, artifact capture and independent reproduction, subject to a separate independence contract."
+])
+
+add_section("14. Threat model and adversarial test programme", [
+    "Threat modeling must be tied to assets, actors, trust boundaries, preconditions and concrete failure paths. OWASP recommends modeling the system, identifying threats, selecting mitigations and reviewing whether the work is sufficient; it also notes that no single method is universally correct. [R6]",
+    "NIST SP 800-160 Vol. 1 Rev. 1 provides systems-security engineering guidance for trustworthy secure systems, while Vol. 2 Rev. 1 addresses cyber-resiliency capabilities to anticipate, withstand, recover from and adapt to adverse conditions. These are reference frameworks, not proof of AACA compliance. [R3][R4]"
+], table=[
+    ["Test family","Representative tests","Status in this document"],
+    ["Software contracts","Invalid input, error semantics, substitutability, version compatibility","PROPOSED — NOT_RUN"],
+    ["Authority boundaries","Privilege escalation, confused deputy, stale authorization, revocation race","PROPOSED — NOT_RUN"],
+    ["Composition","Dependency failure, cyclic dependency, partial initialization","PROPOSED — NOT_RUN"],
+    ["Event semantics","Duplicate, reorder, delay, loss, replay, observer crash","PROPOSED — NOT_RUN"],
+    ["B-Tree / index","Page corruption, split/merge interruption, differential scans","PROPOSED — NOT_RUN"],
+    ["LSM / compaction","Crash during flush/compaction, tombstone retention, manifest recovery","PROPOSED — NOT_RUN"],
+    ["WAL / ACID","Crash before/after commit marker and persistence barriers","PROPOSED — NOT_RUN"],
+    ["MVCC / isolation","Snapshot anomalies, write skew, phantom and version retention","PROPOSED — NOT_RUN"],
+    ["Replication","Network partition, leader change, stale leader, quorum loss","PROPOSED — NOT_RUN"],
+    ["Sharding","Concurrent migration, stale ownership epoch, routing split","PROPOSED — NOT_RUN"],
+    ["Recovery","Repeated replay, incomplete checkpoint, corrupted log segment","PROPOSED — NOT_RUN"],
+    ["Retention","Vacuum/compaction with active snapshot and evidence retention","PROPOSED — NOT_RUN"],
+    ["Independent reproduction","External rerun from declared artifacts and environment","NOT_AVAILABLE / NOT_PERFORMED"]
+])
+
+add_section("15. Evidence, claims and promotion policy", [
+    "Evidence capture, evidence admissibility and claim promotion are separate. A failed gate must not erase negative evidence. It may block promotion while preserving the artifact and its context.",
+    "Claim lifecycle operations include PROMOTION, MAINTENANCE, RESTRICTION, CONTESTATION and WITHDRAWAL. The record must preserve positive, negative, contradictory, insufficient and superseded evidence, including scope, version, time and rationale.",
+    "A claim must not be promoted from document presence, schema validity, test existence, or an internally generated report alone. Promotion requires its own declared evidence threshold and authority."
+], bullets=[
+    "Possible epistemic states to define: SUPPORTED_WITHIN_SCOPE, INSUFFICIENT_EVIDENCE, REFUTED, CONTRADICTORY_EVIDENCE, REASSESSMENT_REQUIRED, WITHDRAWN.",
+    "Administrative lifecycle state must remain separate from epistemic status.",
+    "Historical claims and evidence must remain reconstructable after normative changes."
+])
+
+add_section("16. Governance, harness and gate DAG", [
+    "The human authority constitution is an independent institutional precondition. No role title in this document establishes legal, organizational or operational authority.",
+    "The harness remains REQUIREMENTS_INVENTORIED — CONTRACT_INCOMPLETE — INDEPENDENCE_NOT_DEMONSTRATED. Independence requires explicit organizational, administrative, technical, credential, infrastructure, artifact-integrity and conflict-of-interest controls.",
+    "The gate graph below is a proposed dependency structure. Edges remain pending source reconciliation and institutional approval."
+], bullets=[
+    "Institutional precondition: constitution of human authority.",
+    "G0 — Documentary consistency.",
+    "G1 — Source reconciliation.",
+    "Parallel branches after G1: G4 structural/schema validation; G3 normative cards; G5 evidence infrastructure.",
+    "G3 → G2 operational definition.",
+    "G2 + G4 + G5 + institutional preconditions → G6 controlled pilot.",
+    "G6 → G7 independent reproduction.",
+    "G7 → G8 publication of scoped claims.",
+    "Every edge must be typed as NORMATIVE_DEPENDENCY, SCHEMA_DEPENDENCY, RUNTIME_DEPENDENCY, EVIDENCE_DEPENDENCY or GOVERNANCE_DEPENDENCY."
+])
+
+add_section("17. ACIR and architecture change control", [
+    "The Architecture Change Impact Registry (ACIR) is structurally proposed but not operational. Change classes require decision criteria, reviewer roles and evidence of impact analysis."
+], table=[
+    ["Class","Intended meaning","Minimum impact question"],
+    ["EDITORIAL","Textual change with no semantic effect","Has a reviewer confirmed no change to meaning, scope or obligations?"],
+    ["COMPATIBLE","Change claimed to preserve prior contracts","Which old consumers and evidence remain valid, and why?"],
+    ["NORMATIVE_NON_BREAKING","New normative requirement claimed not to invalidate earlier evidence","What compatibility proof supports that conclusion?"],
+    ["NORMATIVE_BREAKING","Change may invalidate prior evidence or claims","Which artifacts, tests and claims require reassessment?"],
+    ["SECURITY_CRITICAL","Change affects trust boundaries or security properties","Does the threat model, authorization analysis and verification plan need rework?"]
+])
+
+add_section("18. Research basis and source limitations", [
+    "Research was conducted against primary or authoritative technical sources where available. The sources below support specific background statements; they do not certify this architecture, establish AACA conformance, or replace reconciliation against the user's original AEMA/O0 and AACA source artifacts.",
+    "ISO/IEC/IEEE 42010:2022 specifies requirements for architecture descriptions and explicitly distinguishes an architecture from its description. [R1]",
+    "NIST SP 800-218 SSDF organizes secure software development practices into organizational preparation, software protection, secure software production and vulnerability response. [R2]",
+    "NIST SP 800-160 Vol. 1 Rev. 1 provides systems security engineering guidance; its trustworthy design principles are contextual rather than rigid compliance rules. [R3]",
+    "NIST SP 800-160 Vol. 2 Rev. 1 addresses cyber-resiliency engineering. [R4]",
+    "OMG publishes UML 2.5.1 as a formal specification. UML is a modeling language, not a verification result. [R5]",
+    "OWASP Threat Modeling Cheat Sheet describes threat modeling as structured, iterative analysis and notes that no universally accepted single method fits every system. [R6]",
+    "PostgreSQL WAL documentation describes the write-before-data-page persistence ordering and redo recovery model. [R7]",
+    "SQLite WAL documentation describes its WAL commit/checkpoint behavior and operational constraints. [R8]",
+    "RocksDB Overview describes memtables, SSTables and LSM compaction. [R9]",
+    "PostgreSQL transaction isolation documentation and routine vacuuming documentation provide implementation-specific MVCC/isolation and vacuum behavior. [R10][R11]",
+    "The Raft paper describes consensus for replicated logs, including leader election, log replication and safety. [R12]",
+    "Google Spanner documentation describes external consistency and its use of TrueTime and MVCC; this is a specific design, not a universal database requirement. [R13]"
+], table=[
+    ["Ref","Source","URL"],
+    ["R1","ISO/IEC/IEEE 42010:2022 — Architecture description","https://www.iso.org/standard/74393.html"],
+    ["R2","NIST SP 800-218 — Secure Software Development Framework","https://csrc.nist.gov/Projects/ssdf"],
+    ["R3","NIST SP 800-160 Vol. 1 Rev. 1 — Engineering Trustworthy Secure Systems","https://csrc.nist.gov/pubs/sp/800/160/v1/r1/final"],
+    ["R4","NIST SP 800-160 Vol. 2 Rev. 1 — Developing Cyber-Resilient Systems","https://csrc.nist.gov/pubs/sp/800/160/v2/r1/final"],
+    ["R5","OMG UML 2.5.1","https://www.omg.org/spec/UML"],
+    ["R6","OWASP Threat Modeling Cheat Sheet","https://cheatsheetseries.owasp.org/cheatsheets/Threat_Modeling_Cheat_Sheet.html"],
+    ["R7","PostgreSQL WAL","https://www.postgresql.org/docs/current/wal-intro.html"],
+    ["R8","SQLite Write-Ahead Logging","https://www.sqlite.org/wal.html"],
+    ["R9","RocksDB Overview","https://github.com/facebook/rocksdb/wiki/RocksDB-Overview"],
+    ["R10","PostgreSQL Transaction Isolation","https://www.postgresql.org/docs/current/transaction-iso.html"],
+    ["R11","PostgreSQL Routine Vacuuming","https://www.postgresql.org/docs/current/routine-vacuuming.html"],
+    ["R12","Raft: In Search of an Understandable Consensus Algorithm","https://raft.github.io/raft.pdf"],
+    ["R13","Google Cloud Spanner — TrueTime and external consistency","https://docs.cloud.google.com/spanner/docs/true-time-external-consistency"]
+])
+
+add_section("19. Acceptance criteria for the next adversarial review", [
+    "The following are review gates, not claims that the conditions have already been met."
+], table=[
+    ["ID","Acceptance condition"],
+    ["UAC-01","The source baseline v1.0.2 is preserved and differences are traceable."],
+    ["UAC-02","All 30 ACVR domains appear exactly once; relationship cells remain NOT_ASSESSED until source-grounded."],
+    ["UAC-03","All 59 master identifiers remain inventory-only until definitions are reconciled."],
+    ["UAC-04","O0-I15 through O0-I21 remain SOURCE_CLAIM pending literal source reconciliation."],
+    ["UAC-05","O0-I21 logical roles are not presented as operational authorities."],
+    ["UAC-06","Exactly-once is not claimed; unresolved concurrent transition semantics are listed."],
+    ["UAC-07","Maturity uses six independent axes consistently."],
+    ["UAC-08","Software principles are heuristics; proposed invariants remain outside the 59 master inventory."],
+    ["UAC-09","Database guarantees are scoped to a named engine, version, configuration and failure model before implementation claims."],
+    ["UAC-10","WAL, MVCC, ACID, isolation, replication, consensus and recovery contracts are separately specified."],
+    ["UAC-11","Threat records identify assets, actors, boundaries, paths, controls, tests and residual risk."],
+    ["UAC-12","Harness independence is not claimed without organizational, administrative and technical evidence."],
+    ["UAC-13","ACIR has operational criteria and reviewer/approval roles before use."],
+    ["UAC-14","All proposed tests have executable protocols, expected outcomes and preserved artifacts before being marked run."],
+    ["UAC-15","No implementation, verification, approval, AGI or ASI status is promoted without corresponding evidence."]
+])
+
+add_section("20. Final status and decision", [
+    "This document is suitable as a research-backed architectural draft for adversarial review. It is not suitable for implementation authorization, operational deployment, compliance attestation, AGI validation or ASI claims.",
+    "The principal unresolved blockers are: original-source reconciliation for O0 and the 59 master invariants; the omitted ACVR × O0 relationship assignments; complete specifications for cognitive criteria and operational AGI definition; governance authority constitution; harness independence; and executable verification contracts for software and storage invariants."
+], bullets=[
+    "DOCUMENTARY_ONLY",
+    "DRAFT",
+    "NOT_FROZEN",
+    "SOURCE_CLOSED_BLOCKED",
+    "IMPLEMENTATION_NOT_AUTHORIZED",
+    "VERIFICATION_NOT_PERFORMED",
+    "AGI_NOT_DEMONSTRATED",
+    "ASI_NOT_ESTABLISHED"
+])
+
+# ---------- DOCX generation ----------
+doc = Document()
+sec = doc.sections[0]
+sec.top_margin = Inches(0.7)
+sec.bottom_margin = Inches(0.65)
+sec.left_margin = Inches(0.75)
+sec.right_margin = Inches(0.75)
+
+styles = doc.styles
+styles["Normal"].font.name = "Aptos"
+styles["Normal"].font.size = Pt(9)
+styles["Normal"].paragraph_format.space_after = Pt(5)
+for sname, size, color in [("Title", 26, "15324B"), ("Heading 1", 17, "15324B"), ("Heading 2", 12, "176B87"), ("Heading 3", 10, "176B87")]:
+    st = styles[sname]
+    st.font.name = "Aptos Display" if sname in ("Title","Heading 1") else "Aptos"
+    st.font.size = Pt(size)
+    st.font.bold = True
+    st.font.color.rgb = RGBColor.from_string(color)
+
+# Header/footer
+header = sec.header.paragraphs[0]
+header.text = "AACA-ASI UNIFIED ARCHITECTURE  |  DOCUMENTARY DRAFT"
+header.style = styles["Caption"]
+footer = sec.footer.paragraphs[0]
+footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
+footer.add_run("PROVAR, NÃO PROMETER.  |  NOT FROZEN  |  25 DEC 2026")
+
+def shade_cell(cell, fill):
+    tcPr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement('w:shd')
+    shd.set(qn('w:fill'), fill)
+    tcPr.append(shd)
+
+def set_cell_text(cell, value, bold=False, color=None, size=7.5):
+    cell.text = ""
+    p = cell.paragraphs[0]
+    p.paragraph_format.space_after = Pt(1)
+    r = p.add_run(str(value))
+    r.bold = bold
+    r.font.name = "Aptos"
+    r.font.size = Pt(size)
+    if color:
+        r.font.color.rgb = RGBColor.from_string(color)
+    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+
+# Cover
+p = doc.add_paragraph()
+p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+p.paragraph_format.space_before = Pt(80)
+r = p.add_run("AACA-ASI")
+r.bold = True; r.font.size = Pt(18); r.font.color.rgb = RGBColor(23,107,135)
+p = doc.add_paragraph()
+p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+r = p.add_run("UNIFIED ARCHITECTURE")
+r.bold = True; r.font.size = Pt(28); r.font.color.rgb = RGBColor(21,50,75)
+p = doc.add_paragraph()
+p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+r = p.add_run(subtitle)
+r.font.size = Pt(12); r.font.color.rgb = RGBColor(90,105,115)
+doc.add_paragraph()
+t = doc.add_table(rows=0, cols=2)
+t.alignment = WD_TABLE_ALIGNMENT.CENTER
+t.style = "Light Shading Accent 1"
+for k,v in status_lines:
+    cells = t.add_row().cells
+    set_cell_text(cells[0], k, True, "15324B", 9)
+    set_cell_text(cells[1], v, False, None, 9)
+doc.add_paragraph()
+p = doc.add_paragraph()
+p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+r = p.add_run("PROVAR, NÃO PROMETER.")
+r.bold = True; r.font.size = Pt(14); r.font.color.rgb = RGBColor(23,107,135)
+doc.add_page_break()
+
+def add_docx_table(data):
+    table = doc.add_table(rows=0, cols=len(data[0]))
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.style = "Table Grid"
+    for ri,row in enumerate(data):
+        cells = table.add_row().cells
+        for ci,val in enumerate(row):
+            set_cell_text(cells[ci], val, bold=(ri==0), color=("FFFFFF" if ri==0 else None), size=7.2 if len(row)>5 else 8)
+            if ri==0:
+                shade_cell(cells[ci], "15324B")
+            elif ri % 2 == 0:
+                shade_cell(cells[ci], "F1F5F8")
+    doc.add_paragraph()
+
+for secdata in sections:
+    doc.add_heading(secdata["h"], level=1)
+    for para in secdata["paras"]:
+        doc.add_paragraph(para)
+    for bullet in secdata["bullets"]:
+        p = doc.add_paragraph(style="List Bullet")
+        p.add_run(bullet)
+    if secdata["table"]:
+        add_docx_table(secdata["table"])
+
+doc.add_heading("Appendix A — Source and status interpretation", level=1)
+doc.add_paragraph("This appendix records how the document uses source references and status labels. References are supporting research inputs, not endorsements or certification of AACA.")
+doc.add_paragraph("No source listed here has been used to claim that an AACA implementation exists. Product documentation is used only to explain the behavior of the documented product/version and must not be generalized to other systems.")
+doc.save(docx_path)
+
+# ---------- PDF generation ----------
+pdf_styles = getSampleStyleSheet()
+pdf_styles.add(ParagraphStyle(name="CoverTitleX", parent=pdf_styles["Title"], fontName="Helvetica-Bold", fontSize=25, leading=30, textColor=HexColor("#15324B"), alignment=TA_CENTER, spaceAfter=10))
+pdf_styles.add(ParagraphStyle(name="CoverSubX", parent=pdf_styles["Normal"], fontSize=11, leading=15, textColor=HexColor("#5A6973"), alignment=TA_CENTER, spaceAfter=22))
+pdf_styles.add(ParagraphStyle(name="H1X", parent=pdf_styles["Heading1"], fontSize=15, leading=18, textColor=HexColor("#15324B"), spaceBefore=12, spaceAfter=7, keepWithNext=True))
+pdf_styles.add(ParagraphStyle(name="BodyX", parent=pdf_styles["BodyText"], fontSize=8.4, leading=11.2, spaceAfter=5))
+pdf_styles.add(ParagraphStyle(name="BulletX", parent=pdf_styles["BodyText"], fontSize=8.2, leading=10.5, leftIndent=12, firstLineIndent=-7, bulletIndent=0, spaceAfter=2))
+pdf_styles.add(ParagraphStyle(name="CellX", parent=pdf_styles["BodyText"], fontSize=6.5, leading=8, spaceAfter=0))
+pdf_styles.add(ParagraphStyle(name="CellHeadX", parent=pdf_styles["BodyText"], fontSize=6.6, leading=8, textColor=colors.white, fontName="Helvetica-Bold", spaceAfter=0))
+pdf_styles.add(ParagraphStyle(name="CoverSmallX", parent=pdf_styles["Normal"], fontSize=9, leading=12, alignment=TA_CENTER))
+
+def esc(s):
+    return str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\n","<br/>")
+
+story = [
+    Spacer(1, 38*mm),
+    Paragraph("AACA-ASI", pdf_styles["CoverSubX"]),
+    Paragraph("UNIFIED ARCHITECTURE", pdf_styles["CoverTitleX"]),
+    Paragraph(esc(subtitle), pdf_styles["CoverSubX"]),
+    Spacer(1, 10*mm)
+]
+cover_data = [[Paragraph(f"<b>{esc(k)}</b>", pdf_styles["CellX"]), Paragraph(esc(v), pdf_styles["CellX"])] for k,v in status_lines]
+ct = Table(cover_data, colWidths=[42*mm, 112*mm], hAlign="CENTER")
+ct.setStyle(TableStyle([
+    ("BACKGROUND",(0,0),(0,-1),HexColor("#EAF0F4")),
+    ("GRID",(0,0),(-1,-1),0.35,HexColor("#C9D4DC")),
+    ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+    ("LEFTPADDING",(0,0),(-1,-1),6),("RIGHTPADDING",(0,0),(-1,-1),6),
+    ("TOPPADDING",(0,0),(-1,-1),5),("BOTTOMPADDING",(0,0),(-1,-1),5)
+]))
+story += [ct, Spacer(1, 16*mm), Paragraph("<b>PROVAR, NÃO PROMETER.</b>", pdf_styles["CoverSmallX"]), PageBreak()]
+
+def make_pdf_table(data):
+    ncol = len(data[0])
+    avail = A4[0] - 28*mm
+    # Weight wide text columns evenly; compact IDs
+    if ncol == 9:
+        weights = [0.55,1.5]+[1]*7
+    elif ncol == 5:
+        weights = [1.25,1.6,1.6,1.6,0.8]
+    elif ncol == 3:
+        weights = [0.75,1.6,2.2]
+    elif ncol == 2:
+        weights = [1,2.5]
+    else:
+        weights = [1]*ncol
+    total = sum(weights)
+    widths = [avail*w/total for w in weights]
+    rows = []
+    for ri,row in enumerate(data):
+        sty = pdf_styles["CellHeadX"] if ri==0 else pdf_styles["CellX"]
+        rows.append([Paragraph(esc(x), sty) for x in row])
+    tb = Table(rows, colWidths=widths, repeatRows=1, hAlign="LEFT")
+    tb.setStyle(TableStyle([
+        ("BACKGROUND",(0,0),(-1,0),HexColor("#15324B")),
+        ("GRID",(0,0),(-1,-1),0.3,HexColor("#BCC8D0")),
+        ("VALIGN",(0,0),(-1,-1),"TOP"),
+        ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,HexColor("#F1F5F8")]),
+        ("LEFTPADDING",(0,0),(-1,-1),4),("RIGHTPADDING",(0,0),(-1,-1),4),
+        ("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4)
+    ]))
+    return tb
+
+for secdata in sections:
+    story.append(Paragraph(esc(secdata["h"]), pdf_styles["H1X"]))
+    for para in secdata["paras"]:
+        story.append(Paragraph(esc(para), pdf_styles["BodyX"]))
+    for bullet in secdata["bullets"]:
+        story.append(Paragraph("• " + esc(bullet), pdf_styles["BulletX"]))
+    if secdata["table"]:
+        story.append(Spacer(1,3))
+        story.append(make_pdf_table(secdata["table"]))
+        story.append(Spacer(1,6))
+
+def add_page_num(canvas, doc_template):
+    canvas.saveState()
+    canvas.setFont("Helvetica", 7)
+    canvas.setFillColor(HexColor("#667782"))
+    canvas.drawString(14*mm, 9*mm, "AACA-ASI UNIFIED ARCHITECTURE | DRAFT | NOT FROZEN")
+    canvas.drawRightString(A4[0]-14*mm, 9*mm, f"Page {doc_template.page}")
+    canvas.restoreState()
+
+pdf = SimpleDocTemplate(pdf_path, pagesize=A4, rightMargin=14*mm, leftMargin=14*mm, topMargin=15*mm, bottomMargin=16*mm, title=version, author="AACA Architecture Draft")
+pdf.build(story, onFirstPage=add_page_num, onLaterPages=add_page_num)
+
+print("Created:")
+print(docx_path, os.path.getsize(docx_path), "bytes")
+print(pdf_path, os.path.getsize(pdf_path), "bytes")
+
+
+# Auditoria Adversarial — `AACA-ASI-DB-ARCH-v1.0-draft`
+
+**Veredito:** `REVISION_REQUIRED` | `DRAFT` | `NOT_FROZEN` | `PROPOSED_DESIGN`
+
+---
+
+## 0. Reconhecimento do Valor Arquitetural
+
+O documento identifica corretamente uma lacuna crítica na arquitetura AACA existente: a **camada de persistência confiável** não havia sido formalizada como um módulo independente com invariantes próprios. A elevação dos 15 fundamentos clássicos de bancos de dados a requisitos ASI-grade é uma decisão arquitetural acertada, especialmente para sistemas cognitivos de longa duração que dependem de memória, continuidade e histórico de decisões verificáveis.
+
+A auto-classificação como `PROPOSED_DESIGN / NOT_VERIFIED` é epistemicamente honesta e deve ser preservada.
+
+Entretanto, o documento apresenta **lacunas normativas significativas** que impedem sua aceitação como especificação, mesmo em estado proposto. Os invariantes são declarados sem mecanismos de enforcement; os testes são listados sem protocolos; e a integração com os contratos O0 existentes (que já tratam de atomicidade, idempotência, cadeia de evidências e fencing) não foi formalizada.
+
+---
+
+## 1. Achados Críticos — P0 (Bloqueantes)
+
+### P0-01 — Os 15 invariantes DB-ASI-I01 a I15 conflitam com contratos O0 existentes sem reconciliação
+
+**Local:** Seção 2 (Invariantes fundamentais)
+
+**Problema:** Os contratos O0 já definem propriedades de persistência que se sobrepõem diretamente aos novos invariantes DB-ASI:
+
+| Invariante DB-ASI | Contrato O0 sobreposto | Conflito |
+|---|---|---|
+| DB-ASI-I03 (WAL Durability) | O0-I16 (Atomicidade e Outbox) | Ambos tratam de durabilidade de commit, mas com autoridades diferentes (WAL engine vs. `control_ctx` PostgreSQL) |
+| DB-ASI-I04 (Snapshot Consistency) | O0-I17 (Audit ctx FULL/TOMBSTONE/ABSENT) | MVCC snapshots precisam coordenar com estados de audit |
+| DB-ASI-I07 (ACID Contract) | O0-I16 + O0-I21 (Atomicidade + Linearização) | ACID declarado genericamente vs. atomicidade específica de `NEW_ACCEPTANCE(r)` |
+| DB-ASI-I08 (Isolation Correctness) | O0-I16 (SERIALIZABLE) | Isolamento genérico vs. perfil específico SERIALIZABLE já congelado |
+| DB-ASI-I13 (Recovery Correctness) | O0-I18 (Allocator, RecoveryAuthority) | Recuperação genérica vs. protocolo específico com fencing e `protocol_epoch` |
+
+**Risco:** Dois conjuntos de invariantes dizendo coisas semelhantes com semânticas ligeiramente diferentes, sem matriz de compatibilidade. Uma implementação pode satisfazer DB-ASI-I07 e violar O0-I16 simultaneamente.
+
+**Correção exigida:**
+1. Produzir uma **matriz de reconciliação O0 × DB-ASI** que classifique cada par como: `EQUIVALENT`, `DB-ASI_REFINES_O0`, `O0_REFINES_DB_ASI`, `ORTHOGONAL` ou `CONFLICTING`.
+2. Para cada par `CONFLICTING`, decidir qual contrato prevalece ou se ambos são necessários com escopos distintos.
+3. Declarar explicitamente que DB-ASI-I07 (ACID genérico) **não substitui** O0-I16 (atomicidade específica com `NEW_ACCEPTANCE`), mas o complementa em domínios fora do escopo de `control_ctx`.
+
+### P0-02 — O invariante meta `Committed(T) ⇒ Recoverable(T)` não possui definição operacional
+
+**Local:** Seção 2 (Invariante transversal)
+
+**Problema:** A expressão é apresentada como "meta de contrato", mas não define:
+- O que constitui `Committed(T)` — é o retorno ao cliente? O `fsync` do WAL? O commit no `control_ctx`? O consenso Raft?
+- O que constitui `Recoverable(T)` — reconstrução exata do estado? Reconstrução com perda aceitável de operações concorrentes?
+- Qual classe de falhas está coberta (crash de processo, perda de disco, corrupção de mídia, desastre regional).
+- Qual é o RPO (Recovery Point Objective) e RTO (Recovery Time Objective) contratados.
+
+**Risco:** A expressão parece uma garantia forte, mas sem definição operacional é impossível testá-la, verificá-la ou contestá-la.
+
+**Correção exigida:** Substituir por uma definição formal:
+```
+Committed(T) := [definir exatamente o ponto de linearização]
+Recoverable(T, F) := [definir para cada classe de falha F]
+Committed(T) ∧ ¬F_unrecoverable ⇒ Recoverable(T, F)
+```
+Onde `F_unrecoverable` é o conjunto de falhas explicitamente fora do escopo (ex: perda total de todos os replicas simultaneamente).
+
+### P0-03 — Threat model declara categorias sem formalizar cenários
+
+**Local:** Seção 3
+
+**Problema:** A tabela lista 15 cenários (um por domínio), mas o parágrafo final menciona:
+> "O modelo precisa ser ampliado para incluir falhas bizantinas, comprometimento de credenciais, corrupção de hardware, falhas de relógio, partições de rede e operadores privilegiados."
+
+Essas 6 categorias adicionais **não são formalizadas**. Não há:
+- Definição do adversário (capacidades, objetivos, recursos).
+- Fronteiras de confiança afetadas.
+- Controles preventivos e detectivos propostos.
+- Risco residual declarado.
+
+**Risco:** Um threat model incompleto produz invariantes que não cobrem ataques reais.
+
+**Correção exigida:** Produzir uma seção dedicada "Threat Model Expandido" com:
+1. Matriz STRIDE ou equivalente para cada categoria.
+2. Adversários modelados (insider, outsider, comprometido, bizantino).
+3. Controles propostos por ameaça.
+4. Risco residual após controles.
+5. Vínculo explícito com os invariantes DB-ASI que mitigam cada ameaça.
+
+### P0-04 — Separação de responsabilidades (Seção 6) não possui contratos de interface
+
+**Local:** Seção 6 e diagrama Mermaid
+
+**Problema:** O diagrama mostra 6 componentes (Persistência, ASI-Grade Storage Plane, Autoridade e governança, Camada cognitiva, Buffer Pool, etc.) com setas de dependência, mas não define:
+- Contratos de interface entre cada par de componentes.
+- Quem é autoridade de escrita vs. leitura em cada fronteira.
+- Como uma operação transita da "Camada cognitiva" ao "Effect Ledger" sem violar invariantes.
+- O que acontece quando o "Authorization Gate" rejeita uma operação já parcialmente persistida.
+
+**Risco:** A separação é declarada mas não é exigível. Uma implementação pode misturar responsabilidades sem violar textualmente o documento.
+
+**Correção exigida:** Para cada fronteira entre componentes, definir:
+1. Contrato de interface (entradas, saídas, pré/pós-condições).
+2. Autoridade responsável por cada lado.
+3. Invariantes que devem ser preservados na travessia.
+4. Tratamento de falhas na fronteira.
+
+---
+
+## 2. Achados Importantes — P1
+
+### P1-01 — Testes DB-T01 a DB-T15 são insuficientes para os 15 domínios
+
+**Local:** Seção 7
+
+**Problema:** A lista contém exatamente 15 testes (um por domínio), mas alguns domínios exigem múltiplos testes para cobertura adequada:
+- **MVCC (DB-ASI-I04):** Falta teste de "long-running transaction vs. vacuum concorrente".
+- **Query Engine (DB-ASI-I10):** Falta teste de "plano de consulta com estatísticas deliberadamente manipuladas".
+- **Replication (DB-ASI-I11):** DB-T11 cobre split-brain, mas falta teste de "réplica defasada promovida a líder".
+- **Sharding (DB-ASI-I12):** DB-T12 cobre mudança de ownership, mas falta teste de "roteamento com metadados de partição corrompidos".
+
+**Correção exigida:** Expandir a bateria para pelo menos 30 testes, cobrindo cenários compostos (ex: crash durante migração de shard com transação concorrente).
+
+### P1-02 — Modelo de maturidade de 6 eixos repete o modelo da arquitetura-mestre sem adaptação
+
+**Local:** Seção 8
+
+**Problema:** A fórmula `M(d) = (prov, spec, schema, test, verify, approve)` é idêntica à da arquitetura-mestre v1.0.2 (Seção 1.3), mas domínios de banco de dados têm particularidades que exigem eixos adicionais:
+- **Performance under load:** Um banco pode ser funcionalmente correto mas inaceitável sob carga real.
+- **Failure injection coverage:** Quantos dos cenários de falha foram efetivamente testados?
+- **Reproduction determinism:** A recuperação é determinística entre execuções?
+
+**Correção exigida:** Adicionar pelo menos um eixo específico para storage:
+- `failure_injection_coverage`: fração de cenários de falha testados.
+- `recovery_determinism`: recuperação produz estado idêntico entre execuções.
+
+### P1-03 — Seção 5 ("Decisões arquiteturais que não podem ser presumidas") levanta questões sem respondê-las
+
+**Local:** Seção 5
+
+**Problema:** As 6 subseções (5.1 a 5.6) identificam questões críticas mas não propõem respostas. Exemplos:
+- 5.1 pergunta "O que constitui uma confirmação de commit?" mas não propõe uma definição.
+- 5.4 lista 5 modelos de consistência mas não recomenda qual adotar.
+- 5.6 pergunta quando uma versão é "necessária" mas não propõe critério.
+
+**Risco:** O documento identifica problemas reais mas delega a resolução para uma versão futura sem estabelecer critérios de decisão.
+
+**Correção exigida:** Para cada questão, ou (a) propor uma resposta normativa com justificativa, ou (b) declarar explicitamente que a decisão depende de contexto de implantação e listar os fatores que a determinam.
+
+### P1-04 — Integração com ACVR não foi mapeada
+
+**Local:** Ausente no documento
+
+**Problema:** O documento menciona "Conexão com a arquitetura AACA/Arkhe" (Seção 6), mas não mapeia como os 15 domínios DB-ASI se relacionam com os 30 domínios ACVR. Exemplos óbvios de dependência:
+- ACVR-02 (KV Cache) depende de DB-ASI-I06 (Cache Coherence).
+- ACVR-04 (Continuous Batching) depende de DB-ASI-I08 (Isolation Correctness).
+- ACVR-20 (Checkpointing) depende de DB-ASI-I13 (Recovery Correctness).
+- ACVR-07 (Disaggregated Serving) depende de DB-ASI-I11 (Replication Consistency).
+
+**Correção exigida:** Produzir uma matriz ACVR × DB-ASI (30 × 15) análoga à matriz ACVR × O0 já existente na arquitetura-mestre.
+
+---
+
+## 3. Achados de Precisão — P2
+
+### P2-01 — DB-ASI-I14 (Probabilistic Filter Safety) precisa de qualificação
+
+**Local:** Seção 2
+
+**Problema:** O invariante diz "Um filtro probabilístico não pode excluir um resultado válido". Isso é verdade por definição (falsos negativos são proibidos), mas a redação sugere que é uma garantia ativa, quando na realidade é uma propriedade da estrutura de dados.
+
+**Correção:** Reformular como: "A implementação de filtro probabilístico deve garantir matematicamente a ausência de falsos negativos; falsos positivos são admissíveis desde que o caminho de fallback consulte a fonte autoritativa."
+
+### P2-02 — DB-T14 (Bloom Filter com falso positivo) não testa o cenário adversarial correto
+
+**Local:** Seção 7
+
+**Problema:** O teste diz "Busca exata confirma resultado", mas o cenário adversarial real é: falso positivo leva a uma busca desnecessária, e a busca exata **não encontra** o registro (falso positivo no filtro, mas ausência real no storage). Isso indica corrupção do filtro.
+
+**Correção:** Adicionar teste DB-T14b: "Bloom filter indica presença, busca exata não encontra → detectar e sinalizar corrupção do filtro."
+
+### P2-03 — Diagrama Mermaid da Seção 6 contém componentes não definidos no texto
+
+**Local:** Seção 6
+
+**Problema:** O diagrama mostra "Belief State", "Decision Log" e "Effect Ledger" como componentes distintos, mas apenas "Effect Ledger" é mencionado no texto. "Belief State" e "Decision Log" não possuem definição.
+
+**Correção:** Ou remover do diagrama, ou adicionar definições formais no texto.
+
+### P2-04 — A lista de 10 critérios de aceitação (Seção 9) não é verificável
+
+**Local:** Seção 9
+
+**Problema:** Critérios como "As garantias de durabilidade e recuperação forem especificadas" (item 2) e "O isolamento transacional tiver escopo explícito" (item 3) são necessários mas não suficientes. Falta definir **como** se verifica que foram satisfeitos.
+
+**Correção:** Para cada critério, especificar o artefato de evidência exigido (ex: "contrato formal versionado", "suíte de testes executada com resultados publicados", "relatório de auditoria independente").
+
+---
+
+## 4. Matriz de Avaliação Consolidada
+
+| Dimensão | Estado |
+|---|---|
+| **Documento** | `DRAFT` |
+| **Escopo** | `PROPOSED_DESIGN` |
+| **Congelamento** | `NOT_FROZEN` |
+| **15 domínios identificados** | `INVENTORIED` |
+| **15 invariantes DB-ASI** | `PROPOSED — NOT_RECONCILED_WITH_O0` |
+| **15 testes DB-T** | `PROPOSED — INSUFFICIENT_COVERAGE` |
+| **Threat model** | `PARTIAL — EXPANSION_PENDING` |
+| **Enforcement mechanisms** | `NOT_SPECIFIED` |
+| **Reconciliação com O0** | `NOT_PERFORMED` |
+| **Integração com ACVR** | `NOT_MAPPED` |
+| **Contratos de interface** | `NOT_SPECIFIED` |
+| **Invariante meta Committed⇒Recoverable** | `DECLARED — NOT_OPERATIONALIZED` |
+| **Modelo de maturidade** | `INHERITED — NOT_ADAPTED` |
+| **Critérios de aceitação** | `PROPOSED — NOT_VERIFIABLE` |
+| **SOURCE_CLOSED** | `BLOCKED` |
+| **Implementação** | `NOT_AUTHORIZED` |
+| **Verificação empírica** | `NOT_PERFORMED` |
+
+---
+
+## 5. Recomendação de Próxima Revisão
+
+Recomendo produzir **`AACA-ASI-DB-ARCH-v1.1-draft`** como revisão corretiva, abordando na seguinte ordem:
+
+### Prioridade 1 — Reconciliação com contratos existentes
+1. **P0-01:** Matriz O0 × DB-ASI com classificação de cada par.
+2. **P0-02:** Definição operacional de `Committed(T) ⇒ Recoverable(T)`.
+3. **P1-04:** Matriz ACVR × DB-ASI (30 × 15).
+
+### Prioridade 2 — Completude normativa
+4. **P0-03:** Threat model expandido com formalização de adversários.
+5. **P0-04:** Contratos de interface entre os 6 componentes da Seção 6.
+6. **P1-01:** Expansão da bateria de testes para 30+ cenários.
+
+### Prioridade 3 — Precisão e verificabilidade
+7. **P1-02:** Adaptação do modelo de maturidade para domínios de storage.
+8. **P1-03:** Respostas normativas ou critérios de decisão para as 6 questões da Seção 5.
+9. **P2-01 a P2-04:** Correções textuais.
+
+---
+
+## 6. Estado Consolidado
+
+```plaintext
+AACA-ASI-DB-ARCH-v1.0-draft
+DOCUMENT_STATUS: DRAFT
+DESIGN_STATUS: PROPOSED
+FREEZE_STATUS: BLOCKED
+
+P0_FINDINGS: 4 OPEN
+P1_FINDINGS: 4 OPEN
+P2_FINDINGS: 4 OPEN
+
+RECONCILIATION_WITH_O0: NOT_PERFORMED
+INTEGRATION_WITH_ACVR: NOT_MAPPED
+THREAT_MODEL: PARTIAL
+ENFORCEMENT_MECHANISMS: NOT_SPECIFIED
+INTERFACE_CONTRACTS: NOT_SPECIFIED
+TEST_COVERAGE: INSUFFICIENT
+
+IMPLEMENTATION: NOT_AUTHORIZED
+VERIFICATION: NOT_PERFORMED
+AGI_DEMONSTRATION: NOT_CLAIMED
+```
+
+---
+
+## 7. Observação Metodológica
+
+Este documento segue o mesmo padrão das iterações anteriores do AACA: propõe uma estrutura arquitetural ambiciosa com invariantes, ameaças e testes, mas **não demonstra** que as propriedades declaradas são alcançáveis, verificáveis ou compatíveis com os contratos existentes.
+
+Essa é a fase correta do processo: **primeiro a proposta, depois a crítica, depois a reconciliação, finalmente a verificação**. O documento está na fase 1. A auditoria adversarial (esta resposta) é a fase 2. A próxima iteração deve abordar a fase 3.
+
+**Nenhum congelamento, nenhuma autorização de implementação e nenhuma alegação de verificação deve ocorrer até que as 12 correções (P0-01 a P2-04) sejam endereçadas.**
+
+---
+
+**Veredito final:** `REVISION_REQUIRED`
+
+Aguardo a próxima versão com as correções aplicadas.
+
+**PROVAR, NÃO PROMETER.**
