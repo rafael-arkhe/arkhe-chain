@@ -460,7 +460,12 @@ def verify_exact_digest(
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa payload em JSON canônico UTF-8 determinístico (`-0.0 -> 0.0`, sem `NaN`/`Inf`)."""
+    """Serializa payload em JSON canônico sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+
+    Preserva `normalize_canonical_payload` (`-0.0 -> 0.0`, rejeição fail-closed de
+    `NaN`/`±Inf`) e aplica normalização Unicode NFC, ordenação UTF-16 de chaves e
+    rejeição fail-closed de colisões de chaves NFC.
+    """
     normalized = normalize_canonical_payload(payload)
     return json.dumps(
         normalized,
@@ -471,7 +476,7 @@ def canonical_json_bytes(payload: Any) -> bytes:
 
 
 def sha256_canonical(payload: Any) -> str:
-    """Calcula o digest SHA-256 canônico (64 hex) de um payload JSON determinístico."""
+    """Calcula o digest SHA-256 canônico (64 hex) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`)."""
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 

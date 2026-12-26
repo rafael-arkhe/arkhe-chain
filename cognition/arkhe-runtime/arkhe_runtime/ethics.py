@@ -48,6 +48,7 @@ def _canonical_value_model_hash(
     purge_min_saturation: float,
     shed_min_saturation: float,
 ) -> str:
+    """Calcula o digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785) do `ValueModelSpec`."""
     payload = {
         "spec_version": spec_version,
         "weights": {k: round(float(weights[k]), 12) for k in sorted(weights)},
@@ -64,7 +65,7 @@ def _canonical_value_model_hash(
 
 @dataclass(frozen=True)
 class ValueModelSpec:
-    """Função de valor explícita, imutável e auditável com hash canônico SHA-256."""
+    """Função de valor explícita, imutável e auditável com hash canônico SHA-256 F0.1 (NFC + JCS)."""
 
     weights: Mapping[str, float]
     spec_version: str = VALUE_MODEL_SCHEMA_VERSION
