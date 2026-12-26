@@ -1483,15 +1483,21 @@ impl CausalTaskEmbedding {
         }
         let dag = validate_dag(graph)?;
         let causal_variables = dag.nodes;
-        let mut mechanisms: Vec<CausalMechanismSignature> = graph
-            .edges
-            .iter()
-            .map(|e| CausalMechanismSignature {
+        let mut seen_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut mechanisms: Vec<CausalMechanismSignature> = Vec::with_capacity(graph.edges.len());
+        for e in &graph.edges {
+            if !seen_edges.insert((e.from.as_str(), e.to.as_str())) {
+                return Err(SimulationError::DuplicateMechanismEdge {
+                    from: e.from.clone(),
+                    to: e.to.clone(),
+                });
+            }
+            mechanisms.push(CausalMechanismSignature {
                 from: e.from.clone(),
                 to: e.to.clone(),
                 weight_bps: e.weight_bps,
-            })
-            .collect();
+            });
+        }
         mechanisms.sort();
 
         let (causal_graph_digest, embedding_digest) = Self::compute_digests(
@@ -1620,6 +1626,26 @@ impl CausalTaskEmbedding {
                 "mechanisms_canonical_order".into(),
             ));
         }
+        let mut seen_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut graph_edges: Vec<CausalEdge> = Vec::with_capacity(self.mechanisms.len());
+        for m in &self.mechanisms {
+            if !seen_edges.insert((m.from.as_str(), m.to.as_str())) {
+                return Err(SimulationError::DuplicateMechanismEdge {
+                    from: m.from.clone(),
+                    to: m.to.clone(),
+                });
+            }
+            graph_edges.push(CausalEdge {
+                from: m.from.clone(),
+                to: m.to.clone(),
+                weight_bps: m.weight_bps,
+            });
+        }
+        let graph = CausalGraph {
+            nodes: self.causal_variables.iter().cloned().collect(),
+            edges: graph_edges,
+        };
+        validate_dag(&graph)?;
         let (expected_graph, expected_emb) = Self::compute_digests(
             &self.task_id,
             &self.causal_variables,
@@ -1665,9 +1691,13 @@ impl TrainingTaskDistribution {
         if causal_embeddings.is_empty() {
             return Err(SimulationError::EmptyGraph);
         }
+        let mut seen_task_ids: BTreeSet<&str> = BTreeSet::new();
         let mut sorted_digests = Vec::with_capacity(causal_embeddings.len());
         for emb in causal_embeddings {
             emb.verify_integrity()?;
+            if !seen_task_ids.insert(emb.task_id.as_str()) {
+                return Err(SimulationError::DuplicateTaskId(emb.task_id.clone()));
+            }
             sorted_digests.push(emb.embedding_digest);
         }
         sorted_digests.sort_by_key(|a| a.0);
