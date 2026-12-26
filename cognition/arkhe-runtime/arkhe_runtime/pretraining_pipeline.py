@@ -1129,6 +1129,8 @@ class PretrainingModelRegistry:
                 expressivity_class=manifest.architecture.expressivity_class,
                 uses_external_tools=manifest.architecture.uses_external_tools,
                 uses_external_memory=manifest.architecture.uses_external_memory,
+                uses_explicit_state_scratchpad=manifest.architecture.uses_explicit_state_scratchpad,
+                external_capabilities=manifest.architecture.external_capabilities,
             )
             manifest.architecture.arch_g1_digest()
         except (ModelArtifactManifestError, PretrainingArchContractError) as exc:
@@ -1580,9 +1582,13 @@ class PretrainingModelRegistry:
         *,
         promotion_bundle: PretrainingPromotionBundle | FineTuningPromotionBundle,
         f1_manifest: ExperimentManifest | FineTuningDatasetManifestF1 | None,
-        require_bundle_digests: bool,
-    ) -> tuple[str | None, str | None]:
-        """Valida em modo fail-closed DATA-G1..G3 (`TrainingDataProvenanceRecord` e `VersionedDataCard`)."""
+    ) -> tuple[str, str]:
+        """Valida incondicionalmente em modo fail-closed DATA-G1..G3 (`TrainingDataProvenanceRecord` e `VersionedDataCard`).
+
+        Exige `training_data_provenance_digest` e `versioned_data_card_digest` SHA-256
+        não-nulos tanto para `PretrainingPromotionBundle` quanto para
+        `FineTuningPromotionBundle`, independentemente da presença de `f1_manifest`.
+        """
         expected_prov_digest: str | None = None
         expected_card_digest: str | None = None
         if f1_manifest is not None:
@@ -1643,18 +1649,9 @@ class PretrainingModelRegistry:
         bundle_prov_digest = _normalize_digest_hex(promotion_bundle.training_data_provenance_digest)
         bundle_card_digest = _normalize_digest_hex(promotion_bundle.versioned_data_card_digest)
 
-        enforce_digests = (
-            require_bundle_digests
-            or f1_manifest is not None
-            or promotion_bundle.training_data_provenance_digest is not None
-            or promotion_bundle.versioned_data_card_digest is not None
-        )
-        if not enforce_digests:
-            return None, None
-
         if bundle_prov_digest is None:
             raise ModelRegistryLifecycleError(
-                "INV-ARKHE-09 (DATA-G1/G2): PretrainingPromotionBundle exige "
+                "INV-ARKHE-09 (DATA-G1/G2): bundle de promoção exige "
                 "training_data_provenance_digest SHA-256 não-nulo.",
                 reason=REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
                 invariant=MODEL_ARTIFACT_INVARIANT,
@@ -1671,7 +1668,7 @@ class PretrainingModelRegistry:
 
         if bundle_card_digest is None:
             raise ModelRegistryLifecycleError(
-                "INV-ARKHE-09 (DATA-G3): PretrainingPromotionBundle exige "
+                "INV-ARKHE-09 (DATA-G3): bundle de promoção exige "
                 "versioned_data_card_digest SHA-256 não-nulo.",
                 reason=REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
                 invariant=MODEL_ARTIFACT_INVARIANT,
@@ -1818,25 +1815,13 @@ class PretrainingModelRegistry:
                     ),
                     uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                     uses_external_memory=pinned_manifest.architecture.uses_external_memory,
+                    uses_explicit_state_scratchpad=(
+                        pinned_manifest.architecture.uses_explicit_state_scratchpad
+                    ),
+                    external_capabilities=pinned_manifest.architecture.external_capabilities,
                     arch_g1_digest=pinned_manifest.architecture.arch_g1_digest(),
-                    generalization_hypothesis_digest=(
-                        promotion_bundle.generalization_hypothesis_digest
-                        if promotion_bundle.generalization_hypothesis_digest is not None
-                        else (
-                            generalization_gate_report.hypothesis_digest
-                            if isinstance(generalization_gate_report, GeneralizationGateReport)
-                            else None
-                        )
-                    ),
-                    generalization_gate_passed=(
-                        True
-                        if promotion_bundle.generalization_gate_passed
-                        else (
-                            bool(generalization_gate_report.promotion_allowed)
-                            if isinstance(generalization_gate_report, GeneralizationGateReport)
-                            else False
-                        )
-                    ),
+                    generalization_hypothesis_digest=promotion_bundle.generalization_hypothesis_digest,
+                    generalization_gate_passed=promotion_bundle.generalization_gate_passed,
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(
@@ -2064,6 +2049,10 @@ class PretrainingModelRegistry:
                 expressivity_class=pinned_manifest.architecture.expressivity_class,
                 uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                 uses_external_memory=pinned_manifest.architecture.uses_external_memory,
+                uses_explicit_state_scratchpad=(
+                    pinned_manifest.architecture.uses_explicit_state_scratchpad
+                ),
+                external_capabilities=pinned_manifest.architecture.external_capabilities,
             )
             pinned_arch_g1_digest = pinned_manifest.architecture.arch_g1_digest()
         except (ModelArtifactManifestError, PretrainingArchContractError) as exc:
@@ -2130,6 +2119,10 @@ class PretrainingModelRegistry:
                 expressivity_class=effective_promotion_bundle.expressivity_class,
                 uses_external_tools=effective_promotion_bundle.uses_external_tools,
                 uses_external_memory=effective_promotion_bundle.uses_external_memory,
+                uses_explicit_state_scratchpad=(
+                    effective_promotion_bundle.uses_explicit_state_scratchpad
+                ),
+                external_capabilities=effective_promotion_bundle.external_capabilities,
             )
         except PretrainingArchContractError as exc:
             raise ModelRegistryLifecycleError(
@@ -2179,7 +2172,6 @@ class PretrainingModelRegistry:
             self._validate_gpai_data_provenance_for_promotion(
                 promotion_bundle=effective_promotion_bundle,
                 f1_manifest=effective_f1_manifest,
-                require_bundle_digests=isinstance(promotion_bundle, PretrainingPromotionBundle),
             )
         )
 
@@ -2733,7 +2725,6 @@ class PretrainingModelRegistry:
             self._validate_gpai_data_provenance_for_promotion(
                 promotion_bundle=promotion_bundle,
                 f1_manifest=f1_finetune_dataset_manifest,
-                require_bundle_digests=True,
             )
         )
 
