@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::retrieval::{
@@ -171,22 +171,17 @@ fn score_pairs_with_session(
         return Ok(Vec::new());
     }
     let batch = documents.len();
-    let mut session = session
-        .lock()
-        .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
 
-    let raw_scores: Vec<f32> = match input_mode {
+    let inputs = match input_mode {
         OnnxInputMode::FeatureVector { input_name } => {
+            let prepared = PreparedQuery::new(query);
             let mut flat = Vec::with_capacity(batch * CROSS_ENCODER_FEATURE_DIM);
             for doc in documents {
-                flat.extend_from_slice(&extract_pair_features(query, doc));
+                flat.extend_from_slice(&extract_pair_features_prepared(&prepared, doc));
             }
             let tensor = Tensor::from_array(([batch, CROSS_ENCODER_FEATURE_DIM], flat))
                 .map_err(|err| RerankerError::Inference(err.to_string()))?;
-            let outputs = session
-                .run(vec![(input_name.as_str(), tensor.into_dyn())])
-                .map_err(|err| RerankerError::Inference(err.to_string()))?;
-            extract_batch_scores(&outputs, batch)?
+            vec![(input_name.as_str(), tensor.into_dyn())]
         }
         OnnxInputMode::TokenIds { has_token_type_ids } => {
             let encoded = encode_token_pairs(query, documents, max_seq_len);
@@ -204,11 +199,18 @@ fn score_pairs_with_session(
                     .map_err(|err| RerankerError::Inference(err.to_string()))?;
                 inputs.push(("token_type_ids", types_tensor.into_dyn()));
             }
-            let outputs = session
-                .run(inputs)
-                .map_err(|err| RerankerError::Inference(err.to_string()))?;
-            extract_batch_scores(&outputs, batch)?
+            inputs
         }
+    };
+
+    let raw_scores: Vec<f32> = {
+        let mut session = session
+            .lock()
+            .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
+        let outputs = session
+            .run(inputs)
+            .map_err(|err| RerankerError::Inference(err.to_string()))?;
+        extract_batch_scores(&outputs, batch)?
     };
 
     let mut scores = Vec::with_capacity(batch);
@@ -348,89 +350,159 @@ fn extract_batch_scores(
     Ok(scores)
 }
 
-/// Representação pré-computada de uma `query` para reutilização em todo o lote de documentos.
-#[allow(dead_code)]
-pub(crate) struct PreparedQuery {
-    raw_query: String,
+/// Trigramas de caracteres pré-computados sem alocações de `String` no heap.
+enum CharTrigrams {
+    Empty,
+    Short1(char),
+    Short2([char; 2]),
+    Grams(HashSet<[char; 3]>),
 }
 
-#[allow(dead_code)]
+impl CharTrigrams {
+    fn from_normalized(s: &str) -> Self {
+        let mut chars = s.chars();
+        let Some(c0) = chars.next() else {
+            return Self::Empty;
+        };
+        let Some(c1) = chars.next() else {
+            return Self::Short1(c0);
+        };
+        let Some(c2) = chars.next() else {
+            return Self::Short2([c0, c1]);
+        };
+        let mut grams = HashSet::with_capacity(s.len().saturating_sub(2));
+        let mut window = [c0, c1, c2];
+        grams.insert(window);
+        for ch in chars {
+            window = [window[1], window[2], ch];
+            grams.insert(window);
+        }
+        Self::Grams(grams)
+    }
+}
+
+/// Representação pré-computada de uma `query` para reutilização em todo o lote de documentos.
+pub(crate) struct PreparedQuery {
+    token_count: usize,
+    unique_tokens: Vec<String>,
+    bigrams: HashSet<(String, String)>,
+    norm_query: String,
+    trigrams: CharTrigrams,
+}
+
 impl PreparedQuery {
-    /// Pré-computa a estrutura interna de uma `query` para extração de features em lote.
+    /// Pré-computa tokens, conjuntos, bigramas e trigramas de uma `query` uma única vez por lote.
     pub(crate) fn new(query: &str) -> Self {
+        let q_tokens = tokenize(query);
+        let token_count = q_tokens.len();
+        if token_count == 0 {
+            return Self {
+                token_count: 0,
+                unique_tokens: Vec::new(),
+                bigrams: HashSet::new(),
+                norm_query: String::new(),
+                trigrams: CharTrigrams::Empty,
+            };
+        }
+
+        let norm_query = q_tokens.join(" ");
+        let trigrams = CharTrigrams::from_normalized(&norm_query);
+
+        let mut bigrams = if token_count >= 2 {
+            HashSet::with_capacity(token_count - 1)
+        } else {
+            HashSet::new()
+        };
+        for w in q_tokens.windows(2) {
+            bigrams.insert((w[0].clone(), w[1].clone()));
+        }
+
+        let mut unique_tokens = q_tokens;
+        unique_tokens.sort_unstable();
+        unique_tokens.dedup();
+
         Self {
-            raw_query: query.to_owned(),
+            token_count,
+            unique_tokens,
+            bigrams,
+            norm_query,
+            trigrams,
         }
     }
 }
 
 /// Extrai 8 features determinísticas para um par `(PreparedQuery, documento)` destinadas ao cross-encoder ONNX.
-#[allow(dead_code)]
 pub(crate) fn extract_pair_features_prepared(
     prepared: &PreparedQuery,
     document: &str,
 ) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
-    extract_pair_features(&prepared.raw_query, document)
-}
-
-/// Extrai 8 features determinísticas para um par `(query, documento)` destinadas ao cross-encoder ONNX.
-pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
-    let q_tokens = tokenize(query);
+    if prepared.token_count == 0 {
+        return [0.0; CROSS_ENCODER_FEATURE_DIM];
+    }
     let d_tokens = tokenize(document);
-    if q_tokens.is_empty() || d_tokens.is_empty() {
+    if d_tokens.is_empty() {
         return [0.0; CROSS_ENCODER_FEATURE_DIM];
     }
 
-    let q_set: BTreeSet<&str> = q_tokens.iter().map(String::as_str).collect();
-    let d_set: BTreeSet<&str> = d_tokens.iter().map(String::as_str).collect();
-    let intersection = q_set.intersection(&d_set).count();
-
-    let query_coverage = intersection as f32 / q_set.len() as f32;
-    let doc_precision = intersection as f32 / d_set.len() as f32;
-
-    let mut doc_tf: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut doc_tf: HashMap<&str, usize> = HashMap::with_capacity(d_tokens.len());
     for tok in &d_tokens {
         *doc_tf.entry(tok.as_str()).or_insert(0) += 1;
     }
-    let tf_saturation = q_set
-        .iter()
-        .map(|term| {
-            let tf = *doc_tf.get(term).unwrap_or(&0) as f32;
-            tf / (tf + 1.0)
-        })
-        .sum::<f32>()
-        / q_set.len() as f32;
 
-    let bigram_overlap = if q_tokens.len() >= 2 && d_tokens.len() >= 2 {
-        let q_bigrams: BTreeSet<(&str, &str)> = q_tokens
-            .windows(2)
-            .map(|w| (w[0].as_str(), w[1].as_str()))
-            .collect();
-        let d_bigrams: BTreeSet<(&str, &str)> = d_tokens
-            .windows(2)
-            .map(|w| (w[0].as_str(), w[1].as_str()))
-            .collect();
-        q_bigrams.intersection(&d_bigrams).count() as f32 / q_bigrams.len() as f32
+    let q_unique_len = prepared.unique_tokens.len() as f32;
+    let mut intersection = 0usize;
+    let mut tf_sat_sum = 0.0f32;
+    for term in &prepared.unique_tokens {
+        if let Some(&count) = doc_tf.get(term.as_str()) {
+            intersection += 1;
+            let tf = count as f32;
+            tf_sat_sum += tf / (tf + 1.0);
+        }
+    }
+
+    let query_coverage = intersection as f32 / q_unique_len;
+    let doc_precision = intersection as f32 / doc_tf.len() as f32;
+    let tf_saturation = tf_sat_sum / q_unique_len;
+
+    let bigram_overlap = if !prepared.bigrams.is_empty() && d_tokens.len() >= 2 {
+        let mut d_bigrams: HashSet<(&str, &str)> = HashSet::with_capacity(d_tokens.len() - 1);
+        for w in d_tokens.windows(2) {
+            d_bigrams.insert((w[0].as_str(), w[1].as_str()));
+        }
+        let shared = prepared
+            .bigrams
+            .iter()
+            .filter(|(a, b)| d_bigrams.contains(&(a.as_str(), b.as_str())))
+            .count();
+        shared as f32 / prepared.bigrams.len() as f32
     } else {
         0.0
     };
 
-    let norm_q = q_tokens.join(" ");
     let norm_d = d_tokens.join(" ");
-    let exact_substring = if !norm_q.is_empty() && norm_d.contains(&norm_q) {
-        1.0
-    } else {
-        0.0
-    };
+    let exact_substring =
+        if !prepared.norm_query.is_empty() && norm_d.contains(&prepared.norm_query) {
+            1.0
+        } else {
+            0.0
+        };
 
-    let prefix_set: BTreeSet<&str> = d_tokens.iter().take(16).map(String::as_str).collect();
-    let prefix_hit = q_set.intersection(&prefix_set).count() as f32 / q_set.len() as f32;
+    let mut prefix_set: HashSet<&str> = HashSet::with_capacity(d_tokens.len().min(16));
+    for tok in d_tokens.iter().take(16) {
+        prefix_set.insert(tok.as_str());
+    }
+    let prefix_hits = prepared
+        .unique_tokens
+        .iter()
+        .filter(|term| prefix_set.contains(term.as_str()))
+        .count();
+    let prefix_hit = prefix_hits as f32 / q_unique_len;
 
-    let min_len = q_tokens.len().min(d_tokens.len()) as f32;
-    let max_len = q_tokens.len().max(d_tokens.len()) as f32;
+    let min_len = prepared.token_count.min(d_tokens.len()) as f32;
+    let max_len = prepared.token_count.max(d_tokens.len()) as f32;
     let length_balance = min_len / max_len;
 
-    let char_trigram_jaccard = char_trigram_similarity(&norm_q, &norm_d);
+    let char_trigram_jaccard = char_trigram_jaccard_prepared(&prepared.trigrams, &norm_d);
 
     [
         query_coverage,
@@ -444,29 +516,48 @@ pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER
     ]
 }
 
-fn char_trigram_similarity(a: &str, b: &str) -> f32 {
-    let grams = |s: &str| -> BTreeSet<String> {
-        let chars: Vec<char> = s.chars().collect();
-        if chars.len() < 3 {
-            let mut single = BTreeSet::new();
-            if !s.is_empty() {
-                single.insert(s.to_string());
-            }
-            return single;
-        }
-        chars
-            .windows(3)
-            .map(|w| w.iter().collect::<String>())
-            .collect()
-    };
-    let ga = grams(a);
-    let gb = grams(b);
-    if ga.is_empty() || gb.is_empty() {
+/// Extrai 8 features determinísticas para um par `(query, documento)` destinadas ao cross-encoder ONNX.
+pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
+    let prepared = PreparedQuery::new(query);
+    extract_pair_features_prepared(&prepared, document)
+}
+
+fn char_trigram_jaccard_prepared(q_trigrams: &CharTrigrams, doc_norm: &str) -> f32 {
+    let mut chars = doc_norm.chars();
+    let Some(c0) = chars.next() else {
         return 0.0;
+    };
+    let Some(c1) = chars.next() else {
+        return match q_trigrams {
+            CharTrigrams::Short1(q0) if *q0 == c0 => 1.0,
+            _ => 0.0,
+        };
+    };
+    let Some(c2) = chars.next() else {
+        return match q_trigrams {
+            CharTrigrams::Short2([q0, q1]) if *q0 == c0 && *q1 == c1 => 1.0,
+            _ => 0.0,
+        };
+    };
+
+    let CharTrigrams::Grams(q_grams) = q_trigrams else {
+        return 0.0;
+    };
+
+    let mut d_grams: HashSet<[char; 3]> = HashSet::with_capacity(doc_norm.len().saturating_sub(2));
+    let mut inter = 0usize;
+    let mut window = [c0, c1, c2];
+    if d_grams.insert(window) && q_grams.contains(&window) {
+        inter += 1;
     }
-    let inter = ga.intersection(&gb).count() as f32;
-    let union = ga.union(&gb).count() as f32;
-    inter / union
+    for ch in chars {
+        window = [window[1], window[2], ch];
+        if d_grams.insert(window) && q_grams.contains(&window) {
+            inter += 1;
+        }
+    }
+    let union = q_grams.len() + d_grams.len() - inter;
+    inter as f32 / union as f32
 }
 
 struct EncodedTokenBatch {
