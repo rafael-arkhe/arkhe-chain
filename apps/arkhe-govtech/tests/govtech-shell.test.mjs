@@ -1894,3 +1894,91 @@ test('test_govtech_evidence_url_sync_and_verify_state_contract', () => {
     true,
   );
 });
+
+test('test_govtech_app_consumer_evidence_url_sync_and_verify_actions', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  // 1. Aba evidence: sem useState local para evidenceQuery/evidenceAction; sincronizada via queryState + updateQuery(..., 'replace')
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*evidenceQuery\s*,\s*setEvidenceQuery\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter useState local para evidenceQuery',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*evidenceAction\s*,\s*setEvidenceAction\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter useState local para evidenceAction',
+  );
+  assert.match(appSrc, /evidenceQuery\s*=\s*queryState\.evQ/, 'govtech-app.tsx deve derivar evidenceQuery de queryState.evQ');
+  assert.match(appSrc, /evidenceAction\s*=\s*queryState\.evAction/, 'govtech-app.tsx deve derivar evidenceAction de queryState.evAction');
+
+  const evidenceStart = appSrc.indexOf("tab === 'evidence'");
+  const connectorsStart = appSrc.indexOf("tab === 'connectors'");
+  assert.ok(evidenceStart !== -1 && connectorsStart > evidenceStart);
+  const evidenceTabSrc = appSrc.slice(evidenceStart, connectorsStart);
+
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*e\.target\.value\s*\},\s*'replace'\)/,
+    'Input de busca na aba evidence deve atualizar evQ na URL com replace',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evAction:\s*e\.target\.value\s*\},\s*'replace'\)/,
+    'Select de ação na aba evidence deve atualizar evAction na URL com replace',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*'',\s*evAction:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\)/,
+    'Botão Limpar na aba evidence deve resetar evQ e evAction na URL com replace',
+  );
+
+  // 2. Aba verify: botão Limpar travado por busy || !hasVerifyState e botão Copiar resumo conectado a useClipboardCopy
+  assert.match(
+    appSrc,
+    /hasVerifyState\s*=\s*hasGovVerifyState\(\{\s*bundle,\s*checkpoint,\s*verification,\s*error,\s*success\s*\}\)/,
+    'govtech-app.tsx deve calcular hasVerifyState via hasGovVerifyState',
+  );
+  assert.match(
+    appSrc,
+    /copiedAnnouncement:\s*'Resumo da verificação copiado\.'/,
+    'govtech-app.tsx deve configurar useClipboardCopy dedicado para resumo da verificação',
+  );
+  assert.match(
+    appSrc,
+    /errorAnnouncement:\s*'Não foi possível copiar o resumo da verificação\.'/,
+    'govtech-app.tsx deve configurar anúncio de erro para cópia do resumo da verificação',
+  );
+
+  const clearMatch = appSrc.match(/const clearVerifyState = \(\) => \{[\s\S]*?\n  \};/);
+  assert.ok(clearMatch, 'clearVerifyState deve existir em components/govtech-app.tsx');
+  const clearSrc = clearMatch[0];
+  assert.match(clearSrc, /if\s*\(\s*busy\s*\)\s*return;/, 'clearVerifyState deve respeitar busy');
+  assert.match(clearSrc, /setBundle\(null\)/, 'clearVerifyState deve limpar bundle');
+  assert.match(clearSrc, /setCheckpoint\(''\)/, 'clearVerifyState deve limpar checkpoint');
+  assert.match(clearSrc, /setVerification\(''\)/, 'clearVerifyState deve limpar verification');
+  assert.match(clearSrc, /setError\(''\)/, 'clearVerifyState deve limpar error');
+  assert.match(clearSrc, /setSuccess\(''\)/, 'clearVerifyState deve limpar success');
+  assert.match(clearSrc, /resetVerifyCopy\(\{\s*clearAnnouncement:\s*true\s*\}\)/, 'clearVerifyState deve limpar estado de cópia');
+
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(verifyStart !== -1 && queueStart > verifyStart);
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  assert.match(
+    verifyTabSrc,
+    /<button type="button" className="gov-secondary" disabled=\{busy \|\| !hasVerifyState\} onClick=\{clearVerifyState\}>Limpar<\/button>/,
+    'Aba verify deve renderizar botão Limpar travado por busy || !hasVerifyState',
+  );
+  assert.match(
+    verifyTabSrc,
+    /<button type="button" className="gov-secondary" onClick=\{\(\) => void copyVerifySummary\(verification\)\}>[\s\S]*Copiar resumo[\s\S]*<\/button>/,
+    'Aba verify deve renderizar botão Copiar resumo conectado a copyVerifySummary(verification)',
+  );
+  assert.match(
+    verifyTabSrc,
+    /\{\.\.\.verifyCopyLiveRegionProps\}>\{verifyCopyStatusText\}/,
+    'Aba verify deve expor live region aria-live="polite" via verifyCopyLiveRegionProps',
+  );
+});
