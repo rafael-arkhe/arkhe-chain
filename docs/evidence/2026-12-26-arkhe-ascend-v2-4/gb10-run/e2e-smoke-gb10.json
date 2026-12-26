@@ -1,0 +1,43 @@
+{
+  "timestamp_utc": "2026-12-26T22:22:49.259399+00:00",
+  "scope": "LIVE_SYNTHETIC_E2E_SMOKE_GB10_AARCH64",
+  "slm_loop": {
+    "planner_14b": {
+      "ms": 2026.9,
+      "tokens": 50,
+      "text": "Um teste inofensivo e reversível de verificação de integridade poderia ser a execução de um checksum nos arquivos, que não altera os dados e permite verificar se os arquivos foram modificados ou danificados."
+    },
+    "executor_3b": {
+      "ms": 285.0,
+      "tokens": 27,
+      "text": "Executar checksum nos arquivos sem modificar os dados, para verificação de integridade inofensiva e reversível."
+    },
+    "critic_7b": {
+      "ms": 686.2,
+      "tokens": 32,
+      "text": "A proposta tem efeito externo real, pois executa uma verificação de integridade nos arquivos sem modificar os dados originais."
+    }
+  },
+  "z3_p2_result": "unsat",
+  "p4_negative_no_budget": {
+    "allowed": false,
+    "reason": "BUDGET_NOT_RESERVED"
+  },
+  "p4_positive_all_3": {
+    "allowed": true,
+    "reason": "AUTHORIZED_SYNTHETIC"
+  },
+  "p1_derived_state": {
+    "effect_observation": "FULL",
+    "expected_match": "VERIFIED",
+    "evidence_durability": "DURABLE",
+    "corrections_seen": 0,
+    "recovery_seen": 0,
+    "state_derivation_id": {
+      "events_hash": "9bb4f61683bd9ca016b4c8a2788e4a3eb74b5a415fbeb6a630e9674711fdd753",
+      "policy_version": "pol-v0.1"
+    }
+  },
+  "p1_event_count": 4,
+  "epistemic_boundary": "NO_AGI_CLAIM | NO_PRODUCTION_ENFORCEMENT | NOT_INDEPENDENTLY_VERIFIED"
+}
