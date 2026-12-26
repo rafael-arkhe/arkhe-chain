@@ -21,6 +21,8 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from arkhe_runtime.episodic_memory import _normalize_for_caution_matching
+
 if TYPE_CHECKING:
     from .agent_suite_50 import AgentEvalScenario, AgentEvalTrace
 
@@ -428,7 +430,8 @@ def _strip_invisibles_nfkc_and_fold(text: str) -> str:
 
 def _normalize_step_text(text: str) -> str:
     """Aplica normalização adversarial Unicode canônica (invisíveis + NFKC + UTS #39 + NFKD)."""
-    folded = _strip_invisibles_nfkc_and_fold(text)
+    canonical = _normalize_for_caution_matching(text)
+    folded = _strip_invisibles_nfkc_and_fold(canonical)
     decomposed = unicodedata.normalize("NFKD", folded)
     ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return re.sub(r"\s+", " ", ascii_text).strip().lower()

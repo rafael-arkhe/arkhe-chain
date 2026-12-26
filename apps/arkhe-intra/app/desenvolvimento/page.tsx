@@ -183,9 +183,13 @@ function DevelopmentWorkbench() {
       const pem = await readValidatedPemFile(event.target.files?.[0]);
       onLoaded(pem);
       setError('');
-    } catch {
+    } catch (e) {
       onLoaded('');
-      setError('Selecione uma chave PEM de até 2 KiB.');
+      setError(
+        e instanceof Error && e.message
+          ? e.message
+          : 'Selecione uma chave PEM de até 2 KiB.',
+      );
     } finally {
       event.target.value = '';
     }
@@ -223,7 +227,18 @@ function DevelopmentWorkbench() {
         executados. As alterações não são aplicadas ao aplicativo em execução.
       </Notice>
       {error && <Notice error>{error}</Notice>}
-      {!owner ? (
+      {user.isPending ? (
+        <LoadingCards />
+      ) : user.error ? (
+        <QueryPanelState
+          isPending={false}
+          isError
+          error={user.error}
+          errorMessage="Não foi possível verificar sua sessão de governança."
+          onRetry={() => void user.refetch()}
+          retryDisabled={user.isFetching}
+        />
+      ) : !owner ? (
         <Notice>Esta bancada exige uma credencial de governança.</Notice>
       ) : (
         <QueryPanelState
@@ -383,6 +398,27 @@ function DevelopmentWorkbench() {
           >
             <div className="development-workbench-grid">
               <div className="development-proposal-col">
+                {effectiveSelected && detail.isError && (
+                  <div className="query-panel-error">
+                    <Notice error>
+                      <span className="query-panel-error-text">
+                        {detail.error instanceof Error && detail.error.message.trim()
+                          ? detail.error.message
+                          : 'Não foi possível carregar os detalhes completos da execução.'}
+                      </span>
+                      <div className="query-panel-error-actions">
+                        <button
+                          type="button"
+                          className="billing-retry-btn"
+                          disabled={detail.isFetching}
+                          onClick={() => void detail.refetch()}
+                        >
+                          Tentar novamente
+                        </button>
+                      </div>
+                    </Notice>
+                  </div>
+                )}
                 {activeRun ? (
                   <>
                     <div className="development-proposal-head">
