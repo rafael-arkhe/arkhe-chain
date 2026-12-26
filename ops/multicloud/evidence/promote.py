@@ -8,14 +8,20 @@ Contrato de entrada JSON estrita (AACA/F0.1):
 """
 
 import argparse
-import json
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-from replicate import MAX_MANIFEST, MAX_OBJECT, sha, unique_object
+from replicate import MAX_MANIFEST, MAX_OBJECT, sha
 from verify import verify
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_load_object  # noqa: E402
 
 
 def freeze(source, destination):
@@ -24,7 +30,7 @@ def freeze(source, destination):
         raw = stream.read(MAX_MANIFEST + 1)
     if len(raw) > MAX_MANIFEST:
         raise ValueError("manifest too large")
-    manifest = json.loads(raw, object_pairs_hook=unique_object)["manifest"]
+    manifest = strict_json_load_object(raw, source=str(source / "manifest.json"))["manifest"]
     for obj in manifest["objects"]:
         key = obj["key"]
         if not re.fullmatch(r"objects/[a-f0-9]{64}", key) or not 0 < obj["size"] <= MAX_OBJECT:

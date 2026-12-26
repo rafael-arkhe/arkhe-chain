@@ -10,18 +10,24 @@ Contrato de entrada JSON estrita (AACA/F0.1):
 """
 
 import argparse
-import json
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_load_object  # noqa: E402
 
 
 def verify(root, native_binary, checkpoint_trust, cosign, signer_key, trusted_root):
     root = Path(root)
-    envelope = json.loads((root / "manifest.json").read_bytes())
+    envelope = strict_json_load_object(root / "manifest.json")
     objects = envelope["manifest"]["objects"]
     checkpoint = root / objects[0]["key"]
-    snapshot = json.loads(checkpoint.read_bytes())
+    snapshot = strict_json_load_object(checkpoint)
     if (
         envelope["manifest"].get("schema") != "arkhe-replica-v2"
         or snapshot.get("schema") != "arkhe-replica-bundle-v1"
@@ -31,7 +37,7 @@ def verify(root, native_binary, checkpoint_trust, cosign, signer_key, trusted_ro
         raise ValueError("manifest/snapshot epoch mismatch")
     bundle = root / objects[1]["key"]
     # Require an inclusion proof with signed log checkpoint, never only a SET.
-    data = json.loads(bundle.read_bytes())
+    data = strict_json_load_object(bundle)
     entries = data.get("verificationMaterial", {}).get("tlogEntries", [])
     if not entries or any(
         not e.get("inclusionProof", {}).get("checkpoint", {}).get("envelope") for e in entries

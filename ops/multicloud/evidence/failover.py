@@ -15,9 +15,16 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_load_object  # noqa: E402
 
 STEPS = (
     "assert_primary",
@@ -94,7 +101,7 @@ def load_failover_config(path: Path) -> dict[str, Any]:
             duplicadas (literais ou NFC), constantes não finitas
             (``NaN``/``Infinity``/``-Infinity``) ou raiz não-objeto.
     """
-    return json.loads(path.read_text())
+    return strict_json_load_object(path)
 
 
 if __name__ == "__main__":

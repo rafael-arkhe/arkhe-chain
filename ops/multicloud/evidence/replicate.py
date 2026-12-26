@@ -16,10 +16,17 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_load_object, strict_json_loads  # noqa: E402
 
 DOMAIN = b"ARKHE:REPLICA:MANIFEST:v1\0"
 MAX_MANIFEST = 4 * 1024 * 1024
@@ -34,19 +41,10 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
-def unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
 def load_manifest(raw, public_key, tenant, stream):
     if len(raw) > MAX_MANIFEST:
         raise ValueError("manifest too large")
-    envelope = json.loads(raw, object_pairs_hook=unique_object)
+    envelope = strict_json_load_object(raw, source="manifest")
     if set(envelope) != {"manifest", "signature"}:
         raise ValueError("invalid envelope")
     m = envelope["manifest"]
@@ -216,7 +214,7 @@ def replicate(
         previous = target.get(previous_key, MAX_MANIFEST)
         if previous is None:
             raise ValueError("previous receipt missing")
-        receipt = json.loads(previous, object_pairs_hook=unique_object)
+        receipt = strict_json_load_object(previous, source=previous_key)
         if receipt["manifest_sha256"] != m["previous"]:
             raise ValueError("checkpoint fork")
         # Previous signed manifest must be present and bind every prefix object.
@@ -283,7 +281,7 @@ def main():
         help="Trusted local JSON argv; directory appended as last argument",
     )
     args = parser.parse_args()
-    command = json.loads(args.verifier_config.read_text())
+    command = strict_json_loads(args.verifier_config.read_bytes(), source=str(args.verifier_config))
     if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
         raise ValueError("verifier configuration must be an argv array")
 
