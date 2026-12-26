@@ -73,6 +73,7 @@ contract InferenceAttestation {
     error InvalidProof();
     error AttestationNotFound();
     error AttestationAlreadyRevoked();
+    error AttestationAlreadyRecorded();
 
     event RouteVKeyRotated(
         ProvenanceRoute indexed route, uint256 indexed version, bytes32 previousVKey, bytes32 newVKey
@@ -205,6 +206,35 @@ contract InferenceAttestation {
         );
 
         return attestationId;
+    }
+
+    /**
+     * @notice Computes the deterministic claim-bound attestation identifier without sequence nonce.
+     * @dev Maps `(chainId, verifyingContract, inferenceRoot, modelWeightsCidHash, provenanceRoute,
+     *      proofDigest, measurementDigest, proverPubkeyHash)` 1:1 to a unique `attestationId`.
+     */
+    function computeAttestationId(
+        uint256 chainId,
+        address verifyingContract,
+        bytes32 inferenceRoot,
+        bytes32 modelWeightsCidHash,
+        ProvenanceRoute provenanceRoute,
+        bytes32 proofDigest,
+        bytes32 measurementDigest,
+        bytes32 proverPubkeyHash
+    ) public pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                chainId,
+                verifyingContract,
+                inferenceRoot,
+                modelWeightsCidHash,
+                uint8(provenanceRoute),
+                proofDigest,
+                measurementDigest,
+                proverPubkeyHash
+            )
+        );
     }
 
     /**
