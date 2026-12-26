@@ -1679,7 +1679,10 @@ impl FederationCoordinator {
         let sink = NdjsonCorrelatedAuditSink::open(audit_path)
             .map_err(FederationError::AuditSinkFailed)?;
         let (last_clock, last_hash) = sink
-            .resume_chain_state(&config.instance_id)
+            .resume_chain_state(
+                &config.instance_id,
+                &config.runtime_signing_key.verifying_key(),
+            )
             .map_err(FederationError::AuditSinkFailed)?;
         let aggregator: Arc<dyn EmergentEffectAggregator> =
             shared_aggregator.unwrap_or_else(|| {
