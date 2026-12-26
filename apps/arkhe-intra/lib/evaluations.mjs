@@ -11,7 +11,19 @@ import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveR
 import { evaluateWorker } from './evaluation-worker.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
 const boot=randomUUID(),now=()=>new Date().toISOString(),secret=()=>randomBytes(32).toString('hex');
-const evaluator=()=>hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()});
+/**
+ * Registro congelado por processo da identidade composta do avaliador
+ * (`core` + `worker`), preservando o digest SHA-256 canônico em `evaluator()`.
+ */
+export function evaluatorRecord() {
+  const core=evaluatorIdentity();
+  return Object.freeze({
+    digest:hash({core,worker:evaluateWorker.toString()}),
+    core,
+    scope:'process-singleton',
+  });
+}
+const evaluator=()=>evaluatorRecord().digest;
 const legacyHash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const owner=user=>demand(user.role==='owner',403,'A avaliação exige credencial de governança.');
 function localizeFailure(failure,state) {

@@ -1778,3 +1778,103 @@ test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
     },
   }),/variação de harness detectada entre splits \(held_out\)/);
 });
+
+test('contrato de imutabilidade por processo: evaluatorIdentity() congela registro e calcula apenas uma vez',async()=>{
+  const freshCore=await import(`../lib/evaluation-core.mjs?cold=${randomUUID()}`);
+  assert.equal(Object.isFrozen(freshCore.evaluatorIdentityContract),true);
+  assert.equal(freshCore.evaluatorIdentityContract.scope,'process-singleton');
+  assert.equal(freshCore.evaluatorIdentityContract.memoization,'lazy-frozen');
+  assert.equal(freshCore.evaluatorIdentityContract.immutable,true);
+  assert.equal(freshCore.evaluatorIdentityContract.deterministic,true);
+  assert.equal(freshCore.evaluatorIdentityContract.hashAlgorithm,'sha256');
+
+  const originalToString=Function.prototype.toString;
+  let toStringCalls=0;
+  let firstRecord;
+  let secondRecord;
+  let callsAfterWarmup=0;
+  let firstDigest;
+  const repeatedDigests=[];
+  Function.prototype.toString=function spiedToString(...args){
+    toStringCalls++;
+    return originalToString.apply(this,args);
+  };
+  try{
+    firstRecord=freshCore.evaluatorIdentityRecord();
+    firstDigest=freshCore.evaluatorIdentity();
+    const afterFirst=toStringCalls;
+    secondRecord=freshCore.evaluatorIdentityRecord();
+    for(let i=0;i<10;i++) repeatedDigests.push(freshCore.evaluatorIdentity());
+    callsAfterWarmup=toStringCalls-afterFirst;
+  }finally{
+    Function.prototype.toString=originalToString;
+  }
+
+  assert.equal(Object.isFrozen(firstRecord),true);
+  assert.strictEqual(firstRecord,secondRecord,'evaluatorIdentityRecord() deve retornar a mesma referência congelada por processo');
+  assert.throws(()=>{firstRecord.digest='0'.repeat(64);},TypeError);
+  assert.match(firstDigest,/^[0-9a-f]{64}$/);
+  assert.equal(firstRecord.digest,firstDigest);
+  assert.equal(toStringCalls,12,'evaluatorIdentity() deve serializar as 12 funções canônicas exatamente uma única vez por processo');
+  assert.equal(callsAfterWarmup,0,'chamadas subsequentes a evaluatorIdentity() não devem recomputar Function.prototype.toString()');
+  for(const digest of repeatedDigests) assert.equal(digest,firstDigest);
+});
+
+test('consumidor evaluationOverview() reutiliza objeto congelado de evaluator() sem recomputar N vezes em 30 estudos',async()=>{
+  const {evaluationOverview,evaluatorRecord}=await import('../lib/evaluations.mjs');
+  const {evaluatorIdentity}=await import('../lib/evaluation-core.mjs');
+  const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
+  evaluationTables();
+
+  const warmedRecord=evaluatorRecord();
+  assert.equal(Object.isFrozen(warmedRecord),true);
+  assert.throws(()=>{warmedRecord.digest='0'.repeat(64);},TypeError);
+  const expectedDigest=hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()});
+  assert.equal(warmedRecord.digest,expectedDigest);
+
+  // Semeia 30 estudos (metade compatível com o avaliador atual, metade com avaliador obsoleto)
+  const seededCompatibleIds=new Set();
+  const seededIncompatibleIds=new Set();
+  for(let i=0;i<30;i++){
+    const id=randomUUID();
+    const isCompatible=i%2===0;
+    if(isCompatible) seededCompatibleIds.add(id);
+    else seededIncompatibleIds.add(id);
+    const study={
+      id,
+      name:`Estudo polling ${i+1}`,
+      state:'ready',
+      baseline:'a'.repeat(64),
+      head:'a'.repeat(64),
+      revision:0,
+      evaluator:isCompatible?expectedDigest:'f'.repeat(64),
+    };
+    db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
+  }
+
+  const originalToString=Function.prototype.toString;
+  let toStringCalls=0;
+  let recordDuringPolling;
+  const overviews=[];
+  Function.prototype.toString=function spiedToString(...args){
+    toStringCalls++;
+    return originalToString.apply(this,args);
+  };
+  try{
+    for(let run=0;run<5;run++){
+      overviews.push(evaluationOverview({role:'owner'}));
+    }
+    recordDuringPolling=evaluatorRecord();
+  }finally{
+    Function.prototype.toString=originalToString;
+  }
+
+  assert.strictEqual(recordDuringPolling,warmedRecord,'evaluatorRecord() deve preservar identidade referencial congelada');
+  assert.equal(toStringCalls,0,'evaluationOverview() não deve recomputar Function.prototype.toString() após memoização');
+  const latestOverview=overviews.at(-1);
+  assert.equal(latestOverview.studies.length,30);
+  for(const study of latestOverview.studies){
+    if(seededCompatibleIds.has(study.id)) assert.equal(study.compatible,true);
+    if(seededIncompatibleIds.has(study.id)) assert.equal(study.compatible,false);
+  }
+});
