@@ -1171,6 +1171,71 @@ test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem
   );
 });
 
+test('test_registration_page_uses_password_field_for_invite_and_fail_closed_change_invite', () => {
+  const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+
+  assert.equal(
+    /<input\b[^>]*id=["']invitation-token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*id=["']invitation-token["']/.test(
+      registrationSrc,
+    ),
+    false,
+    '/registro não deve renderizar <input id="invitation-token" type="password"> cru na Etapa 01',
+  );
+  assert.ok(
+    (registrationSrc.match(/<PasswordField\b/g) || []).length >= 3,
+    '/registro deve renderizar PasswordField para código do convite, senha e confirmação de senha',
+  );
+  assert.match(
+    registrationSrc,
+    /<PasswordField\b[^>]*id=["']invitation-token["'][^>]*label=["']Código do convite["'][^>]*inputProps=\{\{[\s\S]*?autoComplete:\s*['"]off['"][\s\S]*?maxLength:\s*128[\s\S]*?disabled:\s*busy[\s\S]*?['"]aria-describedby['"]:\s*['"]invitation-help['"][\s\S]*?\}\}/,
+    '/registro deve usar PasswordField com id="invitation-token", label="Código do convite" preservando autoComplete="off", maxLength={128}, disabled={busy} e aria-describedby="invitation-help"',
+  );
+
+  const handlerMatch = registrationSrc.match(
+    /function\s+handleChangeInvite\s*\(\s*\)\s*\{([\s\S]*?)\}/,
+  );
+  assert.ok(
+    handlerMatch,
+    '/registro deve definir o handler handleChangeInvite() para reset fail-closed do convite',
+  );
+  const handlerBody = handlerMatch[1];
+  assert.match(
+    handlerBody,
+    /if\s*\(\s*busy\s*\|\|\s*signingKey\.busy\s*\)\s*return\s*;/,
+    'handleChangeInvite deve retornar imediatamente se busy || signingKey.busy (fail-closed)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetInvite\s*\(\s*null\s*\)/,
+    'handleChangeInvite deve limpar o convite com setInvite(null)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsigningKey\.reset\s*\(\s*\)/,
+    'handleChangeInvite deve resetar a chave de assinatura com signingKey.reset()',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetDownloaded\s*\(\s*false\s*\)/,
+    'handleChangeInvite deve resetar downloaded com setDownloaded(false)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetError\s*\(\s*['"]['"]\s*\)/,
+    'handleChangeInvite deve limpar o erro com setError(\'\')',
+  );
+
+  const summaryMatch = registrationSrc.match(
+    /<div\s+className=["']invitation-summary["']>[\s\S]*?<\/div>\s*\n/,
+  );
+  assert.ok(summaryMatch, '/registro deve renderizar div.invitation-summary na Etapa 02');
+  assert.match(
+    summaryMatch[0],
+    /<button\b[^>]*type=["']button["'][^>]*className=["']button secondary["'][^>]*disabled=\{\s*busy\s*\|\|\s*signingKey\.busy\s*\}[^>]*onClick=\{\s*handleChangeInvite\s*\}>Usar outro convite<\/button>/,
+    'div.invitation-summary deve renderizar botão type="button" "Usar outro convite" desabilitado durante busy || signingKey.busy chamando handleChangeInvite',
+  );
+});
+
 test('test_registration_and_recovery_delegate_pem_validation_to_readValidatedPemFile', async () => {
   // 1. Contrato de mensagens de erro PEM e comportamento puro de readValidatedPemFile
   assert.equal(typeof PEM_KEY_EMPTY_ERROR, 'string');
