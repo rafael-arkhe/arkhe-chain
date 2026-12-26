@@ -151,6 +151,7 @@ SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
 SCHEMA_WINDOWS = "arkhe-evidence-windows-release/v1"
 SCHEMA_PODMAN = "arkhe-evidence-podman-containment/v1"
 SCHEMA_ACAL = "arkhe-evidence-acal-epistemic-qualification/v1"
+SCHEMA_POLITICAL_ECONOMY_REGIME = SCHEMA_POL_G2
 
 PINNED_PODMAN_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
 ACAL_BENCH_SCHEMA_VERSION = "acal-bench/v1"

@@ -282,6 +282,10 @@ def test_pol_g2_schema_is_closed_draft_2020_12() -> None:
     assert schema["properties"]["schema"]["const"] == POL_G2_EVIDENCE_SCHEMA
     assert schema["properties"]["artifact_kind"]["const"] == "measurement"
     assert schema["properties"]["counts_as_forecast"]["const"] is False
+    assert "trusted_base_manifest" in schema["required"]
+    assert schema["properties"]["trusted_base_manifest"] == {
+        "$ref": "./trusted-base-manifest.v1.schema.json"
+    }
     assert schema["properties"]["dimensions"]["additionalProperties"] is False
     assert set(schema["properties"]["dimensions"]["required"]) == set(POL_G2_REQUIRED_DIMENSIONS)
     assert "trusted_base_manifest" in schema["required"]
@@ -307,23 +311,25 @@ def test_pol_g2_schema_is_closed_draft_2020_12() -> None:
     assert vo.identify_economic_regime_pol_g2 is identify_economic_regime_pol_g2
 
 
-def _make_valid_trusted_base_manifest() -> dict[str, Any]:
-    return {
+def _make_valid_tcb_manifest(**overrides: Any) -> dict[str, Any]:
+    manifest: dict[str, Any] = {
         "schema": "arkhe-trusted-base-manifest/v1",
         "gate_id": "POL-G2",
-        "source_hash": "1" * 64,
-        "binary_hash": "2" * 64,
-        "proof_hash": "3" * 64,
-        "compiler_version": "rustc 1.100.1",
+        "source_hash": VALID_WORKLOAD_ID,
+        "binary_hash": VALID_TCB_MANIFEST_SHA256,
+        "proof_hash": VALID_WORKLOAD_ID,
+        "compiler_version": "python-3.12.3",
         "trusted_keys": [
             {
-                "key_id": "independent-observatory-key-01",
-                "algorithm": "ed25519",
-                "public_key_sha256": "4" * 64,
+                "key_id": "observatory-cosign-key-01",
+                "algorithm": "cosign-oidc-ecdsa-p256",
+                "public_key_sha256": VALID_WORKLOAD_ID,
             }
         ],
         "tau_classification": "DERIVADO",
     }
+    manifest.update(overrides)
+    return manifest
 
 
 def _build_signed_evidence_bundle(
@@ -358,7 +364,7 @@ def _build_signed_evidence_bundle(
         "executed_at_utc": "2026-12-20T12:05:00Z",
     }
     if include_tcb:
-        payload["trusted_base_manifest"] = _make_valid_trusted_base_manifest()
+        payload["trusted_base_manifest"] = _make_valid_tcb_manifest()
     if overrides:
         payload.update(overrides)
 
@@ -429,6 +435,63 @@ def test_pol_g2_offline_verifier_integration_accepts_valid_and_rejects_tampered(
     assert proc_ok.returncode == 0, report_ok
     assert report_ok["ok"] is True
     assert report_ok["gate"] == "political_economy_regime"
+    assert report_ok["gate_id"] == "POL-G2"
+    assert report_ok["trusted_base_manifest_verified"] is True
+
+    # Ausência de trusted_base_manifest deve falhar fechado no verificador offline.
+    no_tcb_path = _build_signed_evidence_bundle(
+        obs,
+        tmp_path,
+        filename="missing-tcb-pol-g2.json",
+        include_tcb=False,
+    )
+    proc_no_tcb = subprocess.run(
+        [sys.executable, str(VERIFIER_SCRIPT), "--bundle", str(no_tcb_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report_no_tcb = json.loads(proc_no_tcb.stdout)
+    assert proc_no_tcb.returncode == 1
+    assert report_no_tcb["ok"] is False
+    assert "EVIDENCE_TCB_MANIFEST_MISSING" in report_no_tcb["error_codes"]
+
+    # trusted_base_manifest com gate_id divergente deve falhar fechado.
+    bad_tcb_gate_path = _build_signed_evidence_bundle(
+        obs,
+        tmp_path,
+        filename="bad-tcb-gate-pol-g2.json",
+        overrides={"trusted_base_manifest": _make_valid_tcb_manifest(gate_id="POL-G1")},
+    )
+    proc_bad_tcb = subprocess.run(
+        [sys.executable, str(VERIFIER_SCRIPT), "--bundle", str(bad_tcb_gate_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report_bad_tcb = json.loads(proc_bad_tcb.stdout)
+    assert proc_bad_tcb.returncode == 1
+    assert report_bad_tcb["ok"] is False
+    assert "EVIDENCE_TCB_GATE_ID_MISMATCH" in report_bad_tcb["error_codes"]
+
+    # Schema legado do PR #2088 deve ser rejeitado como não suportado.
+    legacy_path = _build_signed_evidence_bundle(
+        obs,
+        tmp_path,
+        filename="legacy-schema-pol-g2.json",
+        overrides={"schema": "arkhe-evidence-political-economy-regime/v1"},
+        include_tcb=False,
+    )
+    proc_legacy = subprocess.run(
+        [sys.executable, str(VERIFIER_SCRIPT), "--bundle", str(legacy_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report_legacy = json.loads(proc_legacy.stdout)
+    assert proc_legacy.returncode == 1
+    assert report_legacy["ok"] is False
+    assert "EVIDENCE_SCHEMA_UNSUPPORTED" in report_legacy["error_codes"]
 
     # Forecast disfarçado deve falhar fechado no verificador offline.
     bad_forecast_path = _build_signed_evidence_bundle(

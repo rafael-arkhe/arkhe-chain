@@ -305,6 +305,7 @@ EVIDENCE_AACA_UNEXPECTED_PROPERTIES = "EVIDENCE_AACA_UNEXPECTED_PROPERTIES"
 EVIDENCE_CANONICAL_PAYLOAD_INVALID = "EVIDENCE_CANONICAL_PAYLOAD_INVALID"
 
 SCHEMA_POL_G2 = "arkhe-evidence-political-economy-regime-observation/v1"
+POL_G2_OBSERVATION_SCHEMA = SCHEMA_POL_G2
 POL_G2_EVIDENCE_SCHEMA_REL = (
     "schemas/release-evidence/political-economy-regime-observation.v1.schema.json"
 )
@@ -646,6 +647,17 @@ def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     data = json.loads(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
+    return data
+
+
+def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    """Carrega `schemas/release-evidence/political-economy-regime-observation.v1.schema.json`."""
+    schema_path = root / POL_G2_EVIDENCE_SCHEMA_REL
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Schema POL-G2 não encontrado: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Schema POL-G2 deve ser objeto JSON: {schema_path}")
     return data
 
 

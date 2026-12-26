@@ -1844,7 +1844,70 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
 
+def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
+    """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""
+    base: dict = {
+        "schema": "arkhe-evidence-political-economy-regime/v1",
+        "authority": False,
+        "gate": rgc.GATE_POL_G2,
+        "policy_gate": rgc.GATE_ID_POL_G2,
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887771",
+        "synthetic": False,
+        "tau_classification": "DERIVADO",
+        "regime_classification": "COMPETITIVE_PLURAL",
+        "measurement_instrument": {
+            "instrument_id": "pol-g2-hhi-panel-v1",
+            "methodology": "Herfindahl-Hirschman index and institutional capture audit panel",
+            "data_source": "Independent Compute & Market Structure Observatory Q4-2026",
+            "calibration_period": "2026-Q1..2026-Q4",
+            "instrument_spec_sha256": VALID_SHA256,
+            "independent_evaluator": "Independent Political Economy Audit Lab",
+        },
+        "economic_dimensions": {
+            "compute_concentration": {
+                "metric_name": "top_4_compute_hhi",
+                "value": 0.14,
+                "unit": "hhi_ratio",
+                "threshold": 0.25,
+                "status": "PASS",
+                "evidence_sha256": VALID_SHA256,
+            },
+            "capital_distribution": {
+                "metric_name": "top_decile_rent_share",
+                "value": 0.31,
+                "unit": "ratio",
+                "threshold": 0.45,
+                "status": "PASS",
+                "evidence_sha256": VALID_SHA256,
+            },
+            "governance_capture_risk": {
+                "metric_name": "independent_oversight_capture_index",
+                "value": 0.12,
+                "unit": "index_0_1",
+                "threshold": 0.30,
+                "status": "PASS",
+                "evidence_sha256": VALID_SHA256,
+            },
+            "labor_displacement_pressure": {
+                "metric_name": "net_displacement_velocity",
+                "value": 0.08,
+                "unit": "annual_rate",
+                "threshold": 0.20,
+                "status": "WARN",
+                "evidence_sha256": VALID_SHA256,
+            },
+        },
+        "report_sha256": VALID_SHA256,
+        "executed_at_utc": "2026-12-24T10:00:00Z",
+    }
+    base.update(overrides)
+    return base
+
+
 def _make_pol_g2_payload(**overrides: object) -> dict:
+    """Constrói payload canônico de observação POL-G2 com `trusted_base_manifest`."""
     dimensions: dict[str, float] = {
         "adoption": 0.42,
         "employment": 0.03,
@@ -1860,13 +1923,13 @@ def _make_pol_g2_payload(**overrides: object) -> dict:
         "uncertainty_bps": 350,
         "collection_window_utc": "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
     }
-    observation_id = "obs-pol-g2-2026q4-01"
+    source_digests: list[str] = [VALID_SHA256]
+    obs_id = "obs-pol-g2-canonical-01"
     observed_at_utc = "2026-12-20T12:00:00Z"
     regime_kind = "DIFFUSION_AUGMENTATION"
-    source_artifact_digests: list[str] = []
 
-    base: dict = {
-        "schema": rgc.SCHEMA_POL_G2,
+    base: dict[str, object] = {
+        "schema": rgc.POL_G2_OBSERVATION_SCHEMA,
         "authority": False,
         "gate": rgc.GATE_POL_G2,
         "gate_code": rgc.GATE_ID_POL_G2,
@@ -1876,14 +1939,29 @@ def _make_pol_g2_payload(**overrides: object) -> dict:
         "commit_sha": COMMIT_SHA,
         "ci_run_id": "99887771",
         "synthetic": False,
-        "observation_id": observation_id,
+        "observation_id": obs_id,
         "regime_kind": regime_kind,
         "dimensions": dimensions,
         "measurement_instrument": instrument,
-        "source_artifact_digests": source_artifact_digests,
+        "source_artifact_digests": source_digests,
         "observed_at_utc": observed_at_utc,
         "executed_at_utc": "2026-12-24T10:00:00Z",
-        "trusted_base_manifest": _make_tcb_manifest(rgc.GATE_ID_POL_G2),
+        "trusted_base_manifest": {
+            "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+            "gate_id": rgc.GATE_ID_POL_G2,
+            "source_hash": VALID_SHA256,
+            "binary_hash": VALID_ATTESTATION_DIGEST,
+            "proof_hash": VALID_SHA256,
+            "compiler_version": "python-3.12.3",
+            "trusted_keys": [
+                {
+                    "key_id": "observatory-cosign-key-01",
+                    "algorithm": "cosign-oidc-ecdsa-p256",
+                    "public_key_sha256": VALID_SHA256,
+                }
+            ],
+            "tau_classification": "DERIVADO",
+        },
     }
     base.update(overrides)
     if "observation_digest" not in overrides:
@@ -1897,7 +1975,7 @@ def _make_pol_g2_payload(**overrides: object) -> dict:
             "observed_at_utc": str(base["observed_at_utc"]).strip(),
             "regime_kind": base["regime_kind"],
             "schema_version": ev.POL_G2_OBS_SCHEMA_VERSION,
-            "source_artifact_digests": list(base.get("source_artifact_digests", [])),
+            "source_artifact_digests": list(base["source_artifact_digests"]),
         }
         base["observation_digest"] = ev._sha256_jcs_canonical_offline(canonical_obs_payload)
     return base
@@ -2190,6 +2268,9 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
     def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
         test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb()
 
+    def test_pol_g2_rejects_legacy_schema_and_requires_tcb(self) -> None:
+        test_pol_g2_rejects_legacy_schema_and_requires_tcb()
+
     @staticmethod
     def _make_pol_g3_payload(**overrides: object) -> dict:
         payload: dict = {
@@ -2377,7 +2458,125 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         self.assertIn(rgc.GATE_POL_G2, ev.ALL_LEDGER_GATES)
         self.assertIn(rgc.GATE_POL_G3, ev.ALL_LEDGER_GATES)
         self.assertEqual(ev.ALL_LEDGER_GATES, rgc.ALL_LEDGER_GATES)
+        self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.POL_G2_OBSERVATION_SCHEMA], rgc.GATE_POL_G2)
+        self.assertNotIn("arkhe-evidence-political-economy-regime/v1", ev.SUPPORTED_SCHEMAS)
         self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G3], rgc.GATE_POL_G3)
+
+
+def test_pol_g2_rejects_legacy_schema_and_requires_tcb() -> None:
+    """Teste consumidor fail-closed: rejeita schema legado PR #2088 e exige trusted_base_manifest em POL-G2."""
+    import copy
+
+    # 1. Schema legado do PR #2088 não deve existir; apenas o schema canônico de observação permanece registrado.
+    legacy_schema_path = (
+        ROOT / "schemas" / "release-evidence" / "political-economy-regime.v1.schema.json"
+    )
+    assert not legacy_schema_path.exists(), f"Schema legado ainda existe: {legacy_schema_path}"
+
+    schema_doc = rgc.load_pol_g2_schema(ROOT)
+    assert schema_doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema_doc["additionalProperties"] is False
+    assert schema_doc["properties"]["schema"]["const"] == rgc.POL_G2_OBSERVATION_SCHEMA
+    assert "trusted_base_manifest" in schema_doc["required"]
+    assert schema_doc["properties"]["trusted_base_manifest"] == {
+        "$ref": "./trusted-base-manifest.v1.schema.json"
+    }
+    assert rgc.GATE_ID_POL_G2 in rgc.ALLOWED_TCB_GATE_IDS
+    assert rgc.RELEASE_GATE_ID_BY_CODE[rgc.GATE_POL_G2] == rgc.GATE_ID_POL_G2
+
+    # 2. Bundle legado do PR #2088 deve falhar fechado com EVIDENCE_SCHEMA_UNSUPPORTED.
+    legacy_bundle = _sign_bundle(
+        _make_pol_g2_legacy_payload(), signer_identity="auditor@independent-lab.org"
+    )
+    res_legacy = ev.verify_evidence_bundle(legacy_bundle)
+    assert res_legacy["ok"] is False
+    assert "EVIDENCE_SCHEMA_UNSUPPORTED" in res_legacy["error_codes"]
+    assert not hasattr(ev, "_validate_pol_g2_bundle")
+
+    # 3. Bundle canônico POL-G2 válido com trusted_base_manifest passa verificação offline sem acoplar viability_observatory.
+    valid_bundle = _sign_bundle(
+        _make_pol_g2_payload(), signer_identity="auditor@independent-lab.org"
+    )
+    res_ok = ev.verify_evidence_bundle(valid_bundle)
+    assert res_ok["ok"] is True, res_ok["errors"]
+    assert res_ok["gate"] == rgc.GATE_POL_G2
+    assert res_ok["gate_id"] == rgc.GATE_ID_POL_G2
+    assert res_ok["trusted_base_manifest_verified"] is True
+    assert "arkhe_runtime.viability_observatory" not in sys.modules
+    verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(encoding="utf-8")
+    assert "viability_observatory" not in verifier_source
+
+    with tempfile.TemporaryDirectory() as td:
+        bundle_file = _write_signed_bundle(Path(td), "pol-g2.json", copy.deepcopy(valid_bundle))
+        res_file = ev.verify_evidence_file(bundle_file)
+        assert res_file["ok"] is True, res_file["errors"]
+        assert res_file["trusted_base_manifest_verified"] is True
+
+    # 4. Ausência de trusted_base_manifest ou objeto vazio falha fechado.
+    for bad_tcb in (None, {}):
+        payload = _make_pol_g2_payload()
+        if bad_tcb is None:
+            del payload["trusted_base_manifest"]
+        else:
+            payload["trusted_base_manifest"] = bad_tcb
+        res_tcb = ev.verify_evidence_bundle(
+            _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+        )
+        assert res_tcb["ok"] is False
+        assert rgc.EVIDENCE_TCB_MANIFEST_MISSING in res_tcb["error_codes"]
+
+    # 5. trusted_base_manifest com gate_id divergente ou tau_classification bloqueado falha fechado.
+    wrong_gate_tcb = _make_pol_g2_payload()
+    wrong_gate_tcb["trusted_base_manifest"]["gate_id"] = rgc.GATE_ID_POL_G1
+    res_wrong_gate = ev.verify_evidence_bundle(
+        _sign_bundle(wrong_gate_tcb, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_wrong_gate["ok"] is False
+    assert rgc.EVIDENCE_TCB_GATE_ID_MISMATCH in res_wrong_gate["error_codes"]
+
+    blocked_tau_tcb = _make_pol_g2_payload()
+    blocked_tau_tcb["trusted_base_manifest"]["tau_classification"] = "HIPÓTESE"
+    res_blocked_tau = ev.verify_evidence_bundle(
+        _sign_bundle(blocked_tau_tcb, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_blocked_tau["ok"] is False
+    assert rgc.EVIDENCE_TCB_TAU_BLOCKED in res_blocked_tau["error_codes"]
+
+    # 6. Ausência de instrumento, dimensão obrigatória, forecast disfarçado, digest adulterado ou chave extra falham fechado.
+    no_instrument = _make_pol_g2_payload()
+    del no_instrument["measurement_instrument"]
+    res_no_inst = ev.verify_evidence_bundle(
+        _sign_bundle(no_instrument, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_inst["ok"] is False
+    assert ev.EVIDENCE_POL_G2_INSTRUMENT_INVALID in res_no_inst["error_codes"]
+
+    no_adoption = _make_pol_g2_payload()
+    del no_adoption["dimensions"]["adoption"]
+    res_no_dim = ev.verify_evidence_bundle(
+        _sign_bundle(no_adoption, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_dim["ok"] is False
+    assert ev.EVIDENCE_POL_G2_DIMENSIONS_INVALID in res_no_dim["error_codes"]
+
+    forecast_payload = _make_pol_g2_payload(artifact_kind="forecast", counts_as_forecast=True)
+    res_forecast = ev.verify_evidence_bundle(
+        _sign_bundle(forecast_payload, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_forecast["ok"] is False
+    assert ev.EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN in res_forecast["error_codes"]
+
+    extra_prop = _make_pol_g2_payload(unexpected_field="bypass")
+    res_extra = ev.verify_evidence_bundle(
+        _sign_bundle(extra_prop, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_extra["ok"] is False
+    assert rgc.EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES in res_extra["error_codes"]
+
+    self_signed = _sign_bundle(_make_pol_g2_payload(), signer_identity="rafael-arkhe")
+    res_self = ev.verify_evidence_bundle(self_signed)
+    assert res_self["ok"] is False
+    assert "EVIDENCE_INDEPENDENCE_VIOLATION" in res_self["error_codes"]
 
 
 def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str, ...]:

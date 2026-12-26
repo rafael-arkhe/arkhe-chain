@@ -17,6 +17,8 @@ import {
   SUPPORTED_APP_PROFILES,
   SUPPORTED_APP_SCOPES,
   SUPPORTED_FRAMEWORKS,
+  TELEMETRY_BACKENDS,
+  TELEMETRY_EXPORT_ERROR_CODES,
   TRUSTED_TYPES_PHASES,
   auditAngularSecurityHeaders,
   auditSecurityHeaders,
@@ -28,6 +30,11 @@ import {
   scanSourceText,
   validateAppProfile,
 } from '../scripts/xss-gate.mjs';
+import {
+  canonicalizeJcs,
+  createSqliteCspReportStore,
+} from '@arkhe/offline-web-policy';
+import { DatabaseSync } from 'node:sqlite';
 import {
   DAY_MS,
   closeCspReportStore,
@@ -914,9 +921,12 @@ test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado
     'preflight',
   ]);
   assert.deepEqual(SUPPORTED_FRAMEWORKS, ['nextjs', 'angular-ssr']);
+  assert.deepEqual(TELEMETRY_BACKENDS, ['intra-sqlite', 'offline-web-policy-sqlite']);
   assert.deepEqual(TRUSTED_TYPES_PHASES, ['enforce', 'report-only']);
   assert.equal(Object.isFrozen(SUPPORTED_APP_PROFILES), true);
   assert.equal(Object.isFrozen(SUPPORTED_FRAMEWORKS), true);
+  assert.equal(Object.isFrozen(TELEMETRY_BACKENDS), true);
+  assert.equal(Object.isFrozen(TELEMETRY_EXPORT_ERROR_CODES), true);
   assert.equal(Object.isFrozen(TRUSTED_TYPES_PHASES), true);
 
   const expectedPhaseByScope = {
@@ -933,11 +943,25 @@ test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado
     'melodic-lab': 'angular-ssr',
     'preflight': 'angular-ssr',
   };
+  const expectedTelemetryBackendByScope = {
+    'arkhe-intra': 'intra-sqlite',
+    'arkhe-enterprise': 'intra-sqlite',
+    'arkhe-govtech': 'intra-sqlite',
+    'melodic-lab': 'offline-web-policy-sqlite',
+    'preflight': 'offline-web-policy-sqlite',
+  };
 
   for (const slug of ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech', 'melodic-lab', 'preflight']) {
     const profile = resolveAppProfile(slug);
     assert.equal(profile.appScope, slug);
     assert.equal(profile.framework, expectedFrameworkByScope[slug]);
+    assert.equal(profile.telemetryBackend, expectedTelemetryBackendByScope[slug]);
+    if (profile.telemetryBackend === 'offline-web-policy-sqlite') {
+      assert.equal(
+        profile.defaultTelemetryDbRelPath,
+        path.join('.data', `${slug}-csp-reports.sqlite`),
+      );
+    }
     assert.equal(profile.trustedTypesPhase, expectedPhaseByScope[slug]);
     assert.ok(Array.isArray(profile.scanDirs) && profile.scanDirs.length > 0);
     assert.equal(Object.isFrozen(profile.scanDirs), true);
@@ -947,7 +971,7 @@ test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado
     assert.equal(Object.isFrozen(profile), true);
   }
 
-  // Validação fail-closed do discriminador framework
+  // Validação fail-closed do discriminador framework e telemetryBackend
   assert.throws(
     () =>
       validateAppProfile({
@@ -956,6 +980,24 @@ test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado
       }),
     /FAIL_CLOSED: framework inválido/,
     'validateAppProfile deve rejeitar framework fora do enum fechado',
+  );
+  assert.throws(
+    () =>
+      validateAppProfile({
+        ...resolveAppProfile('melodic-lab'),
+        telemetryBackend: 'postgres-ad-hoc',
+      }),
+    new RegExp(`FAIL_CLOSED \\[${TELEMETRY_EXPORT_ERROR_CODES.INVALID_BACKEND}\\]`),
+    'validateAppProfile deve rejeitar telemetryBackend fora do enum fechado',
+  );
+  assert.throws(
+    () =>
+      validateAppProfile({
+        ...resolveAppProfile('melodic-lab'),
+        defaultTelemetryDbRelPath: '../escape.sqlite',
+      }),
+    new RegExp(`FAIL_CLOSED \\[${TELEMETRY_EXPORT_ERROR_CODES.STORE_PATH_MISSING}\\]`),
+    'validateAppProfile deve rejeitar defaultTelemetryDbRelPath com path traversal',
   );
 
   assert.ok(
@@ -1467,6 +1509,208 @@ test('Angular SSR (--app melodic-lab e --app preflight): falha fechado sem e2e_p
       fs.rmSync(path.join(realAppDir, 'xss_audit_report.yaml'), { force: true });
     }
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('exportTelemetry7d lê store SQLite de @arkhe/offline-web-policy para melodic-lab e preflight (fail-closed com 1 violação legitimate)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-owp-telemetry-'));
+  const t0 = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const tDay8 = t0 + 8 * DAY_MS;
+
+  try {
+    for (const slug of ['melodic-lab', 'preflight']) {
+      const dbPath = path.join(tmpDir, `${slug}-csp-reports.sqlite`);
+      const outPath = path.join(tmpDir, `${slug}-telemetry.json`);
+      const cliOutPath = path.join(tmpDir, `${slug}-telemetry-cli.json`);
+
+      const store = createSqliteCspReportStore(slug, dbPath);
+      try {
+        const persisted = store.recordIfNotDuplicate(
+          {
+            appScope: slug,
+            fingerprint: `fp-legit-${slug}-1`,
+            category: 'legitimate',
+            receivedAt: new Date(t0 + DAY_MS).toISOString(),
+            violation: {
+              documentUri: `https://${slug}.arkhe.local/`,
+              violatedDirective: 'require-trusted-types-for',
+              effectiveDirective: 'require-trusted-types-for',
+              blockedUri: 'trusted-types-sink',
+              scriptSample: 'el.innerHTML = payload',
+              sourceFile: `https://${slug}.arkhe.local/main.js`,
+              lineNumber: 42,
+              columnNumber: 7,
+              disposition: 'report',
+            },
+          },
+          t0 + DAY_MS,
+          10 * 60 * 1000,
+        );
+        assert.equal(persisted, true, `violação legitimate deve ser persistida em ${slug}`);
+      } finally {
+        store.close();
+      }
+
+      // 1) Chamada programática via storePath
+      const exported = exportTelemetry7d({
+        appScope: slug,
+        storePath: dbPath,
+        outputPath: outPath,
+        now: tDay8,
+      });
+      assert.equal(exported.outputPath, outPath);
+      assert.equal(exported.payload.schema, `${slug}/trusted-types-telemetry-7d/v1`);
+      assert.equal(exported.payload.app_scope, slug);
+      assert.equal(exported.payload.violations_legitimate, 1);
+      assert.equal(exported.payload.eligible_for_enforce, false);
+      assert.deepEqual(exported.payload.sources_independent, ['csp_report_sqlite']);
+      assert.equal(
+        fs.readFileSync(outPath, 'utf8'),
+        `${canonicalizeJcs(exported.payload)}\n`,
+        'artefato trusted-types-telemetry-7d.json deve preservar serialização determinística UTF-8 -> NFC -> RFC 8785 JCS',
+      );
+
+      // 2) Chamada via CLI lendo ARKHE_CSP_REPORT_DB_PATH
+      execFileSync(
+        'node',
+        [
+          XSS_GATE,
+          '--export-telemetry',
+          '--app-scope',
+          slug,
+          '--out',
+          cliOutPath,
+          '--now',
+          String(tDay8),
+        ],
+        {
+          cwd: APP_ROOT,
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: {
+            ...process.env,
+            ARKHE_CSP_REPORT_DB_PATH: dbPath,
+          },
+        },
+      );
+      const cliRaw = fs.readFileSync(cliOutPath, 'utf8');
+      const cliPayload = JSON.parse(cliRaw);
+      assert.equal(cliPayload.schema, `${slug}/trusted-types-telemetry-7d/v1`);
+      assert.equal(cliPayload.app_scope, slug);
+      assert.equal(cliPayload.violations_legitimate, 1);
+      assert.equal(cliPayload.eligible_for_enforce, false);
+      assert.equal(cliRaw, `${canonicalizeJcs(cliPayload)}\n`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('exportTelemetry7d falha fechado quando ARKHE_CSP_REPORT_DB_PATH aponta para banco inexistente ou schema incompatível', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-owp-neg-'));
+  const prevDbPath = process.env.ARKHE_CSP_REPORT_DB_PATH;
+  const t0 = Date.UTC(2026, 11, 1, 0, 0, 0);
+
+  try {
+    // 1) Banco inexistente via ARKHE_CSP_REPORT_DB_PATH -> falha fechado e NÃO cria o arquivo
+    const missingDbPath = path.join(tmpDir, 'nao-existe.sqlite');
+    const outMissing = path.join(tmpDir, 'out-missing.json');
+    process.env.ARKHE_CSP_REPORT_DB_PATH = missingDbPath;
+    assert.throws(
+      () =>
+        exportTelemetry7d({
+          appScope: 'melodic-lab',
+          outputPath: outMissing,
+          now: t0,
+        }),
+      new RegExp(`FAIL_CLOSED \\[${TELEMETRY_EXPORT_ERROR_CODES.STORE_NOT_FOUND}\\]`),
+      'exportTelemetry7d deve falhar fechado quando ARKHE_CSP_REPORT_DB_PATH não existir',
+    );
+    assert.equal(
+      fs.existsSync(missingDbPath),
+      false,
+      'exportTelemetry7d não pode criar silenciosamente um SQLite vazio ao falhar fechado',
+    );
+    assert.equal(fs.existsSync(outMissing), false);
+
+    // 2) Banco SQLite com schema incompatível (tabelas de outro schema) -> falha fechado
+    const wrongSchemaDb = path.join(tmpDir, 'wrong-schema.sqlite');
+    const db = new DatabaseSync(wrongSchemaDb);
+    try {
+      db.exec('CREATE TABLE unrelated_events (id INTEGER PRIMARY KEY, note TEXT);');
+    } finally {
+      db.close();
+    }
+    assert.throws(
+      () =>
+        exportTelemetry7d({
+          appScope: 'preflight',
+          storePath: wrongSchemaDb,
+          outputPath: path.join(tmpDir, 'out-wrong-schema.json'),
+          now: t0,
+        }),
+      new RegExp(`FAIL_CLOSED \\[${TELEMETRY_EXPORT_ERROR_CODES.STORE_INCOMPATIBLE_SCHEMA}\\]`),
+      'exportTelemetry7d deve falhar fechado para banco SQLite com schema incompatível',
+    );
+
+    // 3) Arquivo corrompido / não-SQLite -> falha fechado
+    const corruptFile = path.join(tmpDir, 'corrupt.sqlite');
+    fs.writeFileSync(corruptFile, 'nao-e-um-banco-sqlite-valido', 'utf8');
+    assert.throws(
+      () =>
+        exportTelemetry7d({
+          appScope: 'melodic-lab',
+          storePath: corruptFile,
+          outputPath: path.join(tmpDir, 'out-corrupt.json'),
+          now: t0,
+        }),
+      new RegExp(`FAIL_CLOSED \\[${TELEMETRY_EXPORT_ERROR_CODES.STORE_INCOMPATIBLE_SCHEMA}\\]`),
+      'exportTelemetry7d deve falhar fechado para arquivo não-SQLite corrompido',
+    );
+
+    // 4) Banco válido de outro appScope (preflight lido como melodic-lab) -> falha fechado
+    const preflightDb = path.join(tmpDir, 'preflight-only.sqlite');
+    const preflightStore = createSqliteCspReportStore('preflight', preflightDb);
+    try {
+      preflightStore.recordIfNotDuplicate(
+        {
+          appScope: 'preflight',
+          fingerprint: 'fp-preflight-only',
+          category: 'legitimate',
+          receivedAt: new Date(t0).toISOString(),
+          violation: {
+            documentUri: 'https://preflight.arkhe.local/',
+            violatedDirective: 'require-trusted-types-for',
+            effectiveDirective: 'require-trusted-types-for',
+            blockedUri: 'trusted-types-sink',
+            scriptSample: 'sink',
+            sourceFile: 'https://preflight.arkhe.local/main.js',
+            lineNumber: 1,
+            columnNumber: 1,
+            disposition: 'report',
+          },
+        },
+        t0,
+        10 * 60 * 1000,
+      );
+    } finally {
+      preflightStore.close();
+    }
+    assert.throws(
+      () =>
+        exportTelemetry7d({
+          appScope: 'melodic-lab',
+          storePath: preflightDb,
+          outputPath: path.join(tmpDir, 'out-cross-scope.json'),
+          now: t0 + DAY_MS,
+        }),
+      new RegExp(`FAIL_CLOSED \\[${TELEMETRY_EXPORT_ERROR_CODES.STORE_SCOPE_MISMATCH}\\]`),
+      'exportTelemetry7d deve falhar fechado quando o banco pertence a outro appScope',
+    );
+  } finally {
+    if (prevDbPath === undefined) delete process.env.ARKHE_CSP_REPORT_DB_PATH;
+    else process.env.ARKHE_CSP_REPORT_DB_PATH = prevDbPath;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

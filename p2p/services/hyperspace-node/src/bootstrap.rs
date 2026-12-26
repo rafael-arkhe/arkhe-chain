@@ -34,7 +34,7 @@ pub enum BootstrapConfigError {
         source: std::io::Error,
     },
     #[error("JSON inválido no manifesto de bootstrap: {0}")]
-    InvalidJson(#[from] serde_json::Error),
+    InvalidJson(#[from] arkhe_core::CanonicalError),
     #[error("hexadecimal inválido no campo '{field}': {detail}")]
     InvalidHex { field: String, detail: String },
     #[error("tamanho inválido de chave em '{field}': esperado {expected} bytes, obtido {actual}")]
@@ -221,7 +221,7 @@ impl HyperspaceBootstrapConfig {
 
     /// Faz o parsing e a validação estrita de um manifesto de bootstrap JSON.
     pub fn from_json_str(raw: &str) -> Result<Self, BootstrapConfigError> {
-        let manifest: RawBootstrapManifest = serde_json::from_str(raw)?;
+        let manifest: RawBootstrapManifest = arkhe_core::from_strict_json_slice(raw.as_bytes())?;
 
         let mut peers = Vec::with_capacity(manifest.peers.len());
         for (idx, peer) in manifest.peers.into_iter().enumerate() {
@@ -363,7 +363,7 @@ impl CommitteeManifest {
 
     /// Faz o parsing e a validação estrita de um mapa JSON `node_id -> mldsa65_pubkey_hex`.
     pub fn from_json_str(raw: &str) -> Result<Self, BootstrapConfigError> {
-        let raw_map: BTreeMap<String, String> = serde_json::from_str(raw)?;
+        let raw_map: BTreeMap<String, String> = arkhe_core::from_strict_json_slice(raw.as_bytes())?;
         if raw_map.is_empty() {
             return Err(BootstrapConfigError::InvalidCommittee {
                 field: "committee".to_string(),
@@ -619,12 +619,23 @@ mod tests {
             Err(BootstrapConfigError::InvalidValidator { .. })
         ));
 
-        // node_id duplicado em mapa JSON deve falhar fechado.
+        // node_id duplicado em mapa JSON deve falhar fechado na camada JSON estrita.
         let dup_map_raw =
             format!(r#"{{"validators": {{"node-a": "{pk_a_hex}", "node-a": "{pk_b_hex}"}}}}"#);
         assert!(matches!(
             HyperspaceBootstrapConfig::from_json_str(&dup_map_raw),
-            Err(BootstrapConfigError::InvalidValidator { .. })
+            Err(BootstrapConfigError::InvalidJson(
+                arkhe_core::CanonicalError::DuplicateJsonKey(ref key)
+            )) if key == "node-a"
+        ));
+
+        // Chave duplicada em manifesto de comitê também deve falhar fechado na camada JSON estrita.
+        let dup_committee_raw = format!(r#"{{"node-a": "{pk_a_hex}", "node-a": "{pk_b_hex}"}}"#);
+        assert!(matches!(
+            CommitteeManifest::from_json_str(&dup_committee_raw),
+            Err(BootstrapConfigError::InvalidJson(
+                arkhe_core::CanonicalError::DuplicateJsonKey(ref key)
+            )) if key == "node-a"
         ));
 
         // node_id duplicado em lista JSON deve falhar fechado.

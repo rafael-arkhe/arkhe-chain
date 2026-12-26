@@ -93,7 +93,7 @@ impl OmniNodeRouterConfig {
             )));
         }
 
-        let manifest: RouterConfigManifest = serde_json::from_slice(bytes)
+        let manifest: RouterConfigManifest = arkhe_core::from_strict_json_slice(bytes)
             .map_err(|err| RouterConfigError::Decode(err.to_string()))?;
 
         let mut trusted_afir_keys = Vec::with_capacity(manifest.trusted_afir_keys_hex.len());
@@ -334,5 +334,19 @@ mod tests {
             OmniNodeRouterConfig::from_file(&missing_path),
             Err(RouterConfigError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn test_router_config_rejects_duplicate_keys() {
+        let kp = MlDsa65KeyPair::generate();
+        let valid_hex = hex::encode(&kp.public.key_bytes);
+        let dup_json =
+            format!(r#"{{"trusted_afir_keys_hex":["{valid_hex}"],"trusted_afir_keys_hex":[]}}"#);
+        let err = OmniNodeRouterConfig::from_json_bytes(dup_json.as_bytes())
+            .expect_err("OmniNodeRouterConfig::from_json_bytes deve rejeitar chaves duplicadas");
+        assert!(
+            matches!(err, RouterConfigError::Decode(ref msg) if msg.contains("chave JSON duplicada")),
+            "esperado RouterConfigError::Decode por chave duplicada, obtido {err:?}"
+        );
     }
 }
