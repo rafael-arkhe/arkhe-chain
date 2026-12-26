@@ -74,7 +74,7 @@ var (
 // PostgresRLSMigrationSQL contém a migração PostgreSQL canônica com
 // ENABLE ROW LEVEL SECURITY e FORCE ROW LEVEL SECURITY (nunca Oracle VPD).
 //
-//go:embed migrations/001_aaca_evidences_rls.sql
+//go:embed migrations/20261225000001_aaca_evidences_rls.sql
 var PostgresRLSMigrationSQL string
 
 // DetachedSignature representa a assinatura criptográfica desacoplada
