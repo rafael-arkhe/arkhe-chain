@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ARKHE-ASCEND-P5-EXPERIMENTAL-ENDPOINT-v0.1-draft",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "endpoint_id",
+    "arm_a",
+    "arm_b",
+    "role",
+    "metric_definition",
+    "evaluation_population",
+    "preregistration_reference",
+    "analysis_plan_version"
+  ],
+  "properties": {
+    "endpoint_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "arm_a": {
+      "type": "string",
+      "minLength": 1
+    },
+    "arm_b": {
+      "type": "string",
+      "minLength": 1
+    },
+    "role": {
+      "enum": [
+        "PRIMARY",
+        "CONFIRMATORY",
+        "SECONDARY"
+      ]
+    },
+    "metric_definition": {
+      "type": "object"
+    },
+    "evaluation_population": {
+      "type": "object"
+    },
+    "preregistration_reference": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "analysis_plan_version": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

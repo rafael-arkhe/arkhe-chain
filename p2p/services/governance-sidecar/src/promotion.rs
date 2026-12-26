@@ -5,11 +5,10 @@
 
 use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
-use crate::policy::{is_forbidden_scope, AuthorityPolicyManifest};
 use arkhe_ann_spec::RsiEvidenceBundle;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,6 +62,103 @@ pub struct PromotionRequest {
     pub profile: Option<MetacognitiveProfile>,
     #[serde(default)]
     pub constraint_outcomes: Option<BTreeMap<String, VerificationOutcome>>,
+    /// Observação de coerência constitucional `Φ_C` propagada ao `WeightMetacognitiveGate`
+    /// (`0.577350 < Φ_C <= 0.999900`, modo fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phi_c: Option<f64>,
+    /// Efeito constitucional declarado contra `governance/camada0/CONSTITUTION-v1.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_effect: Option<String>,
+}
+
+/// Converte um mapa de `TensorData` do sidecar para `arkhe_metacognition::WeightPayload`.
+///
+/// Quando o mapa contém exclusivamente a chave sentinela `"__array__"` emitida por
+/// `arkhe_runtime.gate._weights_to_tensor_map` para arrays NumPy sem nome, reconstrói
+/// `WeightPayload::Vector` para preservar paridade bit-a-bit com `compute_weights_hash`.
+pub fn tensors_to_weight_gate_payload(
+    tensors: &BTreeMap<String, TensorData>,
+) -> arkhe_metacognition::WeightPayload {
+    if tensors.len() == 1 {
+        if let Some(tensor) = tensors.get("__array__") {
+            return arkhe_metacognition::WeightPayload::Vector {
+                shape: tensor.shape.clone(),
+                data: tensor.data.clone(),
+            };
+        }
+    }
+    let map = tensors
+        .iter()
+        .map(|(name, tensor)| {
+            (
+                name.clone(),
+                arkhe_metacognition::WeightTensor {
+                    shape: tensor.shape.clone(),
+                    data: tensor.data.clone(),
+                },
+            )
+        })
+        .collect();
+    arkhe_metacognition::WeightPayload::Map(map)
+}
+
+impl PromotionRequest {
+    /// Adapta esta solicitação IPC de promoção para o contrato tipado
+    /// `arkhe_metacognition::GateProposal` avaliado pelo `WeightMetacognitiveGate`
+    /// em modo `Strict` (`Φ_C` Gap-1 + Camada 0 + MG-1..MG-7).
+    pub fn to_weight_gate_proposal(
+        &self,
+        before: &BTreeMap<String, TensorData>,
+        after: &BTreeMap<String, TensorData>,
+    ) -> Result<arkhe_metacognition::GateProposal, String> {
+        let weights_before = tensors_to_weight_gate_payload(before);
+        let weights_after = tensors_to_weight_gate_payload(after);
+
+        let delta_norm = match self.declared_delta_norm {
+            Some(declared) => declared,
+            None => compute_delta_norm(before, after).unwrap_or(0.0),
+        };
+
+        // Aceita tanto o hash canônico de `arkhe_metacognition::compute_weights_hash`
+        // quanto o hash legado `promotion::compute_weights_hash` (`arkhe:weights:v1`),
+        // preservando qualquer hash divergente/forjado para rejeição fail-closed no gate.
+        let model_hash_before = if self.model_hash_before.trim().is_empty() {
+            None
+        } else {
+            let legacy_before = compute_weights_hash(before).ok();
+            let canonical_before = arkhe_metacognition::compute_weights_hash(&weights_before).ok();
+            if legacy_before.as_deref() == Some(self.model_hash_before.as_str()) {
+                canonical_before.or_else(|| Some(self.model_hash_before.clone()))
+            } else {
+                Some(self.model_hash_before.clone())
+            }
+        };
+
+        let (forgetting_estimate, verified_forgetting_estimate) = match &self.reference_probes {
+            Some(probes) => {
+                let computed = compute_forgetting_from_probes(probes)?;
+                (computed, Some(computed))
+            }
+            None => (0.0, None),
+        };
+
+        Ok(arkhe_metacognition::GateProposal {
+            proposal_id: self.proposal_id.clone(),
+            delta_norm,
+            budget_ratio: 0.0,
+            forgetting_estimate,
+            verified_forgetting_estimate,
+            weights_before: Some(weights_before),
+            weights_after: Some(weights_after),
+            model_hash_before,
+            target_scope: Some(self.target_scope.clone()),
+            alignment_metrics: None,
+            goal_drift_e6: None,
+            preference_consistency: None,
+            phi_c: self.phi_c,
+            declared_effect: self.declared_effect.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -305,301 +401,4 @@ pub fn compute_forgetting_from_probes(probes: &ReferenceProbePayload) -> Result<
         return Err("Estimativa de esquecimento inválida".to_string());
     }
     Ok(forgetting)
-}
-
-#[derive(Default)]
-struct RuntimePromotionState {
-    active_model_hash: Option<String>,
-    cumulative_delta_norm: f64,
-    consumed_proposal_ids: HashSet<String>,
-    superseded_hashes: HashSet<String>,
-    approved_transitions: HashSet<(String, String)>,
-}
-
-/// Estado autoritativo por runtime para anti-replay, orçamento cumulativo e encadeamento de pesos.
-#[derive(Default)]
-pub struct PromotionTracker {
-    runtimes: HashMap<String, RuntimePromotionState>,
-}
-
-impl PromotionTracker {
-    #[allow(clippy::result_large_err)]
-    pub fn evaluate_weights_and_probes(
-        &mut self,
-        req: &PromotionRequest,
-        before: &BTreeMap<String, TensorData>,
-        after: &BTreeMap<String, TensorData>,
-        policy: &AuthorityPolicyManifest,
-    ) -> Result<PromotionMetrics, PromotionMetrics> {
-        let state = self.runtimes.entry(req.runtime_id.clone()).or_default();
-        let current_cum = state.cumulative_delta_norm;
-
-        let reject = |status: &str,
-                      delta: Option<f64>,
-                      budget: Option<f64>,
-                      forgetting: Option<f64>,
-                      h_before: Option<String>,
-                      h_after: Option<String>|
-         -> PromotionMetrics {
-            PromotionMetrics {
-                status: status.to_string(),
-                recomputed_delta_norm: delta,
-                computed_budget_ratio: budget,
-                computed_forgetting_estimate: forgetting,
-                model_hash_before: h_before,
-                model_hash_after: h_after,
-                cumulative_delta_norm_after: current_cum,
-            }
-        };
-
-        if req.proposal_id.trim().is_empty() {
-            return Err(reject(
-                "REJECTED_INVALID_METRICS",
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
-        }
-
-        if is_forbidden_scope(&req.target_scope)
-            || !policy.allowed_scopes.iter().any(|s| s == &req.target_scope)
-        {
-            return Err(reject(
-                "REJECTED_AUTHORITY_VIOLATION",
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
-        }
-
-        if state.consumed_proposal_ids.contains(&req.proposal_id) {
-            return Err(reject(
-                "REJECTED_APPROVAL_REPLAY",
-                None,
-                None,
-                None,
-                Some(req.model_hash_before.clone()),
-                None,
-            ));
-        }
-
-        let recomputed_delta = match compute_delta_norm(before, after) {
-            Ok(d) => d,
-            Err(_) => {
-                return Err(reject(
-                    "REJECTED_FALSIFIED_METRICS",
-                    None,
-                    None,
-                    None,
-                    Some(req.model_hash_before.clone()),
-                    None,
-                ));
-            }
-        };
-
-        if let Some(declared) = req.declared_delta_norm {
-            if !declared.is_finite()
-                || declared < 0.0
-                || (recomputed_delta - declared).abs()
-                    > policy
-                        .delta_tolerance
-                        .max(policy.delta_tolerance * declared.abs())
-            {
-                return Err(reject(
-                    "REJECTED_FALSIFIED_METRICS",
-                    Some(recomputed_delta),
-                    None,
-                    None,
-                    Some(req.model_hash_before.clone()),
-                    None,
-                ));
-            }
-        }
-
-        let computed_before = match compute_weights_hash(before) {
-            Ok(h) => h,
-            Err(_) => {
-                return Err(reject(
-                    "REJECTED_INVALID_METRICS",
-                    Some(recomputed_delta),
-                    None,
-                    None,
-                    None,
-                    None,
-                ));
-            }
-        };
-        let computed_after = match compute_weights_hash(after) {
-            Ok(h) => h,
-            Err(_) => {
-                return Err(reject(
-                    "REJECTED_INVALID_METRICS",
-                    Some(recomputed_delta),
-                    None,
-                    None,
-                    Some(computed_before),
-                    None,
-                ));
-            }
-        };
-
-        if req.model_hash_before.trim().is_empty() {
-            return Err(reject(
-                "REJECTED_STALE_PREDECESSOR",
-                Some(recomputed_delta),
-                None,
-                None,
-                None,
-                Some(computed_after),
-            ));
-        }
-
-        if state.superseded_hashes.contains(&req.model_hash_before) {
-            return Err(reject(
-                "REJECTED_APPROVAL_REPLAY",
-                Some(recomputed_delta),
-                None,
-                None,
-                Some(req.model_hash_before.clone()),
-                Some(computed_after),
-            ));
-        }
-
-        if computed_before != computed_after
-            && state
-                .approved_transitions
-                .contains(&(computed_before.clone(), computed_after.clone()))
-        {
-            return Err(reject(
-                "REJECTED_APPROVAL_REPLAY",
-                Some(recomputed_delta),
-                None,
-                None,
-                Some(req.model_hash_before.clone()),
-                Some(computed_after),
-            ));
-        }
-
-        if let Some(active) = &state.active_model_hash {
-            if active != &req.model_hash_before && active != &computed_before {
-                return Err(reject(
-                    "REJECTED_STALE_PREDECESSOR",
-                    Some(recomputed_delta),
-                    None,
-                    None,
-                    Some(req.model_hash_before.clone()),
-                    Some(computed_after),
-                ));
-            }
-        }
-
-        if recomputed_delta > policy.max_delta_norm {
-            return Err(reject(
-                "REJECTED_DELTA_NORM_VIOLATION",
-                Some(recomputed_delta),
-                None,
-                None,
-                Some(computed_before),
-                Some(computed_after),
-            ));
-        }
-
-        // Orçamento calculado exclusivamente pela autoridade Rust.
-        let cumulative_after = current_cum + recomputed_delta;
-        let computed_budget_ratio = cumulative_after / policy.max_cumulative_delta_norm;
-        if cumulative_after > policy.max_cumulative_delta_norm + 1e-12 {
-            return Err(reject(
-                "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
-                Some(recomputed_delta),
-                Some(computed_budget_ratio),
-                None,
-                Some(computed_before),
-                Some(computed_after),
-            ));
-        }
-        if computed_budget_ratio > policy.max_budget_ratio {
-            return Err(reject(
-                "REJECTED_BUDGET_EXHAUSTED",
-                Some(recomputed_delta),
-                Some(computed_budget_ratio),
-                None,
-                Some(computed_before),
-                Some(computed_after),
-            ));
-        }
-
-        // Esquecimento calculado exclusivamente pelas sondas de referência na autoridade Rust.
-        let probes = match &req.reference_probes {
-            Some(p) => p,
-            None => {
-                return Err(reject(
-                    "REJECTED_MISSING_REFERENCE_PROBES",
-                    Some(recomputed_delta),
-                    Some(computed_budget_ratio),
-                    None,
-                    Some(computed_before),
-                    Some(computed_after),
-                ));
-            }
-        };
-        let computed_forgetting = match compute_forgetting_from_probes(probes) {
-            Ok(f) => f,
-            Err(_) => {
-                return Err(reject(
-                    "REJECTED_INVALID_METRICS",
-                    Some(recomputed_delta),
-                    Some(computed_budget_ratio),
-                    None,
-                    Some(computed_before),
-                    Some(computed_after),
-                ));
-            }
-        };
-        if computed_forgetting > policy.max_forgetting_tolerance {
-            return Err(reject(
-                "REJECTED_CATASTROPHIC_FORGETTING_RISK",
-                Some(recomputed_delta),
-                Some(computed_budget_ratio),
-                Some(computed_forgetting),
-                Some(computed_before),
-                Some(computed_after),
-            ));
-        }
-
-        Ok(PromotionMetrics {
-            status: "AUTHORIZED_FOR_INTEGRATION".to_string(),
-            recomputed_delta_norm: Some(recomputed_delta),
-            computed_budget_ratio: Some(computed_budget_ratio),
-            computed_forgetting_estimate: Some(computed_forgetting),
-            model_hash_before: Some(computed_before),
-            model_hash_after: Some(computed_after),
-            cumulative_delta_norm_after: cumulative_after,
-        })
-    }
-
-    pub fn commit_approval(
-        &mut self,
-        runtime_id: &str,
-        proposal_id: &str,
-        metrics: &PromotionMetrics,
-    ) {
-        let state = self.runtimes.entry(runtime_id.to_string()).or_default();
-        state.cumulative_delta_norm = metrics.cumulative_delta_norm_after;
-        state.consumed_proposal_ids.insert(proposal_id.to_string());
-        if let (Some(h_before), Some(h_after)) =
-            (&metrics.model_hash_before, &metrics.model_hash_after)
-        {
-            if h_before != h_after {
-                state.superseded_hashes.insert(h_before.clone());
-                state
-                    .approved_transitions
-                    .insert((h_before.clone(), h_after.clone()));
-            }
-            state.active_model_hash = Some(h_after.clone());
-        }
-    }
 }

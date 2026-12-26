@@ -5,7 +5,8 @@ use arkhe_safety_daemon::{
     clamp::JointLimits,
     hardware::{CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
-        send_health_probe, serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine,
+        load_capabilities_from_path, send_health_probe, serve_unix_socket, CapabilitySpec,
+        SafetyPlaneConfig, SafetyPlaneEngine,
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
@@ -155,13 +156,6 @@ fn load_audit_signing_key(hex_arg: Option<&String>) -> Result<SigningKey, String
     .map_err(|e| e.to_string())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum CapabilitiesFile {
-    List(Vec<CapabilitySpec>),
-    Wrapped { capabilities: Vec<CapabilitySpec> },
-}
-
 fn load_capabilities(path: Option<&PathBuf>) -> Result<Vec<CapabilitySpec>, String> {
     let resolved = path.cloned().or_else(|| {
         std::env::var("ARKHE_SAFETY_CAPABILITIES_PATH")
@@ -173,22 +167,7 @@ fn load_capabilities(path: Option<&PathBuf>) -> Result<Vec<CapabilitySpec>, Stri
     let Some(path) = resolved else {
         return Ok(Vec::new());
     };
-    let raw = std::fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "falha ao ler arquivo de capacidades {}: {e}",
-            path.display()
-        )
-    })?;
-    let parsed: CapabilitiesFile = serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "falha ao interpretar JSON de capacidades {}: {e}",
-            path.display()
-        )
-    })?;
-    Ok(match parsed {
-        CapabilitiesFile::List(caps) => caps,
-        CapabilitiesFile::Wrapped { capabilities } => capabilities,
-    })
+    load_capabilities_from_path(&path)
 }
 
 fn default_joint_limits() -> HashMap<String, JointLimits> {

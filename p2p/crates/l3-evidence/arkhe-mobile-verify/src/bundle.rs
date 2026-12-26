@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// External trust root supplied by an offline auditor or verifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OfflineTrustRoot {
     pub checkpoint_trust_root: CheckpointTrustRoot,
     pub trusted_afir_keys: Vec<MlDsa65PublicKey>,
@@ -124,6 +125,7 @@ impl OfflineTrustRoot {
 /// 4. Optional Intel TDX quote + embedded DCAP collateral
 /// 5. Optional ZKML proof (fail-closed unless a backend feature is active)
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OfflineVerificationBundle {
     pub wer: MobileWER,
     pub mmr_proof: MmrProof,

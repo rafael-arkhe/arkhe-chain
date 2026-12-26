@@ -8,7 +8,6 @@ license.workspace = true
 arkhe-agi-invariant-plane = { workspace = true }
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 arkhe-learning = { path = "../arkhe-learning" }
-arkhe-memory = { path = "../../evidence/arkhe-memory" }
 arkhe-metacognition = { path = "../arkhe-metacognition" }
 arkhe-perception = { path = "../arkhe-perception" }
 arkhe-rag = { path = "../arkhe-rag" }

@@ -642,6 +642,105 @@ class DbArchEngineProtocol(Protocol):
         """Executa rollback atômico pós-`DENY` garantindo estado residual nulo (`DB-T31`)."""
         ...
 
+    def evaluate_durability_barrier(
+        self,
+        *,
+        profile: str,
+        mechanisms: Sequence[str],
+        recoverable_failures: Sequence[str],
+        fsynced_records: Sequence[str],
+        volatile_records: Sequence[str],
+    ) -> Mapping[str, Any]:
+        """Avalia barreira de durabilidade e recuperabilidade pós-crash (`DB-T03`)."""
+        ...
+
+    def validate_strict_jcs_payload(
+        self,
+        *,
+        raw_json: str,
+        candidate_payload: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Valida parsing JSON estrito e digest JCS canônico rejeitando NaN/NFC (`DB-T09`)."""
+        ...
+
+    def validate_schema_contract(
+        self,
+        *,
+        schema_name: str,
+        instance: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Valida instância contra JSON Schema fechado DB-ASI rejeitando drift (`DB-T10`)."""
+        ...
+
+    def evaluate_compaction_snapshot_pin(
+        self,
+        *,
+        protocol_epoch: int,
+        active_snapshots: Mapping[str, int],
+        replication_ack_seq: int,
+        audit_retention_seq: int,
+        acir_anchor_seq: int,
+        candidate_seqs: Sequence[int],
+    ) -> Mapping[str, Any]:
+        """Avalia retenção de versões sob snapshots ativos via watermark monotônico (`DB-T15`)."""
+        ...
+
+    def evaluate_tombstone_horizon(
+        self,
+        *,
+        protocol_epoch: int,
+        tombstone_seq: int,
+        older_level_seq: int,
+        active_snapshots: Mapping[str, int],
+        replication_ack_seq: int,
+        audit_retention_seq: int,
+        acir_anchor_seq: int,
+    ) -> Mapping[str, Any]:
+        """Avalia barreira de horizonte de tombstone via watermark monotônico (`DB-T16`)."""
+        ...
+
+    def evaluate_idempotent_commit_dedup(
+        self,
+        *,
+        partition_id: str,
+        tx_id: str,
+        protocol_epoch: int,
+        commit_seq: int,
+        fencing_token: int,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Avalia commit idempotente com deduplicação sob retry e reconciliação O0-I15 (`DB-T20`)."""
+        ...
+
+    def evaluate_sync_replica_divergence(
+        self,
+        *,
+        partition_id: str,
+        tx_id: str,
+        primary_epoch: int,
+        primary_seq: int,
+        replica_epoch: int,
+        replica_seq: int,
+        fencing_token: int,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Detecta divergência entre `commit_seq` primário e `lp_commit_seq` de réplica (`DB-T25`)."""
+        ...
+
+    def evaluate_split_brain_fencing(
+        self,
+        *,
+        partition_id: str,
+        tx_id: str,
+        active_fencing_token: int,
+        stale_fencing_token: int,
+        protocol_epoch: int,
+        commit_seq: int,
+        idempotency_payload_pr: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Rejeita escrita de líder obsoleto com `fencing_token` inferior ao vigente (`DB-T26`)."""
+        ...
+
 
 # =============================================================================
 # Catálogo Fechado Imutável `DB_PROTOCOL_CATALOG` (32 protocolos)
@@ -1057,15 +1156,15 @@ _RAW_DB_PROTOCOL_CATALOG: dict[DbProtocolId, DbProtocolCatalogEntry] = {
     ),
     DbProtocolId.DB_T30: DbProtocolCatalogEntry(
         protocol_id=DbProtocolId.DB_T30,
-        title="Aborto em fase prepare (2PC) libera bloqueios sem escrita parcial",
+        title="Determinismo de recuperação em 3 níveis (L1 MVCC, L2 JCS, L3 crash mid-recovery) + V6",
         db_asi_invariants=(DbAsiInvariantId.DB_ASI_I03, DbAsiInvariantId.DB_ASI_I15),
         threat_model_ids=(ThreatModelDbId.TM_DB_05,),
         operational_invariants=(OperationalInvariantId.O0_I21,),
-        enforcement_target="aaca_db_arch_engine::TwoPhasePrepareRollbackManager",
+        enforcement_target="aaca_db_recovery_verifier::verify_recovery_determinism_db_t30+V6",
         failure_injection_class="gate_and_rollback",
         reproval_criterion=(
-            "Reprova se falha durante prepare deixar locks retidos ou registros "
-            "parcialmente visíveis."
+            "Reprova se recuperação pós-crash divergir em L1 (MVCC), L2 (JCS bit-a-bit), "
+            "L3 (crash mid-recovery), violar passividade ou falhar na auditoria independente V6."
         ),
     ),
     DbProtocolId.DB_T31: DbProtocolCatalogEntry(
