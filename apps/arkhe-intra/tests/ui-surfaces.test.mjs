@@ -3642,8 +3642,23 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     devSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a user.refetch() e user.isFetching em caso de erro de sessão',
+  );
+  assert.match(
+    devSrc,
+    /user\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>\s*\)/,
+    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> enquanto user.isPending estiver ativo',
+  );
+  assert.match(
+    devSrc,
     /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
     'app/desenvolvimento/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
+  );
+  assert.match(
+    devSrc,
+    /effectiveSelected\s*&&\s*detail\.isError[\s\S]{0,600}<Notice\s+error>[\s\S]{0,600}disabled=\{detail\.isFetching\}[\s\S]{0,220}onClick=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}/,
+    'app/desenvolvimento/page.tsx deve oferecer retry inline via <Notice error> para detail.isError',
   );
   assert.match(
     devSrc,
@@ -4569,28 +4584,48 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
   );
 });
 
+test('DocumentDetail: seção Registro da versão no kernel usa QueryPanelState para native.isError e native.refetch', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  assert.equal(
+    /\{native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\s*\?\s*\(/.test(
+      docDetailSrc,
+    ),
+    false,
+    'components/document-detail.tsx não deve condicionar a seção nativa apenas a native.data?.configured, ocultando falhas de native.isError',
+  );
+
+  const nativeSectionMatch = docDetailSrc.match(
+    /\{native\.isError\s*\|\|\s*\(?native\.data\?\.configured[\s\S]*?<section className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
+  );
+  assert.ok(
+    nativeSectionMatch,
+    'components/document-detail.tsx deve renderizar a seção "Registro da versão no kernel" quando native.isError || native.data?.configured',
+  );
+
+  const nativeSection = nativeSectionMatch[0];
+  assert.match(
+    nativeSection,
+    /<QueryPanelState[\s\S]*?isPending=\{native\.isPending\}[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?>[\s\S]*?Registrar rascunho no kernel[\s\S]*?<\/QueryPanelState>/,
+    'seção "Registro da versão no kernel" deve envolver o conteúdo nativo com QueryPanelState ligado a native.isPending, native.isError, native.error, native.refetch() e native.isFetching',
+  );
+});
+
 test('DocumentDetail exibe aviso de erro com retry inline quando query native-draft falha', () => {
   const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
 
-  // 1. A query native-draft continua condicionada ao carregamento de doc.data
+  // 1. A query native-draft continua condicionada ao carregamento de doc.data com retry: false
   assert.match(
     docDetailSrc,
     /const\s+native\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['native-draft',\s*id\][\s\S]*?enabled:\s*Boolean\(doc\.data\)[\s\S]*?retry:\s*false/,
     'DocumentDetail deve manter query native-draft condicionada a Boolean(doc.data) com retry: false',
   );
 
-  // 2. O ramo native.isError renderiza painel explícito com Notice error e botão inline de retry
+  // 2. O ramo de erro usa QueryPanelState com mensagem em pt-BR e retry inline, preservando fallback null quando { configured: false }
   assert.match(
     docDetailSrc,
-    /\{native\.isError\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<Notice\s+error>[\s\S]*?native\.error\s+instanceof\s+Error[\s\S]*?Não foi possível consultar o status do registro nativo\.[\s\S]*?<\/Notice>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{native\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?>[\s\S]*?Tentar novamente[\s\S]*?<\/button>[\s\S]*?<\/section>\s*\)\s*:\s*native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\s*\?/,
-    'DocumentDetail deve exibir painel com Notice error e botão inline "Tentar novamente" (disabled={native.isFetching} / native.refetch()) quando native.isError for verdadeiro, diferenciando falha de { configured: false }',
-  );
-
-  // 3. Ambiente não configurado ({ configured: false }) continua resolvendo para null
-  assert.match(
-    docDetailSrc,
-    /native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\s*\?\s*\([\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
-    'DocumentDetail deve preservar fallback null quando native.data?.configured for falso',
+    /\{native\.isError\s*\|\|\s*\(native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\)\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<QueryPanelState[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?errorMessage="Não foi possível consultar o registro nativo desta versão no kernel\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?<\/QueryPanelState>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
+    'DocumentDetail deve exibir estado de erro com retry inline via QueryPanelState quando native.isError for verdadeiro e preservar fallback null quando native.data?.configured for falso',
   );
 });
 

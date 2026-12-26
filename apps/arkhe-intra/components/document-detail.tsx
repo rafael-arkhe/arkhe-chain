@@ -581,53 +581,45 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
             ) : null}
           </section>
 
-          {native.isError ? (
+          {native.isError || (native.data?.configured && (nativeRecord || d.state === 'draft')) ? (
             <section className="panel">
               <h2>Registro da versão no kernel</h2>
-              <Notice error>
-                {native.error instanceof Error && native.error.message.trim()
-                  ? native.error.message
-                  : 'Não foi possível consultar o status do registro nativo.'}
-              </Notice>
-              <button
-                type="button"
-                className="button secondary full"
-                disabled={native.isFetching}
-                onClick={() => void native.refetch()}
+              <QueryPanelState
+                isPending={native.isPending}
+                isError={native.isError}
+                error={native.error}
+                errorMessage="Não foi possível consultar o registro nativo desta versão no kernel."
+                onRetry={() => void native.refetch()}
+                retryDisabled={native.isFetching}
               >
-                Tentar novamente
-              </button>
-            </section>
-          ) : native.data?.configured && (nativeRecord || d.state === 'draft') ? (
-            <section className="panel">
-              <h2>Registro da versão no kernel</h2>
-              <p>
-                {nativeRecord?.receipt
-                  ? 'Esta versão possui um recibo nativo conferido.'
-                  : nativeRecord
-                    ? 'Pedido preservado. Consulte novamente para confirmar o registro.'
-                    : 'Registre uma cópia identificável deste rascunho na trilha nativa.'}
-              </p>
-              {nativeRecord?.receipt ? (
-                <Digest value={nativeRecord.receipt.record_hash} />
-              ) : u?.role === 'owner' || (u?.role === 'author' && u.id === d.authorId) ? (
-                <button
-                  className="button full"
-                  disabled={busy}
-                  onClick={() =>
-                    void operation(async () => {
-                      await api(`documents/${id}/native-draft`, {});
-                      setSuccess('Versão registrada; recibo e bytes canônicos conferidos no runtime.');
-                    })
-                  }
-                >
-                  {busy ? 'Conferindo…' : nativeRecord ? 'Reconciliar registro' : 'Registrar rascunho no kernel'}
-                </button>
-              ) : null}
-              <p>
-                O registro identifica o rascunho. Aprovação e publicação continuam exigindo suas próprias assinaturas e
-                verificações.
-              </p>
+                <p>
+                  {nativeRecord?.receipt
+                    ? 'Esta versão possui um recibo nativo conferido.'
+                    : nativeRecord
+                      ? 'Pedido preservado. Consulte novamente para confirmar o registro.'
+                      : 'Registre uma cópia identificável deste rascunho na trilha nativa.'}
+                </p>
+                {nativeRecord?.receipt ? (
+                  <Digest value={nativeRecord.receipt.record_hash} />
+                ) : u?.role === 'owner' || (u?.role === 'author' && u.id === d.authorId) ? (
+                  <button
+                    className="button full"
+                    disabled={busy}
+                    onClick={() =>
+                      void operation(async () => {
+                        await api(`documents/${id}/native-draft`, {});
+                        setSuccess('Versão registrada; recibo e bytes canônicos conferidos no runtime.');
+                      })
+                    }
+                  >
+                    {busy ? 'Conferindo…' : nativeRecord ? 'Reconciliar registro' : 'Registrar rascunho no kernel'}
+                  </button>
+                ) : null}
+                <p>
+                  O registro identifica o rascunho. Aprovação e publicação continuam exigindo suas próprias assinaturas e
+                  verificações.
+                </p>
+              </QueryPanelState>
             </section>
           ) : null}
 

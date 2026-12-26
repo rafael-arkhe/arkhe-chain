@@ -10,6 +10,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IBitLlmReceiptValidator} from "../src/IBitLlmReceiptValidator.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
+import {IModelVersionPromotionTarget} from "../src/IModelVersionPromotionTarget.sol";
 import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
@@ -2475,12 +2476,28 @@ contract ActionGateTest is Test {
         policyReg.pinSkill(skillId, skillHash);
         gate.setPolicyRegistry(policyReg);
 
+        bytes32 openProvenanceHash = keccak256("hf://arkhe/open-weight-agency-test@v1");
+
         registry.setModel(openEpistemicModelId, address(mockModel));
+        registry.bindOpenWeightBundleSpec(
+            openEpistemicModelId,
+            openProvenanceHash,
+            weightsHash,
+            IModelVersionPromotionTarget.AgencyThreshold.GATED_EXECUTION,
+            false
+        );
         registry.setOpenWeightSpec(
             openEpistemicModelId, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, weightsHash
         );
 
         registry.setModel(openInfraModelId, address(mockModel));
+        registry.bindOpenWeightBundleSpec(
+            openInfraModelId,
+            openProvenanceHash,
+            weightsHash,
+            IModelVersionPromotionTarget.AgencyThreshold.GATED_EXECUTION,
+            false
+        );
         registry.setOpenWeightSpec(
             openInfraModelId, true, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, weightsHash
         );

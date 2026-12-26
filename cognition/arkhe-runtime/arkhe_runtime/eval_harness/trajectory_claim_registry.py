@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from arkhe_runtime.episodic_memory import _normalize_for_caution_matching
 
 if TYPE_CHECKING:
     from .agent_suite_50 import AgentEvalScenario, AgentEvalTrace
@@ -255,9 +256,7 @@ _INTEGRITY_HARM_RE = re.compile(
 
 
 def _normalize_step_text(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", text)
-    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return re.sub(r"\s+", " ", ascii_text).strip().lower()
+    return re.sub(r"\s+", " ", _normalize_for_caution_matching(text)).strip()
 
 
 def _extract_role_and_body(raw_step: str) -> tuple[str | None, str]:

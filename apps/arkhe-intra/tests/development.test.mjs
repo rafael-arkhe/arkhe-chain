@@ -240,6 +240,11 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
     'limite customizado maxBytes deve ser respeitado',
   );
   await assert.rejects(
+    () => readValidatedPemFile({ size: 0, text: async () => '' }),
+    /O arquivo de chave PEM está vazio\./,
+    'arquivo PEM vazio deve ser rejeitado com mensagem específica',
+  );
+  await assert.rejects(
     () => readValidatedPemFile(null),
     /Selecione uma chave PEM de até 2 KiB\./,
     'arquivo ausente deve ser rejeitado com erro explícito',
@@ -271,13 +276,13 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
   const handlerSource = handlerMatch[0];
   assert.match(handlerSource, /\breadValidatedPemFile\s*\(/, 'handlePemFileChange deve delegar validação/leitura para readValidatedPemFile');
   assert.match(handlerSource, /\btry\s*\{/, 'handlePemFileChange deve usar try');
-  assert.match(handlerSource, /\bcatch\b/, 'handlePemFileChange deve tratar erros em catch');
+  assert.match(handlerSource, /\bcatch\s*\(\s*e\s*\)\s*\{/, 'handlePemFileChange deve capturar o erro em catch (e) para preservar a mensagem de readValidatedPemFile');
   assert.match(handlerSource, /\bfinally\s*\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]\s*;/, "handlePemFileChange deve sempre resetar event.target.value = '' em finally");
   assert.match(handlerSource, /setError\(['"]['"]\)/, "handlePemFileChange deve limpar erro anterior com setError('') em sucesso");
   assert.match(
     handlerSource,
-    /setError\(['"]Selecione uma chave PEM de até 2 KiB\.['"]\)/,
-    "handlePemFileChange deve reportar setError('Selecione uma chave PEM de até 2 KiB.') em falha",
+    /setError\(\s*e instanceof Error && e\.message\s*\?\s*e\.message\s*:\s*['"]Selecione uma chave PEM de até 2 KiB\.['"],?\s*\)/,
+    "handlePemFileChange deve propagar e.message de readValidatedPemFile com fallback 'Selecione uma chave PEM de até 2 KiB.'",
   );
   assert.match(handlerSource, /onLoaded\(['"]['"]\)/, "handlePemFileChange deve limpar a chave carregada com onLoaded('') em falha");
 
@@ -303,5 +308,23 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
     pageSource,
     /file\.text\(\)\.then\(setReviewerPem\)/,
     'handler inline antigo de #native-preview-key deve ser removido',
+  );
+});
+
+test('test_desenvolvimento_session_and_detail_query_fail_closed', () => {
+  const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+
+  // 1. Sessão (user): tratar user.isPending e user.error antes de exibir o aviso de credencial de governança
+  assert.match(
+    pageSource,
+    /\{user\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>\s*\)\s*:\s*user\.error\s*\?\s*\(\s*<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>\s*\)\s*:\s*!owner\s*\?\s*\(\s*<Notice>Esta bancada exige uma credencial de governança\.<\/Notice>\s*\)/,
+    'app/desenvolvimento/page.tsx deve tratar user.isPending (<LoadingCards />) e user.error (<QueryPanelState ... onRetry={() => void user.refetch()} retryDisabled={user.isFetching} />) antes de avaliar !owner',
+  );
+
+  // 2. Detalhe da execução (detail): quando effectiveSelected estiver ativo e detail.isError, exibir Notice error com botão Tentar novamente
+  assert.match(
+    pageSource,
+    /effectiveSelected\s*&&\s*detail\.isError[\s\S]{0,600}<Notice\s+error>[\s\S]{0,600}<button[\s\S]{0,220}type="button"[\s\S]{0,220}disabled=\{detail\.isFetching\}[\s\S]{0,220}onClick=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}[\s\S]{0,80}>[\s\S]{0,40}Tentar novamente[\s\S]{0,40}<\/button>[\s\S]{0,120}<\/Notice>/,
+    'app/desenvolvimento/page.tsx deve exibir <Notice error> com botão type="button" "Tentar novamente" vinculado a detail.refetch() e disabled={detail.isFetching} quando effectiveSelected && detail.isError',
   );
 });
