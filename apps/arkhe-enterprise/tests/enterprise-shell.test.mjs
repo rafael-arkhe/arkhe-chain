@@ -16,6 +16,7 @@ import {
   mergeIntermediateFiles,
   mergeIntermediatePems,
   persistProfilePreference,
+  resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
   validateCertificatePemFile,
   validatePemChainDraft,
@@ -1339,5 +1340,19 @@ test('EnterpriseProvider: logout fail-closed via useLogoutAction e retry travado
     ctxSrc,
     /if\s*\(\s*enterpriseQuery\.isError\s*\)[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{enterpriseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+enterpriseQuery\.refetch\(\)\}[\s\S]*?>\s*\{enterpriseQuery\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
     'botão Tentar novamente no erro do portal em components/enterprise-context.tsx deve declarar type="button", disabled={enterpriseQuery.isFetching} e label condicional "Tentando novamente…"',
+  );
+});
+
+test('resolveEnterpriseDashboardViewState cobre transições loading, error, empty e ready', () => {
+  const transitions = [
+    { isPending: true, isError: false, isFetching: true, data: undefined },
+    { isPending: false, isError: true, isFetching: false, data: undefined },
+    { isPending: false, isError: true, isFetching: true, data: undefined },
+    { isPending: false, isError: false, isFetching: false, data: { documents: [] } },
+    { isPending: false, isError: false, isFetching: false, data: { documents: [{ id: 'doc-1' }] } },
+  ];
+  assert.deepEqual(
+    transitions.map(state => resolveEnterpriseDashboardViewState(state)),
+    ['loading', 'error', 'error', 'empty', 'ready'],
   );
 });
