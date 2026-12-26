@@ -27,6 +27,8 @@ pub enum ReceiptError {
     InvalidSignature,
     #[error("Falha de serialização canônica do recibo: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Falha de desserialização JSON estrita: {0}")]
+    StrictJson(#[from] arkhe_core::CanonicalError),
     #[error("Falha de E/S ao carregar registro de chaves do avaliador: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -281,7 +283,7 @@ impl EvaluatorKeyRegistry {
 
     pub fn load_from_json_file<P: AsRef<Path>>(path: P) -> Result<Self, ReceiptError> {
         let raw = std::fs::read_to_string(path)?;
-        let parsed: KeyRegistryFile = serde_json::from_str(&raw)?;
+        let parsed: KeyRegistryFile = arkhe_core::from_strict_json_slice(raw.as_bytes())?;
         let mut trusted = Vec::with_capacity(parsed.trusted_pubkeys.len());
         for hex_pk in parsed.trusted_pubkeys {
             trusted.push(parse_pubkey_hex(&hex_pk)?);
@@ -481,5 +483,33 @@ pub(crate) mod tests {
             registry.verify_receipt(&receipt, Some(&"a".repeat(64))),
             Err(ReceiptError::EmptyTrustedKeys | ReceiptError::RevokedEvaluatorKey(_))
         ));
+    }
+
+    #[test]
+    fn test_key_registry_load_rejects_duplicate_json_keys() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-key-registry-dup-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dup_json = format!(r#"{{"trusted_pubkeys":["{pk_hex}"],"trusted_pubkeys":[]}}"#);
+        std::fs::write(&path, dup_json).unwrap();
+
+        let err = EvaluatorKeyRegistry::load_from_json_file(&path)
+            .expect_err("load_from_json_file deve rejeitar chaves JSON duplicadas");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            matches!(
+                err,
+                ReceiptError::StrictJson(arkhe_core::CanonicalError::DuplicateJsonKey(ref key))
+                    if key == "trusted_pubkeys"
+            ),
+            "esperado ReceiptError::StrictJson(DuplicateJsonKey(\"trusted_pubkeys\")), obtido {err:?}"
+        );
     }
 }

@@ -44,24 +44,103 @@ jobs:
       format_check_command: npm run format:check
 
   melodic-lab-ng-lint:
-    name: Angular ESLint (apps/melodic-lab)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
-    with:
-      working_directory: .
-      package_manager: pnpm
-      node_version: "24"
-      install_command: pnpm install --frozen-lockfile --filter @arkhe/melodic-lab...
-      lint_command: pnpm --filter @arkhe/melodic-lab lint && pnpm --filter @arkhe/melodic-lab test:api
+    name: Angular ESLint, E2E Trusted Types & XSS-Gate (apps/melodic-lab)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Install locked dependencies for @arkhe/melodic-lab
+        run: pnpm install --frozen-lockfile --filter @arkhe/melodic-lab... --filter @arkhe/intra...
+      - name: Build workspace prerequisites (@arkhe/melodic-lab)
+        run: |
+          pnpm --filter @arkhe/tokens build
+          pnpm --filter @arkhe/i18n-pt-br build
+          pnpm --filter @arkhe/offline-web-policy build
+      - name: Run Angular lint, typecheck, build and API tests (@arkhe/melodic-lab)
+        run: |
+          pnpm --filter @arkhe/melodic-lab run lint
+          pnpm --filter @arkhe/melodic-lab run typecheck
+          pnpm --filter @arkhe/melodic-lab run build
+          pnpm --filter @arkhe/melodic-lab run test:api
+      - name: Install Playwright Chromium (@arkhe/melodic-lab)
+        run: pnpm --filter @arkhe/melodic-lab exec playwright install --with-deps chromium
+      - name: Run Trusted Types E2E evidence probe (Chromium)
+        run: pnpm --filter @arkhe/melodic-lab run test:e2e:tt
+      - name: Export persisted CSP 7d telemetry artifact (@arkhe/melodic-lab)
+        run: |
+          pnpm --filter @arkhe/melodic-lab exec node -e "import('@arkhe/offline-web-policy').then(({ createSqliteCspReportStore }) => { const s = createSqliteCspReportStore('melodic-lab', '.data/melodic-lab-csp-reports.sqlite'); s.purgeExpired(Date.now()); s.close(); })"
+          pnpm --filter @arkhe/melodic-lab run export:telemetry
+      - name: Run XSS-Gate v1.0 (fail-closed)
+        run: pnpm --filter @arkhe/melodic-lab run xss:gate
+      - name: Upload xss_audit_report.yaml (@arkhe/melodic-lab)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: melodic-lab-xss-audit-report
+          path: |
+            apps/melodic-lab/xss_audit_report.yaml
+            apps/melodic-lab/test-results/trusted-types-evidence.json
+            apps/melodic-lab/test-results/trusted-types-telemetry-7d.json
+          if-no-files-found: error
+          retention-days: 14
 
   preflight-ng-lint:
-    name: Angular ESLint (apps/preflight)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
-    with:
-      working_directory: .
-      package_manager: pnpm
-      node_version: "24"
-      install_command: pnpm install --frozen-lockfile --filter @arkhe/preflight-ui...
-      lint_command: pnpm --filter @arkhe/preflight-ui lint && pnpm --filter @arkhe/preflight-ui test:api
+    name: Angular ESLint, E2E Trusted Types & XSS-Gate (apps/preflight)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Install locked dependencies for @arkhe/preflight-ui
+        run: pnpm install --frozen-lockfile --filter @arkhe/preflight-ui... --filter @arkhe/intra...
+      - name: Build workspace prerequisites (@arkhe/preflight-ui)
+        run: |
+          pnpm --filter @arkhe/i18n-pt-br build
+          pnpm --filter @arkhe/offline-web-policy build
+      - name: Run Angular lint, typecheck, build and API tests (@arkhe/preflight-ui)
+        run: |
+          pnpm --filter @arkhe/preflight-ui run lint
+          pnpm --filter @arkhe/preflight-ui run typecheck
+          pnpm --filter @arkhe/preflight-ui run build
+          pnpm --filter @arkhe/preflight-ui run test:api
+      - name: Install Playwright Chromium (@arkhe/preflight-ui)
+        run: pnpm --filter @arkhe/preflight-ui exec playwright install --with-deps chromium
+      - name: Run Trusted Types E2E evidence probe (Chromium)
+        run: pnpm --filter @arkhe/preflight-ui run test:e2e:tt
+      - name: Export persisted CSP 7d telemetry artifact (@arkhe/preflight-ui)
+        run: |
+          pnpm --filter @arkhe/preflight-ui exec node -e "import('@arkhe/offline-web-policy').then(({ createSqliteCspReportStore }) => { const s = createSqliteCspReportStore('preflight', '.data/preflight-csp-reports.sqlite'); s.purgeExpired(Date.now()); s.close(); })"
+          pnpm --filter @arkhe/preflight-ui run export:telemetry
+      - name: Run XSS-Gate v1.0 (fail-closed)
+        run: pnpm --filter @arkhe/preflight-ui run xss:gate
+      - name: Upload xss_audit_report.yaml (@arkhe/preflight-ui)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preflight-xss-audit-report
+          path: |
+            apps/preflight/xss_audit_report.yaml
+            apps/preflight/test-results/trusted-types-evidence.json
+            apps/preflight/test-results/trusted-types-telemetry-7d.json
+          if-no-files-found: error
+          retention-days: 14
 
   enterprise-typecheck:
     name: TypeScript Typecheck & XSS-Gate (apps/arkhe-enterprise)
