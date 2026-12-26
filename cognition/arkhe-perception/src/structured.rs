@@ -105,7 +105,10 @@ pub fn observe_verified_candidate(
     validate_json_with_llguidance(&schema, raw_json)?;
 
     let candidate: PerceptionCandidate =
-        serde_json::from_slice(raw_json).map_err(|_| "perception candidate schema mismatch")?;
+        crate::parse_json_slice_strict(raw_json).map_err(|err| match err {
+            crate::StrictJsonError::DuplicateKey(_) => "duplicate JSON key in perception candidate",
+            crate::StrictJsonError::InvalidJson(_) => "perception candidate schema mismatch",
+        })?;
     if candidate.domain.trim().is_empty()
         || candidate.summary.trim().is_empty()
         || candidate.facts.is_empty()
