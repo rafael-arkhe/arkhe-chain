@@ -606,6 +606,10 @@ const PHONE_RE = /(?:\+55\s?)?(?:\(\d{2}\)\s?|\b(?:[1-9][1-9])[\s.-])(?:9\d{4}|\
 
 const PII_CATEGORIES = Object.freeze(['cpf', 'cnpj', 'email', 'phone']);
 const VALID_PII_CATEGORIES = new Set(PII_CATEGORIES);
+const UNICODE_FORMAT_RE = /\p{Cf}/gu;
+const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g;
+const UNICODE_SPACE_RE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
+const FULLWIDTH_ASCII_RE = /[\uFF01-\uFF5E]/g;
 
 /**
  * Normaliza deterministicamente texto antes da varredura de PII (disciplina F0.1
@@ -627,7 +631,13 @@ export function normalizeForPiiScan(value) {
   if (typeof value !== 'string' || value.length === 0) {
     return typeof value === 'string' ? value : '';
   }
-  return value.normalize('NFC');
+  return value
+    .normalize('NFC')
+    .replace(UNICODE_FORMAT_RE, '')
+    .replace(UNICODE_DASH_RE, '-')
+    .replace(UNICODE_SPACE_RE, ' ')
+    .replace(FULLWIDTH_ASCII_RE, (ch) => ch.normalize('NFKC'))
+    .normalize('NFC');
 }
 
 /**
@@ -683,7 +693,7 @@ export function redactPiiText(input) {
   }
 
   const counts = { cpf: 0, cnpj: 0, email: 0, phone: 0, total: 0 };
-  let text = input;
+  let text = normalizeForPiiScan(input);
 
   text = text.replace(EMAIL_RE, () => {
     counts.email += 1;
@@ -729,7 +739,7 @@ export function redactPiiText(input) {
 
   counts.total = counts.cpf + counts.cnpj + counts.email + counts.phone;
   return {
-    text,
+    text: counts.total > 0 ? text : input,
     redacted: counts.total > 0,
     counts,
   };
