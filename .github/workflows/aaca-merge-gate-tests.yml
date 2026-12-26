@@ -10,6 +10,9 @@ on:
       - 'scripts/tests/test_merge_protocol_f1_f5.py'
       - '.github/workflows/aaca-merge-gate-tests.yml'
   workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -21,7 +22,7 @@ from typing import Any
 
 try:
     from jsonschema import Draft202012Validator, FormatChecker
-except ImportError:  # pragma: no cover - fail-closed quando jsonschema esta ausente
+except ImportError:  # pragma: no cover - fallback stdlib fail-closed quando jsonschema esta ausente
     Draft202012Validator = None  # type: ignore[assignment,misc]
     FormatChecker = None  # type: ignore[assignment,misc]
 
@@ -39,29 +40,95 @@ ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_
 
 
 @lru_cache(maxsize=1)
+def _authorization_schema() -> dict[str, Any]:
+    schema_path = SCHEMA_DIR / SCHEMA_FILES["authorization"]
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(schema, dict):
+        raise ValueError("authorization-record schema must be a JSON object")
+    return schema
+
+
+@lru_cache(maxsize=1)
 def _authorization_validator() -> Any:
     if Draft202012Validator is None or FormatChecker is None:
         return None
-    schema_path = SCHEMA_DIR / SCHEMA_FILES["authorization"]
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema = _authorization_schema()
     Draft202012Validator.check_schema(schema)
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
 
+def _validate_authorization_record_stdlib(authorization: Any, schema: dict[str, Any]) -> list[str]:
+    """Validador stdlib fail-closed equivalente a authorization-record.schema.json."""
+    if not isinstance(authorization, dict):
+        return ["authorization-record:$:registro de autorizacao deve ser um objeto JSON"]
+
+    errors: list[str] = []
+    properties = schema.get("properties")
+    required = schema.get("required")
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        return ["authorization-record:$:schema authorization-record invalido"]
+
+    if schema.get("additionalProperties") is False:
+        extra_keys = sorted(set(authorization) - set(properties))
+        if extra_keys:
+            errors.append(f"authorization-record:$:propriedades adicionais nao permitidas: {extra_keys}")
+
+    for req_key in required:
+        if req_key not in authorization:
+            errors.append(f"authorization-record:$:campo obrigatorio ausente: {req_key}")
+
+    if authorization.get("authorization_type") == "MERGE_AUTHORIZED":
+        for cond_key in ("target_branch", "candidate_sha"):
+            if cond_key not in authorization:
+                errors.append(f"authorization-record:$:campo obrigatorio para MERGE_AUTHORIZED ausente: {cond_key}")
+
+    for key, value in authorization.items():
+        prop_spec = properties.get(key)
+        if not isinstance(prop_spec, dict):
+            continue
+        if "const" in prop_spec and value != prop_spec["const"]:
+            errors.append(f"authorization-record:$.{key}:valor deve ser {prop_spec['const']!r}")
+        if "enum" in prop_spec and value not in prop_spec["enum"]:
+            errors.append(f"authorization-record:$.{key}:valor fora do enum permitido")
+        expected_type = prop_spec.get("type")
+        if expected_type is not None:
+            allowed = expected_type if isinstance(expected_type, list) else [expected_type]
+            type_ok = False
+            for t in allowed:
+                if t == "string" and isinstance(value, str):
+                    type_ok = True
+                elif t == "boolean" and isinstance(value, bool):
+                    type_ok = True
+                elif t == "null" and value is None:
+                    type_ok = True
+            if not type_ok:
+                errors.append(f"authorization-record:$.{key}:tipo invalido")
+                continue
+        if isinstance(value, str):
+            min_length = prop_spec.get("minLength")
+            if isinstance(min_length, int) and len(value) < min_length:
+                errors.append(f"authorization-record:$.{key}:comprimento minimo {min_length} violado")
+            pattern = prop_spec.get("pattern")
+            if isinstance(pattern, str) and re.search(pattern, value) is None:
+                errors.append(f"authorization-record:$.{key}:padrao regex violado")
+            if prop_spec.get("format") == "date-time" and _parse_iso_utc(value) is None:
+                errors.append(f"authorization-record:$.{key}:formato date-time ISO-8601 invalido")
+
+    return errors
+
+
 def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
     """Valida registro de autorizacao contra schemas/merge-protocol/authorization-record.schema.json (fail-closed)."""
-    if Draft202012Validator is None or FormatChecker is None:
-        return ["validador jsonschema indisponivel para authorization-record"]
     try:
-        validator = _authorization_validator()
+        if Draft202012Validator is not None and FormatChecker is not None:
+            validator = _authorization_validator()
+            return [
+                f"authorization-record:{error.json_path}:{error.message}"
+                for error in validator.iter_errors(authorization)
+            ]
+        return _validate_authorization_record_stdlib(authorization, _authorization_schema())
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         return [f"erro ao carregar schema authorization-record: {type(exc).__name__}"]
-    if validator is None:
-        return ["validador jsonschema indisponivel para authorization-record"]
-    return [
-        f"authorization-record:{error.json_path}:{error.message}"
-        for error in validator.iter_errors(authorization)
-    ]
 
 
 def canonical_sha256(obj: dict[str, Any], exclude_key: str) -> str:
