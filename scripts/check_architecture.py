@@ -65,6 +65,48 @@ REQUIRED_CONNECTOR_SLA_FIELDS = (
     "rto_seconds",
     "max_retries",
 )
+CONNECTOR_BLUEPRINT_ROOT_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "required_connectors",
+        "schema",
+        "connectors",
+    }
+)
+CONNECTOR_ENTRY_ALLOWED_KEYS = frozenset(
+    {
+        "diagram_ref",
+        "sla",
+        "multi_endpoint_failover",
+        "fail_closed_modes",
+        "integration_test_refs",
+    }
+)
+CONNECTOR_SLA_ALLOWED_KEYS = frozenset(REQUIRED_CONNECTOR_SLA_FIELDS)
+CONNECTOR_FAILOVER_ALLOWED_KEYS = frozenset({"supported", "status", "config_field"})
+SLO_BUDGETS_ROOT_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "source_blueprints",
+        "connectors",
+        "services",
+        "profiles",
+    }
+)
+SLO_CONNECTOR_ALLOWED_KEYS = frozenset({"p95_ms", "p99_ms", "timeout_ms", "max_error_rate"})
+SLO_SERVICE_ALLOWED_KEYS = frozenset(
+    {
+        "blueprint_ref",
+        "default_base_url",
+        "p95_ms",
+        "p99_ms",
+        "timeout_ms",
+        "max_error_rate",
+        "routes",
+    }
+)
 CONNECTOR_MAX_TIMEOUT_MS = {
     "agievm": 5000,
     "juno": 10000,
