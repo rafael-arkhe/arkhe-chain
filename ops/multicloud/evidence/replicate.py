@@ -38,7 +38,13 @@ def sha(data):
 
 
 def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode()
 
 
 def load_manifest(raw, public_key, tenant, stream):
@@ -305,7 +311,8 @@ def main():
                 args.stream,
                 verify,
                 args.previous_receipt,
-            )
+            ),
+            allow_nan=False,
         )
     )
 
