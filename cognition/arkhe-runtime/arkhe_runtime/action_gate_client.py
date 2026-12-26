@@ -187,6 +187,7 @@ TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
 TERMINAL_STATE_HOLD = "HOLD"
 TRAJECTORY_STEP_ORIGIN = 0
+HTN_ONCHAIN_STEP_ORIGIN = 1
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
@@ -2425,6 +2426,29 @@ class ActionGateClient:
             )
             return rejected, None, verdict
         return None, candidate, verdict
+
+    @staticmethod
+    def map_onchain_step_index(step_index: int, *, enable_htn_step: bool) -> int:
+        """Mapeia `step_index` 0-based do runtime (`TRAJ-G1`) para o índice esperado on-chain.
+
+        Contrato de compatibilidade `TRAJ-G1` <-> `HtnStepVerifier.sol`:
+        - O avaliador off-chain (`DefaultTrajectorySafetyEvaluator` e `ActionGateTrajectorySession`)
+          exige índices 0-based contíguos (`0, 1, 2, ...`, `TRAJECTORY_STEP_ORIGIN = 0`).
+        - Quando `enable_htn_step=True` (`CAP_HTN_STEP`), `HtnStepVerifier.sol` exige `stepIndex`
+          1-based contíguo (`1, 2, 3, ...`, `HTN_ONCHAIN_STEP_ORIGIN = 1`), rejeitando `0` com
+          `REJECTED_HTN_STEP_OUT_OF_ORDER`.
+        """
+        if isinstance(step_index, bool) or not isinstance(step_index, int):
+            raise ValueError(
+                f"FAIL_CLOSED: step_index deve ser inteiro, recebido {type(step_index).__name__}."
+            )
+        if not enable_htn_step:
+            return step_index
+        if step_index < TRAJECTORY_STEP_ORIGIN:
+            raise ValueError(
+                f"FAIL_CLOSED: step_index negativo ({step_index}) incompatível com HtnStepVerifier 1-based."
+            )
+        return step_index + (HTN_ONCHAIN_STEP_ORIGIN - TRAJECTORY_STEP_ORIGIN)
 
     def execute_action(
         self,
