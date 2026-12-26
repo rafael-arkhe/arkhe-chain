@@ -1,30 +1,34 @@
-# AACA read-only merge gate (F1–F5)
+# Portão de merge somente leitura AACA (F1–F5)
+
+> Versão de referência em inglês: [`F1-F5-IMPLEMENTATION.en.md`](./F1-F5-IMPLEMENTATION.en.md).
 
 Status: `DRAFT` / `NOT_FROZEN` / `NOT_IMPLEMENTED_AS_PRODUCTION_CONTROL`.
 
-This package provides four JSON Schema Draft 2020-12 contracts and a read-only
-preflight evaluator. It reads four JSON documents, validates their schemas and
-cross-document consistency, and writes one JSON result to stdout.
+Este pacote fornece quatro contratos em JSON Schema Draft 2020-12 e um avaliador de
+preflight somente leitura. Ele lê quatro documentos JSON, valida seus schemas e a
+consistência cruzada entre documentos, e escreve um único resultado JSON na saída
+padrão (`stdout`).
 
-It does **not** call GitHub APIs, change refs, create or close PRs, merge, delete,
-archive, deploy, execute subprocesses, or write evidence files. It is not an
-authorization service. Even `ELIGIBLE_FOR_HUMAN_MERGE_DECISION` is only a
-preflight result and never performs an action.
+Ele **não** chama APIs do GitHub, não altera refs, não cria nem fecha PRs, não faz
+merge, não remove, não arquiva, não realiza deploy, não executa subprocessos e não
+grava arquivos de evidência. Ele não é um serviço de autorização. Mesmo
+`ELIGIBLE_FOR_HUMAN_MERGE_DECISION` é apenas um resultado de preflight e nunca
+executa uma ação.
 
-The gate checks the presence of an externally verified provenance record; it
-does not re-verify Cosign/Sigstore signatures or SLSA attestations. Its output
-explicitly reports `external_attestation_reverified: false`.
+O portão verifica a presença de um registro de proveniência verificado externamente;
+ele não reverifica assinaturas Cosign/Sigstore nem atestações SLSA. Sua saída
+reporta explicitamente `external_attestation_reverified: false`.
 
-## Inputs
+## Entradas
 
 - `merge-readiness-manifest.schema.json`
 - `invariant-impact-matrix.schema.json`
 - `authorization-record.schema.json`
 - `merge-decision-record.schema.json`
 
-## Run
+## Execução
 
-Install `jsonschema==4.26.0`, then:
+Instale `jsonschema==4.26.0` e, em seguida, execute:
 
 ```bash
 python ops/merge_gate/action_gate.py \
@@ -34,16 +38,17 @@ python ops/merge_gate/action_gate.py \
   --decision decision.json
 ```
 
-Exit code `2` means `BLOCKED`; exit code `0` means the documents reached a non-blocked
-preflight state for the next human decision. Neither exit code is a merge operation.
+O código de saída `2` significa `BLOCKED`; o código de saída `0` significa que os
+documentos atingiram um estado de preflight não bloqueado para a próxima decisão
+humana. Nenhum dos códigos de saída representa uma operação de merge.
 
-## Tests
+## Testes
 
 ```bash
 python -m unittest scripts.tests.test_aaca_merge_action_gate -v
 ```
 
-The tests include schema validation and negative cases for missing/unknown
-fields, mismatched SHAs, expired/revoked/wrong-scope authorization, missing or
-failed evidence, unknown invariant impact, reviewer conflicts, and SHA-bound
-review approval.
+Os testes incluem validação de schema e casos negativos para campos ausentes ou
+desconhecidos, SHAs divergentes, autorização expirada, revogada ou com escopo
+incorreto, evidência ausente ou com falha, impacto em invariante desconhecido,
+conflitos de revisores e aprovação de revisão vinculada ao SHA.
