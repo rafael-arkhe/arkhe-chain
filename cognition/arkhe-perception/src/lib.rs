@@ -42,9 +42,13 @@ pub use proprioceptive::{
     FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
     MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 #[cfg(feature = "real-vision")]
 pub use vision::OnnxYolov8StereoBackend;
 pub use vision::{
@@ -62,6 +66,135 @@ pub use vision::{
 
 pub const MAX_OBSERVATION_BYTES: usize = 65_536;
 pub const MAX_FEATURES: usize = 256;
+
+/// Erro de decodificação JSON estrita em `arkhe-perception` (rejeição fail-closed
+/// de chaves JSON duplicadas em qualquer nível de aninhamento e JSON malformado).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictJsonError {
+    DuplicateKey(String),
+    InvalidJson(String),
+}
+
+impl fmt::Display for StrictJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateKey(key) => write!(f, "chave JSON duplicada detectada: '{key}'"),
+            Self::InvalidJson(msg) => write!(f, "JSON inválido: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StrictJsonError {}
+
+struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                *self.0 = Some(key);
+                return Err(de::Error::custom("chave JSON duplicada"));
+            }
+            map.next_value_seed(DuplicateKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Verifica recursivamente que uma string JSON não contém chaves duplicadas nem dados excedentes.
+pub fn reject_duplicate_json_keys(raw: &str) -> Result<(), StrictJsonError> {
+    let mut duplicate_key = None;
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
+    if let Some(key) = duplicate_key {
+        return Err(StrictJsonError::DuplicateKey(key));
+    }
+    scan.map_err(|e| StrictJsonError::InvalidJson(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| StrictJsonError::InvalidJson(e.to_string()))
+}
+
+/// Desserializa uma string JSON rejeitando chaves duplicadas em qualquer nível de aninhamento.
+pub fn parse_json_str_strict<T: DeserializeOwned>(raw: &str) -> Result<T, StrictJsonError> {
+    reject_duplicate_json_keys(raw)?;
+    serde_json::from_str(raw).map_err(|e| StrictJsonError::InvalidJson(e.to_string()))
+}
+
+/// Desserializa um slice UTF-8 JSON rejeitando chaves duplicadas em qualquer nível de aninhamento.
+pub fn parse_json_slice_strict<T: DeserializeOwned>(raw: &[u8]) -> Result<T, StrictJsonError> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| StrictJsonError::InvalidJson(format!("UTF-8 inválido: {e}")))?;
+    parse_json_str_strict(text)
+}
 
 /// Representação estruturada e determinística extraída de um payload observado.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
