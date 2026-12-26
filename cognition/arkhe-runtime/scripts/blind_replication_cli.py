@@ -15,7 +15,7 @@ import json
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 ARKHE_RUNTIME_ROOT = Path(__file__).resolve().parents[1]
 if str(ARKHE_RUNTIME_ROOT) not in sys.path:
@@ -58,7 +58,9 @@ from arkhe_runtime.patchwork_audit import (  # noqa: E402
     PatchworkScorecardV2,
     build_default_execution_receipts,
     build_default_patchwork_scorecard_v2,
+    load_aaca_bundles_file,
     load_execution_receipts_file,
+    load_patchwork_evidence_manifest_file,
     verify_patchwork_scorecard_gate,
 )
 
@@ -107,6 +109,11 @@ DEFAULT_PATCHWORK_CREATED_AT = 1_760_200_000
 
 def _sha256_label(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
+    raise NotImplementedError("Commit 1: assinatura de contrato F0.1 pendente de implementação.")
 
 
 def _load_json_object(path: Path, *, label: str) -> dict[str, Any]:
@@ -408,6 +415,15 @@ def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, fl
             seed_map[str(metric_name)] = float(val)
         parsed[str(seed_key)] = seed_map
     return parsed
+
+
+def _load_patchwork_scorecard_from_args(
+    args: argparse.Namespace,
+) -> tuple[PatchworkScorecardV2, tuple[ExecutionEvidenceReceipt, ...]]:
+    """Carrega e verifica `PatchworkScorecardV2` e recibos via `verify_patchwork_scorecard_gate`."""
+    raise NotImplementedError(
+        "Commit 1: assinatura do helper compartilhado pendente de implementação."
+    )
 
 
 def export_patchwork_package_from_args(
@@ -971,6 +987,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Arquivo JSON opcional contendo lista de ExecutionEvidenceReceipt verificáveis.",
     )
+    export_patchwork_parser.add_argument(
+        "--receipts-manifest",
+        type=str,
+        default=None,
+        help=(
+            "Arquivo JSON opcional contendo PatchworkEvidenceManifest F0.1 verificável "
+            "(recibos SHA-256 e bundles AACA)."
+        ),
+    )
+    export_patchwork_parser.add_argument(
+        "--aaca-bundles",
+        type=str,
+        default=None,
+        help="Arquivo JSON opcional mapeando item_id AACA -> {bundle, key_registry} verificáveis.",
+    )
     export_patchwork_parser.add_argument("--created-at", type=int, default=None)
     export_patchwork_parser.add_argument("--internal-org", action="append", default=[])
     export_patchwork_parser.add_argument("--internal-actor-id", action="append", default=[])
@@ -996,6 +1027,27 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Raiz do repositório para reconstrução e verificação do PatchworkScorecardV2.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--execution-receipts",
+        type=str,
+        default=None,
+        help="Arquivo JSON opcional contendo lista de ExecutionEvidenceReceipt verificáveis.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--receipts-manifest",
+        type=str,
+        default=None,
+        help=(
+            "Arquivo JSON opcional contendo PatchworkEvidenceManifest F0.1 verificável "
+            "(recibos SHA-256 e bundles AACA)."
+        ),
+    )
+    verify_patchwork_parser.add_argument(
+        "--aaca-bundles",
+        type=str,
+        default=None,
+        help="Arquivo JSON opcional mapeando item_id AACA -> {bundle, key_registry} verificáveis.",
     )
     verify_patchwork_parser.add_argument(
         "--attestation",
