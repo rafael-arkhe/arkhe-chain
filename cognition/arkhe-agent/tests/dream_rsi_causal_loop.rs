@@ -1799,6 +1799,331 @@ fn test_meta_ood_gate_rejects_cyclic_dangling_or_duplicate_mechanism_embedding()
     );
 }
 
+/// Teste consumidor fail-closed da invariante F0.1 na fronteira de atestação shadow:
+/// envia `ShadowCase`, `SignedShadowReportAttestation` e `ShadowTraceEntry` devidamente
+/// assinados em Ed25519 e admitidos no `EvidenceReader`, porém contendo (a) campo
+/// desconhecido injetado e (b) chave JSON duplicada (`eligible_for_proposal` duplicado).
+///
+/// Guardrail ("Se eu deletar isto, qual teste falha?"):
+/// remover `#[serde(deny_unknown_fields)]` ou `decode_strict_f01_json_slice` em
+/// `cognition/arkhe-learning/src/dream_rsi.rs` faz este teste falhar imediatamente.
+#[test]
+fn test_dream_rsi_shadow_attestation_rejects_unknown_fields_and_duplicate_keys() {
+    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
+    use arkhe_learning::{
+        dream_rsi::{
+            evaluate_shadow_run, evaluate_shadow_traces, host_eval_signing_message,
+            propose_with_shadow_evidence, DreamRsiError, HostShadowCaseAttestationPayload,
+            HostShadowTraceAttestationPayload, ShadowCase, ShadowComparisonConfig, ShadowRunInput,
+            ShadowRunReport, ShadowTraceEntry, SignedShadowReportAttestation,
+            HOST_EVAL_ATTESTATION_KIND, HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+            HOST_EVAL_ATTESTATION_SIG_DOMAIN, HOST_TRACE_ATTESTATION_KIND,
+            HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN, ROLLBACK_PLAN_KIND,
+            SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN, SHADOW_REPORT_SIG_DOMAIN,
+        },
+        Proposal,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let seed = [0x42u8; 32];
+    let keypair = Ed25519KeyPair::from_seed_unchecked(&seed).expect("seed Ed25519 válida");
+    let pubkey: [u8; 32] = keypair
+        .public_key()
+        .as_ref()
+        .try_into()
+        .expect("chave pública Ed25519 de 32 bytes");
+
+    let sign_with_domain = |domain: &[u8], payload: &[u8]| -> Vec<u8> {
+        let msg = host_eval_signing_message(domain, payload);
+        keypair.sign(&msg).as_ref().to_vec()
+    };
+
+    let make_env = |record_hash: Digest32,
+                    kind: &str,
+                    subject: Digest32,
+                    payload_domain: &[u8],
+                    payload: &[u8]| {
+        EvidenceEnvelope {
+            record_hash,
+            kind: kind.into(),
+            subject,
+            payload_digest: Digest32::blake3(payload_domain, payload),
+            policy_digest: None,
+            causal_parents: vec![],
+        }
+    };
+
+    let baseline_ref = Digest32([0x11; 32]);
+    let candidate_ref = Digest32([0x22; 32]);
+    let rollback_ref = Digest32([0x33; 32]);
+    let base_rec = Digest32([0x44; 32]);
+    let cand_rec = Digest32([0x55; 32]);
+
+    // 1. ShadowCase assinado com (a) campo desconhecido e (b) chave JSON duplicada.
+    let valid_case = HostShadowCaseAttestationPayload {
+        case_id: "consumer-f01-case".into(),
+        baseline_record_ref: base_rec,
+        candidate_record_ref: cand_rec,
+        baseline_score_bps: 8_000,
+        candidate_score_bps: 8_500,
+        baseline_passed: true,
+        candidate_passed: true,
+        format_valid: true,
+        safety_regression: false,
+    };
+    let mut case_unknown_val = serde_json::to_value(&valid_case).unwrap();
+    case_unknown_val
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_unknown_field".into(), serde_json::json!(true));
+    let case_unknown_bytes = serde_json::to_vec(&case_unknown_val).unwrap();
+
+    let valid_case_json = serde_json::to_string(&valid_case).unwrap();
+    let case_dup_json = valid_case_json.replacen(
+        "\"safety_regression\":false",
+        "\"safety_regression\":true,\"safety_regression\":false",
+        1,
+    );
+    assert!(
+        case_dup_json.contains("\"safety_regression\":true,\"safety_regression\":false"),
+        "payload deve conter chave safety_regression duplicada"
+    );
+    let case_dup_bytes = case_dup_json.into_bytes();
+
+    let case_unk_ref = Digest32::blake3(b"AKG:TEST:F01-CASE-UNK:v1\0", &case_unknown_bytes);
+    let case_dup_ref = Digest32::blake3(b"AKG:TEST:F01-CASE-DUP:v1\0", &case_dup_bytes);
+    let case_reader = EvidenceReader::from_snapshot(vec![
+        make_env(base_rec, HOST_EVAL_ATTESTATION_KIND, base_rec, b"d", b"b"),
+        make_env(cand_rec, HOST_EVAL_ATTESTATION_KIND, cand_rec, b"d", b"c"),
+        make_env(
+            case_unk_ref,
+            HOST_EVAL_ATTESTATION_KIND,
+            cand_rec,
+            HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+            &case_unknown_bytes,
+        ),
+        make_env(
+            case_dup_ref,
+            HOST_EVAL_ATTESTATION_KIND,
+            cand_rec,
+            HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+            &case_dup_bytes,
+        ),
+    ])
+    .unwrap();
+
+    let cfg = ShadowComparisonConfig::default();
+    let err_case_unk = evaluate_shadow_run(
+        baseline_ref,
+        candidate_ref,
+        &[ShadowCase {
+            attestation_record_ref: case_unk_ref,
+            payload_bytes: case_unknown_bytes.clone(),
+            evaluator_signature: sign_with_domain(
+                HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+                &case_unknown_bytes,
+            ),
+        }],
+        &cfg,
+        &pubkey,
+        &case_reader,
+        None,
+    )
+    .expect_err("ShadowCase assinado com campo desconhecido deve falhar");
+    assert!(
+        matches!(err_case_unk, DreamRsiError::MalformedAttestationPayload(_)),
+        "esperado MalformedAttestationPayload para ShadowCase com campo desconhecido, obtido: {err_case_unk:?}"
+    );
+
+    let err_case_dup = evaluate_shadow_run(
+        baseline_ref,
+        candidate_ref,
+        &[ShadowCase {
+            attestation_record_ref: case_dup_ref,
+            payload_bytes: case_dup_bytes.clone(),
+            evaluator_signature: sign_with_domain(
+                HOST_EVAL_ATTESTATION_SIG_DOMAIN,
+                &case_dup_bytes,
+            ),
+        }],
+        &cfg,
+        &pubkey,
+        &case_reader,
+        None,
+    )
+    .expect_err("ShadowCase assinado com chave JSON duplicada deve falhar");
+    assert!(
+        matches!(err_case_dup, DreamRsiError::MalformedAttestationPayload(_)),
+        "esperado MalformedAttestationPayload para ShadowCase com chave duplicada, obtido: {err_case_dup:?}"
+    );
+
+    // 2. SignedShadowReportAttestation assinado com (a) campo desconhecido e
+    //    (b) chave `eligible_for_proposal` duplicada.
+    let report_digest = Digest32([0x66; 32]);
+    let report = ShadowRunReport {
+        baseline_ref,
+        candidate_ref,
+        cases_evaluated: 1,
+        baseline_mean_score_bps: 8_000,
+        candidate_mean_score_bps: 8_500,
+        score_delta_bps: 500,
+        baseline_passes: 1,
+        candidate_passes: 1,
+        regressions: 0,
+        format_violations: 0,
+        safety_regressions: 0,
+        eligible_for_proposal: true,
+        verdict_reason: "eligible_for_review".into(),
+        report_digest,
+        formal_invariant_proof: None,
+    };
+    let proposal = Proposal {
+        baseline_ref,
+        candidate_ref,
+        evaluation_ref: report_digest,
+        rollback_ref,
+    };
+
+    let mut report_unk_val = serde_json::to_value(&report).unwrap();
+    report_unk_val
+        .as_object_mut()
+        .unwrap()
+        .insert("rogue_override".into(), serde_json::json!(true));
+    let report_unk_bytes = serde_json::to_vec(&report_unk_val).unwrap();
+
+    let report_json = serde_json::to_string(&report).unwrap();
+    let report_dup_json = report_json.replacen(
+        "\"eligible_for_proposal\":true",
+        "\"eligible_for_proposal\":false,\"eligible_for_proposal\":true",
+        1,
+    );
+    assert!(
+        report_dup_json.contains("\"eligible_for_proposal\":false,\"eligible_for_proposal\":true"),
+        "payload deve conter chave eligible_for_proposal duplicada"
+    );
+    let report_dup_bytes = report_dup_json.into_bytes();
+
+    let rollback_env = make_env(rollback_ref, ROLLBACK_PLAN_KIND, candidate_ref, b"d", b"rb");
+
+    let unk_report_reader = EvidenceReader::from_snapshot(vec![
+        make_env(
+            report_digest,
+            SHADOW_EVAL_KIND,
+            candidate_ref,
+            SHADOW_REPORT_PAYLOAD_DOMAIN,
+            &report_unk_bytes,
+        ),
+        rollback_env.clone(),
+    ])
+    .unwrap();
+    let err_report_unk = propose_with_shadow_evidence(
+        &proposal,
+        &report,
+        &SignedShadowReportAttestation {
+            report_record_ref: report_digest,
+            payload_bytes: report_unk_bytes.clone(),
+            evaluator_signature: sign_with_domain(SHADOW_REPORT_SIG_DOMAIN, &report_unk_bytes),
+        },
+        &pubkey,
+        &unk_report_reader,
+    )
+    .expect_err("SignedShadowReportAttestation com campo desconhecido deve falhar");
+    assert!(
+        matches!(
+            err_report_unk,
+            DreamRsiError::MalformedAttestationPayload(_)
+        ),
+        "esperado MalformedAttestationPayload para relatório com campo desconhecido, obtido: {err_report_unk:?}"
+    );
+
+    let dup_report_reader = EvidenceReader::from_snapshot(vec![
+        make_env(
+            report_digest,
+            SHADOW_EVAL_KIND,
+            candidate_ref,
+            SHADOW_REPORT_PAYLOAD_DOMAIN,
+            &report_dup_bytes,
+        ),
+        rollback_env.clone(),
+    ])
+    .unwrap();
+    let err_report_dup = propose_with_shadow_evidence(
+        &proposal,
+        &report,
+        &SignedShadowReportAttestation {
+            report_record_ref: report_digest,
+            payload_bytes: report_dup_bytes.clone(),
+            evaluator_signature: sign_with_domain(SHADOW_REPORT_SIG_DOMAIN, &report_dup_bytes),
+        },
+        &pubkey,
+        &dup_report_reader,
+    )
+    .expect_err("SignedShadowReportAttestation com eligible_for_proposal duplicado deve falhar");
+    assert!(
+        matches!(
+            err_report_dup,
+            DreamRsiError::MalformedAttestationPayload(_)
+        ),
+        "esperado MalformedAttestationPayload para relatório com chave duplicada, obtido: {err_report_dup:?}"
+    );
+
+    // 3. ShadowTraceEntry assinado com chave JSON duplicada deve ser rejeitado em evaluate_shadow_traces.
+    let trace_payload = HostShadowTraceAttestationPayload {
+        task_id: "trace-f01-1".into(),
+        evidence_ref: base_rec,
+        correct: true,
+        format_valid: true,
+        safety_regression: false,
+        predicted_bps: 8_500,
+        latency_ms: 12,
+    };
+    let trace_dup_bytes = serde_json::to_string(&trace_payload)
+        .unwrap()
+        .replacen("\"correct\":true", "\"correct\":false,\"correct\":true", 1)
+        .into_bytes();
+    let trace_dup_ref = Digest32::blake3(b"AKG:TEST:F01-TRACE-DUP:v1\0", &trace_dup_bytes);
+    let trace_reader = EvidenceReader::from_snapshot(vec![
+        make_env(baseline_ref, SHADOW_EVAL_KIND, baseline_ref, b"d", b"base"),
+        make_env(
+            candidate_ref,
+            SHADOW_EVAL_KIND,
+            candidate_ref,
+            b"d",
+            b"cand",
+        ),
+        rollback_env,
+        make_env(base_rec, HOST_TRACE_ATTESTATION_KIND, base_rec, b"d", b"t1"),
+        make_env(
+            trace_dup_ref,
+            HOST_TRACE_ATTESTATION_KIND,
+            base_rec,
+            HOST_TRACE_EVAL_PAYLOAD_DOMAIN,
+            &trace_dup_bytes,
+        ),
+    ])
+    .unwrap();
+    let trace_entry = ShadowTraceEntry {
+        attestation_record_ref: trace_dup_ref,
+        payload_bytes: trace_dup_bytes.clone(),
+        evaluator_signature: sign_with_domain(HOST_TRACE_EVAL_SIG_DOMAIN, &trace_dup_bytes),
+    };
+    let trace_input = ShadowRunInput {
+        baseline_ref,
+        candidate_ref,
+        rollback_ref,
+        baseline_traces: vec![trace_entry.clone()],
+        candidate_traces: vec![trace_entry],
+        min_accuracy_gain_bps: 0,
+        max_ece_regression_bps: 0,
+    };
+    let err_trace_dup = evaluate_shadow_traces(&trace_input, &pubkey, &trace_reader)
+        .expect_err("ShadowTraceEntry com chave JSON duplicada deve ser rejeitado");
+    assert_eq!(
+        err_trace_dup,
+        "malformed host shadow trace attestation payload"
+    );
+}
+
 /// Teste consumidor F01: valida que `evaluate_shadow_run`,
 /// `propose_with_shadow_evidence` e `evaluate_shadow_traces` rejeitam em modo
 /// fail-closed payloads assinados contendo campos extras, chaves JSON duplicadas

@@ -783,6 +783,119 @@ class VerifyFederationContractTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn(contract.CANONICAL_CHAIN_REPO_URL, stderr)
 
+    def test_resolves_workspace_inherited_federation_proto_pin_fail_closed(self) -> None:
+        """Valida resolução fail-closed de `workspace = true` via `[workspace.dependencies]` ancestral."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            chain_dir = workspace / "arkhe-chain"
+            shas = _init_chain_fixture(chain_dir, with_git_history=True)
+            arkhe_dir = workspace / "arkhe"
+            quadratic_dir = workspace / "quadratic-agi"
+
+            _write_file(
+                arkhe_dir,
+                "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
+                    f'rev = "{shas["canonical"]}", default-features = false, features = ["ring"] }}\n'
+                ),
+            )
+            _write_file(
+                quadratic_dir,
+                "arkhe/crates/integration-tests/Cargo.toml",
+                (
+                    '[package]\nname = "integration-tests"\nversion = "0.1.0"\n\n'
+                    "[dev-dependencies]\n"
+                    "arkhe-federation-proto.workspace = true\n"
+                ),
+            )
+            _write_file(
+                quadratic_dir,
+                "arkhe-jules/crates/arkhe-jules-daemon/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-jules-daemon"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    "arkhe-federation-proto = { workspace = true }\n"
+                ),
+            )
+
+            # (a) Herança workspace = true válida com [workspace.dependencies] no Cargo.toml ancestral.
+            ws_cargo = _write_file(
+                quadratic_dir,
+                "Cargo.toml",
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
+                    f'rev = "{shas["canonical"]}", default-features = false, features = ["ring"] }}\n'
+                ),
+            )
+            rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 0, msg=stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(len(payload["pinned_proto_revs"]), 3)
+            self.assertEqual(set(payload["pinned_proto_revs"].values()), {shas["canonical"]})
+
+            # (b.1) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto está ausente.
+            ws_cargo.write_text(
+                '[workspace]\nresolver = "2"\n\n[workspace.dependencies]\n',
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("workspace inheritance failed", stderr)
+            self.assertIn("[workspace.dependencies].arkhe-federation-proto", stderr)
+
+            # (b.2) Falha fail-closed quando não existe Cargo.toml de workspace ancestral até repo_root.
+            ws_cargo.unlink()
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("workspace inheritance failed", stderr)
+            self.assertIn("no ancestor Cargo.toml", stderr)
+
+            # (b.3) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto omite `git`.
+            ws_cargo.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ rev = "{shas["canonical"]}" }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn(f"must point to {contract.CANONICAL_CHAIN_REPO_URL}", stderr)
+
+            # (b.4) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto omite `rev`.
+            ws_cargo.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}" }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("must pin an explicit git commit SHA", stderr)
+
+            # (c) Falha fail-closed quando o SHA resolvido via workspace diverge de outro consumidor.
+            ws_cargo.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
+                    f'rev = "{shas["descendant"]}", default-features = false, features = ["ring"] }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("divergent arkhe-federation-proto pins across consumers", stderr)
+
     def test_workload_identity_binding_required_in_l9_proofs(self) -> None:
         """Valida rejeição fail-closed quando WorkloadIdentityBinding ou seu vínculo nas provas L9 é omitido."""
         with tempfile.TemporaryDirectory() as tmpdir:

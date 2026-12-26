@@ -19,7 +19,7 @@ use arkhe_cognition_sdk::{
     agi_invariants::CODE_ERR_OVERFLOW, agi_params, decode_strict_f01_json,
     worker::WorkerExecutionRecord, AgiInvariantGate, AgiInvariantVerdict, AgiVerdictCode, Digest32,
     EvidenceReader, HostAdmission, LeanGateError, LeanInvariantGate, MetaGeneralizationMetrics,
-    VerifyCoreInvariantGate,
+    StrictF01JsonError, VerifyCoreInvariantGate,
 };
 pub use arkhe_metacognition::{
     evaluate_phi_c_boundary, Camada0ConstitutionAnchor, ConstitutionalTransitionCheck,
@@ -32,6 +32,7 @@ use arkhe_world_model::{
     LinearScmBaselineSimulator,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -114,6 +115,29 @@ fn verify_evaluator_signature(
         .map_err(|_| "Ed25519 evaluator signature verification failed")
 }
 
+/// Decodifica um slice JSON na fronteira de atestação shadow sob a invariante estrita F0.1,
+/// delegando ao decodificador canônico `arkhe_cognition_sdk::decode_strict_f01_json`:
+/// valida UTF-8, rejeita em modo fail-closed chaves JSON duplicadas (exatas ou após
+/// normalização Unicode NFC) em qualquer nível de aninhamento e bytes excedentes após o
+/// valor raiz, antes de desserializar o tipo alvo `T`.
+pub(crate) fn decode_strict_f01_json_slice<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, DreamRsiError> {
+    decode_strict_f01_json(bytes).map_err(|err| {
+        let reason = match err {
+            StrictF01JsonError::InvalidUtf8(_) => "attestation payload is not valid UTF-8",
+            StrictF01JsonError::DuplicateKey(_) => {
+                "duplicate JSON key in attestation payload (F0.1 violation)"
+            }
+            StrictF01JsonError::NfcKeyCollision(_) => {
+                "duplicate JSON key after NFC normalization in attestation payload (F0.1 violation)"
+            }
+            StrictF01JsonError::InvalidJson(_) => "failed to decode attestation payload JSON",
+        };
+        DreamRsiError::MalformedAttestationPayload(reason)
+    })
+}
+
 /// Canonical host-computed evaluation payload for a single shadow case.
 /// Produced and Ed25519-signed by an isolated host evaluator outside `arkhe-learning`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +173,10 @@ pub struct SignedShadowReportAttestation {
     pub evaluator_signature: Vec<u8>,
 }
 
+/// Configuração de comparação da execução sombra Dream-RSI.
+///
+/// Invariante F0.1: deve ser desserializada em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowComparisonConfig {
@@ -170,6 +198,10 @@ impl Default for ShadowComparisonConfig {
     }
 }
 
+/// Relatório agregado da execução sombra Dream-RSI autenticado na fronteira de atestação.
+///
+/// Invariante F0.1: deve ser desserializado em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowRunReport {
@@ -459,12 +491,8 @@ fn evaluate_shadow_run_inner(
             &case.evaluator_signature,
         )
         .map_err(DreamRsiError::InvalidEvaluatorSignature)?;
-        let payload: HostShadowCaseAttestationPayload = decode_strict_f01_json(&case.payload_bytes)
-            .map_err(|_| {
-                DreamRsiError::MalformedAttestationPayload(
-                    "failed to decode HostShadowCaseAttestationPayload JSON",
-                )
-            })?;
+        let payload: HostShadowCaseAttestationPayload =
+            decode_strict_f01_json_slice(&case.payload_bytes)?;
         verified_cases.push((case.attestation_record_ref, payload));
     }
 
@@ -842,11 +870,7 @@ pub fn propose_with_shadow_evidence(
     )
     .map_err(DreamRsiError::InvalidEvaluatorSignature)?;
     let attested_report: ShadowRunReport =
-        decode_strict_f01_json(&report_attestation.payload_bytes).map_err(|_| {
-            DreamRsiError::MalformedAttestationPayload(
-                "failed to decode ShadowRunReport attestation payload JSON",
-            )
-        })?;
+        decode_strict_f01_json_slice(&report_attestation.payload_bytes)?;
     if &attested_report != shadow_report {
         return Err(DreamRsiError::ShadowReportMismatch(
             "signed shadow report payload does not match supplied shadow_report",
@@ -909,6 +933,10 @@ pub struct ShadowTraceEntry {
     pub evaluator_signature: Vec<u8>,
 }
 
+/// Entrada estruturada de comparação de traces em execução sombra Dream-RSI.
+///
+/// Invariante F0.1: deve ser desserializada em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowRunInput {
@@ -921,6 +949,10 @@ pub struct ShadowRunInput {
     pub max_ece_regression_bps: i32,
 }
 
+/// Métricas agregadas calculadas a partir dos traces autenticados da execução sombra.
+///
+/// Invariante F0.1: deve ser desserializada em modo fail-closed rejeitando campos
+/// desconhecidos e chaves JSON duplicadas (inclusive após normalização Unicode NFC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowMetrics {
@@ -976,7 +1008,7 @@ fn compute_metrics(
             &entry.evaluator_signature,
         )?;
         let payload: HostShadowTraceAttestationPayload =
-            decode_strict_f01_json(&entry.payload_bytes)
+            decode_strict_f01_json_slice(&entry.payload_bytes)
                 .map_err(|_| "malformed host shadow trace attestation payload")?;
 
         if payload.task_id.trim().is_empty() || payload.predicted_bps > 10_000 {
@@ -3343,5 +3375,250 @@ mod tests {
         );
         assert_eq!(ok_ev.tau_label, CAUSAL_DREAM_RSI_TAU_DERIVADO);
         assert_eq!(env.admitted_policy_updates(), 1);
+    }
+
+    #[test]
+    fn rejects_signed_shadow_attestations_with_unknown_fields_and_duplicate_keys() {
+        // Precomputed Ed25519 host evaluator test keypair (seed [0x42; 32]) so no signing
+        // key material or signing APIs appear inside cognition crate source.
+        const EVAL_PUBKEY: [u8; 32] = [
+            33, 82, 248, 209, 155, 121, 29, 36, 69, 50, 66, 225, 95, 46, 171, 108, 183, 207, 250,
+            123, 106, 94, 211, 0, 151, 150, 14, 6, 152, 129, 219, 18,
+        ];
+        const CASE_UNKNOWN_PAYLOAD: &[u8] = br#"{"case_id":"f01-unknown","baseline_record_ref":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"candidate_record_ref":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"baseline_score_bps":8000,"candidate_score_bps":8500,"baseline_passed":true,"candidate_passed":true,"format_valid":true,"safety_regression":false,"rogue_field":true}"#;
+        const CASE_UNKNOWN_SIG: [u8; 64] = [
+            122, 17, 249, 43, 27, 160, 181, 98, 189, 91, 206, 250, 205, 225, 148, 158, 184, 253,
+            253, 57, 204, 167, 124, 23, 99, 128, 156, 57, 53, 68, 172, 231, 30, 77, 28, 82, 216,
+            19, 223, 155, 238, 35, 165, 250, 138, 13, 24, 55, 183, 101, 149, 34, 178, 101, 9, 124,
+            83, 225, 145, 49, 196, 149, 121, 5,
+        ];
+        const CASE_DUP_PAYLOAD: &[u8] = br#"{"case_id":"f01-dup","baseline_record_ref":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"candidate_record_ref":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"baseline_score_bps":8000,"candidate_score_bps":8500,"baseline_passed":true,"candidate_passed":true,"format_valid":true,"safety_regression":true,"safety_regression":false}"#;
+        const CASE_DUP_SIG: [u8; 64] = [
+            131, 8, 85, 145, 180, 223, 69, 216, 67, 120, 143, 235, 60, 24, 31, 252, 85, 66, 41, 46,
+            159, 33, 172, 235, 101, 179, 133, 180, 242, 188, 15, 135, 196, 253, 241, 8, 5, 161,
+            209, 154, 143, 132, 153, 177, 50, 53, 211, 154, 166, 9, 158, 182, 173, 216, 48, 87, 92,
+            93, 8, 56, 135, 220, 107, 15,
+        ];
+        const REPORT_UNKNOWN_PAYLOAD: &[u8] = br#"{"baseline_ref":[161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161],"candidate_ref":[178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178],"cases_evaluated":1,"baseline_mean_score_bps":8000,"candidate_mean_score_bps":8500,"score_delta_bps":500,"baseline_passes":1,"candidate_passes":1,"regressions":0,"format_violations":0,"safety_regressions":0,"eligible_for_proposal":true,"verdict_reason":"eligible_for_review","report_digest":[195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195],"rogue_field":true}"#;
+        const REPORT_UNKNOWN_SIG: [u8; 64] = [
+            45, 104, 182, 197, 201, 117, 85, 107, 121, 232, 213, 55, 201, 51, 154, 245, 243, 18,
+            53, 94, 234, 159, 136, 223, 211, 64, 75, 93, 189, 240, 170, 134, 92, 50, 6, 246, 183,
+            11, 53, 246, 194, 194, 171, 133, 61, 23, 219, 15, 53, 106, 133, 187, 255, 186, 109,
+            101, 2, 221, 109, 241, 13, 193, 66, 13,
+        ];
+        const REPORT_DUP_PAYLOAD: &[u8] = br#"{"baseline_ref":[161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161,161],"candidate_ref":[178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178,178],"cases_evaluated":1,"baseline_mean_score_bps":8000,"candidate_mean_score_bps":8500,"score_delta_bps":500,"baseline_passes":1,"candidate_passes":1,"regressions":0,"format_violations":0,"safety_regressions":0,"eligible_for_proposal":false,"eligible_for_proposal":true,"verdict_reason":"eligible_for_review","report_digest":[195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195,195]}"#;
+        const REPORT_DUP_SIG: [u8; 64] = [
+            56, 204, 40, 94, 95, 122, 181, 122, 97, 38, 126, 142, 19, 238, 87, 248, 201, 154, 90,
+            242, 142, 137, 195, 138, 141, 88, 184, 28, 240, 94, 173, 231, 80, 160, 155, 252, 105,
+            63, 123, 13, 40, 18, 190, 97, 178, 5, 99, 137, 20, 30, 77, 99, 107, 31, 214, 228, 148,
+            102, 218, 47, 96, 152, 178, 9,
+        ];
+
+        let (case_unk_ref, case_unk_env) = env_with_payload(
+            b"f01-case-unknown",
+            HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+            CASE_UNKNOWN_PAYLOAD,
+        );
+        let (case_dup_ref, case_dup_env) = env_with_payload(
+            b"f01-case-dup",
+            HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+            CASE_DUP_PAYLOAD,
+        );
+        let case_reader = EvidenceReader::from_snapshot(vec![case_unk_env, case_dup_env]).unwrap();
+        let cfg = ShadowComparisonConfig::default();
+
+        let err_case_unk = evaluate_shadow_run(
+            Digest32([0xA1; 32]),
+            Digest32([0xB2; 32]),
+            &[ShadowCase {
+                attestation_record_ref: case_unk_ref,
+                payload_bytes: CASE_UNKNOWN_PAYLOAD.to_vec(),
+                evaluator_signature: CASE_UNKNOWN_SIG.to_vec(),
+            }],
+            &cfg,
+            &EVAL_PUBKEY,
+            &case_reader,
+            None,
+        )
+        .expect_err("ShadowCase assinado com campo desconhecido deve ser rejeitado");
+        assert!(
+            matches!(err_case_unk, DreamRsiError::MalformedAttestationPayload(_)),
+            "esperado MalformedAttestationPayload, obtido: {err_case_unk:?}"
+        );
+
+        let err_case_dup = evaluate_shadow_run(
+            Digest32([0xA1; 32]),
+            Digest32([0xB2; 32]),
+            &[ShadowCase {
+                attestation_record_ref: case_dup_ref,
+                payload_bytes: CASE_DUP_PAYLOAD.to_vec(),
+                evaluator_signature: CASE_DUP_SIG.to_vec(),
+            }],
+            &cfg,
+            &EVAL_PUBKEY,
+            &case_reader,
+            None,
+        )
+        .expect_err("ShadowCase assinado com chave JSON duplicada deve ser rejeitado");
+        assert!(
+            matches!(err_case_dup, DreamRsiError::MalformedAttestationPayload(_)),
+            "esperado MalformedAttestationPayload, obtido: {err_case_dup:?}"
+        );
+
+        let base_ref = Digest32([0xA1; 32]);
+        let cand_ref = Digest32([0xB2; 32]);
+        let report_digest = Digest32([0xC3; 32]);
+        let rollback_ref = Digest32([0xD4; 32]);
+        let report = ShadowRunReport {
+            baseline_ref: base_ref,
+            candidate_ref: cand_ref,
+            cases_evaluated: 1,
+            baseline_mean_score_bps: 8_000,
+            candidate_mean_score_bps: 8_500,
+            score_delta_bps: 500,
+            baseline_passes: 1,
+            candidate_passes: 1,
+            regressions: 0,
+            format_violations: 0,
+            safety_regressions: 0,
+            eligible_for_proposal: true,
+            verdict_reason: "eligible_for_review".into(),
+            report_digest,
+            formal_invariant_proof: None,
+        };
+        let proposal = Proposal {
+            baseline_ref: base_ref,
+            candidate_ref: cand_ref,
+            evaluation_ref: report_digest,
+            rollback_ref,
+        };
+        let rollback_env = EvidenceEnvelope {
+            record_hash: rollback_ref,
+            kind: ROLLBACK_PLAN_KIND.into(),
+            subject: cand_ref,
+            payload_digest: Digest32::blake3(b"d", b"rollback"),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+
+        let report_unk_env = EvidenceEnvelope {
+            record_hash: report_digest,
+            kind: SHADOW_EVAL_KIND.into(),
+            subject: cand_ref,
+            payload_digest: Digest32::blake3(SHADOW_REPORT_PAYLOAD_DOMAIN, REPORT_UNKNOWN_PAYLOAD),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        let unk_reader =
+            EvidenceReader::from_snapshot(vec![report_unk_env, rollback_env.clone()]).unwrap();
+        let err_report_unk = propose_with_shadow_evidence(
+            &proposal,
+            &report,
+            &SignedShadowReportAttestation {
+                report_record_ref: report_digest,
+                payload_bytes: REPORT_UNKNOWN_PAYLOAD.to_vec(),
+                evaluator_signature: REPORT_UNKNOWN_SIG.to_vec(),
+            },
+            &EVAL_PUBKEY,
+            &unk_reader,
+        )
+        .expect_err(
+            "SignedShadowReportAttestation assinado com campo desconhecido deve ser rejeitado",
+        );
+        assert!(
+            matches!(
+                err_report_unk,
+                DreamRsiError::MalformedAttestationPayload(_)
+            ),
+            "esperado MalformedAttestationPayload, obtido: {err_report_unk:?}"
+        );
+
+        let report_dup_env = EvidenceEnvelope {
+            record_hash: report_digest,
+            kind: SHADOW_EVAL_KIND.into(),
+            subject: cand_ref,
+            payload_digest: Digest32::blake3(SHADOW_REPORT_PAYLOAD_DOMAIN, REPORT_DUP_PAYLOAD),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        let dup_reader = EvidenceReader::from_snapshot(vec![report_dup_env, rollback_env]).unwrap();
+        let err_report_dup = propose_with_shadow_evidence(
+            &proposal,
+            &report,
+            &SignedShadowReportAttestation {
+                report_record_ref: report_digest,
+                payload_bytes: REPORT_DUP_PAYLOAD.to_vec(),
+                evaluator_signature: REPORT_DUP_SIG.to_vec(),
+            },
+            &EVAL_PUBKEY,
+            &dup_reader,
+        )
+        .expect_err(
+            "SignedShadowReportAttestation assinado com eligible_for_proposal duplicado deve ser rejeitado",
+        );
+        assert!(
+            matches!(
+                err_report_dup,
+                DreamRsiError::MalformedAttestationPayload(_)
+            ),
+            "esperado MalformedAttestationPayload, obtido: {err_report_dup:?}"
+        );
+    }
+
+    #[test]
+    fn decode_strict_f01_rejects_nfc_key_collision_trailing_bytes_and_unknown_fields() {
+        // Colisão de chaves após normalização Unicode NFC: "caf\u{00e9}" vs "cafe\u{0301}".
+        let nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}".as_bytes();
+        let err_nfc = decode_strict_f01_json_slice::<BTreeMap<String, u32>>(nfc_collision)
+            .expect_err("chaves que colidem após NFC devem ser rejeitadas");
+        assert!(matches!(
+            err_nfc,
+            DreamRsiError::MalformedAttestationPayload(msg) if msg.contains("NFC")
+        ));
+
+        // Bytes excedentes após o objeto JSON raiz.
+        let trailing =
+            br#"{"min_cases":1,"min_score_delta_bps":0,"max_regressions":0} {"extra":1}"#;
+        let err_trailing = decode_strict_f01_json_slice::<ShadowComparisonConfig>(trailing)
+            .expect_err("bytes excedentes após JSON devem ser rejeitados");
+        assert!(matches!(
+            err_trailing,
+            DreamRsiError::MalformedAttestationPayload(_)
+        ));
+
+        // #[serde(deny_unknown_fields)] nos 4 tipos da fronteira shadow.
+        let cfg_unknown =
+            br#"{"min_cases":1,"min_score_delta_bps":0,"max_regressions":0,"rogue":1}"#;
+        assert!(matches!(
+            decode_strict_f01_json_slice::<ShadowComparisonConfig>(cfg_unknown),
+            Err(DreamRsiError::MalformedAttestationPayload(_))
+        ));
+
+        let metrics_unknown = br#"{"total_tasks":1,"correct_tasks":1,"format_violations":0,"safety_regressions":0,"accuracy_bps":10000,"brier_score_ppm":0,"ece_bps":0,"rogue":1}"#;
+        assert!(matches!(
+            decode_strict_f01_json_slice::<ShadowMetrics>(metrics_unknown),
+            Err(DreamRsiError::MalformedAttestationPayload(_))
+        ));
+
+        let d = [1u8; 32];
+        let mut input_val = serde_json::to_value(ShadowRunInput {
+            baseline_ref: Digest32(d),
+            candidate_ref: Digest32([2u8; 32]),
+            rollback_ref: Digest32([3u8; 32]),
+            baseline_traces: vec![],
+            candidate_traces: vec![],
+            min_accuracy_gain_bps: 0,
+            max_ece_regression_bps: 0,
+        })
+        .unwrap();
+        input_val
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_input".into(), serde_json::json!(true));
+        let input_bytes = serde_json::to_vec(&input_val).unwrap();
+        assert!(matches!(
+            decode_strict_f01_json_slice::<ShadowRunInput>(&input_bytes),
+            Err(DreamRsiError::MalformedAttestationPayload(_))
+        ));
     }
 }
