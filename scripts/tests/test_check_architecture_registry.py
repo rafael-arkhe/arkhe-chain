@@ -2328,6 +2328,159 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertEqual(tcb_spec["canonical_path"], "verification/crates/photonic-h5-verifier")
         self.assertEqual(tcb_spec["trust_tier"], "core-tcb")
 
+    def test_cargo_git_policy_declared_in_registry(self) -> None:
+        """Confirma política fail-closed [cargo_git_policy] em architecture-registry.toml."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        policy = registry.get("cargo_git_policy")
+        self.assertIsInstance(policy, dict)
+        self.assertEqual(policy["canonical_org"], "rafael-arkhe")
+        self.assertIs(policy["forbid_git_suffix"], True)
+        self.assertEqual(policy["max_shas_per_source_repo_per_lockfile"], 1)
+
+    def test_rejects_git_suffix_in_cargo_toml_dependencies_and_patch(self) -> None:
+        """Falha fechado quando Cargo.toml usa sufixo .git em URLs Git de rafael-arkhe/*."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            (repo_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/demo"]\n\n'
+                "[workspace.dependencies]\n"
+                'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", '
+                'rev = "233faf80c5cb27573519b7e07a8a6c13c92377ca" }\n'
+                'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
+                'rev = "90beb63a0c843be5e8375bbaa1d5537535155192" }\n\n'
+                '[patch."https://github.com/rafael-arkhe/arkhe-chain.git"]\n'
+                'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe.git", '
+                'rev = "90beb63a0c843be5e8375bbaa1d5537535155192" }\n',
+                encoding="utf-8",
+            )
+            demo_dir = repo_root / "crates" / "demo"
+            demo_dir.mkdir(parents=True)
+            (demo_dir / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                'arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", '
+                'rev = "233faf80c5cb27573519b7e07a8a6c13c92377ca" }\n',
+                encoding="utf-8",
+            )
+
+            errors = check_architecture_registry.validate_canonical_cargo_git_urls(
+                repo_root,
+                "rafael-arkhe/arkhe-os",
+                registry,
+            )
+            self.assertEqual(len(errors), 4, msg=errors)
+            self.assertTrue(any("workspace.dependencies" in e and "'arkhe-core'" in e for e in errors), msg=errors)
+            self.assertTrue(any("[patch]" in e and "arkhe-chain.git" in e for e in errors), msg=errors)
+            self.assertTrue(any("arkhe.git" in e and "'arkhe-mmr'" in e for e in errors), msg=errors)
+            self.assertTrue(any("crates/demo/Cargo.toml" in e and "'arkhe-wormgraph'" in e for e in errors), msg=errors)
+
+            # Após normalizar todas as URLs sem `.git`, validação deve passar.
+            (repo_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/demo"]\n\n'
+                "[workspace.dependencies]\n"
+                'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                'rev = "233faf80c5cb27573519b7e07a8a6c13c92377ca" }\n'
+                'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
+                'rev = "90beb63a0c843be5e8375bbaa1d5537535155192" }\n\n'
+                '[patch."https://github.com/rafael-arkhe/arkhe"]\n'
+                'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
+                'rev = "90beb63a0c843be5e8375bbaa1d5537535155192" }\n',
+                encoding="utf-8",
+            )
+            (demo_dir / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                'arkhe-wormgraph = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                'rev = "233faf80c5cb27573519b7e07a8a6c13c92377ca" }\n',
+                encoding="utf-8",
+            )
+            ok_errors = check_architecture_registry.validate_canonical_cargo_git_urls(
+                repo_root,
+                "rafael-arkhe/arkhe-os",
+                registry,
+            )
+            self.assertEqual(ok_errors, [], msg=ok_errors)
+
+    def test_rejects_multiple_shas_and_git_suffix_in_cargo_lock(self) -> None:
+        """Falha fechado quando Cargo.lock tem >1 SHA por repositório rafael-arkhe/* ou sufixo .git."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        sha_a = "233faf80c5cb27573519b7e07a8a6c13c92377ca"
+        sha_b = "ed9f2a4918998b196b3b2b1ad0be9043c8968412"
+        sha_arkhe = "90beb63a0c843be5e8375bbaa1d5537535155192"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            lock_file = repo_root / "Cargo.lock"
+            lock_file.write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-core"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev={sha_b}#{sha_b}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-l10n"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={sha_a}#{sha_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-mmr"\n'
+                'version = "0.3.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe?rev={sha_arkhe}#{sha_arkhe}"\n',
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_cargo_lock_single_sha(
+                repo_root,
+                "rafael-arkhe/quadratic-agi",
+                registry,
+            )
+            self.assertTrue(
+                any("sufixo '.git'" in e and "arkhe-core" in e for e in errors),
+                msg=errors,
+            )
+            self.assertTrue(
+                any("múltiplos SHAs (2 > 1)" in e and "rafael-arkhe/arkhe-chain" in e for e in errors),
+                msg=errors,
+            )
+
+            # Após convergir para 1 SHA por repositório-fonte e remover `.git`, deve passar.
+            lock_file.write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-core"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={sha_a}#{sha_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-l10n"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={sha_a}#{sha_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-mmr"\n'
+                'version = "0.3.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe?rev={sha_arkhe}#{sha_arkhe}"\n',
+                encoding="utf-8",
+            )
+            ok_errors = check_architecture_registry.validate_cargo_lock_single_sha(
+                repo_root,
+                "rafael-arkhe/quadratic-agi",
+                registry,
+            )
+            self.assertEqual(ok_errors, [], msg=ok_errors)
+
+    def test_rejects_malformed_cargo_lock_fail_closed(self) -> None:
+        """Falha fechado quando Cargo.lock possui TOML inválido."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            (repo_root / "Cargo.lock").write_text("[[package\nbroken =", encoding="utf-8")
+            errors = check_architecture_registry.validate_cargo_lock_single_sha(
+                repo_root,
+                "rafael-arkhe/arkhe-os",
+                registry,
+            )
+            self.assertTrue(
+                any("Cargo.lock inválido" in e for e in errors),
+                msg=errors,
+            )
+
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""

@@ -128,6 +128,22 @@ def load_registry(registry_path: Path) -> dict:
                 f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
             )
 
+    cargo_git_policy = data.get("cargo_git_policy")
+    if cargo_git_policy is not None:
+        if not isinstance(cargo_git_policy, dict):
+            raise ValueError("Seção [cargo_git_policy] inválida em architecture-registry.toml")
+        canonical_org = cargo_git_policy.get("canonical_org", "rafael-arkhe")
+        if not isinstance(canonical_org, str) or not canonical_org.strip():
+            raise ValueError("[cargo_git_policy].canonical_org deve ser uma string não vazia")
+        forbid_git_suffix = cargo_git_policy.get("forbid_git_suffix", True)
+        if not isinstance(forbid_git_suffix, bool):
+            raise ValueError("[cargo_git_policy].forbid_git_suffix deve ser booleano")
+        max_shas = cargo_git_policy.get("max_shas_per_source_repo_per_lockfile", 1)
+        if isinstance(max_shas, bool) or not isinstance(max_shas, int) or max_shas < 1:
+            raise ValueError(
+                "[cargo_git_policy].max_shas_per_source_repo_per_lockfile deve ser inteiro >= 1"
+            )
+
     reserved = data.get("reserved_crates")
     if not isinstance(reserved, dict) or not reserved:
         raise ValueError("Seção [reserved_crates] ausente ou vazia em architecture-registry.toml")
@@ -1897,6 +1913,183 @@ def _normalize_git_repo_key(git_url: str) -> str:
     return cleaned[:-4] if cleaned.endswith(".git") else cleaned
 
 
+CARGO_LOCK_GIT_SOURCE_RE = re.compile(
+    r"^git\+https?://github\.com/(?P<org>[^/?#]+)/(?P<repo>[^/?#]+?)"
+    r"(?P<git_suffix>\.git)?(?:\?[^#]*)?#(?P<sha>[0-9a-fA-F]{40})$"
+)
+CARGO_TOML_GITHUB_URL_RE = re.compile(
+    r"github\.com[:/](?P<org>[^/\s]+)/(?P<repo>[^/\s]+?)(?P<git_suffix>\.git)?/?$"
+)
+
+
+def _get_cargo_git_policy(registry: dict | None) -> tuple[str, bool, int]:
+    """Retorna `(canonical_org, forbid_git_suffix, max_shas_per_source_repo_per_lockfile)` em modo fail-closed."""
+    policy = registry.get("cargo_git_policy", {}) if isinstance(registry, dict) else {}
+    if not isinstance(policy, dict):
+        policy = {}
+    canonical_org = str(policy.get("canonical_org", "rafael-arkhe")).strip() or "rafael-arkhe"
+    forbid_git_suffix = bool(policy.get("forbid_git_suffix", True))
+    raw_max = policy.get("max_shas_per_source_repo_per_lockfile", 1)
+    max_shas = raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max >= 1 else 1
+    return canonical_org, forbid_git_suffix, max_shas
+
+
+def validate_canonical_cargo_git_urls(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict | None = None,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se qualquer URL Git `rafael-arkhe/*` em `Cargo.toml` usar sufixo `.git`."""
+    canonical_org, forbid_git_suffix, _max_shas = _get_cargo_git_policy(registry)
+    if not forbid_git_suffix:
+        return []
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+
+    errors: list[str] = []
+
+    def _check_url(rel_path: str, section_name: str, label: str, raw_url: str) -> None:
+        cleaned = raw_url.strip().rstrip("/")
+        match = CARGO_TOML_GITHUB_URL_RE.search(cleaned)
+        if not match:
+            return
+        if match.group("org") != canonical_org:
+            return
+        if match.group("git_suffix"):
+            canonical_url = cleaned[:-4]
+            errors.append(
+                f"{repo_name}:{rel_path} [{section_name}]: URL Git não canônica com sufixo '.git' "
+                f"em {label}: {raw_url.strip()!r} (use a URL canônica sem '.git': {canonical_url!r})"
+            )
+
+    for _crate_name, rel_dir, manifest in parsed_manifests:
+        rel_path = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+        dep_tables: list[tuple[str, object]] = [
+            ("workspace.dependencies", manifest.get("workspace", {}).get("dependencies", {})),
+            ("dependencies", manifest.get("dependencies", {})),
+            ("dev-dependencies", manifest.get("dev-dependencies", {})),
+            ("build-dependencies", manifest.get("build-dependencies", {})),
+        ]
+        target_table = manifest.get("target")
+        if isinstance(target_table, dict):
+            for target_cfg, target_spec in sorted(target_table.items()):
+                if not isinstance(target_spec, dict):
+                    continue
+                for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    dep_tables.append(
+                        (f"target.{target_cfg}.{section}", target_spec.get(section, {}))
+                    )
+
+        for section_name, deps in dep_tables:
+            if not isinstance(deps, dict):
+                continue
+            for dep_name, dep_spec in sorted(deps.items()):
+                if not isinstance(dep_spec, dict):
+                    continue
+                git_url = dep_spec.get("git")
+                if isinstance(git_url, str) and git_url.strip():
+                    _check_url(rel_path, section_name, repr(dep_name), git_url)
+
+        patch_table = manifest.get("patch")
+        if isinstance(patch_table, dict):
+            for patch_source, patch_deps in sorted(patch_table.items()):
+                if isinstance(patch_source, str) and patch_source.strip():
+                    _check_url(rel_path, "patch", f"patch.{patch_source!r}", patch_source)
+                if not isinstance(patch_deps, dict):
+                    continue
+                for dep_name, dep_spec in sorted(patch_deps.items()):
+                    if not isinstance(dep_spec, dict):
+                        continue
+                    git_url = dep_spec.get("git")
+                    if isinstance(git_url, str) and git_url.strip():
+                        _check_url(rel_path, f"patch.{patch_source}", repr(dep_name), git_url)
+
+    return errors
+
+
+def validate_cargo_lock_single_sha(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se qualquer `Cargo.lock` tiver `.git` em `rafael-arkhe/*` ou >1 SHA por repositório-fonte."""
+    canonical_org, forbid_git_suffix, max_shas = _get_cargo_git_policy(registry)
+    errors: list[str] = []
+    skip_top = skip_top_dirs or set()
+
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        is_root = Path(dirpath) == repo_root
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in IGNORED_DIRS and not (is_root and d in skip_top)
+        )
+        if "Cargo.lock" not in filenames:
+            continue
+        lock_path = Path(dirpath) / "Cargo.lock"
+        rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+        rel_lock = f"{rel_dir}/Cargo.lock" if rel_dir != "." else "Cargo.lock"
+        try:
+            raw_text = lock_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(
+                f"{repo_name}:{rel_lock}: Cargo.lock com codificação UTF-8 inválida ({exc})"
+            )
+            continue
+        try:
+            parsed = tomllib.loads(raw_text)
+        except tomllib.TOMLDecodeError as exc:
+            errors.append(
+                f"{repo_name}:{rel_lock}: Cargo.lock inválido (erro de parsing TOML: {exc})"
+            )
+            continue
+
+        packages = parsed.get("package", [])
+        if not isinstance(packages, list):
+            errors.append(f"{repo_name}:{rel_lock}: seção [[package]] inválida em Cargo.lock")
+            continue
+
+        shas_by_repo: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+        for pkg in packages:
+            if not isinstance(pkg, dict):
+                continue
+            source = pkg.get("source")
+            if not isinstance(source, str) or not source.startswith("git+"):
+                continue
+            pkg_name = str(pkg.get("name", "<desconhecido>"))
+            match = CARGO_LOCK_GIT_SOURCE_RE.match(source.strip())
+            if not match:
+                if f"github.com/{canonical_org}/" in source:
+                    errors.append(
+                        f"{repo_name}:{rel_lock}: fonte Git malformada para {pkg_name!r}: {source!r}"
+                    )
+                continue
+            if match.group("org") != canonical_org:
+                continue
+            repo_key = f"{match.group('org')}/{match.group('repo')}"
+            if forbid_git_suffix and match.group("git_suffix"):
+                errors.append(
+                    f"{repo_name}:{rel_lock}: fonte Git não canônica com sufixo '.git' "
+                    f"para {pkg_name!r} ({repo_key}): {source!r}"
+                )
+            sha = match.group("sha").lower()
+            shas_by_repo[repo_key][sha].append(pkg_name)
+
+        for repo_key, sha_map in sorted(shas_by_repo.items()):
+            if len(sha_map) > max_shas:
+                details = "; ".join(
+                    f"{sha[:12]} ({', '.join(sorted(set(crates)))})"
+                    for sha, crates in sorted(sha_map.items())
+                )
+                errors.append(
+                    f"{repo_name}:{rel_lock}: múltiplos SHAs ({len(sha_map)} > {max_shas}) "
+                    f"para repositório-fonte {repo_key} em Cargo.lock: {details}"
+                )
+
+    return errors
+
+
 def _iter_cargo_git_pins_from_manifests(
     parsed_manifests: list[tuple[str, str, dict]],
 ) -> list[tuple[str, str, str, str, str]]:
@@ -2362,6 +2555,25 @@ def validate_repository(
             parsed_manifests=parsed_manifests,
             known_repo_roots=known_repo_roots,
             ancestry_checker=ancestry_checker,
+        )
+    )
+
+    # 14a0. Validar fail-closed URLs Git canônicas sem sufixo `.git` em Cargo.toml e <=1 SHA por repositório-fonte em Cargo.lock.
+    errors.extend(
+        validate_canonical_cargo_git_urls(
+            repo_root,
+            repo_name,
+            registry,
+            parsed_manifests=parsed_manifests,
+            skip_top_dirs=skip_top_dirs,
+        )
+    )
+    errors.extend(
+        validate_cargo_lock_single_sha(
+            repo_root,
+            repo_name,
+            registry,
+            skip_top_dirs=skip_top_dirs,
         )
     )
 
