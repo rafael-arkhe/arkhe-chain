@@ -62,6 +62,72 @@ DEFAULT_MAX_FORGETTING = 0.15
 DEFAULT_MAX_WEIGHT_DELTA_BPS = 5000
 
 
+def _strict_json_loads(raw: str, *, reason: str = "invalid_strict_json") -> Any:
+    """Desserializa JSON em modo fail-closed (disciplina F0.1).
+
+    Rejeita constantes numéricas não finitas (`NaN`, `Infinity`, `-Infinity`) via
+    `parse_constant`, chaves duplicadas via `object_pairs_hook` e sintaxe JSON inválida.
+    """
+    if not isinstance(raw, str):
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: entrada JSON estrita deve ser str, obtido {type(raw).__name__}.",
+            reason=reason,
+        )
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: constante JSON não finita proibida: {token!r}.",
+            reason=reason,
+        )
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise EvaluationReceiptError(
+                    f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}.",
+                    reason=reason,
+                )
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except EvaluationReceiptError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: JSON inválido: {exc}.",
+            reason=reason,
+        ) from exc
+
+
+def _strict_json_dumps(
+    payload: Any,
+    *,
+    sort_keys: bool = True,
+    separators: tuple[str, str] | None = None,
+    reason: str = "invalid_strict_json_payload",
+) -> str:
+    """Serializa payload JSON em modo fail-closed (`allow_nan=False`)."""
+    try:
+        return json.dumps(
+            payload,
+            sort_keys=sort_keys,
+            separators=separators,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: payload JSON inválido ou não finito: {exc}.",
+            reason=reason,
+        ) from exc
+
+
 def _apply_resource_limits() -> None:
     """Aplica RLIMIT_CPU e RLIMIT_AS determinísticos como em `bridge_worker.py`."""
     if resource is None:
