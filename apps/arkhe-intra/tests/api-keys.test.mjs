@@ -29,11 +29,15 @@ const {
   revokeApiKey,
 } = await import('../lib/api-keys.mjs');
 const {
+  API_KEY_FILTERS_STORAGE_KEY,
   clearResettableTimer,
   DEFAULT_API_KEY_FILTERS,
   inferApiKeyEnvironment,
   hasActiveApiKeyFilters,
   filterApiKeys,
+  loadApiKeyFilters,
+  parseApiKeyFilters,
+  saveApiKeyFilters,
   scheduleResettableTimer,
 } = await import('../lib/api-keys-client.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
@@ -426,6 +430,79 @@ test('filterApiKeys filters by text query, environment, status, and hideRevoked'
     [],
   );
   assert.deepEqual(filterApiKeys(null, DEFAULT_API_KEY_FILTERS), []);
+});
+
+test('test_api_keys_filter_storage_roundtrip', () => {
+  const backing = new Map();
+  const mockSessionStorage = {
+    getItem(key) {
+      return backing.has(key) ? backing.get(key) : null;
+    },
+    setItem(key, value) {
+      backing.set(key, String(value));
+    },
+    removeItem(key) {
+      backing.delete(key);
+    },
+  };
+
+  // Estado vazio retorna filtros padrão sem mutar DEFAULT_API_KEY_FILTERS
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  // Roundtrip completo: salva filtros ativos e recarrega exatamente o mesmo estado
+  const activeFilters = {
+    query: 'prod-core',
+    environment: 'live',
+    status: 'rotating',
+    hideRevoked: true,
+  };
+  assert.equal(saveApiKeyFilters(activeFilters, mockSessionStorage), true);
+  assert.equal(backing.has(API_KEY_FILTERS_STORAGE_KEY), true);
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), activeFilters);
+
+  // Voltar aos filtros padrão remove a chave do sessionStorage
+  assert.equal(saveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS }, mockSessionStorage), true);
+  assert.equal(backing.has(API_KEY_FILTERS_STORAGE_KEY), false);
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  // Sanitização de payloads corrompidos, tipos inválidos e conflito status=revoked + hideRevoked=true
+  backing.set(API_KEY_FILTERS_STORAGE_KEY, '{json-invalido');
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  assert.deepEqual(
+    parseApiKeyFilters({
+      query: 123,
+      environment: 'staging',
+      status: 'revoked',
+      hideRevoked: true,
+    }),
+    {
+      query: '',
+      environment: 'all',
+      status: 'revoked',
+      hideRevoked: false,
+    },
+  );
+  assert.deepEqual(parseApiKeyFilters('["array"]'), DEFAULT_API_KEY_FILTERS);
+  assert.deepEqual(parseApiKeyFilters(null), DEFAULT_API_KEY_FILTERS);
+
+  // Falha resiliente quando sessionStorage não está disponível ou lança erro (modo privado/cota)
+  assert.deepEqual(loadApiKeyFilters(null), DEFAULT_API_KEY_FILTERS);
+  assert.equal(saveApiKeyFilters(activeFilters, null), false);
+
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.deepEqual(loadApiKeyFilters(throwingStorage), DEFAULT_API_KEY_FILTERS);
+  assert.equal(saveApiKeyFilters(activeFilters, throwingStorage), false);
 });
 
 test('scheduleResettableTimer cancels prior pending timers on re-click and clears on unmount', () => {
