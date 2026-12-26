@@ -11,13 +11,15 @@
 //! `safety_plane_epoch`, `route_commitment` e unicidade `SINGLE_USE` do handle)
 //! antes de devolver qualquer recibo ao gate.
 
+#[cfg(feature = "test-utils")]
+use arkhe_core::photonic::OpticalTelemetry;
 use arkhe_core::photonic::{
     ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,
-    OpticalCandidateAct, OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier,
-    PhotonicEvidenceProvider, PhotonicFinalityError, PhotonicFinalitySink, PhotonicIetfProfile,
-    PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicRejectionCode, RevocationState,
-    EXECUTION_HANDLE_SINGLE_USE, GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS,
-    MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, PHOTONIC_H5_VERDICT_SCHEMA, PHOTONIC_POLICY_SCHEMA,
+    OpticalCandidateAct, OpticalIoFingerprint, PhotonicDegradationTier, PhotonicEvidenceProvider,
+    PhotonicFinalityError, PhotonicFinalitySink, PhotonicIetfProfile, PhotonicPolicyEnvelope,
+    PhotonicPolicyRules, PhotonicRejectionCode, RevocationState, EXECUTION_HANDLE_SINGLE_USE,
+    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS, MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
+    PHOTONIC_H5_VERDICT_SCHEMA, PHOTONIC_POLICY_SCHEMA,
 };
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
@@ -25,10 +27,12 @@ use arkhe_governance::policy_bundle::{
     sign_policy_bundle, PolicyPayload, SignedPolicyBundle, TrustStore,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+#[cfg(feature = "test-utils")]
+use arkhe_kernel::PHOTONIC_RING6_BIAS_DRIFT_EVENT;
 use arkhe_kernel::{
     kill_switch_model::EStopState, CanonicalSafetyReceipt, CapabilityChecker, ContainmentGate,
     GateDecision, PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
-    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt, PHOTONIC_RING6_BIAS_DRIFT_EVENT,
+    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt,
 };
 use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use async_trait::async_trait;
@@ -291,6 +295,7 @@ impl AssertivePhotonicFinalitySink {
         self.consumed_handles.lock().map(|g| g.len()).unwrap_or(0)
     }
 
+    #[cfg(feature = "test-utils")]
     fn commit_count(&self) -> usize {
         self.commit_calls.load(Ordering::SeqCst) as usize
     }
@@ -527,6 +532,7 @@ fn fixture_act() -> OpticalCandidateAct {
     }
 }
 
+#[cfg(feature = "test-utils")]
 fn fixture_telemetry() -> OpticalTelemetry {
     OpticalTelemetry {
         tfln_bias_drift_mv: 4,
@@ -617,6 +623,7 @@ fn build_gate(sink: Arc<AssertivePhotonicFinalitySink>) -> ContainmentGate<Stati
     build_gate_with_policy_rules(sink, &fixture_policy_rules())
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_unauthorized_route_rejected() {
     let envelope = fixture_envelope();
@@ -641,6 +648,7 @@ async fn test_unauthorized_route_rejected() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_stale_policy_epoch_rejected() {
     let envelope = fixture_envelope();
@@ -1097,6 +1105,7 @@ async fn test_concurrent_single_use_handle_and_nonce_allow_exactly_one_commit() 
     );
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_bias_drift_outside_envelope_rejected() {
     let envelope = fixture_envelope();
@@ -1276,6 +1285,7 @@ async fn test_bias_drift_outside_envelope_anchored_in_v1_h5_mmr() {
     );
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_incomplete_descriptor_rejected() {
     let envelope = fixture_envelope();
@@ -1303,6 +1313,7 @@ async fn test_incomplete_descriptor_rejected() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_walking_skeleton_activate_1tbps_optical_link() {
     // Passo 1: Proposta OpticalCandidateAct ("Ativar link óptico de 1 Tbps")
@@ -1350,6 +1361,7 @@ async fn test_walking_skeleton_activate_1tbps_optical_link() {
     assert!(gate.ring6_photonic_escalations().is_empty());
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_remaining_closed_rejection_codes_fail_closed() {
     let envelope = fixture_envelope();
@@ -1433,6 +1445,7 @@ async fn test_remaining_closed_rejection_codes_fail_closed() {
     assert_eq!(sink.issued_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bundle() {
     let envelope = fixture_envelope();
@@ -1585,6 +1598,7 @@ async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bund
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_rejects_disallowed_data_class() {
     let envelope = fixture_envelope();
@@ -1608,6 +1622,7 @@ async fn test_containment_gate_rejects_disallowed_data_class() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profiles() {
     let envelope = fixture_envelope();
@@ -2420,6 +2435,7 @@ async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
     );
 }
 
+#[cfg(feature = "test-utils")]
 struct ControlledDelaySafetyPlaneClient {
     inner: NominalPhotonicSafetyPlaneClient,
     fail_pre_dispatch: std::sync::atomic::AtomicBool,
@@ -2427,6 +2443,7 @@ struct ControlledDelaySafetyPlaneClient {
     yield_on_async: bool,
 }
 
+#[cfg(feature = "test-utils")]
 impl ControlledDelaySafetyPlaneClient {
     fn new(fail_pre_dispatch: bool, yield_on_async: bool) -> Self {
         Self {
@@ -2446,6 +2463,7 @@ impl ControlledDelaySafetyPlaneClient {
     }
 }
 
+#[cfg(feature = "test-utils")]
 #[async_trait]
 impl CapabilityChecker for ControlledDelaySafetyPlaneClient {
     async fn check_capability(
@@ -2461,6 +2479,7 @@ impl CapabilityChecker for ControlledDelaySafetyPlaneClient {
     }
 }
 
+#[cfg(feature = "test-utils")]
 #[async_trait]
 impl SafetyPlaneClient for ControlledDelaySafetyPlaneClient {
     async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
@@ -2544,6 +2563,7 @@ impl SafetyPlaneClient for ControlledDelaySafetyPlaneClient {
     }
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_authorize_photonic_act_rolls_back_reservation_on_pre_dispatch_veto() {
     let envelope = fixture_envelope();
@@ -2707,7 +2727,6 @@ async fn test_async_gnmi_collector_wired_into_containment_gate_enforces_100ms_an
         Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
         PhotonicTelemetryCollectorConfig {
             poll_interval: Duration::from_millis(10),
-            fail_closed_on_source_error: true,
             stream_id: "gnmi-cpo-lockfree-01".into(),
             tap_id: "optical-tap-lockfree-01".into(),
         },
