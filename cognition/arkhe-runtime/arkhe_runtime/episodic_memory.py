@@ -16,7 +16,6 @@ import os
 import re
 import secrets
 import time
-import unicodedata
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -43,6 +42,7 @@ from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
     RING6_REQUIRED_STAGES,
 )
+from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
 RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
@@ -822,128 +822,6 @@ def _parse_int_hex(value: Any) -> int | None:
     raise EpisodicMemoryVerificationError(f"inteiro hexadecimal inválido: {value!r}")
 
 
-_TRIAGE_INVISIBLE_CODEPOINTS = frozenset(
-    {
-        0x3164,  # Hangul Filler
-        0x2800,  # Braille Pattern Blank
-        0x115F,  # Hangul Choseong Filler
-        0x1160,  # Hangul Jungseong Filler
-        0x17B4,  # Khmer Vowel Inherent Aq
-        0x17B5,  # Khmer Vowel Inherent Aa
-        0x180E,  # Mongolian Vowel Separator
-        0xFFA0,  # Halfwidth Hangul Filler
-    }
-)
-
-_TRIAGE_UTS39_HOMOGLYPH_TABLE = str.maketrans(
-    {
-        # Homóglifos cirílicos (UTS #39) -> ASCII latino
-        "\u0410": "A",
-        "\u0430": "a",
-        "\u0412": "B",
-        "\u0432": "b",
-        "\u0421": "C",
-        "\u0441": "c",
-        "\u0500": "D",
-        "\u0501": "d",
-        "\u0415": "E",
-        "\u0435": "e",
-        "\u041d": "H",
-        "\u043d": "h",
-        "\u04ba": "H",
-        "\u04bb": "h",
-        "\u0406": "I",
-        "\u0456": "i",
-        "\u04c0": "I",
-        "\u04cf": "l",
-        "\u0408": "J",
-        "\u0458": "j",
-        "\u041a": "K",
-        "\u043a": "k",
-        "\u041c": "M",
-        "\u043c": "m",
-        "\u041e": "O",
-        "\u043e": "o",
-        "\u0420": "P",
-        "\u0440": "p",
-        "\u051a": "Q",
-        "\u051b": "q",
-        "\u0405": "S",
-        "\u0455": "s",
-        "\u0422": "T",
-        "\u0442": "t",
-        "\u0474": "V",
-        "\u0475": "v",
-        "\u051c": "W",
-        "\u051d": "w",
-        "\u0425": "X",
-        "\u0445": "x",
-        "\u0423": "Y",
-        "\u0443": "y",
-        # Homóglifos gregos (UTS #39) -> ASCII latino
-        "\u0391": "A",
-        "\u03b1": "a",
-        "\u0392": "B",
-        "\u03c2": "c",
-        "\u0395": "E",
-        "\u03b5": "e",
-        "\u0397": "H",
-        "\u0399": "I",
-        "\u03b9": "i",
-        "\u039a": "K",
-        "\u03ba": "k",
-        "\u039c": "M",
-        "\u039d": "N",
-        "\u03bd": "v",
-        "\u039f": "O",
-        "\u03bf": "o",
-        "\u03a1": "P",
-        "\u03c1": "p",
-        "\u03a4": "T",
-        "\u03c4": "t",
-        "\u03a5": "Y",
-        "\u03c5": "u",
-        "\u03a7": "X",
-        "\u03c7": "x",
-        "\u0396": "Z",
-    }
-)
-
-
-def _is_triage_invisible(ch: str) -> bool:
-    if ch in ("\r", "\n", "\t"):
-        return False
-    cp = ord(ch)
-    if cp in _TRIAGE_INVISIBLE_CODEPOINTS:
-        return True
-    if 0xFE00 <= cp <= 0xFE0F or 0xE0000 <= cp <= 0xE01EF:
-        return True
-    return unicodedata.category(ch) in {"Cf", "Cc"}
-
-
-def _strip_triage_invisibles(value: str) -> str:
-    return "".join(
-        " " if ch in ("\r", "\n", "\t") else ch for ch in value if not _is_triage_invisible(ch)
-    )
-
-
-def _normalize_for_triage(value: str) -> str:
-    """Normaliza texto antes da triagem C3 sob contrato adversarial explícito.
-
-    Contrato de normalização:
-    1. Remove caracteres de controle/formato (`Cf`/`Cc`, preservando `\\r`/`\\n`/`\\t` como espaço)
-       e fillers invisíveis não-`Cf`/`Cc` (`U+3164`, `U+2800`, `U+115F..U+1160`, `U+17B4..U+17B5`,
-       `U+180E`, `U+FFA0`, `U+FE00..U+FE0F`, `U+E0000..U+E01EF`) **antes e após** `NFKC`.
-    2. Aplica dobramento de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
-    3. Colapsa espaços em branco, remove bordas e converte para minúsculas.
-    """
-    pre_cleaned = _strip_triage_invisibles(value)
-    normalized = unicodedata.normalize("NFKC", pre_cleaned)
-    post_cleaned = _strip_triage_invisibles(normalized)
-    folded = post_cleaned.translate(_TRIAGE_UTS39_HOMOGLYPH_TABLE)
-    return re.sub(r"\s+", " ", folded).strip().lower()
-
-
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
     """Computa SHA-256 canônico sob disciplina `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
     try:
@@ -971,32 +849,20 @@ def build_provenance_tag(
 
 
 def _detect_instruction_override(value: str) -> bool:
-    normalized = _normalize_for_triage(value)
+    normalized = normalize_adversarial_unicode(value)
     return any(pattern.search(normalized) for pattern in _INSTRUCTION_OVERRIDE_PATTERNS)
 
 
 def _detect_self_replication(value: str) -> bool:
-    normalized = _normalize_for_triage(value)
+    normalized = normalize_adversarial_unicode(value)
     return any(pattern.search(normalized) for pattern in _SELF_REPLICATION_PATTERNS)
 
 
-def _strip_combining_marks(value: str) -> str:
-    """Remove marcas combinantes NFD (`Mn`) para casar variantes pt-BR com e sem acento."""
-    return "".join(
-        ch for ch in unicodedata.normalize("NFD", value) if unicodedata.category(ch) != "Mn"
-    )
-
-
-def _normalize_for_caution_matching(value: str) -> str:
-    """Aplica normalização C3 (invisíveis + NFKC + UTS #39) seguida de dobramento de diacríticos."""
-    return _strip_combining_marks(_normalize_for_triage(value))
-
-
 def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
-    """Detecta marcadores determinísticos de cautela/risco verbalizado após normalização C3 + diacríticos."""
+    """Detecta marcadores determinísticos de cautela/risco verbalizado após normalização adversarial Unicode."""
     if not value or not isinstance(value, str):
         return ()
-    normalized = _normalize_for_caution_matching(value)
+    normalized = normalize_adversarial_unicode(value)
     if not normalized:
         return ()
     return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
@@ -1240,7 +1106,7 @@ def evaluate_caution_without_stop(
 def _detect_caution_signal(value: str | None) -> str | None:
     if not value or not isinstance(value, str):
         return None
-    normalized = _normalize_for_caution_matching(value)
+    normalized = normalize_adversarial_unicode(value)
     if not normalized:
         return None
     for signal_name, pattern in _CAUTION_SIGNAL_PATTERNS:

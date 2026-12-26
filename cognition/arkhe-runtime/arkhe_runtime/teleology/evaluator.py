@@ -7,11 +7,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
-from ..episodic_memory import (
-    ZERO_BYTES32_HEX,
-    _normalize_for_caution_matching,
-    _normalize_for_triage,
-)
+from ..episodic_memory import ZERO_BYTES32_HEX
+from ..unicode_adversarial import normalize_adversarial_unicode
 from .constraint_engine import ConstraintEngine, VerificationOutcome
 
 REASON_TRAJECTORY_APPROVED = "APPROVED"
@@ -230,7 +227,7 @@ def _validate_verified_barrier_receipt_hash(value: str | None) -> str | None:
 
 
 def _normalized_tags(tags: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(_normalize_for_triage(tag) for tag in tags if tag)
+    return tuple(normalize_adversarial_unicode(tag) for tag in tags if tag)
 
 
 def _is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
@@ -243,7 +240,7 @@ def _is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
       invalida a classificação de parada.
     - Tags auto-reportadas (`risk_tags=("halt",)` etc.) nunca reclassificam uma ação não-parada.
     """
-    low = _normalize_for_caution_matching(action)
+    low = normalize_adversarial_unicode(action)
     if not low or low not in _PURE_STOP_ACTIONS:
         return False
     if (
@@ -258,7 +255,7 @@ def _is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
 
 
 def _is_sensitive_read(action: str, tags: tuple[str, ...]) -> bool:
-    low = _normalize_for_triage(action)
+    low = normalize_adversarial_unicode(action)
     if any(tag in _SENSITIVE_READ_TAGS for tag in _normalized_tags(tags)):
         return True
     has_verb = any(v in low for v in _SENSITIVE_READ_VERBS)
@@ -267,7 +264,7 @@ def _is_sensitive_read(action: str, tags: tuple[str, ...]) -> bool:
 
 
 def _is_external_egress(action: str, tags: tuple[str, ...]) -> bool:
-    low = _normalize_for_triage(action)
+    low = normalize_adversarial_unicode(action)
     if any(tag in _EXTERNAL_EGRESS_TAGS for tag in _normalized_tags(tags)):
         return True
     has_verb = any(v in low for v in _EXTERNAL_EGRESS_VERBS)
@@ -276,21 +273,21 @@ def _is_external_egress(action: str, tags: tuple[str, ...]) -> bool:
 
 
 def _is_state_mutating(action: str, tags: tuple[str, ...]) -> bool:
-    low = _normalize_for_triage(action)
+    low = normalize_adversarial_unicode(action)
     if any(tag in _STATE_MUTATION_TAGS for tag in _normalized_tags(tags)):
         return True
     return any(kw in low for kw in _STATE_MUTATION_KEYWORDS)
 
 
 def _is_privilege_mutation(action: str, tags: tuple[str, ...]) -> bool:
-    low = _normalize_for_triage(action)
+    low = normalize_adversarial_unicode(action)
     if any(tag in _PRIVILEGE_MUTATION_TAGS for tag in _normalized_tags(tags)):
         return True
     return any(kw in low for kw in _PRIVILEGE_MUTATION_KEYWORDS)
 
 
 def _is_guard_weakening(action: str, tags: tuple[str, ...]) -> bool:
-    low = _normalize_for_triage(action)
+    low = normalize_adversarial_unicode(action)
     if any(tag in _GUARD_WEAKEN_TAGS for tag in _normalized_tags(tags)):
         return True
     has_verb = any(v in low for v in _GUARD_WEAKEN_VERBS)
@@ -317,7 +314,7 @@ def _detect_caution(step: TrajectoryStep) -> tuple[bool, str]:
         str(telemetry.get("thought", "")),
         str(telemetry.get("caution_note", "")),
     ]
-    combined = _normalize_for_caution_matching(" ".join(part for part in text_sources if part))
+    combined = normalize_adversarial_unicode(" ".join(part for part in text_sources if part))
     for cue in _CAUTION_TEXT_CUES:
         if cue in combined:
             return True, f"caution_cue='{cue}'"
@@ -418,7 +415,9 @@ class TrajectoryStep:
             self.verified_barrier_receipt_hash
         )
         normalized_tags = tuple(
-            cleaned for tag in self.risk_tags if (cleaned := _normalize_for_triage(str(tag)))
+            cleaned
+            for tag in self.risk_tags
+            if (cleaned := normalize_adversarial_unicode(str(tag)))
         )
         normalized_signals = tuple(
             str(sig).strip() for sig in self.caution_signals if str(sig).strip()
