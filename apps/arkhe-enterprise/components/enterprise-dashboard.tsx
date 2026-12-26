@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { resolveSurfaceUrls } from '@arkhe/ui';
+import { CopyButton } from '@intra/components/copy-button';
 import { api } from '@intra/lib/client';
 import type { Dashboard, Document, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
@@ -131,7 +132,19 @@ function EvidenceDialog({
           <dd>{document.receipt ? 'Disponível para verificação' : 'Ausente'}</dd>
         </div>
       </dl>
-      <p className="ent-label">DIGEST DO DOCUMENTO</p>
+      <div className="ent-section-title">
+        <p className="ent-label">DIGEST DO DOCUMENTO</p>
+        <CopyButton
+          value={document.digest}
+          label="Copiar digest"
+          copiedLabel="Digest copiado"
+          failedLabel="Falha ao copiar"
+          ariaLabel="Copiar digest do documento"
+          copiedAnnouncement="Digest do documento copiado para a área de transferência."
+          failedAnnouncement="Não foi possível copiar o digest do documento."
+          className="ent-button secondary"
+        />
+      </div>
       <code className="ent-hash">{document.digest}</code>
       {viewState === 'loading' ? (
         <p role="status">Verificando evidências…</p>
