@@ -30,18 +30,14 @@ const PHOTONIC_H5_VERDICT_SCHEMA: &str = "arkhe-photonic-h5-verification-verdict
 const REJECTION_TRUSTED_PUBKEY_MISSING: &str = "TRUSTED_PUBKEY_MISSING";
 const REJECTION_UNTRUSTED_SIGNER_PUBKEY: &str = "UNTRUSTED_SIGNER_PUBKEY";
 const REJECTION_FRESHNESS_EXPIRED: &str = "FRESHNESS_EXPIRED";
-#[allow(dead_code)]
 const REJECTION_IETF_PROFILE_NOT_ALLOWED: &str = "IETF_PROFILE_NOT_ALLOWED";
-#[allow(dead_code)]
 const REJECTION_TIMESTAMP_INCOHERENT: &str = "TIMESTAMP_INCOHERENT";
 
 const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
 const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 const V1_FINALITY_KIND: &str = "photonic.finality.v1_h5";
 
-#[allow(dead_code)]
 const IETF_204_MIN_WAVELENGTH_NM: u64 = 1260;
-#[allow(dead_code)]
 const IETF_204_MAX_WAVELENGTH_NM: u64 = 1625;
 const GNMI_MAX_CADENCE_MS: u64 = 100;
 const GNMI_MAX_AGE_NS: u64 = 100_000_000;
@@ -787,25 +783,94 @@ fn bundle_unsigned_cbor_bytes(root: &Map<String, Value>) -> Result<Vec<u8>, Stri
 // Pré-condições semânticas por perfil IETF e coerência temporal (contrato puro)
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 fn validate_ietf_profile_preconditions(
-    _profile: &str,
-    _act_type: &str,
-    _wavelength_nm: u64,
-    _lane_id: &str,
+    profile: &str,
+    act_type: &str,
+    wavelength_nm: u64,
+    lane_id: &str,
 ) -> Result<(), String> {
-    Ok(())
+    match profile {
+        "IETF-204" => {
+            if !(IETF_204_MIN_WAVELENGTH_NM..=IETF_204_MAX_WAVELENGTH_NM).contains(&wavelength_nm)
+                || !matches!(
+                    act_type,
+                    "ACTIVATE_OPTICAL_LINK" | "RECONFIGURE_OPTICAL_ROUTE"
+                )
+            {
+                return Err(format!(
+                    "perfil IETF-204 exige wavelength_nm em {IETF_204_MIN_WAVELENGTH_NM}..={IETF_204_MAX_WAVELENGTH_NM} nm e ato ACTIVATE_OPTICAL_LINK/RECONFIGURE_OPTICAL_ROUTE (recebido {wavelength_nm} nm, '{act_type}')"
+                ));
+            }
+            Ok(())
+        }
+        "IETF-205" => {
+            if wavelength_nm == 0 || wavelength_nm > u32::MAX as u64 {
+                return Err(format!(
+                    "perfil IETF-205 exige wavelength_nm positivo em 1..={} nm (recebido {wavelength_nm} nm)",
+                    u32::MAX
+                ));
+            }
+            if !matches!(
+                act_type,
+                "ACTIVATE_OPTICAL_LINK" | "RECONFIGURE_OPTICAL_ROUTE"
+            ) {
+                return Err(format!(
+                    "perfil IETF-205 exige ato ativo ACTIVATE_OPTICAL_LINK/RECONFIGURE_OPTICAL_ROUTE (recebido '{act_type}')"
+                ));
+            }
+            Ok(())
+        }
+        "Optical-Lane-Activation" => {
+            if wavelength_nm == 0 || wavelength_nm > u32::MAX as u64 {
+                return Err(format!(
+                    "perfil Optical-Lane-Activation exige wavelength_nm positivo em 1..={} nm (recebido {wavelength_nm} nm)",
+                    u32::MAX
+                ));
+            }
+            if lane_id.trim().is_empty() || act_type != "ACTIVATE_OPTICAL_LINK" {
+                return Err(format!(
+                    "perfil Optical-Lane-Activation exige lane_id válido e ato ACTIVATE_OPTICAL_LINK (recebido '{act_type}')"
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "perfil IETF desconhecido ou não autorizado '{profile}'"
+        )),
+    }
 }
 
-#[allow(dead_code)]
 fn validate_temporal_coherence(
-    _freshness_ns: u64,
-    _sampled_at_ns: u64,
-    _observed_at_now_ns: u64,
-    _issued_at_ns: u64,
-    _captured_at_ns: u64,
-    _max_freshness_window_ns: u64,
+    freshness_ns: u64,
+    sampled_at_ns: u64,
+    observed_at_now_ns: u64,
+    issued_at_ns: u64,
+    captured_at_ns: u64,
+    max_freshness_window_ns: u64,
 ) -> Result<(), String> {
+    let upper_bound_ns = observed_at_now_ns.saturating_add(GNMI_MAX_AGE_NS);
+
+    if issued_at_ns == 0
+        || issued_at_ns < freshness_ns
+        || issued_at_ns > upper_bound_ns
+        || issued_at_ns.abs_diff(observed_at_now_ns) > max_freshness_window_ns
+    {
+        return Err(format!(
+            "finality_receipt.issued_at_ns ({issued_at_ns}) incoerente com freshness_ns ({freshness_ns}), observed_at_now_ns ({observed_at_now_ns}), teto ({upper_bound_ns}) e janela ({max_freshness_window_ns})"
+        ));
+    }
+
+    if captured_at_ns == 0
+        || captured_at_ns < freshness_ns
+        || captured_at_ns < sampled_at_ns
+        || captured_at_ns > upper_bound_ns
+        || captured_at_ns.abs_diff(observed_at_now_ns) > max_freshness_window_ns
+    {
+        return Err(format!(
+            "io_fingerprint.captured_at_ns ({captured_at_ns}) incoerente com freshness_ns ({freshness_ns}), sampled_at_ns ({sampled_at_ns}), observed_at_now_ns ({observed_at_now_ns}), teto ({upper_bound_ns}) e janela ({max_freshness_window_ns})"
+        ));
+    }
+
     Ok(())
 }
 
@@ -1076,14 +1141,23 @@ pub fn verify_bundle_json_text_with_freshness_window(
         ));
     }
 
+    let desc_lane_id = get_str(descriptor, "lane_id", "descriptor", &mut errors);
     let desc_wavelength = get_u64(descriptor, "wavelength_nm", "descriptor", &mut errors);
     let desc_policy_epoch = get_u64(descriptor, "policy_epoch", "descriptor", &mut errors);
     let desc_freshness_ns = get_u64(descriptor, "freshness_ns", "descriptor", &mut errors);
     let desc_power_bound = get_u64(descriptor, "power_bound_mw", "descriptor", &mut errors);
     let desc_thermal_bound = get_i64(descriptor, "thermal_bound_c", "descriptor", &mut errors);
 
-    if desc_wavelength.is_none_or(|v| v == 0 || v > u32::MAX as u64) {
-        errors.push("FAIL_CLOSED: descriptor.wavelength_nm deve ser inteiro positivo".to_string());
+    if let Some(wl) = desc_wavelength {
+        match validate_ietf_profile_preconditions(desc_profile, act_type, wl, desc_lane_id) {
+            Ok(()) => checks_passed.push("ietf_profile_preconditions".to_string()),
+            Err(msg) => push_rejection(
+                &mut rejection_codes,
+                &mut errors,
+                REJECTION_IETF_PROFILE_NOT_ALLOWED,
+                &msg,
+            ),
+        }
     }
     if desc_policy_epoch.is_none_or(|v| v == 0) {
         errors.push("FAIL_CLOSED: descriptor.policy_epoch deve ser inteiro positivo".to_string());
@@ -1167,11 +1241,6 @@ pub fn verify_bundle_json_text_with_freshness_window(
         errors.push(
             "FAIL_CLOSED: finality_receipt.safety_plane_epoch deve ser inteiro positivo"
                 .to_string(),
-        );
-    }
-    if rcpt_issued_at.is_none_or(|v| v == 0) {
-        errors.push(
-            "FAIL_CLOSED: finality_receipt.issued_at_ns deve ser inteiro positivo".to_string(),
         );
     }
 
@@ -1375,8 +1444,39 @@ pub fn verify_bundle_json_text_with_freshness_window(
         errors.push("FAIL_CLOSED: io_fingerprint.tap_id ausente".to_string());
     }
     let captured_at_ns = get_u64(io_fp, "captured_at_ns", "io_fingerprint", &mut errors);
-    if captured_at_ns.is_none_or(|v| v == 0) {
-        errors.push("FAIL_CLOSED: io_fingerprint.captured_at_ns inválido".to_string());
+    match (
+        desc_freshness_ns,
+        sampled_at_ns,
+        observed_at_now_ns,
+        rcpt_issued_at,
+        captured_at_ns,
+    ) {
+        (Some(f_ns), Some(s_ns), Some(now_ns), Some(issued_ns), Some(cap_ns)) => {
+            match validate_temporal_coherence(
+                f_ns,
+                s_ns,
+                now_ns,
+                issued_ns,
+                cap_ns,
+                max_freshness_window_ns,
+            ) {
+                Ok(()) => checks_passed.push("temporal_coherence".to_string()),
+                Err(msg) => push_rejection(
+                    &mut rejection_codes,
+                    &mut errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    &msg,
+                ),
+            }
+        }
+        _ => {
+            push_rejection(
+                &mut rejection_codes,
+                &mut errors,
+                REJECTION_TIMESTAMP_INCOHERENT,
+                "timestamps obrigatórios ausentes para validação de coerência temporal",
+            );
+        }
     }
     let io_route = get_str(io_fp, "route", "io_fingerprint", &mut errors);
     let io_tenant = get_str(io_fp, "tenant", "io_fingerprint", &mut errors);
@@ -1887,12 +1987,21 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn build_valid_bundle(profile: &str, seed: [u8; 32]) -> (Value, String) {
+    fn build_signed_bundle_with_overrides(
+        profile: &str,
+        act_type: &str,
+        wavelength_nm: u64,
+        issued_at_ns_override: Option<u64>,
+        captured_at_ns_override: Option<u64>,
+        seed: [u8; 32],
+    ) -> (Value, String) {
         let signing_key = SigningKey::from_bytes(&seed);
         let pubkey_hex = encode_hex_lower(&signing_key.verifying_key().to_bytes());
         let now_ns: u64 = 1_766_500_200_000_000_000;
         let sampled_at_ns: u64 = now_ns - 25_000_000;
         let freshness_ns: u64 = now_ns - 50_000_000;
+        let issued_at_ns = issued_at_ns_override.unwrap_or(now_ns);
+        let captured_at_ns = captured_at_ns_override.unwrap_or(now_ns);
         let policy_epoch: u64 = 12;
         let safety_plane_epoch: u64 = 4;
         let wavelength_id = "wl-1550-ch0";
@@ -1900,12 +2009,12 @@ mod tests {
 
         let descriptor = serde_json::json!({
             "act_id": format!("act-unit-{profile}"),
-            "act_type": "ACTIVATE_OPTICAL_LINK",
+            "act_type": act_type,
             "ietf_profile": profile,
             "package_id": "pkg-cpo-01",
             "chiplet_id": "chiplet-tfln-01",
             "lane_id": "lane-1tbps-0",
-            "wavelength_nm": 1550u64,
+            "wavelength_nm": wavelength_nm,
             "route": "fabric-east:pod-a->pod-b",
             "tenant": "tenant-alpha",
             "data_class": "confidential",
@@ -1935,7 +2044,7 @@ mod tests {
             "switch_port": switch_port,
             "route": descriptor["route"],
             "tenant": descriptor["tenant"],
-            "issued_at_ns": now_ns,
+            "issued_at_ns": issued_at_ns,
         });
         let receipt_digest_hex =
             compute_receipt_digest_hex(finality_receipt.as_object().unwrap()).unwrap();
@@ -1975,7 +2084,7 @@ mod tests {
             "switch_port": switch_port,
             "egress_digest_hex": egress_digest_hex,
             "receipt_digest_hex": receipt_digest_hex,
-            "captured_at_ns": now_ns,
+            "captured_at_ns": captured_at_ns,
             "fingerprint_digest_hex": "",
         });
         let fingerprint_digest_hex =
@@ -2060,6 +2169,10 @@ mod tests {
         bundle["bundle_digest_hex"] = Value::String(bundle_digest_hex);
         bundle["signature_hex"] = Value::String(sig_hex);
         (bundle, pubkey_hex)
+    }
+
+    fn build_valid_bundle(profile: &str, seed: [u8; 32]) -> (Value, String) {
+        build_signed_bundle_with_overrides(profile, "ACTIVATE_OPTICAL_LINK", 1550, None, None, seed)
     }
 
     #[test]
@@ -2237,6 +2350,148 @@ mod tests {
         assert!(
             codes.iter().any(|c| c == REJECTION_FRESHNESS_EXPIRED),
             "esperado código FRESHNESS_EXPIRED: {verdict}"
+        );
+    }
+
+    #[test]
+    fn rejects_ietf_profile_precondition_mismatch_and_incoherent_receipt_or_tap_timestamps() {
+        let seed = [17u8; 32];
+        let now_ns: u64 = 1_766_500_200_000_000_000;
+        let sampled_at_ns: u64 = now_ns - 25_000_000;
+        let freshness_ns: u64 = now_ns - 50_000_000;
+
+        // 1. IETF-204 fora da faixa óptica 1260..=1625 nm (1259 e 1626) e ato DEACTIVATE_OPTICAL_LINK.
+        for (wavelength_nm, act_type, desc) in [
+            (1259u64, "ACTIVATE_OPTICAL_LINK", "IETF-204 < 1260 nm"),
+            (1626u64, "RECONFIGURE_OPTICAL_ROUTE", "IETF-204 > 1625 nm"),
+            (1550u64, "DEACTIVATE_OPTICAL_LINK", "IETF-204 DEACTIVATE"),
+        ] {
+            let (bundle, pubkey) = build_signed_bundle_with_overrides(
+                "IETF-204",
+                act_type,
+                wavelength_nm,
+                None,
+                None,
+                seed,
+            );
+            let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
+            assert_eq!(verdict["status"], "FAIL_CLOSED", "{desc}: {verdict}");
+            assert!(
+                verdict["rejection_codes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c == REJECTION_IETF_PROFILE_NOT_ALLOWED),
+                "{desc} deve emitir {REJECTION_IETF_PROFILE_NOT_ALLOWED}: {verdict}"
+            );
+        }
+
+        // 2. IETF-205 com ato DEACTIVATE_OPTICAL_LINK deve falhar com IETF_PROFILE_NOT_ALLOWED.
+        let (ietf205_bad, pubkey) = build_signed_bundle_with_overrides(
+            "IETF-205",
+            "DEACTIVATE_OPTICAL_LINK",
+            1550,
+            None,
+            None,
+            seed,
+        );
+        let verdict_205 = verify_bundle_json_text(&ietf205_bad.to_string(), &pubkey);
+        assert_eq!(verdict_205["status"], "FAIL_CLOSED", "{verdict_205}");
+        assert!(
+            verdict_205["rejection_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == REJECTION_IETF_PROFILE_NOT_ALLOWED),
+            "IETF-205 DEACTIVATE deve emitir {REJECTION_IETF_PROFILE_NOT_ALLOWED}: {verdict_205}"
+        );
+
+        // 3. Optical-Lane-Activation com RECONFIGURE_OPTICAL_ROUTE deve falhar com IETF_PROFILE_NOT_ALLOWED.
+        let (ola_bad, pubkey) = build_signed_bundle_with_overrides(
+            "Optical-Lane-Activation",
+            "RECONFIGURE_OPTICAL_ROUTE",
+            1550,
+            None,
+            None,
+            seed,
+        );
+        let verdict_ola = verify_bundle_json_text(&ola_bad.to_string(), &pubkey);
+        assert_eq!(verdict_ola["status"], "FAIL_CLOSED", "{verdict_ola}");
+        assert!(
+            verdict_ola["rejection_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == REJECTION_IETF_PROFILE_NOT_ALLOWED),
+            "Optical-Lane-Activation RECONFIGURE deve emitir {REJECTION_IETF_PROFILE_NOT_ALLOWED}: {verdict_ola}"
+        );
+
+        // 4. Coerência temporal de finality_receipt.issued_at_ns e io_fingerprint.captured_at_ns.
+        for (issued_override, captured_override, desc) in [
+            (Some(freshness_ns - 1), None, "issued_at_ns < freshness_ns"),
+            (
+                Some(now_ns + GNMI_MAX_AGE_NS + 1),
+                None,
+                "issued_at_ns > observed_at_now_ns + GNMI_MAX_AGE_NS",
+            ),
+            (
+                None,
+                Some(sampled_at_ns - 1),
+                "captured_at_ns < sampled_at_ns",
+            ),
+            (
+                None,
+                Some(freshness_ns - 1),
+                "captured_at_ns < freshness_ns",
+            ),
+            (
+                None,
+                Some(now_ns + GNMI_MAX_AGE_NS + 1),
+                "captured_at_ns > observed_at_now_ns + GNMI_MAX_AGE_NS",
+            ),
+        ] {
+            let (bundle, pubkey) = build_signed_bundle_with_overrides(
+                "IETF-204",
+                "RECONFIGURE_OPTICAL_ROUTE",
+                1550,
+                issued_override,
+                captured_override,
+                seed,
+            );
+            let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
+            assert_eq!(verdict["status"], "FAIL_CLOSED", "{desc}: {verdict}");
+            assert!(
+                verdict["rejection_codes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c == REJECTION_TIMESTAMP_INCOHERENT),
+                "{desc} deve emitir {REJECTION_TIMESTAMP_INCOHERENT}: {verdict}"
+            );
+        }
+
+        // 5. |issued_at_ns - observed_at_now_ns| > max_freshness_window_ns customizado.
+        let (tight_bundle, pubkey) = build_signed_bundle_with_overrides(
+            "IETF-205",
+            "ACTIVATE_OPTICAL_LINK",
+            1550,
+            Some(now_ns + 70_000_000),
+            None,
+            seed,
+        );
+        let verdict_tight = verify_bundle_json_text_with_freshness_window(
+            &tight_bundle.to_string(),
+            &pubkey,
+            60_000_000,
+        );
+        assert_eq!(verdict_tight["status"], "FAIL_CLOSED", "{verdict_tight}");
+        assert!(
+            verdict_tight["rejection_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == REJECTION_TIMESTAMP_INCOHERENT),
+            "issued_at_ns fora de max_freshness_window_ns deve emitir {REJECTION_TIMESTAMP_INCOHERENT}: {verdict_tight}"
         );
     }
 }
