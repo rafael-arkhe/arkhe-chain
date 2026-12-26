@@ -45,6 +45,10 @@ if TYPE_CHECKING:
         DbAsiAssessmentBundle,
         DbAsiEngineProtocol,
     )
+    from arkhe_runtime.aaca_db_recovery_contracts import (
+        IndependentV6VerifierProtocol,
+        RecoveryDeterminismReport,
+    )
     from arkhe_runtime.aaca_est001_contracts import (
         ClaimClass,
         EstablishmentEvaluatorProtocol,
@@ -343,6 +347,8 @@ REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION = (
 REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION = "missing_versioned_data_card_for_promotion"
 REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH = "training_data_provenance_digest_mismatch"
 REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH = "versioned_data_card_digest_mismatch"
+REASON_MISSING_DB_T30_RECOVERY_REPORT = "missing_db_t30_recovery_report"
+REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -6032,6 +6038,8 @@ class AGIValidationGate:
         bundle: DbAsiAssessmentBundle | None,
         *,
         engine: DbAsiEngineProtocol | None = None,
+        recovery_report: RecoveryDeterminismReport | None = None,
+        v6_verifier: IndependentV6VerifierProtocol | None = None,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed um pacote `DB-ASI-I01..I15` acoplado ao `AGIValidationGate`.
@@ -6127,6 +6135,24 @@ class AGIValidationGate:
             reasons=("aaca_db_asi_invariants_verified_global_agi_not_demonstrated",),
             evaluated_at=effective_now,
             metadata=db_asi_metadata,
+        )
+
+    def evaluate_db_asi_bundle(
+        self,
+        bundle: DbAsiAssessmentBundle | None,
+        *,
+        engine: DbAsiEngineProtocol | None = None,
+        recovery_report: RecoveryDeterminismReport | None = None,
+        v6_verifier: IndependentV6VerifierProtocol | None = None,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Alias canônico de `evaluate_db_asi()` com contrato `DB-T30` + `V6`."""
+        return self.evaluate_db_asi(
+            bundle,
+            engine=engine,
+            recovery_report=recovery_report,
+            v6_verifier=v6_verifier,
+            now=now,
         )
 
 
