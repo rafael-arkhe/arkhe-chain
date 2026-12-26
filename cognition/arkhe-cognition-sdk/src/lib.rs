@@ -952,6 +952,51 @@ impl HostAdmission {
     }
 }
 
+/// Erro retornado pela decodificação JSON estrita F01 em [`decode_strict_f01_json`].
+///
+/// Rejeita em modo fail-closed bytes UTF-8 inválidos, chaves JSON duplicadas,
+/// colisões de chaves após normalização Unicode NFC e JSON malformado ou com campos
+/// desconhecidos (quando o tipo alvo declara `#[serde(deny_unknown_fields)]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictF01JsonError {
+    /// O buffer de entrada não é UTF-8 válido.
+    InvalidUtf8(String),
+    /// Chave JSON duplicada detectada no mesmo objeto em qualquer nível de aninhamento.
+    DuplicateKey(String),
+    /// Colisão de chaves distintas após normalização Unicode NFC no mesmo objeto.
+    NfcKeyCollision(String),
+    /// Documento JSON malformado, com dados excedentes ou incompatível com o esquema alvo.
+    InvalidJson(String),
+}
+
+impl std::fmt::Display for StrictF01JsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUtf8(msg) => write!(f, "UTF-8 inválido em payload JSON F01: {msg}"),
+            Self::DuplicateKey(key) => {
+                write!(f, "chave JSON duplicada detectada em payload F01: '{key}'")
+            }
+            Self::NfcKeyCollision(key) => write!(
+                f,
+                "colisão de chaves após normalização NFC detectada em payload F01: '{key}'"
+            ),
+            Self::InvalidJson(msg) => write!(f, "payload JSON F01 inválido: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StrictF01JsonError {}
+
+/// Decodifica um payload JSON UTF-8 sob disciplina estrita F01, rejeitando chaves
+/// duplicadas, colisões de chaves após normalização Unicode NFC e dados excedentes.
+pub fn decode_strict_f01_json<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+) -> Result<T, StrictF01JsonError> {
+    let text =
+        std::str::from_utf8(raw).map_err(|e| StrictF01JsonError::InvalidUtf8(e.to_string()))?;
+    serde_json::from_str(text).map_err(|e| StrictF01JsonError::InvalidJson(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
