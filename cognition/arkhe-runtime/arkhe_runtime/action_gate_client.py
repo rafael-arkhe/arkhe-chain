@@ -2226,6 +2226,7 @@ class ActionGateClient:
         resolved_step_index: int,
         resolved_parent_receipt: str,
         resolved_parents: tuple[str, ...],
+        action_type: int = ActionType.CHAT,
     ) -> ActionGateReceipt | None:
         """Enforça contenção de interface e ancoragem TEE fail-closed para modelos open-weight."""
         bundle = open_weight_bundle if open_weight_bundle is not None else self.open_weight_bundle
