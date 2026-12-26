@@ -5,10 +5,9 @@
 //! execution or signing authority.
 use crate::{build_plan_record, Plan, PlanStep};
 use arkhe_cognition_sdk::{
-    work::WorkIntent, worker::WorkerExecutionRecord, Digest32, ModelPinError, ModelProposal,
-    VerifiedModelPinConfig, WeightPin,
+    work::WorkIntent, worker::WorkerExecutionRecord, BeliefKind, BeliefStateSnapshot, Digest32,
+    ModelPinError, ModelProposal, VerifiedModelPinConfig, WeightPin,
 };
-use arkhe_memory::{BeliefKind, BeliefStateSnapshot};
 use arkhe_metacognition::TauEpistemicStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
