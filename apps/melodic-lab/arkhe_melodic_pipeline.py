@@ -346,14 +346,7 @@ def canonical(obj: Any) -> str:
     Rejeita valores não finitos (NaN/Infinity), strings UTF-8 inválidas e
     colisões de chaves após normalização Unicode NFC.
     """
-    normalized = normalize_nfc_structure(obj)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
+    return _dumps_strict_json(obj, sort_keys=True, separators=(",", ":"))
 
 
 def sha256_file(path: Path) -> str:
@@ -432,7 +425,10 @@ class ContentCache:
             self.conn.execute("DELETE FROM cache WHERE key = ?", (key,))
             self.conn.commit()
             return None
-        return json.loads(row[0])
+        parsed = _loads_strict_json(row[0])
+        if not isinstance(parsed, dict):
+            raise ValueError("Entrada em ContentCache inválida: esperado objeto JSON (dict)")
+        return parsed
 
     def purge_expired(self, now_utc: datetime | None = None) -> int:
         """Remove entradas expiradas do cache SQLite e retorna a quantidade removida."""
@@ -681,7 +677,7 @@ def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | N
                         f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
                     )
                 chunks.append(chunk)
-            data = json.loads(b"".join(chunks).decode("utf-8"))
+            data = _loads_strict_json(b"".join(chunks).decode("utf-8"))
         finally:
             if hasattr(resp, "close"):
                 resp.close()
@@ -823,7 +819,9 @@ def acrcloud_identify(
                 }
             )
             res_str = recognizer.recognize_by_file(audio_path, start_seconds=0)
-            result = json.loads(res_str)
+            result = _loads_strict_json(res_str)
+            if not isinstance(result, dict):
+                raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
             status = result.get("status", {})
             if status.get("code") == 0:
                 recordings = []
@@ -884,7 +882,10 @@ def acrcloud_identify(
                         f"Resposta ACRCloud excedeu o limite de {MAX_ACRCLOUD_RESPONSE_BYTES} bytes"
                     )
                 chunks.append(chunk)
-            return json.loads(b"".join(chunks).decode("utf-8"))
+            parsed = _loads_strict_json(b"".join(chunks).decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
+            return parsed
         finally:
             if hasattr(resp, "close"):
                 resp.close()
@@ -1763,7 +1764,7 @@ def _emit_progress(
         payload["detail"] = detail
     if score is not None:
         payload["score"] = score
-    print(f"ARKHE_PROGRESS:{json.dumps(payload, ensure_ascii=False)}", file=sys.stderr, flush=True)
+    print(f"ARKHE_PROGRESS:{_dumps_strict_json(payload)}", file=sys.stderr, flush=True)
 
 
 def main():
@@ -2087,8 +2088,8 @@ def main():
 
                 calibration = None
                 if args.calibration_pairs:
-                    pairs = validate_calibration_pairs(
-                        json.loads(args.calibration_pairs.read_text())
+                    pairs = load_calibration_pairs_json(
+                        args.calibration_pairs.read_text(encoding="utf-8")
                     )
                     calibration = calibrate_threshold(pairs, cache, alpha=args.alpha)
                 melodic["calibration"] = calibration
