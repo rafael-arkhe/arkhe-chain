@@ -1,33 +1,62 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:arkhe:aaca:merge-readiness-manifest:v1",
-  "title": "AACA Merge Readiness Manifest",
+  "$id": "https://arkhe.dev/schemas/aaca/merge-protocol/merge-readiness-manifest.schema.json",
+  "title": "AACA Merge Readiness Manifest v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "repository", "source_branch", "source_head_sha", "base_branch", "base_sha", "pull_request", "author_identity", "artifacts"],
+  "required": [
+    "schema_version",
+    "repository",
+    "source_branch",
+    "target_branch",
+    "author_identity",
+    "candidate_sha",
+    "base_sha",
+    "changed_files",
+    "invariant_matrix_digest",
+    "test_report_refs",
+    "provenance",
+    "recovery_plan",
+    "limitations",
+    "manifest_digest"
+  ],
   "properties": {
-    "schema_version": {"const": "1.0"},
-    "repository": {"type": "string", "minLength": 3, "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
-    "source_branch": {"type": "string", "minLength": 1},
-    "source_head_sha": {"$ref": "#/$defs/sha"},
-    "base_branch": {"type": "string", "minLength": 1},
-    "base_sha": {"$ref": "#/$defs/sha"},
-    "pull_request": {"type": "object", "additionalProperties": false, "required": ["number", "url"], "properties": {"number": {"type": "integer", "minimum": 1}, "url": {"type": "string", "format": "uri"}}},
-    "author_identity": {"type": "string", "minLength": 1},
-    "artifacts": {
-      "type": "object", "additionalProperties": false,
-      "required": ["test_report", "security_report", "provenance", "rollback_plan"],
+    "schema_version": { "const": "aaca-merge-readiness-manifest/v1" },
+    "repository": { "type": "string", "minLength": 1 },
+    "source_branch": { "type": "string", "minLength": 1 },
+    "target_branch": { "type": "string", "minLength": 1 },
+    "author_identity": { "type": "string", "minLength": 1 },
+    "candidate_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "changed_files": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+    "affected_dependencies": { "type": "array", "items": { "type": "string" } },
+    "invariant_matrix_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "test_report_refs": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+    "security_report_ref": { "type": ["string", "null"] },
+    "sbom_ref": { "type": ["string", "null"] },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit_sha", "signature_valid", "attestation_ref"],
       "properties": {
-        "test_report": {"$ref": "#/$defs/evidence"},
-        "security_report": {"$ref": "#/$defs/evidence"},
-        "provenance": {"type": "object", "additionalProperties": false, "required": ["attestation_ref", "attestation_sha256", "verification_status"], "properties": {"attestation_ref": {"type": "string", "minLength": 1}, "attestation_sha256": {"$ref": "#/$defs/sha256"}, "verification_status": {"enum": ["EXTERNAL_VERIFICATION_RECORDED", "NOT_VERIFIED", "FAILED", "INCONCLUSIVE"]}, "verifier_identity": {"type": "string"}}},
-        "rollback_plan": {"$ref": "#/$defs/evidence"}
+        "commit_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "signature_valid": { "type": "boolean" },
+        "attestation_ref": { "type": "string", "minLength": 1 },
+        "slsa_level": { "type": ["integer", "null"], "minimum": 0, "maximum": 4 }
       }
-    }
-  },
-  "$defs": {
-    "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "evidence": {"type": "object", "additionalProperties": false, "required": ["reference", "status"], "properties": {"reference": {"type": "string", "minLength": 1}, "status": {"enum": ["PASS", "FAIL", "NOT_RUN", "INCONCLUSIVE", "NOT_APPLICABLE"]}, "sha256": {"$ref": "#/$defs/sha256"}}}
+    },
+    "recovery_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["strategy", "has_persistent_effects", "containment_plan_ref"],
+      "properties": {
+        "strategy": { "enum": ["ROLLBACK", "CONTAINMENT", "ROLLBACK_AND_CONTAINMENT"] },
+        "has_persistent_effects": { "type": "boolean" },
+        "containment_plan_ref": { "type": ["string", "null"] },
+        "rollback_dry_run_ref": { "type": ["string", "null"] }
+      }
+    },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "manifest_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
   }
 }

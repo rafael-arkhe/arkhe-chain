@@ -1,20 +1,46 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:arkhe:aaca:authorization-record:v1",
-  "title": "AACA Scoped Authorization Record",
+  "$id": "https://arkhe.dev/schemas/aaca/merge-protocol/authorization-record.schema.json",
+  "title": "AACA Scoped Authorization Record v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "authorization_id", "authorization_type", "repository", "source_head_sha", "authorized_by", "authorized_at", "expires_at", "explicit_approval", "revoked"],
+  "required": [
+    "authorization_id",
+    "authorization_type",
+    "repository",
+    "source_branch",
+    "authorized_by",
+    "authorized_at",
+    "expiration",
+    "explicit_approval",
+    "revocation_status"
+  ],
   "properties": {
-    "schema_version": {"const": "1.0"},
-    "authorization_id": {"type": "string", "minLength": 1},
-    "authorization_type": {"enum": ["MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED"]},
-    "repository": {"type": "string", "minLength": 3},
-    "source_head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "authorized_by": {"type": "string", "minLength": 1},
-    "authorized_at": {"type": "string", "format": "date-time"},
-    "expires_at": {"type": "string", "format": "date-time"},
-    "explicit_approval": {"type": "boolean"},
-    "revoked": {"type": "boolean"}
-  }
+    "schema_version": { "const": "aaca-authorization-record/v1" },
+    "authorization_id": { "type": "string", "minLength": 1 },
+    "authorization_type": {
+      "enum": ["MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED"]
+    },
+    "repository": { "type": "string", "minLength": 1 },
+    "source_branch": { "type": "string", "minLength": 1 },
+    "target_branch": { "type": "string", "minLength": 1 },
+    "candidate_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "authorized_by": { "type": "string", "minLength": 1 },
+    "authorized_at": { "type": "string", "format": "date-time", "minLength": 1 },
+    "expiration": { "type": "string", "format": "date-time", "minLength": 1 },
+    "explicit_approval": { "type": "boolean" },
+    "revocation_status": { "enum": ["ACTIVE", "REVOKED", "EXPIRED"] },
+    "scope": { "type": ["string", "null"] }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "authorization_type": { "const": "MERGE_AUTHORIZED" } },
+        "required": ["authorization_type"]
+      },
+      "then": {
+        "required": ["target_branch", "candidate_sha"]
+      }
+    }
+  ]
 }
