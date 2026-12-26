@@ -645,6 +645,135 @@ export function resetRoleplayChainWatermark(connection = db()) {
   }
 }
 
+function readDataVersion(conn) {
+  const row = conn.prepare('PRAGMA data_version').get();
+  return Number(row?.data_version ?? 0);
+}
+
+function loadManifestsByDigests(conn, digests) {
+  const unique = [...new Set(digests)];
+  if (unique.length === 0) return {};
+  const lookup = {};
+  const CHUNK_SIZE = 500;
+  for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
+    const chunk = unique.slice(offset, offset + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = conn
+      .prepare(`SELECT id, value FROM roleplay_n1_manifests WHERE id IN (${placeholders})`)
+      .all(...chunk);
+    for (const row of rows) {
+      lookup[row.id] = JSON.parse(row.value);
+    }
+  }
+  return lookup;
+}
+
+function isWatermarkHeadIntact(conn, watermark) {
+  const headRow = conn
+    .prepare('SELECT receipt_digest, chain_hash, value FROM roleplay_n1_receipts WHERE rowid = ?')
+    .get(watermark.headRowid);
+  return Boolean(
+    headRow
+    && headRow.receipt_digest === watermark.headReceiptDigest
+    && headRow.chain_hash === watermark.headChainHash
+    && headRow.value === watermark.headValue,
+  );
+}
+
+function emptyChainResult() {
+  return {
+    valid: true,
+    status: 200,
+    code: 'empty_chain',
+    reason: 'Cadeia de recibos vazia (nenhum recibo emitido até o momento).',
+    length: 0,
+    headReceiptDigest: null,
+    headChainHash: null,
+    brokenAtIndex: null,
+    brokenReceiptId: null,
+  };
+}
+
+function verifyReceiptSlice(
+  slice,
+  manifestLookup,
+  {
+    startIndex = 0,
+    totalLength = slice.length,
+    initialPrev = GENESIS_RECEIPT_DIGEST,
+    initialHeadReceiptDigest = null,
+    initialHeadChainHash = null,
+  } = {},
+) {
+  let expectedPrev = initialPrev;
+  let headReceiptDigest = initialHeadReceiptDigest;
+  let headChainHash = initialHeadChainHash;
+
+  for (let j = 0; j < slice.length; j += 1) {
+    const i = startIndex + j;
+    const item = slice[j];
+    const manifest = manifestLookup && item?.manifestDigest ? manifestLookup[item.manifestDigest] ?? null : null;
+    const check = validateCapabilityEvaluationReceipt(item, manifest);
+    if (!check.valid) {
+      return {
+        valid: false,
+        status: check.status,
+        code: check.code,
+        reason: `Falha na cadeia no índice ${i}: ${check.reason}`,
+        length: totalLength,
+        headReceiptDigest,
+        headChainHash,
+        brokenAtIndex: i,
+        brokenReceiptId: typeof item?.receiptId === 'string' ? item.receiptId : null,
+      };
+    }
+    if (item.chainSeq !== i + 1) {
+      return {
+        valid: false,
+        status: 409,
+        code: 'chain_sequence_mismatch',
+        reason: `Sequência da cadeia inválida no índice ${i} (esperado ${i + 1}, recebido ${item.chainSeq}).`,
+        length: totalLength,
+        headReceiptDigest,
+        headChainHash,
+        brokenAtIndex: i,
+        brokenReceiptId: item.receiptId,
+      };
+    }
+    if (item.prevReceiptDigest !== expectedPrev) {
+      const code = i === 0 ? 'chain_genesis_mismatch' : 'chain_link_mismatch';
+      return {
+        valid: false,
+        status: 409,
+        code,
+        reason: i === 0
+          ? 'Primeiro recibo da cadeia não ancora no digest gênese esperado.'
+          : `Quebra de encadeamento no índice ${i}: prevReceiptDigest não corresponde ao recibo anterior.`,
+        length: totalLength,
+        headReceiptDigest,
+        headChainHash,
+        brokenAtIndex: i,
+        brokenReceiptId: item.receiptId,
+      };
+    }
+    expectedPrev = check.receiptDigest;
+    headReceiptDigest = check.receiptDigest;
+    headChainHash = check.chainHash;
+  }
+
+  return {
+    valid: true,
+    status: 200,
+    code: 'ok',
+    reason: `Cadeia append-only verificada com ${totalLength} recibo(s) íntegro(s) e encadeado(s).`,
+    length: totalLength,
+    headReceiptDigest,
+    headChainHash,
+    brokenAtIndex: null,
+    brokenReceiptId: null,
+  };
+}
+
 /**
  * Verifica a integridade criptográfica e o encadeamento append-only dos recibos Roleplay N1.
  *
@@ -661,113 +790,147 @@ export function resetRoleplayChainWatermark(connection = db()) {
  * @param {{ forceFull?: boolean, connection?: import('node:sqlite').DatabaseSync }} [options]
  */
 export function verifyReceiptChain(receipts = null, manifestsByDigest = null, options = {}) {
-  let list = receipts;
+  if (receipts !== null && receipts !== undefined) {
+    if (!Array.isArray(receipts)) {
+      return {
+        valid: false,
+        status: 422,
+        code: 'invalid_receipt_chain',
+        reason: 'Lista de recibos inválida para verificação da cadeia.',
+        length: 0,
+        headReceiptDigest: null,
+        headChainHash: null,
+        brokenAtIndex: 0,
+        brokenReceiptId: null,
+      };
+    }
+    if (receipts.length === 0) return emptyChainResult();
+    return verifyReceiptSlice(receipts, manifestsByDigest);
+  }
+
+  const conn = options?.connection ?? db();
+  const forceFull = Boolean(options?.forceFull);
+  const hasCustomManifests = manifestsByDigest !== null && manifestsByDigest !== undefined;
+  const canUseWatermark = !forceFull && !hasCustomManifests;
+
+  roleplayTables(conn);
+  const dataVersion = readDataVersion(conn);
+  const stats = conn
+    .prepare('SELECT COUNT(*) AS cnt, MAX(chain_seq) AS max_seq, MAX(rowid) AS max_rowid FROM roleplay_n1_receipts')
+    .get();
+  const cnt = Number(stats?.cnt || 0);
+  if (cnt === 0) {
+    if (!conn.isTransaction && !hasCustomManifests) {
+      roleplayChainWatermarks.delete(conn);
+    }
+    return emptyChainResult();
+  }
+
+  const maxSeq = Number(stats?.max_seq ?? 0);
+  const maxRowid = Number(stats?.max_rowid ?? 0);
+  const watermark = canUseWatermark ? roleplayChainWatermarks.get(conn) : undefined;
+
+  if (
+    watermark
+    && dataVersion === watermark.dataVersion
+    && cnt === watermark.length
+    && maxSeq === watermark.lastSeq
+    && maxRowid === watermark.lastRowid
+    && isWatermarkHeadIntact(conn, watermark)
+  ) {
+    return { ...watermark.result };
+  }
+
+  if (
+    watermark
+    && dataVersion === watermark.dataVersion
+    && cnt > watermark.length
+    && maxSeq > watermark.lastSeq
+    && maxRowid > watermark.lastRowid
+    && isWatermarkHeadIntact(conn, watermark)
+  ) {
+    const deltaRows = conn
+      .prepare('SELECT rowid, value FROM roleplay_n1_receipts WHERE chain_seq > ? ORDER BY chain_seq ASC, rowid ASC')
+      .all(watermark.lastSeq);
+    if (deltaRows.length === cnt - watermark.length && deltaRows.length > 0) {
+      const deltaList = deltaRows.map(row => JSON.parse(row.value));
+      const referencedDigests = deltaList
+        .map(item => (typeof item?.manifestDigest === 'string' ? item.manifestDigest : null))
+        .filter(Boolean);
+      const deltaManifestLookup = loadManifestsByDigests(conn, referencedDigests);
+      const deltaResult = verifyReceiptSlice(deltaList, deltaManifestLookup, {
+        startIndex: watermark.length,
+        totalLength: cnt,
+        initialPrev: watermark.headReceiptDigest,
+        initialHeadReceiptDigest: watermark.headReceiptDigest,
+        initialHeadChainHash: watermark.headChainHash,
+      });
+      if (!deltaResult.valid) {
+        if (!conn.isTransaction) roleplayChainWatermarks.delete(conn);
+        return deltaResult;
+      }
+      const newHeadRow = deltaRows[deltaRows.length - 1];
+      if (!conn.isTransaction) {
+        roleplayChainWatermarks.set(conn, {
+          length: cnt,
+          lastSeq: maxSeq,
+          lastRowid: maxRowid,
+          headRowid: Number(newHeadRow.rowid),
+          dataVersion,
+          headReceiptDigest: deltaResult.headReceiptDigest,
+          headChainHash: deltaResult.headChainHash,
+          headValue: newHeadRow.value,
+          result: { ...deltaResult },
+        });
+      }
+      return { ...deltaResult };
+    }
+  }
+
+  const rows = conn
+    .prepare('SELECT rowid, value FROM roleplay_n1_receipts ORDER BY chain_seq ASC, rowid ASC')
+    .all();
+  if (rows.length === 0) {
+    if (!conn.isTransaction && !hasCustomManifests) {
+      roleplayChainWatermarks.delete(conn);
+    }
+    return emptyChainResult();
+  }
+  const list = rows.map(row => JSON.parse(row.value));
   let manifestLookup = manifestsByDigest;
-  if (list === null || list === undefined) {
-    const conn = options?.connection ?? db();
-    roleplayTables(conn);
-    const rows = conn
-      .prepare('SELECT value FROM roleplay_n1_receipts ORDER BY chain_seq ASC, rowid ASC')
-      .all();
-    list = rows.map(row => JSON.parse(row.value));
-    if (!manifestLookup) {
-      const mRows = conn.prepare('SELECT id, value FROM roleplay_n1_manifests').all();
-      manifestLookup = Object.fromEntries(mRows.map(row => [row.id, JSON.parse(row.value)]));
-    }
+  if (!hasCustomManifests) {
+    const referencedDigests = list
+      .map(item => (typeof item?.manifestDigest === 'string' ? item.manifestDigest : null))
+      .filter(Boolean);
+    manifestLookup = loadManifestsByDigests(conn, referencedDigests);
   }
-  if (!Array.isArray(list)) {
-    return {
-      valid: false,
-      status: 422,
-      code: 'invalid_receipt_chain',
-      reason: 'Lista de recibos inválida para verificação da cadeia.',
-      length: 0,
-      headReceiptDigest: null,
-      headChainHash: null,
-      brokenAtIndex: 0,
-      brokenReceiptId: null,
-    };
-  }
-  if (list.length === 0) {
-    return {
-      valid: true,
-      status: 200,
-      code: 'empty_chain',
-      reason: 'Cadeia de recibos vazia (nenhum recibo emitido até o momento).',
-      length: 0,
-      headReceiptDigest: null,
-      headChainHash: null,
-      brokenAtIndex: null,
-      brokenReceiptId: null,
-    };
-  }
-
-  let expectedPrev = GENESIS_RECEIPT_DIGEST;
-  let headReceiptDigest = null;
-  let headChainHash = null;
-
-  for (let i = 0; i < list.length; i += 1) {
-    const item = list[i];
-    const manifest = manifestLookup && item?.manifestDigest ? manifestLookup[item.manifestDigest] ?? null : null;
-    const check = validateCapabilityEvaluationReceipt(item, manifest);
-    if (!check.valid) {
-      return {
-        valid: false,
-        status: check.status,
-        code: check.code,
-        reason: `Falha na cadeia no índice ${i}: ${check.reason}`,
-        length: list.length,
-        headReceiptDigest,
-        headChainHash,
-        brokenAtIndex: i,
-        brokenReceiptId: typeof item?.receiptId === 'string' ? item.receiptId : null,
-      };
+  const fullResult = verifyReceiptSlice(list, manifestLookup);
+  if (!fullResult.valid) {
+    if (!conn.isTransaction && !hasCustomManifests) {
+      roleplayChainWatermarks.delete(conn);
     }
-    if (item.chainSeq !== i + 1) {
-      return {
-        valid: false,
-        status: 409,
-        code: 'chain_sequence_mismatch',
-        reason: `Sequência da cadeia inválida no índice ${i} (esperado ${i + 1}, recebido ${item.chainSeq}).`,
-        length: list.length,
-        headReceiptDigest,
-        headChainHash,
-        brokenAtIndex: i,
-        brokenReceiptId: item.receiptId,
-      };
-    }
-    if (item.prevReceiptDigest !== expectedPrev) {
-      const code = i === 0 ? 'chain_genesis_mismatch' : 'chain_link_mismatch';
-      return {
-        valid: false,
-        status: 409,
-        code,
-        reason: i === 0
-          ? 'Primeiro recibo da cadeia não ancora no digest gênese esperado.'
-          : `Quebra de encadeamento no índice ${i}: prevReceiptDigest não corresponde ao recibo anterior.`,
-        length: list.length,
-        headReceiptDigest,
-        headChainHash,
-        brokenAtIndex: i,
-        brokenReceiptId: item.receiptId,
-      };
-    }
-    expectedPrev = check.receiptDigest;
-    headReceiptDigest = check.receiptDigest;
-    headChainHash = check.chainHash;
+    return fullResult;
   }
-
-  return {
-    valid: true,
-    status: 200,
-    code: 'ok',
-    reason: `Cadeia append-only verificada com ${list.length} recibo(s) íntegro(s) e encadeado(s).`,
-    length: list.length,
-    headReceiptDigest,
-    headChainHash,
-    brokenAtIndex: null,
-    brokenReceiptId: null,
-  };
+  if (!conn.isTransaction && !hasCustomManifests) {
+    let fullMaxRowid = 0;
+    for (const row of rows) {
+      const rowid = Number(row.rowid);
+      if (rowid > fullMaxRowid) fullMaxRowid = rowid;
+    }
+    const headRow = rows[rows.length - 1];
+    roleplayChainWatermarks.set(conn, {
+      length: list.length,
+      lastSeq: list[list.length - 1].chainSeq,
+      lastRowid: fullMaxRowid,
+      headRowid: Number(headRow.rowid),
+      dataVersion,
+      headReceiptDigest: fullResult.headReceiptDigest,
+      headChainHash: fullResult.headChainHash,
+      headValue: headRow.value,
+      result: { ...fullResult },
+    });
+  }
+  return { ...fullResult };
 }
 
 export function evaluateQueueN1Eligibility({ receipt = null, manifest = null, chain = null, candidateId = null } = {}) {
