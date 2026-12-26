@@ -1529,6 +1529,7 @@ class ConvergenceBounds:
     max_loss_delta_fp: int = 100_000  # +0.100000
     min_entropy_fp: int = 0
     max_entropy_fp: int = 100 * METRIC_SCALE
+    numerical_envelope: NumericalEnvelope = DEFAULT_NUMERICAL_ENVELOPE
 
     @classmethod
     def default(cls) -> ConvergenceBounds:
@@ -1538,16 +1539,27 @@ class ConvergenceBounds:
     def from_mapping(cls, raw: Mapping[str, Any]) -> ConvergenceBounds:
         if not isinstance(raw, Mapping):
             raise SchemaValidationError("convergence_bounds must be a JSON object")
-        if tuple(sorted(raw.keys())) != CONVERGENCE_BOUNDS_KEYS_ORDERED:
+        sorted_keys = tuple(sorted(raw.keys()))
+        allowed_key_sets = (
+            CONVERGENCE_BOUNDS_KEYS_ORDERED,
+            (*CONVERGENCE_BOUNDS_KEYS_ORDERED, "numerical_envelope"),
+        )
+        if sorted_keys not in allowed_key_sets:
             raise SchemaValidationError(
-                f"convergence_bounds keys mismatch: expected {CONVERGENCE_BOUNDS_KEYS_ORDERED}, "
-                f"got {tuple(sorted(raw.keys()))}"
+                f"convergence_bounds keys mismatch: expected {CONVERGENCE_BOUNDS_KEYS_ORDERED} "
+                f"(optional 'numerical_envelope'), got {sorted_keys}"
             )
+        numerical_envelope = (
+            NumericalEnvelope.from_mapping(raw["numerical_envelope"])
+            if "numerical_envelope" in raw
+            else NumericalEnvelope.default()
+        )
         bounds = cls(
             max_weight_norm_fp=raw["max_weight_norm_fp"],
             max_loss_delta_fp=raw["max_loss_delta_fp"],
             min_entropy_fp=raw["min_entropy_fp"],
             max_entropy_fp=raw["max_entropy_fp"],
+            numerical_envelope=numerical_envelope,
         )
         bounds.validate()
         return bounds
@@ -1584,16 +1596,22 @@ class ConvergenceBounds:
                 f"Invalid convergence_bounds: min_entropy_fp ({self.min_entropy_fp}) > "
                 f"max_entropy_fp ({self.max_entropy_fp})"
             )
+        if not isinstance(self.numerical_envelope, NumericalEnvelope):
+            raise SchemaValidationError(f"Invalid numerical_envelope: {self.numerical_envelope!r}")
+        self.numerical_envelope.validate()
 
-    def to_dict(self) -> dict[str, int]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize to canonical dict with strictly sorted keys."""
         self.validate()
-        return {
+        out: dict[str, Any] = {
             "max_entropy_fp": int(self.max_entropy_fp),
             "max_loss_delta_fp": int(self.max_loss_delta_fp),
             "max_weight_norm_fp": int(self.max_weight_norm_fp),
             "min_entropy_fp": int(self.min_entropy_fp),
         }
+        if not self.numerical_envelope.is_default():
+            out["numerical_envelope"] = self.numerical_envelope.to_dict()
+        return out
 
     def validate_metrics(self, metrics: StepMetrics) -> None:
         self.validate()
@@ -1642,6 +1660,7 @@ class ConvergenceBounds:
                 f"policy ({policy_ceiling.max_entropy_fp})",
                 reason="policy_ceiling_max_entropy_exceeded",
             )
+        self.numerical_envelope.check_within_policy(policy_ceiling.numerical_envelope)
 
 
 DEFAULT_CONVERGENCE_BOUNDS = ConvergenceBounds.default()
@@ -2767,6 +2786,31 @@ def validate_nostr_event(
     return content
 
 
+def _build_rust_convergence_bounds(bounds: ConvergenceBounds) -> Any:
+    """Constrói ``_arkhe_ann_py.ConvergenceBounds`` propagando ``NumericalEnvelope``."""
+    env = bounds.numerical_envelope
+    if hasattr(_arkhe_ann_py, "NumericalEnvelope"):
+        rust_envelope = _arkhe_ann_py.NumericalEnvelope(
+            env.min_precision_bits,
+            env.max_precision_bits,
+            env.max_condition_number_fp,
+            env.max_iterations,
+        )
+        return _arkhe_ann_py.ConvergenceBounds(
+            bounds.max_weight_norm_fp,
+            bounds.max_loss_delta_fp,
+            bounds.min_entropy_fp,
+            bounds.max_entropy_fp,
+            numerical_envelope=rust_envelope,
+        )
+    return _arkhe_ann_py.ConvergenceBounds(
+        bounds.max_weight_norm_fp,
+        bounds.max_loss_delta_fp,
+        bounds.min_entropy_fp,
+        bounds.max_entropy_fp,
+    )
+
+
 def validate_evidence_bundle_rust(
     bundle: Mapping[str, Any],
     *,
@@ -2802,12 +2846,7 @@ def validate_evidence_bundle_rust(
         policy_ceiling=policy_ceiling,
         policy_profile=policy_profile,
     )
-    rust_ceiling = _arkhe_ann_py.ConvergenceBounds(
-        resolved_ceiling.max_weight_norm_fp,
-        resolved_ceiling.max_loss_delta_fp,
-        resolved_ceiling.min_entropy_fp,
-        resolved_ceiling.max_entropy_fp,
-    )
+    rust_ceiling = _build_rust_convergence_bounds(resolved_ceiling)
     try:
         bundle_json = canonical_json_bytes(bundle).decode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -2847,8 +2886,9 @@ def verify_gate_decision_lease(
 
     if _arkhe_ann_py is not None and hasattr(_arkhe_ann_py, "verify_gate_decision_lease"):
         try:
+            lease_json = canonical_json_bytes(lease).decode("utf-8")
             _arkhe_ann_py.verify_gate_decision_lease(
-                json.dumps(dict(lease), sort_keys=True, separators=(",", ":"), allow_nan=False),
+                lease_json,
                 pinned_sidecar_pubkey_hex.strip().lower(),
                 expected_checkpoint_digest=expected_checkpoint_digest,
                 now_unix=now,
@@ -2873,12 +2913,41 @@ def verify_gate_decision_lease(
                 reason=reason,
             ) from exc
 
+    unknown_lease_keys = set(lease.keys()) - GATE_LEASE_ALLOWED_KEYS
+    if unknown_lease_keys:
+        raise SchemaValidationError(
+            f"GateDecisionLease contains unknown fields: {sorted(unknown_lease_keys)}",
+            reason="invalid_lease",
+        )
     decision = lease.get("decision")
-    if not isinstance(decision, Mapping) or decision.get("allowed") is not True:
+    if not isinstance(decision, Mapping):
+        raise SchemaValidationError(
+            "GateDecisionLease missing valid decision object",
+            reason="invalid_lease",
+        )
+    unknown_decision_keys = set(decision.keys()) - GATE_DECISION_ALLOWED_KEYS
+    if unknown_decision_keys:
+        raise SchemaValidationError(
+            f"GateDecisionLease decision contains unknown fields: {sorted(unknown_decision_keys)}",
+            reason="invalid_lease",
+        )
+    action = decision.get("action")
+    if action not in ("continue", "rollback", "halt"):
+        raise SchemaValidationError(
+            f"GateDecisionLease invalid decision action: {action!r}",
+            reason="invalid_lease",
+        )
+    if decision.get("allowed") is not True:
         raise SchemaValidationError(
             "GateDecisionLease denied by Rust governance authority",
             reason="authority_denied",
         )
+    for req_str_key in ("lease_id", "runtime_id", "evidence_hash", "ledger_entry_hash"):
+        if not isinstance(lease.get(req_str_key), str):
+            raise SchemaValidationError(
+                f"GateDecisionLease missing valid {req_str_key}",
+                reason="invalid_lease",
+            )
     checkpoint_digest = lease.get("checkpoint_digest")
     if not isinstance(checkpoint_digest, str) or not checkpoint_digest:
         raise SchemaValidationError(
@@ -2891,7 +2960,12 @@ def verify_gate_decision_lease(
         )
     expires_at = lease.get("expires_at")
     issued_at = lease.get("issued_at")
-    if not _is_strict_int(expires_at) or not _is_strict_int(issued_at):
+    if (
+        not _is_strict_int(expires_at)
+        or not (0 <= expires_at <= U64_MAX)
+        or not _is_strict_int(issued_at)
+        or not (0 <= issued_at <= U64_MAX)
+    ):
         raise SchemaValidationError(
             "GateDecisionLease missing valid timestamps", reason="invalid_lease"
         )
@@ -4462,12 +4536,7 @@ def verify_evidence_envelope_rust(
         bundle if isinstance(bundle, Mapping) else {},
         policy_ceiling=policy_ceiling,
     )
-    rust_ceiling = _arkhe_ann_py.ConvergenceBounds(
-        resolved_ceiling.max_weight_norm_fp,
-        resolved_ceiling.max_loss_delta_fp,
-        resolved_ceiling.min_entropy_fp,
-        resolved_ceiling.max_entropy_fp,
-    )
+    rust_ceiling = _build_rust_convergence_bounds(resolved_ceiling)
     try:
         envelope_json = canonical_json_bytes(envelope).decode("utf-8")
     except (TypeError, ValueError) as exc:
