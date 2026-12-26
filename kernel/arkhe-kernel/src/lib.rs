@@ -21,7 +21,7 @@ use arkhe_core::{
     },
     evidence::EvidenceEnvelope,
     photonic::{
-        ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, OpticalActType, OpticalCandidateAct,
+        FinalityReceipt, GnmiTelemetrySample, OpticalActType, OpticalCandidateAct,
         OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier, PhotonicEvidenceProvider,
         PhotonicEvidenceRecord, PhotonicExecutionOutcome, PhotonicFinalityError,
         PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
@@ -1070,7 +1070,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
-    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo [`ExecutionHandle`] `SINGLE_USE`
+    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo `ExecutionHandle` `SINGLE_USE`
     /// e [`FinalityReceipt`].
     pub async fn authorize_photonic_act(
         &self,
@@ -1506,131 +1506,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             })?;
 
         Ok(PhotonicExecutionOutcome { handle, receipt })
-    }
-
-    /// Consome explicitamente um [`ExecutionHandle`] `SINGLE_USE` previamente emitido,
-    /// rejeitando qualquer tentativa de replay com `REJECTED_REPLAY`.
-    pub async fn commit_photonic_handle(
-        &self,
-        act: &OpticalCandidateAct,
-        handle: &ExecutionHandle,
-        envelope: &PhotonicPolicyEnvelope,
-    ) -> Result<FinalityReceipt, PhotonicFinalityError> {
-        if let Err(err) = &self.matrix_completeness {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                format!("FAIL_CLOSED: matriz constitucional incompleta: {err}"),
-            ));
-        }
-        if self.emergency_stop {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "FAIL_CLOSED: emergency stop ativo no ContainmentGate",
-            ));
-        }
-
-        act.validate_descriptor()?;
-        if act.policy_epoch != envelope.current_policy_epoch {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedStalePolicy,
-                "policy_epoch defasado no commit de ExecutionHandle",
-            ));
-        }
-        let route_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
-        handle.verify_binding(act, envelope, route_commitment)?;
-
-        {
-            let handles = self.consumed_photonic_handles.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock de handles fotônicos envenenado (fail-closed)",
-                )
-            })?;
-            if handles.contains(&handle.handle_id) {
-                return Err(PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedReplay,
-                    format!(
-                        "ExecutionHandle '{}' já consumido (SINGLE_USE)",
-                        handle.handle_id
-                    ),
-                ));
-            }
-            let nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock de nonces fotônicos envenenado (fail-closed)",
-                )
-            })?;
-            if nonces.contains(&act.nonce) {
-                return Err(PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedReplay,
-                    format!("nonce '{}' já consumido (SINGLE_USE)", act.nonce),
-                ));
-            }
-        }
-
-        let safety_status = self
-            .safety_plane_client
-            .fetch_status()
-            .await
-            .map_err(|err| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    format!("SafetyPlane inacessível (fail-closed): {err}"),
-                )
-            })?;
-        if !safety_status.is_nominal_for_actuation() {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "veto do SafetyPlane no commit de ExecutionHandle",
-            ));
-        }
-
-        let sink = self.photonic_finality_sink.as_ref().ok_or_else(|| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "PhotonicFinalitySink não acoplado ao ActionGate (fail-closed)",
-            )
-        })?;
-        let receipt = sink.commit_execution(act, handle)?;
-        receipt.verify_binding(act, handle, envelope, route_commitment)?;
-
-        {
-            let mut handles = self.consumed_photonic_handles.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock de handles fotônicos envenenado (fail-closed)",
-                )
-            })?;
-            if !handles.insert(handle.handle_id.clone()) {
-                return Err(PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedReplay,
-                    format!(
-                        "ExecutionHandle '{}' já consumido (SINGLE_USE)",
-                        handle.handle_id
-                    ),
-                ));
-            }
-            let mut nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock de nonces fotônicos envenenado (fail-closed)",
-                )
-            })?;
-            nonces.insert(act.nonce.clone());
-        }
-
-        self.safety_plane_client
-            .record_post_execution(&act.digest().to_hex(), &receipt.digest().to_hex(), "ALLOW")
-            .await
-            .map_err(|err| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    format!("SafetyPlane post_execution falhou (fail-closed): {err}"),
-                )
-            })?;
-
-        Ok(receipt)
     }
 
     /// Fail-closed pre-dispatch safety plane check (`fetch_status` + `pre_dispatch`) used to
