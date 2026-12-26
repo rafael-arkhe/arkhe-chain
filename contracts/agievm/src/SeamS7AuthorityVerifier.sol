@@ -73,7 +73,9 @@ interface ISeamS7OperationalEnvelope {
     /// @notice Autoriza ou remove um contrato/serviço enforcer apto a executar `enforceSeamS7WithEnvelope`.
     function setAuthorizedEnforcer(address enforcer, bool allowed) external;
 
-    /// @notice Registra um atestado de autoridade vinculado a um `AuthorityGrant` com `preregRefutationHash` e `OperationalEnvelope`.
+    /// @notice Registra um atestado de autoridade vinculado a um `AuthorityGrant` com expiração obrigatória
+    ///         (`expiresAt > block.timestamp`, rejeitando `expiresAt == 0` sem sentinela perpétua),
+    ///         `preregRefutationHash` e `OperationalEnvelope`.
     function registerAuthorityWithEnvelope(ISeamS7.AuthorityGrant calldata grant, OperationalEnvelope calldata envelope)
         external
         returns (bytes32 bindingKey);
@@ -292,8 +294,9 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         );
     }
 
-    /// @notice Registra um atestado `AuthorityToken` L9 com `preregRefutationHash` obrigatório e envelope operacional padrão.
-    /// @dev Rejeita `preregRefutationHash == bytes32(0)`, campos nulos, timestamps expirados e vínculos revogados.
+    /// @notice Registra um atestado `AuthorityToken` L9 com expiração finita obrigatória, `preregRefutationHash` e envelope operacional padrão.
+    /// @dev Rejeita `preregRefutationHash == bytes32(0)`, campos nulos, `expiresAt == 0` (sem sentinela perpétua) ou
+    ///      `expiresAt <= block.timestamp` (`InvalidExpiration`), e vínculos revogados.
     function registerAuthority(AuthorityGrant calldata grant) external onlyGovernance returns (bytes32 bindingKey) {
         OperationalEnvelope memory defaultEnvelope = OperationalEnvelope({
             modelId: grant.modelId,
