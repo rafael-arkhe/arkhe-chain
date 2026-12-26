@@ -723,6 +723,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: None,
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -755,6 +757,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes.clone()),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -800,6 +804,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes.clone()),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -884,6 +890,8 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
                 reference_probes: Some(probes),
                 profile: None,
                 constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
             }),
         })
         .await
@@ -1914,6 +1922,8 @@ fn test_evaluate_promotion_rejects_forged_claim_bindings() {
                 error_recovery: VerificationOutcome::Pass,
             }),
             constraint_outcomes: Some(forged_constraints),
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
         })
         .unwrap();
     assert!(
@@ -1942,6 +1952,8 @@ fn test_evaluate_promotion_rejects_forged_claim_bindings() {
             reference_probes: Some(probes),
             profile: None,
             constraint_outcomes: None,
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
         })
         .unwrap();
     assert!(

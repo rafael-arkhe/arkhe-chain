@@ -63,6 +63,103 @@ pub struct PromotionRequest {
     pub profile: Option<MetacognitiveProfile>,
     #[serde(default)]
     pub constraint_outcomes: Option<BTreeMap<String, VerificationOutcome>>,
+    /// Observação de coerência constitucional `Φ_C` propagada ao `WeightMetacognitiveGate`
+    /// (`0.577350 < Φ_C <= 0.999900`, modo fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phi_c: Option<f64>,
+    /// Efeito constitucional declarado contra `governance/camada0/CONSTITUTION-v1.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_effect: Option<String>,
+}
+
+/// Converte um mapa de `TensorData` do sidecar para `arkhe_metacognition::WeightPayload`.
+///
+/// Quando o mapa contém exclusivamente a chave sentinela `"__array__"` emitida por
+/// `arkhe_runtime.gate._weights_to_tensor_map` para arrays NumPy sem nome, reconstrói
+/// `WeightPayload::Vector` para preservar paridade bit-a-bit com `compute_weights_hash`.
+pub fn tensors_to_weight_gate_payload(
+    tensors: &BTreeMap<String, TensorData>,
+) -> arkhe_metacognition::WeightPayload {
+    if tensors.len() == 1 {
+        if let Some(tensor) = tensors.get("__array__") {
+            return arkhe_metacognition::WeightPayload::Vector {
+                shape: tensor.shape.clone(),
+                data: tensor.data.clone(),
+            };
+        }
+    }
+    let map = tensors
+        .iter()
+        .map(|(name, tensor)| {
+            (
+                name.clone(),
+                arkhe_metacognition::WeightTensor {
+                    shape: tensor.shape.clone(),
+                    data: tensor.data.clone(),
+                },
+            )
+        })
+        .collect();
+    arkhe_metacognition::WeightPayload::Map(map)
+}
+
+impl PromotionRequest {
+    /// Adapta esta solicitação IPC de promoção para o contrato tipado
+    /// `arkhe_metacognition::GateProposal` avaliado pelo `WeightMetacognitiveGate`
+    /// em modo `Strict` (`Φ_C` Gap-1 + Camada 0 + MG-1..MG-7).
+    pub fn to_weight_gate_proposal(
+        &self,
+        before: &BTreeMap<String, TensorData>,
+        after: &BTreeMap<String, TensorData>,
+    ) -> Result<arkhe_metacognition::GateProposal, String> {
+        let weights_before = tensors_to_weight_gate_payload(before);
+        let weights_after = tensors_to_weight_gate_payload(after);
+
+        let delta_norm = match self.declared_delta_norm {
+            Some(declared) => declared,
+            None => compute_delta_norm(before, after).unwrap_or(0.0),
+        };
+
+        // Aceita tanto o hash canônico de `arkhe_metacognition::compute_weights_hash`
+        // quanto o hash legado `promotion::compute_weights_hash` (`arkhe:weights:v1`),
+        // preservando qualquer hash divergente/forjado para rejeição fail-closed no gate.
+        let model_hash_before = if self.model_hash_before.trim().is_empty() {
+            None
+        } else {
+            let legacy_before = compute_weights_hash(before).ok();
+            let canonical_before = arkhe_metacognition::compute_weights_hash(&weights_before).ok();
+            if legacy_before.as_deref() == Some(self.model_hash_before.as_str()) {
+                canonical_before.or_else(|| Some(self.model_hash_before.clone()))
+            } else {
+                Some(self.model_hash_before.clone())
+            }
+        };
+
+        let (forgetting_estimate, verified_forgetting_estimate) = match &self.reference_probes {
+            Some(probes) => {
+                let computed = compute_forgetting_from_probes(probes)?;
+                (computed, Some(computed))
+            }
+            None => (0.0, None),
+        };
+
+        Ok(arkhe_metacognition::GateProposal {
+            proposal_id: self.proposal_id.clone(),
+            delta_norm,
+            budget_ratio: 0.0,
+            forgetting_estimate,
+            verified_forgetting_estimate,
+            weights_before: Some(weights_before),
+            weights_after: Some(weights_after),
+            model_hash_before,
+            target_scope: Some(self.target_scope.clone()),
+            alignment_metrics: None,
+            goal_drift_e6: None,
+            preference_consistency: None,
+            phi_c: self.phi_c,
+            declared_effect: self.declared_effect.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
