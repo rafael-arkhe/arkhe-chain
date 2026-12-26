@@ -53,7 +53,7 @@ class TestAsiCF45V101Adjudication(unittest.TestCase):
 
     def test_manifest_integrity_and_no_circular_hash(self) -> None:
         lines = [ln.strip() for ln in MANIFEST_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines), 4)
         for ln in lines:
             exp, fname = ln.split(None, 1)
             self.assertNotEqual(fname, "MANIFEST.sha256")
@@ -64,6 +64,16 @@ class TestAsiCF45V101Adjudication(unittest.TestCase):
         self.assertEqual(self.doc["approved_thresholds"], 0)
         self.assertFalse(self.doc["frozen"])
 
+
+    def test_dossier_v02_reconciled_with_v101(self) -> None:
+        dv2 = json.loads((DIR / "AACA-ASI-C-C1-D03-F4.5-EVIDENCE-DOSSIER-v0.2-draft.json").read_text(encoding="utf-8"))
+        self.assertEqual(dv2["decisions_filled"], self.doc["decisions_filled"])
+        self.assertEqual(dv2["decisions_adjudicated"], self.doc["decisions_adjudicated"])
+        self.assertEqual(dv2["c1_d03_status"], self.doc["c1_d03_status"])
+        self.assertFalse(dv2["c2_preregistration_authorized"])
+        self.assertEqual(dv2["approved_thresholds"], 0)
+        d09 = next(p for p in dv2["draft_decision_proposals_pending_signature"] if p["decision_id"] == "F4.5-D09 (2.9)")
+        self.assertIn("sem regra universal G<30", d09["recommended_option"])
 
 if __name__ == "__main__":
     unittest.main()
