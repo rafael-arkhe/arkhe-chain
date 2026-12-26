@@ -30,6 +30,7 @@ const {
   DEFAULT_TEAM_HUB_QUERY,
   MAX_BULK_CSV_BYTES,
   TEAM_MEMBERS_CSV_HEADERS,
+  hasActiveInviteFilters,
   parseTeamHubQuery,
   serializeTeamHubQuery,
   applyTeamHubFilterChange,
@@ -460,7 +461,9 @@ test('parseTeamHubQuery parses valid query params and falls back safely on inval
   assert.deepEqual(parseTeamHubQuery(null), DEFAULT_TEAM_HUB_QUERY);
 
   const valid = parseTeamHubQuery(
-    new URLSearchParams('tab=invitations&q=%20ana%40corp.com%20&role=reviewer&status=revoked&page=3'),
+    new URLSearchParams(
+      'tab=invitations&q=%20ana%40corp.com%20&role=reviewer&status=revoked&page=3&iq=%20convite%40corp.com%20&irole=author&istatus=pending&ipage=2',
+    ),
   );
   assert.deepEqual(valid, {
     tab: 'invitations',
@@ -468,19 +471,29 @@ test('parseTeamHubQuery parses valid query params and falls back safely on inval
     role: 'reviewer',
     status: 'revoked',
     page: 3,
+    iq: 'convite@corp.com',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 2,
   });
 
-  const activations = parseTeamHubQuery('?tab=ACTIVATIONS&role=OWNER&status=ACTIVE&page=2');
+  const activations = parseTeamHubQuery(
+    '?tab=ACTIVATIONS&role=OWNER&status=ACTIVE&page=2&irole=REVIEWER&istatus=EXPIRED&ipage=4',
+  );
   assert.deepEqual(activations, {
     tab: 'activations',
     q: '',
     role: 'owner',
     status: 'active',
     page: 2,
+    iq: '',
+    irole: 'reviewer',
+    istatus: 'expired',
+    ipage: 4,
   });
 
   const invalid = parseTeamHubQuery(
-    'tab=unknown&role=superadmin&status=deleted&page=0',
+    'tab=unknown&role=superadmin&status=deleted&page=0&irole=owner&istatus=active&ipage=0',
   );
   assert.deepEqual(invalid, DEFAULT_TEAM_HUB_QUERY);
 
@@ -488,6 +501,15 @@ test('parseTeamHubQuery parses valid query params and falls back safely on inval
   assert.equal(parseTeamHubQuery('page=abc').page, 1);
   assert.equal(parseTeamHubQuery('page=1.5').page, 1);
   assert.equal(parseTeamHubQuery('page=99999').page, 1);
+
+  assert.equal(parseTeamHubQuery('irole=owner').irole, 'all');
+  assert.equal(parseTeamHubQuery('irole=superadmin').irole, 'all');
+  assert.equal(parseTeamHubQuery('istatus=active').istatus, 'all');
+  assert.equal(parseTeamHubQuery('istatus=deleted').istatus, 'all');
+  assert.equal(parseTeamHubQuery('ipage=-2').ipage, 1);
+  assert.equal(parseTeamHubQuery('ipage=abc').ipage, 1);
+  assert.equal(parseTeamHubQuery('ipage=1.5').ipage, 1);
+  assert.equal(parseTeamHubQuery('ipage=99999').ipage, 1);
 });
 
 test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets page on filter change', () => {
@@ -499,8 +521,15 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
     role: 'author',
     status: 'active',
     page: 4,
+    iq: '  bruno@corp.com  ',
+    irole: 'reviewer',
+    istatus: 'consumed',
+    ipage: 3,
   });
-  assert.equal(serialized, 'tab=activations&q=maria%40corp.com&role=author&status=active&page=4');
+  assert.equal(
+    serialized,
+    'tab=activations&q=maria%40corp.com&role=author&status=active&page=4&iq=bruno%40corp.com&irole=reviewer&istatus=consumed&ipage=3',
+  );
 
   // Round-trip through parseTeamHubQuery
   assert.deepEqual(parseTeamHubQuery(serialized), {
@@ -509,6 +538,10 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
     role: 'author',
     status: 'active',
     page: 4,
+    iq: 'bruno@corp.com',
+    irole: 'reviewer',
+    istatus: 'consumed',
+    ipage: 3,
   });
 
   // Invalid values fall back to defaults and are omitted
@@ -519,58 +552,155 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
       role: 'root',
       status: 'archived',
       page: -10,
+      iq: '   ',
+      irole: 'owner',
+      istatus: 'active',
+      ipage: 0,
     }),
     '',
   );
 
-  // Changing any member filter (q, role, status) resets page to 1
+  // Changing any member filter (q, role, status) resets page to 1 without altering ipage
   const previous = {
     tab: 'members',
     q: 'ana',
     role: 'author',
     status: 'active',
     page: 3,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 4,
   };
   assert.equal(
     serializeTeamHubQuery({ ...previous, role: 'reviewer' }, previous),
-    'q=ana&role=reviewer&status=active',
+    'q=ana&role=reviewer&status=active&iq=convite&irole=author&istatus=pending&ipage=4',
   );
   assert.equal(
     serializeTeamHubQuery({ ...previous, status: 'revoked' }, previous),
-    'q=ana&role=author&status=revoked',
+    'q=ana&role=author&status=revoked&iq=convite&irole=author&istatus=pending&ipage=4',
   );
   assert.equal(
     serializeTeamHubQuery({ ...previous, q: 'bruno' }, previous),
-    'q=bruno&role=author&status=active',
+    'q=bruno&role=author&status=active&iq=convite&irole=author&istatus=pending&ipage=4',
   );
 
-  // Changing only tab preserves page when filters are unchanged
+  // Changing any invitation filter (iq, irole, istatus) resets ipage to 1 without altering page
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, iq: 'carla' }, previous),
+    'q=ana&role=author&status=active&page=3&iq=carla&irole=author&istatus=pending',
+  );
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, irole: 'reviewer' }, previous),
+    'q=ana&role=author&status=active&page=3&iq=convite&irole=reviewer&istatus=pending',
+  );
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, istatus: 'revoked' }, previous),
+    'q=ana&role=author&status=active&page=3&iq=convite&irole=author&istatus=revoked',
+  );
+
+  // Changing only tab preserves page and ipage when filters are unchanged
   assert.equal(
     serializeTeamHubQuery({ ...previous, tab: 'invitations' }, previous),
-    'tab=invitations&q=ana&role=author&status=active&page=3',
+    'tab=invitations&q=ana&role=author&status=active&page=3&iq=convite&irole=author&istatus=pending&ipage=4',
   );
 
-  // applyTeamHubFilterChange resets page to 1 when filters change
-  assert.deepEqual(
-    applyTeamHubFilterChange(previous, { role: 'owner' }),
-    {
-      tab: 'members',
+  // applyTeamHubFilterChange resets page or ipage independently when respective filters change
+  assert.deepEqual(applyTeamHubFilterChange(previous, { role: 'owner' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'owner',
+    status: 'active',
+    page: 1,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 4,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { page: 5 }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 5,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 4,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { irole: 'reviewer' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'convite',
+    irole: 'reviewer',
+    istatus: 'pending',
+    ipage: 1,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { istatus: 'expired' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'expired',
+    ipage: 1,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { iq: 'novo@corp.com' }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'novo@corp.com',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 1,
+  });
+  assert.deepEqual(applyTeamHubFilterChange(previous, { ipage: 6 }), {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+    iq: 'convite',
+    irole: 'author',
+    istatus: 'pending',
+    ipage: 6,
+  });
+});
+
+test('hasActiveInviteFilters deterministically detects active invitation filters (fail-closed)', () => {
+  assert.equal(hasActiveInviteFilters(), false);
+  assert.equal(hasActiveInviteFilters(null), false);
+  assert.equal(hasActiveInviteFilters(DEFAULT_TEAM_HUB_QUERY), false);
+  assert.equal(
+    hasActiveInviteFilters({
       q: 'ana',
       role: 'owner',
       status: 'active',
-      page: 1,
-    },
+      page: 3,
+      iq: '   ',
+      irole: 'all',
+      istatus: 'all',
+      ipage: 2,
+    }),
+    false,
   );
-  assert.deepEqual(
-    applyTeamHubFilterChange(previous, { page: 5 }),
-    {
-      tab: 'members',
-      q: 'ana',
-      role: 'author',
-      status: 'active',
-      page: 5,
-    },
-  );
+  // Invalid values sanitize to defaults (fail-closed)
+  assert.equal(hasActiveInviteFilters({ irole: 'owner', istatus: 'active' }), false);
+
+  assert.equal(hasActiveInviteFilters({ iq: 'ana@corp.com' }), true);
+  assert.equal(hasActiveInviteFilters({ irole: 'author' }), true);
+  assert.equal(hasActiveInviteFilters({ irole: 'reviewer' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'pending' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'consumed' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'revoked' }), true);
+  assert.equal(hasActiveInviteFilters({ istatus: 'expired' }), true);
 });
 
 test('formatTeamMembersCsv outputs expected columns, pt-BR labels, and neutralizes CSV formula injection', () => {
