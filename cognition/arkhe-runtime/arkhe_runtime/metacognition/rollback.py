@@ -29,7 +29,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NoReturn, Protocol, runtime_checkable
 
-from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    strict_json_loads,
+)
 
 from ..registry import Registry, RestorableLayer
 
@@ -371,12 +375,13 @@ def _canonical_json_bytes(value: Any, *, max_depth: int = MAX_STATE_DEPTH) -> by
     acima de `max_depth`, normalizando `-0.0 -> 0` e ordenando chaves por
     unidades de código `UTF-16-BE`.
     """
-    return json.dumps(
-        _thaw_value(value, max_depth=max_depth),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    thawed = _thaw_value(value, max_depth=max_depth)
+    try:
+        return jcs_canonical_bytes(thawed)
+    except ExperimentContractError as exc:
+        if exc.reason == "unsupported_jcs_value_type":
+            raise TypeError(str(exc)) from exc
+        raise
 
 
 def _diagnostic_canonicalize(
@@ -438,12 +443,7 @@ def _diagnostic_canonicalize(
 
 def _compute_diagnostic_live_digest(layer_states: Mapping[str, Any]) -> str:
     """Computa digest diagnóstico canônico F0.1 (`UTF-8 -> NFC -> RFC 8785 JCS`) sobre estados vivos com NaN/Inf/ciclos."""
-    payload = json.dumps(
-        _diagnostic_canonicalize(layer_states),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    payload = jcs_canonical_bytes(_diagnostic_canonicalize(layer_states))
     return _domain_hash(_DOMAIN_LAYER_STATE, payload)
 
 

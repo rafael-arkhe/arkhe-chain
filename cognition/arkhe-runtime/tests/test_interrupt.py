@@ -2797,10 +2797,13 @@ def test_rollback_verify_checkpoint_row_rejects_duplicate_keys_and_nan():
     dup_live_digest = _compute_live_digest(dup_last_wins)
     dup_token = _compute_handle_token(state_id, dup_digest)
 
-    nfc_last_wins = {"layer1": {"caf\u00e9": 1, "cafe\u0301": 2}}
     nfc_payload_json = '{"layer1":{"caf\\u00e9":1,"cafe\\u0301":2}}'
-    nfc_digest = _compute_digest_v2(state_id, ["layer1"], nfc_last_wins)
-    nfc_live_digest = _compute_live_digest(nfc_last_wins)
+    # Sob F0.1 JCS, o próprio serializador canônico também rejeita colisão NFC fail-closed.
+    with pytest.raises(ValueError, match="NFC"):
+        _compute_digest_v2(state_id, ["layer1"], {"layer1": {"caf\u00e9": 1, "cafe\u0301": 2}})
+    nfc_collapsed = {"layer1": {"caf\u00e9": 2}}
+    nfc_digest = _compute_digest_v2(state_id, ["layer1"], nfc_collapsed)
+    nfc_live_digest = _compute_live_digest(nfc_collapsed)
     nfc_token = _compute_handle_token(state_id, nfc_digest)
 
     nan_payload_json = '{"layer1":{"x":NaN}}'
