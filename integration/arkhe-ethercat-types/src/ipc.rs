@@ -16,78 +16,18 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/arkhe-broker/ethercat-bridge.sock";
 /// Tamanho máximo de quadro JSON trocado por requisição/resposta IPC (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 262_144;
 
-/// Payload assinado de atuação enviado em `IpcRequest::StepAction`.
-///
-/// Toda atuação via IPC deve carregar um token Ed25519 emitido pelo
-/// `AuthorizedActionExecutor` e passar obrigatoriamente pela ordem
-/// `safety -> token -> execution` na `SafetyMcuEtherCatBridge`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedStepActionRequest {
-    pub sequence: u64,
-    pub intent_digest: [u8; 32],
-    pub policy_digest: [u8; 32],
-    pub nonce: u64,
-    pub issued_at_ms: u64,
-    pub expires_at_ms: u64,
-    /// Assinatura Ed25519 de 64 bytes codificada em hexadecimal (128 caracteres).
-    pub signature_hex: String,
-    /// Comandos articulares solicitados (exatamente `DOF_COUNT = 33` entradas).
-    pub commands: Vec<JointCommand>,
-}
-
-impl SignedStepActionRequest {
-    /// Constrói um payload assinado a partir de um [`ProceedToken`] e do vetor de 33 comandos.
-    pub fn from_proceed_token(
-        sequence: u64,
-        token: &ProceedToken,
-        commands: [JointCommand; DOF_COUNT],
-    ) -> Self {
-        Self {
-            sequence,
-            intent_digest: token.intent_digest,
-            policy_digest: token.policy_digest,
-            nonce: token.nonce,
-            issued_at_ms: token.issued_at_ms,
-            expires_at_ms: token.expires_at_ms,
-            signature_hex: hex::encode(token.signature),
-            commands: commands.to_vec(),
-        }
+/// Desserializa um quadro JSON do protocolo IPC EtherCAT em modo fail-closed:
+/// impõe o limite [`MAX_IPC_FRAME_BYTES`] e delega para [`arkhe_safety_protocol::decode_json_line`]
+/// para rejeitar chaves JSON duplicadas em qualquer nível de aninhamento e campos desconhecidos.
+pub fn decode_ethercat_ipc_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_IPC_FRAME_BYTES {
+        return Err(format!(
+            "quadro IPC excede limite máximo de {MAX_IPC_FRAME_BYTES} bytes (recebido {})",
+            trimmed.len()
+        ));
     }
-
-    /// Converte e valida estruturalmente o payload em `(CanFdIntentFrame, [JointCommand; DOF_COUNT])`.
-    /// Falha em modo fail-closed se o tamanho de comandos ou da assinatura for inválido.
-    pub fn into_mcu_frame_and_commands(
-        &self,
-    ) -> Result<(CanFdIntentFrame, [JointCommand; DOF_COUNT]), &'static str> {
-        if self.commands.len() != DOF_COUNT {
-            return Err("StepAction deve conter exatamente 33 comandos articulares");
-        }
-        let sig_bytes = hex::decode(self.signature_hex.trim())
-            .map_err(|_| "assinatura Ed25519 hexadecimal inválida")?;
-        if sig_bytes.len() != 64 {
-            return Err("assinatura Ed25519 deve ter exatamente 64 bytes");
-        }
-        let mut signature = [0u8; 64];
-        signature.copy_from_slice(&sig_bytes);
-
-        let token = ProceedToken {
-            intent_digest: self.intent_digest,
-            policy_digest: self.policy_digest,
-            nonce: self.nonce,
-            issued_at_ms: self.issued_at_ms,
-            expires_at_ms: self.expires_at_ms,
-            signature,
-        };
-        let frame = CanFdIntentFrame {
-            kind: CanFdCommandKind::Actuate33Dof,
-            sequence: self.sequence,
-            intent_digest: self.intent_digest,
-            proceed_token: Some(token),
-        };
-        let mut arr = [JointCommand::default(); DOF_COUNT];
-        arr.copy_from_slice(&self.commands);
-        Ok((frame, arr))
-    }
+    arkhe_safety_protocol::decode_json_line(trimmed).map_err(|err| err.to_string())
 }
 
 /// Payload de autorização enviado pelo chamador para verificação contra a chave pública
