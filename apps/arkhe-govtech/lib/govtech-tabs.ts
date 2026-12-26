@@ -322,6 +322,48 @@ export async function readGovVerifyBundle(
   return parsed as Record<string, unknown>;
 }
 
+export type GovVerifyState = {
+  bundle: unknown;
+  checkpoint: string;
+  verification: string;
+};
+
+export function createEmptyGovVerifyState(): GovVerifyState {
+  return {
+    bundle: null,
+    checkpoint: '',
+    verification: '',
+  };
+}
+
+export function hasGovVerifyStateContent(state?: Partial<GovVerifyState> | null): boolean {
+  if (!state) return false;
+  if (state.bundle != null) return true;
+  if (typeof state.checkpoint === 'string' && state.checkpoint.trim().length > 0) return true;
+  if (typeof state.verification === 'string' && state.verification.trim().length > 0) return true;
+  return false;
+}
+
+export function canClearGovVerifyState(
+  state: Partial<GovVerifyState> | null | undefined,
+  busy: boolean,
+): boolean {
+  if (busy) return false;
+  return hasGovVerifyStateContent(state);
+}
+
+export function formatGovVerifySummary(
+  verification: string,
+  checkpoint?: string | null,
+): string {
+  const summary = typeof verification === 'string' ? verification.trim() : '';
+  if (!summary) return '';
+  const normalizedCheckpoint = typeof checkpoint === 'string' ? checkpoint.trim() : '';
+  return normalizedCheckpoint
+    ? `${summary}\nCheckpoint SHA-256: ${normalizedCheckpoint}`
+    : summary;
+}
+
 export type GovEvidenceEventLike = {
   seq: number;
   hash: string;

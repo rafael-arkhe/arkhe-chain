@@ -31,11 +31,15 @@ import {
   GOVTECH_TABS,
   buildGovTechQueryUrl,
   buildGovTechUrl,
+  canClearGovVerifyState,
   clearGovCaseDraft,
+  createEmptyGovVerifyState,
   filterGovEvidenceEvents,
   formatGovDraftSavedTime,
   formatGovEvidenceCsv,
+  formatGovVerifySummary,
   hasGovCaseDraftContent,
+  hasGovVerifyStateContent,
   isGovSaveShortcut,
   parseGovTechQueryState,
   parseGovTechTab,
@@ -1812,5 +1816,95 @@ test('GovtechApp consome caseCount, nextCursor e paginação explícita por befo
   assert.ok(
     appSrc.includes('Carregar mais processos') && appSrc.includes('disabled={loadingMore || busy}'),
     'GovtechApp deve oferecer botão explícito para carregar mais processos sem reentrância',
+  );
+});
+
+test('test_govtech_verify_clear_and_copy_summary_controls', () => {
+  // 1. Contrato puro dos helpers de estado do verificador
+  const empty = createEmptyGovVerifyState();
+  assert.deepEqual(empty, { bundle: null, checkpoint: '', verification: '' });
+  assert.equal(hasGovVerifyStateContent(null), false);
+  assert.equal(hasGovVerifyStateContent(undefined), false);
+  assert.equal(hasGovVerifyStateContent(empty), false);
+  assert.equal(hasGovVerifyStateContent({ bundle: null, checkpoint: '   ', verification: '  ' }), false);
+
+  assert.equal(hasGovVerifyStateContent({ bundle: {} }), true);
+  assert.equal(hasGovVerifyStateContent({ checkpoint: 'a'.repeat(64) }), true);
+  assert.equal(hasGovVerifyStateContent({ verification: '3 eventos verificados.' }), true);
+
+  // Guarda fail-closed de limpeza: exige conteúdo e busy === false
+  assert.equal(canClearGovVerifyState(empty, false), false);
+  assert.equal(canClearGovVerifyState({ bundle: {} }, true), false);
+  assert.equal(canClearGovVerifyState({ checkpoint: 'a'.repeat(64) }, true), false);
+  assert.equal(canClearGovVerifyState({ verification: '3 eventos verificados.' }, true), false);
+  assert.equal(canClearGovVerifyState({ bundle: {} }, false), true);
+  assert.equal(canClearGovVerifyState({ checkpoint: 'a'.repeat(64) }, false), true);
+  assert.equal(canClearGovVerifyState({ verification: '3 eventos verificados.' }, false), true);
+
+  // Formatação do resumo copiável
+  assert.equal(formatGovVerifySummary(''), '');
+  assert.equal(formatGovVerifySummary('   ', 'a'.repeat(64)), '');
+  assert.equal(
+    formatGovVerifySummary('  4 eventos verificados · Executado.  '),
+    '4 eventos verificados · Executado.',
+  );
+  assert.equal(
+    formatGovVerifySummary('4 eventos verificados · Executado.', '  abcd1234  '),
+    '4 eventos verificados · Executado.\nCheckpoint SHA-256: abcd1234',
+  );
+
+  // 2. Teste consumidor na aba verify de components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(
+    verifyStart !== -1 && queueStart > verifyStart,
+    "Aba 'verify' deve existir antes de 'queue' em components/govtech-app.tsx",
+  );
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  // Hook useClipboardCopy dedicado para o resumo da verificação (sem navigator.clipboard direto)
+  assert.match(
+    appSrc,
+    /const\s*\{[^}]*\bverifyCopyStatus\b[^}]*\bverifyCopyAnnouncement\b[^}]*\bcopyVerifyText\b[^}]*\bresetVerifyCopy\b[^}]*\bverifyCopyLiveRegionProps\b[^}]*\}\s*=\s*useClipboardCopy\(\s*\{[\s\S]*?copiedAnnouncement:\s*'Resumo da verificação copiado\.'[\s\S]*?errorAnnouncement:\s*'Não foi possível copiar o resumo da verificação\.'/,
+    'GovtechApp deve instanciar useClipboardCopy dedicado para o resumo da verificação em pt-BR',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /navigator\.clipboard\.writeText/,
+    'GovtechApp não deve chamar navigator.clipboard.writeText diretamente',
+  );
+
+  // Handler clearVerifyState com trava busy fail-closed e uso de createEmptyGovVerifyState()
+  assert.match(
+    appSrc,
+    /function\s+clearVerifyState\s*\(\)\s*\{[\s\S]*?if\s*\(\s*busy\s*\)\s*return;[\s\S]*?createEmptyGovVerifyState\(\)[\s\S]*?resetVerifyCopy\(\{\s*clearAnnouncement:\s*true\s*\}\)/,
+    'GovtechApp deve declarar clearVerifyState() com trava fail-closed if (busy) return e createEmptyGovVerifyState()',
+  );
+
+  // Handler copyVerifySummary usando formatGovVerifySummary e copyVerifyText
+  assert.match(
+    appSrc,
+    /async\s+function\s+copyVerifySummary\s*\(\)\s*\{[\s\S]*?if\s*\(\s*busy\s*\)\s*return;[\s\S]*?formatGovVerifySummary\(\s*verification\s*,\s*checkpoint\s*\)[\s\S]*?copyVerifyText\(/,
+    'GovtechApp deve declarar copyVerifySummary() usando formatGovVerifySummary(verification, checkpoint) e copyVerifyText()',
+  );
+
+  // Botão "Limpar" na aba verify com trava busy via canClearGovVerifyState
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{!canClearGovVerifyState\(\{\s*bundle\s*,\s*checkpoint\s*,\s*verification\s*\},\s*busy\)\}[^>]*onClick=\{clearVerifyState\}[^>]*>[\s\S]*?Limpar<\/button>/,
+    'Aba verify deve expor botão "Limpar" travado por canClearGovVerifyState({ bundle, checkpoint, verification }, busy)',
+  );
+
+  // Botão "Copiar resumo" na aba verify via useClipboardCopy + live region
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{busy\}[^>]*onClick=\{\(\)\s*=>\s*void\s+copyVerifySummary\(\)\}[^>]*>[\s\S]*?'Resumo copiado'\s*:\s*'Copiar resumo'[\s\S]*?<\/button>/,
+    'Aba verify deve expor botão "Copiar resumo" (alternando para "Resumo copiado") via copyVerifySummary()',
+  );
+  assert.match(
+    verifyTabSrc,
+    /\{\.\.\.verifyCopyLiveRegionProps\}>\{verifyCopyAnnouncement\}/,
+    'Aba verify deve expor live region acessível para o status de cópia do resumo',
   );
 });
