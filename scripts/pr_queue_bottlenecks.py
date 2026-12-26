@@ -27,6 +27,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+_MULTICLOUD_SCRIPTS_DIR = str(
+    Path(__file__).resolve().parents[1] / "ops" / "multicloud" / "scripts"
+)
+if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_loads  # noqa: E402
+
 # Limiares explícitos de SLA da fila de PRs
 CONFLICT_ALERT_HOURS: int = 24
 STALE_WARN_HOURS: int = 48
@@ -814,13 +822,13 @@ def _github_request_json(
     data: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
-        data = json.dumps(payload).encode("utf-8")
+        data = json.dumps(payload, allow_nan=False).encode("utf-8")
 
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             body = response.read().decode("utf-8")
-            return json.loads(body) if body else {}
+            return strict_json_loads(body, source=url) if body else {}
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
         raise RuntimeError(f"Erro HTTP {exc.code} ao consultar {url}: {detail}") from exc
@@ -1117,21 +1125,27 @@ def _load_snapshot_file(
     path: Path,
 ) -> tuple[list[dict[str, Any]], list[str] | None, list[dict[str, Any]]]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = strict_json_loads(path.read_bytes(), source=str(path))
+    except (OSError, StrictParseError) as exc:
         raise ValueError(f"Falha ao carregar snapshot JSON '{path}': {exc}") from exc
 
     if isinstance(raw, list):
         return raw, None, []
-    if isinstance(raw, dict) and isinstance(raw.get("prs"), list):
-        repos = raw.get("repos")
-        parsed_repos = [str(r) for r in repos] if isinstance(repos, list) else None
-        raw_merged = raw.get("merged_prs")
-        if raw_merged is None:
-            raw_merged = raw.get("recent_merged_prs", [])
-        if not isinstance(raw_merged, list):
-            raise ValueError("Formato de snapshot inválido: 'merged_prs' deve ser uma lista.")
-        return raw["prs"], parsed_repos, raw_merged
+    if isinstance(raw, dict):
+        unknown_root_keys = sorted(set(raw.keys()) - ALLOWED_SNAPSHOT_ROOT_KEYS)
+        if unknown_root_keys:
+            raise ValueError(
+                f"Formato de snapshot inválido: chave(s) raiz desconhecida(s): {unknown_root_keys}."
+            )
+        if isinstance(raw.get("prs"), list):
+            repos = raw.get("repos")
+            parsed_repos = [str(r) for r in repos] if isinstance(repos, list) else None
+            raw_merged = raw.get("merged_prs")
+            if raw_merged is None:
+                raw_merged = raw.get("recent_merged_prs", [])
+            if not isinstance(raw_merged, list):
+                raise ValueError("Formato de snapshot inválido: 'merged_prs' deve ser uma lista.")
+            return raw["prs"], parsed_repos, raw_merged
     raise ValueError(
         "Formato de snapshot inválido: esperado lista de PRs ou objeto com chave 'prs'."
     )
@@ -1215,7 +1229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             labeled = apply_needs_rebase_labels(report, token=token, dry_run=args.dry_run)
             report = replace(report, labeled_prs=tuple(labeled))
 
-        report_json = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+        report_json = json.dumps(report.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
         if args.output_json is not None:
             args.output_json.parent.mkdir(parents=True, exist_ok=True)
             args.output_json.write_text(report_json + "\n", encoding="utf-8")
