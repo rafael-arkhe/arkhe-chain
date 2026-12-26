@@ -91,6 +91,26 @@ def test_verify_gate_decision_lease_ed25519_verification() -> None:
     assert exc_denied.value.reason == "authority_denied"
 
 
+def test_verify_gate_decision_lease_rejects_unknown_fields() -> None:
+    import arkhe_ann_py
+
+    sk = Ed25519PrivateKey.generate()
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    valid_lease = _sign_lease(sk, checkpoint_digest="d" * 64)
+
+    extra_top = dict(valid_lease, unknown_lease_field="rogue")
+    with pytest.raises(SchemaValidationError) as exc_top:
+        verify_gate_decision_lease(extra_top, pk_hex, expected_checkpoint_digest="d" * 64)
+    assert exc_top.value.reason == "invalid_lease"
+    assert hasattr(arkhe_ann_py, "verify_gate_decision_lease")
+
+    extra_decision = dict(valid_lease)
+    extra_decision["decision"] = dict(valid_lease["decision"], placeholder=True)
+    with pytest.raises(SchemaValidationError) as exc_dec:
+        verify_gate_decision_lease(extra_decision, pk_hex, expected_checkpoint_digest="d" * 64)
+    assert exc_dec.value.reason == "invalid_lease"
+
+
 def test_verify_evidence_bundle_with_authority_fails_closed_when_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

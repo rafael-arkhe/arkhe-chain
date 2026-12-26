@@ -499,6 +499,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "pyo3",
+ "serde",
  "serde_json",
 ]
 

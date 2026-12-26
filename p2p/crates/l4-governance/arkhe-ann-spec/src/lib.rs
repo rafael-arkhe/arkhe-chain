@@ -1424,4 +1424,45 @@ mod tests {
             Err(AnnSpecError::ConvergenceViolation)
         );
     }
+
+    #[test]
+    fn test_deny_unknown_fields_on_core_accumulator_structs() {
+        let envelope_json = serde_json::json!({
+            "max_condition_number_fp": DEFAULT_MAX_CONDITION_NUMBER_FP,
+            "max_iterations": DEFAULT_MAX_ITERATIONS,
+            "max_precision_bits": DEFAULT_MAX_PRECISION_BITS,
+            "min_precision_bits": DEFAULT_MIN_PRECISION_BITS,
+            "unknown_envelope_field": 1
+        });
+        assert!(serde_json::from_value::<NumericalEnvelope>(envelope_json).is_err());
+
+        let bounds_json = serde_json::json!({
+            "max_entropy_fp": 100 * FIXED_POINT_SCALE,
+            "max_loss_delta_fp": 100_000,
+            "max_weight_norm_fp": 100 * FIXED_POINT_SCALE,
+            "min_entropy_fp": 0,
+            "unknown_bounds_field": true
+        });
+        assert!(serde_json::from_value::<ConvergenceBounds>(bounds_json).is_err());
+
+        let metrics_json = serde_json::json!({
+            "weight_norm_fp": 1_000_000,
+            "loss_delta_fp": 0,
+            "entropy_fp": 1_000_000,
+            "precision_bits": 64,
+            "condition_number_fp": 1_000_000,
+            "iteration": 1,
+            "unknown_metric_field": "reject"
+        });
+        assert!(serde_json::from_value::<StepMetrics>(metrics_json).is_err());
+
+        let valid_state =
+            WindingAccumulatorState::try_new(64, 4, ConvergenceBounds::default()).unwrap();
+        let mut state_val = serde_json::to_value(&valid_state).unwrap();
+        state_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_state_field".to_string(), serde_json::json!(42));
+        assert!(serde_json::from_value::<WindingAccumulatorState>(state_val).is_err());
+    }
 }
