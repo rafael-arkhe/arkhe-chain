@@ -80,6 +80,34 @@ const PHONE_BR_HYPHEN_PATTERN =
 const PHONE_BR_INTL_PATTERN =
   /\+55\s?\(?\d{2}\)?\s?9?\d{4}[\s-]?\d{4}\b/g;
 
+const PERCENT_ENCODED_CF_PATTERN =
+  /(?:%e2%80%8[b-f]|%e2%80%aa|%e2%80%ab|%e2%80%ac|%e2%80%ad|%e2%80%ae|%e2%81%a0|%ef%bb%bf|%c2%ad)/gi;
+const UNICODE_CF_PATTERN = /\p{Cf}/gu;
+const UNICODE_DASH_PATTERN = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g;
+const UNICODE_SPACE_PATTERN = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
+const FULLWIDTH_DIGIT_PATTERN = /[\uFF10-\uFF19]/g;
+
+/**
+ * Normaliza texto para varredura determinística de PII em relatórios CSP (LGPD/F0.1):
+ * aplica `UTF-8 -> NFC -> strip Cf` (removendo bytes NUL, caracteres Unicode `Cf` /
+ * zero-width / soft-hyphen tanto literais quanto percent-encoded em paths de URI) e
+ * dobra travessões Unicode, espaços Unicode e dígitos fullwidth para ASCII antes da
+ * análise de URL ou da redação por regex (`redactPiiPatterns`).
+ */
+export function normalizeForCspPiiScan(value: string): string {
+  return value
+    .replace(/\0/g, "")
+    .normalize("NFC")
+    .replace(PERCENT_ENCODED_CF_PATTERN, "")
+    .replace(UNICODE_CF_PATTERN, "")
+    .replace(UNICODE_DASH_PATTERN, "-")
+    .replace(UNICODE_SPACE_PATTERN, " ")
+    .replace(FULLWIDTH_DIGIT_PATTERN, (digit) =>
+      String.fromCharCode(digit.charCodeAt(0) - 0xfee0),
+    )
+    .normalize("NFC");
+}
+
 function assertPositiveFiniteNumber(value: unknown, fieldName: string): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     throw new RangeError(
