@@ -14,13 +14,54 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
+try:
+    from jsonschema import Draft202012Validator, FormatChecker
+except ImportError:  # pragma: no cover - fail-closed quando jsonschema esta ausente
+    Draft202012Validator = None  # type: ignore[assignment,misc]
+    FormatChecker = None  # type: ignore[assignment,misc]
+
+SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schemas" / "merge-protocol"
+SCHEMA_FILES = {
+    "manifest": "merge-readiness-manifest.schema.json",
+    "invariant_matrix": "invariant-impact-matrix.schema.json",
+    "authorization": "authorization-record.schema.json",
+    "decision": "merge-decision-record.schema.json",
+}
 REQUIRED_GATES = tuple(f"AG-{i:02d}" for i in range(1, 11))
 VALID_AUTH_TYPES = ("MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED")
 # Blocker 4: strict positive closed allowlist for branch deletion
 ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
+
+
+@lru_cache(maxsize=1)
+def _authorization_validator() -> Any:
+    if Draft202012Validator is None or FormatChecker is None:
+        return None
+    schema_path = SCHEMA_DIR / SCHEMA_FILES["authorization"]
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema, format_checker=FormatChecker())
+
+
+def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
+    """Valida registro de autorizacao contra schemas/merge-protocol/authorization-record.schema.json (fail-closed)."""
+    if Draft202012Validator is None or FormatChecker is None:
+        return ["validador jsonschema indisponivel para authorization-record"]
+    try:
+        validator = _authorization_validator()
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        return [f"erro ao carregar schema authorization-record: {type(exc).__name__}"]
+    if validator is None:
+        return ["validador jsonschema indisponivel para authorization-record"]
+    return [
+        f"authorization-record:{error.json_path}:{error.message}"
+        for error in validator.iter_errors(authorization)
+    ]
 
 
 def canonical_sha256(obj: dict[str, Any], exclude_key: str) -> str:
@@ -36,7 +77,7 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
         if dt.tzinfo is None or dt.utcoffset() is None:
             return None
-        return dt.astimezone(timezone.utc)
+        return dt.astimezone(UTC)
     except ValueError:
         return None
 
@@ -52,7 +93,7 @@ def evaluate_merge_gate(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Avalia de forma fail-closed a elegibilidade de um PR para integracao humana."""
-    now = now_utc or datetime.now(timezone.utc)
+    now = now_utc or datetime.now(UTC)
     reasons: list[str] = []
     failed_gates: list[str] = []
     not_run_gates: list[str] = []
@@ -170,6 +211,10 @@ def evaluate_merge_gate(
     if not isinstance(authorization, dict):
         reasons.append("autorizacao MERGE_AUTHORIZED ausente")
     else:
+        auth_schema_errors = validate_authorization_record(authorization)
+        if auth_schema_errors:
+            reasons.extend(auth_schema_errors)
+            failed_gates.append("I-04")
         auth_by = authorization.get("authorized_by")
         if not auth_by:
             reasons.append("autorizacao sem authorized_by")
@@ -241,7 +286,7 @@ def evaluate_delete_gate(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Avalia elegibilidade fail-closed para exclusao de branch via allowlist positiva fechada."""
-    now = now_utc or datetime.now(timezone.utc)
+    now = now_utc or datetime.now(UTC)
     reasons: list[str] = []
 
     if branch_category not in ELIGIBLE_DELETE_CATEGORIES:
@@ -256,6 +301,9 @@ def evaluate_delete_gate(
     if not isinstance(authorization, dict):
         reasons.append("autorizacao DELETE_AUTHORIZED ausente")
     else:
+        auth_schema_errors = validate_authorization_record(authorization)
+        if auth_schema_errors:
+            reasons.extend(auth_schema_errors)
         if authorization.get("authorization_type") != "DELETE_AUTHORIZED":
             reasons.append("autorizacao incorreta: DELETE exige DELETE_AUTHORIZED (MERGE/ARCHIVE nao autorizam delete)")
         if authorization.get("explicit_approval") is not True or authorization.get("revocation_status") != "ACTIVE":

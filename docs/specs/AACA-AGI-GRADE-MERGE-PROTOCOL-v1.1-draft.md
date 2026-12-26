@@ -8,9 +8,9 @@
 
 ## Artefatos `F1–F5` implementados neste pacote
 
-- **F1:** [`schemas/merge-readiness-manifest-v1.schema.json`](../../schemas/merge-readiness-manifest-v1.schema.json)
-- **F2:** [`schemas/invariant-impact-matrix-v1.schema.json`](../../schemas/invariant-impact-matrix-v1.schema.json)
-- **F3:** [`schemas/merge-decision-record-v1.schema.json`](../../schemas/merge-decision-record-v1.schema.json)
+- **F1:** [`schemas/merge-protocol/merge-readiness-manifest.schema.json`](../../schemas/merge-protocol/merge-readiness-manifest.schema.json)
+- **F2:** [`schemas/merge-protocol/invariant-impact-matrix.schema.json`](../../schemas/merge-protocol/invariant-impact-matrix.schema.json)
+- **F3:** [`schemas/merge-protocol/merge-decision-record.schema.json`](../../schemas/merge-protocol/merge-decision-record.schema.json) e [`schemas/merge-protocol/authorization-record.schema.json`](../../schemas/merge-protocol/authorization-record.schema.json)
 - **F4:** [`ops/merge_gate/readonly_actiongate.py`](../../ops/merge_gate/readonly_actiongate.py) *(estritamente somente leitura; nunca executa merge/delete/archive)*
 - **F5:** [`scripts/tests/test_merge_protocol_f1_f5.py`](../../scripts/tests/test_merge_protocol_f1_f5.py) *(casos positivos + os 12 casos negativos de §10.2)*
 

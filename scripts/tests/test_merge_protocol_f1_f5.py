@@ -5,7 +5,7 @@ import importlib.util
 import json
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,9 +13,11 @@ from jsonschema import Draft202012Validator, ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE_PATH = REPO_ROOT / "ops" / "merge_gate" / "readonly_actiongate.py"
-MANIFEST_SCHEMA_PATH = REPO_ROOT / "schemas" / "merge-readiness-manifest-v1.schema.json"
-MATRIX_SCHEMA_PATH = REPO_ROOT / "schemas" / "invariant-impact-matrix-v1.schema.json"
-DECISION_SCHEMA_PATH = REPO_ROOT / "schemas" / "merge-decision-record-v1.schema.json"
+SCHEMA_DIR = REPO_ROOT / "schemas" / "merge-protocol"
+MANIFEST_SCHEMA_PATH = SCHEMA_DIR / "merge-readiness-manifest.schema.json"
+MATRIX_SCHEMA_PATH = SCHEMA_DIR / "invariant-impact-matrix.schema.json"
+AUTH_SCHEMA_PATH = SCHEMA_DIR / "authorization-record.schema.json"
+DECISION_SCHEMA_PATH = SCHEMA_DIR / "merge-decision-record.schema.json"
 
 spec = importlib.util.spec_from_file_location("readonly_actiongate", GATE_PATH)
 assert spec and spec.loader
@@ -26,7 +28,7 @@ spec.loader.exec_module(ag)
 SHA_CAND = "a" * 40
 SHA_BASE = "b" * 40
 SHA_OLD = "c" * 40
-NOW = datetime(2026, 12, 26, 16, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 26, 16, 0, 0, tzinfo=UTC)
 
 
 def make_valid_context() -> dict[str, Any]:
@@ -113,13 +115,23 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
     def test_blocker1_draft2020_12_check_schema_and_instances(self) -> None:
         m_schema = json.loads(MANIFEST_SCHEMA_PATH.read_text(encoding="utf-8"))
         im_schema = json.loads(MATRIX_SCHEMA_PATH.read_text(encoding="utf-8"))
+        auth_schema = json.loads(AUTH_SCHEMA_PATH.read_text(encoding="utf-8"))
         d_schema = json.loads(DECISION_SCHEMA_PATH.read_text(encoding="utf-8"))
-        for sc in (m_schema, im_schema, d_schema):
+        for sc in (m_schema, im_schema, auth_schema, d_schema):
             Draft202012Validator.check_schema(sc)
 
         ctx = make_valid_context()
         Draft202012Validator(m_schema).validate(ctx["manifest"])
         Draft202012Validator(im_schema).validate(ctx["invariant_matrix"])
+        Draft202012Validator(auth_schema).validate(ctx["authorization"])
+
+        bad_auth_extra = dict(ctx["authorization"], auto_merge=True)
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(auth_schema).validate(bad_auth_extra)
+
+        bad_auth_missing_sha = {k: v for k, v in ctx["authorization"].items() if k != "candidate_sha"}
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(auth_schema).validate(bad_auth_missing_sha)
 
         bad_manifest = dict(ctx["manifest"], candidate_sha="not-a-sha")
         with self.assertRaises(ValidationError):
@@ -490,6 +502,62 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
             now_utc=NOW,
         )
         self.assertTrue(ok["eligible_for_human_delete"])
+
+    # Consumer/integration guard: single canonical merge gate and no root schema duplicates
+    def test_single_canonical_merge_gate_and_no_root_schema_duplicates(self) -> None:
+        duplicate_gate = REPO_ROOT / "ops" / "merge_gate" / "action_gate.py"
+        duplicate_tests = REPO_ROOT / "scripts" / "tests" / "test_aaca_merge_action_gate.py"
+        self.assertFalse(duplicate_gate.exists(), "duplicata ops/merge_gate/action_gate.py nao deve existir")
+        self.assertFalse(duplicate_tests.exists(), "duplicata scripts/tests/test_aaca_merge_action_gate.py nao deve existir")
+
+        py_modules = sorted(p.name for p in (REPO_ROOT / "ops" / "merge_gate").glob("*.py"))
+        self.assertEqual(py_modules, ["readonly_actiongate.py"])
+
+        root_duplicates = (
+            REPO_ROOT / "schemas" / "merge-readiness-manifest-v1.schema.json",
+            REPO_ROOT / "schemas" / "invariant-impact-matrix-v1.schema.json",
+            REPO_ROOT / "schemas" / "merge-decision-record-v1.schema.json",
+        )
+        for dup in root_duplicates:
+            self.assertFalse(dup.exists(), f"schema raiz duplicado nao deve existir: {dup}")
+
+        canonical_schemas = (
+            MANIFEST_SCHEMA_PATH,
+            MATRIX_SCHEMA_PATH,
+            AUTH_SCHEMA_PATH,
+            DECISION_SCHEMA_PATH,
+        )
+        for schema_path in canonical_schemas:
+            self.assertTrue(schema_path.is_file(), f"schema canonico ausente: {schema_path}")
+
+        # Runtime consumer check: authorization-record.schema.json enforced fail-closed in merge & delete gates
+        ctx_bad_auth = make_valid_context()
+        ctx_bad_auth["authorization"]["unexpected_bypass_flag"] = True
+        res_merge = ag.evaluate_merge_gate(**ctx_bad_auth)
+        self.assertFalse(res_merge["eligible_for_human_merge"])
+        self.assertIn("I-04", res_merge["failed_gates"])
+
+        del_auth_bad = {
+            "authorization_id": "DEL-EXTRA",
+            "authorization_type": "DELETE_AUTHORIZED",
+            "repository": "rafael-arkhe/arkhe-chain",
+            "source_branch": "stitch/old-merged",
+            "authorized_by": "root-authority-3",
+            "authorized_at": "2026-12-26T15:00:00Z",
+            "expiration": "2026-12-27T15:00:00Z",
+            "explicit_approval": True,
+            "revocation_status": "ACTIVE",
+            "unexpected_bypass_flag": True,
+        }
+        res_del = ag.evaluate_delete_gate(
+            branch_category="MERGED_AND_RETAINED",
+            ahead_by_main=0,
+            authorization=del_auth_bad,
+            repository="rafael-arkhe/arkhe-chain",
+            branch_name="stitch/old-merged",
+            now_utc=NOW,
+        )
+        self.assertFalse(res_del["eligible_for_human_delete"])
 
 
 if __name__ == "__main__":
