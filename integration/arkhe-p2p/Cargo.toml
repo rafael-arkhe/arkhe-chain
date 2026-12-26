@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 blake3.workspace = true
 bao = "=0.13.1"
 sha2.workspace = true
