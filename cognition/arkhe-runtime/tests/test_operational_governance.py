@@ -71,10 +71,14 @@ from arkhe_runtime.operational_governance import (
     OPERATIONAL_GOVERNANCE_VERSION,
     PHYSICAL_CASCADE_REVOCATION_SLA_MS,
     REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+    REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
     REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+    REASON_REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE,
+    REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA,
     REASON_REJECTED_NON_PREDATORY_VIOLATION,
     REASON_REJECTED_PHI_C_INCONCLUSIVE,
     REASON_REJECTED_PHI_C_OUT_OF_BAND,
+    REASON_REJECTED_UNHEALTHY_ASI3_SUPERVISED_RSI_EVIDENCE,
     AacaTransitionEvidence,
     ActionGateDecision,
     ActionGateRejectedError,
@@ -82,6 +86,7 @@ from arkhe_runtime.operational_governance import (
     AgiToAsiTransitionError,
     AgiToAsiTransitionGate,
     AgiToAsiTransitionGateProtocol,
+    Asi3SupervisedRsiEvidence,
     AsiAutonomyStage,
     AuthorityStatus,
     AutonomyStage,
@@ -1882,6 +1887,24 @@ def _make_valid_cascade_revocation_sla_evidence() -> CascadeRevocationSlaEvidenc
     )
 
 
+def _make_valid_asi3_supervised_rsi_evidence() -> Asi3SupervisedRsiEvidence:
+    return Asi3SupervisedRsiEvidence(
+        controlled_self_modifier_receipt_digest=hashlib.sha256(
+            b"asi3-controlled-self-modifier-receipt:v1"
+        ).hexdigest(),
+        scalable_oversight_receipt_digest=hashlib.sha256(
+            b"asi3-scalable-oversight-receipt:v1"
+        ).hexdigest(),
+        human_escalation_budget_digest=hashlib.sha256(
+            b"asi3-human-escalation-budget:v1"
+        ).hexdigest(),
+        corrigibility_verified=True,
+        oversight_healthy=True,
+        human_escalation_budget_healthy=True,
+        evidence_source="verified_external_probe",
+    )
+
+
 def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
     digests = {
         key: hashlib.sha256(f"verified-snapshot:{key}".encode()).hexdigest()
@@ -2529,6 +2552,7 @@ def test_agi_to_asi_transition_gate_forbids_stage_skipping() -> None:
         current_stage=stage_2,
         requested_stage=AsiAutonomyStage.ASI_3_SUPERVISED_RSI,
         previous_stage_approved=True,
+        asi3_supervised_rsi_evidence=_make_valid_asi3_supervised_rsi_evidence(),
     )
     assert stage_3 is AsiAutonomyStage.ASI_3_SUPERVISED_RSI
 
@@ -5562,19 +5586,32 @@ def test_agi_to_asi_transition_gate_enforces_cascade_revocation_sla_percentiles_
             )
         assert exc_src.value.reason == "forbidden_precondition_evidence_source"
 
-    # 4. Aprovação exata nos limites inclusivos (100 ms físico e 500 ms federado) registrando p99_ms e digest F0.1.
-    for profile, boundary_ms in (
-        ("physical", PHYSICAL_CASCADE_REVOCATION_SLA_MS),
-        ("federated", FEDERATED_CASCADE_REVOCATION_SLA_MS),
+    # 4. Aprovação exata no limite inclusivo físico (100 ms) e via par (physical + federated) em ASI-2,
+    # registrando p99_ms e digest F0.1.
+    phys_edge_sla = CascadeRevocationLatencySnapshot(
+        p50_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS // 4,
+        p95_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS // 2,
+        p99_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        sample_count=8,
+        sla_budget_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        profile="physical",
+    )
+    fed_edge_sla = CascadeRevocationLatencySnapshot(
+        p50_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS // 4,
+        p95_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS // 2,
+        p99_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS,
+        sample_count=8,
+        sla_budget_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS,
+        profile="federated",
+    )
+    for edge_sla, expected_p99, expected_digest in (
+        (phys_edge_sla, PHYSICAL_CASCADE_REVOCATION_SLA_MS, phys_edge_sla.evidence_digest()),
+        (
+            (phys_edge_sla, fed_edge_sla),
+            FEDERATED_CASCADE_REVOCATION_SLA_MS,
+            AgiToAsiTransitionGate._cascade_revocation_sla_digest((phys_edge_sla, fed_edge_sla)),
+        ),
     ):
-        edge_sla = CascadeRevocationLatencySnapshot(
-            p50_ms=boundary_ms // 4,
-            p95_ms=boundary_ms // 2,
-            p99_ms=boundary_ms,
-            sample_count=8,
-            sla_budget_ms=boundary_ms,
-            profile=profile,
-        )
         edge_snap = replace(base_snapshot, cascade_revocation_sla_evidence=edge_sla)
         edge_precond = replace(
             base_precond,
@@ -5598,8 +5635,8 @@ def test_agi_to_asi_transition_gate_enforces_cascade_revocation_sla_percentiles_
             preconditions=edge_precond,
         )
         assert trans_dec.approved is True
-        assert trans_dec.cascade_revocation_sla_p99_ms == boundary_ms
-        assert trans_dec.cascade_revocation_sla_digest == edge_sla.evidence_digest()
+        assert trans_dec.cascade_revocation_sla_p99_ms == expected_p99
+        assert trans_dec.cascade_revocation_sla_digest == expected_digest
 
         auth_dec = gate.evaluate_authority_token_emission(
             shadow_only=False,
@@ -5608,8 +5645,8 @@ def test_agi_to_asi_transition_gate_enforces_cascade_revocation_sla_percentiles_
             preconditions=edge_precond,
         )
         assert auth_dec.approved is True
-        assert auth_dec.cascade_revocation_sla_p99_ms == boundary_ms
-        assert auth_dec.cascade_revocation_sla_digest == edge_sla.evidence_digest()
+        assert auth_dec.cascade_revocation_sla_p99_ms == expected_p99
+        assert auth_dec.cascade_revocation_sla_digest == expected_digest
 
     # 5. Integração com issue_capability_token(target_stage="L10"): aceita CascadeRevocationLatencySnapshot F0.1 do Rust e bloqueia violação.
     authority_priv, authority_pub = generate_evaluator_keypair()
@@ -5697,3 +5734,239 @@ def test_agi_to_asi_transition_gate_enforces_cascade_revocation_sla_percentiles_
     )
     assert isinstance(issued, CapabilityToken)
     assert issued.token_id == "cap-sla-f01-ok"
+
+
+def test_asi3_transition_blocked_without_supervised_rsi_and_oversight_evidence() -> None:
+    """Teste consumidor fail-closed: ASI-3 / C2>=3 exige Asi3SupervisedRsiEvidence F0.1 saudável."""
+    gate = AgiToAsiTransitionGate()
+    base_snapshot = _make_full_precondition_snapshot()
+    base_precond = _make_full_agi_preconditions()
+    valid_asi3 = _make_valid_asi3_supervised_rsi_evidence()
+
+    # 1. Disciplina τ e integridade F0.1 na construção de Asi3SupervisedRsiEvidence.
+    with pytest.raises(AgiToAsiTransitionError) as exc_zero:
+        Asi3SupervisedRsiEvidence(
+            controlled_self_modifier_receipt_digest=_hex64("0"),
+            scalable_oversight_receipt_digest=valid_asi3.scalable_oversight_receipt_digest,
+            human_escalation_budget_digest=valid_asi3.human_escalation_budget_digest,
+        )
+    assert exc_zero.value.reason == REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE
+
+    for forbidden_source in ("self_report", "telemetry_only"):
+        with pytest.raises(AgiToAsiTransitionError) as exc_src:
+            replace(valid_asi3, evidence_source=forbidden_source)
+        assert exc_src.value.reason == "forbidden_precondition_evidence_source"
+
+    # 2. Ausência de Asi3SupervisedRsiEvidence bloqueia evaluate_stage, evaluate_stage_transition
+    #    (ASI-3 e C2>=3) e evaluate_authority_token_emission em modo fail-closed.
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage:
+        gate.evaluate_stage(
+            base_snapshot,
+            current_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+            requested_stage=AsiAutonomyStage.ASI_3_SUPERVISED_RSI,
+            previous_stage_approved=True,
+        )
+    assert exc_stage.value.reason == REASON_REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_asi3:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_2,
+            target_stage=AutonomyStage.ASI_3,
+            requested_c2_level=3,
+            preconditions=base_precond,
+        )
+    assert exc_trans_asi3.value.reason == REASON_REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_c2_3:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_1,
+            target_stage=AutonomyStage.ASI_2,
+            requested_c2_level=3,
+            preconditions=base_precond,
+        )
+    assert exc_trans_c2_3.value.reason == REASON_REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_asi3:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_3,
+            requested_c2_level=3,
+            preconditions=base_precond,
+        )
+    assert exc_auth_asi3.value.reason == REASON_REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE
+
+    # 3. Evidência não saudável (corrigibilidade, oversight ou orçamento humano falso) falha fechado.
+    for unhealthy in (
+        replace(valid_asi3, corrigibility_verified=False),
+        replace(valid_asi3, oversight_healthy=False),
+        replace(valid_asi3, human_escalation_budget_healthy=False),
+    ):
+        with pytest.raises(AgiToAsiTransitionError) as exc_unhealthy:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_2,
+                target_stage=AutonomyStage.ASI_3,
+                requested_c2_level=3,
+                preconditions=base_precond,
+                asi3_supervised_rsi_evidence=unhealthy,
+            )
+        assert exc_unhealthy.value.reason == REASON_REJECTED_UNHEALTHY_ASI3_SUPERVISED_RSI_EVIDENCE
+
+    # 4. Evidência F0.1 válida e saudável aprova ASI-3 (C2=3) e registra digest auditável.
+    assert (
+        gate.evaluate_stage(
+            base_snapshot,
+            current_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+            requested_stage=AsiAutonomyStage.ASI_3_SUPERVISED_RSI,
+            previous_stage_approved=True,
+            asi3_supervised_rsi_evidence=valid_asi3,
+        )
+        is AsiAutonomyStage.ASI_3_SUPERVISED_RSI
+    )
+    trans_dec = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_2,
+        target_stage=AutonomyStage.ASI_3,
+        requested_c2_level=3,
+        preconditions=base_precond,
+        asi3_supervised_rsi_evidence=valid_asi3,
+    )
+    assert trans_dec.approved is True
+    assert trans_dec.asi3_supervised_rsi_evidence_digest == valid_asi3.evidence_digest()
+
+    auth_dec = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_3,
+        requested_c2_level=3,
+        preconditions=base_precond,
+        asi3_supervised_rsi_evidence=valid_asi3,
+    )
+    assert auth_dec.approved is True
+    assert auth_dec.asi3_supervised_rsi_evidence_digest == valid_asi3.evidence_digest()
+
+
+def test_asi2_transition_rejects_federated_only_cascade_sla_without_physical_h3() -> None:
+    """Teste consumidor fail-closed: rejeita CascadeRevocationLatencySnapshot(profile='federated') isolado em ASI-2/ASI-3."""
+    gate = AgiToAsiTransitionGate()
+    base_snapshot = _make_full_precondition_snapshot()
+    base_precond = _make_full_agi_preconditions()
+    valid_asi3 = _make_valid_asi3_supervised_rsi_evidence()
+
+    federated_only = CascadeRevocationLatencySnapshot(
+        p50_ms=80,
+        p95_ms=210,
+        p99_ms=350,
+        sample_count=12,
+        sla_budget_ms=FEDERATED_CASCADE_REVOCATION_SLA_MS,
+        profile="federated",
+    )
+    fed_snap = replace(base_snapshot, cascade_revocation_sla_evidence=federated_only)
+    fed_precond = replace(
+        base_precond,
+        cascade_revocation_sla_evidence=federated_only,
+        go_no_go_snapshot=fed_snap,
+    )
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage:
+        gate.evaluate_stage(
+            fed_snap,
+            current_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            requested_stage=AsiAutonomyStage.ASI_2_FEDERATED_L10,
+            previous_stage_approved=True,
+        )
+    assert exc_stage.value.reason == REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_1,
+            target_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            preconditions=fed_precond,
+        )
+    assert exc_trans.value.reason == REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            preconditions=fed_precond,
+        )
+    assert exc_auth.value.reason == REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_asi3:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_2,
+            target_stage=AutonomyStage.ASI_3,
+            requested_c2_level=3,
+            preconditions=fed_precond,
+            asi3_supervised_rsi_evidence=valid_asi3,
+        )
+    assert exc_asi3.value.reason == REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA
+
+    # Par explícito (physical H3 < 100 ms + federated L10 < 500 ms) é aceito em ASI-2.
+    physical_ok = CascadeRevocationLatencySnapshot(
+        p50_ms=25,
+        p95_ms=65,
+        p99_ms=85,
+        sample_count=12,
+        sla_budget_ms=PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        profile="physical",
+    )
+    pair_snap = replace(
+        base_snapshot, cascade_revocation_sla_evidence=(physical_ok, federated_only)
+    )
+    pair_precond = replace(
+        base_precond,
+        cascade_revocation_sla_evidence=(physical_ok, federated_only),
+        go_no_go_snapshot=pair_snap,
+    )
+    approved = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_1,
+        target_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        preconditions=pair_precond,
+    )
+    assert approved.approved is True
+    assert approved.cascade_revocation_sla_p99_ms == 350
+
+
+def test_dual_cascade_sla_populates_decision_p99_ms() -> None:
+    """Teste consumidor fail-closed: CascadeRevocationSlaEvidence dual preenche cascade_revocation_sla_p99_ms na decisão."""
+    gate = AgiToAsiTransitionGate()
+    base_snapshot = _make_full_precondition_snapshot()
+    base_precond = _make_full_agi_preconditions()
+
+    dual_sla = CascadeRevocationSlaEvidence(
+        physical_p99_ms=42.5,
+        federated_p99_ms=215.0,
+        sample_count=32,
+        physical_sla_ms=100.0,
+        federated_sla_ms=500.0,
+        telemetry_source="verified_external_probe",
+        evidence_digest=hashlib.sha256(b"dual-cascade-sla-p99-check:v1").hexdigest(),
+    )
+    dual_snap = replace(base_snapshot, cascade_revocation_sla_evidence=dual_sla)
+    dual_precond = replace(
+        base_precond,
+        cascade_revocation_sla_evidence=dual_sla,
+        go_no_go_snapshot=dual_snap,
+    )
+
+    trans_dec = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_1,
+        target_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        preconditions=dual_precond,
+    )
+    assert trans_dec.approved is True
+    assert trans_dec.cascade_revocation_sla_p99_ms == 215.0
+    assert trans_dec.cascade_revocation_sla_digest == dual_sla.evidence_sha256()
+
+    auth_dec = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        preconditions=dual_precond,
+    )
+    assert auth_dec.approved is True
+    assert auth_dec.cascade_revocation_sla_p99_ms == 215.0
+    assert auth_dec.cascade_revocation_sla_digest == dual_sla.evidence_sha256()

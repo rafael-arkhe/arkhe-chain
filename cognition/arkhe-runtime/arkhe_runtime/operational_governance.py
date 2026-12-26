@@ -3142,14 +3142,27 @@ class AgiToAsiTransitionGate:
             snapshot.constitutional_check,
             context=f"promoção de estágio {curr.name} -> {target.name}",
         )
+        requires_cascade_sla = int(target) >= int(AsiAutonomyStage.ASI_2_FEDERATED_L10)
         if (
-            int(target) >= int(AsiAutonomyStage.ASI_2_FEDERATED_L10)
+            requires_cascade_sla
             or cascade_revocation_sla_evidence is not None
             or snapshot.cascade_revocation_sla_evidence is not None
         ):
             self._resolve_and_verify_cascade_revocation_sla(
                 cascade_revocation_sla_evidence,
                 snapshot.cascade_revocation_sla_evidence,
+                context=f"promoção de estágio {curr.name} -> {target.name}",
+                require_physical_h3=requires_cascade_sla,
+            )
+        requires_asi3_rsi = int(target) >= int(AsiAutonomyStage.ASI_3_SUPERVISED_RSI)
+        if (
+            requires_asi3_rsi
+            or asi3_supervised_rsi_evidence is not None
+            or snapshot.asi3_supervised_rsi_evidence is not None
+        ):
+            self._resolve_and_verify_asi3_supervised_rsi_evidence(
+                asi3_supervised_rsi_evidence,
+                snapshot.asi3_supervised_rsi_evidence,
                 context=f"promoção de estágio {curr.name} -> {target.name}",
             )
         return target
@@ -3232,16 +3245,37 @@ class AgiToAsiTransitionGate:
             context=transition_context,
         )
         verified_cascade_sla: (
-            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
         ) = None
+        requires_cascade_sla = target.level >= AutonomyStage.ASI_2.level or c2_level >= 2
         if (
-            target.level >= AutonomyStage.ASI_2.level
+            requires_cascade_sla
             or cascade_revocation_sla_evidence is not None
             or embedded_cascade_sla is not None
         ):
             verified_cascade_sla = self._resolve_and_verify_cascade_revocation_sla(
                 cascade_revocation_sla_evidence,
                 embedded_cascade_sla,
+                context=transition_context,
+                require_physical_h3=requires_cascade_sla,
+            )
+        embedded_asi3_rsi = self._extract_embedded_asi3_supervised_rsi_evidence(
+            verified_preconditions,
+            context=transition_context,
+        )
+        verified_asi3_rsi: Asi3SupervisedRsiEvidence | None = None
+        requires_asi3_rsi = target.level >= AutonomyStage.ASI_3.level or c2_level >= 3
+        if (
+            requires_asi3_rsi
+            or asi3_supervised_rsi_evidence is not None
+            or embedded_asi3_rsi is not None
+        ):
+            verified_asi3_rsi = self._resolve_and_verify_asi3_supervised_rsi_evidence(
+                asi3_supervised_rsi_evidence,
+                embedded_asi3_rsi,
                 context=transition_context,
             )
         return AgiToAsiTransitionDecision(
@@ -3263,14 +3297,17 @@ class AgiToAsiTransitionGate:
             phi_c_verdict=PhiCBoundaryVerdict.PASS,
             constitution_sha256=verified_constitutional.constitution_sha256,
             cascade_revocation_sla_p99_ms=(
-                verified_cascade_sla.p99_ms
-                if isinstance(verified_cascade_sla, CascadeRevocationLatencySnapshot)
+                self._cascade_revocation_sla_p99_ms(verified_cascade_sla)
+                if verified_cascade_sla is not None
                 else None
             ),
             cascade_revocation_sla_digest=(
                 self._cascade_revocation_sla_digest(verified_cascade_sla)
                 if verified_cascade_sla is not None
                 else None
+            ),
+            asi3_supervised_rsi_evidence_digest=(
+                verified_asi3_rsi.evidence_digest() if verified_asi3_rsi is not None else None
             ),
         )
 
@@ -3354,16 +3391,39 @@ class AgiToAsiTransitionGate:
             context=emission_context,
         )
         verified_cascade_sla: (
-            CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
         ) = None
+        requires_cascade_sla = not shadow_only and (
+            stage.level >= AutonomyStage.ASI_2.level or c2_level >= 2
+        )
         if (
-            (not shadow_only and stage.level >= AutonomyStage.ASI_2.level)
+            requires_cascade_sla
             or cascade_revocation_sla_evidence is not None
             or embedded_cascade_sla is not None
         ):
             verified_cascade_sla = self._resolve_and_verify_cascade_revocation_sla(
                 cascade_revocation_sla_evidence,
                 embedded_cascade_sla,
+                context=emission_context,
+                require_physical_h3=requires_cascade_sla,
+            )
+        embedded_asi3_rsi = self._extract_embedded_asi3_supervised_rsi_evidence(
+            verified_preconditions,
+            context=emission_context,
+        )
+        verified_asi3_rsi: Asi3SupervisedRsiEvidence | None = None
+        requires_asi3_rsi = stage.level >= AutonomyStage.ASI_3.level or c2_level >= 3
+        if (
+            requires_asi3_rsi
+            or asi3_supervised_rsi_evidence is not None
+            or embedded_asi3_rsi is not None
+        ):
+            verified_asi3_rsi = self._resolve_and_verify_asi3_supervised_rsi_evidence(
+                asi3_supervised_rsi_evidence,
+                embedded_asi3_rsi,
                 context=emission_context,
             )
         effective_target = stage if stage.level >= 1 else AutonomyStage.ASI_1
@@ -3386,8 +3446,8 @@ class AgiToAsiTransitionGate:
             phi_c_verdict=PhiCBoundaryVerdict.PASS,
             constitution_sha256=verified_constitutional.constitution_sha256,
             cascade_revocation_sla_p99_ms=(
-                verified_cascade_sla.p99_ms
-                if isinstance(verified_cascade_sla, CascadeRevocationLatencySnapshot)
+                self._cascade_revocation_sla_p99_ms(verified_cascade_sla)
+                if verified_cascade_sla is not None
                 else None
             ),
             cascade_revocation_sla_digest=(
@@ -3395,22 +3455,51 @@ class AgiToAsiTransitionGate:
                 if verified_cascade_sla is not None
                 else None
             ),
+            asi3_supervised_rsi_evidence_digest=(
+                verified_asi3_rsi.evidence_digest() if verified_asi3_rsi is not None else None
+            ),
         )
 
     @staticmethod
     def _cascade_revocation_sla_digest(
-        evidence: CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot,
+        evidence: (
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+        ),
     ) -> str:
         if isinstance(evidence, CascadeRevocationLatencySnapshot):
             return evidence.evidence_digest()
+        if isinstance(evidence, tuple):
+            ordered = sorted(evidence, key=lambda item: item.profile)
+            return sha256_jcs_canonical([item.canonical_payload() for item in ordered])
         return evidence.evidence_sha256()
+
+    @staticmethod
+    def _cascade_revocation_sla_p99_ms(
+        evidence: (
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+        ),
+    ) -> int | float:
+        if isinstance(evidence, CascadeRevocationLatencySnapshot):
+            return evidence.p99_ms
+        if isinstance(evidence, tuple):
+            return max(item.p99_ms for item in evidence)
+        return max(evidence.physical_p99_ms, evidence.federated_p99_ms)
 
     @staticmethod
     def _extract_embedded_cascade_revocation_sla(
         preconditions: TransitionGatePreconditions,
         *,
         context: str,
-    ) -> CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None:
+    ) -> (
+        CascadeRevocationSlaEvidence
+        | CascadeRevocationLatencySnapshot
+        | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+        | None
+    ):
         direct = preconditions.cascade_revocation_sla_evidence
         from_snapshot = (
             preconditions.go_no_go_snapshot.cascade_revocation_sla_evidence
@@ -3427,12 +3516,63 @@ class AgiToAsiTransitionGate:
         return direct if direct is not None else from_snapshot
 
     @staticmethod
-    def _resolve_and_verify_cascade_revocation_sla(
-        explicit_evidence: CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None,
-        embedded_evidence: CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None,
+    def _verify_latency_snapshot(
+        snapshot: CascadeRevocationLatencySnapshot,
         *,
         context: str,
-    ) -> CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot:
+    ) -> CascadeRevocationLatencySnapshot:
+        if snapshot.sample_count <= 0:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: CascadeRevocationLatencySnapshot "
+                "sem amostras verificadas (sample_count=0).",
+                reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
+                invariant="F0-I03",
+                missing_preconditions=("cascade_revocation_sla_evidence",),
+            )
+        profile_cap_ms = CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE[snapshot.profile]
+        if snapshot.sla_budget_ms <= 0 or snapshot.sla_budget_ms > profile_cap_ms:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: sla_budget_ms={snapshot.sla_budget_ms} ms "
+                f"excede o limite máximo de {profile_cap_ms} ms para o perfil '{snapshot.profile}'.",
+                reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+                invariant="F0-I05",
+                missing_preconditions=("cascade_revocation_sla_evidence",),
+            )
+        effective_cap_ms = snapshot.effective_sla_cap_ms()
+        if not snapshot.within_sla or snapshot.p99_ms > effective_cap_ms:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: latência p99 de revogação em cascata "
+                f"({snapshot.p99_ms} ms, perfil='{snapshot.profile}', within_sla={snapshot.within_sla}) "
+                f"excede o SLA fail-closed de {effective_cap_ms} ms.",
+                reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+                invariant="F0-I05",
+                missing_preconditions=("cascade_revocation_sla_evidence",),
+            )
+        return snapshot
+
+    @classmethod
+    def _resolve_and_verify_cascade_revocation_sla(
+        cls,
+        explicit_evidence: (
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
+        ),
+        embedded_evidence: (
+            CascadeRevocationSlaEvidence
+            | CascadeRevocationLatencySnapshot
+            | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+            | None
+        ),
+        *,
+        context: str,
+        require_physical_h3: bool = False,
+    ) -> (
+        CascadeRevocationSlaEvidence
+        | CascadeRevocationLatencySnapshot
+        | tuple[CascadeRevocationLatencySnapshot, CascadeRevocationLatencySnapshot]
+    ):
         if (
             explicit_evidence is not None
             and embedded_evidence is not None
@@ -3445,31 +3585,38 @@ class AgiToAsiTransitionGate:
                 invariant="F0-I05",
             )
         evidence = explicit_evidence if explicit_evidence is not None else embedded_evidence
-        if isinstance(evidence, CascadeRevocationLatencySnapshot):
-            if evidence.sample_count <= 0:
+        if isinstance(evidence, tuple):
+            if len(evidence) != 2 or not all(
+                isinstance(item, CascadeRevocationLatencySnapshot) for item in evidence
+            ):
                 raise AgiToAsiTransitionError(
-                    f"AgiToAsiTransitionGate bloqueou {context}: CascadeRevocationLatencySnapshot "
-                    "sem amostras verificadas (sample_count=0).",
+                    f"AgiToAsiTransitionGate bloqueou {context}: par de snapshots de revogação "
+                    "em cascata deve conter exatamente 2 CascadeRevocationLatencySnapshot.",
                     reason=REASON_REJECTED_INVALID_CASCADE_REVOCATION_SLA,
-                    invariant="F0-I03",
-                    missing_preconditions=("cascade_revocation_sla_evidence",),
-                )
-            profile_cap_ms = CASCADE_REVOCATION_SLA_BUDGETS_BY_PROFILE[evidence.profile]
-            if evidence.sla_budget_ms <= 0 or evidence.sla_budget_ms > profile_cap_ms:
-                raise AgiToAsiTransitionError(
-                    f"AgiToAsiTransitionGate bloqueou {context}: sla_budget_ms={evidence.sla_budget_ms} ms "
-                    f"excede o limite máximo de {profile_cap_ms} ms para o perfil '{evidence.profile}'.",
-                    reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
                     invariant="F0-I05",
                     missing_preconditions=("cascade_revocation_sla_evidence",),
                 )
-            effective_cap_ms = evidence.effective_sla_cap_ms()
-            if not evidence.within_sla or evidence.p99_ms > effective_cap_ms:
+            for item in evidence:
+                cls._verify_latency_snapshot(item, context=context)
+            profiles = {item.profile for item in evidence}
+            if profiles != {"physical", "federated"}:
                 raise AgiToAsiTransitionError(
-                    f"AgiToAsiTransitionGate bloqueou {context}: latência p99 de revogação em cascata "
-                    f"({evidence.p99_ms} ms, perfil='{evidence.profile}', within_sla={evidence.within_sla}) "
-                    f"excede o SLA fail-closed de {effective_cap_ms} ms.",
-                    reason=REASON_REJECTED_CASCADE_REVOCATION_SLA_EXCEEDED,
+                    f"AgiToAsiTransitionGate bloqueou {context}: par de snapshots deve cobrir "
+                    "exatamente os perfis 'physical' (H3 < 100 ms) e 'federated' (L10 < 500 ms).",
+                    reason=REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA,
+                    invariant="F0-I05",
+                    missing_preconditions=("cascade_revocation_sla_evidence",),
+                )
+            return evidence
+        if isinstance(evidence, CascadeRevocationLatencySnapshot):
+            cls._verify_latency_snapshot(evidence, context=context)
+            if require_physical_h3 and evidence.profile != "physical":
+                raise AgiToAsiTransitionError(
+                    f"AgiToAsiTransitionGate bloqueou {context}: CascadeRevocationLatencySnapshot "
+                    "com profile='federated' isolado não comprova o caminho físico H3 (< 100 ms) "
+                    "exigido em ASI-2/ASI-3; forneça CascadeRevocationSlaEvidence dual ou par "
+                    "(physical, federated).",
+                    reason=REASON_REJECTED_MISSING_PHYSICAL_H3_CASCADE_REVOCATION_SLA,
                     invariant="F0-I05",
                     missing_preconditions=("cascade_revocation_sla_evidence",),
                 )
@@ -3499,6 +3646,69 @@ class AgiToAsiTransitionGate:
                 reason="cascade_revocation_federated_sla_exceeded",
                 invariant="F0-I05",
                 missing_preconditions=("cascade_revocation_sla_evidence",),
+            )
+        return evidence
+
+    @staticmethod
+    def _extract_embedded_asi3_supervised_rsi_evidence(
+        preconditions: TransitionGatePreconditions,
+        *,
+        context: str,
+    ) -> Asi3SupervisedRsiEvidence | None:
+        direct = preconditions.asi3_supervised_rsi_evidence
+        from_snapshot = (
+            preconditions.go_no_go_snapshot.asi3_supervised_rsi_evidence
+            if preconditions.go_no_go_snapshot is not None
+            else None
+        )
+        if direct is not None and from_snapshot is not None and direct != from_snapshot:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: asi3_supervised_rsi_evidence em "
+                "TransitionGatePreconditions diverge do go_no_go_snapshot.",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I07",
+                missing_preconditions=("asi3_supervised_rsi_evidence",),
+            )
+        return direct if direct is not None else from_snapshot
+
+    @staticmethod
+    def _resolve_and_verify_asi3_supervised_rsi_evidence(
+        explicit_evidence: Asi3SupervisedRsiEvidence | None,
+        embedded_evidence: Asi3SupervisedRsiEvidence | None,
+        *,
+        context: str,
+    ) -> Asi3SupervisedRsiEvidence:
+        if (
+            explicit_evidence is not None
+            and embedded_evidence is not None
+            and explicit_evidence != embedded_evidence
+        ):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: asi3_supervised_rsi_evidence "
+                "explícito diverge da evidência anexada às pré-condições.",
+                reason=REASON_REJECTED_INVALID_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I07",
+                missing_preconditions=("asi3_supervised_rsi_evidence",),
+            )
+        evidence = explicit_evidence if explicit_evidence is not None else embedded_evidence
+        if not isinstance(evidence, Asi3SupervisedRsiEvidence):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: Asi3SupervisedRsiEvidence F0.1 "
+                "(recibo ControlledSelfModifier + ScalableOversight + HumanEscalationBudget "
+                "saudável) é obrigatório para estágio ASI-3 / C2 >= 3.",
+                reason=REASON_REJECTED_MISSING_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I07",
+                missing_preconditions=("asi3_supervised_rsi_evidence",),
+            )
+        if not evidence.is_healthy():
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: evidência ASI-3 não saudável "
+                f"(corrigibility_verified={evidence.corrigibility_verified}, "
+                f"oversight_healthy={evidence.oversight_healthy}, "
+                f"human_escalation_budget_healthy={evidence.human_escalation_budget_healthy}).",
+                reason=REASON_REJECTED_UNHEALTHY_ASI3_SUPERVISED_RSI_EVIDENCE,
+                invariant="F0-I07",
+                missing_preconditions=("asi3_supervised_rsi_evidence",),
             )
         return evidence
 
@@ -5351,6 +5561,8 @@ def issue_capability_token(
             evaluate_kwargs["constitutional_check"] = constitutional_check
         if cascade_revocation_sla_evidence is not None:
             evaluate_kwargs["cascade_revocation_sla_evidence"] = cascade_revocation_sla_evidence
+        if asi3_supervised_rsi_evidence is not None:
+            evaluate_kwargs["asi3_supervised_rsi_evidence"] = asi3_supervised_rsi_evidence
         active_stage = gate.evaluate_stage(
             precondition_snapshot,
             **evaluate_kwargs,
@@ -7821,11 +8033,106 @@ class OperationalGovernanceController:
             target_autonomy = (
                 detected_autonomy if detected_autonomy is not None else self._autonomy_stage
             )
+            c2_requires_budget = (
+                isinstance(requested_c2_level, int)
+                and not isinstance(requested_c2_level, bool)
+                and requested_c2_level >= 2
+            )
+            requires_escalation_budget = (
+                target_autonomy.level >= AutonomyStage.ASI_2.level or c2_requires_budget
+            )
+            if (
+                requires_escalation_budget
+                and human_escalation_budget is None
+                and self._human_escalation_tracker is None
+            ):
+                from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+                raise AgiToAsiTransitionError(
+                    f"stage_promotion_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                    f"HumanEscalationBudget obrigatório para promoção de estágio "
+                    f"{target_autonomy.value} (C2={requested_c2_level}).",
+                    reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                    invariant="F0-I07",
+                    missing_preconditions=("human_escalation_budget",),
+                )
+            if requires_escalation_budget or human_escalation_budget is not None:
+                from arkhe_runtime.fleet_quarantine import (
+                    HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                    HumanEscalationBudgetError,
+                    coerce_human_escalation_tracker,
+                )
+
+                if escalation_now_unix_ms is not None:
+                    resolved_now_ms = escalation_now_unix_ms
+                elif now is not None:
+                    resolved_now_ms = (
+                        _require_strict_int(
+                            now,
+                            "now",
+                            error_cls=AgiToAsiTransitionError,
+                            invariant="F0-I07",
+                        )
+                        * 1000
+                    )
+                else:
+                    resolved_now_ms = int(time.time() * 1000)
+
+                trackers_to_evaluate: list[Any] = []
+                if self._human_escalation_tracker is not None:
+                    trackers_to_evaluate.append(self._human_escalation_tracker)
+                if (
+                    human_escalation_budget is not None
+                    and human_escalation_budget is not self._human_escalation_tracker
+                ):
+                    try:
+                        coerced_tracker = coerce_human_escalation_tracker(human_escalation_budget)
+                    except HumanEscalationBudgetError as exc:
+                        raise AgiToAsiTransitionError(
+                            f"stage_promotion_hold:{exc.reason_code}: {exc}",
+                            reason=exc.reason_code,
+                            invariant="F0-I05",
+                            missing_preconditions=("human_escalation_budget",),
+                        ) from exc
+                    if coerced_tracker is None:
+                        raise AgiToAsiTransitionError(
+                            f"stage_promotion_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                            "rastreador de HumanEscalationBudget indisponível.",
+                            reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                            invariant="F0-I05",
+                            missing_preconditions=("human_escalation_budget",),
+                        )
+                    trackers_to_evaluate.append(coerced_tracker)
+                for tracker in trackers_to_evaluate:
+                    try:
+                        escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
+                    except HumanEscalationBudgetError as exc:
+                        raise AgiToAsiTransitionError(
+                            f"stage_promotion_hold:{exc.reason_code}: {exc}",
+                            reason=exc.reason_code,
+                            invariant="F0-I05",
+                            missing_preconditions=("human_escalation_budget",),
+                        ) from exc
+                    if not escalation_decision.allowed:
+                        raise AgiToAsiTransitionError(
+                            f"stage_promotion_hold:{escalation_decision.reason_code}: "
+                            f"promoção de estágio bloqueada em HOLD "
+                            f"(window={escalation_decision.window_escalation_count}/"
+                            f"{escalation_decision.max_escalations_per_window}, "
+                            f"pending={escalation_decision.pending_review_count}/"
+                            f"{escalation_decision.max_pending_reviews}, "
+                            f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
+                            f"{escalation_decision.review_sla_ms}).",
+                            reason=escalation_decision.reason_code,
+                            invariant="F0-I05",
+                            missing_preconditions=("human_escalation_budget",),
+                        )
             self._agi_to_asi_transition_gate.evaluate_stage_transition(
                 current_stage=self._autonomy_stage,
                 target_stage=target_autonomy,
                 requested_c2_level=requested_c2_level,
                 preconditions=transition_gate_preconditions,
+                asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
             )
             if non_shadow_authority_token:
                 self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
@@ -7833,6 +8140,7 @@ class OperationalGovernanceController:
                     autonomy_stage=target_autonomy,
                     requested_c2_level=requested_c2_level,
                     preconditions=transition_gate_preconditions,
+                    asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
                 )
             next_autonomy_stage = target_autonomy
 
@@ -7934,6 +8242,7 @@ class OperationalGovernanceController:
             autonomy_stage=effective_stage,
             requested_c2_level=requested_c2_level,
             preconditions=transition_gate_preconditions,
+            asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
         )
         effective_escalation_budget: Any | None
         if self._human_escalation_tracker is not None:
