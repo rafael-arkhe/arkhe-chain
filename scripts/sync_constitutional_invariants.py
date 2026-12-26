@@ -8,6 +8,9 @@ de verdade para ``INV-ARKHE-01``..``INV-ARKHE-18``) e gera ou valida:
   - Opcionalmente (via ``--quadratic-agi-root``):
       - ``locales/pt-BR.json`` e ``locales/en-US.json``
       - ``docs/ARCHITECTURE.md`` (seção 4)
+      - Em modo ``--check``, falha fechado (código de saída ``1``) caso o
+        diretório informado não exista ou não contenha todos os 3 alvos
+        esperados.
 
 Uso (a partir da raiz de ``arkhe-chain``):
     python3 scripts/sync_constitutional_invariants.py --generate
@@ -40,6 +43,14 @@ MANIFEST_REL = Path("formal/constitutional_invariants.json")
 RUST_MODULE_REL = Path("kernel/arkhe-core/src/invariants.rs")
 L10N_PT_BR_REL = Path("kernel/arkhe-l10n/locales/pt-BR.json")
 L10N_EN_US_REL = Path("kernel/arkhe-l10n/locales/en-US.json")
+QUADRATIC_AGI_PT_BR_REL = Path("locales/pt-BR.json")
+QUADRATIC_AGI_EN_US_REL = Path("locales/en-US.json")
+QUADRATIC_AGI_ARCH_REL = Path("docs/ARCHITECTURE.md")
+QUADRATIC_AGI_EXPECTED_TARGETS: tuple[Path, ...] = (
+    QUADRATIC_AGI_PT_BR_REL,
+    QUADRATIC_AGI_EN_US_REL,
+    QUADRATIC_AGI_ARCH_REL,
+)
 
 ALLOWED_DOMAINS = (
     "TcbAndEpistemicBoundaries",
@@ -490,6 +501,30 @@ def _check_or_write(
     return True
 
 
+def validate_quadratic_agi_targets(qroot: Path) -> list[str]:
+    """Valida que ``qroot`` existe e contém os 3 alvos esperados de ``quadratic-agi``.
+
+    Retorna uma lista de mensagens de erro (vazia se todos os 3 alvos existirem).
+    """
+    expected_labels = ", ".join(rel.as_posix() for rel in QUADRATIC_AGI_EXPECTED_TARGETS)
+    if not qroot.is_dir():
+        return [
+            f"FAIL_CLOSED: diretório --quadratic-agi-root ausente ou inválido: {qroot} "
+            f"(alvos esperados: {expected_labels})"
+        ]
+
+    missing = [
+        rel.as_posix() for rel in QUADRATIC_AGI_EXPECTED_TARGETS if not (qroot / rel).is_file()
+    ]
+    if missing:
+        return [
+            f"FAIL_CLOSED: diretório --quadratic-agi-root ({qroot}) não contém os 3 alvos "
+            f"constitucionais esperados ({expected_labels}); ausente(s): {', '.join(missing)}"
+        ]
+
+    return []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Gera ou valida código Rust, catálogos l10n e especificação a partir de formal/constitutional_invariants.json."
@@ -509,7 +544,11 @@ def main(argv: list[str] | None = None) -> int:
         "--quadratic-agi-root",
         type=Path,
         default=None,
-        help="Raiz opcional do repositório quadratic-agi para sincronizar/validar locales e docs/ARCHITECTURE.md.",
+        help=(
+            "Raiz opcional do repositório quadratic-agi para sincronizar/validar "
+            "locales/pt-BR.json, locales/en-US.json e docs/ARCHITECTURE.md "
+            "(em --check, falha fechado se o diretório não contiver os 3 alvos esperados)."
+        ),
     )
     args = parser.parse_args(argv)
     root = args.root.resolve()
@@ -554,27 +593,34 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.quadratic_agi_root is not None:
         qroot = args.quadratic_agi_root.resolve()
-        q_pt_path = qroot / "locales/pt-BR.json"
-        q_en_path = qroot / "locales/en-US.json"
-        q_arch_path = qroot / "docs/ARCHITECTURE.md"
+        if check_only:
+            target_errors = validate_quadratic_agi_targets(qroot)
+            if target_errors:
+                for err in target_errors:
+                    print(f"::error::{err}", file=sys.stderr)
+                return 1
+
+        q_pt_path = qroot / QUADRATIC_AGI_PT_BR_REL
+        q_en_path = qroot / QUADRATIC_AGI_EN_US_REL
+        q_arch_path = qroot / QUADRATIC_AGI_ARCH_REL
 
         all_ok &= _check_or_write(
             q_pt_path,
             merge_locale_catalog(q_pt_path, pt_entries),
             check_only,
-            "quadratic-agi/locales/pt-BR.json",
+            f"quadratic-agi/{QUADRATIC_AGI_PT_BR_REL.as_posix()}",
         )
         all_ok &= _check_or_write(
             q_en_path,
             merge_locale_catalog(q_en_path, en_entries),
             check_only,
-            "quadratic-agi/locales/en-US.json",
+            f"quadratic-agi/{QUADRATIC_AGI_EN_US_REL.as_posix()}",
         )
         all_ok &= _check_or_write(
             q_arch_path,
             update_architecture_markdown(q_arch_path, manifest),
             check_only,
-            "quadratic-agi/docs/ARCHITECTURE.md",
+            f"quadratic-agi/{QUADRATIC_AGI_ARCH_REL.as_posix()}",
         )
 
     return 0 if all_ok else 1

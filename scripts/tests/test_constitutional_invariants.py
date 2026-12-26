@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import shutil
 import sys
@@ -158,6 +160,94 @@ class ConstitutionalManifestTests(unittest.TestCase):
             with self.subTest(bad_float=bad_float):
                 with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
                     sync_constitutional_invariants.canonical_json_bytes({"x": bad_float})
+
+    def test_missing_quadratic_agi_targets_fails_closed(self) -> None:
+        """Valida que --check --quadratic-agi-root falha fechado quando faltam alvos esperados."""
+        manifest, _ = sync_constitutional_invariants.load_manifest(
+            ROOT / sync_constitutional_invariants.MANIFEST_REL
+        )
+        pt_entries = sync_constitutional_invariants.build_invariant_locale_entries(
+            manifest, "pt-BR"
+        )
+        en_entries = sync_constitutional_invariants.build_invariant_locale_entries(
+            manifest, "en-US"
+        )
+        arch_block = sync_constitutional_invariants.render_architecture_invariants_block(manifest)
+        arch_content = (
+            "# Arquitetura\n\n## 4. Invariantes\n\n"
+            + arch_block
+            + sync_constitutional_invariants.ARCH_SECTION_END_MARKER
+            + " Fim\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Diretório ausente
+            missing_dir = tmp_path / "does-not-exist"
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = sync_constitutional_invariants.main(
+                    ["--check", "--root", str(ROOT), "--quadratic-agi-root", str(missing_dir)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
+            for rel in sync_constitutional_invariants.QUADRATIC_AGI_EXPECTED_TARGETS:
+                self.assertIn(rel.as_posix(), stderr_buf.getvalue())
+
+            # 2. Diretório vazio (todos os 3 alvos ausentes)
+            empty_dir = tmp_path / "empty-quadratic-agi"
+            empty_dir.mkdir()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = sync_constitutional_invariants.main(
+                    ["--check", "--root", str(ROOT), "--quadratic-agi-root", str(empty_dir)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
+            for rel in sync_constitutional_invariants.QUADRATIC_AGI_EXPECTED_TARGETS:
+                self.assertIn(rel.as_posix(), stderr_buf.getvalue())
+
+            # 3. Fixture completo válido deve passar (rc == 0)
+            valid_dir = tmp_path / "valid-quadratic-agi"
+            (valid_dir / "locales").mkdir(parents=True)
+            (valid_dir / "docs").mkdir(parents=True)
+            (valid_dir / "locales/pt-BR.json").write_text(
+                json.dumps(pt_entries, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            (valid_dir / "locales/en-US.json").write_text(
+                json.dumps(en_entries, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            (valid_dir / "docs/ARCHITECTURE.md").write_text(arch_content, encoding="utf-8")
+
+            rc_valid = sync_constitutional_invariants.main(
+                ["--check", "--root", str(ROOT), "--quadratic-agi-root", str(valid_dir)]
+            )
+            self.assertEqual(rc_valid, 0)
+
+            # 4. Remoção individual de cada um dos 3 alvos deve falhar fechado (rc == 1)
+            for rel in sync_constitutional_invariants.QUADRATIC_AGI_EXPECTED_TARGETS:
+                with self.subTest(missing_target=rel.as_posix()):
+                    partial_dir = tmp_path / f"partial-{rel.name}"
+                    shutil.copytree(valid_dir, partial_dir)
+                    (partial_dir / rel).unlink()
+
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc_partial = sync_constitutional_invariants.main(
+                            [
+                                "--check",
+                                "--root",
+                                str(ROOT),
+                                "--quadratic-agi-root",
+                                str(partial_dir),
+                            ]
+                        )
+                    self.assertEqual(rc_partial, 1)
+                    self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
+                    self.assertIn(rel.as_posix(), stderr_buf.getvalue())
 
 
 if __name__ == "__main__":
