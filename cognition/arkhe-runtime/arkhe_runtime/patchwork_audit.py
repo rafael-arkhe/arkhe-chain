@@ -158,6 +158,46 @@ PATCHWORK_V2_ITEM_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
 
 PATCHWORK_V2_ITEM_IDS: tuple[str, ...] = tuple(PATCHWORK_V2_ITEM_DESCRIPTIONS.keys())
 AACA_BOUND_PATCHWORK_ITEMS: frozenset[str] = frozenset({"B2", "B4", "D4", "F3", "G1", "G2"})
+RECEIPT_PROMOTABLE_PATCHWORK_ITEMS: frozenset[str] = frozenset(
+    {
+        "A1",
+        "A2",
+        "A3",
+        "A4",
+        "A5",
+        "B1",
+        "B3",
+        "B5",
+        "C1",
+        "C3",
+        "C4",
+        "D1",
+        "D2",
+        "D3",
+        "D5",
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "F1",
+        "F2",
+        "F4",
+        "G3",
+        "G4",
+        "G5",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+    }
+)
+assert RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
+assert "C2" not in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
+assert "C2" not in AACA_BOUND_PATCHWORK_ITEMS
+assert (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"}) == frozenset(
+    PATCHWORK_V2_ITEM_IDS
+)
+assert len(PATCHWORK_V2_ITEM_IDS) == 36
 _DEFAULT_AACA_ALGORITHM_BY_ITEM: Mapping[str, str] = MappingProxyType(
     {
         "B2": "A21",
@@ -3053,6 +3093,17 @@ def _validate_canonical_taxonomy() -> None:
     ):
         raise PatchworkAuditError(
             f"partição taxonômica divergente da especificação {CANONICAL_PATCHWORK_V2_SPEC_ID}",
+            reason="patchwork_taxonomy_mismatch",
+        )
+    if (
+        not RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
+        or "C2" in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
+        or "C2" in AACA_BOUND_PATCHWORK_ITEMS
+        or (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"})
+        != frozenset(expected_ids)
+    ):
+        raise PatchworkAuditError(
+            "partição entre RECEIPT_PROMOTABLE_PATCHWORK_ITEMS, AACA_BOUND_PATCHWORK_ITEMS e C2 não cobre exatamente os 36 itens canônicos",
             reason="patchwork_taxonomy_mismatch",
         )
     for item_id in expected_ids:
