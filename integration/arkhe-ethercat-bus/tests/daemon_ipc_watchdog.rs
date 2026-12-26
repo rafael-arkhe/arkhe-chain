@@ -1049,3 +1049,69 @@ fn o1_tick_duration_and_jitter_under_snapshot_flood_and_1000_preemptions() {
 
     daemon.shutdown();
 }
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn ipc_daemon_rejects_unknown_fields_and_duplicate_json_keys_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("ipc_strict_schema.sock");
+
+    let signing_key = SigningKey::from_bytes(&[91u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let daemon = EtherCatDaemonHandle::spawn(DaemonConfig::simulation(sock.clone(), verifying_key))
+        .expect("daemon de simulação deve iniciar");
+    let mut client = UnixStream::connect(&sock).unwrap();
+
+    // 1. Campo desconhecido em variante unitária (`GetSnapshot`)
+    match send_raw_json(&mut client, r#"{"op":"get_snapshot","extra":1}"#) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => panic!("campo desconhecido em get_snapshot deve falhar fechado, obtido {other:?}"),
+    }
+
+    // 2. Chave JSON duplicada na tag `op`
+    match send_raw_json(&mut client, r#"{"op":"heartbeat","op":"get_snapshot"}"#) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => panic!("chave duplicada em IpcRequest deve falhar fechado, obtido {other:?}"),
+    }
+
+    // 3. Campo desconhecido em variante struct (`TriggerPreemption`)
+    match send_raw_json(
+        &mut client,
+        r#"{"op":"trigger_preemption","cause":"teste","extra":true}"#,
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => {
+            panic!("campo desconhecido em trigger_preemption deve falhar fechado, obtido {other:?}")
+        }
+    }
+
+    // 4. Chave JSON duplicada em variante struct (`TriggerPreemption`)
+    match send_raw_json(
+        &mut client,
+        r#"{"op":"trigger_preemption","cause":"primeira","cause":"segunda"}"#,
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => {
+            panic!("chave duplicada em trigger_preemption deve falhar fechado, obtido {other:?}")
+        }
+    }
+
+    // 5. Campo desconhecido aninhado em `JointCommand` dentro de `StepAction`
+    let step_unknown_joint = r#"{"op":"step_action","request":{"sequence":1,"intent_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"policy_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"nonce":1,"issued_at_ms":1,"expires_at_ms":2,"signature_hex":"","commands":[{"target_position_rad":0.0,"target_velocity_rad_s":0.0,"target_torque_nm":0.0,"mode":"CyclicSynchronousPosition","injected":1}]}}"#;
+    match send_raw_json(&mut client, step_unknown_joint) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => panic!("campo desconhecido em JointCommand deve falhar fechado, obtido {other:?}"),
+    }
+
+    // 6. Chave duplicada aninhada em `AuthorizedStepRequest`
+    let step_dup_nonce = r#"{"op":"step_action","request":{"sequence":1,"intent_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"policy_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"nonce":1,"nonce":2,"issued_at_ms":1,"expires_at_ms":2,"signature_hex":"","commands":[]}}"#;
+    match send_raw_json(&mut client, step_dup_nonce) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
+        other => {
+            panic!("chave duplicada em AuthorizedStepRequest deve falhar fechado, obtido {other:?}")
+        }
+    }
+
+    daemon.shutdown();
+}

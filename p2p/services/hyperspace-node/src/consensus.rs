@@ -1951,7 +1951,7 @@ impl MysticetiConsensusEngine {
         now_secs: u64,
     ) -> HyperspaceResponse {
         let start = Instant::now();
-        let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
+        let msg: HyperspaceMessage = match arkhe_core::from_strict_json_slice(&frame.payload) {
             Ok(m) => m,
             Err(err) => {
                 arkhe_telemetry::record_rpc_duration(
@@ -5193,8 +5193,8 @@ mod tests {
             .unwrap()
             .expect_err("handle_connection deve rejeitar SignedP2pFrame com campo extra");
         assert!(
-            matches!(server_err, P2pError::Serialization(_)),
-            "esperado P2pError::Serialization para campo desconhecido em SignedP2pFrame, obteve {server_err:?}"
+            matches!(server_err, P2pError::StrictJson(_)),
+            "esperado P2pError::StrictJson para campo desconhecido em SignedP2pFrame, obteve {server_err:?}"
         );
     }
 
@@ -5266,5 +5266,119 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_consensus_engine_rejects_duplicate_json_keys_and_unknown_nested_fields() {
+        let engine = MysticetiConsensusEngine::new("node-strict-json".into());
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+        let now = MysticetiConsensusEngine::now_unix_secs();
+
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
+        let commitment = MmrAnchorCommitment::new_signed(
+            "dev-strict".into(),
+            1,
+            arkhe_core::hash_blake3(b"peak-strict"),
+            4,
+            &mmr_pqc,
+            &mmr_ed,
+        );
+
+        // 1. HyperspaceMessage com chave JSON duplicada dentro de MmrAnchorCommitment deve ser rejeitada.
+        let commitment_json = serde_json::to_string(&commitment).unwrap();
+        let dup_commitment_json = commitment_json.replacen(
+            r#""checkpoint_seq":1"#,
+            r#""checkpoint_seq":1,"checkpoint_seq":99"#,
+            1,
+        );
+        assert_ne!(
+            dup_commitment_json, commitment_json,
+            "substituição de chave duplicada deve alterar o JSON"
+        );
+        let dup_payload =
+            format!(r#"{{"SubmitMmrAnchor":{{"commitment":{dup_commitment_json}}}}}"#);
+        let dup_frame = sign_frame("client-strict", &client_sk, dup_payload.into_bytes(), now);
+        let dup_resp = engine.process_authenticated_frame(&dup_frame, now).await;
+        assert!(
+            matches!(
+                dup_resp,
+                HyperspaceResponse::Rejected { ref reason }
+                    if reason.contains("payload inválido")
+                        && reason.contains("chave JSON duplicada")
+            ),
+            "HyperspaceMessage com chave duplicada deve ser rejeitada, obtido: {dup_resp:?}"
+        );
+
+        // 2. Campo desconhecido dentro de MmrAnchorCommitment deve ser rejeitado por deny_unknown_fields.
+        let mut mmr_msg_val = serde_json::to_value(HyperspaceMessage::SubmitMmrAnchor {
+            commitment: commitment.clone(),
+        })
+        .unwrap();
+        mmr_msg_val["SubmitMmrAnchor"]["commitment"]
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "unexpected_mmr_field".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        let mmr_unknown_frame = sign_frame(
+            "client-strict",
+            &client_sk,
+            serde_json::to_vec(&mmr_msg_val).unwrap(),
+            now,
+        );
+        let mmr_unknown_resp = engine
+            .process_authenticated_frame(&mmr_unknown_frame, now)
+            .await;
+        assert!(
+            matches!(
+                mmr_unknown_resp,
+                HyperspaceResponse::Rejected { ref reason }
+                    if reason.contains("payload inválido") && reason.contains("unknown field")
+            ),
+            "MmrAnchorCommitment com campo desconhecido deve ser rejeitado, obtido: {mmr_unknown_resp:?}"
+        );
+
+        // 3. Campo desconhecido dentro de AfirReplaySnapshot em DagBlockBroadcast deve ser rejeitado.
+        let block = DagBlock::new_signed(1, "node-strict-json".into(), vec![], b"b", &mmr_pqc);
+        let mut broadcast_val = serde_json::to_value(HyperspaceMessage::DagBlockBroadcast {
+            block,
+            anchor: AnchorPayload::MmrRoot(commitment),
+            replay_snapshot: AfirReplaySnapshot { tracked_entries: 3 },
+        })
+        .unwrap();
+        broadcast_val["DagBlockBroadcast"]["replay_snapshot"]
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "unexpected_snapshot_field".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        let snap_unknown_frame = sign_frame(
+            "client-strict",
+            &client_sk,
+            serde_json::to_vec(&broadcast_val).unwrap(),
+            now,
+        );
+        let snap_unknown_resp = engine
+            .process_authenticated_frame(&snap_unknown_frame, now)
+            .await;
+        assert!(
+            matches!(
+                snap_unknown_resp,
+                HyperspaceResponse::Rejected { ref reason }
+                    if reason.contains("payload inválido") && reason.contains("unknown field")
+            ),
+            "AfirReplaySnapshot com campo desconhecido deve ser rejeitado, obtido: {snap_unknown_resp:?}"
+        );
+
+        // 4. HyperspaceResponse com campo desconhecido deve ser rejeitada por deny_unknown_fields.
+        let resp_unknown = br#"{"Rejected":{"reason":"erro","extra_field":true}}"#;
+        assert!(
+            arkhe_core::from_strict_json_slice::<HyperspaceResponse>(resp_unknown).is_err(),
+            "HyperspaceResponse deve rejeitar campo desconhecido"
+        );
     }
 }

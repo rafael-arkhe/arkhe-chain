@@ -299,17 +299,23 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
     with pytest.raises((ValueError, SystemExit)):
         run_all.resolve_corpus_path([])
 
-    # 2. Pipeline completo com corpus contendo CPF, CNPJ, e-mail e telefone
+    # 2. Pipeline completo com corpus contendo CPF, CNPJ, e-mail e telefone (puros e ofuscados)
     cpf_raw = "123.456.789-01"
     cnpj_raw = "12.345.678/0001-99"
     email_raw = "rafael.teste@arkhe.org.br"
     phone_raw = "+55 (11) 98765-4321"
+    cpf_obf = "987.\u200b654.321\u201309"
+    cnpj_obf = "98.765.\u200b432/0001\u201488"
+    email_obf = "prefixo.\u200bsegredo@arkhe.org.br"
+    phone_obf = "+55\u00a0(21)\u00a091234\u2014\u200b5678"
 
     corpus_path = tmp_path / "corpus.md"
     corpus_lines = [
         f"eu estou construindo o arkhe para transparencia publica e meu cpf e {cpf_raw}",
         f"eu acho q o cnpj {cnpj_raw} entra no contrato publico de auditoria da plataforma",
         f"eu prefiro contato pelo email {email_raw} ou telefone {phone_raw} na pratica",
+        f"eu validei o cpf ofuscado {cpf_obf} e cnpj ofuscado {cnpj_obf} no protocolo",
+        f"eu mandei o email ofuscado {email_obf} e telefone ofuscado {phone_obf} hoje",
         "eu trabalho com contratos publicos e transparencia no arkhe govtech todos os dias",
         "eu acho q na pratica auditoria verificavel precisa de trilha criptografica completa",
         "kkkkk",
@@ -320,19 +326,35 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
     out_dir = tmp_path / "out"
     manifest = run_all.run_pipeline(str(corpus_path), str(out_dir))
 
-    # 3. Validar ausência de PII bruto em normalized.jsonl e conformidade com NormalizedLineRecord
+    # 3. Validar ausência de PII bruto ou ofuscado em normalized.jsonl e conformidade com NormalizedLineRecord
     norm_path = out_dir / "corpus" / "normalized.jsonl"
     assert norm_path.is_file()
     norm_text = norm_path.read_text(encoding="utf-8")
-    for sensitive in (cpf_raw, cnpj_raw, email_raw, phone_raw):
-        assert sensitive not in norm_text, f"PII vazou para normalized.jsonl: {sensitive}"
-    assert "[REDACTED_CPF]" in norm_text
-    assert "[REDACTED_CNPJ]" in norm_text
-    assert "[REDACTED_EMAIL]" in norm_text
-    assert "[REDACTED_PHONE]" in norm_text
+    for sensitive in (
+        cpf_raw,
+        cnpj_raw,
+        email_raw,
+        phone_raw,
+        cpf_obf,
+        cnpj_obf,
+        email_obf,
+        phone_obf,
+        "987.654.321-09",
+        "98.765.432/0001-88",
+        "prefixo.",
+        "91234",
+        "\u200b",
+    ):
+        assert sensitive not in norm_text, f"PII vazou para normalized.jsonl: {sensitive!r}"
+    assert norm_text.count("[REDACTED_CPF]") == 2
+    assert norm_text.count("[REDACTED_CNPJ]") == 2
+    assert norm_text.count("[REDACTED_EMAIL]") == 2
+    assert norm_text.count("[REDACTED_PHONE]") == 2
 
-    norm_rows = [json.loads(line) for line in norm_text.splitlines() if line.strip()]
-    assert len(norm_rows) >= 5
+    norm_rows = [
+        contracts.loads_strict_json(line) for line in norm_text.splitlines() if line.strip()
+    ]
+    assert len(norm_rows) >= 7
     for row in norm_rows:
         validated = contracts.NormalizedLineRecord.from_dict(row)
         assert validated.to_dict() == row
@@ -340,18 +362,18 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
     # 4. Validar out/lineage_manifest.json encadeando todos os 6 estágios
     manifest_path = out_dir / "lineage_manifest.json"
     assert manifest_path.is_file()
-    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_data = contracts.loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     parsed_manifest = contracts.PipelineLineageManifest.from_dict(manifest_data)
     assert manifest_data == manifest.to_dict()
 
     expected_stages = ["normalize", "atoms", "lexicon", "reasoning", "persona", "attest"]
     assert [s.stage for s in parsed_manifest.stages] == expected_stages
     assert parsed_manifest.stages[0].parent_stage_sha256 is None
-    assert parsed_manifest.stages[0].pii_redacted_count == 4
+    assert parsed_manifest.stages[0].pii_redacted_count == 8
     for prev_stage, curr_stage in zip(parsed_manifest.stages, parsed_manifest.stages[1:]):
         assert curr_stage.parent_stage_sha256 == prev_stage.output_sha256
 
-    # 5. Validar fail-closed em attest.run() para registro malformado em atoms.jsonl
+    # 5. Validar fail-closed em attest.run() para registro malformado, chave duplicada e NaN/Infinity em salience
     bad_out = tmp_path / "bad_out"
     bad_mem = bad_out / "memory"
     bad_mem.mkdir(parents=True)
@@ -364,12 +386,29 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
         "support": [1],
     }
     (bad_mem / "atoms.jsonl").write_text(
-        json.dumps(malformed_atom, ensure_ascii=False) + "\n", encoding="utf-8"
+        contracts.dumps_strict_json(malformed_atom) + "\n", encoding="utf-8"
     )
     (bad_mem / "atoms.restricted.jsonl").write_text("", encoding="utf-8")
 
     with pytest.raises(contracts.SchemaValidationError):
         attest.run(str(bad_out))
+
+    # 5b. Chave duplicada em atoms.jsonl deve falhar fail-closed
+    (bad_mem / "atoms.jsonl").write_text(
+        '{"atom_id":"dup-01","kind":"analysis","claim":"chave duplicada","verdict":"Allow","verdict":"Reject","reject_reason":null,"support":[1]}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(contracts.SchemaValidationError, match="duplicada"):
+        attest.run(str(bad_out))
+
+    # 5c. NaN e Infinity em salience em atoms.jsonl devem falhar fail-closed
+    for non_finite in ("NaN", "Infinity", "-Infinity"):
+        (bad_mem / "atoms.jsonl").write_text(
+            f'{{"atom_id":"nf-01","kind":"analysis","claim":"salience nao finita","verdict":"Allow","reject_reason":null,"support":[1],"salience":{non_finite}}}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(contracts.SchemaValidationError, match="não finita"):
+            attest.run(str(bad_out))
 
 
 def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
@@ -398,8 +437,14 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         "support": [1],
     }
     assert contracts.AtomRecord.from_dict(valid_atom).to_dict() == valid_atom
+    assert contracts.AtomRecord.from_dict({**valid_atom, "salience": 0.75}).to_dict() == valid_atom
     with pytest.raises(contracts.SchemaValidationError, match="chaves desconhecidas"):
         contracts.AtomRecord.from_dict({**valid_atom, "unknown_placeholder": 123})
+    for bad_salience in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(contracts.SchemaValidationError, match="salience"):
+            contracts.AtomRecord.from_dict({**valid_atom, "salience": bad_salience})
+    with pytest.raises(contracts.SchemaValidationError, match="salience"):
+        contracts.AtomRecord.from_dict({**valid_atom, "salience": True})
 
     # 3) Semântica fechada em StageLineageEntry.from_dict()
     valid_stage = {
@@ -458,6 +503,38 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         contracts.canonical_jcs_bytes({"score": float("nan")})
     with pytest.raises(contracts.SchemaValidationError, match="colisão de chaves"):
         contracts.canonical_jcs_bytes({"caf\u00e9": 1, "cafe\u0301": 2})
+
+    # 5b) Contratos F0.1 de JSON estrito (`loads_strict_json` / `dumps_strict_json`)
+    with pytest.raises(contracts.SchemaValidationError, match="duplicada"):
+        contracts.loads_strict_json('{"verdict":"Allow","verdict":"Reject"}')
+    with pytest.raises(contracts.SchemaValidationError, match="colisão pós-NFC"):
+        contracts.loads_strict_json('{"caf\u00e9": 1, "cafe\u0301": 2}')
+    for bad_json in ('{"salience": NaN}', '{"salience": Infinity}', '{"salience": -Infinity}'):
+        with pytest.raises(contracts.SchemaValidationError, match="não finita"):
+            contracts.loads_strict_json(bad_json)
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(contracts.SchemaValidationError, match="não finito"):
+            contracts.dumps_strict_json({"salience": bad_num})
+    with pytest.raises(contracts.SchemaValidationError, match="colisão de chaves"):
+        contracts.dumps_strict_json({"caf\u00e9": 1, "cafe\u0301": 2})
+
+    # 5c) Normalização anti-bypass de PII (`Cf` \u200b, travessões \u2013/\u2014 e NBSP \u00a0)
+    assert (
+        contracts.normalize_for_pii_redaction("123.\u200b456.789\u201301\u00a0ok")
+        == "123.456.789-01 ok"
+    )
+    redacted_cpf, count_cpf = contracts.redact_pii_line("cpf 123.\u200b456.789\u201401")
+    assert count_cpf == 1 and redacted_cpf == "cpf [REDACTED_CPF]"
+    redacted_cnpj, count_cnpj = contracts.redact_pii_line("cnpj 12.345.\u200b678/0001\u201399")
+    assert count_cnpj == 1 and redacted_cnpj == "cnpj [REDACTED_CNPJ]"
+    redacted_email, count_email = contracts.redact_pii_line(
+        "contato: rafael.\u200bteste@arkhe.org.br"
+    )
+    assert count_email == 1 and redacted_email == "contato: [REDACTED_EMAIL]"
+    redacted_phone, count_phone = contracts.redact_pii_line(
+        "fone +55\u00a0(11)\u00a098765\u2013\u200b4321"
+    )
+    assert count_phone == 1 and redacted_phone == "fone [REDACTED_PHONE]"
 
     # 6) run_all.run_pipeline grava lineage_manifest.json em formato canônico NFC/JCS com digest determinístico.
     corpus_path = tmp_path / "corpus_jcs.md"

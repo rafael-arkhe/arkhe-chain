@@ -11,8 +11,6 @@ from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
-from json import JSONDecodeError
-from json import loads as _json_loads
 from types import MappingProxyType
 from typing import Any
 
@@ -28,7 +26,11 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
-from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    strict_json_loads,
+)
 
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
@@ -36,6 +38,19 @@ DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
 AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE = "authority_token_stage_insufficient"
 AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
 AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = "authority_token_cascade_sla_digest_missing"
+
+_DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "token_id",
+        "operation_id",
+        "epoch_id",
+        "nonce",
+        "issued_at_unix_secs",
+        "ttl_secs",
+        "approver_pubkey_hex",
+        "signature_hex",
+    }
+)
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
@@ -399,6 +414,9 @@ class DitlApprovalEnvelope:
     def from_mapping(cls, data: Mapping[str, Any]) -> DitlApprovalEnvelope:
         if not isinstance(data, Mapping):
             raise ValueError("invalid_ditl_approval: expected JSON object or DitlApprovalEnvelope.")
+        unknown = set(data.keys()) - _DITL_APPROVAL_ALLOWED_FIELDS
+        if unknown:
+            raise ValueError(f"invalid_ditl_approval: unexpected fields {sorted(unknown, key=str)}")
         for field_name in ("token_id", "operation_id", "nonce"):
             val = data.get(field_name)
             if not isinstance(val, str) or not val.strip():
@@ -457,11 +475,9 @@ class DitlApprovalEnvelope:
             if not stripped:
                 raise ValueError("invalid_ditl_approval: empty DITL approval payload.")
             try:
-                decoded = _json_loads(stripped)
-            except JSONDecodeError as exc:
-                raise ValueError(
-                    "invalid_ditl_approval: DITL approval must be a signed JSON envelope."
-                ) from exc
+                decoded = strict_json_loads(stripped)
+            except ExperimentContractError as exc:
+                raise ValueError(f"invalid_ditl_approval: {exc}") from exc
             return cls.from_mapping(decoded)
         raise ValueError(
             f"invalid_ditl_approval: unsupported DITL approval type {type(raw).__name__}."
