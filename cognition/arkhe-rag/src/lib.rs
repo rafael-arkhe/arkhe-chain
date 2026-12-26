@@ -279,6 +279,20 @@ fn fold_confusable_char(ch: char) -> char {
     }
 }
 
+/// Indica marcas combinantes Unicode (`Mn` / combining diacritical marks) usadas para quebrar
+/// padrões DLP, canários, PII e esquemas de URL Markdown.
+fn is_combining_mark(ch: char) -> bool {
+    unicode_normalization::char::is_combining_mark(ch)
+        || matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        )
+}
+
 /// Normaliza texto de entrada para varredura DLP/canários/PII/Markdown preservando a invariante
 /// idempotente (`f(f(x)) == f(x)`):
 /// 1. Decomposição canônica `NFD` (via pipeline compatível `NFKD` -> `NFKC`),
@@ -287,11 +301,7 @@ fn fold_confusable_char(ch: char) -> char {
 /// 3. Recomposição de compatibilidade `NFKC`,
 /// 4. Folding determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável.
 pub fn normalize_for_dlp_scan(input: &str) -> String {
-    input
-        .nfkc()
-        .filter(|&ch| !is_invisible_or_filler(ch))
-        .map(fold_confusable_char)
-        .collect()
+    normalize_for_dlp_scan_with_offsets(input).0
 }
 
 /// Variante de [`normalize_for_dlp_scan`] que aplica a mesma invariante idempotente
@@ -300,15 +310,31 @@ pub fn normalize_for_dlp_scan(input: &str) -> String {
 /// UTF-8 da string original `input` por grapheme/char para substituição exata em [`EgressDlpPolicy::redact_pii`].
 pub(crate) fn normalize_for_dlp_scan_with_offsets(input: &str) -> (String, Vec<(usize, usize)>) {
     let mut normalized = String::with_capacity(input.len());
-    let mut orig_ranges = Vec::with_capacity(input.len());
+    let mut orig_ranges: Vec<(usize, usize)> = Vec::with_capacity(input.len());
     let mut utf8_buf = [0u8; 4];
 
     for (orig_start, orig_ch) in input.char_indices() {
         let orig_end = orig_start + orig_ch.len_utf8();
-        for nfkc_ch in input[orig_start..orig_end].nfkc() {
-            if is_invisible_or_filler(nfkc_ch) {
-                continue;
+        if is_combining_mark(orig_ch) {
+            if let Some(&(_, prev_end)) = orig_ranges.last() {
+                if prev_end == orig_start {
+                    for range in orig_ranges.iter_mut().rev() {
+                        if range.1 == prev_end {
+                            range.1 = orig_end;
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
+            continue;
+        }
+        let nfkc_iter = input[orig_start..orig_end]
+            .nfkd()
+            .filter(|&ch| !is_combining_mark(ch) && !is_invisible_or_filler(ch))
+            .nfkc()
+            .filter(|&ch| !is_combining_mark(ch) && !is_invisible_or_filler(ch));
+        for nfkc_ch in nfkc_iter {
             let folded = fold_confusable_char(nfkc_ch);
             let encoded = folded.encode_utf8(&mut utf8_buf);
             normalized.push_str(encoded);
@@ -856,9 +882,11 @@ fn detect_pii_pattern(text: &str) -> Option<&'static str> {
 }
 
 fn extract_http_host(url: &str) -> Option<String> {
-    let rest = url
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
         .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("//"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
         return None;
@@ -885,8 +913,20 @@ fn detect_markdown_exfil_url(text: &str, allowed_hosts: &BTreeSet<String>) -> Op
             if let Some(close_rel) = text[i + 1..].find("](") {
                 let url_start = i + 1 + close_rel + 2;
                 if let Some(paren_rel) = text[url_start..].find(')') {
-                    let raw_url = text[url_start..url_start + paren_rel].trim();
-                    if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                    let raw_dest = text[url_start..url_start + paren_rel].trim();
+                    let raw_url = if let Some(inner) = raw_dest.strip_prefix('<') {
+                        match inner.find('>') {
+                            Some(close_angle) => inner[..close_angle].trim(),
+                            None => inner.trim(),
+                        }
+                    } else {
+                        raw_dest.split_whitespace().next().unwrap_or("")
+                    };
+                    let lower_url = raw_url.to_ascii_lowercase();
+                    if lower_url.starts_with("http://")
+                        || lower_url.starts_with("https://")
+                        || lower_url.starts_with("//")
+                    {
                         let host_allowed = extract_http_host(raw_url)
                             .is_some_and(|host| allowed_hosts.contains(&host));
                         if is_image && !host_allowed {
