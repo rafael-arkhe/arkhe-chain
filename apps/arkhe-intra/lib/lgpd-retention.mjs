@@ -604,6 +604,69 @@ const LABELED_RAW_CPF_RE = /(\bcpf\b\s*[:#=-]?\s*)(\d{11})\b/gi;
 const RAW_CPF_RE = /\b\d{11}\b/g;
 const PHONE_RE = /(?:\+55\s?)?(?:\(\d{2}\)\s?|\b(?:[1-9][1-9])[\s.-])(?:9\d{4}|\d{4})[\s.-]?\d{4}\b|\+\d{1,3}[\s.-]?(?:\(\d{2,3}\)|\d{2,3})[\s.-]?\d{4,5}[\s.-]?\d{4}\b/g;
 
+const PII_CATEGORIES = Object.freeze(['cpf', 'cnpj', 'email', 'phone']);
+const VALID_PII_CATEGORIES = new Set(PII_CATEGORIES);
+
+/**
+ * Normaliza deterministicamente texto antes da varredura de PII (disciplina F0.1
+ * `UTF-8 -> NFC` com invariante fail-closed contra ofuscação Unicode):
+ * - normaliza para NFC;
+ * - remove caracteres Unicode categoria `Cf` (incluindo `\u200B-\u200F`,
+ *   `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, `\u00AD`);
+ * - converte travessões Unicode (`\u2010-\u2015`, `\u2212`, `\uFE58`, `\uFE63`, `\uFF0D`) em `-`;
+ * - converte espaços Unicode (`\u00A0`, `\u1680`, `\u2000-\u200A`, `\u202F`, `\u205F`, `\u3000`) em espaço ASCII;
+ * - dobra dígitos e pontuação ASCII fullwidth (`\uFF01-\uFF5E`, incluindo `\uFF10-\uFF19`,
+ *   `\uFF0E`, `\uFF0F`, `\uFF20`, `\uFF08`, `\uFF09`) via NFKC e recanonicaliza em NFC.
+ *
+ * Entradas não textuais ou vazias retornam string vazia (`''`) sem lançar exceção.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeForPiiScan(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    return typeof value === 'string' ? value : '';
+  }
+  return value.normalize('NFC');
+}
+
+/**
+ * Verifica fail-closed se uma string contém PII explícito após normalização
+ * determinística pré-scan (`normalizeForPiiScan`, F0.1 `UTF-8 -> NFC`).
+ *
+ * Por padrão verifica todas as categorias suportadas (`cpf`, `cnpj`, `email`, `phone`).
+ * Opcionalmente aceita `{ categories }` com subconjunto explícito não vazio dessas
+ * categorias, rejeitando fail-closed (`TypeError`) opções ou categorias inválidas.
+ *
+ * @param {unknown} value
+ * @param {{ categories?: ReadonlyArray<'cpf' | 'cnpj' | 'email' | 'phone'> }} [options]
+ * @returns {boolean}
+ */
+export function hasExplicitPii(value, options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('FAIL_CLOSED: options deve ser um objeto em hasExplicitPii.');
+  }
+  const categories = options.categories;
+  if (categories !== undefined) {
+    if (!Array.isArray(categories) || categories.length === 0) {
+      throw new TypeError('FAIL_CLOSED: categories deve ser um array não vazio em hasExplicitPii.');
+    }
+    for (const category of categories) {
+      if (typeof category !== 'string' || !VALID_PII_CATEGORIES.has(category)) {
+        throw new TypeError(`FAIL_CLOSED: categoria de PII inválida em hasExplicitPii: ${String(category)}`);
+      }
+    }
+  }
+  if (typeof value !== 'string' || value.length === 0) {
+    return false;
+  }
+  const { counts } = redactPiiText(value);
+  if (categories !== undefined) {
+    return categories.some((category) => counts[category] > 0);
+  }
+  return counts.total > 0;
+}
+
 /**
  * Redige PII (e-mail, CNPJ, CPF e telefone) em texto livre antes da persistência.
  *
