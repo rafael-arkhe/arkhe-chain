@@ -20,7 +20,9 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
-use arkhe_safety_protocol::{SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
+use arkhe_safety_protocol::{
+    decode_json_line, SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX,
+};
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
@@ -2371,7 +2373,7 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
         return Ok(());
     }
 
-    let parsed = arkhe_safety_protocol::decode_json_line::<SafetyIpcCommand>(&line);
+    let parsed = decode_json_line::<SafetyIpcCommand>(&line);
     if matches!(parsed, Ok(SafetyIpcCommand::Health)) {
         let report = engine.health_report();
         let safety_resp = engine.handle_command(uid, pid, SafetyIpcCommand::Health);
@@ -2424,8 +2426,7 @@ pub async fn send_ipc_command(
         .read_line(&mut line)
         .await
         .map_err(|e| e.to_string())?;
-    arkhe_safety_protocol::decode_json_line(&line)
-        .map_err(|e| format!("invalid safety response: {e}"))
+    decode_json_line(&line).map_err(|e| format!("invalid safety response: {e}"))
 }
 
 /// Consulta estruturada de saúde (`{"command":"health"}`) sobre o socket Unix autenticado.
@@ -2448,8 +2449,7 @@ pub async fn send_health_probe(
         .read_line(&mut line)
         .await
         .map_err(|e| e.to_string())?;
-    arkhe_safety_protocol::decode_json_line(&line)
-        .map_err(|e| format!("invalid safety health response: {e}"))
+    decode_json_line(&line).map_err(|e| format!("invalid safety health response: {e}"))
 }
 
 #[cfg(test)]

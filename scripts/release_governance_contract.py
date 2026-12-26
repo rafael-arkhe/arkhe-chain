@@ -52,6 +52,8 @@ GATE_ID_M4 = "M4/Gate 1"
 GATE_ID_AACA = "aaca_algorithmic_competence"
 GATE_ID_POL_G1 = "POL-G1"
 POL_G1_GATE_CODE = "pol_g1_power_concentration"
+GATE_ID_POL_G2 = "POL-G2"
+GATE_POL_G2 = "political_economy_regime"
 GATE_ID_POL_G3 = "POL-G3"
 GATE_POL_G3 = "POL-G3"
 POL_G3_GATE_CODE = GATE_POL_G3
@@ -60,6 +62,7 @@ RELEASE_GATE_ID_BY_CODE: dict[str, str] = {
     "M4": GATE_ID_M4,
     "aaca_algorithmic_competence": GATE_ID_AACA,
     POL_G1_GATE_CODE: GATE_ID_POL_G1,
+    GATE_POL_G2: GATE_ID_POL_G2,
     GATE_POL_G3: GATE_ID_POL_G3,
 }
 ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (
@@ -67,6 +70,7 @@ ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (
     GATE_ID_M4,
     GATE_ID_AACA,
     GATE_ID_POL_G1,
+    GATE_ID_POL_G2,
     GATE_ID_POL_G3,
 )
 
@@ -300,73 +304,13 @@ EVIDENCE_AACA_CARD_INVALID = "EVIDENCE_AACA_CARD_INVALID"
 EVIDENCE_AACA_UNEXPECTED_PROPERTIES = "EVIDENCE_AACA_UNEXPECTED_PROPERTIES"
 EVIDENCE_CANONICAL_PAYLOAD_INVALID = "EVIDENCE_CANONICAL_PAYLOAD_INVALID"
 
-SCHEMA_POL_G2 = "arkhe-evidence-political-economy-regime/v1"
-GATE_POL_G2 = "political_economy_regime"
-POL_G2_POLICY_GATE = "POL-G2"
-POL_G2_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-regime.v1.schema.json"
-POL_G2_ALLOWED_TAU_CLASSIFICATIONS: frozenset[str] = frozenset({"DERIVADO", "CONFIRMADO"})
-POL_G2_ALLOWED_REGIMES: frozenset[str] = frozenset(
-    {
-        "COMPETITIVE_PLURAL",
-        "CONCENTRATED_OLIGOPOLY",
-        "EXTRACTIVE_MONOPOLY",
-        "TRANSITION_UNDER_REVIEW",
-    }
-)
-POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
-    "compute_concentration",
-    "capital_distribution",
-    "governance_capture_risk",
-    "labor_displacement_pressure",
-)
-POL_G2_ALLOWED_DIMENSION_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "FAIL"})
-POL_G2_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "schema",
-        "authority",
-        "gate",
-        "policy_gate",
-        "release_tag",
-        "commit_sha",
-        "ci_run_id",
-        "synthetic",
-        "tau_classification",
-        "regime_classification",
-        "measurement_instrument",
-        "economic_dimensions",
-        "report_sha256",
-        "executed_at_utc",
-        "signature",
-    }
-)
-POL_G2_INSTRUMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "instrument_id",
-        "methodology",
-        "data_source",
-        "calibration_period",
-        "instrument_spec_sha256",
-        "independent_evaluator",
-    }
-)
-POL_G2_DIMENSION_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "metric_name",
-        "value",
-        "unit",
-        "threshold",
-        "status",
-        "evidence_sha256",
-    }
+SCHEMA_POL_G2 = "arkhe-evidence-political-economy-regime-observation/v1"
+POL_G2_OBSERVATION_SCHEMA = SCHEMA_POL_G2
+POL_G2_EVIDENCE_SCHEMA_REL = (
+    "schemas/release-evidence/political-economy-regime-observation.v1.schema.json"
 )
 EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
-EVIDENCE_POL_G2_POLICY_GATE_MISMATCH = "EVIDENCE_POL_G2_POLICY_GATE_MISMATCH"
 EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
-EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID = "EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID"
-EVIDENCE_POL_G2_DIMENSION_MISSING = "EVIDENCE_POL_G2_DIMENSION_MISSING"
-EVIDENCE_POL_G2_DIMENSION_INVALID = "EVIDENCE_POL_G2_DIMENSION_INVALID"
-EVIDENCE_POL_G2_DIMENSION_FAILED = "EVIDENCE_POL_G2_DIMENSION_FAILED"
-EVIDENCE_POL_G2_TAU_INVALID = "EVIDENCE_POL_G2_TAU_INVALID"
 
 SCHEMA_POL_G3 = "arkhe-evidence-political-economy-pol-g3/v1"
 POL_G3_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-pol-g3.v1.schema.json"
@@ -688,6 +632,17 @@ def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     data = json.loads(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
+    return data
+
+
+def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    """Carrega `schemas/release-evidence/political-economy-regime-observation.v1.schema.json`."""
+    schema_path = root / POL_G2_EVIDENCE_SCHEMA_REL
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Schema POL-G2 não encontrado: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Schema POL-G2 deve ser objeto JSON: {schema_path}")
     return data
 
 

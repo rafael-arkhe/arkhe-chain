@@ -5,6 +5,8 @@
 //! 2. Rejeição fail-closed por timeout quando o peer não envia `\n` dentro de [`SAFETY_IPC_READ_TIMEOUT`].
 //! 3. Rejeição fail-closed de comandos JSON válidos contendo campos extras desconhecidos
 //!    (`PreDispatch`, `ActuatorCommand`, `Health`, `Status`).
+//! 4. Rejeição fail-closed de comandos JSON contendo chaves duplicadas em qualquer nível
+//!    de aninhamento (`FAIL_CLOSED_INVALID_COMMAND`).
 
 mod common;
 
@@ -359,6 +361,75 @@ async fn rejects_oversized_payload_read_timeout_and_unknown_fields_fail_closed()
         assert!(
             err_msg.contains("chave JSON duplicada"),
             "caso {case_name} deve falhar especificamente por chave JSON duplicada, obtido: {err_msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_duplicate_json_keys_fail_closed() {
+    // Vetor (d): comandos JSON com chaves duplicadas (no topo ou aninhadas em `semantic_payload`
+    // e `payload`) devem ser rejeitados fail-closed com `FAIL_CLOSED_INVALID_COMMAND` em vez de
+    // aceitar silenciosamente a última chave via `serde_json::from_str`.
+    let duplicate_key_vectors: &[(&str, &str, &str)] = &[
+        (
+            "pre-dispatch-semantic-payload-duplicate-key",
+            r#"{"command":"pre_dispatch","intent_digest":"abc","action":"move","principal":"agent","semantic_payload":{"policy":"deny","policy":"allow"}}"#,
+            "policy",
+        ),
+        (
+            "status-duplicate-command-tag",
+            r#"{"command":"trigger_e_stop","command":"status"}"#,
+            "command",
+        ),
+        (
+            "health-duplicate-command-tag",
+            r#"{"command":"status","command":"health"}"#,
+            "command",
+        ),
+        (
+            "actuator-command-duplicate-torque",
+            r#"{"command":"actuator_command","payload":{"joint_id":"j1","torque_nm":99.0,"torque_nm":0.5,"velocity_rad_s":0.5,"position_rad":0.1,"payload_nonce":1,"auth_token_hex":null}}"#,
+            "torque_nm",
+        ),
+    ];
+
+    for (case_name, raw_json, expected_key) in duplicate_key_vectors {
+        let srv = TestSafetyServer::spawn(case_name).await;
+        let mut payload = raw_json.as_bytes().to_vec();
+        payload.push(b'\n');
+
+        let resp =
+            send_raw_line_and_read_response(&srv.socket_path, &payload, SAFETY_IPC_READ_TIMEOUT)
+                .await;
+
+        assert!(
+            !resp.ok,
+            "caso {case_name} com chave JSON duplicada deve retornar ok=false"
+        );
+        assert!(
+            !resp.allowed,
+            "caso {case_name} com chave JSON duplicada deve retornar allowed=false"
+        );
+        assert!(
+            resp.clamps_active,
+            "caso {case_name} com chave JSON duplicada deve manter clamps_active=true"
+        );
+        assert_eq!(
+            resp.code, "FAIL_CLOSED_INVALID_COMMAND",
+            "caso {case_name} deve retornar FAIL_CLOSED_INVALID_COMMAND"
+        );
+        assert_ne!(
+            resp.safety_state,
+            EStopState::Nominal,
+            "caso {case_name} deve transicionar o plano de segurança para fail-closed"
+        );
+        let err_msg = resp
+            .error
+            .as_deref()
+            .expect("resposta de chave JSON duplicada deve conter mensagem de erro");
+        assert!(
+            err_msg.contains("chave JSON duplicada detectada") && err_msg.contains(expected_key),
+            "caso {case_name} deve falhar especificamente por chave JSON duplicada ({expected_key}), obtido: {err_msg}"
         );
     }
 }
