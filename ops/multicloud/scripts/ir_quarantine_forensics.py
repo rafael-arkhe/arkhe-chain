@@ -32,7 +32,7 @@ import tempfile
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -107,6 +107,7 @@ V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 class AlertTargetScope(str, Enum):
@@ -451,22 +452,128 @@ def _canonical_json_bytes(payload: Any) -> bytes:
     ).encode("utf-8")
 
 
+def _resolve_bundle_member_path(
+    bundle_dir: Path,
+    rel_path: str,
+    *,
+    findings: list[VerificationFinding] | None = None,
+) -> Path | None:
+    """Resolve um membro do bundle com confinamento estrito e bloqueio de symlinks (fail-closed)."""
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or rel_path != rel_path.strip()
+        or "\x00" in rel_path
+        or "\\" in rel_path
+        or _WINDOWS_DRIVE_RE.match(rel_path) is not None
+    ):
+        if findings is not None:
+            findings.append(
+                VerificationFinding(
+                    code=BUNDLE_PATH_TRAVERSAL_CODE,
+                    path=str(rel_path),
+                    message=(
+                        f"Caminho inválido ou fora do confinamento do bundle em SHA256SUMS.json: "
+                        f"{rel_path!r}."
+                    ),
+                )
+            )
+        return None
+
+    posix_path = PurePosixPath(rel_path)
+    raw_segments = rel_path.split("/")
+    if (
+        posix_path.is_absolute()
+        or not posix_path.parts
+        or any(seg in {"", ".", ".."} for seg in raw_segments)
+    ):
+        if findings is not None:
+            findings.append(
+                VerificationFinding(
+                    code=BUNDLE_PATH_TRAVERSAL_CODE,
+                    path=rel_path,
+                    message=(
+                        f"Path traversal ou segmento proibido detectado em SHA256SUMS.json: "
+                        f"{rel_path!r}."
+                    ),
+                )
+            )
+        return None
+
+    bundle_root = bundle_dir.resolve()
+    current = bundle_dir
+    for part in posix_path.parts:
+        current = current / part
+        if current.is_symlink():
+            if findings is not None:
+                findings.append(
+                    VerificationFinding(
+                        code=BUNDLE_SYMLINK_FORBIDDEN_CODE,
+                        path=rel_path,
+                        message=(
+                            f"Symlink proibido detectado no caminho do bundle forense: "
+                            f"{rel_path!r}."
+                        ),
+                    )
+                )
+            return None
+
+    try:
+        resolved = current.resolve()
+    except OSError:
+        if findings is not None:
+            findings.append(
+                VerificationFinding(
+                    code=BUNDLE_PATH_TRAVERSAL_CODE,
+                    path=rel_path,
+                    message=f"Falha ao resolver caminho confinado no bundle: {rel_path!r}.",
+                )
+            )
+        return None
+
+    if not resolved.is_relative_to(bundle_root):
+        if findings is not None:
+            findings.append(
+                VerificationFinding(
+                    code=BUNDLE_PATH_TRAVERSAL_CODE,
+                    path=rel_path,
+                    message=(f"Caminho '{rel_path}' escapa do diretório raiz do bundle forense."),
+                )
+            )
+        return None
+
+    return current
+
+
 def build_sha256sums_manifest(
     bundle_dir: Path,
     *,
     generated_at: str | None = None,
 ) -> dict[str, Any]:
     """Gera o manifesto ``SHA256SUMS.json`` cobrindo todos os arquivos do bundle."""
+    if bundle_dir.is_symlink():
+        raise ValueError(
+            f"{BUNDLE_SYMLINK_FORBIDDEN_CODE}: Diretório do bundle não pode ser symlink: {bundle_dir}."
+        )
     entries: dict[str, dict[str, Any]] = {}
     for file_path in sorted(bundle_dir.rglob("*")):
+        rel = file_path.relative_to(bundle_dir).as_posix()
+        if file_path.is_symlink():
+            raise ValueError(
+                f"{BUNDLE_SYMLINK_FORBIDDEN_CODE}: Symlink proibido no bundle forense: '{rel}'."
+            )
         if not file_path.is_file():
             continue
-        rel = file_path.relative_to(bundle_dir).as_posix()
         if rel == SHA256SUMS_FILENAME:
             continue
+        resolved = _resolve_bundle_member_path(bundle_dir, rel)
+        if resolved is None:
+            raise ValueError(
+                f"{BUNDLE_PATH_TRAVERSAL_CODE}: Caminho inválido ou fora do bundle forense: '{rel}'."
+            )
         entries[rel] = {
-            "sha256": compute_file_sha256(file_path),
-            "size_bytes": file_path.stat().st_size,
+            "sha256": compute_file_sha256(resolved),
+            "size_bytes": resolved.stat().st_size,
         }
 
     manifest_digest = hashlib.sha256(_canonical_json_bytes(entries)).hexdigest()
@@ -691,6 +798,30 @@ def _verify_target_containment_entry(
         )
 
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
+
+    if alert_meta is not None:
+        plan_key = _plan_entry_target_key(entry)
+        meta_key = _alert_meta_target_key(alert_meta)
+        target_obj = entry.get("target") if isinstance(entry.get("target"), dict) else {}
+        plan_node = str(target_obj.get("node") or "")
+        meta_node = str(alert_meta.get("node") or "")
+        target_scope_field = target_obj.get("scope")
+        scope_field_mismatch = (
+            isinstance(target_scope_field, str)
+            and bool(target_scope_field)
+            and target_scope_field != target_scope
+        )
+        if plan_key != meta_key or plan_node != meta_node or scope_field_mismatch:
+            findings.append(
+                VerificationFinding(
+                    code=QUARANTINE_TARGET_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Alvo de quarentena ({plan_key!r}) diverge do alvo "
+                        f"declarado em incident-metadata.json ({meta_key!r})."
+                    ),
+                )
+            )
 
     if target_scope == AlertTargetScope.TENANT.value:
         if mode == "kubernetes":
@@ -1012,6 +1143,8 @@ def _verify_quarantine_plan(
     *,
     alert_meta: dict[str, Any] | None = None,
     additional_alerts_meta: list[dict[str, Any]] | None = None,
+    firing_alerts_count: int | None = None,
+    secondary_alertnames: list[str] | None = None,
 ) -> None:
     rel = "quarantine-plan.json"
     schema_version = plan.get("schema_version")
@@ -1105,6 +1238,264 @@ def _verify_quarantine_plan(
                 )
             )
 
+    expected_secondary_names = (
+        len(secondary_alertnames) if isinstance(secondary_alertnames, list) else 0
+    )
+    has_multi_firing_signal = (
+        isinstance(firing_alerts_count, int)
+        and not isinstance(firing_alerts_count, bool)
+        and firing_alerts_count > 1
+    ) or expected_secondary_names > 0
+    if has_multi_firing_signal and (
+        not covered_additional_keys
+        or (
+            expected_secondary_names > 0 and len(covered_additional_keys) < expected_secondary_names
+        )
+    ):
+        findings.append(
+            VerificationFinding(
+                code=MULTI_TARGET_COUNT_MISMATCH_CODE,
+                path=rel,
+                message=(
+                    "quarantine-plan.json não cobre os alvos secundários esperados em "
+                    f"'additional_targets' (firing_alerts_count={firing_alerts_count!r}, "
+                    f"secondary_alertnames={secondary_alertnames!r}, "
+                    f"cobertos={len(covered_additional_keys)})."
+                ),
+            )
+        )
+
+
+def _validate_alert_meta_dict(
+    alert_obj: Any,
+    *,
+    field_label: str,
+    findings: list[VerificationFinding],
+) -> dict[str, Any] | None:
+    """Valida fail-closed o objeto de alerta em ``incident-metadata.json``."""
+    rel = "incident-metadata.json"
+    if not isinstance(alert_obj, dict) or not alert_obj:
+        findings.append(
+            VerificationFinding(
+                code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                path=rel,
+                message=(
+                    f"Campo obrigatório '{field_label}' ausente, nulo ou vazio em "
+                    "incident-metadata.json."
+                ),
+            )
+        )
+        return None
+
+    alertname = alert_obj.get("alertname")
+    severity = alert_obj.get("severity")
+    severity_level = alert_obj.get("severity_level")
+    if (
+        not isinstance(alertname, str)
+        or not alertname.strip()
+        or not isinstance(severity, str)
+        or not severity.strip()
+        or not isinstance(severity_level, str)
+        or severity_level.strip().upper() not in PLAYBOOK_CONTAINMENT_CEILING_SECONDS
+    ):
+        findings.append(
+            VerificationFinding(
+                code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                path=rel,
+                message=(
+                    f"Campo '{field_label}' em incident-metadata.json deve declarar "
+                    "'alertname', 'severity' e 'severity_level' válidos."
+                ),
+            )
+        )
+        return None
+
+    target_scope = alert_obj.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
+    valid_scopes = {
+        AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.RUNTIME_INSTANCE.value,
+        AlertTargetScope.TENANT.value,
+    }
+    if not isinstance(target_scope, str) or target_scope not in valid_scopes:
+        findings.append(
+            VerificationFinding(
+                code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                path=rel,
+                message=(
+                    f"Campo '{field_label}.target_scope' inválido em incident-metadata.json: "
+                    f"{target_scope!r}."
+                ),
+            )
+        )
+        return None
+
+    if target_scope == AlertTargetScope.KUBERNETES_POD.value:
+        ns_val = alert_obj.get("k8s_ns_name")
+        pod_val = alert_obj.get("k8s_pod_name")
+        if (
+            not isinstance(ns_val, str)
+            or not ns_val.strip()
+            or not isinstance(pod_val, str)
+            or not pod_val.strip()
+        ):
+            findings.append(
+                VerificationFinding(
+                    code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}' em escopo 'kubernetes_pod' deve declarar "
+                        "'k8s_ns_name' e 'k8s_pod_name' não vazios."
+                    ),
+                )
+            )
+            return None
+    elif target_scope == AlertTargetScope.TENANT.value:
+        tenant_val = alert_obj.get("tenant_id")
+        if not isinstance(tenant_val, str) or not tenant_val.strip():
+            findings.append(
+                VerificationFinding(
+                    code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}' em escopo 'tenant' deve declarar "
+                        "'tenant_id' não vazio."
+                    ),
+                )
+            )
+            return None
+    elif target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+        inst_val = alert_obj.get("instance")
+        ns_val = alert_obj.get("k8s_ns_name")
+        pod_val = alert_obj.get("k8s_pod_name")
+        has_instance = isinstance(inst_val, str) and bool(inst_val.strip())
+        has_runtime_fallback = (
+            isinstance(ns_val, str)
+            and bool(ns_val.strip())
+            and isinstance(pod_val, str)
+            and bool(pod_val.strip())
+        )
+        if not has_instance and not has_runtime_fallback:
+            findings.append(
+                VerificationFinding(
+                    code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}' em escopo 'runtime_instance' deve declarar "
+                        "'instance' ou alvo runtime válido."
+                    ),
+                )
+            )
+            return None
+
+    return alert_obj
+
+
+def _reconcile_multi_target_metadata(
+    metadata_doc: dict[str, Any],
+    findings: list[VerificationFinding],
+) -> tuple[list[dict[str, Any]], int | None, list[str] | None]:
+    """Reconcilia firing_alerts_count, secondary_alertnames e additional_alerts (fail-closed)."""
+    rel = "incident-metadata.json"
+    firing_count: int | None = None
+    if "firing_alerts_count" in metadata_doc:
+        raw_count = metadata_doc.get("firing_alerts_count")
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 1:
+            findings.append(
+                VerificationFinding(
+                    code=MULTI_TARGET_COUNT_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        "Campo 'firing_alerts_count' em incident-metadata.json deve ser inteiro >= 1 "
+                        f"(obtido: {raw_count!r})."
+                    ),
+                )
+            )
+        else:
+            firing_count = raw_count
+
+    secondary_names: list[str] | None = None
+    if "secondary_alertnames" in metadata_doc:
+        raw_names = metadata_doc.get("secondary_alertnames")
+        if not isinstance(raw_names, list) or any(
+            not isinstance(name, str) or not name.strip() for name in raw_names
+        ):
+            findings.append(
+                VerificationFinding(
+                    code=MULTI_TARGET_COUNT_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        "Campo 'secondary_alertnames' em incident-metadata.json deve ser lista de "
+                        f"nomes de alerta não vazios (obtido: {raw_names!r})."
+                    ),
+                )
+            )
+        else:
+            secondary_names = [name.strip() for name in raw_names]
+
+    additional_alerts: list[dict[str, Any]] = []
+    if "additional_alerts" in metadata_doc:
+        raw_additional = metadata_doc.get("additional_alerts")
+        if not isinstance(raw_additional, list):
+            findings.append(
+                VerificationFinding(
+                    code=MULTI_TARGET_COUNT_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        "Campo 'additional_alerts' em incident-metadata.json deve ser uma lista "
+                        f"(obtido: {type(raw_additional).__name__})."
+                    ),
+                )
+            )
+        else:
+            for idx, item in enumerate(raw_additional):
+                validated_item = _validate_alert_meta_dict(
+                    item,
+                    field_label=f"additional_alerts[{idx}]",
+                    findings=findings,
+                )
+                if validated_item is not None:
+                    additional_alerts.append(validated_item)
+
+    actual_secondary_names = [str(item.get("alertname", "")).strip() for item in additional_alerts]
+    if secondary_names is not None and secondary_names != actual_secondary_names:
+        findings.append(
+            VerificationFinding(
+                code=MULTI_TARGET_COUNT_MISMATCH_CODE,
+                path=rel,
+                message=(
+                    "Divergência entre 'secondary_alertnames' e 'additional_alerts' em "
+                    f"incident-metadata.json (secondary_alertnames={secondary_names!r}, "
+                    f"additional_alerts={actual_secondary_names!r})."
+                ),
+            )
+        )
+
+    if firing_count is not None:
+        if firing_count < 1 + len(additional_alerts):
+            findings.append(
+                VerificationFinding(
+                    code=MULTI_TARGET_COUNT_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"firing_alerts_count ({firing_count}) é menor que 1 + len(additional_alerts) "
+                        f"({1 + len(additional_alerts)}) em incident-metadata.json."
+                    ),
+                )
+            )
+        elif firing_count > 1 and not additional_alerts:
+            findings.append(
+                VerificationFinding(
+                    code=MULTI_TARGET_COUNT_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"firing_alerts_count={firing_count} declarado em incident-metadata.json "
+                        "sem alvos secundários em 'additional_alerts' (possível supressão multi-alvo)."
+                    ),
+                )
+            )
+
+    return additional_alerts, firing_count, secondary_names
+
 
 def _expected_playbook_ceiling_for_alerts(
     alert_meta: dict[str, Any] | None,
@@ -1118,7 +1509,18 @@ def _expected_playbook_ceiling_for_alerts(
     if isinstance(additional_alerts_meta, list):
         alerts.extend(item for item in additional_alerts_meta if isinstance(item, dict))
     if not alerts:
-        return None
+        if not any(f.code == INCIDENT_METADATA_ALERT_MISSING_CODE for f in findings):
+            findings.append(
+                VerificationFinding(
+                    code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                    path="incident-metadata.json",
+                    message=(
+                        "Metadados de alerta ausentes para cálculo do teto MTTR; aplicando piso "
+                        "fail-closed SEV-1 (300.0s)."
+                    ),
+                )
+            )
+        return PLAYBOOK_CONTAINMENT_CEILING_SECONDS["SEV-1"]
 
     strictest_ceiling: float | None = None
     for item in alerts:
@@ -1364,7 +1766,26 @@ def verify_forensic_bundle(
         )
         return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
 
+    if bundle_dir.is_symlink():
+        findings.append(
+            VerificationFinding(
+                code=BUNDLE_SYMLINK_FORBIDDEN_CODE,
+                path=str(bundle_dir),
+                message="Diretório do bundle forense não pode ser um symlink.",
+            )
+        )
+        return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
+
     sums_path = bundle_dir / SHA256SUMS_FILENAME
+    if sums_path.is_symlink():
+        findings.append(
+            VerificationFinding(
+                code=BUNDLE_SYMLINK_FORBIDDEN_CODE,
+                path=SHA256SUMS_FILENAME,
+                message="Manifesto obrigatório SHA256SUMS.json não pode ser um symlink.",
+            )
+        )
+        return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
     if not sums_path.is_file():
         findings.append(
             VerificationFinding(
@@ -1420,12 +1841,25 @@ def verify_forensic_bundle(
                 )
             )
 
-    actual_files = {
-        path.relative_to(bundle_dir).as_posix()
-        for path in bundle_dir.rglob("*")
-        if path.is_file() and path.relative_to(bundle_dir).as_posix() != SHA256SUMS_FILENAME
-    }
+    actual_files: set[str] = set()
+    disk_symlinks: set[str] = set()
+    for path in sorted(bundle_dir.rglob("*")):
+        rel = path.relative_to(bundle_dir).as_posix()
+        if path.is_symlink():
+            disk_symlinks.add(rel)
+            continue
+        if path.is_file() and rel != SHA256SUMS_FILENAME:
+            actual_files.add(rel)
     manifest_files = set(bundle_files.keys())
+
+    for unexpected_symlink in sorted(disk_symlinks - manifest_files):
+        findings.append(
+            VerificationFinding(
+                code=BUNDLE_SYMLINK_FORBIDDEN_CODE,
+                path=unexpected_symlink,
+                message=f"Symlink proibido encontrado no diretório do bundle: '{unexpected_symlink}'.",
+            )
+        )
 
     for unexpected in sorted(actual_files - manifest_files):
         findings.append(
@@ -1438,7 +1872,9 @@ def verify_forensic_bundle(
 
     verified_count = 0
     for rel_path, entry in sorted(bundle_files.items()):
-        target = bundle_dir / rel_path
+        target = _resolve_bundle_member_path(bundle_dir, rel_path, findings=findings)
+        if target is None:
+            continue
         if not target.is_file():
             findings.append(
                 VerificationFinding(
@@ -1505,8 +1941,8 @@ def verify_forensic_bundle(
         verified_count += 1
 
     metadata_doc: dict[str, Any] | None = None
-    metadata_path = bundle_dir / "incident-metadata.json"
-    if metadata_path.is_file():
+    metadata_path = _resolve_bundle_member_path(bundle_dir, "incident-metadata.json")
+    if metadata_path is not None and metadata_path.is_file():
         metadata_doc = _read_forensic_json_object(metadata_path, "incident-metadata.json", findings)
         if (
             metadata_doc is not None
@@ -1520,20 +1956,22 @@ def verify_forensic_bundle(
                 )
             )
 
-    alert_meta = (
-        metadata_doc.get("alert")
-        if isinstance(metadata_doc, dict) and isinstance(metadata_doc.get("alert"), dict)
-        else None
-    )
-    additional_alerts_meta = (
-        [item for item in metadata_doc.get("additional_alerts", []) if isinstance(item, dict)]
-        if isinstance(metadata_doc, dict)
-        and isinstance(metadata_doc.get("additional_alerts"), list)
-        else None
-    )
+    alert_meta: dict[str, Any] | None = None
+    additional_alerts_meta: list[dict[str, Any]] | None = None
+    firing_alerts_count: int | None = None
+    secondary_alertnames: list[str] | None = None
+    if metadata_doc is not None:
+        alert_meta = _validate_alert_meta_dict(
+            metadata_doc.get("alert"),
+            field_label="alert",
+            findings=findings,
+        )
+        additional_alerts_meta, firing_alerts_count, secondary_alertnames = (
+            _reconcile_multi_target_metadata(metadata_doc, findings)
+        )
 
-    plan_path = bundle_dir / "quarantine-plan.json"
-    if plan_path.is_file():
+    plan_path = _resolve_bundle_member_path(bundle_dir, "quarantine-plan.json")
+    if plan_path is not None and plan_path.is_file():
         plan_doc = _read_forensic_json_object(plan_path, "quarantine-plan.json", findings)
         if plan_doc is not None:
             _verify_quarantine_plan(
@@ -1541,10 +1979,12 @@ def verify_forensic_bundle(
                 findings,
                 alert_meta=alert_meta,
                 additional_alerts_meta=additional_alerts_meta,
+                firing_alerts_count=firing_alerts_count,
+                secondary_alertnames=secondary_alertnames,
             )
 
-    timeline_path = bundle_dir / "timeline.json"
-    if timeline_path.is_file():
+    timeline_path = _resolve_bundle_member_path(bundle_dir, "timeline.json")
+    if timeline_path is not None and timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
             _verify_timeline(
