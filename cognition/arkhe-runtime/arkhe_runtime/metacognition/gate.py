@@ -38,13 +38,15 @@ class SelfReferenceEnvelope:
     """Contrato tipado de auto-referência entre instâncias para o `MetacognitiveGate`.
 
     Carrega a profundidade de recursão (`recursion_depth`), a trilha de hashes de
-    linhagem (`lineage_hashes`) e o veredicto discreto não-predatório
-    (`non_predatory_verdict`).
+    linhagem (`lineage_hashes`), o veredicto discreto não-predatório
+    (`non_predatory_verdict`) e o digest do recibo constitucional
+    (`constitutional_receipt_digest`) emitido pela avaliação de `Φ_C` e Camada 0.
     """
 
     recursion_depth: int
     lineage_hashes: tuple[str, ...]
     non_predatory_verdict: VerificationOutcome
+    constitutional_receipt_digest: str
 
     def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> None:
         """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`."""

@@ -252,6 +252,16 @@ def _loads_json_bounded(
     return parsed
 
 
+ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "recursion_depth",
+        "lineage_hashes",
+        "non_predatory_verdict",
+        "constitutional_receipt_digest",
+    }
+)
+
+
 def serialize_self_reference_envelope(
     envelope: SelfReferenceEnvelope,
     *,
