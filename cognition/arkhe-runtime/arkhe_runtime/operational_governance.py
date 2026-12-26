@@ -5220,6 +5220,8 @@ class ContainmentEvent:
     reason: str
     revoked_token_ids: tuple[str, ...] = ()
     affected_operation_ids: tuple[str, ...] = ()
+    previous_autonomy_stage: AutonomyStage | None = None
+    new_autonomy_stage: AutonomyStage | None = None
 
 
 @dataclass(frozen=True)
