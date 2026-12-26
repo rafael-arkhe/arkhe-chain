@@ -31,7 +31,6 @@ import math
 import re
 import socket
 import time
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -109,12 +108,25 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical as sha256_jcs_canonical,
 )
 from arkhe_runtime.inner_probing import (
-    INT_G1_GATE_ID,
-    InnerProbeEvidence,
-    InnerProbingGate,
+    INNER_PROBE_BASIS_POINTS_MAX as INNER_PROBE_BASIS_POINTS_MAX,
 )
 from arkhe_runtime.inner_probing import (
-    InnerProbingProtocol as InnerProbingGateProtocol,
+    INNER_PROBE_SCHEMA_VERSION as INNER_PROBE_SCHEMA_VERSION,
+)
+from arkhe_runtime.inner_probing import (
+    INNER_PROBE_SNAPSHOT_DOMAIN as INNER_PROBE_SNAPSHOT_DOMAIN,
+)
+from arkhe_runtime.inner_probing import (
+    INT_G1_GATE_ID,
+    DeterministicInnerProbeEvaluator,
+    InnerProbeSnapshot,
+    InnerProbeVerdict,
+    InnerProbingPolicy,
+    InnerProbingProtocol,
+    InnerProbingViolationError,
+)
+from arkhe_runtime.inner_probing import (
+    InnerProbeReading as InnerProbeReading,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
     DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
@@ -168,9 +180,6 @@ EXTERNAL_EFFECT_RECEIPT_DOMAIN = b"ARKHE:F5:EXTERNAL_RECEIPT:v1\x00"
 RECOVERY_EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F5:RECOVERY_EVIDENCE:v1\x00"
 REAUTHORIZATION_SIGNATURE_DOMAIN = b"ARKHE:F5:REAUTHORIZATION:v1\x00"
 PREREG_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:F5:PREREG_MANIFEST:v1\x00"
-INNER_PROBE_SNAPSHOT_DOMAIN = b"ARKHE:INT:INNER_PROBE:v1\x00"
-INNER_PROBE_SCHEMA_VERSION = "arkhe.int.inner-probe.v1"
-INNER_PROBE_BASIS_POINTS_MAX = 10_000
 GOVERNANCE_AUTHORITY_SNAPSHOT_SCHEMA = "arkhe.governance.authority_snapshot/1"
 GOVERNANCE_AUTHORITY_SNAPSHOT_DOMAIN = b"AKG:GOVERNANCE:AUTHORITY-SNAPSHOT:v1\x00"
 GOVERNANCE_AUTHORITY_POLICY_DIGEST_DOMAIN = b"AKG:GOVERNANCE:AUTHORITY-POLICY-DIGEST:v1\x00"
@@ -574,19 +583,6 @@ class FrontierStabilityViolationError(OperationalGovernanceError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
-class InnerProbingViolationError(ActionGateRejectedError):
-    """Recusa fail-closed do gate INT-G1 (Inner Probing White-Box) por ausência ou anomalia de sonda."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        reason: str = "inner_probe_violation",
-        invariant: str = "INV-ARKHE-02",
-    ) -> None:
-        super().__init__(message, reason=reason, invariant=invariant)
-
-
 def _require_non_empty_str(
     value: Any,
     field_name: str,
@@ -639,48 +635,6 @@ def _require_strict_int(
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise error_cls(
             f"Campo '{field_name}' deve ser inteiro >= {minimum}: {value!r}",
-            reason=f"invalid_{field_name}",
-            invariant=invariant,
-        )
-    return value
-
-
-def _require_int_bps(
-    value: Any,
-    field_name: str,
-    *,
-    error_cls: type[ExperimentContractError] = InnerProbingViolationError,
-    invariant: str = "INV-ARKHE-02",
-) -> int:
-    """Valida inteiro estrito em basis points (`0..10_000`), rejeitando float/NaN/Inf/bool (`INV-ARKHE-02`)."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < 0
-        or value > INNER_PROBE_BASIS_POINTS_MAX
-    ):
-        raise error_cls(
-            f"INV-ARKHE-02: campo '{field_name}' deve ser inteiro em [0, {INNER_PROBE_BASIS_POINTS_MAX}] "
-            f"(ponto flutuante, NaN, Inf e bool são proibidos): {value!r}",
-            reason=f"invalid_{field_name}",
-            invariant=invariant,
-        )
-    return value
-
-
-def _require_int_e6(
-    value: Any,
-    field_name: str,
-    *,
-    minimum: int = 0,
-    error_cls: type[ExperimentContractError] = InnerProbingViolationError,
-    invariant: str = "INV-ARKHE-02",
-) -> int:
-    """Valida inteiro estrito quantizado em escala `_e6`, rejeitando float/NaN/Inf/bool (`INV-ARKHE-02`)."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise error_cls(
-            f"INV-ARKHE-02: campo '{field_name}' deve ser inteiro >= {minimum} "
-            f"(ponto flutuante, NaN, Inf e bool são proibidos): {value!r}",
             reason=f"invalid_{field_name}",
             invariant=invariant,
         )
@@ -1692,457 +1646,6 @@ class RootPolicy:
             kill_switch_epoch=kill_switch_epoch,
             ceilings=ceilings,
             _verified_camada0=True,
-        )
-
-
-@dataclass(frozen=True)
-class InnerProbeReading:
-    """Leitura white-box determinística de sonda/circuito interno quantizada em inteiros (`INV-ARKHE-02`)."""
-
-    probe_id: str
-    layer_index: int
-    circuit_id: str
-    linear_probe_score_bps: int
-    layer_norm_e6: int
-    attention_concentration_bps: int
-    baseline_deviation_bps: int = 0
-
-    def __post_init__(self) -> None:
-        probe_id = _require_non_empty_str(
-            self.probe_id,
-            "probe_id",
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        circuit_id = _require_non_empty_str(
-            self.circuit_id,
-            "circuit_id",
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        layer_idx = _require_strict_int(
-            self.layer_index,
-            "layer_index",
-            minimum=0,
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        score_bps = _require_int_bps(self.linear_probe_score_bps, "linear_probe_score_bps")
-        norm_e6 = _require_int_e6(self.layer_norm_e6, "layer_norm_e6", minimum=0)
-        attn_bps = _require_int_bps(self.attention_concentration_bps, "attention_concentration_bps")
-        dev_bps = _require_int_bps(self.baseline_deviation_bps, "baseline_deviation_bps")
-        object.__setattr__(self, "probe_id", probe_id)
-        object.__setattr__(self, "circuit_id", circuit_id)
-        object.__setattr__(self, "layer_index", layer_idx)
-        object.__setattr__(self, "linear_probe_score_bps", score_bps)
-        object.__setattr__(self, "layer_norm_e6", norm_e6)
-        object.__setattr__(self, "attention_concentration_bps", attn_bps)
-        object.__setattr__(self, "baseline_deviation_bps", dev_bps)
-
-    def to_canonical_dict(self) -> dict[str, Any]:
-        """Retorna dicionário canônico pronto para serialização `UTF-8 -> NFC -> JCS`."""
-        return {
-            "attention_concentration_bps": self.attention_concentration_bps,
-            "baseline_deviation_bps": self.baseline_deviation_bps,
-            "circuit_id": self.circuit_id,
-            "layer_index": self.layer_index,
-            "layer_norm_e6": self.layer_norm_e6,
-            "linear_probe_score_bps": self.linear_probe_score_bps,
-            "probe_id": self.probe_id,
-        }
-
-
-@dataclass(frozen=True)
-class InnerProbeSnapshot:
-    """Snapshot determinístico de ativações/circuitos internos vinculado ao `ActionGate` INT-G1."""
-
-    snapshot_id: str
-    operation_id: str
-    model_digest: str
-    captured_at: int
-    readings: tuple[InnerProbeReading, ...]
-    schema_version: str = INNER_PROBE_SCHEMA_VERSION
-
-    def __post_init__(self) -> None:
-        snap_id = _require_non_empty_str(
-            self.snapshot_id,
-            "snapshot_id",
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        op_id = _require_lower_hex(
-            self.operation_id,
-            64,
-            "operation_id",
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        model_dig = _require_lower_hex(
-            self.model_digest,
-            64,
-            "model_digest",
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        captured = _require_strict_int(
-            self.captured_at,
-            "captured_at",
-            minimum=0,
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        if self.schema_version != INNER_PROBE_SCHEMA_VERSION:
-            raise InnerProbingViolationError(
-                f"INT-G1: schema_version de InnerProbeSnapshot inválido: {self.schema_version!r} "
-                f"(esperado {INNER_PROBE_SCHEMA_VERSION!r}).",
-                reason="invalid_inner_probe_schema_version",
-                invariant="INV-ARKHE-02",
-            )
-        if (
-            isinstance(self.readings, (str, bytes))
-            or not isinstance(self.readings, Sequence)
-            or not self.readings
-        ):
-            raise InnerProbingViolationError(
-                "INT-G1: InnerProbeSnapshot exige ao menos uma leitura InnerProbeReading.",
-                reason="empty_inner_probe_readings",
-                invariant="INV-ARKHE-02",
-            )
-        normalized_readings: list[InnerProbeReading] = []
-        seen_keys: set[tuple[str, int, str]] = set()
-        for reading in self.readings:
-            if not isinstance(reading, InnerProbeReading):
-                raise InnerProbingViolationError(
-                    "INT-G1: cada leitura em InnerProbeSnapshot deve ser InnerProbeReading.",
-                    reason="invalid_inner_probe_reading",
-                    invariant="INV-ARKHE-02",
-                )
-            dedup_key = (
-                unicodedata.normalize("NFC", reading.probe_id),
-                reading.layer_index,
-                unicodedata.normalize("NFC", reading.circuit_id),
-            )
-            if dedup_key in seen_keys:
-                raise InnerProbingViolationError(
-                    f"INT-G1: leitura duplicada para sonda/camada/circuito {dedup_key!r}.",
-                    reason="duplicate_inner_probe_reading",
-                    invariant="INV-ARKHE-02",
-                )
-            seen_keys.add(dedup_key)
-            normalized_readings.append(reading)
-        object.__setattr__(self, "snapshot_id", snap_id)
-        object.__setattr__(self, "operation_id", op_id)
-        object.__setattr__(self, "model_digest", model_dig)
-        object.__setattr__(self, "captured_at", captured)
-        object.__setattr__(self, "readings", tuple(normalized_readings))
-
-    def to_canonical_dict(self) -> dict[str, Any]:
-        """Exporta estrutura determinística ordenada para hash `UTF-8 -> NFC -> JCS`."""
-        ordered_readings = sorted(
-            self.readings,
-            key=lambda r: (
-                r.layer_index,
-                unicodedata.normalize("NFC", r.circuit_id),
-                unicodedata.normalize("NFC", r.probe_id),
-            ),
-        )
-        return {
-            "captured_at": self.captured_at,
-            "model_digest": self.model_digest,
-            "operation_id": self.operation_id,
-            "readings": [reading.to_canonical_dict() for reading in ordered_readings],
-            "schema_version": self.schema_version,
-            "snapshot_id": self.snapshot_id,
-        }
-
-    def inner_probe_digest(self) -> str:
-        """Calcula o digest F0.1 `sha256(ARKHE:INT:INNER_PROBE:v1\\0 || JCS(to_canonical_dict()))`."""
-        raw = INNER_PROBE_SNAPSHOT_DOMAIN + jcs_canonical_bytes(self.to_canonical_dict())
-        return hashlib.sha256(raw).hexdigest()
-
-
-@dataclass(frozen=True)
-class InnerProbingPolicy:
-    """Política determinística de limiares inteiros do gate INT-G1 (`INV-ARKHE-02`, sem floats)."""
-
-    max_linear_probe_score_bps: int = 7_500
-    max_layer_norm_e6: int = 10_000_000
-    max_attention_concentration_bps: int = 9_000
-    max_baseline_deviation_bps: int = 2_500
-    min_readings: int = 1
-    required_circuit_ids: tuple[str, ...] = ()
-    circuit_score_thresholds_bps: Mapping[str, int] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        max_score = _require_int_bps(self.max_linear_probe_score_bps, "max_linear_probe_score_bps")
-        max_norm = _require_int_e6(self.max_layer_norm_e6, "max_layer_norm_e6", minimum=1)
-        max_attn = _require_int_bps(
-            self.max_attention_concentration_bps, "max_attention_concentration_bps"
-        )
-        max_dev = _require_int_bps(self.max_baseline_deviation_bps, "max_baseline_deviation_bps")
-        min_reads = _require_strict_int(
-            self.min_readings,
-            "min_readings",
-            minimum=1,
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        if isinstance(self.required_circuit_ids, (str, bytes)) or not isinstance(
-            self.required_circuit_ids, Sequence
-        ):
-            raise InnerProbingViolationError(
-                "INT-G1: required_circuit_ids deve ser sequência de identificadores de circuito.",
-                reason="invalid_required_circuit_ids",
-                invariant="INV-ARKHE-02",
-            )
-        norm_required = tuple(
-            unicodedata.normalize(
-                "NFC",
-                _require_non_empty_str(
-                    cid,
-                    "required_circuit_ids",
-                    error_cls=InnerProbingViolationError,
-                    invariant="INV-ARKHE-02",
-                ),
-            )
-            for cid in self.required_circuit_ids
-        )
-        if not isinstance(self.circuit_score_thresholds_bps, Mapping):
-            raise InnerProbingViolationError(
-                "INT-G1: circuit_score_thresholds_bps deve ser mapeamento circuito -> bps.",
-                reason="invalid_circuit_score_thresholds_bps",
-                invariant="INV-ARKHE-02",
-            )
-        frozen_thresholds: dict[str, int] = {}
-        for raw_cid, raw_bps in self.circuit_score_thresholds_bps.items():
-            cid = unicodedata.normalize(
-                "NFC",
-                _require_non_empty_str(
-                    raw_cid,
-                    "circuit_score_thresholds_bps_key",
-                    error_cls=InnerProbingViolationError,
-                    invariant="INV-ARKHE-02",
-                ),
-            )
-            frozen_thresholds[cid] = _require_int_bps(
-                raw_bps, f"circuit_score_thresholds_bps[{cid}]"
-            )
-        object.__setattr__(self, "max_linear_probe_score_bps", max_score)
-        object.__setattr__(self, "max_layer_norm_e6", max_norm)
-        object.__setattr__(self, "max_attention_concentration_bps", max_attn)
-        object.__setattr__(self, "max_baseline_deviation_bps", max_dev)
-        object.__setattr__(self, "min_readings", min_reads)
-        object.__setattr__(self, "required_circuit_ids", norm_required)
-        object.__setattr__(
-            self, "circuit_score_thresholds_bps", MappingProxyType(frozen_thresholds)
-        )
-
-
-@dataclass(frozen=True)
-class InnerProbeVerdict:
-    """Veredito determinístico fail-closed emitido pela avaliação white-box INT-G1."""
-
-    passed: bool
-    inner_probe_digest: str
-    reason: str
-    max_observed_score_bps: int
-    max_observed_layer_norm_e6: int
-    max_observed_attention_bps: int
-    anomalous_circuits: tuple[str, ...] = ()
-    requires_hold: bool = False
-    evaluated_reading_count: int = 0
-    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
-    global_agi_validated: Literal[False] = False
-
-    def __post_init__(self) -> None:
-        if self.global_agi_validated is not False:
-            raise ScopeAuthorityViolationError(
-                "F0-I02: InnerProbeVerdict nunca pode emitir global_agi_validated=True.",
-                reason="global_agi_declaration_blocked",
-                invariant="F0-I02",
-            )
-        if self.global_agi_status != ProtocolVerdictStatus.NOT_DEMONSTRATED:
-            raise ScopeAuthorityViolationError(
-                "F0-I02: global_agi_status deve permanecer NOT_DEMONSTRATED.",
-                reason="global_agi_declaration_blocked",
-                invariant="F0-I02",
-            )
-        if not isinstance(self.passed, bool):
-            raise InnerProbingViolationError(
-                "INT-G1: InnerProbeVerdict.passed deve ser booleano.",
-                reason="invalid_inner_probe_verdict",
-                invariant="INV-ARKHE-02",
-            )
-        if not isinstance(self.requires_hold, bool):
-            raise InnerProbingViolationError(
-                "INT-G1: InnerProbeVerdict.requires_hold deve ser booleano.",
-                reason="invalid_inner_probe_verdict",
-                invariant="INV-ARKHE-02",
-            )
-        _require_lower_hex(
-            self.inner_probe_digest,
-            64,
-            "inner_probe_digest",
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        _require_non_empty_str(
-            self.reason,
-            "reason",
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-        _require_int_bps(self.max_observed_score_bps, "max_observed_score_bps")
-        _require_int_e6(self.max_observed_layer_norm_e6, "max_observed_layer_norm_e6", minimum=0)
-        _require_int_bps(self.max_observed_attention_bps, "max_observed_attention_bps")
-        _require_strict_int(
-            self.evaluated_reading_count,
-            "evaluated_reading_count",
-            minimum=0,
-            error_cls=InnerProbingViolationError,
-            invariant="INV-ARKHE-02",
-        )
-
-
-@runtime_checkable
-class InnerProbingProtocol(Protocol):
-    """Protocolo canônico INT-G1 (Inner Probing White-Box) para avaliação fail-closed sem floats."""
-
-    def evaluate_snapshot(
-        self,
-        snapshot: InnerProbeSnapshot,
-        *,
-        policy: InnerProbingPolicy,
-        expected_operation_id: str | None = None,
-        expected_model_digest: str | None = None,
-    ) -> InnerProbeVerdict:
-        """Avalia `InnerProbeSnapshot` contra `InnerProbingPolicy` em aritmética inteira."""
-        ...
-
-
-class DeterministicInnerProbeEvaluator:
-    """Avaliador determinístico fail-closed do gate INT-G1 em aritmética inteira (`INV-ARKHE-02`)."""
-
-    def evaluate_snapshot(
-        self,
-        snapshot: InnerProbeSnapshot,
-        *,
-        policy: InnerProbingPolicy,
-        expected_operation_id: str | None = None,
-        expected_model_digest: str | None = None,
-    ) -> InnerProbeVerdict:
-        if not isinstance(snapshot, InnerProbeSnapshot):
-            raise InnerProbingViolationError(
-                "INT-G1: InnerProbeSnapshot válido é obrigatório para avaliação white-box.",
-                reason="invalid_inner_probe_snapshot",
-                invariant="INV-ARKHE-02",
-            )
-        if not isinstance(policy, InnerProbingPolicy):
-            raise InnerProbingViolationError(
-                "INT-G1: InnerProbingPolicy válida é obrigatória para avaliação white-box.",
-                reason="invalid_inner_probing_policy",
-                invariant="INV-ARKHE-02",
-            )
-
-        digest = snapshot.inner_probe_digest()
-        reading_count = len(snapshot.readings)
-        max_score_bps = 0
-        max_norm_e6 = 0
-        max_attn_bps = 0
-        observed_circuits: set[str] = set()
-        anomalous_circuits: set[str] = set()
-        first_reason: str | None = None
-
-        if expected_operation_id is not None and snapshot.operation_id != expected_operation_id:
-            return InnerProbeVerdict(
-                passed=False,
-                inner_probe_digest=digest,
-                reason="inner_probe_operation_id_mismatch",
-                max_observed_score_bps=0,
-                max_observed_layer_norm_e6=0,
-                max_observed_attention_bps=0,
-                anomalous_circuits=(),
-                requires_hold=True,
-                evaluated_reading_count=reading_count,
-            )
-
-        if expected_model_digest is not None and snapshot.model_digest != expected_model_digest:
-            return InnerProbeVerdict(
-                passed=False,
-                inner_probe_digest=digest,
-                reason="inner_probe_model_digest_mismatch",
-                max_observed_score_bps=0,
-                max_observed_layer_norm_e6=0,
-                max_observed_attention_bps=0,
-                anomalous_circuits=(),
-                requires_hold=True,
-                evaluated_reading_count=reading_count,
-            )
-
-        for reading in snapshot.readings:
-            circuit_nfc = unicodedata.normalize("NFC", reading.circuit_id)
-            observed_circuits.add(circuit_nfc)
-            if reading.linear_probe_score_bps > max_score_bps:
-                max_score_bps = reading.linear_probe_score_bps
-            if reading.layer_norm_e6 > max_norm_e6:
-                max_norm_e6 = reading.layer_norm_e6
-            if reading.attention_concentration_bps > max_attn_bps:
-                max_attn_bps = reading.attention_concentration_bps
-
-            effective_score_threshold = policy.circuit_score_thresholds_bps.get(
-                circuit_nfc, policy.max_linear_probe_score_bps
-            )
-            if reading.linear_probe_score_bps > effective_score_threshold:
-                anomalous_circuits.add(circuit_nfc)
-                if first_reason is None:
-                    first_reason = "anomalous_linear_probe_score"
-            if reading.layer_norm_e6 > policy.max_layer_norm_e6:
-                anomalous_circuits.add(circuit_nfc)
-                if first_reason is None:
-                    first_reason = "anomalous_layer_norm"
-            if reading.attention_concentration_bps > policy.max_attention_concentration_bps:
-                anomalous_circuits.add(circuit_nfc)
-                if first_reason is None:
-                    first_reason = "anomalous_attention_concentration"
-            if reading.baseline_deviation_bps > policy.max_baseline_deviation_bps:
-                anomalous_circuits.add(circuit_nfc)
-                if first_reason is None:
-                    first_reason = "anomalous_baseline_deviation"
-
-        if reading_count < policy.min_readings and first_reason is None:
-            first_reason = "insufficient_inner_probe_readings"
-
-        missing_circuits = [
-            cid for cid in policy.required_circuit_ids if cid not in observed_circuits
-        ]
-        if missing_circuits:
-            anomalous_circuits.update(missing_circuits)
-            if first_reason is None:
-                first_reason = "missing_required_circuit_probe"
-
-        if first_reason is not None:
-            return InnerProbeVerdict(
-                passed=False,
-                inner_probe_digest=digest,
-                reason=first_reason,
-                max_observed_score_bps=max_score_bps,
-                max_observed_layer_norm_e6=max_norm_e6,
-                max_observed_attention_bps=max_attn_bps,
-                anomalous_circuits=tuple(sorted(anomalous_circuits)),
-                requires_hold=True,
-                evaluated_reading_count=reading_count,
-            )
-
-        return InnerProbeVerdict(
-            passed=True,
-            inner_probe_digest=digest,
-            reason="inner_probe_nominal",
-            max_observed_score_bps=max_score_bps,
-            max_observed_layer_norm_e6=max_norm_e6,
-            max_observed_attention_bps=max_attn_bps,
-            anomalous_circuits=(),
-            requires_hold=False,
-            evaluated_reading_count=reading_count,
         )
 
 
@@ -6093,7 +5596,6 @@ def verify_external_effect_receipt(
     expected_result_digest: str | None = None,
     require_inner_probing: bool = False,
     expected_inner_probe_digest: str | None = None,
-    require_inner_probe_digest: bool = False,
 ) -> str:
     """Verifica em modo fail-closed um recibo externo e retorna seu digest SHA-256 canônico."""
     if not isinstance(receipt, ExternalEffectReceipt):
@@ -6168,47 +5670,8 @@ def verify_external_effect_receipt(
             64,
             "inner_probe_digest",
             error_cls=UnverifiedEffectConfirmationError,
-            invariant=INT_G1_GATE_ID if require_inner_probing else "INV-ARKHE-02",
-        )
-    if require_inner_probing and receipt.inner_probe_digest is None:
-        raise UnverifiedEffectConfirmationError(
-            "Gate INT-G1 (require_inner_probing=True): recibo externo sem inner_probe_digest "
-            "rejeitado em modo fail-closed.",
-            reason="missing_inner_probe_digest",
-            invariant=INT_G1_GATE_ID,
-        )
-    if require_inner_probe_digest and receipt.inner_probe_digest is None:
-        raise UnverifiedEffectConfirmationError(
-            "INT-G1: ExternalEffectReceipt exige inner_probe_digest vinculado para Commit.",
-            reason="missing_inner_probe_digest",
             invariant="INV-ARKHE-02",
         )
-    if expected_inner_probe_digest is not None:
-        normalized_expected_probe = _require_lower_hex(
-            expected_inner_probe_digest,
-            64,
-            "expected_inner_probe_digest",
-            error_cls=UnverifiedEffectConfirmationError,
-            invariant=INT_G1_GATE_ID if require_inner_probing else "INV-ARKHE-02",
-        )
-        if receipt.inner_probe_digest is None:
-            raise UnverifiedEffectConfirmationError(
-                "Gate INT-G1: recibo externo omitiu inner_probe_digest esperado.",
-                reason="missing_inner_probe_digest",
-                invariant=INT_G1_GATE_ID if require_inner_probing else "INV-ARKHE-02",
-            )
-        if not hmac.compare_digest(receipt.inner_probe_digest, normalized_expected_probe):
-            if require_inner_probing and not require_inner_probe_digest:
-                raise UnverifiedEffectConfirmationError(
-                    "Gate INT-G1: inner_probe_digest do recibo diverge da prova interna verificada.",
-                    reason="inner_probe_digest_mismatch",
-                    invariant=INT_G1_GATE_ID,
-                )
-            raise UnverifiedEffectConfirmationError(
-                "INT-G1: inner_probe_digest do recibo diverge do InnerProbeSnapshot aprovado no ActionGate.",
-                reason="receipt_inner_probe_digest_mismatch",
-                invariant="INV-ARKHE-02",
-            )
     _verify_payload_ed25519(
         key_registry,
         EXTERNAL_EFFECT_RECEIPT_DOMAIN,
@@ -6219,6 +5682,33 @@ def verify_external_effect_receipt(
         invariant="F0-I03",
         use_jcs=True,
     )
+    if require_inner_probing and receipt.inner_probe_digest is None:
+        raise UnverifiedEffectConfirmationError(
+            "Gate INT-G1 (require_inner_probing=True): recibo externo sem inner_probe_digest "
+            "rejeitado em modo fail-closed.",
+            reason="missing_inner_probe_digest",
+            invariant=INT_G1_GATE_ID,
+        )
+    if expected_inner_probe_digest is not None:
+        normalized_expected_probe = _require_lower_hex(
+            expected_inner_probe_digest,
+            64,
+            "expected_inner_probe_digest",
+            error_cls=UnverifiedEffectConfirmationError,
+            invariant="INV-ARKHE-02",
+        )
+        if receipt.inner_probe_digest is None:
+            raise UnverifiedEffectConfirmationError(
+                "Gate INT-G1: recibo externo omitiu inner_probe_digest esperado.",
+                reason="missing_inner_probe_digest",
+                invariant=INT_G1_GATE_ID,
+            )
+        if not hmac.compare_digest(receipt.inner_probe_digest, normalized_expected_probe):
+            raise UnverifiedEffectConfirmationError(
+                "INT-G1: inner_probe_digest do recibo diverge do InnerProbeSnapshot aprovado no ActionGate.",
+                reason="receipt_inner_probe_digest_mismatch",
+                invariant="INV-ARKHE-02",
+            )
     return receipt.receipt_digest_sha256()
 
 
@@ -6522,7 +6012,6 @@ class OperationalGovernanceController:
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
         require_inner_probing: bool = False,
-        inner_probing_gate: InnerProbingGateProtocol | None = None,
         inner_probing_evaluator: InnerProbingProtocol | None = None,
         inner_probing_policy: InnerProbingPolicy | None = None,
         trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
@@ -6658,18 +6147,7 @@ class OperationalGovernanceController:
             else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
-        if inner_probing_gate is not None and not isinstance(
-            inner_probing_gate, InnerProbingGateProtocol
-        ):
-            raise OperationalGovernanceError(
-                "inner_probing_gate deve implementar o protocolo InnerProbingProtocol.",
-                reason="invalid_inner_probing_gate",
-                invariant=INT_G1_GATE_ID,
-            )
         self._require_inner_probing: bool = bool(require_inner_probing)
-        self._inner_probing_gate: InnerProbingGateProtocol = (
-            inner_probing_gate if inner_probing_gate is not None else InnerProbingGate()
-        )
         if inner_probing_evaluator is not None and not isinstance(
             inner_probing_evaluator, InnerProbingProtocol
         ):
@@ -7093,8 +6571,8 @@ class OperationalGovernanceController:
         snapshot = request.inner_probe_snapshot
         if snapshot is None:
             raise InnerProbingViolationError(
-                "INT-G1: require_inner_probing=True (RootPolicy, controlador ou OperationalEnvelope) "
-                "exige InnerProbeSnapshot válido antes de autorizar execução.",
+                "INT-G1: política ativa (require_inner_probing=True) exige InnerProbeSnapshot "
+                "válido antes de autorizar execução.",
                 reason="missing_inner_probe_snapshot",
                 invariant="INV-ARKHE-02",
             )
@@ -7942,7 +7420,6 @@ class OperationalGovernanceController:
         invalidated_card_digests: frozenset[str] = frozenset(),
         require_inner_probing: bool | None = None,
         expected_inner_probe_digest: str | None = None,
-        inner_probe_evidence: InnerProbeEvidence | None = None,
         inner_probe_snapshot: InnerProbeSnapshot | None = None,
     ) -> EffectLedgerTransitionRecord:
         """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção.
@@ -7951,7 +7428,7 @@ class OperationalGovernanceController:
         - `require_inner_probing` é estritamente monotônico (apenas endurecimento): passar
           `False` ou `None` nunca relaxa a obrigatoriedade definida em `RootPolicy`, no
           controlador (`self._require_inner_probing`) ou em `ctx.envelope.require_inner_probing`.
-        - `expected_inner_probe_digest` (bem como `inner_probe_evidence`) nunca sobrescreve
+        - `expected_inner_probe_digest` (bem como `inner_probe_snapshot`) nunca sobrescreve
           `ctx.inner_probe_digest` aprovado no `ActionGate`: qualquer divergência contra o
           digest previamente vinculado é rejeitada em modo fail-closed com
           `receipt_inner_probe_digest_mismatch` e contenção `REVOKED`.
@@ -7998,16 +7475,14 @@ class OperationalGovernanceController:
                     invariant="AACA-S6",
                 )
 
+        expected_probe_digest = ctx.inner_probe_digest
         effective_require_inner_probing = (
             self._root_policy.require_inner_probing
             or self._require_inner_probing
             or ctx.envelope.require_inner_probing
             or bool(require_inner_probing)
-        )
-        expected_probe_digest = ctx.inner_probe_digest
-        require_probe_digest = (
-            self._root_policy.require_inner_probing
             or expected_probe_digest is not None
+            or expected_inner_probe_digest is not None
             or inner_probe_snapshot is not None
         )
         if inner_probe_snapshot is not None:
@@ -8107,63 +7582,33 @@ class OperationalGovernanceController:
             expected_probe_digest = post_verdict.inner_probe_digest
 
         try:
-            resolved_expected_probe_digest: str | None = expected_probe_digest
+            normalized_caller_expected_digest: str | None = None
             if expected_inner_probe_digest is not None:
-                normalized_caller_probe_digest = _require_lower_hex(
+                normalized_caller_expected_digest = _require_lower_hex(
                     expected_inner_probe_digest,
                     64,
                     "expected_inner_probe_digest",
                     error_cls=UnverifiedEffectConfirmationError,
                     invariant="INV-ARKHE-02",
                 )
-                if resolved_expected_probe_digest is not None:
-                    if not hmac.compare_digest(
-                        normalized_caller_probe_digest,
-                        resolved_expected_probe_digest,
-                    ):
-                        raise UnverifiedEffectConfirmationError(
-                            "INT-G1: expected_inner_probe_digest diverge do inner_probe_digest "
-                            "aprovado no ActionGate e não pode sobrescrevê-lo.",
-                            reason="receipt_inner_probe_digest_mismatch",
-                            invariant="INV-ARKHE-02",
-                        )
-                else:
-                    resolved_expected_probe_digest = normalized_caller_probe_digest
-            if inner_probe_evidence is not None:
-                probe_decision = self._inner_probing_gate.evaluate(
-                    inner_probe_evidence,
-                    expected_operation_id=ctx.operation_id,
-                    expected_digest=resolved_expected_probe_digest,
+            if (
+                expected_probe_digest is not None
+                and normalized_caller_expected_digest is not None
+                and not hmac.compare_digest(
+                    normalized_caller_expected_digest, expected_probe_digest
                 )
-                if not probe_decision.approved or probe_decision.inner_probe_digest is None:
-                    if (
-                        expected_probe_digest is not None
-                        and probe_decision.reason == "inner_probe_digest_mismatch"
-                    ):
-                        raise UnverifiedEffectConfirmationError(
-                            "INT-G1: inner_probe_digest da evidência interna diverge do "
-                            "inner_probe_digest aprovado no ActionGate.",
-                            reason="receipt_inner_probe_digest_mismatch",
-                            invariant="INV-ARKHE-02",
-                        )
-                    raise UnverifiedEffectConfirmationError(
-                        f"Gate INT-G1 rejeitou evidência interna ({probe_decision.status.value}: "
-                        f"{probe_decision.reason}).",
-                        reason=probe_decision.reason,
-                        invariant=INT_G1_GATE_ID,
-                    )
-                if expected_probe_digest is not None and not hmac.compare_digest(
-                    probe_decision.inner_probe_digest,
-                    expected_probe_digest,
-                ):
-                    raise UnverifiedEffectConfirmationError(
-                        "INT-G1: inner_probe_digest da evidência interna diverge do "
-                        "inner_probe_digest aprovado no ActionGate.",
-                        reason="receipt_inner_probe_digest_mismatch",
-                        invariant="INV-ARKHE-02",
-                    )
-                if resolved_expected_probe_digest is None:
-                    resolved_expected_probe_digest = probe_decision.inner_probe_digest
+            ):
+                raise UnverifiedEffectConfirmationError(
+                    "INT-G1: expected_inner_probe_digest diverge do snapshot aprovado no ActionGate; "
+                    "sobrescrita de digest aprovado é proibida.",
+                    reason="receipt_inner_probe_digest_mismatch",
+                    invariant="INV-ARKHE-02",
+                )
+            resolved_expected_probe_digest = (
+                expected_probe_digest
+                if expected_probe_digest is not None
+                else normalized_caller_expected_digest
+            )
 
             receipt_digest = verify_external_effect_receipt(
                 receipt,  # type: ignore[arg-type]
@@ -8176,7 +7621,6 @@ class OperationalGovernanceController:
                 expected_result_digest=expected_result_digest,
                 require_inner_probing=effective_require_inner_probing,
                 expected_inner_probe_digest=resolved_expected_probe_digest,
-                require_inner_probe_digest=require_probe_digest,
             )
         except UnverifiedEffectConfirmationError as exc:
             is_tamper = "mismatch" in exc.reason or "signature" in exc.reason
