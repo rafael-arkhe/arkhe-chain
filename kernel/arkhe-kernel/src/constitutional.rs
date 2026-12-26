@@ -387,6 +387,14 @@ impl ConstitutionalVerifier for EpistemicEconomicVerifier {
 
 /// Verificador dos portões de governança e adaptação delimitada
 /// (`INV-ARKHE-14`, `INV-ARKHE-15`, `INV-ARKHE-17`).
+///
+/// # Contrato fail-closed para `INV-ARKHE-17`
+/// Em [`ConstitutionalVerifier::verify_invariant`] para [`ArkheInvariant::InvArkhe17`],
+/// tanto o sinal de coerência constitucional ([`PHI_C_SIGNAL_PREFIX`]) quanto o sinal de
+/// efeito declarado ([`CONSTITUTION_EFFECT_SIGNAL_PREFIX`]) são obrigatórios em
+/// `ctx.intent.context`. A ausência de qualquer um desses sinais retorna
+/// [`VerificationOutcome::Inconclusive`] (bloqueio *fail-closed*), nunca
+/// [`VerificationOutcome::Pass`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GovernanceGateVerifier;
 

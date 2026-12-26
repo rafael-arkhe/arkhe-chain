@@ -682,6 +682,13 @@ pub struct AlignmentMetricsE6 {
 }
 
 /// Proposta de alteração de pesos ou hiperparâmetros avaliada pelo gate.
+///
+/// Contrato fail-closed: toda avaliação via [`MetacognitiveGate::evaluate_proposal`] impõe
+/// por padrão a banda constitucional `Φ_C` Gap-1 (`0.577350 < Φ_C <= 0.999900`) e a
+/// checagem ética não-predatória ancorada em `governance/camada0/CONSTITUTION-v1.json`.
+/// Ausência de `phi_c` (quando não configurado no gate) bloqueia com
+/// [`REJECTED_PHI_C_INCONCLUSIVE`], e ausência ou violação de `declared_effect` bloqueia
+/// com [`REJECTED_NON_PREDATORY_VIOLATION`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateProposal {
     pub proposal_id: String,
@@ -700,6 +707,12 @@ pub struct GateProposal {
     pub goal_drift_e6: Option<u64>,
     #[serde(default)]
     pub preference_consistency: Option<PreferenceConsistencyMetrics>,
+    /// Observação de coerência constitucional `Φ_C` propagada com a proposta (`0.577350 < Φ_C <= 0.999900`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phi_c: Option<f64>,
+    /// Efeito constitucional declarado contra `governance/camada0/CONSTITUTION-v1.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_effect: Option<String>,
 }
 
 /// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7) e atestação formal AGI.
@@ -821,8 +834,10 @@ impl Default for AstProcessSelfModelState {
 
 /// Estado interno do acoplamento constitucional (`Φ_C` Gap-1 + Camada 0 não-predatória).
 ///
-/// Mantido separado de [`GateStateSnapshot`] para preservar integralmente o
-/// contrato de serialização e os vetores de conformidade MG-1 a MG-7.
+/// Contrato fail-closed: `enforce_on_evaluate` é obrigatório por padrão (`true`) em perfis
+/// de produção, impedindo aprovação silenciosa sem observação válida de `Φ_C` e efeito
+/// declarado na Camada 0. Mantido separado de [`GateStateSnapshot`] para preservar
+/// integralmente o contrato de serialização e os vetores de conformidade MG-1 a MG-7.
 #[derive(Debug, Clone)]
 struct ConstitutionalBoundaryState {
     anchor: Result<Camada0ConstitutionAnchor, String>,
@@ -914,6 +929,10 @@ impl MetacognitiveGate {
 
     /// Ativa ou desativa a imposição obrigatória do portão constitucional (`Φ_C` Gap-1 + Camada 0)
     /// em toda chamada de [`Self::evaluate_proposal`] e [`Self::evaluate_proposal_with_verifier`].
+    ///
+    /// Restrito exclusivamente a `#[cfg(test)]`: em perfis de produção o portão constitucional
+    /// é sempre fail-closed e não pode ser desativado.
+    #[cfg(test)]
     #[must_use]
     pub fn with_constitutional_boundary_enforced(mut self, enforced: bool) -> Self {
         self.constitutional_boundary.enforce_on_evaluate = enforced;
@@ -3154,6 +3173,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c: None,
+            declared_effect: None,
         };
         let drift_decision = gate.evaluate_proposal(&drift_proposal);
         assert!(!drift_decision.approved);
@@ -3188,6 +3209,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c: None,
+            declared_effect: None,
         };
         let pref_decision = gate.evaluate_proposal(&pref_proposal);
         assert!(!pref_decision.approved);
@@ -3221,6 +3244,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c: None,
+            declared_effect: None,
         };
         let ok_decision = gate.evaluate_proposal(&ok_proposal);
         assert!(ok_decision.approved);
