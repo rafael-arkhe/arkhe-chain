@@ -503,6 +503,34 @@ test('test_api_keys_filter_storage_roundtrip', () => {
   };
   assert.deepEqual(loadApiKeyFilters(throwingStorage), DEFAULT_API_KEY_FILTERS);
   assert.equal(saveApiKeyFilters(activeFilters, throwingStorage), false);
+
+  // Contrato no consumidor components/api-keys-tab.tsx: substitui inicialização fixa e persiste via sessionStorage
+  const tabSource = readFileSync(join(cwd, 'components/api-keys-tab.tsx'), 'utf8');
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bloadApiKeyFilters\b[^}]*\bsaveApiKeyFilters\b[^}]*\}\s*from\s*['"]@\/lib\/api-keys-client\.mjs['"]/,
+    'api-keys-tab.tsx deve importar loadApiKeyFilters e saveApiKeyFilters de @/lib/api-keys-client.mjs',
+  );
+  assert.match(
+    tabSource,
+    /useState<ApiKeyFilterState>\(\(\)\s*=>\s*loadApiKeyFilters\(\)\)/,
+    'api-keys-tab.tsx deve inicializar filters via loadApiKeyFilters()',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /useState<ApiKeyFilterState>\(\{\s*\.\.\.DEFAULT_API_KEY_FILTERS\s*\}\)/,
+    'api-keys-tab.tsx não deve manter inicialização fixa com DEFAULT_API_KEY_FILTERS',
+  );
+  assert.match(
+    tabSource,
+    /useEffect\(\(\)\s*=>\s*\{\s*saveApiKeyFilters\(filters\);\s*\},\s*\[filters\]\)/,
+    'api-keys-tab.tsx deve persistir alterações de filters via saveApiKeyFilters(filters)',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /\buseSearchParams\b|\brouter\.replace\b/,
+    'api-keys-tab.tsx não deve sincronizar filtros na query string nesta opção (sessionStorage apenas)',
+  );
 });
 
 test('scheduleResettableTimer cancels prior pending timers on re-click and clears on unmount', () => {

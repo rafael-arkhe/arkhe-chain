@@ -1,5 +1,5 @@
 'use client';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
 import { api, formatUiError } from '@/lib/client';
@@ -7,6 +7,8 @@ import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   DEFAULT_API_KEY_FILTERS,
   filterApiKeys,
+  loadApiKeyFilters,
+  saveApiKeyFilters,
   type ApiKeyEnvironmentFilter,
   type ApiKeyFilterState,
   type ApiKeyStatusFilter,
@@ -113,9 +115,13 @@ export function ApiKeysTab() {
   const [rotateGraceSeconds, setRotateGraceSeconds] = useState<number>(
     DEFAULT_ROTATE_GRACE_SECONDS,
   );
-  const [filters, setFilters] = useState<ApiKeyFilterState>({ ...DEFAULT_API_KEY_FILTERS });
+  const [filters, setFilters] = useState<ApiKeyFilterState>(() => loadApiKeyFilters());
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    saveApiKeyFilters(filters);
+  }, [filters]);
 
   const secretCopy = useClipboardCopy({
     resetDelayMs: 2000,
