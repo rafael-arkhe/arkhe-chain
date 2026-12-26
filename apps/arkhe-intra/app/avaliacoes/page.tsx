@@ -4,7 +4,7 @@ import { ArrowRight } from 'lucide-react';
 import { useRef, useState, type ChangeEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { aggregateQueryPanelStates, api, readGovernancePemFile, resolveRoleplayVerificationFeedback, signLocally } from '@/lib/client';
-import type { User, RoleplayOverview, CapabilityEvaluationReceipt, RoleplayVerificationResult, RoleplayChainVerificationResult, EvaluationDecisionConfirmAction } from '@/lib/types';
+import type { User, DevelopmentOverview, RoleplayOverview, CapabilityEvaluationReceipt, RoleplayVerificationResult, RoleplayChainVerificationResult, EvaluationDecisionConfirmAction } from '@/lib/types';
 import { PageTitle, Notice, QueryPanelState, TauBadge, LiveStatus, type Tau } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 type Scores=Record<string,Record<string,{passed:number;total:number;score:number}>>;
@@ -12,7 +12,6 @@ type Study={id:string;name:string;state:string;baseline:string;head:string;revis
 type Comparison={eligible:boolean;reasons:string[];paired:{wins:number;losses:number;p:number;alpha:number;gain:number;regressions:number};baseline:Scores;incumbent:Scores;candidate:Scores};
 type Cycle={id:string;studyId:string;runId:string;state:string;candidate:string;progress:string;failure?:string;evidenceDigest?:string;report?:{comparison:Comparison;reproducible:boolean}};
 type Overview={studies:Study[];cycles:Cycle[];busy:boolean};
-type Runs={runs:{id:string;studyId?:string;state:string;objective:string}[]};
 const names:Record<string,string>={reasoning:'Raciocínio',planning:'Planejamento',learning:'Aprendizagem',tools:'Ferramentas',retention:'Retenção',fresh:'Tarefas novas',generalization:'Generalização'};
 const states:Record<string,string>={measuring:'Avaliando',ready:'Disponível',failed:'Falhou',interrupted:'Interrompido','replay-failed':'Reprodução falhou',eligible:'Elegível para revisão',blocked:'Promoção bloqueada',promoted:'Promovido no estudo'};
 const roleplayVerdicts:Record<string,string>={ELIGIBLE_N1:'Apto para fila N1',NEEDS_TRAINING:'Requer treinamento',BLOCKED:'Bloqueado (veto de segurança)',INDETERMINATE:'Indeterminado (reavaliação obrigatória)'};
@@ -50,7 +49,7 @@ export default function Evaluations() {
   const client=useQueryClient();
   const user=useQuery({queryKey:['me'],queryFn:()=>api<User>('me')}),owner=user.data?.role==='owner';
   const overview=useQuery({queryKey:['evaluations'],queryFn:()=>api<Overview>('evaluations'),enabled:owner,refetchInterval:5000});
-  const runs=useQuery({queryKey:['development'],queryFn:()=>api<Runs>('development'),enabled:owner,refetchInterval:5000});
+  const runs=useQuery({queryKey:['development'],queryFn:()=>api<DevelopmentOverview>('development'),enabled:owner,refetchInterval:5000});
   const roleplay=useQuery({queryKey:['roleplay-n1'],queryFn:()=>api<RoleplayOverview>('evaluations/roleplay'),enabled:owner,refetchInterval:5000});
   const roleplayChain=useQuery({queryKey:['roleplay-n1-chain'],queryFn:()=>api<RoleplayChainVerificationResult>('evaluations/roleplay/chain'),enabled:owner,refetchInterval:60000});
   const rootQueryState=aggregateQueryPanelStates([overview,runs,roleplay]);

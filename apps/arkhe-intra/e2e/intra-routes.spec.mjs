@@ -110,6 +110,16 @@ test.describe('Arkhe-Intra core routes and document flow', () => {
         body: JSON.stringify({
           busy: false,
           policy: { sandboxConfigured: true },
+          runs: mockRuns,
+        }),
+      }),
+    );
+    await page.route('**/api/development/catalog', route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { etag: '"e2e-catalog-v1"', 'cache-control': 'private, no-cache' },
+        body: JSON.stringify({
           modules: [
             {
               id: 'arkhe-agent',
@@ -119,7 +129,6 @@ test.describe('Arkhe-Intra core routes and document flow', () => {
               test: 'cargo test -p arkhe-agent',
             },
           ],
-          runs: mockRuns,
         }),
       }),
     );

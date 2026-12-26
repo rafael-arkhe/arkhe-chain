@@ -328,3 +328,122 @@ test('test_desenvolvimento_session_and_detail_query_fail_closed', () => {
     'app/desenvolvimento/page.tsx deve exibir <Notice error> com botão type="button" "Tentar novamente" vinculado a detail.refetch() e disabled={detail.isFetching} quando effectiveSelected && detail.isError',
   );
 });
+
+test('GET /api/development/catalog returns ETag and 304 Not Modified while GET /api/development omits static modules', async () => {
+  const { GET: getCatalogRoute } = await import('../app/api/development/catalog/route.ts');
+  const { operationRoute } = await import('../lib/observability.mjs');
+
+  // 1. overview() unit contract: static modules must not be returned in lightweight polling payload
+  const lightOverview = overview(owner);
+  assert.equal(Object.hasOwn(lightOverview, 'modules'), false, 'overview() não deve incluir modules no payload de polling');
+  assert.ok(Array.isArray(lightOverview.runs));
+  assert.equal(typeof lightOverview.busy, 'boolean');
+  assert.equal(typeof lightOverview.policy?.sandboxConfigured, 'boolean');
+
+  // 2. Seed accounts and authenticate owner + non-owner sessions
+  const authorPair = generateKeyPairSync('ed25519');
+  const makeAccount = (id, role, email, password, pub) => {
+    const salt = 'catalog-salt-' + id;
+    return {
+      id,
+      name: id,
+      email,
+      role,
+      salt,
+      passwordHash: scryptSync(password, salt, 64).toString('hex'),
+      publicKey: pub,
+    };
+  };
+  writeFileSync(
+    join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json'),
+    JSON.stringify([
+      makeAccount('test-owner', 'owner', 'catalog-owner@local.test', 'owner-pass-123', owner.publicKey),
+      makeAccount('test-author', 'author', 'catalog-author@local.test', 'author-pass-123', authorPair.publicKey.export({ type: 'spki', format: 'pem' })),
+    ]),
+  );
+  const ownerSession = await login('catalog-owner@local.test', 'owner-pass-123');
+  const authorSession = await login('catalog-author@local.test', 'author-pass-123');
+
+  // 3. Unauthenticated and non-owner requests to GET /api/development/catalog fail closed (401 / 403)
+  const unauthRes = await getCatalogRoute(new Request(`${origin()}/api/development/catalog`));
+  assert.equal(unauthRes.status, 401);
+
+  const forbiddenRes = await getCatalogRoute(
+    new Request(`${origin()}/api/development/catalog`, {
+      headers: { cookie: `arkhe_session=${authorSession.token}` },
+    }),
+  );
+  assert.equal(forbiddenRes.status, 403);
+
+  // 4. Authenticated owner receives 200 OK with strong ETag, private/no-cache, Vary: Cookie, and full static catalog
+  const firstRes = await getCatalogRoute(
+    new Request(`${origin()}/api/development/catalog`, {
+      headers: { cookie: `arkhe_session=${ownerSession.token}` },
+    }),
+  );
+  assert.equal(firstRes.status, 200);
+  const etag = firstRes.headers.get('etag');
+  assert.ok(etag && /^"[a-f0-9]{64}"$/.test(etag), `ETag forte esperado, recebido: ${etag}`);
+  assert.equal(firstRes.headers.get('cache-control'), 'private, no-cache');
+  assert.equal(firstRes.headers.get('vary'), 'Cookie');
+  assert.equal(firstRes.headers.get('x-content-type-options'), 'nosniff');
+  const firstBody = await firstRes.json();
+  assert.deepEqual(firstBody.modules, catalog());
+
+  // 5. Conditional GET with matching If-None-Match (exact, weak W/, list, wildcard) returns 304 Not Modified with empty body
+  for (const headerValue of [etag, `W/${etag}`, `"stale-tag", ${etag}`, '*']) {
+    const notModifiedRes = await getCatalogRoute(
+      new Request(`${origin()}/api/development/catalog`, {
+        headers: {
+          cookie: `arkhe_session=${ownerSession.token}`,
+          'if-none-match': headerValue,
+        },
+      }),
+    );
+    assert.equal(notModifiedRes.status, 304, `esperado 304 para If-None-Match=${headerValue}`);
+    assert.equal(notModifiedRes.headers.get('etag'), etag);
+    assert.equal(notModifiedRes.headers.get('cache-control'), 'private, no-cache');
+    assert.equal(await notModifiedRes.text(), '');
+  }
+
+  // 6. Conditional GET with mismatched If-None-Match returns 200 OK with full catalog
+  const staleRes = await getCatalogRoute(
+    new Request(`${origin()}/api/development/catalog`, {
+      headers: {
+        cookie: `arkhe_session=${ownerSession.token}`,
+        'if-none-match': '"0000000000000000000000000000000000000000000000000000000000000000"',
+      },
+    }),
+  );
+  assert.equal(staleRes.status, 200);
+  assert.equal(staleRes.headers.get('etag'), etag);
+  const staleBody = await staleRes.json();
+  assert.equal(staleBody.modules.length, firstBody.modules.length);
+
+  // 7. GET /api/development polling endpoint omits static modules
+  const pollRes = await handle(
+    new Request(`${origin()}/api/development`, {
+      headers: { cookie: `arkhe_session=${ownerSession.token}` },
+    }),
+    ['development'],
+  );
+  assert.equal(pollRes.status, 200);
+  const pollBody = await pollRes.json();
+  assert.equal(Object.hasOwn(pollBody, 'modules'), false, 'GET /api/development não deve retornar modules no polling de 5s');
+  assert.ok(Array.isArray(pollBody.runs));
+
+  // 8. Observability classifies development/catalog explicitly
+  assert.equal(operationRoute(['development', 'catalog']), 'development/catalog');
+
+  // 9. UI consumers: /desenvolvimento fetches development/catalog separately; /avaliacoes polls lightweight development
+  const devPageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(devPageSource, /queryKey:\s*\['development-catalog'\]/, 'app/desenvolvimento/page.tsx deve consultar queryKey development-catalog');
+  assert.match(devPageSource, /api<Catalog>\('development\/catalog'/, 'app/desenvolvimento/page.tsx deve consumir GET /api/development/catalog');
+  assert.match(devPageSource, /staleTime:\s*Infinity/, 'catálogo estático em /desenvolvimento deve usar staleTime: Infinity');
+  assert.match(devPageSource, /catalog\.data\?\.modules\s*\?\?\s*\[\]/, 'app/desenvolvimento/page.tsx deve ler modules de catalog.data');
+  assert.doesNotMatch(devPageSource, /overview\.data\?\.modules/, 'app/desenvolvimento/page.tsx não deve ler modules de overview.data');
+
+  const evalPageSource = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.match(evalPageSource, /api<DevelopmentOverview>\('development'\)/, 'app/avaliacoes/page.tsx deve usar DevelopmentOverview leve no polling de 5s');
+  assert.doesNotMatch(evalPageSource, /development\/catalog/, 'app/avaliacoes/page.tsx não deve requisitar o catálogo estático');
+});
