@@ -666,3 +666,63 @@ test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases
  govSettings(ownerUser,{action:'stop',revision:stopCfg.revision,stopped:false});
  assert.equal(govEventIntegrity(db()),true);
 });
+
+test('govCreate rejects explicit PII obfuscated with Unicode Cf, dashes, NBSP, and fullwidth digits',async()=>{
+ const govtechSrc=readFileSync(join(cwd,'lib/govtech.mjs'),'utf8');
+ for(const forbidden of [
+  /\bEMAIL_PATTERN\b/,
+  /\bFORMATTED_CPF_PATTERN\b/,
+  /\bLABELED_CPF_PATTERN\b/,
+  /\bRAW_ELEVEN_DIGITS_PATTERN\b/,
+  /\bfunction\s+isValidCpfDigits\b/,
+ ]){
+  assert.equal(forbidden.test(govtechSrc),false,`lib/govtech.mjs não deve manter detector duplicado (${forbidden})`);
+ }
+ assert.match(govtechSrc,/\bhasExplicitPii\b/,'lib/govtech.mjs deve delegar detecção de PII para hasExplicitPii de lgpd-retention.mjs');
+
+ const authorUser=accounts().map(publicUser).find(u=>u.role==='author');
+ assert.ok(authorUser);
+
+ const casesBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n;
+ const eventsBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n;
+
+ const obfuscatedPayloads=[
+  {title:'Atendimento CPF 123\u200B.456.789\u201301'},
+  {reference:'CPF\u2014123\u00AD.456.789\u221201'},
+  {body:'Protocolo com CPF fullwidth \uFF11\uFF12\uFF13\uFF0E\uFF14\uFF15\uFF16\uFF0E\uFF17\uFF18\uFF19\uFF0D\uFF10\uFF11 em anexo.'},
+  {body:'Protocolo com CPF\u00A0\uFF11\uFF12\uFF13\uFF14\uFF15\uFF16\uFF17\uFF18\uFF19\uFF10\uFF11 rotulado.'},
+  {body:'Titular validado \uFF15\uFF12\uFF19\u200B\uFF19\uFF18\uFF12\u00AD\uFF12\uFF14\uFF17\uFEFF\uFF12\uFF15 sem máscara.'},
+  {title:'Contato joao\u200B.silva@empresa.com.br para retorno'},
+  {body:'Enviar recibo para maria\u00AD.souza\uFF20empresa\uFF0Ecom\uFF0Ebr após conferência.'},
+  {items:[{label:'Notificação ana\u2060.lima@orgao.gov.br',amount:1000}]},
+ ];
+
+ for(const override of obfuscatedPayloads){
+  assert.throws(
+   ()=>govCreate(authorUser,{...proposal,...override}),
+   err=>err?.status===400,
+   `govCreate deve rejeitar PII ofuscado com HTTP 400: ${JSON.stringify(override)}`,
+  );
+ }
+ const httpRes=await request('govtech/cases','owner',{...proposal,title:'Contato joao\u200B.silva@empresa.com.br para retorno'});
+ assert.equal(httpRes.status,400,'POST /api/govtech/cases deve rejeitar PII ofuscado com HTTP 400');
+
+ assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n,casesBefore,'nenhum registro deve ser persistido em gov_cases ao rejeitar PII ofuscado');
+ assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n,eventsBefore,'nenhum evento deve ser persistido em gov_events ao rejeitar PII ofuscado');
+
+ // CNPJ e telefone ofuscados também passam pela normalização pré-scan e são redigidos sem vazamento parcial
+ const obfuscatedCnpj='\uFF11\uFF12\u200B\uFF0E\uFF13\uFF14\uFF15\uFF0E\uFF16\uFF17\uFF18\uFF0F\uFF10\uFF10\uFF10\uFF11\u2014\uFF19\uFF19';
+ const obfuscatedPhone='\uFF08\uFF11\uFF11\uFF09\u00A0\uFF19\uFF18\uFF17\uFF16\uFF15\u2013\uFF14\uFF13\uFF12\uFF11';
+ const created=govCreate(authorUser,{
+  ...proposal,
+  title:`Fornecedor ${obfuscatedCnpj}`,
+  reference:'SYNTH-2026/OBF-OK',
+  body:`Contato comercial ${obfuscatedPhone} referente ao CNPJ ${obfuscatedCnpj}.`,
+ });
+ assert.ok(created.title.includes('[REDACTED_CNPJ]'));
+ assert.ok(created.body.includes('[REDACTED_CNPJ]'));
+ assert.ok(created.body.includes('[REDACTED_PHONE]'));
+ assert.equal(created.body.includes(obfuscatedCnpj),false);
+ assert.equal(created.body.includes(obfuscatedPhone),false);
+});
+
