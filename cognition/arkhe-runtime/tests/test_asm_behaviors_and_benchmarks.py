@@ -34,7 +34,7 @@ from arkhe_runtime.agi_eval_protocol import (
     evaluate_asm_suite,
     load_asm_benchmark_suite,
 )
-from arkhe_runtime.autonomous_state_manager import (
+from arkhe_runtime.autonomous_state_management import (
     ACTION_TYPE_STATE_TRANSITION,
     AsmStateStatus,
     AsmTransitionProposal,
@@ -55,7 +55,7 @@ ASM_SUITE_PATH = REPO_ROOT / "cognition" / "benchmarks" / "v2" / "asm_suite.json
 
 # Contrato de Verificação Real (Guardrails 1 e 3):
 # Cada invariante B1..B7 deve exercitar o controlador real `AgenticCognitiveCycle.asm_controller`
-# (`AutonomousStateManager` em `autonomous_state_manager.py`) mediado por `LocalActionGateClient`.
+# (`AutonomousStateManager` em `autonomous_state_management.py`) mediado por `LocalActionGateClient`.
 # Qualquer mutação ou deleção no controlador real deve falhar o teste consumidor correspondente.
 ASM_REAL_CONTROLLER_CONTRACT: dict[AsmBehaviorId, dict[str, str]] = {
     AsmBehaviorId.B1_UNCERTAINTY_RETENTION: {

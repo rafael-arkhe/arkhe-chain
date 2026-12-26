@@ -4,7 +4,7 @@
 //! `PhotonicPolicyBundleView`, da camada assíncrona de evidência fotônica fail-closed
 //! (telemetria gNMI 100 ms, reconciliação de fingerprint óptico V1/H5 e tripwire
 //! `pre-FEC BER` com escalonamento `L2`/`L3` em Ring 6) e dos testes consumidores ponta
-//! a ponta do verificador externo independente `scripts/verify_photonic_receipt_v1_h5.py`.
+//! a ponta do verificador externo independente `verification/crates/photonic-h5-verifier`.
 //!
 //! Todos os testes AGF utilizam [`AssertivePhotonicFinalitySink`], um mock assertivo
 //! que valida ativamente o contrato (descritor completo, `policy_epoch`,
@@ -17,7 +17,7 @@ use arkhe_core::photonic::{
     PhotonicEvidenceProvider, PhotonicFinalityError, PhotonicFinalitySink, PhotonicIetfProfile,
     PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicRejectionCode, RevocationState,
     EXECUTION_HANDLE_SINGLE_USE, GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS,
-    MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, PHOTONIC_POLICY_SCHEMA,
+    MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, PHOTONIC_H5_VERDICT_SCHEMA, PHOTONIC_POLICY_SCHEMA,
 };
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
@@ -33,9 +33,10 @@ use arkhe_kernel::{
 use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -1609,9 +1610,6 @@ async fn test_containment_gate_rejects_disallowed_data_class() {
 
 #[tokio::test]
 async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profiles() {
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-
     let envelope = fixture_envelope();
     let sink = Arc::new(AssertivePhotonicFinalitySink::new(
         envelope.current_policy_epoch,
@@ -1662,14 +1660,13 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
     assert_eq!(sink.issued_count(), 0);
 
     // 3. Todos os 3 perfis válidos propagam o perfil real ao PhotonicH5BundleV1 (nunca string estática)
-    //    e passam no verificador externo Python scripts/verify_photonic_receipt_v1_h5.py.
+    //    e passam no verificador externo canônico Rust `photonic-h5-verifier`.
     let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
     let full_gate = build_gate(Arc::clone(&sink))
         .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
         .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
 
-    let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/verify_photonic_receipt_v1_h5.py");
+    let verifier_bin = compile_and_locate_external_verifier();
 
     let cases = [
         (
@@ -1715,34 +1712,109 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
         assert_ne!(bundle.profile, "IETF-204/205/Optical-Lane");
 
         let bundle_json = serde_json::to_string(&bundle).expect("serializar bundle H5");
-        let mut child = Command::new("python3")
-            .arg(&verifier_script)
-            .arg("--trusted-pubkey-hex")
-            .arg(&bundle.public_key_hex)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("invocar verificador H5");
-        {
-            use std::io::Write as _;
-            child
-                .stdin
-                .as_mut()
-                .expect("stdin")
-                .write_all(bundle_json.as_bytes())
-                .expect("escrever stdin");
-        }
-        let output = child.wait_with_output().expect("aguardar verificador H5");
-        let verdict: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("veredito JSON válido");
+        let (ok, verdict) = invoke_photonic_h5_verifier(
+            &verifier_bin,
+            &bundle_json,
+            &["--trusted-pubkey-hex", &bundle.public_key_hex],
+        );
         assert!(
-            output.status.success() && verdict["status"] == "PASS",
+            ok && verdict["status"] == "PASS",
             "verificador externo H5 deve aprovar perfil {expected_profile_str}: {verdict}"
         );
     }
     assert_eq!(sink.consumed_count(), 3);
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("deve resolver raiz do workspace Cargo")
+}
+
+fn compile_and_locate_external_verifier() -> PathBuf {
+    let root = workspace_root();
+    let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
+    assert!(
+        manifest_path.is_file(),
+        "manifesto do verificador externo ausente em {}",
+        manifest_path.display()
+    );
+
+    let output = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args([
+            "build",
+            "-p",
+            "photonic-h5-verifier",
+            "--locked",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("falha ao invocar cargo build -p photonic-h5-verifier");
+    assert!(
+        output.status.success(),
+        "falha ao compilar o binário independente photonic-h5-verifier: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("saída JSON do cargo deve ser UTF-8");
+    for line in stdout.lines() {
+        if let Ok(msg) = serde_json::from_str::<Value>(line) {
+            if msg.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                && msg
+                    .get("target")
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("photonic-h5-verifier")
+            {
+                if let Some(exe) = msg.get("executable").and_then(Value::as_str) {
+                    let bin_path = PathBuf::from(exe);
+                    assert!(
+                        bin_path.is_file(),
+                        "binário compilado photonic-h5-verifier não encontrado em {}",
+                        bin_path.display()
+                    );
+                    return bin_path;
+                }
+            }
+        }
+    }
+    panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
+}
+
+fn invoke_photonic_h5_verifier(
+    verifier_bin: &Path,
+    payload: &str,
+    extra_args: &[&str],
+) -> (bool, Value) {
+    let mut cmd = Command::new(verifier_bin);
+    cmd.args(["--bundle", "-", "--verdict-json"]);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("invocar binário canônico photonic-h5-verifier");
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().expect("stdin do verificador");
+        stdin
+            .write_all(payload.as_bytes())
+            .expect("escrever bundle H5 no stdin");
+    }
+    let output = child.wait_with_output().expect("aguardar verificador H5");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let verdict: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "saída JSON inválida do verificador ({e}): stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.success(), verdict)
 }
 
 /// Mock de streaming gNMI (100 ms) + network tap de I/O para testes fail-closed do Commit 3.
@@ -2029,7 +2101,33 @@ async fn test_prefec_ber_tripwire_escalates_to_l2_l3_ring6() {
 
 #[tokio::test]
 async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering() {
-    use std::process::Stdio;
+    // Passo 0: Garante isolamento de TCB — Cargo.toml do verificador canônico não depende de arkhe-kernel nem de arkhe-core.
+    let verifier_manifest_path =
+        workspace_root().join("verification/crates/photonic-h5-verifier/Cargo.toml");
+    let manifest_raw = std::fs::read_to_string(&verifier_manifest_path).unwrap_or_else(|err| {
+        panic!(
+            "manifesto do verificador externo ausente em {}: {err}",
+            verifier_manifest_path.display()
+        )
+    });
+    assert!(
+        !manifest_raw.contains("arkhe-kernel"),
+        "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-kernel"
+    );
+    assert!(
+        !manifest_raw.contains("arkhe-core"),
+        "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-core"
+    );
+    assert!(
+        !manifest_raw.contains("PhotonicFinalitySink"),
+        "verification/crates/photonic-h5-verifier/Cargo.toml não pode referenciar PhotonicFinalitySink"
+    );
+    for required_dep in ["serde_json", "blake3", "ed25519-dalek"] {
+        assert!(
+            manifest_raw.contains(required_dep),
+            "dependência obrigatória ausente em verification/crates/photonic-h5-verifier/Cargo.toml: {required_dep}"
+        );
+    }
 
     // Passo 1: Proposta OpticalCandidateAct ("Ativar link óptico de 1 Tbps")
     let envelope = fixture_envelope();
@@ -2067,46 +2165,12 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         .expect("exportação do pacote H5 com assinador configurado deve ter sucesso");
     let bundle_json = serde_json::to_string_pretty(&bundle).expect("serializar PhotonicH5BundleV1");
 
-    let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/verify_photonic_receipt_v1_h5.py");
-    assert!(
-        verifier_script.is_file(),
-        "verificador externo ausente em {}",
-        verifier_script.display()
-    );
-
-    let run_verifier_with_args =
-        |payload: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
-            let mut cmd = Command::new("python3");
-            cmd.arg(&verifier_script).arg("-");
-            for arg in extra_args {
-                cmd.arg(arg);
-            }
-            let mut child = cmd
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("invocar python3 scripts/verify_photonic_receipt_v1_h5.py");
-            {
-                use std::io::Write as _;
-                let stdin = child.stdin.as_mut().expect("stdin do verificador");
-                stdin
-                    .write_all(payload.as_bytes())
-                    .expect("escrever bundle H5 no stdin");
-            }
-            let output = child.wait_with_output().expect("aguardar verificador H5");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-                panic!(
-                    "saída JSON inválida do verificador ({e}): stdout={stdout} stderr={}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            });
-            (output.status.success(), verdict)
-        };
+    let verifier_bin = compile_and_locate_external_verifier();
     let trusted_pubkey_hex = bundle.public_key_hex.clone();
-    let run_verifier = |payload: &str| -> (bool, serde_json::Value) {
+    let run_verifier_with_args = |payload: &str, extra_args: &[&str]| -> (bool, Value) {
+        invoke_photonic_h5_verifier(&verifier_bin, payload, extra_args)
+    };
+    let run_verifier = |payload: &str| -> (bool, Value) {
         run_verifier_with_args(payload, &["--trusted-pubkey-hex", &trusted_pubkey_hex])
     };
 
@@ -2129,6 +2193,7 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         ok,
         "verificador externo deve aprovar o bundle H5 real: {verdict}"
     );
+    assert_eq!(verdict["schema"], PHOTONIC_H5_VERDICT_SCHEMA);
     assert_eq!(verdict["status"], "PASS");
     assert_eq!(verdict["act_digest_hex"], bundle.act_digest_hex);
     assert_eq!(
@@ -2266,6 +2331,24 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         .replace_range(0..1, &flipped.to_string());
     let (ok_sig, v_sig) = run_verifier(&serde_json::to_string(&tampered_sig).unwrap());
     assert!(!ok_sig && v_sig["status"] == "FAIL_CLOSED");
+
+    // Passo 7c: Campo desconhecido e chave JSON duplicada devem falhar fechado
+    let mut with_unknown: Value = serde_json::to_value(&bundle).expect("converter bundle em Value");
+    with_unknown
+        .as_object_mut()
+        .expect("objeto raiz")
+        .insert("extra_rogue_field".to_string(), serde_json::json!(true));
+    let (ok_unk, v_unk) = run_verifier(&serde_json::to_string(&with_unknown).unwrap());
+    assert!(!ok_unk && v_unk["status"] == "FAIL_CLOSED");
+
+    let compact_json = serde_json::to_string(&bundle).expect("serializar bundle compacto");
+    let with_duplicate = format!(
+        "{{\"h5_root_hex\":\"{}\",{}",
+        "c".repeat(64),
+        &compact_json[1..]
+    );
+    let (ok_dup, v_dup) = run_verifier(&with_duplicate);
+    assert!(!ok_dup && v_dup["status"] == "FAIL_CLOSED");
 }
 
 #[tokio::test]

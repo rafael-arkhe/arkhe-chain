@@ -575,3 +575,289 @@ def test_authority_token_sign_asi2_requires_human_escalation_budget_fail_closed(
             requested_c2_level=2,
             human_escalation_budget=None,
         )
+
+
+def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exhausted() -> None:
+    """Teste consumidor fail-closed: authorize_stage_promotion() para ASI-2/ASI-3 impõe HumanEscalationBudget."""
+    import hashlib
+
+    from arkhe_runtime.aaca_operational_seams import AacaCompetenceReceiptRef, AacaEpistemicState
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.experiment_contract import (
+        AcceptanceCriteria,
+        ActorIdentity,
+        CodeIdentity,
+        DatasetIdentity,
+        EnvironmentIdentity,
+        ExperimentManifest,
+        ModelIdentity,
+        OperationalLimits,
+        PromptConfigIdentity,
+    )
+    from arkhe_runtime.operational_governance import (
+        AACA_REQUIRED_TRANSITION_GATES,
+        AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+        AGI_TRANSITION_PRECONDITION_KEYS,
+        OPERATIONAL_GOVERNANCE_VERSION,
+        AacaTransitionEvidence,
+        AgiToAsiPreconditionSnapshot,
+        AgiToAsiTransitionError,
+        AutonomyStage,
+        CapabilityVsAuthorityGate,
+        CascadeRevocationSlaEvidence,
+        ConstitutionalTransitionCheck,
+        OperationalGovernanceController,
+        RootPolicy,
+        TransitionGatePreconditions,
+        issue_capability_token,
+        sign_preregistered_manifest,
+    )
+
+    now_sec = 1_760_000_000
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-asi2-promo-budget-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_l8_promotion"),
+        allowed_actions=("promote_stage_l7", "promote_stage_l8"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = ExperimentManifest(
+        experiment_id="exp-asi2-promo-budget",
+        model=ModelIdentity(model_id="arkhe-asi2-subject", model_digest="b" * 64, version="5.0"),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="c" * 40,
+            code_digest="c" * 64,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest="d" * 64,
+            config_digest="e" * 64,
+            tools=("action_gate", "effect_ledger"),
+            parameters={"temperature": 0.0},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="ds-asi2-promo",
+            dataset_digest="f" * 64,
+            split="dev_and_held_out",
+            seeds=(11, 23),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest="1" * 64,
+            hardware_spec="cpu-x86_64-sandbox-qualified",
+            hardware_digest="2" * 64,
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox-qualified",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="ops-executor-1",
+            role="executor",
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="independent-effect-verifier",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-independent-verifier",
+            process_id="proc-independent-verifier",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=OPERATIONAL_GOVERNANCE_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("envelope_valid", "capability_valid", "verified_receipt"),
+            refutation_conditions=("unverified_effect", "regime_shift", "envelope_breach"),
+            declared_scope="bounded_operational_execution",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=now_sec - 100,
+    )
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest="a" * 64,
+        authority_grant_digest="b" * 64,
+    )
+
+    aaca_evidence = AacaTransitionEvidence(
+        receipt_ref=AacaCompetenceReceiptRef(
+            algorithm_card_digest=hashlib.sha256(b"asi2-promo-card:A3").hexdigest(),
+            gate_verdicts_digest=hashlib.sha256(b"asi2-promo-gates:A-G0..A-G8").hexdigest(),
+            derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+            required_containment_level="L5",
+            algorithm_id="A3",
+            gate_id="A-G8",
+            signed_finality_receipt_digest=hashlib.sha256(b"asi2-promo-finality:v1").hexdigest(),
+        ),
+        approved_gates=AACA_REQUIRED_TRANSITION_GATES,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        s4_derivation_digest=hashlib.sha256(b"asi2-promo-s4:v1").hexdigest(),
+    )
+    constitutional_check = ConstitutionalTransitionCheck(
+        phi_c=0.85,
+        declared_effect="prepare_release",
+        target_scope="asi_stage_transition",
+    )
+    cascade_sla = CascadeRevocationSlaEvidence(
+        physical_p99_ms=35.0,
+        federated_p99_ms=180.0,
+        sample_count=32,
+        physical_sla_ms=100.0,
+        federated_sla_ms=500.0,
+        telemetry_source="verified_external_probe",
+        evidence_digest=hashlib.sha256(b"asi2-promo-cascade-sla:v1").hexdigest(),
+    )
+    snapshot = AgiToAsiPreconditionSnapshot(
+        global_agi_validated=True,
+        softspace2_frozen_25_of_25=True,
+        dual_tee_h3_kill_switch_under_100ms=True,
+        federation_l9_l10_contract_aligned_100pct=True,
+        eu_ai_act_art55_signed_off=True,
+        g55_anti_sandbagging_verified=True,
+        corrigibility_scale_stress_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"asi2-promo-snap:{key}".encode()).hexdigest()
+            for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+    preconditions = TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"asi2-promo-pre:{key}".encode()).hexdigest()
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        go_no_go_snapshot=snapshot,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+    cap_token = issue_capability_token(
+        token_id="cap-tok-asi2-promo",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=now_sec - 10,
+        expires_at=now_sec + 600,
+        nonce="nonce-asi2-promo-1",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=snapshot,
+    )
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+    )
+    # 1. Promove ASI-0 -> ASI-1 normalmente.
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_1,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=cap_token,
+        now=now_sec,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+        non_shadow_authority_token=True,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    # 2. Promoção ASI-1 -> ASI-2 sem HumanEscalationBudget falha fechado em HOLD.
+    with pytest.raises(AgiToAsiTransitionError) as exc_missing:
+        controller.authorize_stage_promotion(
+            target_stage=AutonomyStage.ASI_2,
+            promotion_gate=promo_gate,
+            manifest=manifest,
+            capability_token=cap_token,
+            now=now_sec,
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            non_shadow_authority_token=True,
+            human_escalation_budget=None,
+        )
+    assert exc_missing.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    # 3. Com HumanEscalationBudget exaurido -> falha fechado em HOLD sem avançar estágio.
+    tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=1,
+            review_sla_ms=10_000,
+        )
+    )
+    tracker.record_escalation(
+        "esc-asi2-promo-exhausted",
+        scope="asi_l8_promotion",
+        now_unix_ms=now_sec * 1000,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_exhausted:
+        controller.authorize_stage_promotion(
+            target_stage=AutonomyStage.ASI_2,
+            promotion_gate=promo_gate,
+            manifest=manifest,
+            capability_token=cap_token,
+            now=now_sec,
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            non_shadow_authority_token=True,
+            human_escalation_budget=tracker,
+            escalation_now_unix_ms=now_sec * 1000 + 500,
+        )
+    assert exc_exhausted.value.reason == HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    # 4. Com HumanEscalationBudget saudável -> promoção ASI-1 -> ASI-2 é autorizada.
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=10_000,
+        )
+    )
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_2,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=cap_token,
+        now=now_sec,
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        non_shadow_authority_token=True,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=now_sec * 1000 + 1_000,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_2

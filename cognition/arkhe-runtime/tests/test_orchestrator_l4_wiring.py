@@ -3150,7 +3150,7 @@ def test_asm_retire_blocked_when_action_gate_denies():
             action=action,
         )
 
-    from arkhe_runtime.autonomous_state_manager import AsmStateStatus
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
 
     gate_client = ActionGateClient(executor=_denying_executor)
     cycle = AgenticCognitiveCycle(
@@ -3244,7 +3244,7 @@ def test_asm_transition_emits_verifiable_receipt():
             seam_s7_approved=True,
         )
 
-    from arkhe_runtime.autonomous_state_manager import AsmStateStatus
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
 
     gate_client = ActionGateClient(executor=_approving_executor)
     cycle = AgenticCognitiveCycle(
@@ -3297,7 +3297,7 @@ def test_asm_transition_emits_verifiable_receipt():
 
 def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
     """Guardrail 1 (ASM-G1..G3): decide() aciona AutonomousStateManager canônico mediado por ActionGate sem deleção destrutiva."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3399,7 +3399,7 @@ def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
 
 def test_cycle_decide_invokes_asm_without_destructive_delete():
     from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3530,7 +3530,7 @@ def test_cycle_decide_blocks_asm_retirement_without_action_gate_receipt() -> Non
         ActionType,
         LocalActionGateSimulator,
     )
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3950,7 +3950,7 @@ _ASM_WORKING_MEMORY_FIXTURE_CASES: tuple[dict[str, object], ...] = (
 
 def test_asm_b1_retention_under_uncertainty() -> None:
     """ASM B1: retém hipóteses sob incerteza elevada sem descarte prematuro via `AutonomousStateManager` canônico."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmStateStatus,
         AutonomousStateManager,
     )
@@ -3993,7 +3993,7 @@ def test_asm_b1_retention_under_uncertainty() -> None:
 
 def test_asm_b2_retropropagated_relevance() -> None:
     """ASM B2: pista causal tardia retropropaga relevância e resolve incerteza de estado retido."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AutonomousStateManager,
@@ -4026,7 +4026,7 @@ def test_asm_b2_retropropagated_relevance() -> None:
 
 def test_asm_b3_non_destructive_retirement() -> None:
     """ASM B3: aposentadoria move estado para `RETIRED` com ponteiro imutável sem deleção."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AutonomousStateManager,
@@ -4056,7 +4056,7 @@ def test_asm_b3_non_destructive_retirement() -> None:
 
 def test_asm_b4_candidate_act_action_gate_receipt_fail_closed() -> None:
     """ASM B4 (ASM-G3): bloqueia aposentadoria silenciosa ou veto do ActionGate em modo fail-closed."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmTransitionProposal,
@@ -4109,7 +4109,7 @@ def test_asm_b4_candidate_act_action_gate_receipt_fail_closed() -> None:
 
 def test_asm_b5_active_working_memory_vs_passive_rag() -> None:
     """ASM B5: working memory ativa revisa estado e saliência no tempo (distinta de RAG passivo)."""
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
 
     asm = AutonomousStateManager(max_active_slots=3)
     asm.retain_with_uncertainty(
@@ -4142,7 +4142,7 @@ def test_asm_b5_active_working_memory_vs_passive_rag() -> None:
 
 def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
     """ASM B6: sob pressão de capacidade, respeita teto de slots e preserva trilha auditável."""
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
 
     asm = AutonomousStateManager(
         max_active_slots=2,
@@ -4151,9 +4151,24 @@ def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
     )
     report = asm.evaluate_cycle(
         [
-            {"slot_id": "s1", "uncertainty": 0.08, "relevance_score": 0.20, "provenance_refs": ("t:1",)},
-            {"slot_id": "s2", "uncertainty": 0.75, "relevance_score": 0.40, "provenance_refs": ("t:2",)},
-            {"slot_id": "s3", "uncertainty": 0.09, "relevance_score": 0.90, "provenance_refs": ("t:3",)},
+            {
+                "slot_id": "s1",
+                "uncertainty": 0.08,
+                "relevance_score": 0.20,
+                "provenance_refs": ("t:1",),
+            },
+            {
+                "slot_id": "s2",
+                "uncertainty": 0.75,
+                "relevance_score": 0.40,
+                "provenance_refs": ("t:2",),
+            },
+            {
+                "slot_id": "s3",
+                "uncertainty": 0.09,
+                "relevance_score": 0.90,
+                "provenance_refs": ("t:3",),
+            },
         ],
         mutate=True,
     )
@@ -4172,7 +4187,7 @@ def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
         filter_suite_cases_by_domain,
         load_asm_benchmark_suite,
     )
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.orchestrator import SimulatedBody
 
     # Fonte única ASM: `suite.jsonl` não deve conter casos duplicados de `asm_working_memory`.
@@ -4309,7 +4324,7 @@ def test_asm_claim_registry_export() -> None:
 
 def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_and_depth():
     """Guardrail 1: handoff cross-instância do `AutonomousStateManager` acoplado ao `AgenticCognitiveCycle`."""
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.episodic_memory import (
         CrossInstanceContinuityProtocol,
         SelfReferenceContinuityError,
@@ -4540,7 +4555,7 @@ def test_decide_forbids_unmediated_working_memory_mutation():
         ActionGateReceipt,
         LocalActionGateSimulator,
     )
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.episodic_memory import keccak256_hex
 
     signal = [

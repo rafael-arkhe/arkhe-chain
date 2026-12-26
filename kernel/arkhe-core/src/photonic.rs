@@ -16,8 +16,7 @@
 //!   para validação fail-closed via `SignedPolicyBundle` acoplado ao `ContainmentGate`;
 //! - Contrato canônico único [`PhotonicH5BundleV1`] (`arkhe-photonic-h5-bundle/v1`, AKG-CBOR-v1 +
 //!   BLAKE3 com separadores `AKG:PHOTONIC:*` + Ed25519, gNMI `<= 100 ms` e tripwire `PHOT-I12`)
-//!   para auditoria por verificadores externos independentes (`photonic-h5-verifier` e
-//!   `scripts/verify_photonic_receipt_v1_h5.py`);
+//!   para auditoria pelo verificador externo TCB `verification/crates/photonic-h5-verifier`;
 //! - Contrato canônico único [`PhotonicEvidenceProvider`] com [`GnmiTelemetrySample`]
 //!   (`<= 100 ms`, `u64` `pre_fec_ber_e12` sem ponto flutuante) e [`OpticalIoFingerprint`]
 //!   para reconciliação fail-closed em `ContainmentGate::authorize_photonic_act_with_evidence`.
@@ -95,7 +94,7 @@ pub const PHOTONIC_H5_BUNDLE_DOMAIN: &[u8] = b"AKG:PHOTONIC:H5_BUNDLE:v1\0";
 /// Schema canônico do bundle externo `H5` de finalidade fotônica.
 pub const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
 
-/// Schema canônico do veredito emitido pelos verificadores externos independentes do bundle `H5`.
+/// Schema canônico do veredito JSON emitido pelo verificador externo `photonic-h5-verifier`.
 pub const PHOTONIC_H5_VERDICT_SCHEMA: &str = "arkhe-photonic-h5-verification-verdict/v1";
 
 /// Cadência máxima obrigatória de streaming gNMI (100 ms).
@@ -1153,9 +1152,9 @@ pub struct PhotonicH5V1EnvelopeView {
     pub causal_parents_hex: Vec<String>,
 }
 
-/// Pacote JSON canônico `H5` de finalidade fotônica verificado pelos verificadores externos
-/// independentes (`verification/crates/photonic-h5-verifier` e
-/// `scripts/verify_photonic_receipt_v1_h5.py`, sem importar `PhotonicFinalitySink` ou `arkhe-kernel`).
+/// Pacote JSON canônico único `H5` (`arkhe-photonic-h5-bundle/v1`) de finalidade fotônica
+/// verificado exclusivamente pelo verificador externo TCB `verification/crates/photonic-h5-verifier`
+/// (sem importar `PhotonicFinalitySink`, `arkhe-core` ou `arkhe-kernel`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhotonicH5BundleV1 {
