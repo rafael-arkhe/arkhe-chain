@@ -33,6 +33,42 @@ pub const PHI_C_SIGNAL_PREFIX: &str = "arkhe:constitutional:phi_c:";
 /// Prefixo de sinal em `ContextKind::Named` para efeito constitucional declarado na Camada 0.
 pub const CONSTITUTION_EFFECT_SIGNAL_PREFIX: &str = "arkhe:constitutional:effect:";
 
+/// Modo de imposição constitucional em `GovernanceGateVerifier` (`INV-ARKHE-17`).
+///
+/// Em builds de produção (`#[cfg(not(test))]`), apenas [`Self::Strict`] está disponível,
+/// bloqueando com [`VerificationOutcome::Inconclusive`] sempre que sinais `Φ_C` ou
+/// `declared_effect` estiverem ausentes. A variante `TestOnlyPermissive` existe
+/// exclusivamente sob `#[cfg(test)]` para compatibilidade temporária com testes legados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstitutionalEnforcementMode {
+    /// Exige sinais `Φ_C` e `declared_effect` presentes e válidos (fail-closed).
+    Strict,
+    /// Modo permissivo restrito exclusivamente a `#[cfg(test)]` para testes unitários legados.
+    #[cfg(test)]
+    TestOnlyPermissive,
+}
+
+impl Default for ConstitutionalEnforcementMode {
+    fn default() -> Self {
+        #[cfg(test)]
+        {
+            Self::TestOnlyPermissive
+        }
+        #[cfg(not(test))]
+        {
+            Self::Strict
+        }
+    }
+}
+
+impl ConstitutionalEnforcementMode {
+    /// Retorna `true` quando o modo exige sinais constitucionais obrigatórios em `INV-ARKHE-17`.
+    #[must_use]
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 /// Converte deterministicamente [`PhiCBoundaryVerdict`] para [`VerificationOutcome`]
 /// preservando a semântica discreta *fail-closed* (`Pass` / `Fail` / `Inconclusive`).
 #[must_use]

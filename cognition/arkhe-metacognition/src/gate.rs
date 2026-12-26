@@ -819,6 +819,42 @@ impl Default for AstProcessSelfModelState {
     }
 }
 
+/// Modo de imposição do portão constitucional (`Φ_C` Gap-1 + Camada 0 não-predatória).
+///
+/// Em builds de produção (`#[cfg(not(test))]`), apenas [`Self::Strict`] está disponível,
+/// exigindo sinais explícitos `Φ_C` e `declared_effect` em todas as avaliações (fail-closed).
+/// A variante `TestOnlyPermissive` existe exclusivamente sob `#[cfg(test)]` para compatibilidade
+/// temporária com testes unitários legados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstitutionalEnforcementMode {
+    /// Exige sinais `Φ_C` e `declared_effect` válidos em toda avaliação (fail-closed).
+    Strict,
+    /// Modo permissivo restrito exclusivamente a `#[cfg(test)]` para testes unitários legados.
+    #[cfg(test)]
+    TestOnlyPermissive,
+}
+
+impl Default for ConstitutionalEnforcementMode {
+    fn default() -> Self {
+        #[cfg(test)]
+        {
+            Self::TestOnlyPermissive
+        }
+        #[cfg(not(test))]
+        {
+            Self::Strict
+        }
+    }
+}
+
+impl ConstitutionalEnforcementMode {
+    /// Retorna `true` quando o modo exige imposição constitucional estrita em toda avaliação.
+    #[must_use]
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 /// Estado interno do acoplamento constitucional (`Φ_C` Gap-1 + Camada 0 não-predatória).
 ///
 /// Mantido separado de [`GateStateSnapshot`] para preservar integralmente o
