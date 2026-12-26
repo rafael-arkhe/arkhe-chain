@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use crate::{ConvergenceBounds, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE};
+use crate::{
+    ConvergenceBounds, NumericalEnvelope, StepMetrics, WindingAccumulatorState, FIXED_POINT_SCALE,
+};
 use arkhe_core::{hash_blake3, Digest32};
 use k256::schnorr::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,8 @@ struct CanonicalConvergenceBounds {
     max_loss_delta_fp: i64,
     max_weight_norm_fp: u64,
     min_entropy_fp: u64,
+    #[serde(skip_serializing_if = "NumericalEnvelope::is_default")]
+    numerical_envelope: NumericalEnvelope,
 }
 
 #[derive(Serialize)]
@@ -461,6 +465,7 @@ pub fn compute_policy_digest(bounds: &ConvergenceBounds) -> Result<Digest32, Rsi
         max_loss_delta_fp: bounds.max_loss_delta_fp,
         max_weight_norm_fp: bounds.max_weight_norm_fp,
         min_entropy_fp: bounds.min_entropy_fp,
+        numerical_envelope: bounds.numerical_envelope,
     };
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|e| RsiEvidenceError::Serialization(e.to_string()))?;
