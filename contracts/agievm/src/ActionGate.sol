@@ -930,9 +930,9 @@ contract ActionGate {
         );
     }
 
-    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL`) vinculada a um recibo BitLLM
-    ///         com atestação TEE e política de microkernel, ancorando `AttestedEvidentiaryAnchoring` no
-    ///         `WormGraphReceiptAnchor` em modo estritamente fail-closed.
+    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL` e `ActionType.STATE_TRANSITION`)
+    ///         vinculada a um recibo BitLLM com atestação TEE e política de microkernel, ancorando
+    ///         `AttestedEvidentiaryAnchoring` no `WormGraphReceiptAnchor` em modo estritamente fail-closed.
     function executeRequestV2WithBitLlmReceipt(
         ActionRequestV2 calldata req,
         IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
