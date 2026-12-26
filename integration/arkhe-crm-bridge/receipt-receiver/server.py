@@ -44,6 +44,19 @@ MAX_BODY_BYTES = 1_048_576
 MAX_BATCH_EVENTS = 200
 ALLOWED_TOP_KEYS = frozenset({"schema", "events"})
 ALLOWED_EVENT_KEYS = frozenset({"event_id", "request_hash", "checkpoint_hash", "consumed_at"})
+ALLOWED_VAULT_ROOT_KEYS = frozenset(
+    {
+        "clients",
+        "signing_secret",
+        "issuer",
+        "audience",
+        "token_ttl_seconds",
+        "dead_letter_webhook_url",
+    }
+)
+ALLOWED_OAUTH_CLIENT_KEYS = frozenset({"secret", "scopes"})
+ALLOWED_JWT_HEADER_KEYS = frozenset({"alg", "typ"})
+ALLOWED_TOKEN_REQUEST_KEYS = frozenset({"grant_type", "client_id", "client_secret", "scope"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
