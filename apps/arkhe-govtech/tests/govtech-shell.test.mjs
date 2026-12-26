@@ -1796,7 +1796,7 @@ test('GovtechShell: logout fail-closed via useLogoutAction e retry travado com i
   );
   assert.match(
     appSrc,
-    /if\s*\(\s*!data\s*\)\s*return\s*<div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">[\s\S]*?<button\s+type="button"\s+disabled=\{q\.isFetching\}\s+onClick=\{\(\)\s*=>\s*void\s+q\.refetch\(\)\}>Tentar novamente<\/button>/,
-    'botão Tentar novamente no erro de carregamento de components/govtech-app.tsx deve declarar type="button" e disabled={q.isFetching}',
+    /if\s*\(\s*!data\s*\)\s*return\s*<div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">[\s\S]*?<button\s+type="button"\s+disabled=\{q\.isFetching\}\s+onClick=\{\(\)\s*=>\s*void\s+q\.refetch\(\)\}>\{q\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}<\/button>/,
+    'botão Tentar novamente no erro de carregamento de components/govtech-app.tsx deve declarar type="button", disabled={q.isFetching} e label condicional "Tentando novamente…"',
   );
 });

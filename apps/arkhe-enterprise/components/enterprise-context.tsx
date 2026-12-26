@@ -242,7 +242,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
           disabled={enterpriseQuery.isFetching}
           onClick={() => void enterpriseQuery.refetch()}
         >
-          Tentar novamente
+          {enterpriseQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
         </button>
       </div>
     );

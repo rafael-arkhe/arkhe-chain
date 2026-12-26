@@ -268,4 +268,70 @@ contract ActionGateOpenWeightAdvisoryOnlyTest is Test {
         registry.promote("arkhe-core", "1.0.0");
         assertEq(registry.activeModelId(), modelId);
     }
+
+    /// @notice Teste consumidor: `setOpenWeightSpec` rejeita `weightsHash == 0`, exige
+    ///         `_openWeightBundleSpecs[modelId].configured == true` (com hash sincronizado)
+    ///         e bloqueia sobrescrita após binding.
+    function test_setOpenWeightSpec_reverts_without_bundle_or_on_overwrite() public {
+        registry.setModel(OPEN_WEIGHT_MODEL_ID, address(openWeightModel));
+
+        // 1. Rejeita weightsHash == 0.
+        vm.expectRevert(ModelRegistry.InvalidWeightsHash.selector);
+        registry.setOpenWeightSpec(
+            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, bytes32(0)
+        );
+
+        // 2. Rejeita quando _openWeightBundleSpecs[modelId].configured == false.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IModelVersionPromotionTarget.OpenWeightBundleRequired.selector, OPEN_WEIGHT_MODEL_ID
+            )
+        );
+        registry.setOpenWeightSpec(
+            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, INTEGRITY_HASH
+        );
+
+        // 3. Após vincular OpenWeightBundleSpec, weightsHash divergente falha fechado.
+        registry.bindOpenWeightBundleSpec(
+            OPEN_WEIGHT_MODEL_ID,
+            PROVENANCE_HASH,
+            INTEGRITY_HASH,
+            IModelVersionPromotionTarget.AgencyThreshold.ADVISORY_ONLY,
+            true
+        );
+        bytes32 mismatchedWeights = keccak256("sha256:mismatched-weights-hash");
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ModelRegistry.ModelWeightsHashMismatch.selector,
+                OPEN_WEIGHT_MODEL_ID,
+                INTEGRITY_HASH,
+                mismatchedWeights
+            )
+        );
+        registry.setOpenWeightSpec(
+            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, mismatchedWeights
+        );
+
+        // 4. Binding válido sincronizado com o bundle sucede exatamente uma vez.
+        registry.setOpenWeightSpec(
+            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, INTEGRITY_HASH
+        );
+        ModelRegistry.OpenWeightSpec memory bound = registry.openWeightSpec(OPEN_WEIGHT_MODEL_ID);
+        assertTrue(bound.isOpenWeight);
+        assertEq(uint8(bound.allowedInterface), uint8(ModelRegistry.AllowedInterface.EPISTEMIC_ONLY));
+        assertEq(bound.weightsHash, INTEGRITY_HASH);
+
+        // 5. Tentativa de sobrescrita após binding falha fechado com OpenWeightSpecAlreadyBound.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IModelVersionPromotionTarget.OpenWeightSpecAlreadyBound.selector, OPEN_WEIGHT_MODEL_ID
+            )
+        );
+        registry.setOpenWeightSpec(
+            OPEN_WEIGHT_MODEL_ID,
+            false,
+            ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE,
+            INTEGRITY_HASH
+        );
+    }
 }

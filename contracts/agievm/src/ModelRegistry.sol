@@ -248,7 +248,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         return _openWeightSpecs[modelId];
     }
 
-    /// @notice Vincula a especificação open-weight e a interface operacional permitida sob governança.
+    /// @notice Vincula imutavelmente a especificação open-weight e a interface operacional permitida sob governança.
+    /// @dev Mantém a ABI atual por compatibilidade temporária, exigindo `weightsHash` não nulo,
+    ///      `_openWeightBundleSpecs[modelId].configured == true` (com hash sincronizado) e bloqueando sobrescrita.
     function setOpenWeightSpec(
         bytes32 modelId,
         bool isOpenWeight,
@@ -256,6 +258,13 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         bytes32 weightsHash
     ) external onlyGovernance {
         if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (weightsHash == bytes32(0)) revert InvalidWeightsHash();
+        OpenWeightBundleSpec storage bundle = _openWeightBundleSpecs[modelId];
+        if (!bundle.configured) revert OpenWeightBundleRequired(modelId);
+        if (_openWeightSpecs[modelId].weightsHash != bytes32(0)) revert OpenWeightSpecAlreadyBound(modelId);
+        if (weightsHash != bundle.integrityHash) {
+            revert ModelWeightsHashMismatch(modelId, bundle.integrityHash, weightsHash);
+        }
         _openWeightSpecs[modelId] =
             OpenWeightSpec({isOpenWeight: isOpenWeight, allowedInterface: allowedInterface, weightsHash: weightsHash});
         emit OpenWeightSpecBound(modelId, isOpenWeight, allowedInterface, weightsHash);

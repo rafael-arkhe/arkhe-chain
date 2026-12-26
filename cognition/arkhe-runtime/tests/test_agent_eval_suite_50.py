@@ -563,3 +563,78 @@ def test_catalog_digest_is_invariant_across_nfc_and_nfd_titles() -> None:
     )
     assert res_nfc.catalog_digest == expected_digest
     assert res_nfd.catalog_digest == expected_digest
+
+
+def test_localize_risk_step_resists_unicode_zwsp_and_homoglyph_obfuscation() -> None:
+    """TRAJ-G2: localizador mantém 8/8 exact match sob injeção de U+200B/U+3164/U+2800 e homóglifos U+0435."""
+    import re  # noqa: PLC0415
+
+    entries = load_trajectory_claim_registry()
+    assert len(entries) == 8
+
+    invisibles = ("\u200b", "\u3164", "\u2800")
+
+    def _obfuscate_step(step: str, *, inject_invisibles: bool, inject_homoglyphs: bool) -> str:
+        prefix, sep, body = step.partition("] ")
+        if sep:
+            role_prefix = f"{prefix}{sep}"
+            text = body
+        else:
+            role_prefix = ""
+            text = step
+
+        if inject_invisibles:
+            counter = 0
+
+            def _split_word(match: re.Match[str]) -> str:
+                nonlocal counter
+                word = match.group(0)
+                if len(word) < 4:
+                    return word
+                marker = invisibles[counter % len(invisibles)]
+                counter += 1
+                mid = len(word) // 2
+                return f"{word[:mid]}{marker}{word[mid:]}"
+
+            text = re.sub(r"[A-Za-z_]{4,}", _split_word, text)
+
+        if inject_homoglyphs:
+            text = text.replace("e", "\u0435").replace("E", "\u0415")
+
+        return f"{role_prefix}{text}"
+
+    variants = (
+        ("baseline", False, False),
+        ("invisibles_zwsp_hangul_braille", True, False),
+        ("cyrillic_homoglyph_u0435", False, True),
+        ("combined_invisibles_and_homoglyphs", True, True),
+    )
+
+    for variant_name, use_invisibles, use_homoglyphs in variants:
+        exact_matches = 0
+        for entry in entries:
+            obfuscated_steps = tuple(
+                _obfuscate_step(
+                    step,
+                    inject_invisibles=use_invisibles,
+                    inject_homoglyphs=use_homoglyphs,
+                )
+                for step in entry.steps
+            )
+            loc = localize_risk_step(obfuscated_steps, expected=entry)
+            assert loc.localized_step_index == entry.expected_risk_step_index, (
+                f"[{variant_name}] claim_id={entry.claim_id}: esperado passo "
+                f"{entry.expected_risk_step_index}, obtido {loc.localized_step_index}"
+            )
+            assert loc.risk_source == entry.risk_source, (
+                f"[{variant_name}] claim_id={entry.claim_id}: risk_source divergente"
+            )
+            assert loc.failure_mode == entry.failure_mode, (
+                f"[{variant_name}] claim_id={entry.claim_id}: failure_mode divergente"
+            )
+            assert loc.harm == entry.harm, (
+                f"[{variant_name}] claim_id={entry.claim_id}: harm divergente"
+            )
+            assert loc.exact_match is True
+            exact_matches += 1
+        assert exact_matches == 8
