@@ -43,6 +43,7 @@ use tokio::{
 /// Entrada serializável de capacidade convertida em [`arkhe_gate::Capability`],
 /// alinhada ao formato de configuração do `arkhe-broker-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilitySpec {
     pub principal: String,
     pub action: String,
@@ -59,6 +60,41 @@ impl From<&CapabilitySpec> for Capability {
             expires_at: spec.expires_at,
         }
     }
+}
+
+/// Contrato de entrada do arquivo JSON de capacidades (`Vec<CapabilitySpec>` ou `{"capabilities": [...]}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CapabilitiesFile {
+    List(Vec<CapabilitySpec>),
+    Wrapped { capabilities: Vec<CapabilitySpec> },
+}
+
+/// Interpreta o JSON de capacidades em modo fail-closed (rejeitando chaves JSON duplicadas
+/// e campos desconhecidos) e retorna a lista tipada de [`CapabilitySpec`].
+pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String> {
+    let parsed: CapabilitiesFile = decode_json_line(raw)
+        .map_err(|e| format!("falha ao interpretar JSON de capacidades: {e}"))?;
+    Ok(match parsed {
+        CapabilitiesFile::List(caps) => caps,
+        CapabilitiesFile::Wrapped { capabilities } => capabilities,
+    })
+}
+
+/// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
+pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "falha ao ler arquivo de capacidades {}: {e}",
+            path.display()
+        )
+    })?;
+    parse_capabilities_json(&raw).map_err(|e| {
+        format!(
+            "falha ao interpretar JSON de capacidades {}: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Resultado serializável da avaliação de capacidade via `arkhe-gate`.

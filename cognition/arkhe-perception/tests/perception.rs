@@ -103,3 +103,69 @@ fn statistical_feature_encoder_extracts_deterministic_features_and_enforces_boun
     assert_eq!(zero_ent.entropy_bps, 0);
     assert_ne!(zero_ent.representation_digest, f1.representation_digest);
 }
+
+#[test]
+fn perception_rejects_duplicate_json_keys_fail_closed() {
+    use arkhe_cognition_sdk::{HostAdmission, UntrustedModelCandidate};
+    use arkhe_perception::parse_and_extract;
+    use arkhe_perception::structured::{
+        observe_verified_candidate, perception_schema_digest, PERCEPTION_CANDIDATE_KIND,
+    };
+
+    // 1. `parse_and_extract` e `observe` devem falhar fechados para chaves JSON duplicadas
+    // na raiz ou em objetos aninhados (`features`).
+    let duplicate_root = br#"{"modality":"telemetry","temp_c":24.5,"temp_c":99.0}"#;
+    let err = parse_and_extract(duplicate_root)
+        .expect_err("parse_and_extract deve rejeitar chave JSON duplicada na raiz");
+    assert!(
+        err.contains("duplicate JSON key"),
+        "erro deve sinalizar chave JSON duplicada, obtido: {err}"
+    );
+
+    let duplicate_nested =
+        br#"{"modality":"telemetry","features":{"pressure":100,"pressure":200}}"#;
+    let nested_err = parse_and_extract(duplicate_nested)
+        .expect_err("parse_and_extract deve rejeitar chave JSON duplicada aninhada");
+    assert!(
+        nested_err.contains("duplicate JSON key"),
+        "erro aninhado deve sinalizar chave JSON duplicada, obtido: {nested_err}"
+    );
+
+    let (obs, wer) = observe(duplicate_root, None);
+    assert!(
+        obs.rejected,
+        "observe() deve marcar rejected=true para JSON com chave duplicada"
+    );
+    assert_eq!(obs.feature_count, 0);
+    assert!(
+        wer.uncertainty_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("duplicate JSON key"),
+        "nota de incerteza deve registrar rejeição por chave duplicada"
+    );
+
+    // 2. `observe_verified_candidate` deve rejeitar fail-closed payload autenticado pelo host
+    // que contenha chave JSON duplicada (na raiz ou em itens de `facts`).
+    let mut host = HostAdmission::default();
+    let dup_candidate_payloads: &[&[u8]] = &[
+        br#"{"domain":"ops","summary":"ok","facts":[{"key":"k","value":"v"}],"confidence_bps":1000,"confidence_bps":9999}"#,
+        br#"{"domain":"ops","summary":"ok","facts":[{"key":"k","value":"v1","value":"v2"}],"confidence_bps":8000}"#,
+    ];
+    for raw in dup_candidate_payloads {
+        let candidate = UntrustedModelCandidate {
+            model_id: "qwen3-pinned".into(),
+            model_revision: "rev-2026".into(),
+            kind: PERCEPTION_CANDIDATE_KIND.into(),
+            grammar_schema_digest: perception_schema_digest(),
+            payload_bytes: raw.to_vec(),
+            causal_parents: vec![],
+            policy_digest: None,
+        };
+        let (record_hash, reader) = host.admit_model_candidate(&candidate, b"", b"").unwrap();
+        assert!(
+            observe_verified_candidate(record_hash, raw, &reader).is_err(),
+            "observe_verified_candidate deve rejeitar payload com chave JSON duplicada"
+        );
+    }
+}
