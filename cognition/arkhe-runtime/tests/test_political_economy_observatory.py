@@ -462,3 +462,135 @@ def test_viability_observatory_consumes_single_pol_economy_source_with_bargainin
         with pytest.raises(PoliticalEconomyReportError) as reg_err:
             validate_political_economy_report(replace(report, region=forbidden))
         assert reg_err.value.reason == "invalid_region"
+
+
+def test_unified_regime_instrument_roundtrip_pol_g2() -> None:
+    """Teste consumidor obrigatório: abstração única de instrumento e roundtrip sem perda em POL-G2."""
+    import arkhe_runtime.political_economy_observatory as peo
+    import arkhe_runtime.viability_observatory as vo
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    # 1. Fonte única de tipo: sem duplicidade entre EmpiricalRegimeInstrument, RegimeInstrument e MeasurementInstrument.
+    assert peo.RegimeInstrument is peo.EmpiricalRegimeInstrument
+    assert peo.MeasurementInstrument is peo.EmpiricalRegimeInstrument
+    assert vo.MeasurementInstrument is peo.EmpiricalRegimeInstrument
+    assert vo.RegimeInstrument is peo.EmpiricalRegimeInstrument
+    assert vo.EconomicRegimeObservation is peo.EconomicRegimeObservation
+    assert vo.identify_economic_regime_pol_g2 is peo.identify_economic_regime_pol_g2
+    assert peo.identify_economic_regime_pol_g2.__module__ == (
+        "arkhe_runtime.political_economy_observatory"
+    )
+    assert peo.EconomicRegimeObservation.__module__ == (
+        "arkhe_runtime.political_economy_observatory"
+    )
+
+    # 2. Conversão sem perda: PoliticalEconomyReport -> EconomicRegimeObservation -> PoliticalEconomyReport.
+    report_instrument = _make_instrument(instrument_id="ibge-pnad-compute-panel-v1")
+    baseline_report = _make_report(regime_instrument=report_instrument)
+    baseline_report_digest = baseline_report.compute_digest()
+
+    unified_instrument = report_instrument.with_measurement_spec(
+        cadence_days=90,
+        unit="ratio_and_yoy_delta",
+        uncertainty_bps=350,
+        collection_window_utc="2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+    )
+    dims = {
+        "adoption": 0.45,
+        "employment": 0.04,
+        "wages": 0.03,
+        "concentration": 0.30,
+    }
+    obs_from_unified = peo.identify_economic_regime_pol_g2(
+        observation_id="obs-pol-g2-roundtrip-01",
+        dimensions=dims,
+        instrument=unified_instrument,
+        observed_at_utc="2026-12-20T12:00:00Z",
+    )
+
+    # Roundtrip preserva 100% dos metadados de relatório e de medição.
+    roundtripped_instrument = obs_from_unified.instrument
+    assert isinstance(roundtripped_instrument, peo.EmpiricalRegimeInstrument)
+    assert roundtripped_instrument == unified_instrument
+    assert roundtripped_instrument.instrument_name == report_instrument.instrument_name
+    assert roundtripped_instrument.instrument_digest == report_instrument.instrument_digest
+    assert roundtripped_instrument.covered_dimensions == report_instrument.covered_dimensions
+    assert roundtripped_instrument.economic_regime == report_instrument.economic_regime
+    assert roundtripped_instrument.cadence_days == 90
+    assert roundtripped_instrument.unit == "ratio_and_yoy_delta"
+    assert roundtripped_instrument.uncertainty_bps == 350
+    assert (
+        roundtripped_instrument.collection_window_utc
+        == "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z"
+    )
+
+    # Contrato de PoliticalEconomyReport preservado com digest idêntico.
+    roundtripped_report = validate_political_economy_report(
+        _make_report(regime_instrument=roundtripped_instrument)
+    )
+    assert roundtripped_report.compute_digest() == baseline_report_digest
+    assert set(roundtripped_report.to_canonical_payload()["regime_instrument"].keys()) == {
+        "covered_dimensions",
+        "economic_regime",
+        "instrument_digest",
+        "instrument_id",
+        "instrument_name",
+        "methodology",
+        "source_uri",
+    }
+
+    # Contrato fechado POL-G2 e digest determinístico RFC 8785 preservados bit-a-bit.
+    measurement_only = peo.MeasurementInstrument(
+        instrument_id=report_instrument.instrument_id,
+        source_uri=report_instrument.source_uri,
+        methodology=report_instrument.methodology,
+        cadence_days=90,
+        unit="ratio_and_yoy_delta",
+        uncertainty_bps=350,
+        collection_window_utc="2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+    )
+    obs_from_measurement_only = peo.identify_economic_regime_pol_g2(
+        observation_id="obs-pol-g2-roundtrip-01",
+        dimensions=dims,
+        instrument=measurement_only,
+        observed_at_utc="2026-12-20T12:00:00Z",
+    )
+    assert obs_from_unified.observation_digest == obs_from_measurement_only.observation_digest
+    assert obs_from_unified.observation_digest == sha256_jcs_canonical(
+        obs_from_unified.to_canonical_payload()
+    )
+    assert set(obs_from_unified.instrument.to_canonical_dict().keys()) == {
+        "cadence_days",
+        "collection_window_utc",
+        "instrument_id",
+        "methodology",
+        "source_uri",
+        "uncertainty_bps",
+        "unit",
+    }
+
+    # 3. Conversão reversa: EconomicRegimeObservation -> PoliticalEconomyReport sem perda.
+    rehydrated = obs_from_measurement_only.instrument.with_report_metadata(
+        instrument_name="Painel Longitudinal de Adoção, Trabalho e Concentração",
+    )
+    assert rehydrated.cadence_days == 90
+    assert rehydrated.uncertainty_bps == 350
+    assert rehydrated.instrument_digest == sha256_jcs_canonical(
+        obs_from_measurement_only.instrument.to_measurement_dict()
+    )
+    validate_political_economy_report(_make_report(regime_instrument=rehydrated))
+
+    # 4. Fail-closed: instrumento somente de relatório falha em POL-G2; somente de medição falha em PoliticalEconomyReport.
+    with pytest.raises(peo.PoliticalEconomyRegimeError) as pol_g2_err:
+        peo.identify_economic_regime_pol_g2(
+            observation_id="obs-pol-g2-incomplete-instrument",
+            dimensions=dims,
+            instrument=report_instrument,
+            observed_at_utc="2026-12-20T12:00:00Z",
+        )
+    assert pol_g2_err.value.reason == "invalid_measurement_instrument"
+
+    with pytest.raises(PoliticalEconomyReportError) as report_err:
+        validate_political_economy_report(_make_report(regime_instrument=measurement_only))
+    assert report_err.value.reason == "invalid_regime_instrument"
+

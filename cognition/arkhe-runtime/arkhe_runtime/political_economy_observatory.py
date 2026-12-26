@@ -27,7 +27,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Literal
 
@@ -36,11 +36,20 @@ from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     ExperimentContractError,
+    sha256_jcs_canonical,
 )
 
 POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION = "arkhe.f4.political-economy-observatory.v1"
 POLITICAL_ECONOMY_DIGEST_DOMAIN = "ARKHE:F4:POLITICAL_ECONOMY_REPORT:v1"
 POLITICAL_ECONOMY_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+POL_G2_SCHEMA_VERSION = "arkhe.pol-g2.economic-regime.v1"
+POL_G2_EVIDENCE_SCHEMA = "arkhe-evidence-political-economy-regime-observation/v1"
+POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
+    "adoption",
+    "employment",
+    "wages",
+    "concentration",
+)
 POL_G1_BPS_MAX = 10_000
 POL_G1_FORBIDDEN_UNSEGMENTED_CODES: frozenset[str] = frozenset(
     {
@@ -101,6 +110,16 @@ REQUIRED_REGIME_DIMENSIONS: frozenset[EconomicRegimeDimension] = frozenset(
 )
 
 
+class EconomicRegimeKind(str, Enum):
+    """Classificação empírica determinística do regime econômico observado (POL-G2)."""
+
+    BASELINE_STABLE = "BASELINE_STABLE"
+    DIFFUSION_AUGMENTATION = "DIFFUSION_AUGMENTATION"
+    DISPLACEMENT_TRANSITION = "DISPLACEMENT_TRANSITION"
+    CONCENTRATION_SHOCK = "CONCENTRATION_SHOCK"
+    INDETERMINATE = "INDETERMINATE"
+
+
 class PoliticalEconomyReportError(ExperimentContractError):
     """Erro fail-closed na validação ou agregação de `PoliticalEconomyReport`."""
 
@@ -114,20 +133,63 @@ class PoliticalEconomyReportError(ExperimentContractError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+class PoliticalEconomyRegimeError(ExperimentContractError):
+    """Rejeição fail-closed do gate POL-G2 (Identificação de Regime Econômico)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "pol_g2_economic_regime_violation",
+        invariant: str = "F0-I08",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+_DEFAULT_COVERED_DIMENSIONS: tuple[EconomicRegimeDimension, ...] = (
+    EconomicRegimeDimension.ADOPTION,
+    EconomicRegimeDimension.EMPLOYMENT,
+    EconomicRegimeDimension.WAGES,
+    EconomicRegimeDimension.CONCENTRATION,
+)
+
+
 @dataclass(frozen=True)
 class EmpiricalRegimeInstrument:
-    """Instrumento empírico declarado para identificação do regime econômico (POL-G2)."""
+    """Abstração única e tipada de instrumento empírico de regime econômico (POL-G2).
+
+    Unifica os metadados declarados de relatório (`PoliticalEconomyReport`) e a
+    especificação de medição empírica (`EconomicRegimeObservation`) sem duplicidade
+    de tipos, preservando serialização canônica determinística e digest RFC 8785.
+    """
 
     instrument_id: str
-    instrument_name: str
-    methodology: str
-    covered_dimensions: tuple[EconomicRegimeDimension, ...]
     source_uri: str
-    instrument_digest: str
+    methodology: str
+    instrument_name: str | None = None
+    covered_dimensions: tuple[EconomicRegimeDimension, ...] = _DEFAULT_COVERED_DIMENSIONS
+    instrument_digest: str | None = None
     economic_regime: str = "observed_empirical"
+    cadence_days: int | None = None
+    unit: str | None = None
+    uncertainty_bps: int | None = None
+    collection_window_utc: str | None = None
 
-    def to_canonical_dict(self) -> dict[str, Any]:
-        """Serializa o instrumento declarado em dicionário canônico determinístico."""
+    def has_measurement_spec(self) -> bool:
+        """Indica se todos os campos de medição POL-G2 estão preenchidos."""
+        return (
+            self.cadence_days is not None
+            and self.unit is not None
+            and self.uncertainty_bps is not None
+            and self.collection_window_utc is not None
+        )
+
+    def has_report_metadata(self) -> bool:
+        """Indica se os metadados obrigatórios de `PoliticalEconomyReport` estão preenchidos."""
+        return self.instrument_name is not None and self.instrument_digest is not None
+
+    def to_report_dict(self) -> dict[str, Any]:
+        """Serializa os 7 campos canônicos do instrumento para `PoliticalEconomyReport`."""
         dims = sorted(
             dim.value if isinstance(dim, EconomicRegimeDimension) else str(dim)
             for dim in self.covered_dimensions
@@ -142,9 +204,205 @@ class EmpiricalRegimeInstrument:
             "source_uri": self.source_uri,
         }
 
+    def to_measurement_dict(self) -> dict[str, Any]:
+        """Serializa os 7 campos canônicos fechados do instrumento de medição POL-G2."""
+        if not self.has_measurement_spec():
+            raise PoliticalEconomyRegimeError(
+                "EmpiricalRegimeInstrument exige cadence_days, unit, uncertainty_bps e "
+                "collection_window_utc para serialização POL-G2.",
+                reason="invalid_measurement_instrument",
+                invariant="F0-I08",
+            )
+        assert self.cadence_days is not None
+        assert self.uncertainty_bps is not None
+        return {
+            "cadence_days": int(self.cadence_days),
+            "collection_window_utc": self.collection_window_utc,
+            "instrument_id": self.instrument_id,
+            "methodology": self.methodology,
+            "source_uri": self.source_uri,
+            "uncertainty_bps": int(self.uncertainty_bps),
+            "unit": self.unit,
+        }
 
-# Alias de compatibilidade para o instrumento empírico canônico (POL-G2).
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística preservando paridade de schema."""
+        if self.has_measurement_spec():
+            return self.to_measurement_dict()
+        return self.to_report_dict()
+
+    def with_measurement_spec(
+        self,
+        *,
+        cadence_days: int,
+        unit: str,
+        uncertainty_bps: int,
+        collection_window_utc: str,
+    ) -> EmpiricalRegimeInstrument:
+        """Retorna cópia unificada enriquecida com especificação de medição POL-G2 sem perda."""
+        return replace(
+            self,
+            cadence_days=cadence_days,
+            unit=unit,
+            uncertainty_bps=uncertainty_bps,
+            collection_window_utc=collection_window_utc,
+        ).validate()
+
+    def with_report_metadata(
+        self,
+        *,
+        instrument_name: str,
+        instrument_digest: str | None = None,
+        covered_dimensions: tuple[EconomicRegimeDimension, ...] = _DEFAULT_COVERED_DIMENSIONS,
+        economic_regime: str = "observed_empirical",
+    ) -> EmpiricalRegimeInstrument:
+        """Retorna cópia unificada enriquecida com metadados de `PoliticalEconomyReport` sem perda."""
+        resolved_digest = instrument_digest
+        if resolved_digest is None and self.has_measurement_spec():
+            resolved_digest = sha256_jcs_canonical(self.to_measurement_dict())
+        enriched = replace(
+            self,
+            instrument_name=instrument_name,
+            instrument_digest=resolved_digest,
+            covered_dimensions=tuple(covered_dimensions),
+            economic_regime=economic_regime,
+        )
+        return validate_regime_instrument(enriched)
+
+    @classmethod
+    def from_measurement_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        instrument_name: str | None = None,
+        covered_dimensions: tuple[EconomicRegimeDimension, ...] = _DEFAULT_COVERED_DIMENSIONS,
+        instrument_digest: str | None = None,
+        economic_regime: str = "observed_empirical",
+    ) -> EmpiricalRegimeInstrument:
+        """Reconstrói um instrumento validado a partir do objeto fechado POL-G2."""
+        if not isinstance(data, Mapping):
+            raise PoliticalEconomyRegimeError(
+                "measurement_instrument deve ser um mapeamento JSON válido (POL-G2).",
+                reason="invalid_measurement_instrument",
+                invariant="F0-I08",
+            )
+        return cls(
+            instrument_id=data.get("instrument_id"),  # type: ignore[arg-type]
+            source_uri=data.get("source_uri"),  # type: ignore[arg-type]
+            methodology=data.get("methodology"),  # type: ignore[arg-type]
+            instrument_name=instrument_name,
+            covered_dimensions=tuple(covered_dimensions),
+            instrument_digest=instrument_digest,
+            economic_regime=economic_regime,
+            cadence_days=data.get("cadence_days"),
+            unit=data.get("unit"),
+            uncertainty_bps=data.get("uncertainty_bps"),
+            collection_window_utc=data.get("collection_window_utc"),
+        ).validate()
+
+    @classmethod
+    def from_report_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        cadence_days: int | None = None,
+        unit: str | None = None,
+        uncertainty_bps: int | None = None,
+        collection_window_utc: str | None = None,
+    ) -> EmpiricalRegimeInstrument:
+        """Reconstrói um instrumento validado a partir da visão `PoliticalEconomyReport`."""
+        if not isinstance(data, Mapping):
+            raise PoliticalEconomyReportError(
+                "regime_instrument deve ser um mapeamento JSON válido.",
+                reason="invalid_regime_instrument",
+                invariant="F0-I05",
+            )
+        raw_dims = data.get("covered_dimensions")
+        dims: tuple[EconomicRegimeDimension, ...] = (
+            tuple(_parse_regime_dimension(dim) for dim in raw_dims)
+            if isinstance(raw_dims, Sequence) and not isinstance(raw_dims, (str, bytes))
+            else ()
+        )
+        inst = cls(
+            instrument_id=data.get("instrument_id"),  # type: ignore[arg-type]
+            source_uri=data.get("source_uri"),  # type: ignore[arg-type]
+            methodology=data.get("methodology"),  # type: ignore[arg-type]
+            instrument_name=data.get("instrument_name"),
+            covered_dimensions=dims,
+            instrument_digest=data.get("instrument_digest"),
+            economic_regime=data.get("economic_regime", "observed_empirical"),
+            cadence_days=cadence_days,
+            unit=unit,
+            uncertainty_bps=uncertainty_bps,
+            collection_window_utc=collection_window_utc,
+        )
+        return validate_regime_instrument(inst)
+
+    def validate(self) -> EmpiricalRegimeInstrument:
+        """Valida em modo fail-closed todos os 7 campos de medição empírica (POL-G2)."""
+        raise NotImplementedError(
+            "Migração da validação runtime POL-G2 pendente para o Commit 2."
+        )
+
+
+# Aliases canônicos de compatibilidade para o instrumento empírico unificado (POL-G2).
 RegimeInstrument = EmpiricalRegimeInstrument
+MeasurementInstrument = EmpiricalRegimeInstrument
+
+
+@dataclass(frozen=True)
+class EconomicRegimeObservation:
+    """Observação empírica fail-closed de regime econômico nas 4 dimensões POL-G2 (F0-I08)."""
+
+    observation_id: str
+    regime_kind: EconomicRegimeKind
+    adoption: float
+    employment: float
+    wages: float
+    concentration: float
+    instrument: EmpiricalRegimeInstrument
+    observed_at_utc: str
+    observation_digest: str
+    schema_version: str = POL_G2_SCHEMA_VERSION
+    artifact_kind: Literal["measurement"] = ArtifactKind.MEASUREMENT.value
+    counts_as_forecast: Literal[False] = False
+    can_grant_authority: Literal[False] = False
+    source_artifact_digests: tuple[str, ...] = ()
+
+    @property
+    def dimensions(self) -> dict[str, float]:
+        """Retorna o mapa fechado das 4 dimensões econômicas obrigatórias."""
+        return {
+            "adoption": round(float(self.adoption), 6),
+            "employment": round(float(self.employment), 6),
+            "wages": round(float(self.wages), 6),
+            "concentration": round(float(self.concentration), 6),
+        }
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        """Retorna payload canônico determinístico sem `observation_digest`."""
+        return {
+            "artifact_kind": self.artifact_kind,
+            "can_grant_authority": bool(self.can_grant_authority),
+            "counts_as_forecast": bool(self.counts_as_forecast),
+            "dimensions": self.dimensions,
+            "measurement_instrument": self.instrument.to_measurement_dict(),
+            "observation_id": self.observation_id,
+            "observed_at_utc": self.observed_at_utc,
+            "regime_kind": self.regime_kind.value,
+            "schema_version": self.schema_version,
+            "source_artifact_digests": list(self.source_artifact_digests),
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico via `UTF-8 -> NFC -> RFC 8785 JCS`."""
+        return sha256_jcs_canonical(self.to_canonical_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica completa incluindo `observation_digest`."""
+        payload = self.to_canonical_payload()
+        payload["observation_digest"] = self.observation_digest
+        return payload
 
 
 @dataclass(frozen=True)
@@ -288,7 +546,7 @@ class PoliticalEconomyReport:
             "regime_instrument": (
                 None
                 if self.regime_instrument is None
-                else self.regime_instrument.to_canonical_dict()
+                else self.regime_instrument.to_report_dict()
             ),
             "regime_label": self.regime_label,
             "regime_signals": signals_dict,
@@ -1227,13 +1485,20 @@ __all__ = [
     "POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION",
     "POL_G1_BPS_MAX",
     "POL_G1_FORBIDDEN_UNSEGMENTED_CODES",
+    "POL_G2_EVIDENCE_SCHEMA",
+    "POL_G2_REQUIRED_DIMENSIONS",
+    "POL_G2_SCHEMA_VERSION",
     "REQUIRED_CONCENTRATION_DIMENSIONS",
     "REQUIRED_REGIME_DIMENSIONS",
     "ConcentrationMetrics",
     "EconomicRegimeDimension",
+    "EconomicRegimeKind",
+    "EconomicRegimeObservation",
     "EmpiricalRegimeInstrument",
+    "MeasurementInstrument",
     "PoliticalEconomyAggregationReport",
     "PoliticalEconomyObservatory",
+    "PoliticalEconomyRegimeError",
     "PoliticalEconomyReport",
     "PoliticalEconomyReportError",
     "PowerConcentrationDimension",
