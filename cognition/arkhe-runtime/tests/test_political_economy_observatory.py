@@ -520,8 +520,7 @@ def test_unified_regime_instrument_roundtrip_pol_g2() -> None:
     assert roundtripped_instrument.unit == "ratio_and_yoy_delta"
     assert roundtripped_instrument.uncertainty_bps == 350
     assert (
-        roundtripped_instrument.collection_window_utc
-        == "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z"
+        roundtripped_instrument.collection_window_utc == "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z"
     )
 
     # Contrato de PoliticalEconomyReport preservado com digest idêntico.
@@ -593,4 +592,3 @@ def test_unified_regime_instrument_roundtrip_pol_g2() -> None:
     with pytest.raises(PoliticalEconomyReportError) as report_err:
         validate_political_economy_report(_make_report(regime_instrument=measurement_only))
     assert report_err.value.reason == "invalid_regime_instrument"
-
