@@ -192,8 +192,9 @@ use std::time::Duration;
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationLedger, AttestationRequest, AuthorIdentity,
-    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
-    ThirdPartyAttestationHeader, VerifierError, DEFAULT_WINDOW_SECS,
+    ConstitutionalTransitionCheck, IsolatedAttestationService, OcspFreshnessEnvelope,
+    OcspRevocationStatus, PersistedFormalState, ThirdPartyAttestationHeader, VerifierError,
+    DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -312,6 +313,11 @@ fn build_request_with_model(
         model_attestation,
         compute_metering_receipt: None,
         fab_concentration_snapshot: None,
+        constitutional_transition: Some(ConstitutionalTransitionCheck {
+            phi_c: Some(0.85),
+            declared_effect: "prepare_release".into(),
+            target_scope: Some("ipc/model-attestation".into()),
+        }),
     }
 }
 

@@ -14,9 +14,9 @@ use arkhe_attestation_daemon::{
     serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger, AttestationPersistence,
     AttestationPersistenceError, AttestationRequest, AuthorIdentity, CoiDeclaration,
-    DurablePersistenceProof, IndependentReplicatorIdentity, IsolatedAttestationService,
-    OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState, SignedCoiDeclaration,
-    ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
+    ConstitutionalTransitionCheck, DurablePersistenceProof, IndependentReplicatorIdentity,
+    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
+    SignedCoiDeclaration, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -172,6 +172,11 @@ fn build_request(
         model_attestation: None,
         compute_metering_receipt: None,
         fab_concentration_snapshot: None,
+        constitutional_transition: Some(ConstitutionalTransitionCheck {
+            phi_c: Some(0.85),
+            declared_effect: "prepare_release".into(),
+            target_scope: Some("ipc/third-party-coi".into()),
+        }),
     }
 }
 

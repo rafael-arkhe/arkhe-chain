@@ -6,6 +6,7 @@
 //! adversarial e verificações de `step-delta` RSI, assinando o pacote resultante com
 //! a chave privada Ed25519 que nunca sai deste processo.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_agi_lean_bridge::{
@@ -19,7 +20,7 @@ use arkhe_core::{
         ConstitutionalVerdict, EpistemicClass, OperationClass, CONSTITUTIONAL_SIGNAL_PREFIX,
     },
     evidence::EvidenceEnvelope,
-    work::{ContextKind, WorkIntent},
+    work::{ContextEntry, ContextKind, WorkIntent},
     worker::WorkerExecutionRecord,
     Digest32, VerificationOutcome,
 };
@@ -31,7 +32,11 @@ use arkhe_kernel::{
         ConstitutionalAttestationPayload, SignedConstitutionalAttestation,
         CONSTITUTIONAL_ATTESTATION_VERSION, DEFAULT_ATTESTATION_WINDOW_SECS,
     },
-    constitutional::{default_constitutional_enforcer, ConstitutionalTransitionCheck},
+    constitutional::{
+        AntiExpansionVerifier, ConfinementVerifier, ConstitutionalTransitionCheck,
+        EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
+        CONSTITUTION_EFFECT_SIGNAL_PREFIX, DEFAULT_MAX_EPOCH_WINDOW_SECS, PHI_C_SIGNAL_PREFIX,
+    },
 };
 use arkhe_tee::{
     verify_model_promotion_receipt, ComputeAttestationPolicy, ComputeMeteringReceipt,
@@ -305,7 +310,7 @@ impl IsolatedAttestationService {
             signing_key,
             ledger,
             agi_gate: AgiGateBinding::from_env_if_configured(),
-            enforcer: default_constitutional_enforcer(),
+            enforcer: Self::strict_constitutional_enforcer(),
             max_epoch_window_secs: max_epoch_window_secs.max(1),
             model_attestation_policy: ModelAttestationPolicy::default(),
             compute_attestation_policy: None,
@@ -463,10 +468,14 @@ impl IsolatedAttestationService {
             .check(&agi_metrics)
             .map_err(|err| VerifierError::AgiGateRejected(err.to_string()))?;
 
-        // 6. Avaliar todos os 18 invariantes no ConstitutionalEnforcer.
+        // 6. Validar transição constitucional tipada (Φ_C + Camada 0) e projetá-la
+        //    deterministicamente para o ConstitutionalContext antes de avaliar os 18 invariantes.
+        let operation_class = OperationClass::from_intent_type(&req.intent.intent_type);
+        let projected_intent =
+            self.validate_and_project_constitutional_transition(req, operation_class)?;
         let ctx = ConstitutionalContext {
-            operation_class: OperationClass::from_intent_type(&req.intent.intent_type),
-            intent: &req.intent,
+            operation_class,
+            intent: &projected_intent,
             worker_record: Some(&req.worker),
             policy_id: req.policy.policy_id.as_str(),
             policy_digest: req.policy.policy_digest,
@@ -531,6 +540,79 @@ impl IsolatedAttestationService {
         let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))?;
         Ok((signed, window_closing_alert))
+    }
+
+    /// Constrói o [`ConstitutionalEnforcer`] com [`GovernanceGateVerifier::strict`]
+    /// incondicionalmente (sem fallback permissivo sob `cfg(test)`).
+    fn strict_constitutional_enforcer() -> ConstitutionalEnforcer {
+        let mut enforcer = ConstitutionalEnforcer::new();
+        enforcer.register(Arc::new(TcbEpistemicVerifier));
+        enforcer.register(Arc::new(
+            ConfinementVerifier::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS),
+        ));
+        enforcer.register(Arc::new(EpistemicEconomicVerifier));
+        enforcer.register(Arc::new(GovernanceGateVerifier::strict()));
+        enforcer.register(Arc::new(AntiExpansionVerifier));
+        enforcer
+    }
+
+    /// Valida o campo tipado [`AttestationRequest::constitutional_transition`] em modo fail-closed
+    /// contra [`GovernanceGateVerifier::strict`] e projeta deterministicamente os sinais `Φ_C` e
+    /// `declared_effect` para o [`WorkIntent`] avaliado pelo [`ConstitutionalEnforcer`].
+    fn validate_and_project_constitutional_transition(
+        &self,
+        req: &AttestationRequest,
+        operation_class: OperationClass,
+    ) -> Result<WorkIntent, VerifierError> {
+        let transition_required = matches!(
+            operation_class,
+            OperationClass::GovernanceRelease | OperationClass::AutonomousExpansion
+        );
+
+        let Some(transition) = req.constitutional_transition.as_ref() else {
+            if transition_required {
+                return Err(VerifierError::ConstitutionalViolation(format!(
+                    "INV-ARKHE-17: campo tipado `constitutional_transition` obrigatório ausente para {operation_class:?}"
+                )));
+            }
+            return Ok(req.intent.clone());
+        };
+
+        let strict_gov = GovernanceGateVerifier::strict();
+        let transition_outcome = strict_gov.verify_phi_c_transition(transition);
+        if transition_outcome != VerificationOutcome::Pass {
+            return Err(VerifierError::ConstitutionalViolation(format!(
+                "INV-ARKHE-17: transição constitucional tipada rejeitada por GovernanceGateVerifier::strict ({transition_outcome:?})"
+            )));
+        }
+
+        let phi_c = transition.phi_c.ok_or_else(|| {
+            VerifierError::ConstitutionalViolation(
+                "INV-ARKHE-17: valor Φ_C ausente em constitutional_transition".into(),
+            )
+        })?;
+        let phi_c_signal = format!("{PHI_C_SIGNAL_PREFIX}{phi_c}");
+        let effect_signal = format!(
+            "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}{}",
+            transition.declared_effect.trim()
+        );
+
+        let mut projected_intent = req.intent.clone();
+        projected_intent.context.push(ContextEntry {
+            kind: ContextKind::Named(phi_c_signal.clone()),
+            hash: Digest32::blake3(
+                b"ARKHE:CONSTITUTIONAL:TRANSITION:PHI_C:v1\0",
+                phi_c_signal.as_bytes(),
+            ),
+        });
+        projected_intent.context.push(ContextEntry {
+            kind: ContextKind::Named(effect_signal.clone()),
+            hash: Digest32::blake3(
+                b"ARKHE:CONSTITUTIONAL:TRANSITION:EFFECT:v1\0",
+                effect_signal.as_bytes(),
+            ),
+        });
+        Ok(projected_intent)
     }
 
     fn validate_model_attestation(&self, req: &AttestationRequest) -> Result<(), VerifierError> {

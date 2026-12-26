@@ -24,6 +24,7 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiInvariantGate},
     attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
     capability_for_intent,
+    constitutional::{CONSTITUTION_EFFECT_SIGNAL_PREFIX, PHI_C_SIGNAL_PREFIX},
     kill_switch_model::EStopState,
     AttestedAgiMetrics, AuthorizationDecision, CapabilityGate, ConstitutionalAttestationPayload,
     ContainmentGate, SignedConstitutionalAttestation,
@@ -462,6 +463,16 @@ fn routed_fixture() -> (
         kind: ContextKind::HumanReview,
         hash: human_hash,
     });
+    context.push(ContextEntry {
+        kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.85")),
+        hash: Digest32::blake3(b"PROBE11:PHI_C", b"0.85"),
+    });
+    context.push(ContextEntry {
+        kind: ContextKind::Named(format!(
+            "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+        )),
+        hash: Digest32::blake3(b"PROBE11:EFFECT", b"prepare_release"),
+    });
     let intent = WorkIntent {
         context,
         ..base_intent
@@ -867,10 +878,10 @@ async fn attestation_client_and_runtime_propagate_window_closing_alert_comp_g4()
     use arkhe_attestation_daemon::{
         serve_unix_socket_with_shutdown, AdversarialVulnerabilityLevel, AttestationIdentity,
         AttestationLedger, AttestationRequest, AuthorIdentity, ComputeAttestationPolicy,
-        ComputeMeteringReceipt, FabConcentrationSnapshot, IsolatedAttestationService,
-        OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState, ProofOfTrainingRecord,
-        TeeDigest32, ThirdPartyAttestationHeader, TrlMaturityEntry, DEFAULT_WINDOW_SECS,
-        EVENT_WINDOW_CLOSING,
+        ComputeMeteringReceipt, ConstitutionalTransitionCheck, FabConcentrationSnapshot,
+        IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
+        PersistedFormalState, ProofOfTrainingRecord, TeeDigest32, ThirdPartyAttestationHeader,
+        TrlMaturityEntry, DEFAULT_WINDOW_SECS, EVENT_WINDOW_CLOSING,
     };
     use arkhe_core::evidence::EvidenceReader;
     use arkhe_governance::{EvidenceKindRequirement, PolicyResolver, PolicyVerdict};
@@ -1070,6 +1081,16 @@ async fn attestation_client_and_runtime_propagate_window_closing_alert_comp_g4()
                     kind: ContextKind::AnalysisRecord,
                     hash: worker_hash,
                 },
+                ContextEntry {
+                    kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.85")),
+                    hash: Digest32::blake3(b"COMP_G4:PHI_C", req_id),
+                },
+                ContextEntry {
+                    kind: ContextKind::Named(format!(
+                        "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+                    )),
+                    hash: Digest32::blake3(b"COMP_G4:EFFECT", req_id),
+                },
             ],
             context_refs: vec![],
             request_identity: RequestIdentity::new(req_id),
@@ -1120,6 +1141,11 @@ async fn attestation_client_and_runtime_propagate_window_closing_alert_comp_g4()
             model_attestation: None,
             compute_metering_receipt: Some(receipt),
             fab_concentration_snapshot: snapshot,
+            constitutional_transition: Some(ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_release".into(),
+                target_scope: Some("runtime/comp-g4".into()),
+            }),
         };
 
         (req, header, LocalEvidence { records })

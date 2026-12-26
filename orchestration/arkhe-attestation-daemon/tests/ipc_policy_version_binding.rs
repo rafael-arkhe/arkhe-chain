@@ -8,8 +8,8 @@ use std::time::Duration;
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_policy_and_shutdown, ActivePolicyVersionProvider,
     AttestationIdentity, AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse,
-    AttestationLedger, AttestationRequest, AuthorIdentity, IsolatedAttestationService,
-    OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
+    AttestationLedger, AttestationRequest, AuthorIdentity, ConstitutionalTransitionCheck,
+    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
     RealtimePolicyVersionProvider, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
@@ -130,6 +130,11 @@ fn build_request(
         model_attestation: None,
         compute_metering_receipt: None,
         fab_concentration_snapshot: None,
+        constitutional_transition: Some(ConstitutionalTransitionCheck {
+            phi_c: Some(0.85),
+            declared_effect: "prepare_release".into(),
+            target_scope: Some("ipc/policy-version".into()),
+        }),
     }
 }
 

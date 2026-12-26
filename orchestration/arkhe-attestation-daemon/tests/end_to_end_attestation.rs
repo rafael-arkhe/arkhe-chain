@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_ipc_command, AttestationIdentity, AttestationIpcCommand, AttestationRequest,
-    AuthorIdentity, OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
+    AuthorIdentity, ConstitutionalTransitionCheck, OcspFreshnessEnvelope, OcspRevocationStatus,
+    ThirdPartyAttestationHeader,
 };
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -32,6 +33,7 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding},
     attestation::AttestedRsiStepDelta,
     capability_for_intent,
+    constitutional::{CONSTITUTION_EFFECT_SIGNAL_PREFIX, PHI_C_SIGNAL_PREFIX},
     kill_switch_model::EStopState,
     AuthorizationDecision, ContainmentGate, SignedConstitutionalAttestation,
 };
@@ -317,6 +319,16 @@ fn build_fixture(
                 kind: ContextKind::AnalysisRecord,
                 hash: worker_hash,
             },
+            ContextEntry {
+                kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.85")),
+                hash: Digest32::blake3(b"E2E:PHI_C", req_id),
+            },
+            ContextEntry {
+                kind: ContextKind::Named(format!(
+                    "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+                )),
+                hash: Digest32::blake3(b"E2E:EFFECT", req_id),
+            },
         ],
         context_refs: vec![],
         request_identity: RequestIdentity::new(req_id),
@@ -479,6 +491,11 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             model_attestation: None,
             compute_metering_receipt: None,
             fab_concentration_snapshot: None,
+            constitutional_transition: Some(ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_release".into(),
+                target_scope: Some("e2e/release".into()),
+            }),
         },
     )
     .await
@@ -582,6 +599,11 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             model_attestation: None,
             compute_metering_receipt: None,
             fab_concentration_snapshot: None,
+            constitutional_transition: Some(ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_evidence_bundle".into(),
+                target_scope: Some("e2e/agent-registration".into()),
+            }),
         },
     )
     .await
@@ -698,6 +720,11 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             model_attestation: None,
             compute_metering_receipt: None,
             fab_concentration_snapshot: None,
+            constitutional_transition: Some(ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_release".into(),
+                target_scope: Some("e2e/rsi-bad".into()),
+            }),
         },
     )
     .await
@@ -734,6 +761,11 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             model_attestation: None,
             compute_metering_receipt: None,
             fab_concentration_snapshot: None,
+            constitutional_transition: Some(ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_evidence_bundle".into(),
+                target_scope: Some("e2e/down".into()),
+            }),
         },
     )
     .await
@@ -775,6 +807,11 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             model_attestation: None,
             compute_metering_receipt: None,
             fab_concentration_snapshot: None,
+            constitutional_transition: Some(ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_release".into(),
+                target_scope: Some("e2e/replay-after-restart".into()),
+            }),
         },
     )
     .await
@@ -810,6 +847,11 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             model_attestation: None,
             compute_metering_receipt: None,
             fab_concentration_snapshot: None,
+            constitutional_transition: Some(ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_evidence_bundle".into(),
+                target_scope: Some("e2e/after-restart".into()),
+            }),
         },
     )
     .await

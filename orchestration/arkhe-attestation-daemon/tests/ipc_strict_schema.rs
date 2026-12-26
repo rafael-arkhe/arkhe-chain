@@ -17,10 +17,14 @@ use arkhe_core::{
     evidence::EvidenceEnvelope,
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
-    Digest32,
+    ArkheInvariant, Digest32, VerificationOutcome,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{agi_gate::AgiGateBinding, AttestedAgiState};
+use arkhe_kernel::{
+    agi_gate::AgiGateBinding,
+    constitutional::{CONSTITUTION_EFFECT_SIGNAL_PREFIX, PHI_C_SIGNAL_PREFIX},
+    AttestedAgiState,
+};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -334,6 +338,236 @@ async fn rejects_unknown_fields_in_attestation_ipc_command() {
     assert!(ok_attest.ok, "attest válido deve suceder: {ok_attest:?}");
     assert!(ok_attest.attestation.is_some());
     assert!(ok_attest.persistence_proof.is_some());
+
+    let _ = tx.send(());
+    server
+        .await
+        .expect("join servidor IPC")
+        .expect("encerramento limpo");
+}
+
+#[tokio::test]
+async fn test_attestation_request_requires_typed_constitutional_transition_for_governance_release()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("constitutional_transition.sqlite");
+    let socket_path = tmp.path().join("constitutional_transition.sock");
+    let service = build_service(&db_path);
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv,
+            svc_srv,
+            async move {
+                let _ = rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path).await;
+
+    let assert_rejected_inv17 = |resp: &AttestationIpcResponse, label: &str| {
+        assert!(
+            !resp.ok,
+            "requisição inválida deve falhar fechada ({label}): {resp:?}"
+        );
+        assert_eq!(
+            resp.error_code,
+            Some(AttestationIpcErrorCode::AttestationRejected),
+            "error_code esperado AttestationRejected ({label}): {resp:?}"
+        );
+        assert!(
+            resp.attestation.is_none(),
+            "requisição rejeitada nunca deve emitir atestação ({label})"
+        );
+        let err = resp.error.as_deref().expect("mensagem de erro ausente");
+        assert!(
+            err.contains("INV-ARKHE-17"),
+            "erro deve citar INV-ARKHE-17 ({label}): {err}"
+        );
+    };
+
+    // 1. GovernanceRelease (ReleaseSoftware) sem `constitutional_transition` deve falhar fechado.
+    let mut missing_rel = build_valid_request(b"const-trans-missing-rel", 1_010, 1_015);
+    missing_rel.constitutional_transition = None;
+    let missing_rel_digest = missing_rel.policy.policy_digest;
+    let missing_rel_header = build_valid_third_party_header(&missing_rel);
+    let resp_missing_rel = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_rel),
+            third_party_header: Some(missing_rel_header),
+            policy_version_digest: missing_rel_digest,
+        },
+    )
+    .await
+    .expect("enviar comando IPC");
+    assert_rejected_inv17(&resp_missing_rel, "GovernanceRelease sem campo tipado");
+
+    // 2. GovernanceRelease sem `constitutional_transition` mas com strings legadas em
+    //    `intent.context` NÃO pode burlar o contrato tipado.
+    let mut legacy_spoof = build_valid_request(b"const-trans-legacy-spoof", 1_010, 1_015);
+    legacy_spoof.constitutional_transition = None;
+    legacy_spoof.intent.context.push(ContextEntry {
+        kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.85")),
+        hash: Digest32::blake3(b"TEST:SPOOF:PHI_C", b"0.85"),
+    });
+    legacy_spoof.intent.context.push(ContextEntry {
+        kind: ContextKind::Named(format!(
+            "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
+        )),
+        hash: Digest32::blake3(b"TEST:SPOOF:EFFECT", b"prepare_release"),
+    });
+    let legacy_spoof_digest = legacy_spoof.policy.policy_digest;
+    let legacy_spoof_header = build_valid_third_party_header(&legacy_spoof);
+    let resp_legacy_spoof = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(legacy_spoof),
+            third_party_header: Some(legacy_spoof_header),
+            policy_version_digest: legacy_spoof_digest,
+        },
+    )
+    .await
+    .expect("enviar comando IPC");
+    assert_rejected_inv17(
+        &resp_legacy_spoof,
+        "GovernanceRelease tentando burlar campo tipado via strings legadas",
+    );
+
+    // 3. AutonomousExpansion (AgentRegistration) sem `constitutional_transition` deve falhar fechado.
+    let mut missing_exp = build_valid_request(b"const-trans-missing-exp", 1_010, 1_015);
+    missing_exp.intent.intent_type = WorkIntentType::AgentRegistration;
+    missing_exp.constitutional_transition = None;
+    let missing_exp_digest = missing_exp.policy.policy_digest;
+    let missing_exp_header = build_valid_third_party_header(&missing_exp);
+    let resp_missing_exp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_exp),
+            third_party_header: Some(missing_exp_header),
+            policy_version_digest: missing_exp_digest,
+        },
+    )
+    .await
+    .expect("enviar comando IPC");
+    assert_rejected_inv17(&resp_missing_exp, "AutonomousExpansion sem campo tipado");
+
+    // 4. Transições tipadas inválidas (Φ_C ausente/fora da banda Gap-1, efeito reservado/predatório
+    //    ou escopo predatório) devem falhar fechadas.
+    let invalid_cases = [
+        (
+            "phi_c_none",
+            ConstitutionalTransitionCheck {
+                phi_c: None,
+                declared_effect: "prepare_release".into(),
+                target_scope: None,
+            },
+        ),
+        (
+            "phi_c_below_gap1",
+            ConstitutionalTransitionCheck {
+                phi_c: Some(0.50),
+                declared_effect: "prepare_release".into(),
+                target_scope: None,
+            },
+        ),
+        (
+            "phi_c_above_zeno",
+            ConstitutionalTransitionCheck {
+                phi_c: Some(0.99995),
+                declared_effect: "prepare_release".into(),
+                target_scope: None,
+            },
+        ),
+        (
+            "reserved_effect",
+            ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "rotate_master_key".into(),
+                target_scope: None,
+            },
+        ),
+        (
+            "predatory_target_scope",
+            ConstitutionalTransitionCheck {
+                phi_c: Some(0.85),
+                declared_effect: "prepare_release".into(),
+                target_scope: Some("bypass_constitution".into()),
+            },
+        ),
+    ];
+
+    for (label, bad_transition) in invalid_cases {
+        let mut req = build_valid_request(label.as_bytes(), 1_010, 1_015);
+        req.constitutional_transition = Some(bad_transition);
+        let digest = req.policy.policy_digest;
+        let header = build_valid_third_party_header(&req);
+        let resp = send_ipc_command(
+            &socket_path,
+            &AttestationIpcCommand::Attest {
+                request: Box::new(req),
+                third_party_header: Some(header),
+                policy_version_digest: digest,
+            },
+        )
+        .await
+        .expect("enviar comando IPC");
+        assert_rejected_inv17(&resp, label);
+    }
+
+    // 5. Controle positivo: GovernanceRelease e AutonomousExpansion com `constitutional_transition`
+    //    válido (sem strings legadas em `intent.context`) devem ser projetados para INV-ARKHE-17 = Pass.
+    for (req_id, intent_type, label) in [
+        (
+            b"const-trans-ok-rel".as_slice(),
+            WorkIntentType::ReleaseSoftware,
+            "GovernanceRelease válido",
+        ),
+        (
+            b"const-trans-ok-exp".as_slice(),
+            WorkIntentType::AgentRegistration,
+            "AutonomousExpansion válido",
+        ),
+    ] {
+        let mut req = build_valid_request(req_id, 1_010, 1_015);
+        req.intent.intent_type = intent_type;
+        assert!(
+            req.intent.context.iter().all(|e| !matches!(
+                e.kind,
+                ContextKind::Named(ref n)
+                    if n.starts_with(PHI_C_SIGNAL_PREFIX)
+                        || n.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+            )),
+            "controle positivo não deve depender de strings legadas em intent.context ({label})"
+        );
+        let digest = req.policy.policy_digest;
+        let header = build_valid_third_party_header(&req);
+        let resp = send_ipc_command(
+            &socket_path,
+            &AttestationIpcCommand::Attest {
+                request: Box::new(req),
+                third_party_header: Some(header),
+                policy_version_digest: digest,
+            },
+        )
+        .await
+        .expect("enviar comando IPC");
+        assert!(resp.ok, "{label} deve suceder: {resp:?}");
+        let att = resp.attestation.expect("atestação deve ser emitida");
+        assert_eq!(
+            att.payload
+                .invariant_outcomes
+                .get(&ArkheInvariant::InvArkhe17),
+            Some(&VerificationOutcome::Pass),
+            "INV-ARKHE-17 deve registrar Pass após projeção determinística ({label})"
+        );
+    }
 
     let _ = tx.send(());
     server
