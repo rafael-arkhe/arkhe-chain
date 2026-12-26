@@ -519,9 +519,9 @@
     },
     "slopBaseline": {
       "commit": "7d4979926",
-      "timestamp": "2026-12-26T14:43:00Z",
+      "timestamp": "2026-12-26T14:42:00Z",
       "counters": {
-        "hardcoded": 186,
+        "hardcoded": 151,
         "distinct_uncontracted_hex": 0,
         "micro_text": 0,
         "off_scale_spacing": 45,

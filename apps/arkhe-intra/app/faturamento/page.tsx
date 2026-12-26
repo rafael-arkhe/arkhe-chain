@@ -342,8 +342,8 @@ function UsageChart({
       >
         <defs>
           <linearGradient id="billingAreaGradient" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--craft-chart-primary)" stopOpacity="0.22" />
-            <stop offset="100%" stopColor="var(--craft-chart-primary)" stopOpacity="0.02" />
+            <stop offset="0%" stopColor="var(--surface-accent)" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="var(--surface-accent)" stopOpacity="0.02" />
           </linearGradient>
         </defs>
         {yTicks.map(tick => {
@@ -355,7 +355,7 @@ function UsageChart({
                 y1={y}
                 x2={width - padRight}
                 y2={y}
-                stroke="var(--craft-chart-gridline)"
+                stroke="var(--arkhe-border)"
                 strokeWidth="1"
               />
               <text
@@ -363,7 +363,7 @@ function UsageChart({
                 y={y + 4}
                 textAnchor="end"
                 fontSize="10"
-                fill="var(--craft-chart-axis)"
+                fill="var(--arkhe-text-muted)"
                 fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
               >
                 {formatCompactUnits(tick)}
@@ -375,7 +375,7 @@ function UsageChart({
         <path
           d={localPath}
           fill="none"
-          stroke="var(--craft-chart-primary)"
+          stroke="var(--surface-accent)"
           strokeWidth="2.5"
           strokeLinejoin="round"
           strokeLinecap="round"
@@ -384,7 +384,7 @@ function UsageChart({
           <path
             d={stripePath}
             fill="none"
-            stroke="var(--craft-chart-secondary)"
+            stroke="var(--arkhe-pass)"
             strokeWidth="2"
             strokeDasharray="4 3"
             strokeLinejoin="round"
@@ -395,8 +395,8 @@ function UsageChart({
           cx={xFor(plotted.length - 1)}
           cy={yFor(lastPoint.localUnits)}
           r="4"
-          fill="var(--craft-chart-primary)"
-          stroke="var(--panel)"
+          fill="var(--surface-accent)"
+          stroke="var(--arkhe-surface-lowest)"
           strokeWidth="2"
         />
         {plotted.map((p, idx) => {
@@ -408,7 +408,7 @@ function UsageChart({
               y={height - 10}
               textAnchor="middle"
               fontSize="10"
-              fill="var(--craft-chart-axis)"
+              fill="var(--arkhe-text-muted)"
               fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
             >
               {granularity === 'monthly'
@@ -1370,7 +1370,7 @@ function FaturamentoPageContent() {
                         border: '1px solid var(--arkhe-input-border)',
                         borderRadius: 'var(--radius-lg, 8px)',
                         background: 'var(--arkhe-surface-lowest)',
-                        color: 'var(--arkhe-ink)',
+                        color: 'var(--arkhe-on-surface)',
                         fontSize: 13,
                       }}
                     />

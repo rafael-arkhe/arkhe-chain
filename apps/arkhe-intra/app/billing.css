@@ -23,13 +23,13 @@
   font-size: 28px;
   line-height: 1.2;
   letter-spacing: -0.03em;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
 }
 
 .billing-header p {
   margin: 0;
   font-size: 13px;
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
 }
 
 .billing-header-actions {
@@ -46,8 +46,8 @@
   padding: 0 36px 0 16px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
-  color: var(--arkhe-ink);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
@@ -61,8 +61,8 @@
   padding: 0 16px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
-  color: var(--arkhe-ink);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -86,15 +86,15 @@
   padding: 0 16px;
   border: 0;
   border-radius: var(--radius-lg);
-  background: var(--arkhe-primary);
-  color: #ffffff;
+  background: var(--surface-accent);
+  color: var(--surface-on-accent);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .billing-choose-plan-btn:hover {
-  background: var(--arkhe-primary-hover);
+  background: var(--surface-accent-hover);
 }
 
 .billing-catalog-panel:focus {
@@ -108,8 +108,8 @@
 }
 
 .billing-segmented.billing-currency-toggle button[aria-pressed='true'] {
-  background: var(--arkhe-primary);
-  color: #ffffff;
+  background: var(--surface-accent);
+  color: var(--surface-on-accent);
   box-shadow: none;
 }
 
@@ -128,11 +128,11 @@
   padding: 20px;
   border: 1px solid var(--arkhe-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
+  background: var(--arkhe-surface-lowest);
 }
 
 .billing-plan-card--featured {
-  border: 2px solid var(--arkhe-primary);
+  border: 2px solid var(--surface-accent);
 }
 
 .billing-plan-badges {
@@ -149,7 +149,7 @@
   padding: 4px 8px;
   border-radius: var(--radius-lg);
   background: var(--arkhe-accent-tint);
-  color: var(--arkhe-primary);
+  color: var(--surface-accent-ink);
   font-size: var(--craft-font-size-min, 13px);
   font-weight: 600;
   line-height: 1.4;
@@ -160,14 +160,14 @@
   font-size: 16px;
   font-weight: 700;
   line-height: 1.35;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
 }
 
 .billing-plan-card-body p {
   margin: 8px 0 0;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
 }
 
 .billing-plan-card-footer {
@@ -180,7 +180,7 @@
   font-size: 20px;
   font-weight: 700;
   line-height: 1.3;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
 }
 
 .billing-plan-btn {
@@ -189,8 +189,8 @@
   padding: 0 16px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
-  color: var(--arkhe-ink);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -202,12 +202,12 @@
 
 .billing-plan-btn--primary {
   border: 0;
-  background: var(--arkhe-primary);
-  color: #ffffff;
+  background: var(--surface-accent);
+  color: var(--surface-on-accent);
 }
 
 .billing-plan-btn--primary:hover:not(:disabled) {
-  background: var(--arkhe-primary-hover);
+  background: var(--surface-accent-hover);
 }
 
 .billing-plan-btn:disabled {
@@ -234,7 +234,7 @@
   padding: 24px 24px;
   border-radius: var(--radius-lg);
   border: 1px solid var(--arkhe-border);
-  background: #ffffff;
+  background: var(--arkhe-surface-lowest);
 }
 
 .billing-quota-top {
@@ -258,12 +258,12 @@
   font-size: 17px;
   font-weight: 700;
   letter-spacing: -0.015em;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
 }
 
 .billing-cycle-range {
   font-size: var(--craft-font-size-min, 13px);
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -281,7 +281,7 @@
 
 .billing-pill--ok {
   background: var(--arkhe-pass-bg);
-  color: #166534;
+  color: var(--arkhe-pass);
 }
 
 .billing-pill--warn {
@@ -295,8 +295,8 @@
 }
 
 .billing-pill--muted {
-  background: var(--arkhe-surface-low);
-  color: var(--arkhe-on-surface-variant);
+  background: var(--status-pending-bg);
+  color: var(--status-pending-fg);
 }
 
 .billing-quota-metrics {
@@ -312,13 +312,13 @@
   font-family: var(--arkhe-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 18px;
   font-weight: 700;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
   font-variant-numeric: tabular-nums;
 }
 
 .billing-quota-count span {
   font-weight: 400;
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
 }
 
 .billing-progress-track {
@@ -335,19 +335,19 @@
 
 .billing-progress-base {
   height: 100%;
-  background: var(--arkhe-primary);
+  background: var(--surface-accent);
   transition: opacity 0.2s ease;
 }
 
 .billing-progress-warn {
   height: 100%;
-  background: var(--arkhe-inconclusive);
+  background: var(--arkhe-warning);
   transition: opacity 0.2s ease;
 }
 
 .billing-progress-over {
   height: 100%;
-  background: var(--arkhe-fail);
+  background: var(--arkhe-error);
   transition: opacity 0.2s ease;
 }
 
@@ -373,14 +373,14 @@
 
 .billing-forecast-label {
   font-size: var(--craft-font-size-min, 13px);
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
 }
 
 .billing-forecast-value {
   font-family: var(--arkhe-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 13px;
   font-weight: 700;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -398,13 +398,13 @@
   margin: 0 0 4px;
   font-size: 16px;
   font-weight: 700;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
 }
 
 .billing-section-head p {
   margin: 0;
   font-size: var(--craft-font-size-min, 13px);
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
 }
 
 .billing-chart-toolbar {
@@ -422,7 +422,7 @@
   gap: 16px;
   flex-wrap: wrap;
   font-size: var(--craft-font-size-min, 13px);
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
 }
 
 .billing-legend-item {
@@ -435,14 +435,14 @@
   width: 10px;
   height: 10px;
   border-radius: var(--radius-sm);
-  background: var(--arkhe-primary);
+  background: var(--surface-accent);
 }
 
 .billing-swatch-stripe {
   width: 14px;
   height: 3px;
   border-radius: var(--radius-sm);
-  background: #0f766e;
+  background: var(--arkhe-pass);
 }
 
 .billing-segmented {
@@ -458,15 +458,15 @@
   border: 0;
   border-radius: var(--radius-md);
   background: transparent;
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
   font-size: var(--craft-font-size-min, 13px);
   font-weight: 600;
   cursor: pointer;
 }
 
 .billing-segmented button[aria-pressed='true'] {
-  background: #ffffff;
-  color: var(--arkhe-primary);
+  background: var(--arkhe-surface-lowest);
+  color: var(--surface-accent);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
@@ -488,7 +488,7 @@
   border-radius: var(--radius-lg);
   text-align: center;
   font-size: 13px;
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
   background: var(--arkhe-surface-low);
 }
 
@@ -510,7 +510,7 @@
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
   border-top: 1px solid var(--arkhe-border);
   border-bottom: 1px solid var(--arkhe-border);
   background: var(--arkhe-surface-low);
@@ -519,7 +519,7 @@
 .billing-table td {
   padding: 12px 12px;
   border-bottom: 1px solid var(--arkhe-border);
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
   vertical-align: middle;
 }
 
@@ -543,7 +543,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--arkhe-primary);
+  color: var(--surface-accent);
   font-weight: 600;
   text-decoration: none;
 }
@@ -565,8 +565,8 @@
 
 .billing-sync-banner--ok {
   background: var(--arkhe-pass-bg);
-  border: 1px solid #bbf7d0;
-  color: #166534;
+  border: 1px solid var(--arkhe-pass-border);
+  color: var(--arkhe-pass);
 }
 
 .billing-sync-banner--stale {
@@ -576,9 +576,9 @@
 }
 
 .billing-sync-banner--local {
-  background: var(--arkhe-surface-low);
+  background: var(--status-pending-bg);
   border: 1px solid var(--arkhe-border);
-  color: var(--arkhe-on-surface-variant);
+  color: var(--status-pending-fg);
 }
 
 .billing-sync-banner small {
@@ -599,7 +599,7 @@
 }
 
 .billing-sync-row span:first-child {
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
 }
 
 .billing-sync-btn {
@@ -611,8 +611,8 @@
   min-height: 40px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
-  color: var(--arkhe-ink);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -638,7 +638,7 @@
 
 .billing-alerts-count {
   font-size: var(--craft-font-size-min, 13px);
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -651,8 +651,8 @@
   padding: 4px 12px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
-  color: var(--arkhe-ink);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
   font-size: var(--craft-font-size-min, 13px);
   font-weight: 600;
   cursor: pointer;
@@ -689,7 +689,7 @@
   padding: 12px 12px;
   border: 1px solid var(--arkhe-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
+  background: var(--arkhe-surface-lowest);
 }
 
 .billing-alert-left {
@@ -734,7 +734,7 @@
   font-family: var(--arkhe-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 13px;
   font-weight: 600;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
   text-align: right;
   padding: 0 4px;
   margin: 0;
@@ -742,7 +742,7 @@
 
 .billing-pct-suffix {
   font-size: var(--craft-font-size-min, 13px);
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
   font-weight: 600;
 }
 
@@ -782,8 +782,8 @@
 }
 
 .billing-toggle input:checked {
-  background: var(--arkhe-primary);
-  border-color: var(--arkhe-primary);
+  background: var(--surface-accent);
+  border-color: var(--surface-accent);
 }
 
 .billing-toggle input:checked::after {
@@ -806,7 +806,7 @@
 .billing-alert-field label {
   font-size: var(--craft-font-size-min, 13px);
   font-weight: 600;
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
 }
 
 .billing-alert-field input,
@@ -816,8 +816,8 @@
   padding: 0 12px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
-  color: var(--arkhe-ink);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
   font-size: 13px;
 }
 
@@ -826,8 +826,8 @@
   min-height: 42px;
   border: 0;
   border-radius: var(--radius-lg);
-  background: var(--arkhe-primary);
-  color: #ffffff;
+  background: var(--surface-accent);
+  color: var(--surface-on-accent);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -835,7 +835,7 @@
 }
 
 .billing-save-btn:hover:not(:disabled) {
-  background: var(--arkhe-primary-hover);
+  background: var(--surface-accent-hover);
 }
 
 .billing-save-btn:disabled {
@@ -856,7 +856,7 @@
 .billing-restricted p {
   margin: 0;
   font-size: 14px;
-  color: var(--arkhe-muted);
+  color: var(--arkhe-text-muted);
   line-height: 1.6;
 }
 
@@ -950,8 +950,8 @@
   padding: 8px 12px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: var(--radius-lg);
-  background: #ffffff;
-  color: var(--arkhe-ink);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
   font-size: 13px;
   font-weight: 600;
   text-decoration: none;
@@ -980,7 +980,7 @@
   gap: 8px;
   margin-bottom: 12px;
   font-size: var(--craft-font-size-min, 13px);
-  color: var(--arkhe-ink);
+  color: var(--arkhe-on-surface);
   cursor: pointer;
 }
 

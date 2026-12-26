@@ -100,11 +100,11 @@
   transition: color 0.15s, border-color 0.15s;
 }
 .equipe-tab:hover {
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
 }
 .equipe-tab.active {
-  color: var(--arkhe-primary);
-  border-bottom-color: var(--arkhe-primary);
+  color: var(--surface-accent);
+  border-bottom-color: var(--surface-accent);
   font-weight: 600;
 }
 
@@ -151,7 +151,7 @@
   padding: 8px 12px 8px 36px;
   min-height: 38px;
   border-radius: var(--radius-lg);
-  background: #ffffff;
+  background: var(--arkhe-surface-lowest);
   font-size: 13px;
 }
 .equipe-toolbar select {
@@ -160,7 +160,7 @@
   min-height: 38px;
   padding: 8px 12px;
   border-radius: var(--radius-lg);
-  background: #ffffff;
+  background: var(--arkhe-surface-lowest);
   font-size: 13px;
 }
 .equipe-toolbar .equipe-export-btn {
@@ -209,13 +209,13 @@
 }
 .equipe-table tbody tr.selected {
   background: var(--arkhe-accent-tint);
-  box-shadow: inset 3px 0 0 var(--arkhe-primary);
+  box-shadow: inset 3px 0 0 var(--surface-accent);
 }
 .equipe-table td {
   padding: 12px 16px;
   font-size: 13px;
   vertical-align: middle;
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
 }
 .equipe-member-trigger {
   display: flex;
@@ -233,15 +233,15 @@
   font: inherit;
 }
 .equipe-member-trigger:hover .equipe-member-name {
-  color: var(--arkhe-primary);
+  color: var(--surface-accent-hover);
   text-decoration: underline;
 }
 .equipe-member-name {
   font-weight: 600;
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
 }
 .equipe-table tbody tr.selected .equipe-member-name {
-  color: var(--arkhe-primary);
+  color: var(--surface-accent-hover);
 }
 .equipe-member-email {
   font-size: var(--craft-font-size-min, 13px);
@@ -257,18 +257,18 @@
   font-weight: 500;
   background: var(--arkhe-surface-low);
   border: 1px solid var(--arkhe-border);
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
   white-space: nowrap;
 }
 .equipe-role-badge.role-reviewer {
   background: var(--arkhe-accent-tint);
   border-color: var(--arkhe-accent-tint-border);
-  color: var(--arkhe-primary);
+  color: var(--surface-accent-hover);
 }
 .equipe-role-badge.role-owner {
   background: var(--arkhe-accent-tint);
   border-color: var(--arkhe-accent-tint-border);
-  color: var(--arkhe-primary);
+  color: var(--surface-accent-ink);
 }
 .equipe-status-pill {
   display: inline-flex;
@@ -283,7 +283,7 @@
 .equipe-status-pill.status-active,
 .equipe-status-pill.status-consumed {
   background: var(--arkhe-pass-bg);
-  color: #14532d;
+  color: var(--arkhe-pass);
 }
 .equipe-status-pill.status-pending {
   background: var(--arkhe-inconclusive-bg);
@@ -294,8 +294,8 @@
   color: var(--arkhe-fail);
 }
 .equipe-status-pill.status-expired {
-  background: var(--arkhe-surface-container);
-  color: var(--arkhe-on-surface-variant);
+  background: var(--status-pending-bg);
+  color: var(--status-pending-fg);
 }
 .equipe-fp-cell {
   display: inline-flex;
@@ -319,7 +319,7 @@
 }
 .equipe-icon-btn:hover {
   background: var(--arkhe-accent-tint);
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
 }
 .equipe-pagination {
   display: flex;
@@ -329,7 +329,7 @@
   gap: 12px;
   padding: 12px 16px;
   border-top: 1px solid var(--arkhe-border);
-  background: var(--arkhe-accent-tint);
+  background: var(--arkhe-surface-low);
   font-size: var(--craft-font-size-min, 13px);
   color: var(--arkhe-on-surface-variant);
 }
@@ -545,7 +545,7 @@
   gap: 4px;
   border: 0;
   background: transparent;
-  color: var(--arkhe-primary);
+  color: var(--surface-accent-hover);
   font-size: var(--craft-font-size-min, 13px);
   font-weight: 600;
   cursor: pointer;
@@ -559,7 +559,7 @@
   margin: 0;
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-size: var(--craft-font-size-min, 13px);
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
   word-break: break-all;
 }
 
@@ -572,7 +572,7 @@
   margin: 0 0 12px;
   font-size: 14px;
   font-weight: 600;
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
 }
 .equipe-timeline {
   display: flex;
@@ -591,15 +591,15 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: #94a3b8;
+  background: var(--arkhe-input-border);
 }
 .equipe-timeline-item.current .equipe-timeline-dot {
-  background: var(--arkhe-primary);
+  background: var(--surface-accent);
 }
 .equipe-timeline-title {
   font-size: 13px;
   font-weight: 500;
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
 }
 .equipe-timeline-sub {
   font-size: var(--craft-font-size-min, 13px);
@@ -618,7 +618,7 @@
   gap: 8px;
   padding: 8px 12px;
   border-radius: var(--radius-lg);
-  background: var(--arkhe-accent-tint);
+  background: var(--arkhe-surface-low);
   border: 1px solid var(--arkhe-border);
   font-size: var(--craft-font-size-min, 13px);
 }
@@ -655,7 +655,7 @@
   padding: 24px 24px;
   margin-bottom: 20px;
   border: 1px solid var(--arkhe-accent-tint-border);
-  background: var(--arkhe-accent-tint);
+  background: var(--arkhe-surface-low);
 }
 .equipe-batch-header {
   display: flex;
@@ -727,7 +727,7 @@
   padding: 16px;
   border-radius: var(--radius-lg);
   border: 1px solid var(--arkhe-border);
-  background: var(--arkhe-accent-tint);
+  background: var(--arkhe-surface-low);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -759,7 +759,7 @@
 .equipe-batch-import-status {
   margin: 8px 0 0;
   font-size: 13px;
-  color: var(--arkhe-primary);
+  color: var(--surface-accent-ink);
 }
 .equipe-issued-section {
   margin-top: 16px;
@@ -775,7 +775,7 @@
 .equipe-issued-count {
   font-size: 13px;
   font-weight: 600;
-  color: #131b2e;
+  color: var(--arkhe-on-surface);
 }
 .equipe-issued-list {
   list-style: none;
@@ -813,7 +813,7 @@
   padding: 4px 12px;
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-size: var(--craft-font-size-min, 13px);
-  background: #ffffff;
+  background: var(--arkhe-surface-lowest);
 }
 .equipe-invite-actions {
   display: inline-flex;
