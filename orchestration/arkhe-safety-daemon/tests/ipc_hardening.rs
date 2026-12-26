@@ -309,6 +309,60 @@ async fn rejects_oversized_payload_read_timeout_and_unknown_fields_fail_closed()
             "caso {case_name} deve falhar especificamente por unknown field, obtido: {err_msg}"
         );
     }
+
+    // Vetor (d): comandos JSON com chave duplicada (no topo ou aninhada em `semantic_payload`)
+    // devem ser rejeitados fail-closed (`FAIL_CLOSED_INVALID_COMMAND`) via
+    // `arkhe_safety_protocol::decode_json_line`.
+    let duplicate_key_vectors: &[(&str, &str)] = &[
+        (
+            "duplicate-command-key",
+            r#"{"command":"status","command":"health"}"#,
+        ),
+        (
+            "duplicate-nested-semantic-key",
+            r#"{"command":"pre_dispatch","intent_digest":"abc","action":"move","principal":"agent","semantic_payload":{"k":1,"k":2}}"#,
+        ),
+    ];
+
+    for (case_name, raw_json) in duplicate_key_vectors {
+        let srv = TestSafetyServer::spawn(case_name).await;
+        let mut payload = raw_json.as_bytes().to_vec();
+        payload.push(b'\n');
+
+        let resp =
+            send_raw_line_and_read_response(&srv.socket_path, &payload, SAFETY_IPC_READ_TIMEOUT)
+                .await;
+
+        assert!(
+            !resp.ok,
+            "caso {case_name} com chave JSON duplicada deve retornar ok=false"
+        );
+        assert!(
+            !resp.allowed,
+            "caso {case_name} com chave JSON duplicada deve retornar allowed=false"
+        );
+        assert!(
+            resp.clamps_active,
+            "caso {case_name} com chave JSON duplicada deve manter clamps_active=true"
+        );
+        assert_eq!(
+            resp.code, "FAIL_CLOSED_INVALID_COMMAND",
+            "caso {case_name} com chave JSON duplicada deve retornar FAIL_CLOSED_INVALID_COMMAND"
+        );
+        assert_ne!(
+            resp.safety_state,
+            EStopState::Nominal,
+            "caso {case_name} com chave JSON duplicada deve transicionar o plano de segurança para fail-closed"
+        );
+        let err_msg = resp
+            .error
+            .as_deref()
+            .expect("resposta de chave duplicada deve conter mensagem de erro");
+        assert!(
+            err_msg.contains("chave JSON duplicada"),
+            "caso {case_name} deve falhar especificamente por chave JSON duplicada, obtido: {err_msg}"
+        );
+    }
 }
 
 #[tokio::test]

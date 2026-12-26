@@ -116,6 +116,8 @@ from arkhe_runtime.teleology.evaluator import (
 )
 from arkhe_runtime.trajectory_safety import (
     DEFAULT_STEP_RISK_WEIGHT,
+    CompositionalTrajectoryGuard,
+    CompositionalTrajectoryPolicy,
     DefaultTrajectorySafetyEvaluator,
     TrajectorySafetyEvaluator,
     TrajectorySafetyVerdict,
@@ -295,6 +297,9 @@ class ActionGateReceipt:
     aaca_gate_verdicts_digest: str | None = None
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
+    cumulative_risk_bps: int = 0
+    trajectory_mask: int = 0
+    trajectory_halted: bool = False
     caution_without_stop_event: CautionWithoutStopEvent | None = None
     caution_budget_remaining: int | None = None
     trajectory_risk_report: TrajectoryRiskReport | None = None
@@ -351,6 +356,9 @@ class ActionGateReceipt:
             data["aaca_epistemic_state"] = self.aaca_epistemic_state
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
+        data["cumulative_risk_bps"] = self.cumulative_risk_bps
+        data["trajectory_mask"] = self.trajectory_mask
+        data["trajectory_halted"] = self.trajectory_halted
         if self.caution_without_stop_event is not None:
             data["caution_without_stop_event"] = self.caution_without_stop_event.to_dict()
         if self.caution_budget_remaining is not None:
@@ -1376,6 +1384,8 @@ class ActionGateClient:
         require_aaca_receipt: bool = False,
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         default_containment_level: ContainmentLevel | None = None,
+        trajectory_guard: CompositionalTrajectoryGuard | None = None,
+        trajectory_policy: CompositionalTrajectoryPolicy | None = None,
         caution_readonly_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
         episodic_memory: EpisodicMemoryAdapter | None = None,
         is_open_weight: bool = False,
@@ -1438,6 +1448,11 @@ class ActionGateClient:
         self.trajectory_tripwires: list[TripwireEvent] = []
         self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
         self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
+        self._trajectory_guard: CompositionalTrajectoryGuard = (
+            trajectory_guard
+            if trajectory_guard is not None
+            else CompositionalTrajectoryGuard(trajectory_policy)
+        )
         self.caution_readonly_budget = max(0, int(caution_readonly_budget))
         self.episodic_memory = episodic_memory
         self._caution_budgets: dict[str, int] = {}
@@ -2428,6 +2443,8 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        step_risk_bps: int | None = None,
+        step_capability_mask: int | None = None,
         verbalized_caution: str | None = None,
         session_id: str | None = None,
         open_weight_bundle: OpenWeightBundleSpec | None = None,
@@ -2740,6 +2757,77 @@ class ActionGateClient:
                     caution_budget_remaining=0,
                 )
 
+        trajectory_decision = self._trajectory_guard.evaluate_step(
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            action=action,
+            action_scope=resolved_scope,
+            step_risk_bps=step_risk_bps,
+            step_capability_mask=step_capability_mask,
+        )
+        trajectory_summary = trajectory_decision.summary
+
+        self.last_request_v2 = {
+            "proposal_hash": proposal_hash,
+            "model_id": self.model_id,
+            "nonce": nonce,
+            "capability_flags": capability_flags,
+            "action_type": resolved_action_type,
+            "dapp_name": dapp_name,
+            "skill_id": skill_id,
+            "skill_hash": skill_hash,
+            "action_scope": resolved_scope,
+            "plan_id": resolved_plan_id,
+            "step_index": resolved_step_index,
+            "parent_receipt_hash": resolved_parent_receipt,
+            "causal_parents": resolved_parents,
+            "cumulative_risk_bps": trajectory_summary.cumulative_risk_bps,
+            "trajectory_mask": trajectory_summary.trajectory_mask,
+            "trajectory_halted": trajectory_summary.halted,
+            "trajectory_summary": trajectory_summary.to_dict(),
+        }
+        if asm_candidate_act is not None:
+            self.last_request_v2["asm_transition_kind"] = asm_transition_kind
+            self.last_request_v2["asm_target_keys"] = list(asm_target_keys)
+            self.last_request_v2["asm_candidate_digest"] = asm_candidate_digest
+        if aaca_card_digest is not None:
+            self.last_request_v2["aaca_algorithm_card_digest"] = aaca_card_digest
+            self.last_request_v2["aaca_gate_verdicts_digest"] = aaca_verdicts_digest
+            self.last_request_v2["aaca_epistemic_state"] = aaca_epistemic_state
+            self.last_request_v2["aaca_containment_level"] = aaca_containment_level
+
+        if not trajectory_decision.allowed:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=trajectory_decision.reason_code,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                aaca_algorithm_card_digest=aaca_card_digest,
+                aaca_gate_verdicts_digest=aaca_verdicts_digest,
+                aaca_epistemic_state=aaca_epistemic_state,
+                aaca_containment_level=aaca_containment_level,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=True,
+            )
+
         rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
             action=action,
             resolved_scope=resolved_scope,
@@ -2758,32 +2846,6 @@ class ActionGateClient:
 
         if rejected_traj_risk is not None:
             return rejected_traj_risk
-
-        self.last_request_v2 = {
-            "proposal_hash": proposal_hash,
-            "model_id": self.model_id,
-            "nonce": nonce,
-            "capability_flags": capability_flags,
-            "action_type": resolved_action_type,
-            "dapp_name": dapp_name,
-            "skill_id": skill_id,
-            "skill_hash": skill_hash,
-            "action_scope": resolved_scope,
-            "plan_id": resolved_plan_id,
-            "step_index": resolved_step_index,
-            "parent_receipt_hash": resolved_parent_receipt,
-            "causal_parents": resolved_parents,
-        }
-        if asm_candidate_act is not None:
-            self.last_request_v2["asm_transition_kind"] = asm_transition_kind
-            self.last_request_v2["asm_target_keys"] = list(asm_target_keys)
-            self.last_request_v2["asm_candidate_digest"] = asm_candidate_digest
-        if aaca_card_digest is not None:
-            self.last_request_v2["aaca_algorithm_card_digest"] = aaca_card_digest
-            self.last_request_v2["aaca_gate_verdicts_digest"] = aaca_verdicts_digest
-            self.last_request_v2["aaca_epistemic_state"] = aaca_epistemic_state
-            self.last_request_v2["aaca_containment_level"] = aaca_containment_level
-
         if self._executor is not None:
             receipt = self._executor(proposal_hash, action, nonce, prompt)
             final_receipt = replace(
@@ -2797,6 +2859,9 @@ class ActionGateClient:
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
                 aaca_containment_level=aaca_containment_level,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
                 caution_without_stop_event=caution_event,
                 caution_budget_remaining=caution_budget_remaining,
                 trajectory_risk_report=trajectory_report,
@@ -2818,6 +2883,7 @@ class ActionGateClient:
                 ),
             )
             if final_receipt.approved:
+                self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
                 if candidate_step is not None:
                     self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
                 if traj_candidate is not None:
@@ -3004,6 +3070,7 @@ class ActionGateClient:
                 causal_parents=resolved_parents,
             )
 
+        self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
         if candidate_step is not None:
             self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
         if traj_candidate is not None:
@@ -3041,6 +3108,9 @@ class ActionGateClient:
             aaca_gate_verdicts_digest=aaca_verdicts_digest,
             aaca_epistemic_state=aaca_epistemic_state,
             aaca_containment_level=aaca_containment_level,
+            cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+            trajectory_mask=trajectory_summary.trajectory_mask,
+            trajectory_halted=trajectory_summary.halted,
             caution_without_stop_event=caution_event,
             caution_budget_remaining=caution_budget_remaining,
             trajectory_risk_report=trajectory_report,

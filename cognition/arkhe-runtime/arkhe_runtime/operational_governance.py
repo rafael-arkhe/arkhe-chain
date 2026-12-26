@@ -8803,10 +8803,13 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
-        non_shadow_authority_token: bool = False,
+        non_shadow_authority_token: bool | Any = False,
         asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
+        authority_key_registry: Any | None = None,
+        authority_expected_epoch_id: int | None = None,
+        authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
         """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
         if self._authority_status != AuthorityStatus.ACTIVE:
@@ -8825,6 +8828,19 @@ class OperationalGovernanceController:
                 reason="missing_f1_manifest",
                 invariant="F0-I07",
             )
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityKeyRegistry,
+            AuthorityToken,
+            AuthorityTokenError,
+        )
+
+        has_authority_token = isinstance(non_shadow_authority_token, AuthorityToken)
+        if not isinstance(non_shadow_authority_token, bool) and not has_authority_token:
+            raise AuthorityTokenError(
+                "authority_token_invalid: non_shadow_authority_token deve ser bool ou AuthorityToken."
+            )
+        require_non_shadow = bool(non_shadow_authority_token)
+        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         detected_autonomy = _detect_autonomy_stage(
             autonomy_stage=autonomy_stage,
             target_stage=target_stage,
@@ -8834,7 +8850,7 @@ class OperationalGovernanceController:
         requires_agi_to_asi = (
             detected_autonomy is not None
             or requested_c2_level != 0
-            or non_shadow_authority_token
+            or require_non_shadow
             or transition_gate_preconditions is not None
         )
         next_autonomy_stage: AutonomyStage | None = None
@@ -8842,6 +8858,30 @@ class OperationalGovernanceController:
             target_autonomy = (
                 detected_autonomy if detected_autonomy is not None else self._autonomy_stage
             )
+            if has_authority_token:
+                effective_authority_registry = (
+                    authority_key_registry
+                    if authority_key_registry is not None
+                    else AuthorityKeyRegistry(
+                        trusted_pubkeys=self._key_registry.trusted_pubkeys,
+                        revoked_pubkeys=self._key_registry.revoked_pubkeys,
+                    )
+                )
+                effective_expected_epoch_id = (
+                    non_shadow_authority_token.epoch_id
+                    if authority_expected_epoch_id is None
+                    else authority_expected_epoch_id
+                )
+                non_shadow_authority_token.verify(
+                    key_registry=effective_authority_registry,
+                    expected_epoch_id=effective_expected_epoch_id,
+                    revoked_token_ids=frozenset(self._revoked_token_ids),
+                    required_scope=authority_required_scope,
+                    now_unix_secs=float(decided_at),
+                    require_non_shadow=True,
+                    required_min_autonomy_stage=target_autonomy,
+                    required_min_c2_level=requested_c2_level,
+                )
             c2_requires_budget = (
                 isinstance(requested_c2_level, int)
                 and not isinstance(requested_c2_level, bool)
@@ -8943,7 +8983,7 @@ class OperationalGovernanceController:
                 preconditions=transition_gate_preconditions,
                 asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
             )
-            if non_shadow_authority_token:
+            if require_non_shadow:
                 self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
                     shadow_only=False,
                     autonomy_stage=target_autonomy,
@@ -8960,7 +9000,6 @@ class OperationalGovernanceController:
                 reason="missing_capability_vs_authority_gate",
                 invariant="F0-I07",
             )
-        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         manifest_digest = manifest.artifact_digest()
         is_target_autonomy_only = isinstance(target_stage, AutonomyStage) or (
             isinstance(target_stage, str)

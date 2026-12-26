@@ -561,7 +561,7 @@ mod tests {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
-                let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
+                let resp = match decode_ethercat_ipc_json::<IpcRequest>(line.trim()) {
                     Ok(IpcRequest::GetSnapshot) => IpcResponse::Telemetry {
                         telemetry: Box::new(fail_closed_snapshot(energized, barrier_permitted)),
                     },

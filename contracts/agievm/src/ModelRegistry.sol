@@ -156,7 +156,6 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
     mapping(bytes32 => OpenWeightBundleSpec) private _openWeightBundleSpecs;
-    mapping(bytes32 => OpenWeightSpec) private _openWeightSpecs;
     mapping(bytes32 => ExpressivityClass) private _modelExpressivityClass;
     mapping(bytes32 => bytes32) private _modelArchExpressivityDigests;
 
@@ -243,14 +242,27 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         return _modelProofSchemes[modelId];
     }
 
-    /// @notice Retorna a especificação open-weight (`OpenWeightSpec`) vinculada a `modelId`.
+    /// @notice Retorna a especificação open-weight (`OpenWeightSpec`) derivada diretamente
+    ///         da fonte única `_openWeightBundleSpecs` + `_modelWeightsHashes`.
     function openWeightSpec(bytes32 modelId) external view returns (OpenWeightSpec memory) {
-        return _openWeightSpecs[modelId];
+        OpenWeightBundleSpec storage spec = _openWeightBundleSpecs[modelId];
+        bytes32 weightsHash = spec.integrityHash != bytes32(0) ? spec.integrityHash : _modelWeightsHashes[modelId];
+        if (!spec.configured) {
+            return OpenWeightSpec({
+                isOpenWeight: false, allowedInterface: AllowedInterface.UNSPECIFIED, weightsHash: weightsHash
+            });
+        }
+        AllowedInterface iface = spec.allowedInterface == AgencyThreshold.ADVISORY_ONLY
+            ? AllowedInterface.EPISTEMIC_ONLY
+            : (spec.allowedInterface == AgencyThreshold.GATED_EXECUTION
+                    ? AllowedInterface.INFRASTRUCTURAL_WITH_TEE
+                    : AllowedInterface.UNSPECIFIED);
+        return OpenWeightSpec({isOpenWeight: spec.isOpenWeight, allowedInterface: iface, weightsHash: weightsHash});
     }
 
-    /// @notice Vincula imutavelmente a especificação open-weight e a interface operacional permitida sob governança.
-    /// @dev Mantém a ABI atual por compatibilidade temporária, exigindo `weightsHash` não nulo,
-    ///      `_openWeightBundleSpecs[modelId].configured == true` (com hash sincronizado) e bloqueando sobrescrita.
+    /// @notice Adaptador estrito e imutável sobre `_openWeightBundleSpecs` + `_modelWeightsHashes`.
+    /// @dev Rejeita `weightsHash == bytes32(0)`, sobrescritas (`OpenWeightSpecAlreadyBound`) e
+    ///      qualquer tentativa de elevar modelo `isOpenWeight == true` fora de `EPISTEMIC_ONLY`.
     function setOpenWeightSpec(
         bytes32 modelId,
         bool isOpenWeight,
@@ -259,14 +271,37 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     ) external onlyGovernance {
         if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
         if (weightsHash == bytes32(0)) revert InvalidWeightsHash();
-        OpenWeightBundleSpec storage bundle = _openWeightBundleSpecs[modelId];
-        if (!bundle.configured) revert OpenWeightBundleRequired(modelId);
-        if (_openWeightSpecs[modelId].weightsHash != bytes32(0)) revert OpenWeightSpecAlreadyBound(modelId);
-        if (weightsHash != bundle.integrityHash) {
-            revert ModelWeightsHashMismatch(modelId, bundle.integrityHash, weightsHash);
+        if (_openWeightBundleSpecs[modelId].configured) revert OpenWeightSpecAlreadyBound(modelId);
+
+        AgencyThreshold threshold;
+        if (allowedInterface == AllowedInterface.EPISTEMIC_ONLY) {
+            threshold = AgencyThreshold.ADVISORY_ONLY;
+        } else if (allowedInterface == AllowedInterface.INFRASTRUCTURAL_WITH_TEE) {
+            threshold = AgencyThreshold.GATED_EXECUTION;
+        } else {
+            revert OpenWeightRequiresAdvisoryOnly();
         }
-        _openWeightSpecs[modelId] =
-            OpenWeightSpec({isOpenWeight: isOpenWeight, allowedInterface: allowedInterface, weightsHash: weightsHash});
+        if (isOpenWeight && threshold != AgencyThreshold.ADVISORY_ONLY) {
+            revert OpenWeightRequiresAdvisoryOnly();
+        }
+
+        bytes32 existingWeights = _modelWeightsHashes[modelId];
+        if (existingWeights == bytes32(0)) {
+            _modelWeightsHashes[modelId] = weightsHash;
+            emit ModelWeightsHashBound(modelId, weightsHash);
+        } else if (existingWeights != weightsHash) {
+            revert ModelWeightsHashMismatch(modelId, existingWeights, weightsHash);
+        }
+
+        bytes32 derivedProvenanceHash = keccak256(abi.encode("ow-g1:legacy-spec", modelId, weightsHash));
+        _openWeightBundleSpecs[modelId] = OpenWeightBundleSpec({
+            provenanceHash: derivedProvenanceHash,
+            integrityHash: weightsHash,
+            allowedInterface: threshold,
+            isOpenWeight: isOpenWeight,
+            configured: true
+        });
+        emit OpenWeightBundleBound(modelId, derivedProvenanceHash, weightsHash, threshold, isOpenWeight);
         emit OpenWeightSpecBound(modelId, isOpenWeight, allowedInterface, weightsHash);
     }
 
@@ -454,6 +489,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     function isOpenWeightAdvisoryOnly(bytes32 modelId) external view override returns (bool) {
         OpenWeightBundleSpec storage spec = _openWeightBundleSpecs[modelId];
         return spec.configured && (spec.isOpenWeight || spec.allowedInterface == AgencyThreshold.ADVISORY_ONLY);
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function requiresProvenanceAndIntegrityOnActivate(bytes32 modelId) public view override returns (bool) {
+        return requireProvenanceAndIntegrityOnActivate || _openWeightBundleSpecs[modelId].isOpenWeight
+            || _modelWeightsHashes[modelId] != bytes32(0);
     }
 
     /// @notice Exige `provenanceHash` e `integrityHash` não nulos na ativação/promoção de qualquer modelo.
@@ -1182,7 +1223,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
     function _checkProvenanceAndIntegrityOnActivate(bytes32 modelId) private view {
         OpenWeightBundleSpec storage spec = _openWeightBundleSpecs[modelId];
-        if (requireProvenanceAndIntegrityOnActivate || spec.isOpenWeight) {
+        if (requiresProvenanceAndIntegrityOnActivate(modelId)) {
             if (!spec.configured || spec.provenanceHash == bytes32(0) || spec.integrityHash == bytes32(0)) {
                 revert MissingProvenanceOrIntegrity(modelId);
             }

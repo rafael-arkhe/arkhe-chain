@@ -4479,7 +4479,9 @@ async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runt
     );
     sink.append_record(rec3.clone()).await.unwrap();
 
-    let (last_clock, last_hash) = sink.resume_chain_state("runtime-offload-test").unwrap();
+    let (last_clock, last_hash) = sink
+        .resume_chain_state("runtime-offload-test", &signer.verifying_key())
+        .unwrap();
     assert_eq!(last_clock, 3);
     assert_eq!(last_hash.as_slice(), rec3.canonical_digest.as_slice());
 

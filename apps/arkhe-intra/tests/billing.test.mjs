@@ -26,6 +26,9 @@ const {
   saveBillingAlerts,
   evaluateQuotaAlerts,
   stripeRequest,
+  DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+  INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES,
+  purgeExpiredBillingOperationalRecords,
 } = await import('../lib/billing.mjs');
 const { db } = await import('../lib/store.mjs');
 
@@ -1151,6 +1154,213 @@ test('billingStore caches schema DDL and PRAGMA table_info per connection and ha
     conn.close();
     conn2.close();
     txConn.close();
+  }
+});
+
+test('purgeExpiredBillingOperationalRecords removes expired alert deliveries PII, webhook events and operations while preserving invoices', async () => {
+  const { DAY_MS, buildPurgeReceipt } = await import('../lib/lgpd-retention.mjs');
+  const conn = new DatabaseSync(':memory:');
+  try {
+    billingStore(conn);
+
+    assert.equal(DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS, 90);
+    assert.ok(Array.isArray(INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES));
+    assert.deepEqual(
+      INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES.map((p) => p.table),
+      ['billing_quota_alert_deliveries', 'billing_events', 'billing_operations'],
+    );
+
+    const nowMs = Date.UTC(2026, 11, 25, 12, 0, 0);
+    const expiredMs = Date.parse('2020-01-01T00:00:00Z');
+    const expiredSec = Math.floor(expiredMs / 1000);
+    const boundaryMs = nowMs - 90 * DAY_MS;
+    const boundarySec = Math.floor(boundaryMs / 1000);
+    const recentMs = nowMs - 10 * DAY_MS;
+    const recentSec = Math.floor(recentMs / 1000);
+
+    // 1. Semeia billing_quota_alert_deliveries (PII destination + triggered_at em segundos Unix)
+    const insertDelivery = conn.prepare(
+      `INSERT INTO billing_quota_alert_deliveries(
+        idempotency_key, tenant_id, cycle, threshold_percent, channel, destination, triggered_at
+      ) VALUES(?,?,?,?,?,?,?)`,
+    );
+    insertDelivery.run(
+      'quota:test-tenant:2020-01:75',
+      'test-tenant',
+      '2020-01',
+      75,
+      'email',
+      'expired-pii@empresa.test',
+      expiredSec,
+    );
+    insertDelivery.run(
+      'quota:test-tenant:2026-09:80',
+      'test-tenant',
+      '2026-09',
+      80,
+      'email',
+      'boundary-pii@empresa.test',
+      boundarySec,
+    );
+    insertDelivery.run(
+      'quota:test-tenant:2026-12:90',
+      'test-tenant',
+      '2026-12',
+      90,
+      'webhook',
+      'https://hooks.empresa.test/quota',
+      recentSec,
+    );
+
+    // 2. Semeia billing_events (processed_at em milissegundos Unix)
+    const insertEvent = conn.prepare(
+      'INSERT INTO billing_events(id, processed_at) VALUES(?,?)',
+    );
+    insertEvent.run('evt_expired_2020', expiredMs);
+    insertEvent.run('evt_boundary_90d', boundaryMs);
+    insertEvent.run('evt_recent_10d', recentMs);
+
+    // 3. Semeia billing_operations (result JSON + created_at em milissegundos Unix)
+    const insertOp = conn.prepare(
+      'INSERT INTO billing_operations(id, digest, result, created_at) VALUES(?,?,?,?)',
+    );
+    insertOp.run(
+      'op_expired_2020',
+      'digest-expired',
+      JSON.stringify({ customerEmail: 'expired-op@empresa.test', sessionId: 'cs_old' }),
+      expiredMs,
+    );
+    insertOp.run(
+      'op_boundary_90d',
+      'digest-boundary',
+      JSON.stringify({ sessionId: 'cs_boundary' }),
+      boundaryMs,
+    );
+    insertOp.run(
+      'op_recent_10d',
+      'digest-recent',
+      JSON.stringify({ sessionId: 'cs_recent' }),
+      recentMs,
+    );
+
+    // 4. Semeia tabelas fiscais/contratuais com registros antigos (2020-01-01) que NUNCA podem ser purgados
+    conn.prepare(
+      'INSERT INTO tenant_billing(tenant_id, customer_id, subscription_status, plan_tier, enterprise_until) VALUES(?,?,?,?,?)',
+    ).run('test-tenant', 'cus_fiscal_2020', 'active', 'enterprise', expiredSec);
+    conn.prepare(
+      `INSERT INTO billing_invoices(
+        id, tenant_id, status, created, amount_minor, currency, settled_at
+      ) VALUES(?,?,?,?,?,?,?)`,
+    ).run('in_fiscal_2020', 'test-tenant', 'paid', expiredSec, 149900, 'usd', expiredSec);
+    conn.prepare(
+      `INSERT INTO billing_usage_events(
+        id, tenant_id, units, recorded_at, stripe_synced, cycle
+      ) VALUES(?,?,?,?,1,?)`,
+    ).run('usage_fiscal_2020', 'test-tenant', 500, expiredSec, '2020-01');
+
+    // Executa purga operacional com timestamp explícito
+    const receipt = purgeExpiredBillingOperationalRecords(conn, { nowMs });
+    assert.equal(receipt.scope, 'intra-billing-operational');
+    assert.equal(receipt.policyStatus, 'enforced');
+    assert.equal(receipt.executedAtMs, nowMs);
+    assert.equal(receipt.totalDeleted, 3);
+    assert.equal(receipt.deletedByTable.billing_quota_alert_deliveries, 1);
+    assert.equal(receipt.deletedByTable.billing_events, 1);
+    assert.equal(receipt.deletedByTable.billing_operations, 1);
+    assert.match(receipt.digest, /^[0-9a-f]{64}$/);
+
+    // Recibo determinístico UTF-8 -> NFC -> JCS corresponde exatamente a buildPurgeReceipt()
+    const recomputed = buildPurgeReceipt({
+      scope: receipt.scope,
+      policyStatus: receipt.policyStatus,
+      policyVersion: receipt.policyVersion,
+      nowMs: receipt.executedAtMs,
+      cutoffMs: receipt.cutoffMs,
+      cutoffDay: receipt.cutoffDay,
+      tables: receipt.tables,
+    });
+    assert.equal(receipt.digest, recomputed.digest);
+
+    // Linhas expiradas (2020-01-01) removidas; limite exato (90d) e recentes (10d) preservados
+    assert.deepEqual(
+      conn.prepare('SELECT idempotency_key FROM billing_quota_alert_deliveries ORDER BY triggered_at ASC').all().map((r) => r.idempotency_key),
+      ['quota:test-tenant:2026-09:80', 'quota:test-tenant:2026-12:90'],
+    );
+    assert.deepEqual(
+      conn.prepare('SELECT id FROM billing_events ORDER BY processed_at ASC').all().map((r) => r.id),
+      ['evt_boundary_90d', 'evt_recent_10d'],
+    );
+    assert.deepEqual(
+      conn.prepare('SELECT id FROM billing_operations ORDER BY created_at ASC').all().map((r) => r.id),
+      ['op_boundary_90d', 'op_recent_10d'],
+    );
+
+    // Preservação fiscal obrigatória: faturas, cadastro do tenant e eventos de uso permanecem intactos
+    assert.equal(conn.prepare('SELECT id FROM billing_invoices WHERE id=?').get('in_fiscal_2020')?.id, 'in_fiscal_2020');
+    assert.equal(conn.prepare('SELECT customer_id FROM tenant_billing WHERE tenant_id=?').get('test-tenant')?.customer_id, 'cus_fiscal_2020');
+    assert.equal(conn.prepare('SELECT id FROM billing_usage_events WHERE id=?').get('usage_fiscal_2020')?.id, 'usage_fiscal_2020');
+
+    // Override por tabela expurga registros de 90d preservando os de 10d
+    const perTableReceipt = purgeExpiredBillingOperationalRecords(conn, {
+      nowMs,
+      retentionDays: {
+        billing_quota_alert_deliveries: 30,
+        billing_events: 30,
+        billing_operations: 30,
+      },
+    });
+    assert.equal(perTableReceipt.totalDeleted, 3);
+    assert.deepEqual(
+      conn.prepare('SELECT idempotency_key FROM billing_quota_alert_deliveries').all().map((r) => r.idempotency_key),
+      ['quota:test-tenant:2026-12:90'],
+    );
+    assert.deepEqual(
+      conn.prepare('SELECT id FROM billing_events').all().map((r) => r.id),
+      ['evt_recent_10d'],
+    );
+    assert.deepEqual(
+      conn.prepare('SELECT id FROM billing_operations').all().map((r) => r.id),
+      ['op_recent_10d'],
+    );
+
+    // Override escalar expurga registros de 10d quando retentionDays=5 mantendo tabelas fiscais intactas
+    const scalarReceipt = purgeExpiredBillingOperationalRecords(conn, { nowMs, retentionDays: 5 });
+    assert.equal(scalarReceipt.totalDeleted, 3);
+    assert.equal(conn.prepare('SELECT COUNT(*) AS n FROM billing_invoices').get().n, 1);
+    assert.equal(conn.prepare('SELECT COUNT(*) AS n FROM tenant_billing').get().n, 1);
+    assert.equal(conn.prepare('SELECT COUNT(*) AS n FROM billing_usage_events').get().n, 1);
+
+    // Fail-closed: rejeita conexão inválida, timestamp inválido, chaves desconhecidas e tentativa de purga fiscal
+    assert.throws(() => purgeExpiredBillingOperationalRecords(null, { nowMs }), /FAIL_CLOSED/);
+    for (const badNow of [NaN, Infinity, -Infinity, -1, null, 'not-a-date']) {
+      assert.throws(() => purgeExpiredBillingOperationalRecords(conn, { nowMs: badNow }), RangeError);
+    }
+    for (const badDays of [NaN, Infinity, -Infinity, 0, -30, '90']) {
+      assert.throws(
+        () => purgeExpiredBillingOperationalRecords(conn, { nowMs, retentionDays: badDays }),
+        /FAIL_CLOSED/,
+      );
+      assert.throws(
+        () => purgeExpiredBillingOperationalRecords(conn, { nowMs, retentionDays: { billing_events: badDays } }),
+        /FAIL_CLOSED/,
+      );
+    }
+    assert.throws(
+      () => purgeExpiredBillingOperationalRecords(conn, { nowMs, unknownOption: true }),
+      /FAIL_CLOSED/,
+    );
+    assert.throws(
+      () => purgeExpiredBillingOperationalRecords(conn, null),
+      /FAIL_CLOSED/,
+    );
+    for (const fiscalTable of ['billing_invoices', 'tenant_billing', 'billing_usage_events']) {
+      assert.throws(
+        () => purgeExpiredBillingOperationalRecords(conn, { nowMs, retentionDays: { [fiscalTable]: 30 } }),
+        /FAIL_CLOSED/,
+      );
+    }
+  } finally {
+    conn.close();
   }
 });
 

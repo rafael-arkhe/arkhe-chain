@@ -3,8 +3,9 @@
 
 Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 ``storage/sql/migrations/``, ``apps/arkhe-custody/migrations/``,
-``integration/arkhe-ritual/migrations/`` e
-``packaging/core/deploy/cloud/migrations/`` que contenham operações bloqueantes em PostgreSQL:
+``integration/arkhe-ritual/migrations/``,
+``packaging/core/deploy/cloud/migrations/`` e
+``evidence/aaca-evidence-api/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
 1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)``;
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
@@ -45,6 +46,7 @@ DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
     "apps/arkhe-custody/migrations",
     "integration/arkhe-ritual/migrations",
     "packaging/core/deploy/cloud/migrations",
+    "evidence/aaca-evidence-api/migrations",
 )
 
 # Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
@@ -794,8 +796,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Diretório com arquivos .sql (relativo ao repo-root ou absoluto; pode ser repetido). "
             "Padrão: apps/arkhe-ask/migrations, storage/sql/migrations, "
-            "apps/arkhe-custody/migrations, integration/arkhe-ritual/migrations e "
-            "packaging/core/deploy/cloud/migrations."
+            "apps/arkhe-custody/migrations, integration/arkhe-ritual/migrations, "
+            "packaging/core/deploy/cloud/migrations e "
+            "evidence/aaca-evidence-api/migrations."
         ),
     )
     parser.add_argument(

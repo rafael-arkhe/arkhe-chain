@@ -311,8 +311,15 @@ contract ModelRegistryVersionLockTest is Test {
         bytes32 assuranceBundleHash = keccak256("f6-assurance-bundle-arkhe-1.0.0");
         bytes32 otherAssuranceHash = keccak256("f6-assurance-bundle-arkhe-overwrite");
 
-        // Vincula o weightsHash canônico antes da promoção.
+        // Vincula o weightsHash canônico e proveniência/integridade OW-G1 antes da promoção.
         registry.bindModelWeightsHash(v1Id, weightsHash);
+        registry.bindOpenWeightBundleSpec(
+            v1Id,
+            keccak256("provenance-arkhe-assurance-1.0.0"),
+            weightsHash,
+            IModelVersionPromotionTarget.AgencyThreshold.GATED_EXECUTION,
+            false
+        );
 
         // Governança rejeita bindModelAssuranceBundleHash com hash zero.
         vm.expectRevert(ModelRegistry.InvalidAssuranceBundleHash.selector);
@@ -472,6 +479,13 @@ contract ModelRegistryVersionLockTest is Test {
         bytes32 unregisteredModelId = keccak256("unregistered-expressivity-model");
 
         registry.bindModelWeightsHash(v1Id, weightsHash);
+        registry.bindOpenWeightBundleSpec(
+            v1Id,
+            keccak256("provenance-arkhe-expressivity-1.0.0"),
+            weightsHash,
+            IModelVersionPromotionTarget.AgencyThreshold.GATED_EXECUTION,
+            false
+        );
 
         // Governança rejeita digest zero e modelo não registrado.
         vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
