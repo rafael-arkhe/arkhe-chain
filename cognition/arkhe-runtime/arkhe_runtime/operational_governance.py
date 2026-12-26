@@ -6857,6 +6857,7 @@ class OperationalGovernanceController:
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
         prev = self._authority_status
+        prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
         effective_status = (
             AuthorityStatus.REVOKED
@@ -6867,6 +6868,7 @@ class OperationalGovernanceController:
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
         if effective_status == AuthorityStatus.REVOKED:
             self._revoked_token_ids.update(revoked)
+            self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
         event = ContainmentEvent(
             event_id=f"containment-{self._event_seq}",
@@ -6877,6 +6879,8 @@ class OperationalGovernanceController:
             reason=reason,
             revoked_token_ids=revoked,
             affected_operation_ids=tuple(affected_operation_ids),
+            previous_autonomy_stage=prev_autonomy,
+            new_autonomy_stage=self._autonomy_stage,
         )
         self._containment_events.append(event)
         return event
@@ -8299,6 +8303,8 @@ class OperationalGovernanceController:
         authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
         """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
+        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        self.enforce_kill_switch(now=decided_at)
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Promoção de estágio bloqueada: autoridade em '{self._authority_status.value}'.",
@@ -8327,7 +8333,6 @@ class OperationalGovernanceController:
                 "authority_token_invalid: non_shadow_authority_token deve ser bool ou AuthorityToken."
             )
         require_non_shadow = bool(non_shadow_authority_token)
-        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         detected_autonomy = _detect_autonomy_stage(
             autonomy_stage=autonomy_stage,
             target_stage=target_stage,
