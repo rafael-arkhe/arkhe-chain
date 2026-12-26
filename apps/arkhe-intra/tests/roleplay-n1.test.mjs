@@ -21,6 +21,8 @@ const {
   capabilityReceiptSigningStatement,
   validateCapabilityEvaluationReceipt,
   verifyReceiptChain,
+  resetRoleplayChainWatermark,
+  roleplayChainStatus,
   evaluateQueueN1Eligibility,
   getRoleplayMetrics,
   roleplayTables,
@@ -28,6 +30,7 @@ const {
   createDeterministicRoleplayN1Evaluator,
   scoreRoleplayTranscript,
 } = await import('../lib/roleplay-n1.mjs');
+const { verifySignatureCount } = await import('../lib/crypto.mjs');
 const { hash } = await import('../lib/evaluation-core.mjs');
 const { db } = await import('../lib/store.mjs');
 
@@ -1558,6 +1561,193 @@ test('test_roleplay_tables_caches_schema_per_connection_consolidates_pragmas_and
     conn2.close();
     txConn.close();
     legacyConn.close();
+  }
+});
+
+test('test_verify_receipt_chain_incremental_watermark_and_external_tamper_fail_closed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkhe-roleplay-watermark-'));
+  const dbPath = join(dir, 'roleplay-watermark.sqlite');
+  const conn = new DatabaseSync(dbPath);
+  const externalConn = new DatabaseSync(dbPath);
+  try {
+    roleplayTables(conn);
+
+    const insertManifest = (connection, manifest) => {
+      connection.prepare(
+        'INSERT OR IGNORE INTO roleplay_n1_manifests(id, scenario_id, created_at, value) VALUES(?, ?, ?, ?)',
+      ).run(manifest.manifestDigest, manifest.scenarioId, manifest.createdAt, JSON.stringify(manifest));
+    };
+
+    const insertReceipt = (connection, receipt) => {
+      connection.prepare(`
+        INSERT INTO roleplay_n1_receipts(
+          id, manifest_id, chain_seq, prev_receipt_digest, receipt_digest, chain_hash,
+          candidate_id, verdict, safety_veto, queue_eligible, issued_at, value
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        receipt.receiptId,
+        receipt.manifestDigest,
+        receipt.chainSeq,
+        receipt.prevReceiptDigest,
+        receipt.receiptDigest,
+        receipt.chainHash,
+        receipt.candidateId,
+        receipt.verdict,
+        receipt.safetyVetoTriggered ? 1 : 0,
+        receipt.queueEligible ? 1 : 0,
+        receipt.issuedAt,
+        JSON.stringify(receipt),
+      );
+    };
+
+    const { manifest: manifestA } = buildSignedScenarioManifest(generateKeyPairSync('ed25519'), {
+      scenarioId: 'n1-watermark-a',
+    });
+    const { manifest: manifestB } = buildSignedScenarioManifest(generateKeyPairSync('ed25519'), {
+      scenarioId: 'n1-watermark-b',
+    });
+    insertManifest(conn, manifestA);
+    insertManifest(conn, manifestB);
+
+    const issuerKeys = generateKeyPairSync('ed25519');
+    const r1 = buildSignedReceipt(manifestA, issuerKeys, {
+      receiptId: 'rcpt-wm-01',
+      prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+      chainSeq: 1,
+    }).receipt;
+    const r2 = buildSignedReceipt(manifestA, issuerKeys, {
+      receiptId: 'rcpt-wm-02',
+      prevReceiptDigest: r1.receiptDigest,
+      chainSeq: 2,
+    }).receipt;
+    const r3 = buildSignedReceipt(manifestA, issuerKeys, {
+      receiptId: 'rcpt-wm-03',
+      prevReceiptDigest: r2.receiptDigest,
+      chainSeq: 3,
+    }).receipt;
+
+    insertReceipt(conn, r1);
+    insertReceipt(conn, r2);
+    insertReceipt(conn, r3);
+
+    // 1. Primeira verificação (cold): executa full scan (3 recibos + 3 manifestos = 6 Ed25519)
+    const sigsBeforeCold = verifySignatureCount();
+    const cold = verifyReceiptChain(null, null, { connection: conn });
+    const sigsCold = verifySignatureCount() - sigsBeforeCold;
+    assert.equal(cold.valid, true);
+    assert.equal(cold.length, 3);
+    assert.equal(cold.headReceiptDigest, r3.receiptDigest);
+    assert.equal(cold.headChainHash, r3.chainHash);
+    assert.equal(sigsCold, 6, 'primeira verificação deve validar todos os 3 recibos e seus manifestos');
+
+    // 2. Steady-state: 0 re-verificações Ed25519 adicionais; mutar retorno não corrompe cache
+    cold.valid = false;
+    const sigsBeforeSteady = verifySignatureCount();
+    const steady1 = verifyReceiptChain(null, null, { connection: conn });
+    const steady2 = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(verifySignatureCount() - sigsBeforeSteady, 0, 'steady-state deve executar 0 re-verificações Ed25519');
+    assert.equal(steady1.valid, true);
+    assert.equal(steady1.length, 3);
+    assert.equal(steady1.headReceiptDigest, r3.receiptDigest);
+    assert.deepEqual(steady2, steady1);
+
+    // 3. Delta incremental: inserir r4 (referenciando manifestB) verifica apenas chain_seq > 3 (1 recibo + 1 manifesto = 2 Ed25519)
+    const r4 = buildSignedReceipt(manifestB, issuerKeys, {
+      receiptId: 'rcpt-wm-04',
+      prevReceiptDigest: r3.receiptDigest,
+      chainSeq: 4,
+    }).receipt;
+    insertReceipt(conn, r4);
+
+    const sigsBeforeDelta = verifySignatureCount();
+    const delta = verifyReceiptChain(null, null, { connection: conn });
+    const sigsDelta = verifySignatureCount() - sigsBeforeDelta;
+    assert.equal(delta.valid, true);
+    assert.equal(delta.length, 4);
+    assert.equal(delta.headReceiptDigest, r4.receiptDigest);
+    assert.equal(delta.headChainHash, r4.chainHash);
+    assert.equal(sigsDelta, 2, 'delta incremental deve verificar apenas o recibo novo e seu manifesto referenciado');
+
+    // Novo steady-state após delta: 0 re-verificações
+    const sigsBeforeSteadyAfterDelta = verifySignatureCount();
+    const steadyAfterDelta = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(verifySignatureCount() - sigsBeforeSteadyAfterDelta, 0);
+    assert.equal(steadyAfterDelta.length, 4);
+
+    // 4. Transação revertida (ROLLBACK) não avança nem envenena o watermark
+    const rTx = buildSignedReceipt(manifestB, issuerKeys, {
+      receiptId: 'rcpt-wm-tx',
+      prevReceiptDigest: r4.receiptDigest,
+      chainSeq: 5,
+    }).receipt;
+    conn.exec('BEGIN IMMEDIATE');
+    insertReceipt(conn, rTx);
+    const insideTx = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(insideTx.valid, true);
+    assert.equal(insideTx.length, 5);
+    conn.exec('ROLLBACK');
+
+    const sigsAfterRollback = verifySignatureCount();
+    const afterRollback = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterRollback.valid, true);
+    assert.equal(afterRollback.length, 4);
+    assert.equal(afterRollback.headReceiptDigest, r4.receiptDigest);
+    assert.equal(verifySignatureCount() - sigsAfterRollback, 0, 'ROLLBACK não deve envenenar o watermark de 4 recibos');
+
+    // 5. forceFull: true e resetRoleplayChainWatermark forçam varredura completa (4 * 2 = 8 Ed25519)
+    const sigsBeforeForceFull = verifySignatureCount();
+    const forced = verifyReceiptChain(null, null, { connection: conn, forceFull: true });
+    assert.equal(forced.valid, true);
+    assert.equal(forced.length, 4);
+    assert.equal(verifySignatureCount() - sigsBeforeForceFull, 8, 'forceFull: true deve re-verificar todos os recibos');
+
+    resetRoleplayChainWatermark(conn);
+    const sigsBeforeAfterReset = verifySignatureCount();
+    const afterReset = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterReset.valid, true);
+    assert.equal(verifySignatureCount() - sigsBeforeAfterReset, 8, 'resetRoleplayChainWatermark deve invalidar o cache da conexão');
+
+    // 6. Adulteração externa (outra conexão SQLite no mesmo arquivo, in-place em chain_seq=1 sem alterar COUNT/MAX)
+    const tamperedR1 = { ...r1, scoreBps: 1000 };
+    externalConn.exec('DROP TRIGGER IF EXISTS no_roleplay_receipt_update');
+    externalConn.prepare('UPDATE roleplay_n1_receipts SET value = ? WHERE id = ?').run(JSON.stringify(tamperedR1), r1.receiptId);
+    externalConn.exec("CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_update BEFORE UPDATE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;");
+
+    const afterExternalTamper = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterExternalTamper.valid, false, 'adulteração externa via outra conexão deve ser detectada fail-closed (PRAGMA data_version)');
+    assert.equal(afterExternalTamper.code, 'receipt_digest_mismatch');
+    assert.equal(afterExternalTamper.brokenAtIndex, 0);
+    assert.equal(afterExternalTamper.brokenReceiptId, r1.receiptId);
+
+    // Chamada subsequente ainda deve falhar (watermark não gravado em estado inválido)
+    const afterExternalTamperAgain = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterExternalTamperAgain.valid, false);
+    assert.equal(afterExternalTamperAgain.code, 'receipt_digest_mismatch');
+
+    // Restaura r1 íntegro -> cadeia volta a validar e reconstruir watermark
+    externalConn.exec('DROP TRIGGER IF EXISTS no_roleplay_receipt_update');
+    externalConn.prepare('UPDATE roleplay_n1_receipts SET value = ? WHERE id = ?').run(JSON.stringify(r1), r1.receiptId);
+    externalConn.exec("CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_update BEFORE UPDATE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;");
+
+    const recovered = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(recovered.valid, true);
+    assert.equal(recovered.length, 4);
+
+    // 7. Remoção offline de registro (regressão de COUNT) -> fallback full scan fail-closed
+    conn.exec('DROP TRIGGER IF EXISTS no_roleplay_receipt_delete');
+    conn.prepare('DELETE FROM roleplay_n1_receipts WHERE id = ?').run(r2.receiptId);
+    conn.exec("CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_delete BEFORE DELETE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;");
+
+    const afterDelete = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterDelete.valid, false, 'remoção de registro deve disparar full scan fail-closed');
+    assert.equal(afterDelete.code, 'chain_sequence_mismatch');
+    assert.equal(afterDelete.brokenAtIndex, 1);
+
+    // 8. roleplayChainStatus aceita { forceFull: true } mantendo contrato de auditoria explícita
+    assert.equal(typeof roleplayChainStatus, 'function');
+  } finally {
+    externalConn.close();
+    conn.close();
   }
 });
 

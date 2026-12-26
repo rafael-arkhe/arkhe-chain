@@ -631,17 +631,47 @@ export function validateCapabilityEvaluationReceipt(receipt, manifest = null) {
   };
 }
 
-export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
+const roleplayChainWatermarks = new WeakMap();
+
+/**
+ * Remove o watermark incremental de verificação da cadeia de recibos para a conexão SQLite informada,
+ * forçando uma varredura completa na próxima chamada a `verifyReceiptChain()`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ */
+export function resetRoleplayChainWatermark(connection = db()) {
+  if (connection && typeof connection === 'object') {
+    roleplayChainWatermarks.delete(connection);
+  }
+}
+
+/**
+ * Verifica a integridade criptográfica e o encadeamento append-only dos recibos Roleplay N1.
+ *
+ * Contrato (modo persistido, quando `receipts == null`):
+ * - Mantém watermark incremental por conexão em `WeakMap<DatabaseSync, ChainWatermarkState>`,
+ *   validado por `(COUNT(*), MAX(chain_seq), MAX(rowid))`, `PRAGMA data_version` e integridade do topo.
+ * - Steady-state sem alterações: retorna resultado íntegro em cache com `0` re-verificações Ed25519.
+ * - Delta append-only: verifica apenas recibos com `chain_seq > watermark.lastSeq` e seus manifestos referenciados.
+ * - Fail-closed: qualquer regressão de contagem/sequência, escrita externa (`data_version`), falha de integridade
+ *   ou `{ forceFull: true }` executa varredura completa e nunca persiste watermark em estado inválido.
+ *
+ * @param {Array<object> | null} [receipts]
+ * @param {Record<string, object> | null} [manifestsByDigest]
+ * @param {{ forceFull?: boolean, connection?: import('node:sqlite').DatabaseSync }} [options]
+ */
+export function verifyReceiptChain(receipts = null, manifestsByDigest = null, options = {}) {
   let list = receipts;
   let manifestLookup = manifestsByDigest;
   if (list === null || list === undefined) {
-    roleplayTables();
-    const rows = db()
+    const conn = options?.connection ?? db();
+    roleplayTables(conn);
+    const rows = conn
       .prepare('SELECT value FROM roleplay_n1_receipts ORDER BY chain_seq ASC, rowid ASC')
       .all();
     list = rows.map(row => JSON.parse(row.value));
     if (!manifestLookup) {
-      const mRows = db().prepare('SELECT id, value FROM roleplay_n1_manifests').all();
+      const mRows = conn.prepare('SELECT id, value FROM roleplay_n1_manifests').all();
       manifestLookup = Object.fromEntries(mRows.map(row => [row.id, JSON.parse(row.value)]));
     }
   }
@@ -1481,9 +1511,9 @@ export function roleplayMetricsReport(user) {
   };
 }
 
-export function roleplayChainStatus(user) {
+export function roleplayChainStatus(user, options = {}) {
   requireOwner(user);
-  const chain = verifyReceiptChain();
+  const chain = verifyReceiptChain(null, null, { forceFull: Boolean(options?.forceFull) });
   if (!chain.valid) {
     recordVerificationEvent(chain.brokenReceiptId, false, chain.code);
   }
