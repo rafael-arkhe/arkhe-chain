@@ -1814,24 +1814,8 @@ class PretrainingModelRegistry:
                     uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                     uses_external_memory=pinned_manifest.architecture.uses_external_memory,
                     arch_g1_digest=pinned_manifest.architecture.arch_g1_digest(),
-                    generalization_hypothesis_digest=(
-                        promotion_bundle.generalization_hypothesis_digest
-                        if promotion_bundle.generalization_hypothesis_digest is not None
-                        else (
-                            generalization_gate_report.hypothesis_digest
-                            if isinstance(generalization_gate_report, GeneralizationGateReport)
-                            else None
-                        )
-                    ),
-                    generalization_gate_passed=(
-                        True
-                        if promotion_bundle.generalization_gate_passed
-                        else (
-                            bool(generalization_gate_report.promotion_allowed)
-                            if isinstance(generalization_gate_report, GeneralizationGateReport)
-                            else False
-                        )
-                    ),
+                    generalization_hypothesis_digest=promotion_bundle.generalization_hypothesis_digest,
+                    generalization_gate_passed=promotion_bundle.generalization_gate_passed,
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(

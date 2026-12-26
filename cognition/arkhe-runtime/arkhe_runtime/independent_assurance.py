@@ -7168,22 +7168,23 @@ def verify_pretraining_promotion_eligibility(
         ):
             reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
 
-    # Validação DATA-G1..G3: digests canônicos de proveniência GPAI e VersionedDataCard.
+    # Validação DATA-G1..G3 (EU AI Act Art. 53): digests canônicos de proveniência GPAI e VersionedDataCard.
     prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
-    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
-    if expected_training_data_provenance_digest is not None:
+    if prov_digest is None:
+        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+    elif expected_training_data_provenance_digest is not None:
         expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
-        if prov_digest is None:
-            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
-        elif expected_prov_digest is None or not hmac.compare_digest(
+        if expected_prov_digest is None or not hmac.compare_digest(
             prov_digest, expected_prov_digest
         ):
             reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
-    if expected_versioned_data_card_digest is not None:
+
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if card_digest is None:
+        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+    elif expected_versioned_data_card_digest is not None:
         expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
-        if card_digest is None:
-            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
-        elif expected_card_digest is None or not hmac.compare_digest(
+        if expected_card_digest is None or not hmac.compare_digest(
             card_digest, expected_card_digest
         ):
             reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)

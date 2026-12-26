@@ -77,8 +77,12 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.independent_assurance import (
     ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS,
     ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES,
+    REASON_GENERALIZATION_GATE_REJECTED,
     REASON_INVALID_NEURAL_ALGORITHM_ID,
     REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+    REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+    REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     AssuranceGateStatus,
     FineTuningPromotionBundle,
@@ -681,6 +685,51 @@ def verify_finetuning_promotion_bundle(
         raise FineTuningPipelineError(
             "INV-ARKHE-09: contaminação F2/F6 detectada no bundle de fine-tuning.",
             reason="finetuning_eval_contamination_detected",
+        )
+
+    # Validação incondicional DATA-G1..G3 (EU AI Act Art. 53)
+    try:
+        _require_non_zero_hex(
+            bundle.training_data_provenance_digest,
+            "training_data_provenance_digest",
+        )
+    except FineTuningPipelineError as exc:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09 (DATA-G1/G2): FineTuningPromotionBundle exige "
+            "training_data_provenance_digest SHA-256 não-nulo.",
+            reason=REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        ) from exc
+
+    try:
+        _require_non_zero_hex(
+            bundle.versioned_data_card_digest,
+            "versioned_data_card_digest",
+        )
+    except FineTuningPipelineError as exc:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09 (DATA-G3): FineTuningPromotionBundle exige "
+            "versioned_data_card_digest SHA-256 não-nulo.",
+            reason=REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+        ) from exc
+
+    # Validação incondicional GEN-G1..G3
+    try:
+        _require_non_zero_hex(
+            bundle.generalization_hypothesis_digest,
+            "generalization_hypothesis_digest",
+        )
+    except FineTuningPipelineError as exc:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09 (GEN-G1): FineTuningPromotionBundle exige "
+            "generalization_hypothesis_digest SHA-256 não-nulo.",
+            reason=REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+        ) from exc
+
+    if bundle.generalization_gate_passed is not True:
+        raise FineTuningPipelineError(
+            "INV-ARKHE-09 (GEN-G1..G3): FineTuningPromotionBundle exige "
+            "generalization_gate_passed=True.",
+            reason=REASON_GENERALIZATION_GATE_REJECTED,
         )
 
     if not require_signature:
