@@ -585,7 +585,12 @@ def verify_finetuning_promotion_bundle(
     min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
     require_signature: bool = True,
 ) -> str:
-    """Verifica em modo fail-closed (`INV-ARKHE-09`) assinatura, vínculo F1/DVC/tokenizer e aprovação OOD F6."""
+    """Verifica em modo fail-closed (`INV-ARKHE-09`) assinatura, vínculo F1/DVC/tokenizer,
+    aprovação OOD F6 e pré-condições incondicionais `DATA-G1..G3` (GPAI Art. 53:
+    `training_data_provenance_digest` e `versioned_data_card_digest` SHA-256 não-nulos)
+    e `GEN-G1..G3` (`generalization_hypothesis_digest` SHA-256 não-nulo e
+    `generalization_gate_passed=True`).
+    """
     if not isinstance(bundle, FineTuningPromotionBundle):
         raise FineTuningPipelineError(
             "Bundle deve ser instância válida de FineTuningPromotionBundle.",

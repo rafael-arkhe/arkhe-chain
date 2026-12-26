@@ -6996,6 +6996,10 @@ def verify_pretraining_promotion_eligibility(
       `global_agi_validated = True` a partir de ganho de cross-entropy loss).
     - Exige consistência de `f1_experiment_hash`, `isoflop_forecast_id` (F4),
       `f2_independent_eval_digest`, `f6_assurance_verdict` e `weights_sha256`.
+    - Exige incondicionalmente (fail-closed) os digests SHA-256 não-nulos de
+      `DATA-G1..G3` (`training_data_provenance_digest` e `versioned_data_card_digest`,
+      EU AI Act Art. 53) e `GEN-G1..G3` (`generalization_hypothesis_digest` e
+      `generalization_gate_passed=True`), independentemente de `expected_*` ser informado.
     """
     effective_now = int(time.time()) if now is None else now
     if (
