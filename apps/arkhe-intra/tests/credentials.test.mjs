@@ -888,3 +888,78 @@ test('purgeExpiredIntraIdentityRecords expurga auth_login_history e security_ale
     /FAIL_CLOSED/,
   );
 });
+
+test('contrato de retenção LGPD de billing operacional: políticas fechadas e preservação fiscal em lgpd-retention.mjs', async () => {
+  const {
+    ALLOWED_BILLING_PURGE_OPTIONS_KEYS,
+    DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS,
+    INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES,
+    purgeExpiredBillingOperationalRecords,
+  } = await import('../lib/lgpd-retention.mjs');
+
+  assert.equal(DEFAULT_INTRA_BILLING_OPERATIONAL_RETENTION_DAYS, 90);
+  assert.ok(Object.isFrozen(ALLOWED_BILLING_PURGE_OPTIONS_KEYS));
+  assert.deepEqual([...ALLOWED_BILLING_PURGE_OPTIONS_KEYS], ['nowMs', 'retentionDays']);
+  assert.ok(Object.isFrozen(INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES));
+  assert.equal(INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES.length, 3);
+
+  const policyByTable = new Map(
+    INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES.map(policy => [policy.table, policy]),
+  );
+
+  // 3 tabelas operacionais obrigatórias declaradas sob disciplina F0.1
+  const deliveriesPolicy = policyByTable.get('billing_quota_alert_deliveries');
+  assert.ok(deliveriesPolicy);
+  assert.equal(deliveriesPolicy.scope, 'intra-billing-operational');
+  assert.equal(deliveriesPolicy.column, 'triggered_at');
+  assert.equal(deliveriesPolicy.policyStatus, 'enforced');
+  assert.equal(deliveriesPolicy.strategy, 'delete');
+  assert.equal(deliveriesPolicy.retentionDays, 90);
+  assert.deepEqual(deliveriesPolicy.piiFields, ['destination']);
+  assert.match(deliveriesPolicy.legalBasis, /LGPD/);
+
+  const eventsPolicy = policyByTable.get('billing_events');
+  assert.ok(eventsPolicy);
+  assert.equal(eventsPolicy.scope, 'intra-billing-operational');
+  assert.equal(eventsPolicy.column, 'processed_at');
+  assert.equal(eventsPolicy.policyStatus, 'enforced');
+  assert.equal(eventsPolicy.strategy, 'delete');
+  assert.equal(eventsPolicy.retentionDays, 90);
+  assert.match(eventsPolicy.legalBasis, /LGPD/);
+
+  const operationsPolicy = policyByTable.get('billing_operations');
+  assert.ok(operationsPolicy);
+  assert.equal(operationsPolicy.scope, 'intra-billing-operational');
+  assert.equal(operationsPolicy.column, 'created_at');
+  assert.equal(operationsPolicy.policyStatus, 'enforced');
+  assert.equal(operationsPolicy.strategy, 'delete');
+  assert.equal(operationsPolicy.retentionDays, 90);
+  assert.deepEqual(operationsPolicy.piiFields, ['result']);
+  assert.match(operationsPolicy.legalBasis, /LGPD/);
+
+  // Preservação fiscal obrigatória: tabelas fiscais/contratuais ausentes do expurgo curto
+  for (const fiscalTable of ['billing_invoices', 'tenant_billing', 'billing_usage_events']) {
+    assert.equal(
+      policyByTable.has(fiscalTable),
+      false,
+      `Tabela fiscal/contratual "${fiscalTable}" não deve constar em INTRA_BILLING_OPERATIONAL_RETENTION_POLICIES`,
+    );
+  }
+
+  // Executor canônico funciona com skipIfMissing quando tabelas de billing não existem e falha fechado em opções inválidas
+  const connection = db();
+  const emptyReceipt = purgeExpiredBillingOperationalRecords(connection, {
+    nowMs: Date.UTC(2026, 11, 25, 12, 0, 0),
+  });
+  assert.equal(emptyReceipt.scope, 'intra-billing-operational');
+  assert.equal(emptyReceipt.policyStatus, 'enforced');
+  assert.match(emptyReceipt.digest, /^[0-9a-f]{64}$/);
+  assert.throws(
+    () => purgeExpiredBillingOperationalRecords(connection, { unknownKey: true }),
+    /FAIL_CLOSED/,
+  );
+  assert.throws(
+    () => purgeExpiredBillingOperationalRecords(connection, { retentionDays: { billing_invoices: 30 } }),
+    /FAIL_CLOSED/,
+  );
+});
