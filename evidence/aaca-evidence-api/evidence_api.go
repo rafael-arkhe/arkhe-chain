@@ -125,11 +125,16 @@ type ReadinessResponse struct {
 	Traceparent string            `json:"traceparent"`
 }
 
-// ErrorResponse representa o contrato padronizado de erro JSON da API.
-type ErrorResponse struct {
-	Code        string `json:"code"`
-	Message     string `json:"message"`
-	Traceparent string `json:"traceparent"`
+// ProblemDetails representa o envelope canônico de erro HTTP conforme RFC 9457
+// (application/problem+json) emitido pela AACA Evidence API.
+type ProblemDetails struct {
+	Type        string            `json:"type"`
+	Title       string            `json:"title"`
+	Status      int               `json:"status"`
+	Detail      string            `json:"detail"`
+	Code        string            `json:"code"`
+	Traceparent string            `json:"traceparent"`
+	Checks      map[string]string `json:"checks,omitempty"`
 }
 
 // EvidenceStore define o contrato de persistência append-only com isolamento
@@ -1049,18 +1054,25 @@ func (s *apiServer) checkReadiness(ctx context.Context) (bool, map[string]string
 
 func (s *apiServer) handleReadyz(w http.ResponseWriter, r *http.Request, tc traceContext) {
 	ready, checks := s.checkReadiness(r.Context())
+	if !ready {
+		s.metrics.RecordRejection("not_ready")
+		s.writeProblem(w, ProblemDetails{
+			Type:        problemTypeURI(CodeServiceNotReady),
+			Title:       http.StatusText(http.StatusServiceUnavailable),
+			Status:      http.StatusServiceUnavailable,
+			Detail:      "serviço não pronto: dependência indisponível ou política FORCE RLS inválida",
+			Code:        CodeServiceNotReady,
+			Traceparent: tc.traceparent,
+			Checks:      checks,
+		})
+		return
+	}
 	resp := ReadinessResponse{
 		Status:      "ready",
 		Checks:      checks,
 		Traceparent: tc.traceparent,
 	}
-	status := http.StatusOK
-	if !ready {
-		resp.Status = "not_ready"
-		status = http.StatusServiceUnavailable
-		s.metrics.RecordRejection("not_ready")
-	}
-	s.writeJSON(w, status, resp)
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *apiServer) handlePostEvidence(w http.ResponseWriter, r *http.Request, tc traceContext) {
@@ -1239,10 +1251,31 @@ func (s *apiServer) writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+func problemTypeURI(code string) string {
+	slug := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(code), "_", "-"))
+	if slug == "" {
+		slug = "unknown"
+	}
+	return "urn:arkhe:aaca:problem:" + slug
+}
+
+func (s *apiServer) writeProblem(w http.ResponseWriter, problem ProblemDetails) {
+	w.Header().Set("Content-Type", "application/problem+json; charset=utf-8")
+	w.WriteHeader(problem.Status)
+	_ = json.NewEncoder(w).Encode(problem)
+}
+
 func (s *apiServer) writeError(w http.ResponseWriter, status int, code, msg, traceparent string) {
-	s.writeJSON(w, status, ErrorResponse{
+	title := http.StatusText(status)
+	if title == "" {
+		title = "HTTP Error"
+	}
+	s.writeProblem(w, ProblemDetails{
+		Type:        problemTypeURI(code),
+		Title:       title,
+		Status:      status,
+		Detail:      msg,
 		Code:        code,
-		Message:     msg,
 		Traceparent: traceparent,
 	})
 }
