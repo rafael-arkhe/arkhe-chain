@@ -799,7 +799,11 @@ impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
         user_prompt: &str,
         max_output_tokens: Option<u32>,
         response_format: Option<Value>,
+        extra_headers: &[(String, String)],
     ) -> Result<(Option<String>, FinishReason, String), ModelProviderError> {
+        crate::validate_request_extra_headers(extra_headers)
+            .map_err(|msg| ModelProviderError::InvalidRequest(msg.into()))?;
+
         let provider = self.config.kind.provider_name();
         let mut messages = Vec::with_capacity(2);
         if let Some(sys) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
@@ -822,13 +826,15 @@ impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
             body["response_format"] = fmt;
         }
 
-        let mut headers = Vec::with_capacity(2 + self.config.extra_headers.len());
+        let mut headers =
+            Vec::with_capacity(2 + self.config.extra_headers.len() + extra_headers.len());
         headers.push((
             "Authorization".to_string(),
             format!("Bearer {}", self.config.api_key.expose()),
         ));
         headers.push(("Content-Type".to_string(), "application/json".to_string()));
         headers.extend(self.config.extra_headers.iter().cloned());
+        headers.extend(extra_headers.iter().cloned());
 
         let http_req = HttpRequest {
             url: self.config.endpoint_url("chat/completions"),
@@ -893,12 +899,33 @@ impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
         max_output_tokens: Option<u32>,
         response_format: Option<Value>,
     ) -> Result<String, ModelProviderError> {
+        self.chat_completion_with_headers(
+            system_prompt,
+            user_prompt,
+            max_output_tokens,
+            response_format,
+            &[],
+        )
+        .await
+    }
+
+    /// Executa uma chamada `/chat/completions` OpenAI-compatible propagando cabeçalhos HTTP
+    /// extras validados (por exemplo, `traceparent`/`tracestate` W3C).
+    pub async fn chat_completion_with_headers(
+        &self,
+        system_prompt: Option<&str>,
+        user_prompt: &str,
+        max_output_tokens: Option<u32>,
+        response_format: Option<Value>,
+        extra_headers: &[(String, String)],
+    ) -> Result<String, ModelProviderError> {
         let (_, finish_reason, content) = self
             .complete_chat_raw(
                 system_prompt,
                 user_prompt,
                 max_output_tokens,
                 response_format,
+                extra_headers,
             )
             .await?;
         if matches!(finish_reason, FinishReason::Filtered) {
@@ -938,6 +965,7 @@ impl<T: HttpTransport> ModelProvider for OpenAiCompatibleAdapter<T> {
                     &user_message,
                     request.max_output_tokens,
                     None,
+                    &[],
                 )
                 .await?;
 
