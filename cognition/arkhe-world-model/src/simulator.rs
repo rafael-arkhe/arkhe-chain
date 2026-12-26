@@ -552,6 +552,8 @@ pub enum SimulationError {
     BackdoorPathUnblocked { treatment: String, outcome: String },
     ColliderSelectionBias { variable: String, reason: String },
     MissingAlgorithmCardMetadata(String),
+    DuplicateMechanismEdge { from: String, to: String },
+    DuplicateTaskId(String),
 }
 
 impl fmt::Display for SimulationError {
@@ -598,6 +600,18 @@ impl fmt::Display for SimulationError {
                 write!(
                     f,
                     "metadado obrigatório de AlgorithmCard ausente ou inválido: {field}"
+                )
+            }
+            Self::DuplicateMechanismEdge { from, to } => {
+                write!(
+                    f,
+                    "aresta causal duplicada no embedding: '{from}' -> '{to}'"
+                )
+            }
+            Self::DuplicateTaskId(task_id) => {
+                write!(
+                    f,
+                    "task_id duplicado na distribuição de tarefas de treino: {task_id}"
                 )
             }
         }
@@ -1580,6 +1594,16 @@ impl CausalTaskEmbedding {
     }
 
     /// Recalcula os digests canônicos e valida a integridade estrutural do embedding causal.
+    ///
+    /// Invariantes estruturais exigidos em modo fail-closed:
+    /// - `task_id` não vazio e `causal_variables` não vazio;
+    /// - `mechanisms` em ordem canônica crescente e sem pares `(from, to)` duplicados
+    ///   (retorna [`SimulationError::DuplicateMechanismEdge`]);
+    /// - o grafo `(causal_variables, mechanisms)` deve ser um DAG acíclico válido segundo
+    ///   `validate_dag()`, com todos os endpoints contidos em `causal_variables`
+    ///   (retorna [`SimulationError::UnknownVariable`] ou [`SimulationError::CycleDetected`]);
+    /// - `causal_graph_digest` e `embedding_digest` não zerados e idênticos aos digests BLAKE3
+    ///   recalculados.
     pub fn verify_integrity(&self) -> Result<(), SimulationError> {
         if self.task_id.trim().is_empty() {
             return Err(SimulationError::MissingAlgorithmCardMetadata(
@@ -1673,6 +1697,13 @@ impl TrainingTaskDistribution {
     }
 
     /// Recalcula o digest canônico e valida a integridade fail-closed da distribuição de treino (`META-G3`).
+    ///
+    /// Invariantes estruturais exigidos em modo fail-closed:
+    /// - `distribution_id` não vazio e `causal_embeddings` não vazio;
+    /// - todos os `CausalTaskEmbedding` da distribuição devem satisfazer
+    ///   [`CausalTaskEmbedding::verify_integrity`] e possuir `task_id` único
+    ///   (retorna [`SimulationError::DuplicateTaskId`]);
+    /// - `distribution_digest` não zerado e idêntico ao digest BLAKE3 recalculado.
     pub fn verify_integrity(&self) -> Result<(), SimulationError> {
         let expected_digest = Self::compute_digest(&self.distribution_id, &self.causal_embeddings)?;
         if self.distribution_digest == Digest32::ZERO || self.distribution_digest != expected_digest
