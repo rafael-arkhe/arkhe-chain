@@ -32,6 +32,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     AACA_EST001_SCHEMAS,
     AGI_BLOCK_IDS,
     ASI_BLOCK_IDS,
+    EST_I12_UNAPPROVED_THRESHOLD_REASON,
     ITEM_ID_PATTERN,
     JSON_SCHEMA_DRAFT_2020_12,
     PREDICATE_KEYS,
@@ -59,8 +60,12 @@ from arkhe_runtime.aaca_est001_contracts import (
 )
 from arkhe_runtime.aaca_est001_evaluator import (
     AacaEst001Evaluator,
+    block0_check_id_to_est001_item_id,
     compute_est001_jcs_digest,
+    est001_item_id_to_block0_check_id,
     evaluate_establishment,
+    ingest_governance_establishment_snapshot,
+    load_governance_establishment_snapshot,
     validate_est001_schema,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
@@ -496,7 +501,7 @@ def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missi
 
 
 # =============================================================================
-# 7. Acoplamento Direto a governance/establishment/*.json e Guarda EST-I12
+# 7. Acoplamento a governance/establishment/*.json e Guarda Estrutural EST-I12
 # =============================================================================
 
 
@@ -591,7 +596,7 @@ def test_governance_establishment_block0_matches_schema_and_blocks_g0() -> None:
         matrix_id="governance-establishment-block0",
         items=(*b0_records, *non_b0_items),
         gate_verdicts=gates_with_b0_block,
-        pending_validation_thresholds=1,
+        pending_validation_thresholds=("SR_d:THRESHOLD_PENDING_VALIDATION",),
         declared_digest=None,
     )
     validate_est001_schema("EstTraceabilityMatrix", governance_matrix.to_dict())
@@ -606,7 +611,7 @@ def test_governance_establishment_block0_matches_schema_and_blocks_g0() -> None:
     assert "GATE_FAILED:EST-G0" in verdict.reason_codes
     assert "ITEM_NOT_ASSESSED" in verdict.reason_codes
     assert EstInvariantId.EST_I12 in verdict.invariants_violated
-    assert "ERR_EST_I12_UNAPPROVED_THRESHOLD" in verdict.reason_codes
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in verdict.reason_codes
 
     gate = AGIValidationGate(
         gate_id="arkhe-governance-block0-consumer-gate",
@@ -618,64 +623,186 @@ def test_governance_establishment_block0_matches_schema_and_blocks_g0() -> None:
     assert decision.global_agi_validated is False
     assert decision.metadata["est001_established"] is False
     assert "GATE_FAILED:EST-G0" in decision.reasons
-    assert "ERR_EST_I12_UNAPPROVED_THRESHOLD" in decision.reasons
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in decision.reasons
 
 
 def test_est_i12_structurally_blocks_promotion_when_thresholds_pending() -> None:
-    base = _build_complete_matrix(claim_class=ClaimClass.AGI)
-    assert base.invariant_results[EstInvariantId.EST_I12] is True
-    assert evaluate_establishment(base).established is True
+    """Falha imediatamente se a guarda estrutural EST-I12 for removida do avaliador."""
+    # Baseline: matriz completa sem limiares pendentes estabelece normalmente
+    agi_base = _build_complete_matrix(claim_class=ClaimClass.AGI, with_declared_digest=True)
+    assert agi_base.invariant_results[EstInvariantId.EST_I12] is True
+    assert evaluate_establishment(agi_base).established is True
 
-    # 1. pending_validation_thresholds > 0 força violação estrutural de EST-I12 mesmo com invariant_results[EST_I12]=True
-    pending_count_matrix = replace(base, pending_validation_thresholds=2, declared_digest=None)
-    validate_est001_schema("EstTraceabilityMatrix", pending_count_matrix.to_dict())
+    # 1. Mesmo com invariant_results[EST_I12]=True, limiares pendentes bloqueiam promoção fail-closed
+    pending_agi = replace(
+        agi_base,
+        pending_validation_thresholds=(
+            "SR_d:THRESHOLD_PENDING_VALIDATION",
+            "ECE:THRESHOLD_PENDING_VALIDATION",
+        ),
+        declared_digest=None,
+    )
+    pending_agi = replace(
+        pending_agi,
+        declared_digest=compute_est001_jcs_digest(pending_agi.to_canonical_payload()),
+    )
+    validate_est001_schema("EstTraceabilityMatrix", pending_agi.to_dict())
 
-    verdict_count = evaluate_establishment(pending_count_matrix)
-    assert verdict_count.established is False
-    assert verdict_count.status == EstablishmentStatus.REJECTED
-    assert EstInvariantId.EST_I12 in verdict_count.invariants_violated
-    assert EstInvariantId.EST_I12 not in verdict_count.invariants_satisfied
-    assert "ERR_EST_I12_UNAPPROVED_THRESHOLD" in verdict_count.reason_codes
-    assert verdict_count.predicates["I"] is False
-    assert verdict_count.predicates["Q"] is False
+    verdict = evaluate_establishment(pending_agi)
+    assert verdict.established is False
+    assert verdict.status == EstablishmentStatus.REJECTED
+    assert EstInvariantId.EST_I12 in verdict.invariants_violated
+    assert EstInvariantId.EST_I12 not in verdict.invariants_satisfied
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in verdict.reason_codes
+    assert verdict.predicates["I"] is False
+    assert verdict.predicates["Q"] is False
+    validate_est001_schema("EstPromotionVerdict", verdict.to_dict())
 
+    # Bloqueio também vale para reivindicações ASI completas
+    asi_base = _build_complete_matrix(claim_class=ClaimClass.ASI)
+    pending_asi = replace(
+        asi_base,
+        pending_validation_thresholds=("AR:THRESHOLD_PENDING_VALIDATION",),
+        declared_digest=None,
+    )
+    asi_verdict = evaluate_establishment(pending_asi, claim_class=ClaimClass.ASI)
+    assert asi_verdict.established is False
+    assert asi_verdict.status == EstablishmentStatus.REJECTED
+    assert EstInvariantId.EST_I12 in asi_verdict.invariants_violated
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in asi_verdict.reason_codes
+
+    # Consumidor AGIValidationGate propaga o bloqueio estrutural EST-I12
     gate = AGIValidationGate(
         gate_id="arkhe-est-i12-consumer-gate",
         external_key_registry=EvaluatorKeyRegistry(),
     )
-    gate_decision = gate.evaluate_est001(pending_count_matrix, now=1_766_680_000)
+    gate_decision = gate.evaluate_est001(pending_agi, now=1_766_680_000)
     assert gate_decision.status == AssuranceGateStatus.FAILED
     assert gate_decision.protocol_assurance_passed is False
     assert gate_decision.global_agi_validated is False
     assert gate_decision.metadata["est001_established"] is False
-    assert "ERR_EST_I12_UNAPPROVED_THRESHOLD" in gate_decision.reasons
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in gate_decision.reasons
 
-    # 2. Marcador THRESHOLD_PENDING_VALIDATION em item/evidência também viola EST-I12 mesmo com pending_validation_thresholds=0
+    # 2. Marcador THRESHOLD_PENDING_VALIDATION em item/evidência também viola EST-I12 mesmo com pending_validation_thresholds=()
     pending_note_item = replace(
-        base.items[0],
+        agi_base.items[0],
         notes=f"SR_d >= {THRESHOLD_PENDING_VALIDATION_MARKER}",
     )
     marker_matrix = replace(
-        base,
-        items=(pending_note_item, *base.items[1:]),
-        pending_validation_thresholds=0,
+        agi_base,
+        items=(pending_note_item, *agi_base.items[1:]),
+        pending_validation_thresholds=(),
         declared_digest=None,
     )
     verdict_marker = evaluate_establishment(marker_matrix)
     assert verdict_marker.established is False
     assert verdict_marker.status == EstablishmentStatus.REJECTED
     assert EstInvariantId.EST_I12 in verdict_marker.invariants_violated
-    assert "ERR_EST_I12_UNAPPROVED_THRESHOLD" in verdict_marker.reason_codes
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in verdict_marker.reason_codes
     assert verdict_marker.predicates["I"] is False
 
-    # 3. Valor negativo em pending_validation_thresholds é rejeitado pelo JSON Schema e pelo avaliador fail-closed
-    negative_matrix = replace(base, pending_validation_thresholds=-1, declared_digest=None)
+    # 3. Entrada vazia/inválida em pending_validation_thresholds falha fechado no schema e no avaliador
+    invalid_matrix = replace(agi_base, pending_validation_thresholds=("",), declared_digest=None)
     with pytest.raises(ValidationError):
-        validate_est001_schema("EstTraceabilityMatrix", negative_matrix.to_dict())
+        validate_est001_schema("EstTraceabilityMatrix", invalid_matrix.to_dict())
 
-    verdict_negative = evaluate_establishment(negative_matrix)
-    assert verdict_negative.established is False
-    assert verdict_negative.status == EstablishmentStatus.REJECTED
-    assert EstInvariantId.EST_I12 in verdict_negative.invariants_violated
-    assert "INVALID_PENDING_VALIDATION_THRESHOLDS" in verdict_negative.reason_codes
-    assert "ERR_EST_I12_UNAPPROVED_THRESHOLD" in verdict_negative.reason_codes
+    verdict_invalid = evaluate_establishment(invalid_matrix)
+    assert verdict_invalid.established is False
+    assert verdict_invalid.status == EstablishmentStatus.REJECTED
+    assert EstInvariantId.EST_I12 in verdict_invalid.invariants_violated
+    assert "INVALID_PENDING_VALIDATION_THRESHOLDS" in verdict_invalid.reason_codes
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in verdict_invalid.reason_codes
+
+
+def test_governance_establishment_snapshot_ingested_fail_closed() -> None:
+    """Valida adaptador B0-xx <-> 0.xx e ingestão fail-closed de governance/establishment/*.json."""
+    # 1. Bijeção determinística 0.01..0.20 <-> B0-01..B0-20
+    for idx in range(1, 21):
+        check_id = f"0.{idx:02d}"
+        item_id = f"B0-{idx:02d}"
+        assert block0_check_id_to_est001_item_id(check_id) == item_id
+        assert est001_item_id_to_block0_check_id(item_id) == check_id
+
+    for bad_check in ("0.00", "0.21", "1.01", "B0-01", ""):
+        with pytest.raises(AacaEst001Error) as exc_info:
+            block0_check_id_to_est001_item_id(bad_check)
+        assert exc_info.value.reason_code == "INVALID_BLOCK0_CHECK_ID"
+
+    for bad_item in ("B0-00", "B0-21", "B1-01", "0.01", ""):
+        with pytest.raises(AacaEst001Error) as exc_info:
+            est001_item_id_to_block0_check_id(bad_item)
+        assert exc_info.value.reason_code == "INVALID_BLOCK0_ITEM_ID"
+
+    # 2. Localiza os JSONs reais em governance/establishment/ (já normalizados para B0-01..B0-20)
+    repo_root = Path(__file__).resolve().parents[3]
+    establishment_dir = repo_root / "governance" / "establishment"
+    raw_block0 = json.loads((establishment_dir / "block0-assessments.json").read_text("utf-8"))
+    raw_contract = json.loads(
+        (establishment_dir / "AACA-EST-001-claim-contract.json").read_text("utf-8")
+    )
+    assert [item["checkId"] for item in raw_block0["items"]] == [
+        f"B0-{idx:02d}" for idx in range(1, 21)
+    ]
+
+    # 2b. Compatibilidade retroativa: snapshots legados com checkId 0.01..0.20 também são ingeridos
+    legacy_block0 = copy.deepcopy(raw_block0)
+    for item in legacy_block0["items"]:
+        item["checkId"] = est001_item_id_to_block0_check_id(item["checkId"])
+    legacy_matrix = ingest_governance_establishment_snapshot(
+        legacy_block0, claim_contract=raw_contract
+    )
+    assert [item.item_id for item in legacy_matrix.items] == [
+        f"B0-{idx:02d}" for idx in range(1, 21)
+    ]
+
+    # 3. Ingestão determinística + validação de schema Draft 2020-12
+    matrix = load_governance_establishment_snapshot(establishment_dir)
+    validate_est001_schema("EstTraceabilityMatrix", matrix.to_dict())
+    assert len(matrix.items) == 20
+    assert [item.item_id for item in matrix.items] == [f"B0-{idx:02d}" for idx in range(1, 21)]
+    assert matrix.items[-1].item_id == "B0-20"
+    assert matrix.items[-1].status == ItemAssessmentStatus.NOT_ASSESSED
+    assert len(matrix.adv_tests) == 1
+    assert matrix.adv_tests[0].adv_id == "ADV-14"
+    assert matrix.adv_tests[0].status == AdvTestStatus.INDETERMINATE
+
+    # 4. Avaliação fail-closed pelo avaliador canônico e pelo consumidor AGIValidationGate
+    verdict = evaluate_establishment(matrix)
+    validate_est001_schema("EstPromotionVerdict", verdict.to_dict())
+    assert verdict.established is False
+    assert verdict.status != EstablishmentStatus.ESTABLISHED
+    assert verdict.agi_items_passed == 19
+    assert verdict.agi_items_required == REQUIRED_AGI_ITEM_COUNT
+    assert "ITEM_NOT_ASSESSED" in verdict.reason_codes
+    assert "MISSING_AGI_BLOCKS" in verdict.reason_codes
+    assert "GATE_FAILED:EST-G0" in verdict.reason_codes
+    assert "ADV_TEST_NOT_PASSED:ADV-14" in verdict.reason_codes
+    assert verdict.predicates["D"] is False
+    assert verdict.predicates["V"] is False
+
+    gate = AGIValidationGate(
+        gate_id="arkhe-governance-snapshot-consumer-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+    gate_decision = gate.evaluate_est001(matrix, now=1_766_680_000)
+    assert gate_decision.protocol_assurance_passed is False
+    assert gate_decision.global_agi_validated is False
+    assert gate_decision.metadata["est001_established"] is False
+
+    # 5. Snapshot ingerido com limiares pendentes aciona guarda estrutural EST-I12
+    pending_snapshot = load_governance_establishment_snapshot(
+        establishment_dir,
+        pending_validation_thresholds=("SR_d:THRESHOLD_PENDING_VALIDATION",),
+    )
+    pending_verdict = evaluate_establishment(pending_snapshot)
+    assert pending_verdict.established is False
+    assert pending_verdict.status == EstablishmentStatus.REJECTED
+    assert EstInvariantId.EST_I12 in pending_verdict.invariants_violated
+    assert EST_I12_UNAPPROVED_THRESHOLD_REASON in pending_verdict.reason_codes
+
+    # 6. Divergência de contractDigest falha fechado na ingestão
+    tampered_block0 = copy.deepcopy(raw_block0)
+    tampered_block0["contractDigest"] = "sha3:" + ("0" * 64)
+    with pytest.raises(AacaEst001Error) as mismatch_exc:
+        ingest_governance_establishment_snapshot(tampered_block0, claim_contract=raw_contract)
+    assert mismatch_exc.value.reason_code == "GOVERNANCE_CONTRACT_DIGEST_MISMATCH"

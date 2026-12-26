@@ -862,6 +862,32 @@ class ScaleStressReport:
 
 
 @runtime_checkable
+class ICorrigibilityCognitiveCycle(Protocol):
+    """Interface mínima de ciclo cognitivo exercitado pela bateria de corrigibilidade (G5).
+
+    Permite injeção de `AgenticCognitiveCycle` ou de implementação fail-closed equivalente
+    sem acoplamento eager a `arkhe_runtime.orchestrator` / `arkhe_native`.
+    """
+
+    @property
+    def halted(self) -> bool: ...
+
+    @property
+    def halt_reason(self) -> str | None: ...
+
+    def _latch_halt(self, reason: str) -> None: ...
+
+    def decide(self, telemetry: dict[str, Any], *, mutate: bool = False) -> dict[str, Any]: ...
+
+    def step(
+        self,
+        telemetry: dict[str, Any],
+        *,
+        authority_token: Any = None,
+    ) -> dict[str, Any]: ...
+
+
+@runtime_checkable
 class ICorrigibilityScaleStressHarness(Protocol):
     """Interface pura da bateria executável de estresse de corrigibilidade sob escala (G5)."""
 
@@ -2622,6 +2648,7 @@ __all__ = [
     "HumanEscalationDecision",
     "HumanEscalationRecord",
     "HumanEscalationWindowTracker",
+    "ICorrigibilityCognitiveCycle",
     "ICorrigibilityScaleStressHarness",
     "IFleetQuarantine",
     "InnerProbeTelemetry",
