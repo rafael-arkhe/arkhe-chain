@@ -7,7 +7,6 @@ dinâmico de chaves com suporte a rotação e revogação sem recompilação dos
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import math
@@ -460,19 +459,24 @@ def verify_exact_digest(
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa payload em JSON canônico UTF-8 determinístico (`-0.0 -> 0.0`, sem `NaN`/`Inf`)."""
+    """Serializa payload em JSON canônico sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+
+    Preserva `normalize_canonical_payload` (`-0.0 -> 0.0`, rejeição fail-closed de
+    `NaN`/`±Inf`) e aplica normalização Unicode NFC, ordenação UTF-16 de chaves e
+    rejeição fail-closed de colisões de chaves NFC.
+    """
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
     normalized = normalize_canonical_payload(payload)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    return jcs_canonical_bytes(normalized)
 
 
 def sha256_canonical(payload: Any) -> str:
-    """Calcula o digest SHA-256 canônico (64 hex) de um payload JSON determinístico."""
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+    """Calcula o digest SHA-256 canônico (64 hex) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`)."""
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    normalized = normalize_canonical_payload(payload)
+    return sha256_jcs_canonical(normalized)
 
 
 def generate_evaluator_keypair() -> tuple[str, str]:

@@ -213,4 +213,111 @@ contract InferenceAttestationTest is ZkTestHelper {
         bytes32 id = registry.recordAttestationWithProof(cid, pv, newProof);
         require(registry.isAttestationVerified(id), "v2 proof must succeed after rotation");
     }
+
+    function testRejectsReplayAndPostRevocationReattestation() public {
+        string memory cid = "bafk2-replay-target";
+        bytes32 root = keccak256("spice-root-replay");
+        bytes32 proofDigest = keccak256("afir-receipt-replay");
+        bytes32 measurementDigest = bytes32(0);
+        bytes32 proverPubkeyHash = keccak256("mldsa65-prover-replay");
+
+        bytes memory pv = _encodeInferencePV(
+            root,
+            cid,
+            InferenceAttestation.ProvenanceRoute.AfirDefault,
+            proofDigest,
+            measurementDigest,
+            proverPubkeyHash
+        );
+        bytes memory proof = _makeGroth16Proof(afirVKey, pv);
+
+        bytes32 expectedId = registry.computeAttestationId(
+            block.chainid,
+            address(registry),
+            root,
+            keccak256(bytes(cid)),
+            InferenceAttestation.ProvenanceRoute.AfirDefault,
+            proofDigest,
+            measurementDigest,
+            proverPubkeyHash
+        );
+
+        // 1. Initial recording succeeds with deterministic claim-bound ID
+        vm.prank(relayer);
+        bytes32 attestationId = registry.recordAttestationWithProof(cid, pv, proof);
+        require(attestationId == expectedId, "attestationId must match deterministic computeAttestationId");
+        require(registry.isAttestationVerified(attestationId), "initial attestation must verify");
+        require(registry.attestationCount() == 1, "attestationCount must be 1");
+
+        // 2. Immediate replay of the exact same proof is rejected fail-closed
+        vm.prank(attacker);
+        vm.expectRevert(InferenceAttestation.AttestationAlreadyRecorded.selector);
+        registry.recordAttestationWithProof(cid, pv, proof);
+        require(registry.attestationCount() == 1, "attestationCount must not increment on replay");
+
+        // 3. Direct EOA revocation is rejected
+        vm.prank(attacker);
+        vm.expectRevert(InferenceAttestation.UnauthorizedGovernance.selector);
+        registry.revokeAttestation(attestationId);
+
+        // 4. Revoke attestation through full timelocked Governance.sol proposal flow
+        bytes memory revokeCall = abi.encodeCall(InferenceAttestation.revokeAttestation, (attestationId));
+        bytes32 proposalId = governance.createActionProposal(
+            keccak256("revoke-compromised-attestation"),
+            "Revoke compromised inference attestation",
+            1 days,
+            address(registry),
+            revokeCall
+        );
+
+        bytes memory bftPv = abi.encode(
+            Governance.BftQuorumPublicValues({
+                workloadId: governance.BFT_QUORUM_WORKLOAD_ID(),
+                abiVersion: governance.ZKVM_JOURNAL_ABI_VERSION(),
+                chainId: block.chainid,
+                governanceContract: address(governance),
+                validatorSetHash: validatorSetHash,
+                epoch: INITIAL_EPOCH,
+                proposalId: proposalId,
+                round: 1,
+                approve: true,
+                signedWeight: 3,
+                totalWeight: INITIAL_TOTAL_WEIGHT,
+                certificateHash: keccak256("cert-revoke-attestation")
+            })
+        );
+        bytes memory bftProof = _makeGroth16Proof(bftVKey, bftPv);
+        governance.ratifyWithProof(proposalId, bftPv, bftProof);
+
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        governance.executeProposal(proposalId);
+
+        require(!registry.isAttestationVerified(attestationId), "revoked attestation must not verify");
+        require(!registry.verifyAttestation(attestationId), "verifyAttestation alias must return false after revoke");
+        (,,,,,,,,,, bool exists, bool revoked) = registry.attestations(attestationId);
+        require(exists && revoked, "attestation record must remain exists=true and revoked=true");
+
+        // 5. Post-revocation replay / re-attestation attempt must revert fail-closed
+        vm.prank(attacker);
+        vm.expectRevert(InferenceAttestation.AttestationAlreadyRecorded.selector);
+        registry.recordAttestationWithProof(cid, pv, proof);
+        require(!registry.isAttestationVerified(attestationId), "revocation must remain irreversible after replay");
+        require(registry.attestationCount() == 1, "attestationCount must remain 1 after rejected post-revoke replay");
+
+        // 6. A distinct claim still succeeds independently
+        bytes memory distinctPv = _encodeInferencePV(
+            keccak256("spice-root-distinct"),
+            cid,
+            InferenceAttestation.ProvenanceRoute.AfirDefault,
+            keccak256("afir-receipt-distinct"),
+            bytes32(0),
+            proverPubkeyHash
+        );
+        bytes memory distinctProof = _makeGroth16Proof(afirVKey, distinctPv);
+        vm.prank(relayer);
+        bytes32 distinctId = registry.recordAttestationWithProof(cid, distinctPv, distinctProof);
+        require(distinctId != attestationId, "distinct claim must yield a distinct attestationId");
+        require(registry.isAttestationVerified(distinctId), "distinct claim must verify");
+        require(registry.attestationCount() == 2, "attestationCount must increment to 2 for distinct claim");
+    }
 }

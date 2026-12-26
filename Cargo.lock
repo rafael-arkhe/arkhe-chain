@@ -947,6 +947,7 @@ dependencies = [
  "arkhe-barrier",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-protocol",
  "blake3",
  "ed25519-dalek",
  "hex",

@@ -27,6 +27,7 @@ DEFAULT_OPENAPI_SPECS: tuple[str, ...] = (
     "orchestration/arkhe-runtime/openapi.json",
     "orchestration/arkhe-runtime/config/solana-swap-openapi.json",
     "integrations/arkhe-python-runtime/openapi.json",
+    "schemas/aaca/aaca-evidence-api.openapi.v1.json",
 )
 
 HTTP_METHODS: tuple[str, ...] = (

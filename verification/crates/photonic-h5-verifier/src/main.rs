@@ -782,9 +782,36 @@ fn bundle_unsigned_cbor_bytes(root: &Map<String, Value>) -> Result<Vec<u8>, Stri
 /// Verifica de forma independente e *fail-closed* um bundle JSON bruto `PhotonicH5BundleV1`
 /// contra a chave pública Ed25519 confiável fornecida externamente (`--trusted-pubkey-hex`).
 pub fn verify_bundle_json_text(raw_json: &str, trusted_pubkey_hex: &str) -> Value {
+    verify_bundle_json_text_with_freshness_window(
+        raw_json,
+        trusted_pubkey_hex,
+        MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
+    )
+}
+
+/// Verifica de forma independente e *fail-closed* um bundle JSON bruto `PhotonicH5BundleV1`
+/// com janela máxima de idade do descritor limitada a `1..=MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS`.
+pub fn verify_bundle_json_text_with_freshness_window(
+    raw_json: &str,
+    trusted_pubkey_hex: &str,
+    max_freshness_window_ns: u64,
+) -> Value {
     let mut checks_passed = Vec::new();
     let mut errors = Vec::new();
     let mut rejection_codes = Vec::new();
+
+    if max_freshness_window_ns == 0 || max_freshness_window_ns > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS
+    {
+        push_rejection(
+            &mut rejection_codes,
+            &mut errors,
+            REJECTION_FRESHNESS_EXPIRED,
+            &format!(
+                "max_freshness_window_ns inválido ou acima do teto canônico (esperado 1..={MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS})"
+            ),
+        );
+        return fail_verdict(errors, checks_passed, None, None, rejection_codes);
+    }
 
     // 0. Valida e carrega a âncora externa confiável ANTES de confiar em qualquer campo do JSON.
     let normalized_trusted = trusted_pubkey_hex.trim().to_ascii_lowercase();
@@ -1202,13 +1229,13 @@ pub fn verify_bundle_json_text(raw_json: &str, trusted_pubkey_hex: &str) -> Valu
                         REJECTION_FRESHNESS_EXPIRED,
                         "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
                     );
-                } else if (now - freshness_ns) > MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS {
+                } else if (now - freshness_ns) > max_freshness_window_ns {
                     push_rejection(
                         &mut rejection_codes,
                         &mut errors,
                         REJECTION_FRESHNESS_EXPIRED,
                         &format!(
-                            "descriptor.freshness_ns excede o teto máximo de idade ({MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS} ns)"
+                            "descriptor.freshness_ns fora da janela de frescor permitida (0 <= observed_at_now_ns - freshness_ns <= {max_freshness_window_ns})"
                         ),
                     );
                 } else {
@@ -1622,6 +1649,7 @@ struct CliConfig {
     bundle_path: String,
     trusted_pubkey_hex: String,
     verdict_json_out: Option<String>,
+    max_freshness_window_ns: u64,
 }
 
 enum CliError {
@@ -1634,6 +1662,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
     let mut trusted_pubkey_hex: Option<String> = None;
     let mut trusted_pubkey_file: Option<String> = None;
     let mut verdict_json_out: Option<String> = None;
+    let mut max_freshness_window_ns: u64 = MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1671,9 +1700,20 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
                     }
                 }
             }
+            "--max-freshness-window-ns" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    CliError::InvalidArgs("argumento ausente para --max-freshness-window-ns".into())
+                })?;
+                max_freshness_window_ns = val.parse::<u64>().map_err(|err| {
+                    CliError::InvalidArgs(format!(
+                        "valor inválido para --max-freshness-window-ns '{val}': {err}"
+                    ))
+                })?;
+            }
             "-h" | "--help" => {
                 return Err(CliError::InvalidArgs(
-                    "uso: photonic-h5-verifier --bundle <caminho|-> (--trusted-pubkey-hex <64hex> | --trusted-pubkey-file <caminho>) [--verdict-json [caminho]]"
+                    "uso: photonic-h5-verifier --bundle <caminho|-> (--trusted-pubkey-hex <64hex> | --trusted-pubkey-file <caminho>) [--verdict-json [caminho]] [--max-freshness-window-ns <ns>]"
                         .to_string(),
                 ));
             }
@@ -1714,6 +1754,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
         bundle_path: bundle,
         trusted_pubkey_hex: pubkey,
         verdict_json_out,
+        max_freshness_window_ns,
     })
 }
 
@@ -1793,7 +1834,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let verdict = verify_bundle_json_text(&raw_bundle, &cfg.trusted_pubkey_hex);
+    let verdict = verify_bundle_json_text_with_freshness_window(
+        &raw_bundle,
+        &cfg.trusted_pubkey_hex,
+        cfg.max_freshness_window_ns,
+    );
     let passed = verdict.get("status").and_then(Value::as_str) == Some("PASS");
     emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
     if passed {
@@ -2129,5 +2174,35 @@ mod tests {
             parse_cli_args(&missing_pk),
             Err(CliError::MissingTrustedPubkey(_))
         ));
+    }
+
+    #[test]
+    fn rejects_expired_descriptor_age_above_ceiling() {
+        let (mut bundle, pubkey) = build_valid_bundle("IETF-204", [13u8; 32]);
+        let oversized = verify_bundle_json_text_with_freshness_window(
+            &serde_json::to_string(&bundle).unwrap(),
+            &pubkey,
+            MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS + 1,
+        );
+        assert_eq!(oversized["status"], "FAIL_CLOSED", "{oversized}");
+        assert!(
+            oversized["rejection_codes"]
+                .as_array()
+                .expect("rejection_codes deve ser array")
+                .iter()
+                .any(|c| c == REJECTION_FRESHNESS_EXPIRED),
+            "esperado código FRESHNESS_EXPIRED para janela acima do teto: {oversized}"
+        );
+
+        bundle["descriptor"]["freshness_ns"] = Value::from(1u64);
+        let verdict = verify_bundle_json_text(&serde_json::to_string(&bundle).unwrap(), &pubkey);
+        assert_eq!(verdict["status"], "FAIL_CLOSED", "{verdict}");
+        let codes = verdict["rejection_codes"]
+            .as_array()
+            .expect("rejection_codes deve ser array");
+        assert!(
+            codes.iter().any(|c| c == REJECTION_FRESHNESS_EXPIRED),
+            "esperado código FRESHNESS_EXPIRED: {verdict}"
+        );
     }
 }

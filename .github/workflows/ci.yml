@@ -1238,6 +1238,26 @@ jobs:
           fi
           python3 scripts/check_openapi_breaking.py "${args[@]}"
 
+  go-evidence-api:
+    name: Go Evidence API (go vet + race tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: evidence/aaca-evidence-api/go.mod
+          cache: false
+      - name: Run go vet and race tests for evidence/aaca-evidence-api
+        working-directory: evidence/aaca-evidence-api
+        run: |
+          go vet ./...
+          go test -v -race -count=1 ./...
+
   ci-evidence-gate:
     name: CI Fail-Closed Evidence Aggregator Gate
     needs:
@@ -1263,6 +1283,7 @@ jobs:
       - pnpm-lockfile-guard
       - arkhe-rf-tests
       - openapi-contracts
+      - go-evidence-api
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1294,6 +1315,7 @@ jobs:
           ARKHE_NEED_PNPM_LOCKFILE_GUARD: ${{ needs.pnpm-lockfile-guard.result }}
           ARKHE_NEED_ARKHE_RF_TESTS: ${{ needs.arkhe-rf-tests.result }}
           ARKHE_NEED_OPENAPI_CONTRACTS: ${{ needs.openapi-contracts.result }}
+          ARKHE_NEED_GO_EVIDENCE_API: ${{ needs.go-evidence-api.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -1319,7 +1341,8 @@ jobs:
             "workflow-permissions-audit:${ARKHE_NEED_WORKFLOW_PERMISSIONS_AUDIT:-}" \
             "pnpm-lockfile-guard:${ARKHE_NEED_PNPM_LOCKFILE_GUARD:-}" \
             "arkhe-rf-tests:${ARKHE_NEED_ARKHE_RF_TESTS:-}" \
-            "openapi-contracts:${ARKHE_NEED_OPENAPI_CONTRACTS:-}"; do
+            "openapi-contracts:${ARKHE_NEED_OPENAPI_CONTRACTS:-}" \
+            "go-evidence-api:${ARKHE_NEED_GO_EVIDENCE_API:-}"; do
             job="${pair%%:*}"
             result="${pair#*:}"
             if [[ "$result" != "success" ]]; then
@@ -1330,4 +1353,4 @@ jobs:
           if [[ "$failed" -ne 0 ]]; then
             exit 1
           fi
-          echo "OK: todos os 22 jobs obrigatórios de evidência concluíram com result == 'success'."
+          echo "OK: todos os 23 jobs obrigatórios de evidência concluíram com result == 'success'."

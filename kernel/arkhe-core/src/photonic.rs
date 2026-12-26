@@ -103,10 +103,16 @@ pub const GNMI_TELEMETRY_CADENCE_MS: u64 = 100;
 /// Idade máxima permitida para a última amostra gNMI (100 ms em nanossegundos).
 pub const GNMI_MAX_AGE_NS: u64 = 100_000_000;
 
-/// Janela máxima permitida (teto absoluto fail-closed) para a idade de `freshness_ns`
-/// do descritor [`OpticalCandidateAct`] em relação ao instante observado (5 s em nanossegundos).
+/// Teto máximo canônico de idade para `OpticalCandidateAct::freshness_ns` (`5 s` em nanossegundos).
+///
+/// Tanto o `ContainmentGate` quanto os verificadores externos devem exigir de forma fail-closed:
+/// `0 <= observed_at_now_ns - freshness_ns <= max_freshness_window_ns <= MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS`.
 pub const MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS: u64 = 5_000_000_000;
 
+/// Teto máximo canônico de idade do descritor em segundos (`5 s`), equivalente a
+/// [`MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS`] para bundles que utilizam timestamps Unix em segundos.
+pub const MAX_DESCRIPTOR_FRESHNESS_WINDOW_SECS: u64 =
+    MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS / 1_000_000_000;
 /// Segundos em 24 horas para normalização determinística de `PHOT-I12` (`pre-FEC BER`).
 pub const PHOT_I12_SECONDS_PER_DAY: u128 = 86_400;
 
@@ -119,7 +125,13 @@ pub const RING6_PHOTONIC_L2_L3_ESCALATION_PATH: &str = "L2/L3 -> RING 6 (R1-R9)"
 /// Rota canônica de reconciliação de evidência fotônica `V1`/`H5`.
 pub const PHOTONIC_V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 
-/// Semântica canônica de uso único do [`ExecutionHandle`].
+/// Semântica canônica de uso único do [`ExecutionHandle`] (`PHOT-I4` / `PHOT-G4`).
+///
+/// Invariante anti-TOCTOU obrigatória: o `ContainmentGate` deve reservar atomicamente
+/// `(handle_id, nonce)` sob lock exclusivo **antes** de `SafetyPlane::pre_dispatch` e
+/// `PhotonicFinalitySink::commit_execution`. O rollback da reserva só é permitido caso ocorra
+/// falha ou cancelamento **antes** de `commit_execution` ser invocado; uma vez iniciada a
+/// atuação física no sink, o consumo permanece irreversível.
 pub const EXECUTION_HANDLE_SINGLE_USE: &str = "SINGLE_USE";
 
 /// Códigos fechados legíveis por máquina (`REJECTED_*`).
@@ -311,7 +323,11 @@ impl PhotonicPolicyRules {
     }
 }
 
-/// Semântica fechada de uso do [`ExecutionHandle`].
+/// Semântica fechada de uso do [`ExecutionHandle`] (`PHOT-I4` / `PHOT-G4`).
+///
+/// Impõe reserva atômica pré-commit de `handle_id` e `nonce` antes de qualquer `.await`
+/// de segurança (`SafetyPlane::pre_dispatch`) ou atuação (`PhotonicFinalitySink::commit_execution`),
+/// vedando janelas TOCTOU em execuções concorrentes e proibindo rollback pós-atuação.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum HandleSemantics {

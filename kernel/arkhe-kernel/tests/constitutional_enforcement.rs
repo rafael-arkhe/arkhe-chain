@@ -1674,3 +1674,337 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
         );
     }
 }
+
+#[test]
+fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identity() {
+    use arkhe_core::workload_identity::{
+        SessionIdentityBinding, WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError,
+    };
+    use arkhe_governance::{
+        authority_snapshot::{
+            AuthoritySnapshotError, GovernanceAuthoritySnapshot, KillSwitchStateProvider,
+            KillSwitchStatus,
+        },
+        mandate::{
+            Ceilings, Constitution, Mandate, MandateError, CONSTITUTION_SCHEMA, MANDATE_SCHEMA,
+        },
+        policy_bundle::{sign_policy_bundle, PolicyPayload, SignaturePolicy, TrustStore},
+    };
+
+    struct StaticKillSwitch(KillSwitchStatus);
+    impl KillSwitchStateProvider for StaticKillSwitch {
+        fn kill_switch_status(&self) -> Result<KillSwitchStatus, String> {
+            Ok(self.0)
+        }
+    }
+
+    let founder_key = SigningKey::from_bytes(&[0x51; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("founder-root-key", &founder_key)
+        .unwrap();
+
+    let now = 1_700_000_100i64;
+    let constitution = Constitution {
+        schema: CONSTITUTION_SCHEMA.into(),
+        effects: vec![
+            "read_state".into(),
+            "prepare_release".into(),
+            "publish_report".into(),
+        ],
+        reserved: vec!["sign_constitution".into(), "rotate_master_key".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 50_000,
+            daily_minor: 200_000,
+        },
+        jurisdictions: vec!["BR".into()],
+        max_mandate_seconds: 86_400,
+    };
+    let constitution_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "constitution-m0".into(),
+            statements: serde_json::to_value(&constitution).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-root-key",
+        now - 10,
+        now + 86_400,
+        &founder_key,
+    );
+    let constitution_digest = format!("blake3:{}", constitution_bundle.payload_digest().to_hex());
+
+    let workload = WorkloadIdentity {
+        workload_id: "wk-m0-agent-01".into(),
+        binary_digest: Digest32::blake3(b"TEST:M0:BIN", b"arkhe-kernel-bin"),
+        model_digest: Some(Digest32::blake3(b"TEST:M0:MODEL", b"arkhe-model-v1")),
+        attestation_kind: WorkloadAttestationKind::AfirMlDsa65,
+        attestation_quote_digest: Digest32::blake3(b"TEST:M0:QUOTE", b"afir-quote-01"),
+    };
+    let session_identity = SessionIdentityBinding::from_workload(
+        "agent-m0-01",
+        "run-m0-001",
+        "model-v1.0.0",
+        &workload,
+    )
+    .expect("vínculo de sessão válido");
+
+    // 1. Mandato estreitado dentro da Constituição deve emitir snapshot assinado e validar WorkIntent vinculado.
+    let valid_mandate = Mandate {
+        schema: MANDATE_SCHEMA.into(),
+        constitution_digest: constitution_digest.clone(),
+        parent_mandate_digest: None,
+        cell: "cell-governance".into(),
+        purpose: "execucao-controlada-m0".into(),
+        effects: vec!["prepare_release".into(), "read_state".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 25_000,
+            daily_minor: 100_000,
+        },
+        responsible: "operador-m0".into(),
+    };
+    let valid_mandate_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-m0".into(),
+            statements: serde_json::to_value(&valid_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-root-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+
+    let ks_nominal = StaticKillSwitch(KillSwitchStatus {
+        engaged: false,
+        epoch: 3,
+    });
+    let snapshot = GovernanceAuthoritySnapshot::emit(
+        &constitution_bundle,
+        &valid_mandate_bundle,
+        &trust_store,
+        1,
+        1,
+        SignaturePolicy::Required,
+        &ks_nominal,
+        Some(session_identity.clone()),
+        Some(&workload),
+        "camada0-rust-ssot",
+        "founder-root-key",
+        &founder_key,
+        now,
+    )
+    .expect("snapshot M0 válido deve ser emitido");
+
+    assert_eq!(snapshot.constitution_digest, constitution_digest);
+    assert_eq!(snapshot.kill_switch_epoch, 3);
+    assert!(!snapshot.kill_switch_engaged);
+    assert_eq!(
+        snapshot.allowed_effects,
+        vec!["prepare_release".to_string(), "read_state".to_string()]
+    );
+
+    let mut bound_intent = WorkIntent {
+        requested_by: "agent-m0-01".into(),
+        intent_type: WorkIntentType::ReleaseSoftware,
+        target: Digest32::blake3(b"TEST:M0:TARGET", b"release-target"),
+        parameters_digest: Digest32::blake3(b"TEST:M0:PARAMS", b"release-params"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-m0-001"),
+        claimed_created_at: now,
+    };
+    let digest_before_bind = bound_intent.digest();
+    bound_intent
+        .bind_session_identity(&session_identity)
+        .expect("vinculação imutável de SessionIdentityBinding no WorkIntent");
+    assert_ne!(
+        digest_before_bind,
+        bound_intent.digest(),
+        "WorkIntent::digest deve comprometer o vínculo de SessionIdentityBinding"
+    );
+
+    let verified_binding = snapshot
+        .verify_for_intent(
+            &bound_intent,
+            &workload,
+            &trust_store,
+            SignaturePolicy::Required,
+            now,
+        )
+        .expect("snapshot e WorkIntent vinculados devem verificar com sucesso");
+    assert_eq!(verified_binding.policy_id, "mandate-m0");
+
+    // 2. WorkIntent sem vínculo ou com WorkloadIdentity divergente deve ser rejeitado fail-closed.
+    let unbound_intent = WorkIntent {
+        requested_by: "agent-m0-01".into(),
+        intent_type: WorkIntentType::ReleaseSoftware,
+        target: Digest32::blake3(b"TEST:M0:TARGET", b"release-target"),
+        parameters_digest: Digest32::blake3(b"TEST:M0:PARAMS", b"release-params"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-m0-unbound"),
+        claimed_created_at: now,
+    };
+    assert!(matches!(
+        snapshot.verify_for_intent(
+            &unbound_intent,
+            &workload,
+            &trust_store,
+            SignaturePolicy::Required,
+            now,
+        ),
+        Err(AuthoritySnapshotError::InvalidWorkloadIdentity(
+            WorkloadIdentityError::MissingSessionIdentityBinding
+        ))
+    ));
+
+    let other_workload = WorkloadIdentity {
+        workload_id: "wk-m0-rogue".into(),
+        binary_digest: Digest32::blake3(b"TEST:M0:BIN", b"rogue-binary"),
+        model_digest: None,
+        attestation_kind: WorkloadAttestationKind::Tee,
+        attestation_quote_digest: Digest32::blake3(b"TEST:M0:QUOTE", b"rogue-quote"),
+    };
+    assert!(matches!(
+        snapshot.verify_for_intent(
+            &bound_intent,
+            &other_workload,
+            &trust_store,
+            SignaturePolicy::Required,
+            now,
+        ),
+        Err(AuthoritySnapshotError::InvalidWorkloadIdentity(
+            WorkloadIdentityError::WorkloadCommitMismatch { .. }
+        ))
+    ));
+
+    // 3. Mandato que tenta alargar efeitos além da Constituição deve ser rejeitado fail-closed.
+    let widened_effect_mandate = Mandate {
+        effects: vec!["prepare_release".into(), "exfiltrate_secrets".into()],
+        ..valid_mandate.clone()
+    };
+    let widened_effect_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-widened-effect".into(),
+            statements: serde_json::to_value(&widened_effect_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-root-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+    assert!(matches!(
+        GovernanceAuthoritySnapshot::emit(
+            &constitution_bundle,
+            &widened_effect_bundle,
+            &trust_store,
+            1,
+            1,
+            SignaturePolicy::Required,
+            &ks_nominal,
+            Some(session_identity.clone()),
+            Some(&workload),
+            "camada0-rust-ssot",
+            "founder-root-key",
+            &founder_key,
+            now,
+        ),
+        Err(AuthoritySnapshotError::MandateContainment(
+            MandateError::EffectNotPermitted(ref eff)
+        )) if eff == "exfiltrate_secrets"
+    ));
+
+    // 4. Mandato que tenta delegar decisão reservada ao fundador deve ser rejeitado fail-closed.
+    let reserved_mandate = Mandate {
+        effects: vec!["sign_constitution".into()],
+        ..valid_mandate.clone()
+    };
+    let reserved_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-reserved".into(),
+            statements: serde_json::to_value(&reserved_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-root-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+    assert!(matches!(
+        GovernanceAuthoritySnapshot::emit(
+            &constitution_bundle,
+            &reserved_bundle,
+            &trust_store,
+            1,
+            1,
+            SignaturePolicy::Required,
+            &ks_nominal,
+            Some(session_identity.clone()),
+            Some(&workload),
+            "camada0-rust-ssot",
+            "founder-root-key",
+            &founder_key,
+            now,
+        ),
+        Err(AuthoritySnapshotError::MandateContainment(
+            MandateError::ReservedDecisionDelegated(ref dec)
+        )) if dec == "sign_constitution"
+    ));
+
+    // 5. Mandato que tenta elevar teto financeiro acima da Constituição deve ser rejeitado fail-closed.
+    let widened_ceiling_mandate = Mandate {
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 50_001,
+            daily_minor: 100_000,
+        },
+        ..valid_mandate
+    };
+    let widened_ceiling_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-widened-ceiling".into(),
+            statements: serde_json::to_value(&widened_ceiling_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-root-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+    assert!(matches!(
+        GovernanceAuthoritySnapshot::emit(
+            &constitution_bundle,
+            &widened_ceiling_bundle,
+            &trust_store,
+            1,
+            1,
+            SignaturePolicy::Required,
+            &ks_nominal,
+            Some(session_identity),
+            Some(&workload),
+            "camada0-rust-ssot",
+            "founder-root-key",
+            &founder_key,
+            now,
+        ),
+        Err(AuthoritySnapshotError::MandateContainment(
+            MandateError::CeilingExceeded {
+                limit: 50_000,
+                requested: 50_001,
+            }
+        ))
+    ));
+}

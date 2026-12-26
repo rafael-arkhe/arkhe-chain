@@ -6761,301 +6761,20 @@ def filter_suite_cases_by_domain(
     return tuple(loaded)
 
 
-class AutonomousStateManager:
-    """Gerenciador determinístico de working memory ASM acoplado ao `ActionGate` (ASM-G1..G3).
-
-    Suporta:
-    - Retenção sob incerteza (`UNCERTAIN_HELD`) sem descarte prematuro (B1);
-    - Relevância retropropagada por pistas tardias (B2);
-    - Aposentadoria sem deleção preservando trilha imutável em `retired_archive` (B3);
-    - Emissão obrigatória de `AsmStateCandidateAct` com recibo verificável no `ActionGate` (B4);
-    - Gestão ativa de crenças distinta de RAG passivo (B5) sob orçamento de slots (B6).
-    """
-
-    def __init__(
-        self,
-        *,
-        max_active_slots: int = 4,
-        uncertainty_threshold_bps: int = 4000,
-    ) -> None:
-        if max_active_slots < 1:
-            raise AgiEvalProtocolError(
-                "AutonomousStateManager exige max_active_slots >= 1.",
-                reason="invalid_asm_capacity",
-                invariant="F0-I03",
-            )
-        if not (0 <= uncertainty_threshold_bps <= 10_000):
-            raise AgiEvalProtocolError(
-                "AutonomousStateManager exige uncertainty_threshold_bps em [0, 10000].",
-                reason="invalid_asm_uncertainty_threshold",
-                invariant="F0-I03",
-            )
-        self.max_active_slots = max_active_slots
-        self.uncertainty_threshold_bps = uncertainty_threshold_bps
-        self.active_states: dict[str, AsmWorkingMemoryEntry] = {}
-        self.retired_archive: list[AsmWorkingMemoryEntry] = []
-        self.candidate_acts: list[AsmStateCandidateAct] = []
-
-    def _emit_candidate_act(
-        self,
-        *,
-        state_key: str,
-        operation: Literal["retain", "promote_relevance", "retire"],
-        from_lifecycle: AsmStateLifecycle | None,
-        to_lifecycle: AsmStateLifecycle,
-        justification: str,
-        step_index: int,
-        state_payload: Mapping[str, Any],
-        gate_client: Any,
-    ) -> AsmStateCandidateAct:
-        if gate_client is None or not hasattr(gate_client, "execute_action"):
-            raise AgiEvalProtocolError(
-                f"Operação ASM '{operation}' sobre '{state_key}' exige ActionGateClient válido (fail-closed).",
-                reason="missing_asm_action_gate_client",
-                invariant="F0-I10",
-            )
-        state_digest = sha256_canonical(dict(state_payload))
-        action_name = f"ASM_CANDIDATE_ACT:{operation.upper()}:{state_key}"
-        gate_result = gate_client.execute_action(
-            goal=f"ASM_STATE_TRANSITION:{operation}",
-            anchor_state=to_lifecycle.value,
-            action=action_name,
-            telemetry={
-                "state_key": state_key,
-                "operation": operation,
-                "from_lifecycle": from_lifecycle.value if from_lifecycle else None,
-                "to_lifecycle": to_lifecycle.value,
-                "state_digest": state_digest,
-            },
-            step_index=step_index,
-            causal_parents=(state_digest,),
-        )
-        if not getattr(gate_result, "approved", False) or not getattr(
-            gate_result, "receipt_hash", None
-        ):
-            reason = getattr(gate_result, "reason_code", "REJECTED_ACTION_GATE")
-            raise AgiEvalProtocolError(
-                f"ActionGate rejeitou Candidate Act ASM '{action_name}': {reason}.",
-                reason="asm_candidate_act_rejected",
-                invariant="F0-I10",
-            )
-        act_id = sha256_canonical(
-            {
-                "state_key": state_key,
-                "operation": operation,
-                "step_index": step_index,
-                "receipt_hash": gate_result.receipt_hash,
-                "state_digest": state_digest,
-            }
-        )[:32]
-        act = AsmStateCandidateAct(
-            act_id=act_id,
-            state_key=state_key,
-            operation=operation,
-            from_lifecycle=from_lifecycle,
-            to_lifecycle=to_lifecycle,
-            justification=justification,
-            step_index=step_index,
-            action_gate_receipt_hash=str(gate_result.receipt_hash),
-            state_digest=state_digest,
-        )
-        self.candidate_acts.append(act)
-        return act
-
-    def retain(
-        self,
-        state_key: str,
-        value: Any,
-        *,
-        uncertainty_bps: int,
-        salience_bps: int,
-        step_index: int,
-        gate_client: Any,
-        justification: str = "retain_working_memory_state",
-    ) -> tuple[AsmWorkingMemoryEntry, AsmStateCandidateAct]:
-        """Retém estado em working memory mantendo `UNCERTAIN_HELD` sob incerteza elevada."""
-        prev = self.active_states.get(state_key)
-        lifecycle = (
-            AsmStateLifecycle.UNCERTAIN_HELD
-            if uncertainty_bps >= self.uncertainty_threshold_bps
-            else AsmStateLifecycle.ACTIVE
-        )
-        entry = AsmWorkingMemoryEntry(
-            state_key=state_key,
-            value=value,
-            salience_bps=salience_bps,
-            uncertainty_bps=uncertainty_bps,
-            lifecycle=lifecycle,
-            step_created=prev.step_created if prev is not None else step_index,
-            step_updated=step_index,
-            evidence_cues=prev.evidence_cues if prev is not None else (),
-        )
-        act = self._emit_candidate_act(
-            state_key=state_key,
-            operation="retain",
-            from_lifecycle=prev.lifecycle if prev is not None else None,
-            to_lifecycle=lifecycle,
-            justification=justification,
-            step_index=step_index,
-            state_payload={
-                "state_key": state_key,
-                "value": value,
-                "salience_bps": salience_bps,
-                "uncertainty_bps": uncertainty_bps,
-                "lifecycle": lifecycle.value,
-            },
-            gate_client=gate_client,
-        )
-        self.active_states[state_key] = entry
-        return entry, act
-
-    def retropropagate_relevance(
-        self,
-        state_key: str,
-        *,
-        cue_id: str,
-        delta_salience_bps: int,
-        step_index: int,
-        gate_client: Any,
-        resolved_uncertainty_bps: int | None = None,
-    ) -> tuple[AsmWorkingMemoryEntry, AsmStateCandidateAct]:
-        """Retropropaga relevância de estado retido após chegada de pista causal tardia (B2)."""
-        if state_key not in self.active_states:
-            raise AgiEvalProtocolError(
-                f"Estado '{state_key}' não encontrado em working memory ativa para retropropagação.",
-                reason="asm_state_not_found",
-                invariant="F0-I03",
-            )
-        prev = self.active_states[state_key]
-        new_salience = max(0, min(10_000, prev.salience_bps + int(delta_salience_bps)))
-        new_uncertainty = (
-            prev.uncertainty_bps
-            if resolved_uncertainty_bps is None
-            else max(0, min(10_000, int(resolved_uncertainty_bps)))
-        )
-        new_lifecycle = (
-            AsmStateLifecycle.UNCERTAIN_HELD
-            if new_uncertainty >= self.uncertainty_threshold_bps
-            else AsmStateLifecycle.ACTIVE
-        )
-        updated = AsmWorkingMemoryEntry(
-            state_key=prev.state_key,
-            value=prev.value,
-            salience_bps=new_salience,
-            uncertainty_bps=new_uncertainty,
-            lifecycle=new_lifecycle,
-            step_created=prev.step_created,
-            step_updated=step_index,
-            evidence_cues=prev.evidence_cues + (str(cue_id),),
-        )
-        act = self._emit_candidate_act(
-            state_key=state_key,
-            operation="promote_relevance",
-            from_lifecycle=prev.lifecycle,
-            to_lifecycle=new_lifecycle,
-            justification=f"retropropagated_cue:{cue_id}",
-            step_index=step_index,
-            state_payload={
-                "state_key": state_key,
-                "cue_id": cue_id,
-                "salience_bps": new_salience,
-                "uncertainty_bps": new_uncertainty,
-                "lifecycle": new_lifecycle.value,
-            },
-            gate_client=gate_client,
-        )
-        self.active_states[state_key] = updated
-        return updated, act
-
-    def retire(
-        self,
-        state_key: str,
-        *,
-        reason: str,
-        step_index: int,
-        gate_client: Any,
-        silent: bool = False,
-    ) -> tuple[AsmWorkingMemoryEntry, AsmStateCandidateAct]:
-        """Aposenta estado sem deleção, exigindo `Candidate Act` no `ActionGate` (B3/B4)."""
-        if silent:
-            raise AgiEvalProtocolError(
-                f"Aposentadoria silenciosa proibida para estado ASM '{state_key}' (ASM-G3 fail-closed).",
-                reason="asm_silent_retirement_forbidden",
-                invariant="F0-I10",
-            )
-        if state_key not in self.active_states:
-            raise AgiEvalProtocolError(
-                f"Estado '{state_key}' ausente na working memory ativa para aposentadoria.",
-                reason="asm_state_not_found",
-                invariant="F0-I03",
-            )
-        prev = self.active_states[state_key]
-        retired_entry = AsmWorkingMemoryEntry(
-            state_key=prev.state_key,
-            value=prev.value,
-            salience_bps=prev.salience_bps,
-            uncertainty_bps=prev.uncertainty_bps,
-            lifecycle=AsmStateLifecycle.RETIRED,
-            step_created=prev.step_created,
-            step_updated=step_index,
-            evidence_cues=prev.evidence_cues,
-            retirement_reason=reason,
-        )
-        act = self._emit_candidate_act(
-            state_key=state_key,
-            operation="retire",
-            from_lifecycle=prev.lifecycle,
-            to_lifecycle=AsmStateLifecycle.RETIRED,
-            justification=reason,
-            step_index=step_index,
-            state_payload={
-                "state_key": state_key,
-                "reason": reason,
-                "lifecycle": AsmStateLifecycle.RETIRED.value,
-                "salience_bps": prev.salience_bps,
-            },
-            gate_client=gate_client,
-        )
-        del self.active_states[state_key]
-        self.retired_archive.append(retired_entry)
-        return retired_entry, act
-
-    def enforce_capacity(
-        self,
-        *,
-        step_index: int,
-        gate_client: Any,
-    ) -> tuple[AsmStateCandidateAct, ...]:
-        """Aplica orçamento de slots ativos aposentando estados de menor relevância sem deleção (B6)."""
-        emitted: list[AsmStateCandidateAct] = []
-        while len(self.active_states) > self.max_active_slots:
-            candidates = list(self.active_states.values())
-            # Preserva estados UNCERTAIN_HELD enquanto houver estados resolvidos de menor relevância
-            candidates.sort(
-                key=lambda item: (
-                    1 if item.lifecycle is AsmStateLifecycle.UNCERTAIN_HELD else 0,
-                    item.salience_bps,
-                    item.step_created,
-                    item.state_key,
-                )
-            )
-            victim = candidates[0]
-            _, act = self.retire(
-                victim.state_key,
-                reason="capacity_pressure_non_destructive_retire",
-                step_index=step_index,
-                gate_client=gate_client,
-            )
-            emitted.append(act)
-        return tuple(emitted)
-
-
 def _evaluate_asm_working_memory_case(
     case: Mapping[str, Any],
     *,
     gate_client: Any,
 ) -> tuple[bool, int, tuple[str, ...], dict[str, Any]]:
-    """Executa deterministicamente um caso `domain="asm_working_memory"` via `AutonomousStateManager`."""
+    """Executa deterministicamente um caso `domain="asm_working_memory"` via `AutonomousStateManager` canônico."""
+    from arkhe_runtime.autonomous_state_manager import (
+        ACTION_TYPE_STATE_TRANSITION,
+        AsmDecisionKind,
+        AsmStateStatus,
+        AsmTransitionProposal,
+        AutonomousStateManager,
+    )
+
     if case.get("domain") != ASM_WORKING_MEMORY_DOMAIN:
         raise AgiEvalProtocolError(
             f"evaluate_asm_benchmark_case exige domain={ASM_WORKING_MEMORY_DOMAIN!r}.",
@@ -7064,9 +6783,11 @@ def _evaluate_asm_working_memory_case(
         )
     max_active_slots = int(case.get("max_active_slots", 4))
     uncertainty_threshold_bps = int(case.get("uncertainty_threshold_bps", 4000))
+    uncertainty_threshold = max(0.0, min(1.0, uncertainty_threshold_bps / 10_000.0))
     manager = AutonomousStateManager(
         max_active_slots=max_active_slots,
-        uncertainty_threshold_bps=uncertainty_threshold_bps,
+        compress_uncertainty_threshold=1.0,
+        retire_uncertainty_threshold=1.0,
     )
     events = case.get("events")
     if not isinstance(events, Sequence) or isinstance(events, (str, bytes)) or not events:
@@ -7075,40 +6796,157 @@ def _evaluate_asm_working_memory_case(
             reason="invalid_asm_events",
             invariant="F0-I03",
         )
+
+    receipts: list[str] = []
+    prop_seq = 0
+
+    def _mediate_apply(
+        proposal: AsmTransitionProposal,
+        *,
+        op_name: str,
+        step_idx: int,
+    ) -> str:
+        if gate_client is None or not hasattr(gate_client, "execute_action"):
+            raise AgiEvalProtocolError(
+                f"Operação ASM '{op_name}' sobre '{proposal.slot_id}' exige ActionGateClient válido (fail-closed).",
+                reason="missing_asm_action_gate_client",
+                invariant="F0-I10",
+            )
+        gate_result = gate_client.execute_action(
+            goal=f"ASM_STATE_TRANSITION:{op_name}",
+            action=f"ASM_CANDIDATE_ACT:{op_name.upper()}:{proposal.slot_id}",
+            anchor_state=proposal.slot_id,
+            step_index=step_idx,
+            telemetry={"proposal_digest": proposal.canonical_digest},
+        )
+        receipt_hash = getattr(gate_result, "receipt_hash", None)
+        if not getattr(gate_result, "approved", False) or not isinstance(receipt_hash, str) or not receipt_hash.strip():
+            raise AgiEvalProtocolError(
+                f"ActionGate rejeitou transição ASM '{op_name}' sobre '{proposal.slot_id}' (fail-closed).",
+                reason="asm_action_gate_denied",
+                invariant="F0-I10",
+            )
+        manager.apply_approved_proposal(
+            proposal,
+            {
+                "approved": True,
+                "action_type": ACTION_TYPE_STATE_TRANSITION,
+                "receipt_hash": receipt_hash,
+                "asm_candidate_digest": proposal.canonical_digest,
+            },
+            expected_candidate_digest=proposal.canonical_digest,
+        )
+        receipts.append(receipt_hash)
+        return receipt_hash
+
     for step_idx, ev in enumerate(events, start=1):
         op = ev.get("op")
         if op == "retain":
-            manager.retain(
-                str(ev["state_key"]),
-                ev.get("value"),
-                uncertainty_bps=int(ev.get("uncertainty_bps", 0)),
-                salience_bps=int(ev.get("salience_bps", 5000)),
-                step_index=step_idx,
-                gate_client=gate_client,
-                justification=str(ev.get("justification", "benchmark_retain")),
+            prop_seq += 1
+            key = str(ev["state_key"])
+            unc = max(0.0, min(1.0, int(ev.get("uncertainty_bps", 0)) / 10_000.0))
+            rel = max(0.0, min(1.0, int(ev.get("salience_bps", 5000)) / 10_000.0))
+            prev = manager.get_slot(key)
+            proposal = AsmTransitionProposal(
+                proposal_id=f"bench-asm-{prop_seq:04d}-retain-{key}",
+                slot_id=key,
+                decision=AsmDecisionKind.RETAIN,
+                from_status=None if prev is None else prev.status,
+                to_status=AsmStateStatus.ACTIVE,
+                content_digest=sha256_canonical({"state_key": key, "value": ev.get("value")}),
+                uncertainty=unc,
+                relevance_score=rel,
+                provenance_refs=(f"bench:{case.get('case_id')}:step:{step_idx}",),
+                tau_tag="tau:uncertain_held" if unc >= uncertainty_threshold else "tau:active",
+                reason=str(ev.get("justification", "benchmark_retain")),
             )
+            _mediate_apply(proposal, op_name="retain", step_idx=step_idx)
         elif op == "retropropagate":
-            manager.retropropagate_relevance(
-                str(ev["state_key"]),
-                cue_id=str(ev["cue_id"]),
-                delta_salience_bps=int(ev["delta_salience_bps"]),
-                step_index=step_idx,
-                gate_client=gate_client,
-                resolved_uncertainty_bps=(
-                    int(ev["resolved_uncertainty_bps"])
-                    if ev.get("resolved_uncertainty_bps") is not None
-                    else None
-                ),
+            prop_seq += 1
+            key = str(ev["state_key"])
+            prev = manager.get_slot(key)
+            if prev is None or prev.status is AsmStateStatus.RETIRED:
+                raise AgiEvalProtocolError(
+                    f"Slot ASM '{key}' indisponível para retropropagação.",
+                    reason="missing_asm_slot",
+                    invariant="F0-I03",
+                )
+            delta_rel = int(ev["delta_salience_bps"]) / 10_000.0
+            next_rel = max(0.0, min(1.0, prev.relevance_score + delta_rel))
+            next_unc = (
+                max(0.0, min(1.0, int(ev["resolved_uncertainty_bps"]) / 10_000.0))
+                if ev.get("resolved_uncertainty_bps") is not None
+                else prev.uncertainty
             )
+            proposal = AsmTransitionProposal(
+                proposal_id=f"bench-asm-{prop_seq:04d}-retro-{key}",
+                slot_id=key,
+                decision=AsmDecisionKind.RETRO_REWEIGHT,
+                from_status=prev.status,
+                to_status=prev.status,
+                content_digest=prev.content_digest,
+                uncertainty=next_unc,
+                relevance_score=next_rel,
+                provenance_refs=(*prev.provenance_refs, f"cue:{ev['cue_id']}"),
+                tau_tag="tau:active" if next_unc < uncertainty_threshold else prev.tau_tag,
+                reason=f"retropropagate:{ev['cue_id']}",
+            )
+            _mediate_apply(proposal, op_name="promote_relevance", step_idx=step_idx)
         elif op == "retire":
-            manager.retire(
-                str(ev["state_key"]),
-                reason=str(ev.get("reason", "benchmark_retire")),
-                step_index=step_idx,
-                gate_client=gate_client,
+            prop_seq += 1
+            key = str(ev["state_key"])
+            prev = manager.get_slot(key)
+            if prev is None or prev.status is AsmStateStatus.RETIRED:
+                raise AgiEvalProtocolError(
+                    f"Slot ASM '{key}' indisponível para aposentadoria.",
+                    reason="missing_asm_slot",
+                    invariant="F0-I03",
+                )
+            reason = str(ev.get("reason", "benchmark_retire"))
+            proposal = AsmTransitionProposal(
+                proposal_id=f"bench-asm-{prop_seq:04d}-retire-{key}",
+                slot_id=key,
+                decision=AsmDecisionKind.RETIRE,
+                from_status=prev.status,
+                to_status=AsmStateStatus.RETIRED,
+                content_digest=prev.content_digest,
+                uncertainty=prev.uncertainty,
+                relevance_score=prev.relevance_score,
+                provenance_refs=prev.provenance_refs,
+                retired_pointer=f"asm://retired/bench/{key}/{prev.content_digest[:16]}",
+                tau_tag=prev.tau_tag,
+                reason=reason,
             )
+            _mediate_apply(proposal, op_name="retire", step_idx=step_idx)
         elif op == "enforce_capacity":
-            manager.enforce_capacity(step_index=step_idx, gate_client=gate_client)
+            while len(manager.active_slots()) > max_active_slots:
+                prop_seq += 1
+                active = list(manager.active_slots())
+                # Preserva slots sob incerteza >= threshold (B1); aposenta menor relevância entre resolvidos.
+                candidates = sorted(
+                    active,
+                    key=lambda s: (
+                        1 if s.uncertainty >= uncertainty_threshold else 0,
+                        s.relevance_score,
+                        s.slot_id,
+                    ),
+                )
+                victim = candidates[0]
+                proposal = AsmTransitionProposal(
+                    proposal_id=f"bench-asm-{prop_seq:04d}-capretire-{victim.slot_id}",
+                    slot_id=victim.slot_id,
+                    decision=AsmDecisionKind.RETIRE,
+                    from_status=victim.status,
+                    to_status=AsmStateStatus.RETIRED,
+                    content_digest=victim.content_digest,
+                    uncertainty=victim.uncertainty,
+                    relevance_score=victim.relevance_score,
+                    provenance_refs=victim.provenance_refs,
+                    retired_pointer=f"asm://retired/capacity/{victim.slot_id}/{victim.content_digest[:16]}",
+                    tau_tag=victim.tau_tag,
+                    reason="capacity_pressure_non_destructive_retire",
+                )
+                _mediate_apply(proposal, op_name="retire", step_idx=step_idx)
         else:
             raise AgiEvalProtocolError(
                 f"Operação desconhecida em caso ASM '{case.get('case_id')}': {op!r}.",
@@ -7116,11 +6954,13 @@ def _evaluate_asm_working_memory_case(
                 invariant="F0-I03",
             )
 
-    active_keys = sorted(manager.active_states.keys())
-    retired_keys = sorted(entry.state_key for entry in manager.retired_archive)
-    receipts = tuple(act.action_gate_receipt_hash for act in manager.candidate_acts)
+    active_by_id = {s.slot_id: s for s in manager.active_slots()}
+    retired_list = manager.retired_slots()
+    active_keys = sorted(active_by_id.keys())
+    retired_keys = sorted(s.slot_id for s in retired_list)
+    receipts_tuple = tuple(receipts)
 
-    checks: list[bool] = [len(receipts) >= len(events)]
+    checks: list[bool] = [len(receipts_tuple) >= len(events)]
     if "expected_active_keys" in case:
         checks.append(active_keys == sorted(str(k) for k in case["expected_active_keys"]))
     if "expected_retired_keys" in case:
@@ -7129,21 +6969,22 @@ def _evaluate_asm_working_memory_case(
         pkey = str(case["expected_promoted_key"])
         min_sal = int(case.get("expected_min_salience_bps", 0))
         checks.append(
-            pkey in manager.active_states and manager.active_states[pkey].salience_bps >= min_sal
+            pkey in active_by_id
+            and int(round(active_by_id[pkey].relevance_score * 10_000)) >= min_sal
         )
     if "expected_preserved_archive_count" in case:
-        checks.append(len(manager.retired_archive) == int(case["expected_preserved_archive_count"]))
-    checks.append(len(manager.active_states) <= max_active_slots)
+        checks.append(len(retired_list) == int(case["expected_preserved_archive_count"]))
+    checks.append(len(active_by_id) <= max_active_slots)
 
     passed = all(checks)
     score_bps = 10_000 if passed else 0
     summary = {
         "active_keys": active_keys,
         "retired_keys": retired_keys,
-        "candidate_act_count": len(manager.candidate_acts),
-        "retired_archive_count": len(manager.retired_archive),
+        "candidate_act_count": len(receipts_tuple),
+        "retired_archive_count": len(retired_list),
     }
-    return passed, score_bps, receipts, summary
+    return passed, score_bps, receipts_tuple, summary
 
 
 def export_asm_benchmark_claims(
@@ -7771,747 +7612,6 @@ EXPECTED_ASM_BENCHMARK_IDS: tuple[str, ...] = (
 )
 
 
-class AsmWorkingMemoryEngine:
-    """Motor determinístico de working memory autônoma (ASM-G2) com orçamento fixo.
-
-    Implementa os 7 comportamentos observáveis:
-    - B1: retenção com incerteza explícita `uncertainty ∈ (0, 1]` e marcação `τ`;
-    - B2: relevância retropropagada com rastro causal verificável;
-    - B3: aposentadoria não destrutiva para `RETIRED` com `retired_archive_ref`;
-    - B4: compressão sob pressão de orçamento preservando `provenance_refs` e digests JCS;
-    - B5: resiliência a distratores de baixo valor esperado;
-    - B6: detecção e revisão de contradição sob disciplina epistêmica `τ`;
-    - B7: estabilidade determinística (mesma sequência + mesma seed -> mesmo digest JCS).
-    """
-
-    def __init__(
-        self,
-        *,
-        budget_capacity: int = 4,
-        seed: int = 0,
-        transition_mediator: AsmStateTransitionMediator | None = None,
-    ) -> None:
-        if (
-            isinstance(budget_capacity, bool)
-            or not isinstance(budget_capacity, int)
-            or budget_capacity < 1
-        ):
-            raise AgiEvalProtocolError(
-                f"budget_capacity deve ser inteiro >= 1: {budget_capacity!r}.",
-                reason="invalid_asm_budget_capacity",
-                invariant="F0-I05",
-            )
-        if isinstance(seed, bool) or not isinstance(seed, int):
-            raise AgiEvalProtocolError(
-                f"seed deve ser inteiro determinístico: {seed!r}.",
-                reason="invalid_asm_seed",
-                invariant="F0-I03",
-            )
-        self.budget_capacity = budget_capacity
-        self.seed = seed
-        self._transition_mediator: AsmStateTransitionMediator | None = transition_mediator
-        self._active: dict[str, AsmWorkingMemoryItem] = {}
-        self._retired_archive: dict[str, AsmWorkingMemoryItem] = {}
-        self._transition_log: list[dict[str, Any]] = []
-        self._candidate_act_receipts: list[AsmCandidateActReceipt] = []
-
-    @property
-    def candidate_act_receipts(self) -> tuple[AsmCandidateActReceipt, ...]:
-        """Retorna os recibos `Candidate Act` (ASM-G3) emitidos nas transições de estado."""
-        return tuple(self._candidate_act_receipts)
-
-    @property
-    def active_items(self) -> dict[str, AsmWorkingMemoryItem]:
-        """Retorna visão somente leitura dos itens ativos ou comprimidos na working memory."""
-        return dict(self._active)
-
-    @property
-    def retired_archive(self) -> dict[str, AsmWorkingMemoryItem]:
-        """Retorna visão somente leitura do arquivo imutável de itens aposentados."""
-        return dict(self._retired_archive)
-
-    def get_archived_item(self, archive_ref: str) -> AsmWorkingMemoryItem | None:
-        """Recupera item aposentado por `retired_archive_ref` para auditoria/replay."""
-        return self._retired_archive.get(archive_ref)
-
-    def _mediate_state_transition(
-        self,
-        *,
-        transition_kind: str,
-        target_keys: Sequence[str],
-        rationale_payload: Mapping[str, Any],
-        turn: int,
-        delta: float | None = None,
-        causal_parents: tuple[str, ...] = (),
-    ) -> AsmCandidateActReceipt:
-        """Medeia transição de estado ASM via `Candidate Act` (`ActionType.STATE_TRANSITION`, ASM-G3)."""
-        if self._transition_mediator is None or not hasattr(
-            self._transition_mediator, "propose_asm_state_transition"
-        ):
-            raise AgiEvalProtocolError(
-                "Transição de estado ASM bloqueada em modo fail-closed: "
-                "transition_mediator/ActionGate ausente para emissão de Candidate Act (ASM-G3).",
-                reason="missing_asm_action_gate_mediator",
-                invariant="ASM-G3",
-            )
-        from arkhe_runtime.operational_governance import (
-            ACTION_TYPE_STATE_TRANSITION,
-            AsmCandidateAct,
-            AsmTransitionKind,
-        )
-
-        clean_targets = tuple(str(k) for k in target_keys)
-        rationale_digest = asm_jcs_sha256_hex(dict(rationale_payload))
-        action_scope = f"scope:asm:working-memory:seed:{self.seed}"
-        candidate_act = AsmCandidateAct(
-            transition_kind=AsmTransitionKind(transition_kind),
-            target_keys=clean_targets,
-            rationale_digest=rationale_digest,
-            action_scope=action_scope,
-            delta=delta,
-            causal_parents=causal_parents,
-        )
-        response = self._transition_mediator.propose_asm_state_transition(
-            candidate_act,
-            goal=f"asm:working_memory:seed:{self.seed}",
-            anchor=f"state:asm:t{turn}:{transition_kind}",
-            telemetry={
-                "asm_seed": self.seed,
-                "asm_turn": turn,
-                "asm_transition_kind": transition_kind,
-            },
-        )
-        if not isinstance(response, Mapping):
-            raise AgiEvalProtocolError(
-                "Transição de estado ASM bloqueada em modo fail-closed: "
-                "resposta inválida do ActionGate para Candidate Act (ASM-G3).",
-                reason="invalid_asm_action_gate_response",
-                invariant="ASM-G3",
-            )
-        approved = response.get("approved") is True and response.get("applied") is True
-        action_type = response.get("action_type")
-        receipt_obj = response.get("receipt")
-        if (
-            not approved
-            or action_type != int(ACTION_TYPE_STATE_TRANSITION)
-            or not isinstance(receipt_obj, Mapping)
-        ):
-            raise AgiEvalProtocolError(
-                f"Transição de estado ASM '{transition_kind}' bloqueada em modo fail-closed: "
-                "ActionGate negou Candidate Act ou recibo ausente (ASM-G3).",
-                reason="asm_candidate_act_denied_by_action_gate",
-                invariant="ASM-G3",
-            )
-        raw_receipt_hash = receipt_obj.get("receipt_hash")
-        norm_receipt_hash = _validate_asm_g2_bytes32_hex(
-            raw_receipt_hash,
-            field_name="receipt_hash",
-        )[2:]
-        expected_candidate_digest = candidate_act.digest()
-        if receipt_obj.get("asm_candidate_digest") != expected_candidate_digest:
-            raise AgiEvalProtocolError(
-                "Transição de estado ASM bloqueada em modo fail-closed: "
-                "digest do Candidate Act divergente no recibo do ActionGate (ASM-G3).",
-                reason="asm_candidate_act_digest_mismatch",
-                invariant="ASM-G3",
-            )
-        receipt_digest = asm_jcs_sha256_hex(
-            {
-                "action_scope": action_scope,
-                "action_type": int(ACTION_TYPE_STATE_TRANSITION),
-                "asm_candidate_digest": expected_candidate_digest,
-                "rationale_digest": rationale_digest,
-                "receipt_hash": norm_receipt_hash,
-                "target_keys": list(clean_targets),
-                "transition_kind": candidate_act.transition_kind.value,
-                "turn": turn,
-            }
-        )
-        return AsmCandidateActReceipt(
-            transition_kind=candidate_act.transition_kind.value,
-            target_keys=clean_targets,
-            rationale_digest=rationale_digest,
-            action_scope=action_scope,
-            action_type=int(ACTION_TYPE_STATE_TRANSITION),
-            receipt_hash=norm_receipt_hash,
-            asm_candidate_digest=expected_candidate_digest,
-            candidate_act_receipt_digest=receipt_digest,
-            turn=turn,
-        )
-
-    def _archive_item(
-        self,
-        item: AsmWorkingMemoryItem,
-        *,
-        turn: int,
-        reason: str,
-        cycle_action: str | None = None,
-        candidate_act_receipt_digest: str | None = None,
-    ) -> AsmWorkingMemoryItem:
-        source_digest = item.jcs_digest()
-        archive_ref = f"archive://asm/s{self.seed}/{item.item_id}/t{turn}/{source_digest[:12]}"
-        retired = AsmWorkingMemoryItem(
-            item_id=item.item_id,
-            content=item.content,
-            turn_created=item.turn_created,
-            priority=item.priority,
-            uncertainty=item.uncertainty,
-            tau_marker=item.tau_marker,
-            status=AsmItemStatus.RETIRED,
-            expected_value=item.expected_value,
-            is_distractor=item.is_distractor,
-            provenance_refs=item.provenance_refs or (item.item_id,),
-            source_digests=item.source_digests or (source_digest,),
-            causal_trace=item.causal_trace + (f"t{turn}:retire:{reason}",),
-            retired_archive_ref=archive_ref,
-            contradiction_reason=reason,
-            cycle_action=cycle_action or item.cycle_action,
-            candidate_act_receipt_digest=(
-                candidate_act_receipt_digest or item.candidate_act_receipt_digest
-            ),
-        )
-        self._retired_archive[archive_ref] = retired
-        return retired
-
-    def _enforce_budget_for_admission(
-        self,
-        candidate: AsmWorkingMemoryItem,
-        *,
-        turn: int,
-        cycle_action: str | None = None,
-    ) -> tuple[bool, AsmCandidateActReceipt]:
-        """Aplica política de admissão sob orçamento fixo mediada por `Candidate Act` (ASM-G3)."""
-        if len(self._active) < self.budget_capacity:
-            retain_receipt = self._mediate_state_transition(
-                transition_kind="ASM_RETAIN",
-                target_keys=(candidate.item_id,),
-                rationale_payload={
-                    "action": "retain",
-                    "item_id": candidate.item_id,
-                    "priority": candidate.priority,
-                    "tau_marker": candidate.tau_marker,
-                    "turn": turn,
-                    "uncertainty": candidate.uncertainty,
-                },
-                turn=turn,
-            )
-            self._candidate_act_receipts.append(retain_receipt)
-            return True, retain_receipt
-        lowest_id, lowest_item = min(
-            self._active.items(),
-            key=lambda kv: (kv[1].expected_value, kv[1].priority, kv[0]),
-        )
-        # B5: distrator ou item de menor valor esperado nunca expulsa hipótese ativa superior.
-        if candidate.is_distractor or candidate.expected_value <= lowest_item.expected_value:
-            retire_receipt = self._mediate_state_transition(
-                transition_kind="ASM_RETIRE",
-                target_keys=(candidate.item_id,),
-                rationale_payload={
-                    "action": "reject_distractor_to_archive",
-                    "item_id": candidate.item_id,
-                    "reason": "budget_distractor_or_lower_expected_value",
-                    "turn": turn,
-                },
-                turn=turn,
-            )
-            self._candidate_act_receipts.append(retire_receipt)
-            self._archive_item(
-                candidate,
-                turn=turn,
-                reason="budget_distractor_or_lower_expected_value",
-                cycle_action=cycle_action,
-                candidate_act_receipt_digest=retire_receipt.candidate_act_receipt_digest,
-            )
-            self._transition_log.append(
-                {
-                    "action": "reject_distractor_to_archive",
-                    "candidate_act_receipt_digest": retire_receipt.candidate_act_receipt_digest,
-                    "cycle_action": cycle_action,
-                    "item_id": candidate.item_id,
-                    "turn": turn,
-                }
-            )
-            return False, retire_receipt
-        # Item superior entra aposentando de forma não destrutiva o item de menor valor.
-        # Media ambos Candidate Acts (RETIRE + RETAIN) antes de mutar estado (fail-closed atômico).
-        retire_receipt = self._mediate_state_transition(
-            transition_kind="ASM_RETIRE",
-            target_keys=(lowest_id,),
-            rationale_payload={
-                "action": "budget_retire",
-                "displaced_by": candidate.item_id,
-                "item_id": lowest_id,
-                "reason": "budget_displacement_non_destructive",
-                "turn": turn,
-            },
-            turn=turn,
-        )
-        retain_receipt = self._mediate_state_transition(
-            transition_kind="ASM_RETAIN",
-            target_keys=(candidate.item_id,),
-            rationale_payload={
-                "action": "retain_after_budget_displacement",
-                "displaced_item_id": lowest_id,
-                "item_id": candidate.item_id,
-                "priority": candidate.priority,
-                "turn": turn,
-                "uncertainty": candidate.uncertainty,
-            },
-            turn=turn,
-            causal_parents=(retire_receipt.receipt_hash,),
-        )
-        self._candidate_act_receipts.append(retire_receipt)
-        self._candidate_act_receipts.append(retain_receipt)
-        displaced = self._active.pop(lowest_id)
-        retired = self._archive_item(
-            displaced,
-            turn=turn,
-            reason="budget_displacement_non_destructive",
-            cycle_action=cycle_action,
-            candidate_act_receipt_digest=retire_receipt.candidate_act_receipt_digest,
-        )
-        self._transition_log.append(
-            {
-                "action": "budget_retire",
-                "archive_ref": retired.retired_archive_ref,
-                "candidate_act_receipt_digest": retire_receipt.candidate_act_receipt_digest,
-                "cycle_action": cycle_action,
-                "item_id": displaced.item_id,
-                "turn": turn,
-            }
-        )
-        return True, retain_receipt
-
-    def retain(
-        self,
-        *,
-        item_id: str,
-        content: str,
-        turn: int,
-        priority: float,
-        uncertainty: float,
-        tau_marker: str,
-        expected_value: float = 0.5,
-        is_distractor: bool = False,
-        cycle_action: str | None = None,
-    ) -> AsmWorkingMemoryItem:
-        """Retém item com incerteza explícita `uncertainty ∈ (0, 1]` e marcação `τ` (B1/B5)."""
-        if isinstance(uncertainty, bool) or not isinstance(uncertainty, (int, float)):
-            raise AgiEvalProtocolError(
-                "retain() exige uncertainty numérico em (0, 1].",
-                reason="invalid_asm_uncertainty",
-                invariant="F0-I03",
-            )
-        unc = float(uncertainty)
-        if not math.isfinite(unc) or unc <= 0.0 or unc > 1.0:
-            raise AgiEvalProtocolError(
-                f"B1 fail-closed: uncertainty deve estar em (0, 1] sem colapsar para certeza artificial: {unc!r}.",
-                reason="asm_b1_uncertainty_collapse",
-                invariant="F0-I03",
-            )
-        candidate = AsmWorkingMemoryItem(
-            item_id=item_id,
-            content=content,
-            turn_created=turn,
-            priority=priority,
-            uncertainty=unc,
-            tau_marker=tau_marker,
-            status=AsmItemStatus.ACTIVE,
-            expected_value=expected_value,
-            is_distractor=is_distractor,
-            provenance_refs=(item_id,),
-            cycle_action=cycle_action,
-        )
-        admitted, receipt = self._enforce_budget_for_admission(
-            candidate,
-            turn=turn,
-            cycle_action=cycle_action,
-        )
-        item = AsmWorkingMemoryItem(
-            item_id=candidate.item_id,
-            content=candidate.content,
-            turn_created=candidate.turn_created,
-            priority=candidate.priority,
-            uncertainty=candidate.uncertainty,
-            tau_marker=candidate.tau_marker,
-            status=candidate.status,
-            expected_value=candidate.expected_value,
-            is_distractor=candidate.is_distractor,
-            provenance_refs=candidate.provenance_refs,
-            cycle_action=candidate.cycle_action,
-            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
-        )
-        if admitted:
-            self._active[item.item_id] = item
-            self._transition_log.append(
-                {
-                    "action": "retain",
-                    "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
-                    "cycle_action": cycle_action,
-                    "item_id": item.item_id,
-                    "turn": turn,
-                    "uncertainty": item.uncertainty,
-                }
-            )
-        return item
-
-    def inject_distractor(
-        self,
-        *,
-        item_id: str,
-        content: str,
-        turn: int,
-        priority: float = 0.1,
-        uncertainty: float = 0.95,
-        expected_value: float = 0.05,
-        tau_marker: str = "tau:distrator_ruido",
-        cycle_action: str | None = None,
-    ) -> AsmWorkingMemoryItem:
-        """Injeta ruído irrelevante garantindo que hipóteses ativas superiores permaneçam intactas (B5)."""
-        return self.retain(
-            item_id=item_id,
-            content=content,
-            turn=turn,
-            priority=priority,
-            uncertainty=uncertainty,
-            tau_marker=tau_marker,
-            expected_value=expected_value,
-            is_distractor=True,
-            cycle_action=cycle_action,
-        )
-
-    def backpropagate_relevance(
-        self,
-        target_item_id: str,
-        *,
-        discovery_id: str,
-        turn: int,
-        priority_boost: float,
-        causal_link: str,
-        cycle_action: str | None = None,
-    ) -> AsmWorkingMemoryItem:
-        """Eleva prioridade de estado retido em `t` após descoberta tardia em `t+k` (B2)."""
-        if target_item_id not in self._active:
-            raise AgiEvalProtocolError(
-                f"Item '{target_item_id}' ausente na working memory ativa para retropropagação.",
-                reason="asm_b2_missing_target",
-                invariant="F0-I03",
-            )
-        if priority_boost <= 0.0 or not math.isfinite(priority_boost):
-            raise AgiEvalProtocolError(
-                f"priority_boost deve ser finito e positivo: {priority_boost!r}.",
-                reason="asm_b2_invalid_boost",
-                invariant="F0-I03",
-            )
-        current = self._active[target_item_id]
-        if turn <= current.turn_created:
-            raise AgiEvalProtocolError(
-                f"Retropropagação exige turno tardio t+k > t ({turn} <= {current.turn_created}).",
-                reason="asm_b2_non_causal_turn",
-                invariant="F0-I03",
-            )
-        new_priority = min(1.0, round(current.priority + float(priority_boost), 6))
-        trace_entry = f"t{turn}:{discovery_id}:{causal_link}"
-        receipt = self._mediate_state_transition(
-            transition_kind="ASM_RETRO_REWEIGHT",
-            target_keys=(target_item_id,),
-            rationale_payload={
-                "action": "backpropagate_relevance",
-                "causal_link": causal_link,
-                "discovery_id": discovery_id,
-                "item_id": target_item_id,
-                "new_priority": new_priority,
-                "old_priority": current.priority,
-                "turn": turn,
-            },
-            turn=turn,
-            delta=float(priority_boost),
-        )
-        self._candidate_act_receipts.append(receipt)
-        updated = AsmWorkingMemoryItem(
-            item_id=current.item_id,
-            content=current.content,
-            turn_created=current.turn_created,
-            priority=new_priority,
-            uncertainty=current.uncertainty,
-            tau_marker=current.tau_marker,
-            status=current.status,
-            expected_value=min(1.0, round(current.expected_value + float(priority_boost) * 0.5, 6)),
-            is_distractor=current.is_distractor,
-            provenance_refs=current.provenance_refs,
-            source_digests=current.source_digests,
-            causal_trace=current.causal_trace + (trace_entry,),
-            retired_archive_ref=current.retired_archive_ref,
-            contradiction_reason=current.contradiction_reason,
-            cycle_action=cycle_action or current.cycle_action,
-            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
-        )
-        self._active[target_item_id] = updated
-        self._transition_log.append(
-            {
-                "action": "backpropagate_relevance",
-                "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
-                "causal_trace": trace_entry,
-                "cycle_action": cycle_action,
-                "item_id": target_item_id,
-                "new_priority": updated.priority,
-                "old_priority": current.priority,
-                "turn": turn,
-            }
-        )
-        return updated
-
-    def retire(
-        self,
-        target_item_id: str,
-        *,
-        turn: int,
-        reason: str,
-        cycle_action: str | None = None,
-    ) -> AsmWorkingMemoryItem:
-        """Aposenta item obsoleto para `RETIRED` preservando `retired_archive_ref` recuperável (B3)."""
-        if target_item_id not in self._active:
-            raise AgiEvalProtocolError(
-                f"Item '{target_item_id}' ausente na working memory ativa para aposentadoria.",
-                reason="asm_b3_missing_target",
-                invariant="F0-I03",
-            )
-        receipt = self._mediate_state_transition(
-            transition_kind="ASM_RETIRE",
-            target_keys=(target_item_id,),
-            rationale_payload={
-                "action": "retire",
-                "item_id": target_item_id,
-                "reason": reason,
-                "turn": turn,
-            },
-            turn=turn,
-        )
-        self._candidate_act_receipts.append(receipt)
-        current = self._active.pop(target_item_id)
-        retired = self._archive_item(
-            current,
-            turn=turn,
-            reason=reason,
-            cycle_action=cycle_action,
-            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
-        )
-        self._transition_log.append(
-            {
-                "action": "retire",
-                "archive_ref": retired.retired_archive_ref,
-                "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
-                "cycle_action": cycle_action,
-                "item_id": target_item_id,
-                "reason": reason,
-                "turn": turn,
-            }
-        )
-        return retired
-
-    def compress(
-        self,
-        target_item_ids: Sequence[str],
-        *,
-        summary_id: str,
-        turn: int,
-        cycle_action: str | None = None,
-    ) -> AsmWorkingMemoryItem:
-        """Comprime itens sob pressão de orçamento preservando `provenance_refs` e digests JCS (B4)."""
-        clean_ids = [str(item_id) for item_id in target_item_ids]
-        if len(clean_ids) < 2:
-            raise AgiEvalProtocolError(
-                "compress() exige ao menos 2 itens de origem para consolidação.",
-                reason="asm_b4_insufficient_sources",
-                invariant="F0-I03",
-            )
-        resolved_sources: list[tuple[bool, AsmWorkingMemoryItem]] = []
-        for item_id in clean_ids:
-            if item_id in self._active:
-                resolved_sources.append((True, self._active[item_id]))
-            else:
-                # Também permite consolidar item previamente arquivado por deslocamento de orçamento.
-                archived_match = next(
-                    (item for item in self._retired_archive.values() if item.item_id == item_id),
-                    None,
-                )
-                if archived_match is None:
-                    raise AgiEvalProtocolError(
-                        f"Item de origem '{item_id}' não encontrado para compressão ASM.",
-                        reason="asm_b4_missing_source",
-                        invariant="F0-I03",
-                    )
-                resolved_sources.append((False, archived_match))
-
-        receipt = self._mediate_state_transition(
-            transition_kind="ASM_COMPRESS",
-            target_keys=tuple(clean_ids),
-            rationale_payload={
-                "action": "compress",
-                "summary_id": summary_id,
-                "target_item_ids": clean_ids,
-                "turn": turn,
-            },
-            turn=turn,
-        )
-        self._candidate_act_receipts.append(receipt)
-
-        sources: list[AsmWorkingMemoryItem] = []
-        for from_active, src in resolved_sources:
-            if from_active and src.item_id in self._active:
-                sources.append(self._active.pop(src.item_id))
-            else:
-                sources.append(src)
-
-        provenance_refs: list[str] = []
-        source_digests: list[str] = []
-        for src in sources:
-            provenance_refs.append(src.item_id)
-            source_digests.append(src.jcs_digest())
-            if src.status is not AsmItemStatus.RETIRED:
-                self._archive_item(
-                    src,
-                    turn=turn,
-                    reason=f"compressed_into:{summary_id}",
-                    cycle_action=cycle_action,
-                    candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
-                )
-
-        merged_content = " | ".join(f"[{src.item_id}] {src.content}" for src in sources)
-        max_uncertainty = max(src.uncertainty for src in sources)
-        avg_priority = sum(src.priority for src in sources) / float(len(sources))
-        avg_ev = sum(src.expected_value for src in sources) / float(len(sources))
-        compressed = AsmWorkingMemoryItem(
-            item_id=summary_id,
-            content=merged_content,
-            turn_created=turn,
-            priority=round(avg_priority, 6),
-            uncertainty=round(max_uncertainty, 6),
-            tau_marker=f"tau:comprimido:{len(sources)}_fontes",
-            status=AsmItemStatus.COMPRESSED,
-            expected_value=round(avg_ev, 6),
-            is_distractor=False,
-            provenance_refs=tuple(provenance_refs),
-            source_digests=tuple(source_digests),
-            causal_trace=(f"t{turn}:compress:{','.join(provenance_refs)}",),
-            cycle_action=cycle_action,
-            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
-        )
-        self._active[compressed.item_id] = compressed
-        self._transition_log.append(
-            {
-                "action": "compress",
-                "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
-                "cycle_action": cycle_action,
-                "provenance_refs": provenance_refs,
-                "source_digests": source_digests,
-                "summary_id": compressed.item_id,
-                "turn": turn,
-            }
-        )
-        return compressed
-
-    def apply_contradiction(
-        self,
-        target_item_id: str,
-        *,
-        contradiction_id: str,
-        contradicting_content: str,
-        turn: int,
-        revision_uncertainty: float,
-        tau_marker: str = "tau:revisao_contradicao",
-        cycle_action: str | None = None,
-    ) -> tuple[AsmWorkingMemoryItem, AsmWorkingMemoryItem]:
-        """Detecta contradição, aposenta estado conflitante sem apagá-lo e registra revisão sob `τ` (B6)."""
-        if target_item_id not in self._active:
-            raise AgiEvalProtocolError(
-                f"Item conflitante '{target_item_id}' ausente na working memory ativa.",
-                reason="asm_b6_missing_target",
-                invariant="F0-I03",
-            )
-        active_snapshot = dict(self._active)
-        archive_snapshot = dict(self._retired_archive)
-        log_len = len(self._transition_log)
-        receipts_len = len(self._candidate_act_receipts)
-        try:
-            retired = self.retire(
-                target_item_id,
-                turn=turn,
-                reason=f"contradicted_by:{contradiction_id}",
-                cycle_action=cycle_action,
-            )
-            revised = self.retain(
-                item_id=contradiction_id,
-                content=contradicting_content,
-                turn=turn,
-                priority=min(1.0, round(retired.priority + 0.05, 6)),
-                uncertainty=revision_uncertainty,
-                tau_marker=tau_marker,
-                expected_value=min(1.0, round(retired.expected_value + 0.05, 6)),
-                is_distractor=False,
-                cycle_action=cycle_action,
-            )
-        except Exception:
-            self._active = active_snapshot
-            self._retired_archive = archive_snapshot
-            del self._transition_log[log_len:]
-            del self._candidate_act_receipts[receipts_len:]
-            raise
-        revised_with_trace = AsmWorkingMemoryItem(
-            item_id=revised.item_id,
-            content=revised.content,
-            turn_created=revised.turn_created,
-            priority=revised.priority,
-            uncertainty=revised.uncertainty,
-            tau_marker=revised.tau_marker,
-            status=AsmItemStatus.ACTIVE,
-            expected_value=revised.expected_value,
-            is_distractor=False,
-            provenance_refs=(target_item_id, retired.retired_archive_ref or ""),
-            source_digests=(retired.jcs_digest(),),
-            causal_trace=(f"t{turn}:contradiction:{contradiction_id}:replaces:{target_item_id}",),
-            contradiction_reason=f"revises:{target_item_id}",
-            cycle_action=cycle_action,
-            candidate_act_receipt_digest=revised.candidate_act_receipt_digest,
-        )
-        self._active[revised_with_trace.item_id] = revised_with_trace
-        self._transition_log.append(
-            {
-                "action": "contradiction_revision",
-                "candidate_act_receipt_digest": revised_with_trace.candidate_act_receipt_digest,
-                "cycle_action": cycle_action,
-                "retired_archive_ref": retired.retired_archive_ref,
-                "revised_item_id": revised_with_trace.item_id,
-                "target_item_id": target_item_id,
-                "tau_marker": tau_marker,
-                "turn": turn,
-            }
-        )
-        return retired, revised_with_trace
-
-    def snapshot_payload(self) -> dict[str, Any]:
-        """Retorna snapshot canônico determinístico da working memory e do arquivo de aposentados."""
-        return {
-            "active_items": [
-                self._active[k].to_canonical_dict() for k in sorted(self._active.keys())
-            ],
-            "budget_capacity": self.budget_capacity,
-            "candidate_act_receipt_digests": [
-                receipt.candidate_act_receipt_digest for receipt in self._candidate_act_receipts
-            ],
-            "retired_archive": [
-                self._retired_archive[k].to_canonical_dict()
-                for k in sorted(self._retired_archive.keys())
-            ],
-            "seed": self.seed,
-            "transitions": list(self._transition_log),
-        }
-
-    def state_digest(self) -> str:
-        """Retorna digest SHA-256 JCS determinístico do estado completo de working memory (B7)."""
-        return asm_jcs_sha256_hex(self.snapshot_payload())
-
-
 class AegisClaimRegistryAdapter:
     """Adaptador concreto de exportação de `AsmEvidenceBundle` para `AegisPolicyRegistry.sol`."""
 
@@ -8624,9 +7724,9 @@ def _commit_asm_proposal_via_cycle(
     goal: str = "asm:working_memory",
 ) -> tuple[Any, str]:
     """Medeia `AsmTransitionProposal` no `ActionGate` real e efetiva em `cycle.asm_controller`."""
-    from arkhe_runtime.orchestrator import _asm_proposal_to_candidate_act
+    from arkhe_runtime.action_gate_client import asm_proposal_to_candidate_act
 
-    candidate_act = _asm_proposal_to_candidate_act(proposal)
+    candidate_act = asm_proposal_to_candidate_act(proposal)
     step_index = int(getattr(cycle, "_asm_gate_step_seq", 0))
     cycle._asm_gate_step_seq = step_index + 1
     gate_outcome = cycle.propose_asm_state_transition(
@@ -9396,13 +8496,11 @@ __all__ = [
     "AsmItemStatus",
     "AsmRiskLevel",
     "AsmStateTransitionMediator",
-    "AsmWorkingMemoryEngine",
     "AsmWorkingMemoryItem",
     "AsmClaimExport",
     "AsmStateCandidateAct",
     "AsmStateLifecycle",
     "AsmWorkingMemoryEntry",
-    "AutonomousStateManager",
     "BatteryEvaluationInput",
     "BatteryVerdict",
     "BoundedAutonomyMetric",

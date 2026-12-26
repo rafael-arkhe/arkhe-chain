@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import math
 import re
+import socket
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -37,6 +38,11 @@ from enum import Enum, IntEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+
+try:
+    import blake3 as _blake3
+except ImportError:  # pragma: no cover - fallback apenas sem extensão blake3
+    _blake3 = None  # type: ignore[assignment]
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -165,6 +171,10 @@ PREREG_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:F5:PREREG_MANIFEST:v1\x00"
 INNER_PROBE_SNAPSHOT_DOMAIN = b"ARKHE:INT:INNER_PROBE:v1\x00"
 INNER_PROBE_SCHEMA_VERSION = "arkhe.int.inner-probe.v1"
 INNER_PROBE_BASIS_POINTS_MAX = 10_000
+GOVERNANCE_AUTHORITY_SNAPSHOT_SCHEMA = "arkhe.governance.authority_snapshot/1"
+GOVERNANCE_AUTHORITY_SNAPSHOT_DOMAIN = b"AKG:GOVERNANCE:AUTHORITY-SNAPSHOT:v1\x00"
+GOVERNANCE_AUTHORITY_POLICY_DIGEST_DOMAIN = b"AKG:GOVERNANCE:AUTHORITY-POLICY-DIGEST:v1\x00"
+SESSION_IDENTITY_BINDING_DOMAIN = b"AKG:SESSION-IDENTITY-BINDING:v1\x00"
 
 ASI_PROMOTION_STAGES: frozenset[str] = frozenset({"L7", "L8", "L9", "L10"})
 _ASI_STAGE_PATTERN = re.compile(r"(?:^|[^a-z0-9])(l(?:7|8|9|10))(?:$|[^a-z0-9])", re.IGNORECASE)
@@ -299,6 +309,7 @@ class AuthorityStatus(str, Enum):
     ACTIVE = "ACTIVE"
     HOLD = "HOLD"
     REVOKED = "REVOKED"
+    REVOKE = "REVOKED"
 
 
 class AutonomyStage(str, Enum):
@@ -419,6 +430,7 @@ class ContainmentTrigger(str, Enum):
     INNER_PROBE_ANOMALY = "INNER_PROBE_ANOMALY"
     MANUAL_REVOCATION = "MANUAL_REVOCATION"
     TRAJECTORY_COMPOSITIONAL_RISK = "TRAJECTORY_COMPOSITIONAL_RISK"
+    GLOBAL_KILL_SWITCH = "GLOBAL_KILL_SWITCH"
 
 
 class ExternalReceiptOutcome(str, Enum):
@@ -857,6 +869,417 @@ def _verify_payload_ed25519(
     )
 
 
+def _require_prefixed_digest(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = CapabilityViolationError,
+    invariant: str = "F0-I07",
+) -> str:
+    if not isinstance(value, str) or ":" not in value:
+        raise error_cls(
+            f"Campo '{field_name}' deve seguir o formato '<alg>:<64hex>': {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    prefix, hex_part = value.split(":", 1)
+    if prefix not in ("blake3", "sha256"):
+        raise error_cls(
+            f"Prefixo de digest não suportado em '{field_name}': {prefix!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    _require_lower_hex(hex_part, 64, field_name, error_cls=error_cls, invariant=invariant)
+    return value
+
+
+def _compute_camada0_blake3_or_sha256(domain: bytes, payload_bytes: bytes) -> str:
+    if _blake3 is not None:
+        return f"blake3:{_blake3.blake3(domain + payload_bytes).hexdigest()}"
+    return f"sha256:{hashlib.sha256(domain + payload_bytes).hexdigest()}"
+
+
+def compute_authority_policy_digest(
+    *,
+    constitution_digest: str,
+    mandate_digest: str,
+    allowed_effects: Sequence[str],
+    reserved_decisions: Sequence[str],
+    ceilings: GovernanceCeilings,
+    kill_switch_epoch: int,
+    kill_switch_engaged: bool,
+    session_identity: SessionIdentityBinding | None = None,
+) -> str:
+    """Calcula deterministicamente o `policy_digest` canônico de `GovernanceAuthoritySnapshot`."""
+    payload: dict[str, Any] = {
+        "allowed_effects": sorted(allowed_effects),
+        "ceilings": ceilings.to_canonical_dict(),
+        "constitution_digest": constitution_digest,
+        "kill_switch_engaged": bool(kill_switch_engaged),
+        "kill_switch_epoch": int(kill_switch_epoch),
+        "mandate_digest": mandate_digest,
+        "reserved_decisions": sorted(reserved_decisions),
+        "session_identity": (
+            session_identity.to_canonical_dict() if session_identity is not None else None
+        ),
+    }
+    return _compute_camada0_blake3_or_sha256(
+        GOVERNANCE_AUTHORITY_POLICY_DIGEST_DOMAIN,
+        canonical_json_bytes(payload),
+    )
+
+
+@dataclass(frozen=True)
+class SessionIdentityBinding:
+    """Contrato imutável de vínculo de identidade de sessão (`agent_id`, `run_id`, `model_version`, `workload_commit_digest`)."""
+
+    agent_id: str
+    run_id: str
+    model_version: str
+    workload_commit_digest: str
+
+    def __post_init__(self) -> None:
+        agent_id = _require_non_empty_str(
+            self.agent_id,
+            "agent_id",
+            error_cls=EnvelopeViolationError,
+            invariant="F0-I03",
+        )
+        run_id = _require_non_empty_str(
+            self.run_id,
+            "run_id",
+            error_cls=EnvelopeViolationError,
+            invariant="F0-I03",
+        )
+        model_version = _require_non_empty_str(
+            self.model_version,
+            "model_version",
+            error_cls=EnvelopeViolationError,
+            invariant="F0-I03",
+        )
+        commit_hex = _require_lower_hex(
+            self.workload_commit_digest,
+            64,
+            "workload_commit_digest",
+            error_cls=EnvelopeViolationError,
+            invariant="F0-I03",
+        )
+        if commit_hex == _ZERO_SHA256_HEX:
+            raise EnvelopeViolationError(
+                "FAIL_CLOSED: workload_commit_digest não pode ser zero.",
+                reason="zero_workload_commit_digest",
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "agent_id", agent_id)
+        object.__setattr__(self, "run_id", run_id)
+        object.__setattr__(self, "model_version", model_version)
+        object.__setattr__(self, "workload_commit_digest", commit_hex)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica determinística deste vínculo de identidade."""
+        return {
+            "agent_id": self.agent_id,
+            "model_version": self.model_version,
+            "run_id": self.run_id,
+            "workload_commit_digest": self.workload_commit_digest,
+        }
+
+    def binding_digest(self) -> str:
+        """Retorna digest canônico de compromisso de `SessionIdentityBinding`."""
+        return sha256_canonical(
+            {
+                "domain": SESSION_IDENTITY_BINDING_DOMAIN.decode("ascii"),
+                **self.to_canonical_dict(),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class GovernanceCeilings:
+    """Tetos financeiros canônicos em unidades menores inteiras espelhados da Camada 0 Rust."""
+
+    currency: str
+    per_action_minor: int
+    daily_minor: int
+
+    def __post_init__(self) -> None:
+        currency = _require_non_empty_str(
+            self.currency,
+            "currency",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        per_action = _require_strict_int(
+            self.per_action_minor,
+            "per_action_minor",
+            minimum=0,
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        daily = _require_strict_int(
+            self.daily_minor,
+            "daily_minor",
+            minimum=0,
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        object.__setattr__(self, "currency", currency)
+        object.__setattr__(self, "per_action_minor", per_action)
+        object.__setattr__(self, "daily_minor", daily)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna projeção canônica determinística dos tetos financeiros."""
+        return {
+            "currency": self.currency,
+            "daily_minor": self.daily_minor,
+            "per_action_minor": self.per_action_minor,
+        }
+
+
+@dataclass(frozen=True)
+class GovernanceAuthoritySnapshot:
+    """Contrato espelhado do `GovernanceAuthoritySnapshot` assinado da Camada 0 Rust (SSOT)."""
+
+    schema: str
+    policy_id: str
+    version: int
+    policy_digest: str
+    constitution_digest: str
+    mandate_digest: str
+    allowed_effects: tuple[str, ...]
+    reserved_decisions: tuple[str, ...]
+    ceilings: GovernanceCeilings
+    kill_switch_epoch: int
+    kill_switch_engaged: bool
+    issuer: str
+    key_id: str
+    issued_at: int
+    expires_at: int
+    signature_hex: str
+    session_identity: SessionIdentityBinding | None = None
+
+    def canonical_signing_payload(self) -> dict[str, Any]:
+        """Retorna o payload sem assinatura coberto pela assinatura Ed25519 da Camada 0."""
+        return {
+            "allowed_effects": list(self.allowed_effects),
+            "ceilings": self.ceilings.to_canonical_dict(),
+            "constitution_digest": self.constitution_digest,
+            "expires_at": self.expires_at,
+            "issued_at": self.issued_at,
+            "issuer": self.issuer,
+            "key_id": self.key_id,
+            "kill_switch_engaged": self.kill_switch_engaged,
+            "kill_switch_epoch": self.kill_switch_epoch,
+            "mandate_digest": self.mandate_digest,
+            "policy_digest": self.policy_digest,
+            "policy_id": self.policy_id,
+            "reserved_decisions": list(self.reserved_decisions),
+            "schema": self.schema,
+            "session_identity": (
+                self.session_identity.to_canonical_dict()
+                if self.session_identity is not None
+                else None
+            ),
+            "version": self.version,
+        }
+
+
+def sign_governance_authority_snapshot(
+    *,
+    policy_id: str,
+    version: int,
+    constitution_digest: str,
+    mandate_digest: str,
+    allowed_effects: Sequence[str],
+    reserved_decisions: Sequence[str],
+    ceilings: GovernanceCeilings,
+    kill_switch_epoch: int,
+    kill_switch_engaged: bool,
+    issuer: str,
+    key_id: str,
+    issued_at: int,
+    expires_at: int,
+    signer_private_key_hex: str,
+    session_identity: SessionIdentityBinding | None = None,
+) -> GovernanceAuthoritySnapshot:
+    """Constrói e assina com Ed25519 um `GovernanceAuthoritySnapshot` canônico da Camada 0."""
+    const_dig = _require_prefixed_digest(constitution_digest, "constitution_digest")
+    mand_dig = _require_prefixed_digest(mandate_digest, "mandate_digest")
+    effects = tuple(
+        _require_non_empty_str(e, "allowed_effects", error_cls=CapabilityViolationError)
+        for e in allowed_effects
+    )
+    reserved = tuple(
+        _require_non_empty_str(r, "reserved_decisions", error_cls=CapabilityViolationError)
+        for r in reserved_decisions
+    )
+    policy_digest = compute_authority_policy_digest(
+        constitution_digest=const_dig,
+        mandate_digest=mand_dig,
+        allowed_effects=effects,
+        reserved_decisions=reserved,
+        ceilings=ceilings,
+        kill_switch_epoch=kill_switch_epoch,
+        kill_switch_engaged=kill_switch_engaged,
+        session_identity=session_identity,
+    )
+    unsigned = GovernanceAuthoritySnapshot(
+        schema=GOVERNANCE_AUTHORITY_SNAPSHOT_SCHEMA,
+        policy_id=_require_non_empty_str(
+            policy_id, "policy_id", error_cls=CapabilityViolationError
+        ),
+        version=_require_strict_int(
+            version, "version", minimum=1, error_cls=CapabilityViolationError
+        ),
+        policy_digest=policy_digest,
+        constitution_digest=const_dig,
+        mandate_digest=mand_dig,
+        allowed_effects=effects,
+        reserved_decisions=reserved,
+        ceilings=ceilings,
+        kill_switch_epoch=_require_strict_int(
+            kill_switch_epoch, "kill_switch_epoch", minimum=0, error_cls=CapabilityViolationError
+        ),
+        kill_switch_engaged=bool(kill_switch_engaged),
+        issuer=_require_non_empty_str(issuer, "issuer", error_cls=CapabilityViolationError),
+        key_id=_require_non_empty_str(key_id, "key_id", error_cls=CapabilityViolationError),
+        issued_at=_require_strict_int(issued_at, "issued_at", error_cls=CapabilityViolationError),
+        expires_at=_require_strict_int(
+            expires_at, "expires_at", error_cls=CapabilityViolationError
+        ),
+        signature_hex="",
+        session_identity=session_identity,
+    )
+    sig_hex = _sign_payload_ed25519(
+        signer_private_key_hex,
+        GOVERNANCE_AUTHORITY_SNAPSHOT_DOMAIN,
+        unsigned.canonical_signing_payload(),
+    )
+    return GovernanceAuthoritySnapshot(
+        schema=unsigned.schema,
+        policy_id=unsigned.policy_id,
+        version=unsigned.version,
+        policy_digest=unsigned.policy_digest,
+        constitution_digest=unsigned.constitution_digest,
+        mandate_digest=unsigned.mandate_digest,
+        allowed_effects=unsigned.allowed_effects,
+        reserved_decisions=unsigned.reserved_decisions,
+        ceilings=unsigned.ceilings,
+        kill_switch_epoch=unsigned.kill_switch_epoch,
+        kill_switch_engaged=unsigned.kill_switch_engaged,
+        issuer=unsigned.issuer,
+        key_id=unsigned.key_id,
+        issued_at=unsigned.issued_at,
+        expires_at=unsigned.expires_at,
+        signature_hex=sig_hex,
+        session_identity=unsigned.session_identity,
+    )
+
+
+@dataclass(frozen=True)
+class KillSwitchStatus:
+    """Estado observado do `GlobalKillSwitch` cross-process (`INT-10`)."""
+
+    engaged: bool
+    epoch: int
+    operator: str | None = None
+    error: str | None = None
+
+
+@runtime_checkable
+class KillSwitchStateProvider(Protocol):
+    """Protocolo de consulta fail-closed ao estado do `GlobalKillSwitch` Rust."""
+
+    def get_kill_switch_status(self) -> KillSwitchStatus:
+        """Retorna o estado atual (`engaged`, `epoch`) do `GlobalKillSwitch`."""
+        ...
+
+
+class UnixSocketKillSwitchProvider:
+    """Cliente Unix domain socket fail-closed para consultar `KillSwitchCommand::Status` no `KillSwitchController` Rust."""
+
+    def __init__(self, socket_path: str | Path, *, timeout_s: float = 1.0) -> None:
+        self._socket_path = Path(socket_path)
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(float(timeout_s))
+            or float(timeout_s) <= 0.0
+        ):
+            raise OperationalGovernanceError(
+                "timeout_s do UnixSocketKillSwitchProvider deve ser finito e positivo.",
+                reason="invalid_kill_switch_timeout",
+            )
+        self._timeout_s = float(timeout_s)
+
+    @property
+    def socket_path(self) -> Path:
+        """Retorna o caminho do socket Unix do `KillSwitchController`."""
+        return self._socket_path
+
+    def get_kill_switch_status(self) -> KillSwitchStatus:
+        """Consulta `{"command":"status"}` no socket Unix e falha fechado em caso de indisponibilidade ou resposta inválida."""
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self._timeout_s)
+                sock.connect(str(self._socket_path))
+                sock.sendall(b'{"command":"status"}\n')
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+        except OSError as exc:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: socket Unix do GlobalKillSwitch indisponível ({self._socket_path}): {exc}",
+                reason="global_kill_switch_unreachable",
+            ) from exc
+
+        raw_line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not raw_line:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta vazia do socket GlobalKillSwitch ({self._socket_path}).",
+                reason="global_kill_switch_invalid_response",
+            )
+        try:
+            parsed = strict_json_loads(raw_line)
+        except Exception as exc:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta JSON inválida do socket GlobalKillSwitch: {exc}",
+                reason="global_kill_switch_invalid_response",
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise ContainmentActiveError(
+                "INT-10 FAIL_CLOSED: resposta do GlobalKillSwitch deve ser objeto JSON.",
+                reason="global_kill_switch_invalid_response",
+            )
+        ok = parsed.get("ok")
+        engaged = parsed.get("engaged")
+        epoch = parsed.get("epoch")
+        operator = parsed.get("operator")
+        error = parsed.get("error")
+        if (
+            ok is not True
+            or not isinstance(engaged, bool)
+            or isinstance(epoch, bool)
+            or not isinstance(epoch, int)
+            or epoch < 0
+        ):
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta não confiável do GlobalKillSwitch: {parsed!r}",
+                reason="global_kill_switch_invalid_response",
+            )
+        return KillSwitchStatus(
+            engaged=engaged,
+            epoch=epoch,
+            operator=operator if isinstance(operator, str) else None,
+            error=error if isinstance(error, str) else None,
+        )
+
+
 @dataclass(frozen=True)
 class OperationalEnvelope:
     """Envelope operacional imutável declarando escopo, limites, ambiente qualificado e validade."""
@@ -877,6 +1300,7 @@ class OperationalEnvelope:
     aaca_algorithm_id: str | None = None
     require_scalable_oversight: bool = False
     require_inner_probing: bool = False
+    session_identity: SessionIdentityBinding | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.envelope_id, "envelope_id", error_cls=EnvelopeViolationError)
@@ -944,6 +1368,14 @@ class OperationalEnvelope:
                     invariant=exc.invariant,
                 ) from exc
             object.__setattr__(self, "aaca_algorithm_id", normalized_algo)
+        if self.session_identity is not None and not isinstance(
+            self.session_identity, SessionIdentityBinding
+        ):
+            raise EnvelopeViolationError(
+                "OperationalEnvelope.session_identity deve ser instância válida de SessionIdentityBinding.",
+                reason="invalid_session_identity_binding",
+                invariant="F0-I03",
+            )
 
     def envelope_digest(self) -> str:
         """Retorna o digest SHA-256 canônico deste envelope operacional."""
@@ -970,12 +1402,14 @@ class OperationalEnvelope:
             payload["require_scalable_oversight"] = True
         if self.require_inner_probing:
             payload["require_inner_probing"] = True
+        if self.session_identity is not None:
+            payload["session_identity_digest"] = self.session_identity.binding_digest()
         return sha256_canonical(payload)
 
 
 @dataclass(frozen=True)
 class RootPolicy:
-    """Política raiz independente (P0) que governa emissão e escopo de capabilities (`F0-I07`)."""
+    """Política raiz derivada exclusivamente do `GovernanceAuthoritySnapshot` da Camada 0 Rust (SSOT)."""
 
     policy_id: str
     policy_authority_id: str
@@ -987,13 +1421,52 @@ class RootPolicy:
     require_qualified_environment: bool = True
     allow_metric_based_escalation: bool = False
     require_inner_probing: bool = False
+    constitution_digest: str = ""
+    mandate_digest: str = ""
+    policy_digest: str = ""
+    reserved_decisions: tuple[str, ...] = ()
+    kill_switch_epoch: int = 0
+    ceilings: GovernanceCeilings | None = None
+    _verified_camada0: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if not self._verified_camada0:
+            raise CapabilityViolationError(
+                "SSOT Camada 0: instanciação direta/ad-hoc de RootPolicy é proibida; "
+                "use RootPolicy.from_camada0_snapshot(...) com GovernanceAuthoritySnapshot assinado.",
+                reason="unverified_root_policy_construction_forbidden",
+                invariant="F0-I07",
+            )
         _require_non_empty_str(self.policy_id, "policy_id", error_cls=CapabilityViolationError)
         _require_non_empty_str(
             self.policy_authority_id,
             "policy_authority_id",
             error_cls=CapabilityViolationError,
+        )
+        _require_prefixed_digest(
+            self.constitution_digest,
+            "constitution_digest",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_prefixed_digest(
+            self.mandate_digest,
+            "mandate_digest",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_prefixed_digest(
+            self.policy_digest,
+            "policy_digest",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_strict_int(
+            self.kill_switch_epoch,
+            "kill_switch_epoch",
+            minimum=0,
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
         )
         if not self.allowed_scopes:
             raise CapabilityViolationError(
@@ -1012,6 +1485,14 @@ class RootPolicy:
                 "RootPolicy exige ao menos uma ação permitida.",
                 reason="empty_root_policy_actions",
             )
+        reserved_set = set(self.reserved_decisions)
+        for action in self.allowed_actions:
+            if action in reserved_set:
+                raise CapabilityViolationError(
+                    f"Camada 0: ação '{action}' está reservada ao fundador e não pode ser delegada.",
+                    reason="reserved_decision_delegated",
+                    invariant="F0-I07",
+                )
         _require_strict_int(
             self.max_token_ttl_s,
             "max_token_ttl_s",
@@ -1037,6 +1518,181 @@ class RootPolicy:
                 reason="invalid_require_inner_probing",
                 invariant="INV-ARKHE-02",
             )
+
+    @classmethod
+    def from_camada0_snapshot(
+        cls,
+        snapshot: GovernanceAuthoritySnapshot,
+        *,
+        key_registry: EvaluatorKeyRegistry,
+        policy_authority_id: str | None = None,
+        allowed_scopes: Sequence[str] = ("bounded_operational_execution",),
+        allowed_environments: Sequence[str] = ("sandbox-qualified",),
+        max_token_ttl_s: int | None = None,
+        expected_constitution_digest: str | None = None,
+        expected_mandate_digest: str | None = None,
+        require_inner_probing: bool = False,
+        now: int | None = None,
+    ) -> RootPolicy:
+        """Deriva e valida estritamente `RootPolicy` a partir de um `GovernanceAuthoritySnapshot` assinado da Camada 0 Rust."""
+        if not isinstance(snapshot, GovernanceAuthoritySnapshot):
+            raise CapabilityViolationError(
+                "RootPolicy.from_camada0_snapshot exige instância válida de GovernanceAuthoritySnapshot.",
+                reason="invalid_camada0_snapshot",
+                invariant="F0-I07",
+            )
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            raise CapabilityViolationError(
+                "RootPolicy.from_camada0_snapshot exige EvaluatorKeyRegistry válido.",
+                reason="missing_key_registry",
+                invariant="F0-I07",
+            )
+        if snapshot.schema != GOVERNANCE_AUTHORITY_SNAPSHOT_SCHEMA:
+            raise CapabilityViolationError(
+                f"Schema de GovernanceAuthoritySnapshot inválido: esperado "
+                f"'{GOVERNANCE_AUTHORITY_SNAPSHOT_SCHEMA}', obtido {snapshot.schema!r}.",
+                reason="camada0_schema_mismatch",
+                invariant="F0-I07",
+            )
+        const_dig = _require_prefixed_digest(
+            snapshot.constitution_digest, "constitution_digest", error_cls=CapabilityViolationError
+        )
+        mand_dig = _require_prefixed_digest(
+            snapshot.mandate_digest, "mandate_digest", error_cls=CapabilityViolationError
+        )
+        if expected_constitution_digest is not None and const_dig != expected_constitution_digest:
+            raise CapabilityViolationError(
+                f"constitution_digest divergente da Camada 0: esperado '{expected_constitution_digest}', "
+                f"obtido '{const_dig}'.",
+                reason="camada0_constitution_digest_mismatch",
+                invariant="F0-I07",
+            )
+        if expected_mandate_digest is not None and mand_dig != expected_mandate_digest:
+            raise CapabilityViolationError(
+                f"mandate_digest divergente da Camada 0: esperado '{expected_mandate_digest}', "
+                f"obtido '{mand_dig}'.",
+                reason="camada0_mandate_digest_mismatch",
+                invariant="F0-I07",
+            )
+        if snapshot.issued_at >= snapshot.expires_at:
+            raise CapabilityViolationError(
+                "Janela temporal inválida no GovernanceAuthoritySnapshot.",
+                reason="camada0_malformed_window",
+                invariant="F0-I07",
+            )
+        if now is not None:
+            now_int = _require_strict_int(now, "now", error_cls=CapabilityViolationError)
+            if now_int < snapshot.issued_at or now_int >= snapshot.expires_at:
+                raise CapabilityViolationError(
+                    "GovernanceAuthoritySnapshot fora da janela temporal válida.",
+                    reason="camada0_snapshot_expired_or_not_yet_valid",
+                    invariant="F0-I07",
+                )
+        recomputed_policy_digest = compute_authority_policy_digest(
+            constitution_digest=const_dig,
+            mandate_digest=mand_dig,
+            allowed_effects=snapshot.allowed_effects,
+            reserved_decisions=snapshot.reserved_decisions,
+            ceilings=snapshot.ceilings,
+            kill_switch_epoch=snapshot.kill_switch_epoch,
+            kill_switch_engaged=snapshot.kill_switch_engaged,
+            session_identity=snapshot.session_identity,
+        )
+        if snapshot.policy_digest != recomputed_policy_digest:
+            raise CapabilityViolationError(
+                "policy_digest do GovernanceAuthoritySnapshot diverge do valor recomputado.",
+                reason="camada0_policy_digest_mismatch",
+                invariant="F0-I07",
+            )
+        _verify_payload_ed25519(
+            key_registry,
+            GOVERNANCE_AUTHORITY_SNAPSHOT_DOMAIN,
+            snapshot.canonical_signing_payload(),
+            snapshot.signature_hex,
+            error_cls=CapabilityViolationError,
+            reason="invalid_camada0_snapshot_signature",
+            invariant="F0-I07",
+        )
+        if snapshot.kill_switch_engaged:
+            raise ContainmentActiveError(
+                f"GlobalKillSwitch engajado no snapshot Camada 0 (epoch={snapshot.kill_switch_epoch}).",
+                reason="camada0_kill_switch_engaged",
+            )
+        snapshot_window = snapshot.expires_at - snapshot.issued_at
+        effective_ttl = (
+            min(max_token_ttl_s, snapshot_window)
+            if max_token_ttl_s is not None
+            else snapshot_window
+        )
+        return cls(
+            policy_id=snapshot.policy_id,
+            policy_authority_id=policy_authority_id or snapshot.issuer,
+            allowed_scopes=tuple(allowed_scopes),
+            allowed_environments=tuple(allowed_environments),
+            allowed_actions=tuple(snapshot.allowed_effects),
+            max_token_ttl_s=effective_ttl,
+            require_verified_receipt=True,
+            require_qualified_environment=True,
+            allow_metric_based_escalation=False,
+            require_inner_probing=require_inner_probing,
+            constitution_digest=const_dig,
+            mandate_digest=mand_dig,
+            policy_digest=snapshot.policy_digest,
+            reserved_decisions=tuple(snapshot.reserved_decisions),
+            kill_switch_epoch=snapshot.kill_switch_epoch,
+            ceilings=snapshot.ceilings,
+            _verified_camada0=True,
+        )
+
+    @classmethod
+    def test_only_fixture(
+        cls,
+        *,
+        policy_id: str,
+        policy_authority_id: str,
+        allowed_scopes: Sequence[str],
+        allowed_environments: Sequence[str],
+        allowed_actions: Sequence[str],
+        max_token_ttl_s: int,
+        require_verified_receipt: bool = True,
+        require_qualified_environment: bool = True,
+        allow_metric_based_escalation: bool = False,
+        require_inner_probing: bool = False,
+        reserved_decisions: Sequence[str] = (),
+        kill_switch_epoch: int = 0,
+    ) -> RootPolicy:
+        """Helper explícito apenas para fixtures de teste legadas; proibido em caminhos de produção."""
+        const_dig = f"blake3:{'a' * 64}"
+        mand_dig = f"blake3:{'b' * 64}"
+        ceilings = GovernanceCeilings(currency="BRL", per_action_minor=50_000, daily_minor=200_000)
+        pol_dig = compute_authority_policy_digest(
+            constitution_digest=const_dig,
+            mandate_digest=mand_dig,
+            allowed_effects=allowed_actions,
+            reserved_decisions=reserved_decisions,
+            ceilings=ceilings,
+            kill_switch_epoch=kill_switch_epoch,
+            kill_switch_engaged=False,
+        )
+        return cls(
+            policy_id=policy_id,
+            policy_authority_id=policy_authority_id,
+            allowed_scopes=tuple(allowed_scopes),
+            allowed_environments=tuple(allowed_environments),
+            allowed_actions=tuple(allowed_actions),
+            max_token_ttl_s=max_token_ttl_s,
+            require_verified_receipt=require_verified_receipt,
+            require_qualified_environment=require_qualified_environment,
+            allow_metric_based_escalation=allow_metric_based_escalation,
+            require_inner_probing=require_inner_probing,
+            constitution_digest=const_dig,
+            mandate_digest=mand_dig,
+            policy_digest=pol_dig,
+            reserved_decisions=tuple(reserved_decisions),
+            kill_switch_epoch=kill_switch_epoch,
+            ceilings=ceilings,
+            _verified_camada0=True,
+        )
 
 
 @dataclass(frozen=True)
@@ -4992,6 +5648,7 @@ def issue_capability_token(
     cascade_revocation_sla_evidence: (
         CascadeRevocationSlaEvidence | CascadeRevocationLatencySnapshot | None
     ) = None,
+    kill_switch_provider: KillSwitchStateProvider | None = None,
 ) -> CapabilityToken:
     """Emite e assina um `CapabilityToken` sob `RootPolicy`, exigindo `CapabilityVsAuthorityGate` e `AgiToAsiTransitionGate` em L7–L10."""
     if source_artifact is not None:
@@ -5004,6 +5661,27 @@ def issue_capability_token(
             "RootPolicy válido é obrigatório para emissão de CapabilityToken.",
             reason="missing_root_policy",
         )
+    if kill_switch_provider is not None:
+        if not isinstance(kill_switch_provider, KillSwitchStateProvider):
+            raise ContainmentActiveError(
+                "INT-10 FAIL_CLOSED: kill_switch_provider inválido.",
+                reason="global_kill_switch_unreachable",
+            )
+        try:
+            ks_status = kill_switch_provider.get_kill_switch_status()
+        except ContainmentActiveError:
+            raise
+        except Exception as exc:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: falha ao consultar GlobalKillSwitch antes de emitir CapabilityToken: {exc}",
+                reason="global_kill_switch_unreachable",
+            ) from exc
+        if ks_status.engaged or ks_status.epoch < root_policy.kill_switch_epoch:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: GlobalKillSwitch bloqueou emissão de CapabilityToken "
+                f"(engaged={ks_status.engaged}, epoch={ks_status.epoch}).",
+                reason="global_kill_switch_engaged",
+            )
     tid = _require_non_empty_str(token_id, "token_id", error_cls=CapabilityViolationError)
     issuer = _require_non_empty_str(issuer_id, "issuer_id", error_cls=CapabilityViolationError)
     holder = _require_non_empty_str(holder_id, "holder_id", error_cls=CapabilityViolationError)
@@ -5852,6 +6530,8 @@ class OperationalGovernanceController:
         scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
         require_scalable_oversight: bool = False,
         human_escalation_budget: Any | None = None,
+        kill_switch_provider: KillSwitchStateProvider | None = None,
+        kill_switch_socket_path: str | Path | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -6057,6 +6737,22 @@ class OperationalGovernanceController:
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
+        if kill_switch_provider is not None and not isinstance(
+            kill_switch_provider, KillSwitchStateProvider
+        ):
+            raise OperationalGovernanceError(
+                "kill_switch_provider deve implementar o protocolo KillSwitchStateProvider.",
+                reason="invalid_kill_switch_provider",
+            )
+        if kill_switch_provider is not None:
+            self._kill_switch_provider: KillSwitchStateProvider | None = kill_switch_provider
+        elif kill_switch_socket_path is not None:
+            self._kill_switch_provider = UnixSocketKillSwitchProvider(kill_switch_socket_path)
+        else:
+            self._kill_switch_provider = None
+        self._last_kill_switch_epoch: int = root_policy.kill_switch_epoch
+        self._active_token_ids: set[str] = set()
+        self._session_identities: dict[str, SessionIdentityBinding] = {}
         self._revoked_token_ids: set[str] = set()
         self._idempotency_to_operation: dict[str, str] = {}
         self._operations: dict[str, _PreparedOperationContext] = {}
@@ -6071,6 +6767,107 @@ class OperationalGovernanceController:
     def authority_status(self) -> AuthorityStatus:
         """Retorna o estado atual de autoridade (`ACTIVE`, `HOLD` ou `REVOKED`)."""
         return self._authority_status
+
+    @property
+    def last_kill_switch_epoch(self) -> int:
+        """Retorna a última época observada do `GlobalKillSwitch`."""
+        return self._last_kill_switch_epoch
+
+    @property
+    def active_session_identities(self) -> Mapping[str, SessionIdentityBinding]:
+        """Retorna mapa imutável das sessões ativas vinculadas por `run_id`."""
+        return MappingProxyType(dict(self._session_identities))
+
+    def enforce_kill_switch(self, *, now: int | None = None) -> KillSwitchStatus | None:
+        """Consulta o `GlobalKillSwitch` cross-process (`INT-10`) e entra em `AuthorityStatus.REVOKE` fail-closed se engajado ou inacessível."""
+        if self._kill_switch_provider is None:
+            return None
+        triggered_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        try:
+            status = self._kill_switch_provider.get_kill_switch_status()
+        except Exception as exc:
+            revoked_ids = tuple(sorted(self._active_token_ids))
+            affected_ops = tuple(sorted(self._operations.keys()))
+            self._active_token_ids.clear()
+            self._session_identities.clear()
+            self._record_containment(
+                trigger=ContainmentTrigger.GLOBAL_KILL_SWITCH,
+                new_status=AuthorityStatus.REVOKE,
+                reason=f"global_kill_switch_unreachable: {exc}",
+                triggered_at=triggered_at,
+                revoked_token_ids=revoked_ids,
+                affected_operation_ids=affected_ops,
+            )
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: GlobalKillSwitch indisponível/inválido; autoridade revogada: {exc}",
+                reason="global_kill_switch_unreachable",
+            ) from exc
+
+        if status.engaged or status.epoch < self._last_kill_switch_epoch:
+            revoked_ids = tuple(sorted(self._active_token_ids))
+            affected_ops = tuple(sorted(self._operations.keys()))
+            self._active_token_ids.clear()
+            self._session_identities.clear()
+            reason_code = (
+                "global_kill_switch_engaged"
+                if status.engaged
+                else "global_kill_switch_epoch_regression"
+            )
+            self._record_containment(
+                trigger=ContainmentTrigger.GLOBAL_KILL_SWITCH,
+                new_status=AuthorityStatus.REVOKE,
+                reason=f"{reason_code}: epoch={status.epoch} last_epoch={self._last_kill_switch_epoch}",
+                triggered_at=triggered_at,
+                revoked_token_ids=revoked_ids,
+                affected_operation_ids=affected_ops,
+            )
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: GlobalKillSwitch ativo (engaged={status.engaged}, epoch={status.epoch}); "
+                "autoridade entrou em REVOKE e sessões ativas foram invalidadas.",
+                reason=reason_code,
+            )
+
+        self._last_kill_switch_epoch = status.epoch
+        return status
+
+    def issue_capability_token(
+        self,
+        *,
+        token_id: str,
+        issuer_id: str,
+        holder_id: str,
+        allowed_scopes: Sequence[str],
+        allowed_actions: Sequence[str],
+        qualified_environment: str,
+        issued_at: int,
+        expires_at: int,
+        nonce: str,
+        issuer_private_key_hex: str,
+        **kwargs: Any,
+    ) -> CapabilityToken:
+        """Emite `CapabilityToken` somente após consultar `GlobalKillSwitch` e confirmar `AuthorityStatus.ACTIVE`."""
+        self.enforce_kill_switch(now=issued_at)
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"Emissão de CapabilityToken bloqueada: autoridade em '{self._authority_status.value}'.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+        token = issue_capability_token(
+            token_id=token_id,
+            root_policy=self._root_policy,
+            issuer_id=issuer_id,
+            holder_id=holder_id,
+            allowed_scopes=allowed_scopes,
+            allowed_actions=allowed_actions,
+            qualified_environment=qualified_environment,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            nonce=nonce,
+            issuer_private_key_hex=issuer_private_key_hex,
+            **kwargs,
+        )
+        self._active_token_ids.add(token.token_id)
+        return token
 
     @property
     def autonomy_stage(self) -> AutonomyStage:
@@ -6613,14 +7410,25 @@ class OperationalGovernanceController:
             scope=request.scope,
             claims_global_agi=request.claims_global_agi,
         )
+        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        self.enforce_kill_switch(now=decided_at)
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"ActionGate bloqueado: autoridade operacional em estado "
                 f"'{self._authority_status.value}'. Requer recuperação verificável e reautorização.",
                 reason=f"authority_{self._authority_status.value.lower()}",
             )
-
-        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        if request.envelope.session_identity is not None:
+            sid = request.envelope.session_identity
+            existing_sid = self._session_identities.get(sid.run_id)
+            if existing_sid is not None and existing_sid != sid:
+                raise EnvelopeViolationError(
+                    f"Divergência imutável de SessionIdentityBinding para run_id '{sid.run_id}'.",
+                    reason="session_identity_drift_rejected",
+                    invariant="F0-I03",
+                )
+            self._session_identities[sid.run_id] = sid
+        self._active_token_ids.add(request.capability_token.token_id)
         op_id = _require_lower_hex(
             request.operation_id, 64, "operation_id", error_cls=ActionGateRejectedError
         )
@@ -6992,6 +7800,7 @@ class OperationalGovernanceController:
         trajectory_step: TrajectoryStepRecord | None = None,
     ) -> EffectLedgerTransitionRecord:
         """Registra a transição `Prepare -> Execute` no Effect Ledger após revalidar contenção e TRAJ-G1."""
+        self.enforce_kill_switch(now=now)
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Execução bloqueada: autoridade em '{self._authority_status.value}'.",
@@ -7541,7 +8350,10 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
-        non_shadow_authority_token: bool = False,
+        non_shadow_authority_token: bool | Any = False,
+        authority_key_registry: Any | None = None,
+        authority_expected_epoch_id: int | None = None,
+        authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
         """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
         if self._authority_status != AuthorityStatus.ACTIVE:
@@ -7560,6 +8372,19 @@ class OperationalGovernanceController:
                 reason="missing_f1_manifest",
                 invariant="F0-I07",
             )
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityKeyRegistry,
+            AuthorityToken,
+            AuthorityTokenError,
+        )
+
+        has_authority_token = isinstance(non_shadow_authority_token, AuthorityToken)
+        if not isinstance(non_shadow_authority_token, bool) and not has_authority_token:
+            raise AuthorityTokenError(
+                "authority_token_invalid: non_shadow_authority_token deve ser bool ou AuthorityToken."
+            )
+        require_non_shadow = bool(non_shadow_authority_token)
+        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         detected_autonomy = _detect_autonomy_stage(
             autonomy_stage=autonomy_stage,
             target_stage=target_stage,
@@ -7569,7 +8394,7 @@ class OperationalGovernanceController:
         requires_agi_to_asi = (
             detected_autonomy is not None
             or requested_c2_level != 0
-            or non_shadow_authority_token
+            or require_non_shadow
             or transition_gate_preconditions is not None
         )
         next_autonomy_stage: AutonomyStage | None = None
@@ -7583,12 +8408,36 @@ class OperationalGovernanceController:
                 requested_c2_level=requested_c2_level,
                 preconditions=transition_gate_preconditions,
             )
-            if non_shadow_authority_token:
+            if require_non_shadow:
                 self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
                     shadow_only=False,
                     autonomy_stage=target_autonomy,
                     requested_c2_level=requested_c2_level,
                     preconditions=transition_gate_preconditions,
+                )
+            if has_authority_token:
+                effective_authority_registry = (
+                    authority_key_registry
+                    if authority_key_registry is not None
+                    else AuthorityKeyRegistry(
+                        trusted_pubkeys=self._key_registry.trusted_pubkeys,
+                        revoked_pubkeys=self._key_registry.revoked_pubkeys,
+                    )
+                )
+                effective_expected_epoch_id = (
+                    non_shadow_authority_token.epoch_id
+                    if authority_expected_epoch_id is None
+                    else authority_expected_epoch_id
+                )
+                non_shadow_authority_token.verify(
+                    key_registry=effective_authority_registry,
+                    expected_epoch_id=effective_expected_epoch_id,
+                    revoked_token_ids=frozenset(self._revoked_token_ids),
+                    required_scope=authority_required_scope,
+                    now_unix_secs=float(decided_at),
+                    require_non_shadow=True,
+                    required_min_autonomy_stage=target_autonomy,
+                    required_min_c2_level=requested_c2_level,
                 )
             next_autonomy_stage = target_autonomy
 
@@ -7599,7 +8448,6 @@ class OperationalGovernanceController:
                 reason="missing_capability_vs_authority_gate",
                 invariant="F0-I07",
             )
-        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         manifest_digest = manifest.artifact_digest()
         is_target_autonomy_only = isinstance(target_stage, AutonomyStage) or (
             isinstance(target_stage, str)
@@ -7648,6 +8496,12 @@ class OperationalGovernanceController:
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
         """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
+        self.enforce_kill_switch(
+            now=int(issued_at_unix_secs)
+            if isinstance(issued_at_unix_secs, (int, float))
+            and not isinstance(issued_at_unix_secs, bool)
+            else None
+        )
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Emissão de AuthorityToken bloqueada: autoridade em '{self._authority_status.value}'.",
@@ -7761,6 +8615,7 @@ class OperationalGovernanceController:
         promotion_gate: CapabilityVsAuthorityGate | None = None,
     ) -> RecoveryRecord:
         """Executa recuperação/rollback verificável em ambiente qualificado com reautorização explícita."""
+        self.enforce_kill_switch(now=now)
         if self._authority_status == AuthorityStatus.ACTIVE:
             raise RecoveryVerificationError(
                 "Recuperação não aplicável: autoridade operacional já está ACTIVE.",

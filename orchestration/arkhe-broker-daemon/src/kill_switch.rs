@@ -167,6 +167,18 @@ impl KillSwitchController {
     }
 }
 
+impl arkhe_governance::authority_snapshot::KillSwitchStateProvider for KillSwitchController {
+    fn kill_switch_status(
+        &self,
+    ) -> Result<arkhe_governance::authority_snapshot::KillSwitchStatus, String> {
+        let state = self.state()?;
+        Ok(arkhe_governance::authority_snapshot::KillSwitchStatus {
+            engaged: state.engaged,
+            epoch: state.epoch,
+        })
+    }
+}
+
 fn unix_now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

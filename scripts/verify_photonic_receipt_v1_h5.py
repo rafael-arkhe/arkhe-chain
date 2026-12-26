@@ -26,6 +26,8 @@ from typing import Any
 
 BUNDLE_SCHEMA_V1 = "arkhe-photonic-h5-bundle/v1"
 VERDICT_SCHEMA_V1 = "arkhe-photonic-h5-verification-verdict/v1"
+MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
+REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -172,6 +174,7 @@ def verify_bundle_json_text(
     *,
     trusted_pubkey_hex: str | None = None,
     trusted_pubkey_file: str | Path | None = None,
+    max_freshness_window_ns: int | None = None,
 ) -> dict[str, Any]:
     """Delega o texto JSON bruto do bundle ao binário Rust `photonic-h5-verifier`."""
     try:
@@ -184,6 +187,8 @@ def verify_bundle_json_text(
         cmd.extend(["--trusted-pubkey-hex", trusted_pubkey_hex])
     if trusted_pubkey_file is not None:
         cmd.extend(["--trusted-pubkey-file", str(trusted_pubkey_file)])
+    if max_freshness_window_ns is not None:
+        cmd.extend(["--max-freshness-window-ns", str(max_freshness_window_ns)])
 
     proc = subprocess.run(
         cmd,
@@ -218,6 +223,7 @@ def verify_bundle_dict(
     *,
     trusted_pubkey_hex: str | None = None,
     trusted_pubkey_file: str | Path | None = None,
+    max_freshness_window_ns: int | None = None,
 ) -> dict[str, Any]:
     """Serializa `bundle` e delega a verificação integral ao `photonic-h5-verifier`."""
     if not isinstance(bundle, dict):
@@ -230,6 +236,7 @@ def verify_bundle_dict(
         raw_text,
         trusted_pubkey_hex=trusted_pubkey_hex,
         trusted_pubkey_file=trusted_pubkey_file,
+        max_freshness_window_ns=max_freshness_window_ns,
     )
 
 
@@ -279,6 +286,22 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
             verdict = verify_bundle_dict(tampered, trusted_pubkey_hex=trusted_pk)
             self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
 
+        # Descritor antigo acima do teto canônico (freshness_ns = 1) deve falhar fechado
+        stale = copy.deepcopy(base)
+        stale["descriptor"]["freshness_ns"] = 1
+        stale_verdict = verify_bundle_dict(stale, trusted_pubkey_hex=trusted_pk)
+        self.assertEqual(stale_verdict["status"], "FAIL_CLOSED", stale_verdict)
+        self.assertIn(REJECTION_FRESHNESS_EXPIRED, stale_verdict["rejection_codes"])
+
+        # Janela acima do teto canônico deve falhar fechado
+        oversized_window = verify_bundle_dict(
+            base,
+            trusted_pubkey_hex=trusted_pk,
+            max_freshness_window_ns=MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS + 1,
+        )
+        self.assertEqual(oversized_window["status"], "FAIL_CLOSED", oversized_window)
+        self.assertIn(REJECTION_FRESHNESS_EXPIRED, oversized_window["rejection_codes"])
+
         # Chave JSON duplicada deve falhar fechado
         compact = json.dumps(base, separators=(",", ":"))
         dup_json = '{"h5_root_hex":"' + ("c" * 64) + '",' + compact[1:]
@@ -318,6 +341,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Arquivo contendo a chave pública Ed25519 confiável (64 hex).",
     )
     parser.add_argument(
+        "--max-freshness-window-ns",
+        type=int,
+        default=None,
+        help=(
+            "Janela máxima opcional de idade do descritor em nanossegundos "
+            f"(1..={MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS})."
+        ),
+    )
+    parser.add_argument(
         "--verdict-json",
         nargs="?",
         const="-",
@@ -347,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_text,
         trusted_pubkey_hex=args.trusted_pubkey_hex,
         trusted_pubkey_file=args.trusted_pubkey_file,
+        max_freshness_window_ns=args.max_freshness_window_ns,
     )
     rendered = json.dumps(verdict, ensure_ascii=False, sort_keys=True)
     if args.verdict_json == "-":
