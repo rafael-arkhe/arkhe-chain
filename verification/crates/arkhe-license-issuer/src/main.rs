@@ -52,6 +52,17 @@ enum Command {
 
 const MAX_CREEM_RESPONSE_BYTES: usize = 64 * 1024;
 
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(arkhe_core::egress::is_loopback_ip)
+}
+
 fn validate_creem_base(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     anyhow::ensure!(!trimmed.is_empty(), "CREEM_API_BASE must not be empty");
@@ -67,13 +78,24 @@ fn validate_creem_base(raw: &str) -> anyhow::Result<String> {
     let host = url
         .host_str()
         .context("CREEM_API_BASE must include a host")?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    anyhow::ensure!(
+        !lower.is_empty() && !arkhe_core::egress::is_metadata_hostname(&lower),
+        "CREEM_API_BASE targets forbidden metadata host"
+    );
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        arkhe_core::egress::validate_outbound_ip(ip, true)
+            .map_err(|reason| anyhow::anyhow!("CREEM_API_BASE targets forbidden IP: {reason}"))?;
+    }
     match url.scheme() {
         "https" => {}
         "http" => {
-            let is_loopback =
-                host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
             anyhow::ensure!(
-                is_loopback,
+                is_loopback_host(host),
                 "CREEM_API_BASE requires https:// (http:// is allowed only for local loopback)"
             );
         }
@@ -82,11 +104,14 @@ fn validate_creem_base(raw: &str) -> anyhow::Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-fn build_creem_http_client(_allow_loopback: bool) -> anyhow::Result<reqwest::Client> {
+fn build_creem_http_client(allow_loopback: bool) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
+        .dns_resolver(Arc::new(arkhe_core::egress::SafeEgressResolver::new(
+            allow_loopback,
+        )))
         .build()
         .context("failed to build hardened Creem HTTP client")
 }
@@ -391,7 +416,11 @@ async fn readyz(State((cfg, _http)): State<(Arc<Config>, reqwest::Client)>) -> R
 }
 
 pub fn router(cfg: Arc<Config>) -> anyhow::Result<Router> {
-    let http = build_creem_http_client(true)?;
+    let allow_loopback = reqwest::Url::parse(&cfg.creem_base)
+        .ok()
+        .and_then(|url| url.host_str().map(is_loopback_host))
+        .unwrap_or(false);
+    let http = build_creem_http_client(allow_loopback)?;
     let app = Router::new()
         .route("/v1/activate", post(activate))
         .route("/healthz", get(healthz))

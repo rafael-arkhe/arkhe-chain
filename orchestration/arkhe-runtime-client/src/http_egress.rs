@@ -1,6 +1,8 @@
 //! Controles compartilhados de egresso HTTP endurecido (anti-SSRF, bloqueio de redirecionamentos
 //! e leitura limitada de corpo de resposta) para serviços do workspace Arkhe.
 
+use arkhe_core::egress::{is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP de provedores externos,
@@ -9,58 +11,6 @@ pub const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Timeout padrão de conexão TCP/TLS para egresso HTTP endurecido.
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    if normalized.eq_ignore_ascii_case("metadata.google.internal")
-        || normalized.eq_ignore_ascii_case("metadata.goog")
-        || normalized.eq_ignore_ascii_case("metadata")
-        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
-        || normalized.eq_ignore_ascii_case("instance-data")
-    {
-        return true;
-    }
-    let bare = normalized
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(normalized);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local() || v4.is_unspecified(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if v6.is_unspecified() {
-                return true;
-            }
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
-            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_link_local() || v4.is_unspecified();
-            }
-            let is_v4_compat = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0;
-            if is_v4_compat {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return v4.is_link_local() || v4.is_unspecified();
-            }
-            false
-        }
-        Err(_) => false,
-    }
-}
 
 fn is_strict_loopback_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.');
@@ -113,11 +63,20 @@ pub fn validate_service_url_with_loopback(
     let host = parsed
         .host_str()
         .ok_or_else(|| "external endpoint URL missing host".to_string())?;
-    if host.trim_end_matches('.').is_empty() {
+    let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty() {
         return Err("external endpoint URL missing host".into());
     }
-    if is_forbidden_link_local_or_metadata_host(host) {
+    if is_metadata_hostname(&normalized_host) {
         return Err("external endpoint URL targets forbidden link-local or metadata host".into());
+    }
+    let bare = normalized_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&normalized_host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        validate_outbound_ip(ip, allow_loopback_http)
+            .map_err(|reason| format!("external endpoint URL targets forbidden IP: {reason}"))?;
     }
     if scheme == "http" && (!allow_loopback_http || !is_strict_loopback_host(host)) {
         if allow_loopback_http {
@@ -138,15 +97,17 @@ pub fn build_hardened_http_client(
     build_hardened_http_client_with_loopback(timeout, label, true)
 }
 
-/// Constrói um `reqwest::Client` endurecido com controle explícito de loopback.
+/// Constrói um `reqwest::Client` endurecido com controle explícito de loopback no
+/// [`SafeEgressResolver`].
 pub fn build_hardened_http_client_with_loopback(
     timeout: Option<Duration>,
     label: &str,
-    _allow_loopback: bool,
+    allow_loopback: bool,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT);
+        .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
+        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)));
     if let Some(t) = timeout {
         builder = builder.timeout(t);
     }
