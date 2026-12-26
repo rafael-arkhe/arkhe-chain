@@ -7,9 +7,9 @@
       "source": "contracts/agievm/src/AgiN1GateFacade.sol"
     },
     "ModelRegistry": {
-      "abi_sha256": "42b9dc3995388c33ab88d170980d14dd1ed3c90e5dd31fde7f59f40ad8d40a23",
+      "abi_sha256": "dc30bda56b8208a87c7095d92a8b5887db8e627cf7b305735ad81717cb877caf",
       "file": "ModelRegistry.json",
-      "file_sha256": "c34cc830b43a8f5c967ceb6c237bfe63d0f1e116b02f4cb8f62a9707cadfeeca",
+      "file_sha256": "0e2ce150c432b2cffb2dd6121081ab7b2346e93e716e4133daef5ad972fa5812",
       "source": "contracts/agievm/src/ModelRegistry.sol"
     },
     "N1EpisodeAnchor": {

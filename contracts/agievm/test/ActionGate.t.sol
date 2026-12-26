@@ -10,6 +10,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IBitLlmReceiptValidator} from "../src/IBitLlmReceiptValidator.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
+import {IModelVersionPromotionTarget} from "../src/IModelVersionPromotionTarget.sol";
 import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
@@ -2481,8 +2482,14 @@ contract ActionGateTest is Test {
         );
 
         registry.setModel(openInfraModelId, address(mockModel));
+        // Sob OW-G1 unificado, modelo open-weight (isOpenWeight=true) não pode ser elevado para INFRASTRUCTURAL_WITH_TEE.
+        vm.expectRevert(IModelVersionPromotionTarget.OpenWeightRequiresAdvisoryOnly.selector);
         registry.setOpenWeightSpec(
             openInfraModelId, true, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, weightsHash
+        );
+        // Modelo gated (isOpenWeight=false) com weightsHash vinculado via adaptador estrito exige TEE em TOOL_CALL.
+        registry.setOpenWeightSpec(
+            openInfraModelId, false, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, weightsHash
         );
 
         assertEq(
@@ -2514,11 +2521,11 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
         ActionGate.GateResult memory resEpistemic = gate.executeRequestV2(epistemicToolReq);
         assertFalse(resEpistemic.approved, "EPISTEMIC_ONLY open-weight nao pode executar TOOL_CALL");
-        assertEq(resEpistemic.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resEpistemic.reasonCode, ReasonCodes.REJECTED_OPEN_WEIGHT_ADVISORY_ONLY);
         assertEq(resEpistemic.reply.length, 0);
         assertEq(gate.lastNonce(signerKey), 0);
 
-        // 2. Open-weight INFRASTRUCTURAL_WITH_TEE tentando TOOL_CALL sem TEE e sem CAP_PROOF_ENVELOPE (bypass opt-in).
+        // 2. Modelo com weightsHash + INFRASTRUCTURAL_WITH_TEE tentando TOOL_CALL sem TEE e sem CAP_PROOF_ENVELOPE (bypass opt-in).
         (ActionGate.ActionRequestV2 memory infraNoTeeReq,) =
             _buildSignedBasicRequestV2(keccak256("prop-open-infra-no-tee"), openInfraModelId, 1, PROMPT);
         infraNoTeeReq.actionType = ActionGate.ActionType.TOOL_CALL;
@@ -2532,14 +2539,14 @@ contract ActionGateTest is Test {
         }
 
         ActionGate.GateResult memory resNoTee = gate.executeRequestV2(infraNoTeeReq);
-        assertFalse(resNoTee.approved, "Open-weight TOOL_CALL sem TEE deve falhar fechado mesmo sem opt-in");
+        assertFalse(resNoTee.approved, "TOOL_CALL com weightsHash sem TEE deve falhar fechado mesmo sem opt-in");
         assertEq(resNoTee.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
         assertEq(resNoTee.reply.length, 0);
         assertEq(gate.lastNonce(signerKey), 0);
 
-        // 3. Open-weight EPISTEMIC_ONLY executando CHAT (epistêmico) continua permitido.
+        // 3. Modelo gated INFRASTRUCTURAL_WITH_TEE executando CHAT (epistêmico) continua permitido sem TEE.
         (ActionGate.ActionRequestV2 memory epistemicChatReq,) =
-            _buildSignedBasicRequestV2(keccak256("prop-open-chat"), openEpistemicModelId, 1, PROMPT);
+            _buildSignedBasicRequestV2(keccak256("prop-open-chat"), openInfraModelId, 1, PROMPT);
         epistemicChatReq.actionType = ActionGate.ActionType.CHAT;
         {
             bytes32 h = gate.computeRequestV2MessageHash(epistemicChatReq);
@@ -2547,7 +2554,7 @@ contract ActionGateTest is Test {
             epistemicChatReq.signature = abi.encodePacked(r, s, v);
         }
         ActionGate.GateResult memory resChat = gate.executeRequestV2(epistemicChatReq);
-        assertTrue(resChat.approved, "Chamada CHAT epistemica de modelo open-weight deve ser permitida");
+        assertTrue(resChat.approved, "Chamada CHAT epistemica deve ser permitida");
         assertEq(resChat.reasonCode, ReasonCodes.APPROVED);
         assertEq(gate.lastNonce(signerKey), 1);
 

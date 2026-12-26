@@ -1410,6 +1410,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "requiresProvenanceAndIntegrityOnActivate",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
       "name": "resolve",
       "outputs": [
         {
@@ -2714,6 +2733,17 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "OpenWeightSpecAlreadyBound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "schemeId",
           "type": "bytes32"
         }
@@ -2763,7 +2793,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "42b9dc3995388c33ab88d170980d14dd1ed3c90e5dd31fde7f59f40ad8d40a23",
+  "abi_sha256": "dc30bda56b8208a87c7095d92a8b5887db8e627cf7b305735ad81717cb877caf",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

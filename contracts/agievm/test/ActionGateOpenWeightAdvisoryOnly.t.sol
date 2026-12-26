@@ -268,4 +268,89 @@ contract ActionGateOpenWeightAdvisoryOnlyTest is Test {
         registry.promote("arkhe-core", "1.0.0");
         assertEq(registry.activeModelId(), modelId);
     }
+
+    /// @notice Guardrail OW-G1 (fonte única imutável): rejeita sobrescrita via `setOpenWeightSpec`,
+    ///         rejeita `weightsHash == 0` / `provenanceHash == 0`, deriva `openWeightSpec()` diretamente
+    ///         de `_openWeightBundleSpecs` + `_modelWeightsHashes` e exige
+    ///         `requiresProvenanceAndIntegrityOnActivate(modelId) == true` por padrão para modelos
+    ///         open-weight ou com `weightsHash != 0`.
+    function test_ow_g1_cannot_overwrite_or_zero_provenance_via_setOpenWeightSpec() public {
+        bytes32 legacyModelId = keccak256("ow-g1-legacy-adapter-model-v1");
+        registry.setModel(legacyModelId, address(openWeightModel));
+
+        // 1. setOpenWeightSpec rejeita weightsHash == 0 (fail-closed).
+        vm.expectRevert(ModelRegistry.InvalidWeightsHash.selector);
+        registry.setOpenWeightSpec(legacyModelId, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, bytes32(0));
+
+        // 2. setOpenWeightSpec rejeita elevar open-weight para INFRASTRUCTURAL_WITH_TEE.
+        vm.expectRevert(IModelVersionPromotionTarget.OpenWeightRequiresAdvisoryOnly.selector);
+        registry.setOpenWeightSpec(
+            legacyModelId, true, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, INTEGRITY_HASH
+        );
+
+        // 3. bindOpenWeightBundleSpec rejeita provenanceHash == 0 e integrityHash == 0.
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidProvenanceHash.selector);
+        registry.bindOpenWeightBundleSpec(
+            legacyModelId, bytes32(0), INTEGRITY_HASH, IModelVersionPromotionTarget.AgencyThreshold.ADVISORY_ONLY, true
+        );
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidIntegrityHash.selector);
+        registry.bindOpenWeightBundleSpec(
+            legacyModelId, PROVENANCE_HASH, bytes32(0), IModelVersionPromotionTarget.AgencyThreshold.ADVISORY_ONLY, true
+        );
+
+        // 4. Vinculação inicial via adaptador estrito setOpenWeightSpec popula fonte única + weightsHash.
+        registry.setOpenWeightSpec(legacyModelId, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, INTEGRITY_HASH);
+        assertEq(registry.modelWeightsHash(legacyModelId), INTEGRITY_HASH);
+        assertTrue(registry.isOpenWeightAdvisoryOnly(legacyModelId));
+        assertTrue(registry.requiresProvenanceAndIntegrityOnActivate(legacyModelId));
+
+        ModelRegistry.OpenWeightSpec memory derived = registry.openWeightSpec(legacyModelId);
+        assertTrue(derived.isOpenWeight);
+        assertEq(uint8(derived.allowedInterface), uint8(ModelRegistry.AllowedInterface.EPISTEMIC_ONLY));
+        assertEq(derived.weightsHash, INTEGRITY_HASH);
+
+        IModelVersionPromotionTarget.OpenWeightBundleSpec memory bundle = registry.openWeightBundleSpec(legacyModelId);
+        assertTrue(bundle.configured);
+        assertTrue(bundle.provenanceHash != bytes32(0));
+        assertEq(bundle.integrityHash, INTEGRITY_HASH);
+
+        // 5. Qualquer tentativa de sobrescrever via setOpenWeightSpec reverte com OpenWeightSpecAlreadyBound.
+        vm.expectRevert(
+            abi.encodeWithSelector(IModelVersionPromotionTarget.OpenWeightSpecAlreadyBound.selector, legacyModelId)
+        );
+        registry.setOpenWeightSpec(
+            legacyModelId, false, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, GATED_INTEGRITY_HASH
+        );
+
+        // 6. Consumidor ActionGate bloqueia fail-closed efeito do modelo vinculado via setOpenWeightSpec.
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes memory sig = _signAction(PROPOSAL_HASH_1, legacyModelId, 1, PROMPT);
+        vm.expectCall(address(openWeightModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH_1,
+            legacyModelId,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
+        );
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_OPEN_WEIGHT_ADVISORY_ONLY);
+
+        // 7. Modelo com weightsHash != 0 exige proveniência/integridade na ativação por padrão
+        //    mesmo sem setRequireProvenanceAndIntegrityOnActivate(true).
+        bytes32 preregHash = keccak256("ow-g1-default-activate-prereg");
+        bytes32 weightedModelId =
+            registry.registerModelVersion("arkhe-ow-weighted", "1.0.0", address(gatedModel), preregHash);
+        registry.bindModelWeightsHash(weightedModelId, GATED_INTEGRITY_HASH);
+        assertTrue(registry.requiresProvenanceAndIntegrityOnActivate(weightedModelId));
+        registry.setGateAdapter(address(this));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IModelVersionPromotionTarget.MissingProvenanceOrIntegrity.selector, weightedModelId)
+        );
+        registry.promote("arkhe-ow-weighted", "1.0.0");
+    }
 }
