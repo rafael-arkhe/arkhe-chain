@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 LEAN_CODE_RE = re.compile(r"^\s*def\s+CODE_([A-Z0-9_]+)\s*:\s*UInt8\s*:=\s*(\d+)\s*$")
 FROM_RAW_ARM_RE = re.compile(r"^\s*(\d+)\s*=>\s*Self::([A-Za-z0-9_]+)\s*,?\s*$")
@@ -171,8 +176,11 @@ def check_bridge_pins(repo_root: Path) -> list[str]:
         )
 
     try:
-        manifest = json.loads(canonical_json.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        manifest = loads_strict_json_object(
+            canonical_json.read_text(encoding="utf-8"),
+            context=str(canonical_json),
+        )
+    except (OSError, ValueError) as exc:
         errors.append(f"JSON inválido em {canonical_json}: {exc}")
         return errors
 
