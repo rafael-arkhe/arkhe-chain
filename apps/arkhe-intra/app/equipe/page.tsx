@@ -53,14 +53,18 @@ import { resolveDefaultAccountAction } from '@/lib/governance-action';
 import { useAnnounce } from '@/components/providers';
 import { triggerBlobDownload } from '@/lib/audit-client.mjs';
 import {
+  DEFAULT_TEAM_INVITATION_FILTERS,
   TEAM_HUB_TABS,
   applyTeamHubFilterChange,
   formatTeamMembersCsv,
+  hasActiveInvitationFilters,
   parseTeamHubQuery,
   readValidatedBulkCsvFile,
   serializeTeamHubQuery,
   type TeamHubQueryState,
   type TeamHubTab,
+  type TeamInvitationRoleFilter,
+  type TeamInvitationStatusFilter,
   type TeamMemberRoleFilter,
   type TeamMemberStatusFilter,
 } from '@/lib/team-hub-view';
@@ -242,10 +246,19 @@ function EquipeContent() {
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
 
-  // Invitations filters & pagination
-  const [inviteSearch, setInviteSearch] = useState('');
-  const [inviteStatus, setInviteStatus] = useState('all');
-  const [inviteRole, setInviteRole] = useState('all');
+  // Invitations filters & pagination (local state only)
+  const [inviteSearchInput, setInviteSearchInput] = useState(
+    DEFAULT_TEAM_INVITATION_FILTERS.q,
+  );
+  const [debouncedInviteSearch, setDebouncedInviteSearch] = useState(
+    DEFAULT_TEAM_INVITATION_FILTERS.q,
+  );
+  const [inviteStatus, setInviteStatus] = useState<TeamInvitationStatusFilter>(
+    DEFAULT_TEAM_INVITATION_FILTERS.status,
+  );
+  const [inviteRole, setInviteRole] = useState<TeamInvitationRoleFilter>(
+    DEFAULT_TEAM_INVITATION_FILTERS.role,
+  );
   const [invitePage, setInvitePage] = useState(1);
 
   // Batch invite composer state
@@ -302,6 +315,16 @@ function EquipeContent() {
     }, 200);
     return () => clearTimeout(timer);
   }, [memberSearchInput, debouncedMemberSearch]);
+
+  useEffect(() => {
+    const trimmed = inviteSearchInput.trim();
+    if (trimmed === debouncedInviteSearch) return;
+    const timer = setTimeout(() => {
+      setDebouncedInviteSearch(trimmed);
+      setInvitePage(1);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [inviteSearchInput, debouncedInviteSearch]);
 
   const urlQueryString = useMemo(
     () =>
@@ -364,19 +387,37 @@ function EquipeContent() {
     enabled: isOwner,
   });
 
-  const inviteParams = new URLSearchParams({
-    page: String(invitePage),
-    pageSize: '20',
-    status: inviteStatus,
-    role: inviteRole,
-    ...(inviteSearch.trim() ? { q: inviteSearch.trim() } : {}),
-  });
+  const inviteParams = useMemo(
+    () =>
+      new URLSearchParams({
+        page: String(invitePage),
+        pageSize: '20',
+        status: inviteStatus,
+        role: inviteRole,
+        ...(debouncedInviteSearch ? { q: debouncedInviteSearch } : {}),
+      }).toString(),
+    [invitePage, inviteStatus, inviteRole, debouncedInviteSearch],
+  );
 
   const invitationsQuery = useQuery({
-    queryKey: ['team', 'invitations', inviteSearch, inviteStatus, inviteRole, invitePage],
-    queryFn: () => api<InvitationsResponse>(`team/invitations?${inviteParams.toString()}`),
+    queryKey: ['team', 'invitations', debouncedInviteSearch, inviteStatus, inviteRole, invitePage],
+    queryFn: () => api<InvitationsResponse>(`team/invitations?${inviteParams}`),
     enabled: isOwner && activeTab === 'invitations',
   });
+
+  const hasInvitationFilters = hasActiveInvitationFilters({
+    q: inviteSearchInput.trim() || debouncedInviteSearch,
+    role: inviteRole,
+    status: inviteStatus,
+  });
+
+  function handleClearInvitationFilters() {
+    setInviteSearchInput(DEFAULT_TEAM_INVITATION_FILTERS.q);
+    setDebouncedInviteSearch(DEFAULT_TEAM_INVITATION_FILTERS.q);
+    setInviteRole(DEFAULT_TEAM_INVITATION_FILTERS.role);
+    setInviteStatus(DEFAULT_TEAM_INVITATION_FILTERS.status);
+    setInvitePage(1);
+  }
 
   const credentialsQuery = useQuery({
     queryKey: ['credentials'],
@@ -1579,10 +1620,9 @@ function EquipeContent() {
                   type="search"
                   aria-label="Filtrar convites"
                   placeholder="Filtrar convites por e-mail…"
-                  value={inviteSearch}
+                  value={inviteSearchInput}
                   onChange={event => {
-                    setInviteSearch(event.target.value);
-                    setInvitePage(1);
+                    setInviteSearchInput(event.target.value);
                   }}
                 />
               </div>
@@ -1590,7 +1630,7 @@ function EquipeContent() {
                 aria-label="Filtrar convites por papel"
                 value={inviteRole}
                 onChange={event => {
-                  setInviteRole(event.target.value);
+                  setInviteRole(event.target.value as TeamInvitationRoleFilter);
                   setInvitePage(1);
                 }}
               >
@@ -1602,7 +1642,7 @@ function EquipeContent() {
                 aria-label="Filtrar convites por status"
                 value={inviteStatus}
                 onChange={event => {
-                  setInviteStatus(event.target.value);
+                  setInviteStatus(event.target.value as TeamInvitationStatusFilter);
                   setInvitePage(1);
                 }}
               >
@@ -1612,6 +1652,15 @@ function EquipeContent() {
                 <option value="revoked">Revogados</option>
                 <option value="expired">Expirados</option>
               </select>
+              {hasInvitationFilters ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={handleClearInvitationFilters}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
             </div>
 
             <QueryPanelState
@@ -1624,8 +1673,27 @@ function EquipeContent() {
             >
               {(invitationsQuery.data?.invitations.length ?? 0) === 0 ? (
               <div className="panel">
-                <Empty title="Nenhum convite registrado">
-                  <p>Use “Convidar em lote” para emitir códigos de registro de uso único.</p>
+                <Empty
+                  title={
+                    hasInvitationFilters
+                      ? 'Nenhum convite encontrado com estes filtros'
+                      : 'Nenhum convite registrado'
+                  }
+                >
+                  <p>
+                    {hasInvitationFilters
+                      ? 'Ajuste a busca por e-mail ou limpe os filtros de papel e status para ver todos os convites.'
+                      : 'Use “Convidar em lote” para emitir códigos de registro de uso único.'}
+                  </p>
+                  {hasInvitationFilters ? (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={handleClearInvitationFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
                 </Empty>
               </div>
             ) : (
