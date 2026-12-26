@@ -2523,7 +2523,8 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     for item_id in ("C1", "C3", "C4", "D2", "E2"):
         assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items[item_id].evidence)
 
-    # (b) Remover o recibo de C1 falha fechado na verificação executável.
+    # (b) Remover o recibo de C1 falha fechado na verificação executável de um scorecard Nível 3
+    # e degrada fail-closed C1 (e Dim C) para Nível 2 na construção dinâmica do scorecard padrão.
     receipts_without_c1 = tuple(
         r
         for r in default_receipts
@@ -2534,9 +2535,22 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     )
     assert len(receipts_without_c1) == len(default_receipts) - 1
     with pytest.raises(PatchworkAuditError) as exc_missing_c1:
-        verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts_without_c1)
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            scorecard=scorecard,
+            execution_receipts=receipts_without_c1,
+        )
     assert exc_missing_c1.value.reason == "missing_or_unverified_execution_receipt"
     assert exc_missing_c1.value.item_id == "C1"
+
+    degraded_without_c1 = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=receipts_without_c1,
+    )
+    assert degraded_without_c1.items["C1"].level == 2
+    assert degraded_without_c1.dimension_scores()["C"] == 2
+    assert degraded_without_c1.items["C2"].level == 0
+    assert degraded_without_c1.global_agi_validated is False
 
     # (c) Promover D4 ou G1 para Nível 3 sem GateEvidenceBundle + EvaluatorKeyRegistry reais falha com
     # REASON_AACA_EPISTEMIC_FLOOR_VIOLATION, e passa somente com bundle real (>= EMPIRICALLY_TESTED).
@@ -2945,3 +2959,133 @@ def test_patchwork_audit_dim_e_level3_requires_valid_e1_e3_e4_receipts() -> None
         with pytest.raises(PatchworkAuditError) as exc_tampered:
             verify_patchwork_scorecard_gate(repo_root, execution_receipts=tampered_receipts)
         assert exc_tampered.value.reason == "missing_or_unverified_execution_receipt"
+
+
+def test_patchwork_scorecard_promotes_non_aaca_items_from_verified_receipts_and_degrades_fail_closed() -> (
+    None
+):
+    """Consumidor: promove itens não-AACA/não-C2 (A1–A5, H1–H4) via recibos verificados, degrada C1/D2 sem recibo para nível 2 e preserva C2=0."""
+    from arkhe_runtime.patchwork_audit import (
+        AACA_BOUND_PATCHWORK_ITEMS,
+        PATCHWORK_V2_ITEM_IDS,
+        RECEIPT_PROMOTABLE_PATCHWORK_ITEMS,
+        ExecutionEvidenceReceipt,
+        build_default_execution_receipts,
+        build_default_patchwork_scorecard_v2,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+
+    # 0. Contrato de partição exata dos 36 itens: RECEIPT_PROMOTABLE ⊔ AACA_BOUND ⊔ {"C2"} == 36 itens.
+    assert RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
+    assert "C2" not in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
+    assert "C2" not in AACA_BOUND_PATCHWORK_ITEMS
+    assert (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"}) == frozenset(
+        PATCHWORK_V2_ITEM_IDS
+    )
+    assert len(PATCHWORK_V2_ITEM_IDS) == 36
+
+    default_receipts = build_default_execution_receipts()
+    baseline = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=default_receipts,
+    )
+
+    # 1. Passa ExecutionEvidenceReceipts válidos (multi_seed=True / cross_domain=True) cobrindo H1–H4 e A1–A5
+    # e verifica promoção para nível 3 (dimension_scores()["H"] == 3 e dimension_scores()["A"] == 3).
+    dim_a_tests = tuple(
+        dict.fromkeys(
+            f"{ref.test_path}::{ref.test_name}"
+            for item_id in ("A1", "A2", "A3", "A4", "A5")
+            for ref in baseline.items[item_id].evidence
+        )
+    )
+    dim_h_tests = tuple(
+        dict.fromkeys(
+            f"{ref.test_path}::{ref.test_name}"
+            for item_id in ("H1", "H2", "H3", "H4")
+            for ref in baseline.items[item_id].evidence
+        )
+    )
+    dim_a_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        git_commit="7f86581de",
+        passed_tests=dim_a_tests,
+        failed_tests=(),
+        multi_seed=True,
+    )
+    dim_h_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        git_commit="7f86581de",
+        passed_tests=dim_h_tests,
+        failed_tests=(),
+        cross_domain=True,
+    )
+    promoted = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=(*default_receipts, dim_a_receipt, dim_h_receipt),
+    )
+    for item_id in ("A1", "A2", "A3", "A4", "A5", "H1", "H2", "H3", "H4"):
+        assert promoted.items[item_id].level == 3
+        assert all(len(ref.evidence_digest) == 64 for ref in promoted.items[item_id].evidence)
+    assert promoted.dimension_scores()["A"] == 3
+    assert promoted.dimension_scores()["H"] == 3
+    assert promoted.items["C2"].level == 0
+    assert promoted.global_agi_validated is False
+
+    # 2. Omitir recibo de C1 ou D2 degrada fail-closed para nível 2 (em vez de manter nível 3 hardcoded).
+    receipts_without_c1 = tuple(
+        r
+        for r in default_receipts
+        if not any(
+            "test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion" in t
+            for t in r.passed_tests
+        )
+    )
+    assert len(receipts_without_c1) == len(default_receipts) - 1
+    degraded_c1 = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=receipts_without_c1,
+    )
+    assert degraded_c1.items["C1"].level == 2
+    assert degraded_c1.dimension_scores()["C"] == 2
+    assert degraded_c1.items["C3"].level == 3
+    assert degraded_c1.items["C4"].level == 3
+    assert degraded_c1.items["C2"].level == 0
+    assert degraded_c1.global_agi_validated is False
+
+    receipts_without_d2 = tuple(
+        r
+        for r in default_receipts
+        if not any(
+            "test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier" in t
+            for t in r.passed_tests
+        )
+    )
+    assert len(receipts_without_d2) == len(default_receipts) - 1
+    degraded_d2 = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=receipts_without_d2,
+    )
+    assert degraded_d2.items["D2"].level == 2
+    assert degraded_d2.items["C2"].level == 0
+    assert degraded_d2.global_agi_validated is False
+
+    # 3. Mesmo passando recibo válido cobrindo C2, items["C2"].level == 0 e global_agi_validated is False são preservados.
+    c2_tests = tuple(f"{ref.test_path}::{ref.test_name}" for ref in baseline.items["C2"].evidence)
+    c2_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        git_commit="7f86581de",
+        passed_tests=c2_tests,
+        failed_tests=(),
+        multi_seed=True,
+        cross_domain=True,
+    )
+    with_c2_receipt = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=(*default_receipts, c2_receipt),
+    )
+    assert with_c2_receipt.items["C2"].level == 0
+    assert with_c2_receipt.to_dict()["c2_score"] == 0
+    assert with_c2_receipt.global_agi_validated is False
