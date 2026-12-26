@@ -17,7 +17,6 @@ habito, nao por calculo).
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from collections import Counter, defaultdict
@@ -25,6 +24,8 @@ from itertools import combinations
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import patterns as P  # noqa: E402
+
+import contracts as C  # noqa: E402
 
 # Verbos que marcam uma afirmacao sendo feita (denominador do hedge ratio).
 ASSERTION = P.__dict__.get("ASSERTION")
@@ -45,7 +46,8 @@ def run(out_dir):
     rdir = os.path.join(out_dir, "reasoning")
     os.makedirs(rdir, exist_ok=True)
     norm = os.path.join(out_dir, "corpus", "normalized.jsonl")
-    stats = json.load(open(os.path.join(out_dir, "corpus", "stats.json"), encoding="utf-8"))
+    with open(os.path.join(out_dir, "corpus", "stats.json"), encoding="utf-8") as sfh:
+        stats = C.loads_strict_json(sfh.read())
 
     n = 0
     move_lines = Counter()
@@ -61,7 +63,7 @@ def run(out_dir):
 
     with open(norm, encoding="utf-8") as fh:
         for raw in fh:
-            r = json.loads(raw)
+            r = C.loads_strict_json(raw)
             n += 1
             s = r["text"]
             mv = r["moves"]
@@ -159,7 +161,7 @@ def run(out_dir):
     }
 
     with open(os.path.join(rdir, "profile.json"), "w", encoding="utf-8") as fh:
-        json.dump(profile, fh, ensure_ascii=False, indent=2)
+        fh.write(C.dumps_strict_json(profile, indent=2))
 
     # ---- versao legivel, pra carregar como contexto -------------------------
     def br(x):

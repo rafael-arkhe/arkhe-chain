@@ -553,6 +553,39 @@ impl SqliteDispatchJournal {
         self.disengage_global_kill_switch_as(&verified, reason, now_ns)
     }
 
+    /// Verifica em modo fail-closed se o kill switch global está desengajado e na época esperada,
+    /// bloqueando reautorização após restart com época obsoleta ou enquanto engajado.
+    pub fn verify_reauthorization_epoch(
+        &self,
+        expected_epoch: u64,
+    ) -> Result<GlobalKillSwitchState, String> {
+        let state = self.global_kill_switch_state()?;
+        if state.engaged {
+            return Err(format!(
+                "kill_switch_engaged: epoch={} reason={}",
+                state.epoch, state.reason
+            ));
+        }
+        if state.epoch != expected_epoch {
+            return Err(format!(
+                "kill_switch_epoch_mismatch: persisted={} expected={}",
+                state.epoch, expected_epoch
+            ));
+        }
+        Ok(state)
+    }
+
+    /// Retorna o estado atual no formato canônico [`arkhe_governance::authority_snapshot::KillSwitchStatus`].
+    pub fn kill_switch_status(
+        &self,
+    ) -> Result<arkhe_governance::authority_snapshot::KillSwitchStatus, String> {
+        let state = self.global_kill_switch_state()?;
+        Ok(arkhe_governance::authority_snapshot::KillSwitchStatus {
+            engaged: state.engaged,
+            epoch: state.epoch,
+        })
+    }
+
     /// List all persisted `UNCERTAIN` dispatch slots awaiting operator reconciliation.
     pub fn list_uncertain(&self) -> Result<Vec<UncertainDispatch>, String> {
         let mut stmt = self

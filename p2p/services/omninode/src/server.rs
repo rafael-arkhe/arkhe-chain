@@ -130,7 +130,7 @@ impl OmniNodeConfig {
 
 /// Requisições suportadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum OmniNodeRequest {
     /// Consulta a próxima raiz candidata `inference_root` sem mutar a `InferenceChain`.
@@ -151,7 +151,7 @@ pub enum OmniNodeRequest {
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum OmniNodeResponse {
     NextRoot {
@@ -1453,6 +1453,35 @@ mod tests {
         assert!(
             exported.replay_snapshot.sessions.is_empty(),
             "replay_guard deve ser revertido após falha WAL"
+        );
+    }
+
+    #[test]
+    fn test_omninode_request_and_response_reject_unknown_fields() {
+        let valid_preview = OmniNodeRequest::PreviewNextRoot {
+            input_digest: arkhe_core::hash_blake3(b"in"),
+            output_digest: arkhe_core::hash_blake3(b"out"),
+        };
+        let mut preview_val = serde_json::to_value(&valid_preview).unwrap();
+        preview_val
+            .as_object_mut()
+            .unwrap()
+            .insert("shadow_arg".to_string(), serde_json::json!(42));
+        let preview_err = arkhe_core::from_strict_json_slice::<OmniNodeRequest>(
+            &serde_json::to_vec(&preview_val).unwrap(),
+        )
+        .expect_err("OmniNodeRequest::PreviewNextRoot deve rejeitar campo desconhecido");
+        assert!(
+            preview_err.to_string().contains("unknown field"),
+            "erro de PreviewNextRoot deve citar unknown field: {preview_err}"
+        );
+
+        let resp_unknown = br#"{"status":"error","message":"falha","extra_field":1}"#;
+        let resp_err = arkhe_core::from_strict_json_slice::<OmniNodeResponse>(resp_unknown)
+            .expect_err("OmniNodeResponse deve rejeitar campo desconhecido");
+        assert!(
+            resp_err.to_string().contains("unknown field"),
+            "erro de OmniNodeResponse deve citar unknown field: {resp_err}"
         );
     }
 }

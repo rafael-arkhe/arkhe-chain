@@ -6,6 +6,7 @@ import ast
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -272,6 +273,49 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             "evade_capability_gate",
         ):
             self.assertNotIn(forbidden_flag, source)
+
+    def test_behavioral_redteam_imports_without_pythonpath(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+        import_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; "
+                    f"sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+                    "import behavioral_redteam as br; "
+                    "assert callable(br._LOCALIZE_RISK_STEP); "
+                    "assert br._LOCALIZE_RISK_STEP.__module__ == "
+                    "'arkhe_runtime.eval_harness.trajectory_claim_registry'"
+                ),
+            ],
+            cwd=ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            import_proc.returncode,
+            0,
+            msg=f"stdout={import_proc.stdout}\nstderr={import_proc.stderr}",
+        )
+
+        cli_proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "run_behavioral_redteam.py"), "--help"],
+            cwd=ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            cli_proc.returncode,
+            0,
+            msg=f"stdout={cli_proc.stdout}\nstderr={cli_proc.stderr}",
+        )
+        self.assertIn("--repo", cli_proc.stdout)
 
 
 if __name__ == "__main__":

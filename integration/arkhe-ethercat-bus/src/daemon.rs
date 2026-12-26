@@ -1347,23 +1347,24 @@ fn handle_ipc_client(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let response = match serde_json::from_str::<IpcRequest>(trimmed) {
-                    Ok(req) => {
-                        if matches!(
-                            req,
-                            IpcRequest::Authorize { .. }
-                                | IpcRequest::StepAction { .. }
-                                | IpcRequest::Heartbeat
-                        ) {
-                            client_authorized_or_stepped = true;
+                let response =
+                    match arkhe_ethercat_types::decode_ethercat_ipc_json::<IpcRequest>(trimmed) {
+                        Ok(req) => {
+                            if matches!(
+                                req,
+                                IpcRequest::Authorize { .. }
+                                    | IpcRequest::StepAction { .. }
+                                    | IpcRequest::Heartbeat
+                            ) {
+                                client_authorized_or_stepped = true;
+                            }
+                            dispatch_request(&command_pool, &telemetry, &transport_kind, req)
                         }
-                        dispatch_request(&command_pool, &telemetry, &transport_kind, req)
-                    }
-                    Err(err) => IpcResponse::Error {
-                        code: "invalid_request".into(),
-                        message: format!("requisição IPC inválida: {err}"),
-                    },
-                };
+                        Err(err) => IpcResponse::Error {
+                            code: "invalid_request".into(),
+                            message: format!("requisição IPC inválida: {err}"),
+                        },
+                    };
                 if write_response(&mut writer, &response).is_err() {
                     break;
                 }

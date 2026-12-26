@@ -29,6 +29,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NoReturn, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
+
 from ..registry import Registry, RestorableLayer
 
 try:
@@ -495,8 +497,8 @@ def _parse_payload_layer_states(
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Parses payload_json and verifies it is a non-empty JSON object with string keys."""
     try:
-        layer_states = json.loads(payload_json)
-    except (TypeError, ValueError) as exc:
+        layer_states = strict_json_loads(payload_json)
+    except (ExperimentContractError, TypeError, ValueError) as exc:
         raise RollbackVerificationError(
             f"Checkpoint '{state_id}' has malformed payload_json: {exc}"
         ) from exc
@@ -518,8 +520,8 @@ def _validate_layer_names_metadata(
 ) -> None:
     """Verifies layer_names_json is a list of strings matching canonical payload keys."""
     try:
-        parsed_names = json.loads(names_json)
-    except (TypeError, ValueError) as exc:
+        parsed_names = strict_json_loads(names_json)
+    except (ExperimentContractError, TypeError, ValueError) as exc:
         raise RollbackVerificationError(
             f"Checkpoint '{state_id}' has malformed layer_names_json: {exc}"
         ) from exc
@@ -556,9 +558,9 @@ def _verify_checkpoint_row(
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
     """Cryptographically verifies a checkpoint row (v2 envelope or legacy v1 dual-verification)."""
     try:
-        parsed_names = json.loads(names_json)
-        layer_states = json.loads(payload_json)
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        parsed_names = strict_json_loads(names_json)
+        layer_states = strict_json_loads(payload_json)
+    except (ExperimentContractError, TypeError, ValueError) as exc:
         raise RollbackVerificationError(
             f"Checkpoint '{state_id}' failed integrity verification: malformed JSON."
         ) from exc

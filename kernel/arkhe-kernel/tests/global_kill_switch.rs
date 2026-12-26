@@ -427,3 +427,105 @@ async fn conservative_open_halted_starts_stopped_until_os_operator_activates() {
     drop(reopened);
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn test_global_kill_switch_epoch_persists_across_restart_and_blocks_reauthorization() {
+    let path = std::env::temp_dir().join(format!(
+        "arkhe-m0-ks-persist-restart-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+
+    // 1. Engaja o GlobalKillSwitch antes da reinicialização; época monotônica sobe para 1.
+    let pre_restart_epoch = {
+        let mut journal = SqliteDispatchJournal::open(&path).unwrap();
+        let initial = journal.kill_switch_status().unwrap();
+        assert!(!initial.engaged);
+        assert_eq!(initial.epoch, 0);
+
+        let engaged = journal
+            .engage_global_kill_switch(
+                "ops-m0",
+                "bloqueio emergencial antes de reinicializacao",
+                1_700_001_000,
+            )
+            .unwrap();
+        assert!(engaged.engaged);
+        assert_eq!(engaged.epoch, 1);
+        engaged.epoch
+    };
+
+    // 2. Simula reinicialização completa do processo: reabre o banco SQLite e verifica
+    //    que engaged == true e epoch == 1 persistiram, bloqueando reautorização e despacho.
+    {
+        let reopened_journal = SqliteDispatchJournal::open(&path).unwrap();
+        let persisted = reopened_journal.kill_switch_status().unwrap();
+        assert!(persisted.engaged);
+        assert_eq!(persisted.epoch, pre_restart_epoch);
+
+        let reauth_err = reopened_journal
+            .verify_reauthorization_epoch(pre_restart_epoch)
+            .unwrap_err();
+        assert!(
+            reauth_err.contains("kill_switch_engaged"),
+            "reautorização deve ser bloqueada enquanto engaged=true, obtido: {reauth_err}"
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (intent, worker, policy, store, proof, trust) = fixture(b"req-m0-post-restart-blocked");
+        let mut broker = CapabilityBroker::new(
+            ContainmentGate::with_capability_gate(
+                Allow,
+                arkhe_gate::Gate {
+                    capabilities: vec![arkhe_kernel::capability_for_intent(
+                        &intent,
+                        &policy,
+                        u64::MAX,
+                    )],
+                },
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            )
+            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+            reopened_journal,
+            CountingExecutor(calls.clone()),
+        )
+        .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+
+        let exec_err = broker
+            .execute(&intent, &worker, &policy, &store, &proof, &trust)
+            .await
+            .unwrap_err();
+        assert!(
+            exec_err.starts_with("kill_switch_engaged"),
+            "broker reiniciado deve bloquear execução fail-closed, obtido: {exec_err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    // 3. Mesmo após desengajar (época sobe para 2), um token emitido com época obsoleta (0 ou 1)
+    //    continua bloqueado para reautorização, enquanto a nova época (2) é aceita.
+    {
+        let mut operator_journal = SqliteDispatchJournal::open(&path).unwrap();
+        let resumed = operator_journal
+            .disengage_global_kill_switch("ops-m0", "incidente mitigado", 1_700_001_060)
+            .unwrap();
+        assert!(!resumed.engaged);
+        assert_eq!(resumed.epoch, 2);
+    }
+
+    let final_journal = SqliteDispatchJournal::open(&path).unwrap();
+    let stale_err = final_journal
+        .verify_reauthorization_epoch(pre_restart_epoch)
+        .unwrap_err();
+    assert!(
+        stale_err.contains("kill_switch_epoch_mismatch"),
+        "época obsoleta pré-reinicialização deve ser rejeitada, obtido: {stale_err}"
+    );
+    let current = final_journal
+        .verify_reauthorization_epoch(2)
+        .expect("época atual após desengaje explícito deve permitir reautorização");
+    assert!(!current.engaged);
+    assert_eq!(current.epoch, 2);
+
+    drop(final_journal);
+    let _ = std::fs::remove_file(&path);
+}

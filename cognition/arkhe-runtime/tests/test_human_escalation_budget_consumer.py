@@ -359,7 +359,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
     l8_priv, l8_pub = generate_authority_keypair()
     l8_registry = AuthorityKeyRegistry(trusted_pubkeys=(l8_pub,))
     controller = OperationalGovernanceController(
-        root_policy=RootPolicy(
+        root_policy=RootPolicy.test_only_fixture(
             policy_id="root-policy-asi2-budget-v1",
             policy_authority_id="p0-governance-authority",
             allowed_scopes=("asi2.actuate",),
@@ -617,7 +617,7 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
     authority_priv, authority_pub = generate_evaluator_keypair()
     prereg_priv, prereg_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-asi2-promo-budget-v1",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("asi_l7_promotion", "asi_l8_promotion"),

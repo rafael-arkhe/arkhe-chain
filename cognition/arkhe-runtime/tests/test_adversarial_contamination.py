@@ -427,7 +427,7 @@ def _make_full_assurance_fixture():
         now=NOW,
     )
 
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-f6-redteam-v1",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("bounded_operational_execution",),
