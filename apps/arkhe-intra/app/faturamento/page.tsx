@@ -14,7 +14,7 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
-import { api, ApiError } from '@/lib/client';
+import { api, ApiError, resolveGovernanceAccessState } from '@/lib/client';
 import {
   canAccessRoute,
   type BillingCheckoutResponse,
@@ -483,7 +483,8 @@ function FaturamentoPageContent() {
     queryFn: () => api<User>('me'),
   });
 
-  const isOwner = canAccessRoute('/faturamento', user.data?.role);
+  const accessState = resolveGovernanceAccessState(user);
+  const isOwner = accessState === 'ready' && canAccessRoute('/faturamento', user.data?.role);
 
   const billingStateQuery = useQuery({
     queryKey: ['billing', 'state'],
@@ -861,11 +862,24 @@ function FaturamentoPageContent() {
     }
   }
 
-  if (user.isPending) {
+  if (accessState === 'loading') {
     return <LoadingCards />;
   }
 
-  if (!isOwner) {
+  if (accessState === 'session_error') {
+    return (
+      <QueryPanelState
+        isPending={false}
+        isError
+        error={user.error}
+        errorMessage="Não foi possível validar sua sessão de governança."
+        onRetry={() => void user.refetch()}
+        retryDisabled={user.isFetching}
+      />
+    );
+  }
+
+  if (accessState === 'forbidden') {
     return (
       <section className="panel billing-restricted">
         <ShieldAlert size={28} aria-hidden="true" />
