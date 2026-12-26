@@ -563,25 +563,66 @@ def _requires_l5_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
     )
 
 
-def _verify_quarantine_plan(
-    plan: dict[str, Any],
+def _target_identity_key_from_parts(
+    target_scope: str,
+    *,
+    namespace: str = "",
+    pod: str = "",
+    instance: str = "",
+    tenant_id: str = "",
+) -> tuple[str, str, str]:
+    """Retorna chave determinística de identidade do alvo de contenção."""
+    if target_scope == AlertTargetScope.TENANT.value:
+        return (AlertTargetScope.TENANT.value, tenant_id, "")
+    if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+        return (AlertTargetScope.RUNTIME_INSTANCE.value, instance, "")
+    return (AlertTargetScope.KUBERNETES_POD.value, namespace, pod)
+
+
+def _alert_target_key(alert: AlertContext) -> tuple[str, str, str]:
+    return _target_identity_key_from_parts(
+        alert.target_scope.value,
+        namespace=alert.k8s_ns_name,
+        pod=alert.k8s_pod_name,
+        instance=alert.instance,
+        tenant_id=alert.tenant_id,
+    )
+
+
+def _alert_meta_target_key(alert_meta: dict[str, Any]) -> tuple[str, str, str]:
+    scope = str(alert_meta.get("target_scope") or AlertTargetScope.KUBERNETES_POD.value)
+    return _target_identity_key_from_parts(
+        scope,
+        namespace=str(alert_meta.get("k8s_ns_name") or ""),
+        pod=str(alert_meta.get("k8s_pod_name") or ""),
+        instance=str(alert_meta.get("instance") or ""),
+        tenant_id=str(alert_meta.get("tenant_id") or ""),
+    )
+
+
+def _plan_entry_target_key(entry: dict[str, Any]) -> tuple[str, str, str]:
+    scope = str(entry.get("target_scope") or AlertTargetScope.KUBERNETES_POD.value)
+    target_obj = entry.get("target") if isinstance(entry.get("target"), dict) else {}
+    return _target_identity_key_from_parts(
+        scope,
+        namespace=str(target_obj.get("namespace") or ""),
+        pod=str(target_obj.get("pod") or ""),
+        instance=str(target_obj.get("instance") or ""),
+        tenant_id=str(target_obj.get("tenant_id") or ""),
+    )
+
+
+def _verify_target_containment_entry(
+    entry: dict[str, Any],
     findings: list[VerificationFinding],
     *,
+    mode: Any,
+    rel: str,
     alert_meta: dict[str, Any] | None = None,
-    additional_alerts_meta: list[dict[str, Any]] | None = None,
+    context_prefix: str = "",
 ) -> None:
-    rel = "quarantine-plan.json"
-    mode = plan.get("mode")
-    if mode not in {"dry-run", "kubernetes", "runtime"}:
-        findings.append(
-            VerificationFinding(
-                code="QUARANTINE_INVALID_MODE",
-                path=rel,
-                message=f"Modo de quarentena inválido: {mode!r}.",
-            )
-        )
-
-    commands = plan.get("commands")
+    """Valida um bloco de contenção (alvo primário ou item de ``additional_targets``)."""
+    commands = entry.get("commands")
     if isinstance(commands, list):
         for cmd in commands:
             cmd_str = " ".join(str(part) for part in cmd) if isinstance(cmd, list) else str(cmd)
@@ -593,13 +634,13 @@ def _verify_quarantine_plan(
                             code="DESTRUCTIVE_COMMAND_PROHIBITED",
                             path=rel,
                             message=(
-                                f"Comando destrutivo proibido detectado antes da preservação "
-                                f"forense: {cmd_str!r}."
+                                f"{context_prefix}Comando destrutivo proibido detectado antes da "
+                                f"preservação forense: {cmd_str!r}."
                             ),
                         )
                     )
 
-    target_scope = plan.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
+    target_scope = entry.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
     if target_scope not in {
         AlertTargetScope.KUBERNETES_POD.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
@@ -609,11 +650,11 @@ def _verify_quarantine_plan(
             VerificationFinding(
                 code="QUARANTINE_INVALID_TARGET_SCOPE",
                 path=rel,
-                message=f"target_scope inválido em quarantine-plan.json: {target_scope!r}.",
+                message=f"{context_prefix}target_scope inválido em quarantine-plan.json: {target_scope!r}.",
             )
         )
 
-    requires_l5 = _requires_l5_alert_meta(alert_meta)
+    requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
 
     if target_scope == AlertTargetScope.TENANT.value:
         if mode == "kubernetes":
@@ -622,12 +663,12 @@ def _verify_quarantine_plan(
                     code="TENANT_KUBERNETES_MODE_UNSUPPORTED",
                     path=rel,
                     message=(
-                        "Modo kubernetes não é suportado para alertas em escopo 'tenant' "
+                        f"{context_prefix}Modo kubernetes não é suportado para alertas em escopo 'tenant' "
                         "(ausência de k8s_ns_name/k8s_pod_name)."
                     ),
                 )
             )
-        target_obj = plan.get("target")
+        target_obj = entry.get("target")
         raw_tenant = target_obj.get("tenant_id") if isinstance(target_obj, dict) else ""
         try:
             validated_tenant = _validate_tenant_id(str(raw_tenant or ""))
@@ -637,10 +678,10 @@ def _verify_quarantine_plan(
                 VerificationFinding(
                     code="TENANT_TARGET_MISSING",
                     path=rel,
-                    message="Plano em escopo 'tenant' deve registrar target.tenant_id válido.",
+                    message=f"{context_prefix}Plano em escopo 'tenant' deve registrar target.tenant_id válido.",
                 )
             )
-        tenant_containment = plan.get("tenant_containment")
+        tenant_containment = entry.get("tenant_containment")
         if (
             not isinstance(tenant_containment, dict)
             or tenant_containment.get("fail_closed") is not True
@@ -651,8 +692,8 @@ def _verify_quarantine_plan(
                     code="TENANT_CONTAINMENT_MISSING",
                     path=rel,
                     message=(
-                        "Plano em escopo 'tenant' deve registrar tenant_containment fail-closed "
-                        "com tenant_id válido."
+                        f"{context_prefix}Plano em escopo 'tenant' deve registrar tenant_containment "
+                        "fail-closed com tenant_id válido."
                     ),
                 )
             )
@@ -665,7 +706,7 @@ def _verify_quarantine_plan(
                             code=L5_TRACE_LEVEL_INVALID_CODE,
                             path=rel,
                             message=(
-                                f"tenant_containment.trace_level inválido ({tc_trace!r}); "
+                                f"{context_prefix}tenant_containment.trace_level inválido ({tc_trace!r}); "
                                 "esperado 'L5' para contenção obrigatória TRACE L5."
                             ),
                         )
@@ -676,7 +717,7 @@ def _verify_quarantine_plan(
                             code=L5_AUDIT_ANCHOR_MISSING_CODE,
                             path=rel,
                             message=(
-                                f"tenant_containment.audit_anchor deve ser '{AUDIT_ANCHOR_FS_H5_V1}' "
+                                f"{context_prefix}tenant_containment.audit_anchor deve ser '{AUDIT_ANCHOR_FS_H5_V1}' "
                                 f"(obtido: {tenant_containment.get('audit_anchor')!r})."
                             ),
                         )
@@ -685,7 +726,7 @@ def _verify_quarantine_plan(
                     tenant_containment.get("v1_h5_integrity_check"),
                     require_mandatory=True,
                     path=rel,
-                    context_label="tenant_containment",
+                    context_label=f"{context_prefix}tenant_containment",
                     findings=findings,
                 )
             elif tc_trace not in TENANT_NON_L5_TRACE_LEVELS:
@@ -694,12 +735,12 @@ def _verify_quarantine_plan(
                         code="TENANT_CONTAINMENT_MISSING",
                         path=rel,
                         message=(
-                            "Plano em escopo 'tenant' deve registrar tenant_containment fail-closed "
-                            "com tenant_id e trace_level TRACE L2/L3."
+                            f"{context_prefix}Plano em escopo 'tenant' deve registrar tenant_containment "
+                            "fail-closed com tenant_id e trace_level TRACE L2/L3."
                         ),
                     )
                 )
-        containment_actions = plan.get("containment_actions")
+        containment_actions = entry.get("containment_actions")
         action_names = {
             item.get("action") for item in (containment_actions or []) if isinstance(item, dict)
         }
@@ -712,7 +753,7 @@ def _verify_quarantine_plan(
                     code="TENANT_CONTAINMENT_ACTIONS_MISSING",
                     path=rel,
                     message=(
-                        "Plano em escopo 'tenant' deve registrar ações TRACE L2/L3 "
+                        f"{context_prefix}Plano em escopo 'tenant' deve registrar ações TRACE L2/L3 "
                         "(enforce_tenant_trace_throttle_l2 e revoke_tenant_credentials_l3) "
                         "em containment_actions."
                     ),
@@ -725,22 +766,22 @@ def _verify_quarantine_plan(
                     code="RUNTIME_INSTANCE_KUBERNETES_MODE_UNSUPPORTED",
                     path=rel,
                     message=(
-                        "Modo kubernetes não é suportado para alertas em escopo 'runtime_instance' "
-                        "(ausência de k8s_ns_name/k8s_pod_name)."
+                        f"{context_prefix}Modo kubernetes não é suportado para alertas em escopo "
+                        "'runtime_instance' (ausência de k8s_ns_name/k8s_pod_name)."
                     ),
                 )
             )
-        target_obj = plan.get("target")
+        target_obj = entry.get("target")
         raw_instance = target_obj.get("instance") if isinstance(target_obj, dict) else ""
         if not isinstance(raw_instance, str) or not raw_instance.strip():
             findings.append(
                 VerificationFinding(
                     code="RUNTIME_INSTANCE_TARGET_MISSING",
                     path=rel,
-                    message="Plano runtime_instance deve registrar target.instance válido.",
+                    message=f"{context_prefix}Plano runtime_instance deve registrar target.instance válido.",
                 )
             )
-        containment_actions = plan.get("containment_actions")
+        containment_actions = entry.get("containment_actions")
         has_runtime_halt_action = isinstance(containment_actions, list) and any(
             isinstance(item, dict) and item.get("action") == "enforce_runtime_emergency_halt"
             for item in containment_actions
@@ -751,15 +792,15 @@ def _verify_quarantine_plan(
                     code="RUNTIME_CONTAINMENT_ACTIONS_MISSING",
                     path=rel,
                     message=(
-                        "Plano runtime_instance deve registrar ação enforce_runtime_emergency_halt "
-                        "em containment_actions."
+                        f"{context_prefix}Plano runtime_instance deve registrar ação "
+                        "enforce_runtime_emergency_halt em containment_actions."
                     ),
                 )
             )
     elif mode in {"dry-run", "kubernetes"}:
         labels = (
-            ((plan.get("label_patch") or {}).get("metadata") or {}).get("labels")
-            if isinstance(plan.get("label_patch"), dict)
+            ((entry.get("label_patch") or {}).get("metadata") or {}).get("labels")
+            if isinstance(entry.get("label_patch"), dict)
             else None
         )
         if (
@@ -771,7 +812,7 @@ def _verify_quarantine_plan(
                     code="QUARANTINE_LABEL_MISSING",
                     path=rel,
                     message=(
-                        f"Patch de quarentena deve definir {QUARANTINE_LABEL_KEY}="
+                        f"{context_prefix}Patch de quarentena deve definir {QUARANTINE_LABEL_KEY}="
                         f"{QUARANTINE_LABEL_VALUE}."
                     ),
                 )
@@ -787,13 +828,13 @@ def _verify_quarantine_plan(
                     code="SERVICE_SELECTOR_NOT_REMOVED",
                     path=rel,
                     message=(
-                        f"Patch de quarentena deve remover o seletor de Service "
+                        f"{context_prefix}Patch de quarentena deve remover o seletor de Service "
                         f"({SERVICE_SELECTOR_LABEL_KEY}: null)."
                     ),
                 )
             )
 
-        containment_actions = plan.get("containment_actions")
+        containment_actions = entry.get("containment_actions")
         has_disconnect = isinstance(containment_actions, list) and any(
             isinstance(item, dict)
             and item.get("action") == "disconnect_service_endpoints"
@@ -807,19 +848,19 @@ def _verify_quarantine_plan(
                     code="SERVICE_DISCONNECT_ACTION_MISSING",
                     path=rel,
                     message=(
-                        "containment_actions deve registrar ação disconnect_service_endpoints "
-                        f"removendo {SERVICE_SELECTOR_LABEL_KEY}-."
+                        f"{context_prefix}containment_actions deve registrar ação "
+                        f"disconnect_service_endpoints removendo {SERVICE_SELECTOR_LABEL_KEY}-."
                     ),
                 )
             )
 
-        netpol = plan.get("network_policy")
+        netpol = entry.get("network_policy")
         if not isinstance(netpol, dict) or netpol.get("kind") != "NetworkPolicy":
             findings.append(
                 VerificationFinding(
                     code="QUARANTINE_NETPOL_MISSING",
                     path=rel,
-                    message="Manifesto NetworkPolicy de isolamento total ausente.",
+                    message=f"{context_prefix}Manifesto NetworkPolicy de isolamento total ausente.",
                 )
             )
         else:
@@ -830,7 +871,10 @@ def _verify_quarantine_plan(
                     VerificationFinding(
                         code="QUARANTINE_NETPOL_POLICY_TYPES",
                         path=rel,
-                        message="NetworkPolicy de quarentena deve incluir policyTypes Ingress e Egress.",
+                        message=(
+                            f"{context_prefix}NetworkPolicy de quarentena deve incluir "
+                            "policyTypes Ingress e Egress."
+                        ),
                     )
                 )
             if spec.get("ingress") != [] or spec.get("egress") != []:
@@ -838,20 +882,26 @@ def _verify_quarantine_plan(
                     VerificationFinding(
                         code="QUARANTINE_NETPOL_NOT_TOTAL_ISOLATION",
                         path=rel,
-                        message="NetworkPolicy de quarentena deve impor ingress: [] e egress: [].",
+                        message=(
+                            f"{context_prefix}NetworkPolicy de quarentena deve impor "
+                            "ingress: [] e egress: []."
+                        ),
                     )
                 )
 
     if target_scope != AlertTargetScope.TENANT.value and (
         mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value
     ):
-        runtime_halt = plan.get("runtime_halt")
+        runtime_halt = entry.get("runtime_halt")
         if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
             findings.append(
                 VerificationFinding(
                     code="RUNTIME_HALT_MISSING",
                     path=rel,
-                    message="Plano em modo runtime/runtime_instance deve registrar emergency.halt=true.",
+                    message=(
+                        f"{context_prefix}Plano em modo runtime/runtime_instance deve registrar "
+                        "emergency.halt=true."
+                    ),
                 )
             )
         else:
@@ -863,7 +913,7 @@ def _verify_quarantine_plan(
                         code=L5_TRACE_LEVEL_INVALID_CODE,
                         path=rel,
                         message=(
-                            f"runtime_halt.trace_level inválido ({rh_trace!r}); "
+                            f"{context_prefix}runtime_halt.trace_level inválido ({rh_trace!r}); "
                             f"esperado {expected_trace or 'L4/L5'}."
                         ),
                     )
@@ -874,7 +924,7 @@ def _verify_quarantine_plan(
                         code=L5_AUDIT_ANCHOR_MISSING_CODE,
                         path=rel,
                         message=(
-                            f"runtime_halt.audit_anchor deve ser '{AUDIT_ANCHOR_FS_H5_V1}' "
+                            f"{context_prefix}runtime_halt.audit_anchor deve ser '{AUDIT_ANCHOR_FS_H5_V1}' "
                             f"(obtido: {runtime_halt.get('audit_anchor')!r})."
                         ),
                     )
@@ -883,41 +933,188 @@ def _verify_quarantine_plan(
                 runtime_halt.get("v1_h5_integrity_check"),
                 require_mandatory=requires_l5,
                 path=rel,
-                context_label="runtime_halt",
+                context_label=f"{context_prefix}runtime_halt",
                 findings=findings,
             )
 
     if requires_l5:
-        if plan.get("trace_level") != "L5":
+        if entry.get("trace_level") != "L5":
             findings.append(
                 VerificationFinding(
                     code=L5_TRACE_LEVEL_INVALID_CODE,
                     path=rel,
                     message=(
-                        "Plano de contenção obrigatória TRACE L5 deve registrar trace_level='L5' "
-                        f"(obtido: {plan.get('trace_level')!r})."
+                        f"{context_prefix}Plano de contenção obrigatória TRACE L5 deve registrar "
+                        f"trace_level='L5' (obtido: {entry.get('trace_level')!r})."
                     ),
                 )
             )
-        if plan.get("audit_anchor") != AUDIT_ANCHOR_FS_H5_V1:
+        if entry.get("audit_anchor") != AUDIT_ANCHOR_FS_H5_V1:
             findings.append(
                 VerificationFinding(
                     code=L5_AUDIT_ANCHOR_MISSING_CODE,
                     path=rel,
                     message=(
-                        "Plano de contenção obrigatória TRACE L5 deve registrar "
+                        f"{context_prefix}Plano de contenção obrigatória TRACE L5 deve registrar "
                         f"audit_anchor='{AUDIT_ANCHOR_FS_H5_V1}' "
-                        f"(obtido: {plan.get('audit_anchor')!r})."
+                        f"(obtido: {entry.get('audit_anchor')!r})."
                     ),
                 )
             )
         _verify_v1_h5_integrity_check(
-            plan.get("v1_h5_integrity_check"),
+            entry.get("v1_h5_integrity_check"),
             require_mandatory=True,
             path=rel,
-            context_label="quarantine-plan.json (TRACE L5)",
+            context_label=f"{context_prefix}quarantine-plan.json (TRACE L5)",
             findings=findings,
         )
+
+
+def _verify_quarantine_plan(
+    plan: dict[str, Any],
+    findings: list[VerificationFinding],
+    *,
+    alert_meta: dict[str, Any] | None = None,
+    additional_alerts_meta: list[dict[str, Any]] | None = None,
+) -> None:
+    rel = "quarantine-plan.json"
+    schema_version = plan.get("schema_version")
+    if (
+        schema_version is not None
+        and schema_version not in SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS
+    ):
+        findings.append(
+            VerificationFinding(
+                code=QUARANTINE_SCHEMA_VERSION_INVALID_CODE,
+                path=rel,
+                message=(
+                    f"schema_version inválido em quarantine-plan.json: {schema_version!r} "
+                    f"(suportados: {sorted(SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS)})."
+                ),
+            )
+        )
+
+    mode = plan.get("mode")
+    if mode not in {"dry-run", "kubernetes", "runtime"}:
+        findings.append(
+            VerificationFinding(
+                code="QUARANTINE_INVALID_MODE",
+                path=rel,
+                message=f"Modo de quarentena inválido: {mode!r}.",
+            )
+        )
+
+    _verify_target_containment_entry(
+        plan,
+        findings,
+        mode=mode,
+        rel=rel,
+        alert_meta=alert_meta,
+    )
+
+    additional_targets = plan.get("additional_targets")
+    if additional_targets is not None and not isinstance(additional_targets, list):
+        findings.append(
+            VerificationFinding(
+                code=ADDITIONAL_TARGET_INVALID_CODE,
+                path=rel,
+                message=(
+                    "Campo 'additional_targets' em quarantine-plan.json deve ser uma lista "
+                    f"(obtido: {type(additional_targets).__name__})."
+                ),
+            )
+        )
+        additional_targets = []
+
+    additional_meta_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    if isinstance(additional_alerts_meta, list):
+        for item in additional_alerts_meta:
+            if isinstance(item, dict):
+                additional_meta_by_key[_alert_meta_target_key(item)] = item
+
+    covered_additional_keys: set[tuple[str, str, str]] = set()
+    if isinstance(additional_targets, list):
+        for idx, item in enumerate(additional_targets):
+            if not isinstance(item, dict):
+                findings.append(
+                    VerificationFinding(
+                        code=ADDITIONAL_TARGET_INVALID_CODE,
+                        path=rel,
+                        message=f"additional_targets[{idx}] deve ser um objeto JSON válido.",
+                    )
+                )
+                continue
+            item_key = _plan_entry_target_key(item)
+            covered_additional_keys.add(item_key)
+            _verify_target_containment_entry(
+                item,
+                findings,
+                mode=mode,
+                rel=rel,
+                alert_meta=additional_meta_by_key.get(item_key),
+                context_prefix=f"additional_targets[{idx}]: ",
+            )
+
+    if additional_meta_by_key:
+        missing_keys = sorted(set(additional_meta_by_key) - covered_additional_keys)
+        if missing_keys:
+            findings.append(
+                VerificationFinding(
+                    code=ADDITIONAL_TARGETS_MISSING_CODE,
+                    path=rel,
+                    message=(
+                        "quarantine-plan.json omitiu ações de contenção em 'additional_targets' "
+                        f"para alvos firing secundários declarados em incident-metadata.json: {missing_keys!r}."
+                    ),
+                )
+            )
+
+
+def _expected_playbook_ceiling_for_alerts(
+    alert_meta: dict[str, Any] | None,
+    additional_alerts_meta: list[dict[str, Any]] | None,
+    findings: list[VerificationFinding],
+) -> float | None:
+    """Computa o teto autoritativo de contenção a partir de incident-metadata.json (fail-closed)."""
+    alerts: list[dict[str, Any]] = []
+    if isinstance(alert_meta, dict):
+        alerts.append(alert_meta)
+    if isinstance(additional_alerts_meta, list):
+        alerts.extend(item for item in additional_alerts_meta if isinstance(item, dict))
+    if not alerts:
+        return None
+
+    strictest_ceiling: float | None = None
+    for item in alerts:
+        if _requires_l5_alert_meta(item):
+            item_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS["SEV-1"]
+            if item.get("severity_level") != "SEV-1":
+                findings.append(
+                    VerificationFinding(
+                        code=L5_SEVERITY_FLOOR_VIOLATION_CODE,
+                        path="incident-metadata.json",
+                        message=(
+                            f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
+                            f"category={item.get('category')!r}) viola piso SEV-1 "
+                            f"(severity_level={item.get('severity_level')!r})."
+                        ),
+                    )
+                )
+        else:
+            raw_sev_level = str(item.get("severity_level") or "").strip().upper()
+            raw_severity = str(item.get("severity") or "").strip().lower()
+            level_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(raw_sev_level, 300.0)
+            if raw_severity:
+                mapped_sev = SEVERITY_TO_SEV_LEVEL.get(raw_severity, "SEV-1")
+                severity_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(mapped_sev, 300.0)
+                item_ceiling = min(level_ceiling, severity_ceiling)
+            else:
+                item_ceiling = level_ceiling
+
+        strictest_ceiling = (
+            item_ceiling if strictest_ceiling is None else min(strictest_ceiling, item_ceiling)
+        )
+    return strictest_ceiling
 
 
 def _verify_timeline(
@@ -950,6 +1147,7 @@ def _verify_timeline(
         "playbook_containment_ceiling_seconds",
         timeline.get("playbook_mttr_ceiling_seconds"),
     )
+    legacy_ceiling = timeline.get("playbook_mttr_ceiling_seconds")
     for field_name, val in (
         ("mttd_seconds", mttd),
         ("mttr_containment_seconds", mttr),
@@ -990,6 +1188,11 @@ def _verify_timeline(
         isinstance(ceiling, (int, float))
         and not isinstance(ceiling, bool)
         and math.isfinite(ceiling)
+    )
+    legacy_ceiling_finite = (
+        isinstance(legacy_ceiling, (int, float))
+        and not isinstance(legacy_ceiling, bool)
+        and math.isfinite(legacy_ceiling)
     )
 
     if len(parsed_ts) == 3 and mttd_finite and mttr_finite:
@@ -1036,10 +1239,39 @@ def _verify_timeline(
         )
         max_mttr_seconds = None
 
+    expected_playbook_ceiling = _expected_playbook_ceiling_for_alerts(
+        alert_meta,
+        additional_alerts_meta,
+        findings,
+    )
+    if expected_playbook_ceiling is not None:
+        declared_ceilings = []
+        if ceiling_finite:
+            declared_ceilings.append(float(ceiling))
+        if legacy_ceiling_finite:
+            declared_ceilings.append(float(legacy_ceiling))
+        if declared_ceilings and max(declared_ceilings) > expected_playbook_ceiling:
+            findings.append(
+                VerificationFinding(
+                    code=MTTR_CEILING_INFLATED_CODE,
+                    path=rel,
+                    message=(
+                        f"Teto MTTR auto-declarado ({max(declared_ceilings)}s) excede o teto "
+                        f"autoritativo do playbook ({expected_playbook_ceiling}s) para a severidade do incidente."
+                    ),
+                )
+            )
+
     if mttr_finite:
         effective_ceiling: float | None = None
         if ceiling_finite:
             effective_ceiling = float(ceiling)
+        if expected_playbook_ceiling is not None:
+            effective_ceiling = (
+                min(effective_ceiling, expected_playbook_ceiling)
+                if effective_ceiling is not None
+                else expected_playbook_ceiling
+            )
         if max_mttr_seconds is not None:
             effective_ceiling = (
                 min(effective_ceiling, max_mttr_seconds)
@@ -1237,18 +1469,35 @@ def verify_forensic_bundle(
         if isinstance(metadata_doc, dict) and isinstance(metadata_doc.get("alert"), dict)
         else None
     )
+    additional_alerts_meta = (
+        [item for item in metadata_doc.get("additional_alerts", []) if isinstance(item, dict)]
+        if isinstance(metadata_doc, dict)
+        and isinstance(metadata_doc.get("additional_alerts"), list)
+        else None
+    )
 
     plan_path = bundle_dir / "quarantine-plan.json"
     if plan_path.is_file():
         plan_doc = _read_forensic_json_object(plan_path, "quarantine-plan.json", findings)
         if plan_doc is not None:
-            _verify_quarantine_plan(plan_doc, findings, alert_meta=alert_meta)
+            _verify_quarantine_plan(
+                plan_doc,
+                findings,
+                alert_meta=alert_meta,
+                additional_alerts_meta=additional_alerts_meta,
+            )
 
     timeline_path = bundle_dir / "timeline.json"
     if timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
-            _verify_timeline(timeline_doc, findings, max_mttr_seconds=max_mttr_seconds)
+            _verify_timeline(
+                timeline_doc,
+                findings,
+                max_mttr_seconds=max_mttr_seconds,
+                alert_meta=alert_meta,
+                additional_alerts_meta=additional_alerts_meta,
+            )
 
     return VerificationResult(
         ok=len(findings) == 0,
@@ -1322,35 +1571,28 @@ def _validate_tenant_id(value: str) -> str:
     return cleaned
 
 
-def parse_alert_batch(payload: dict[str, Any], *, mode: str = "dry-run") -> list[AlertContext]:
-    """Normaliza lote Alertmanager (webhook ou plano) em alvos ``firing`` distintos (fail-closed)."""
-    return [parse_alert_payload(payload, mode=mode)]
+_SEV_PRIORITY_RANK: dict[str, int] = {
+    "SEV-1": 0,
+    "SEV-2": 1,
+    "SEV-3": 2,
+}
 
 
-def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> AlertContext:
-    """Normaliza payload Alertmanager (webhook ou plano) com validação fail-closed."""
-    if not isinstance(payload, dict):
-        raise ValueError("Payload de alerta deve ser um objeto JSON.")
+def _alert_priority_key(alert: AlertContext) -> tuple[int, int, str, tuple[str, str, str], str]:
+    """Chave determinística de priorização: L5 obrigatório > severidade > startsAt > alvo > nome."""
+    l5_rank = 0 if _requires_l5_containment(alert) else 1
+    sev_rank = _SEV_PRIORITY_RANK.get(alert.severity_level, 0)
+    return (l5_rank, sev_rank, alert.starts_at, _alert_target_key(alert), alert.alertname)
 
-    if isinstance(payload.get("alerts"), list):
-        alerts = payload["alerts"]
-        if not alerts or not isinstance(alerts[0], dict):
-            raise ValueError(
-                "Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'."
-            )
-        primary = alerts[0]
-        labels = primary.get("labels") if isinstance(primary.get("labels"), dict) else {}
-        annotations = (
-            primary.get("annotations") if isinstance(primary.get("annotations"), dict) else {}
-        )
-        starts_at_raw = primary.get("startsAt") or payload.get("startsAt")
-    else:
-        labels = payload
-        annotations = (
-            payload.get("annotations") if isinstance(payload.get("annotations"), dict) else {}
-        )
-        starts_at_raw = payload.get("startsAt")
 
+def _parse_single_alert(
+    labels: dict[str, Any],
+    annotations: dict[str, Any],
+    starts_at_raw: Any,
+    *,
+    payload: dict[str, Any],
+    mode: str,
+) -> AlertContext:
     alertname = str(labels.get("alertname", "")).strip()
     severity = str(labels.get("severity", "")).strip().lower()
     category = str(labels.get("category", "")).strip()
@@ -1361,6 +1603,8 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
 
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
     sev_level = SEVERITY_TO_SEV_LEVEL.get(severity, "SEV-1")
+    if alertname in MANDATORY_L5_ALERTNAMES or category in MANDATORY_L5_CATEGORIES:
+        sev_level = "SEV-1"
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
@@ -1425,6 +1669,83 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
     )
 
 
+def parse_alert_batch(payload: dict[str, Any], *, mode: str = "dry-run") -> list[AlertContext]:
+    """Normaliza lote Alertmanager (webhook ou plano) em alvos ``firing`` distintos (fail-closed)."""
+    if not isinstance(payload, dict):
+        raise ValueError("Payload de alerta deve ser um objeto JSON.")
+
+    if "alerts" in payload:
+        alerts_raw = payload.get("alerts")
+        if not isinstance(alerts_raw, list) or not alerts_raw:
+            raise ValueError(
+                "Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'."
+            )
+        default_status = str(payload.get("status", "firing")).strip().lower()
+        firing_by_target: dict[tuple[str, str, str], AlertContext] = {}
+        for idx, item in enumerate(alerts_raw):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"Item alerts[{idx}] do webhook Alertmanager deve ser um objeto JSON."
+                )
+            item_status = str(item.get("status", default_status)).strip().lower()
+            if item_status == "resolved":
+                continue
+            if item_status != "firing":
+                raise ValueError(
+                    f"Status inválido em alerts[{idx}]: {item_status!r} "
+                    "(esperado 'firing' ou 'resolved')."
+                )
+            labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
+            annotations = (
+                item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
+            )
+            starts_at_raw = item.get("startsAt") or payload.get("startsAt")
+            parsed = _parse_single_alert(
+                labels,
+                annotations,
+                starts_at_raw,
+                payload=payload,
+                mode=mode,
+            )
+            target_key = _alert_target_key(parsed)
+            existing = firing_by_target.get(target_key)
+            if existing is None or _alert_priority_key(parsed) < _alert_priority_key(existing):
+                firing_by_target[target_key] = parsed
+
+        if not firing_by_target:
+            raise ValueError(
+                f"{NO_FIRING_ALERTS_ERROR_CODE}: Webhook Alertmanager contém apenas alertas "
+                "'resolved' (nenhum alerta 'firing' ativo para contenção)."
+            )
+        return sorted(firing_by_target.values(), key=_alert_priority_key)
+
+    flat_status = str(payload.get("status", "firing")).strip().lower()
+    if flat_status == "resolved":
+        raise ValueError(
+            f"{NO_FIRING_ALERTS_ERROR_CODE}: Payload plano com status 'resolved' "
+            "não pode acionar contenção."
+        )
+    if flat_status != "firing":
+        raise ValueError(
+            f"Status de alerta inválido: {flat_status!r} (esperado 'firing' ou 'resolved')."
+        )
+    annotations = payload.get("annotations") if isinstance(payload.get("annotations"), dict) else {}
+    return [
+        _parse_single_alert(
+            payload,
+            annotations,
+            payload.get("startsAt"),
+            payload=payload,
+            mode=mode,
+        )
+    ]
+
+
+def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> AlertContext:
+    """Compatibilidade retroativa: retorna o alvo primário de ``parse_alert_batch``."""
+    return parse_alert_batch(payload, mode=mode)[0]
+
+
 def build_quarantine_network_policy(alert: AlertContext) -> dict[str, Any]:
     """Gera manifesto NetworkPolicy de isolamento total (ingress: [], egress: [])."""
     policy_name = f"quarantine-{alert.k8s_pod_name}"[:63].rstrip("-")
@@ -1480,7 +1801,9 @@ def _execute_kubernetes_containment(
 
     for cmd in commands:
         exec_cmd = [kubectl, *cmd[1:]]
-        stdin_payload = json.dumps(network_policy) if "-f" in cmd and "-" in cmd else None
+        stdin_payload = (
+            json.dumps(network_policy, allow_nan=False) if "-f" in cmd and "-" in cmd else None
+        )
         res = subprocess.run(
             exec_cmd,
             input=stdin_payload,
@@ -1558,7 +1881,7 @@ def _execute_runtime_containment(
         "halt_file": str(halt_file),
     }
     revocation_file.write_text(
-        json.dumps(revocation_payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     return {
@@ -1607,7 +1930,7 @@ def _execute_tenant_containment(
         "contained_at": contained_at_iso,
     }
     containment_file.write_text(
-        json.dumps(containment_payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(containment_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
@@ -1628,7 +1951,7 @@ def _execute_tenant_containment(
         "containment_file": str(containment_file),
     }
     revocation_file.write_text(
-        json.dumps(revocation_payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     return {
@@ -1820,37 +2143,16 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
     )
 
 
-def execute_incident_response(
-    alert_payload: dict[str, Any],
+def _build_target_containment_plan(
+    alert: AlertContext,
     *,
     mode: str,
     output_dir: Path,
-    runtime_state_dir: Path | None = None,
-    log_source: Path | None = None,
-    detected_at: str | None = None,
-    contained_at: str | None = None,
-    max_mttr_seconds: float | None = None,
-    run_recovery_drill: bool = False,
-    drill_script: Path = DEFAULT_RECOVERY_DRILL_SCRIPT,
-) -> tuple[dict[str, Any], VerificationResult]:
-    """Executa Fase 1 (contenção fail-closed) + Fase 2 (coleta forense + SHA-256)."""
-    if max_mttr_seconds is not None and (
-        isinstance(max_mttr_seconds, bool)
-        or not isinstance(max_mttr_seconds, (int, float))
-        or not math.isfinite(max_mttr_seconds)
-        or max_mttr_seconds < 0
-    ):
-        raise ValueError(
-            "Parâmetro 'max_mttr_seconds' deve ser número finito não negativo "
-            f"(obtido: {max_mttr_seconds!r})."
-        )
-    alert = parse_alert_payload(alert_payload, mode=mode)
-    alerted_dt = parse_utc_timestamp(alert.starts_at)
-    detected_dt = parse_utc_timestamp(detected_at) if detected_at else alerted_dt
-    if detected_dt > alerted_dt:
-        raise ValueError("detected_at não pode ser posterior a alerted_at (startsAt).")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
+    runtime_state_dir: Path | None,
+    contained_iso: str,
+    target_index: int,
+) -> dict[str, Any]:
+    """Constrói e (em modos ativos) aplica o plano de contenção fail-closed para um alvo."""
     is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
     is_tenant_scope = alert.target_scope == AlertTargetScope.TENANT
     network_policy: dict[str, Any] | None = None
@@ -1968,19 +2270,15 @@ def execute_incident_response(
     runtime_halt: dict[str, Any] | None = None
     tenant_containment: dict[str, Any] | None = None
 
-    if contained_at is not None:
-        contained_dt = parse_utc_timestamp(contained_at)
-    else:
-        now_dt = datetime.now(UTC)
-        contained_dt = now_dt if now_dt >= alerted_dt else alerted_dt + timedelta(seconds=1)
-    contained_iso = format_utc_timestamp(contained_dt)
-
     if mode == "kubernetes":
         assert network_policy is not None
         _execute_kubernetes_containment(alert, network_policy, commands)
         applied = True
     elif mode == "runtime":
-        state_dir = runtime_state_dir or (output_dir / "runtime-state")
+        base_state_dir = runtime_state_dir or (output_dir / "runtime-state")
+        state_dir = (
+            base_state_dir if target_index == 0 else base_state_dir / f"target-{target_index}"
+        )
         if is_tenant_scope:
             tenant_containment = _execute_tenant_containment(alert, state_dir, contained_iso)
         else:
@@ -2014,54 +2312,6 @@ def execute_incident_response(
     else:
         raise ValueError(f"Modo inválido: {mode!r}.")
 
-    drill_report: dict[str, Any] | None = None
-    if run_recovery_drill:
-        drill_report = run_security_recovery_drill(drill_script=drill_script)
-
-    playbook_ceiling = (
-        max_mttr_seconds
-        if max_mttr_seconds is not None
-        else PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(alert.severity_level, 300.0)
-    )
-    mttd_seconds = round((alerted_dt - detected_dt).total_seconds(), 3)
-    mttr_seconds = round((contained_dt - alerted_dt).total_seconds(), 3)
-    timeline = TimelineMetrics(
-        detected_at=format_utc_timestamp(detected_dt),
-        alerted_at=format_utc_timestamp(alerted_dt),
-        contained_at=contained_iso,
-        mttd_seconds=mttd_seconds,
-        mttr_containment_seconds=mttr_seconds,
-        playbook_mttr_ceiling_seconds=playbook_ceiling,
-        within_mttr_sla=mttr_seconds <= playbook_ceiling,
-    )
-
-    if is_tenant_scope:
-        incident_key = (
-            f"{alert.alertname}|{alert.target_scope.value}|{alert.tenant_id}|{alert.starts_at}"
-        )
-    elif is_runtime_instance:
-        incident_key = (
-            f"{alert.alertname}|{alert.target_scope.value}|{alert.instance}|{alert.starts_at}"
-        )
-    else:
-        incident_key = (
-            f"{alert.alertname}|{alert.k8s_ns_name}|{alert.k8s_pod_name}|{alert.starts_at}"
-        )
-    incident_id = hashlib.sha256(incident_key.encode()).hexdigest()[:16]
-
-    incident_metadata = sanitize_structure(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "incident_id": f"ir-{incident_id}",
-            "mode": mode,
-            "preserve_evidence_before_termination": True,
-            "alert": alert.to_dict(),
-            "playbook_containment_ceiling_seconds": playbook_ceiling,
-            "playbook_mttr_ceiling_seconds": playbook_ceiling,
-            "recovery_drill": drill_report,
-        }
-    )
-
     plan_target: dict[str, Any] = {
         "scope": alert.target_scope.value,
         "namespace": alert.k8s_ns_name,
@@ -2072,13 +2322,14 @@ def execute_incident_response(
     if alert.tenant_id:
         plan_target["tenant_id"] = alert.tenant_id
 
-    plan_doc_raw: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "mode": mode,
+    entry: dict[str, Any] = {
+        "alertname": alert.alertname,
+        "severity": alert.severity,
+        "severity_level": alert.severity_level,
+        "category": alert.category,
         "target_scope": alert.target_scope.value,
         "applied": applied,
         "target": plan_target,
-        "destructive_actions_prohibited": list(PROHIBITED_DESTRUCTIVE_COMMANDS),
         "label_patch": label_patch,
         "network_policy": network_policy,
         "commands": commands
@@ -2093,9 +2344,152 @@ def execute_incident_response(
         "tenant_containment": tenant_containment,
     }
     if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
-        plan_doc_raw["trace_level"] = _runtime_trace_level(alert)
-        plan_doc_raw["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
-        plan_doc_raw["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)
+        entry["trace_level"] = _runtime_trace_level(alert)
+        entry["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
+        entry["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)
+    return entry
+
+
+def execute_incident_response(
+    alert_payload: dict[str, Any],
+    *,
+    mode: str,
+    output_dir: Path,
+    runtime_state_dir: Path | None = None,
+    log_source: Path | None = None,
+    detected_at: str | None = None,
+    contained_at: str | None = None,
+    max_mttr_seconds: float | None = None,
+    run_recovery_drill: bool = False,
+    drill_script: Path = DEFAULT_RECOVERY_DRILL_SCRIPT,
+) -> tuple[dict[str, Any], VerificationResult]:
+    """Executa Fase 1 (contenção fail-closed) + Fase 2 (coleta forense + SHA-256)."""
+    if max_mttr_seconds is not None and (
+        isinstance(max_mttr_seconds, bool)
+        or not isinstance(max_mttr_seconds, (int, float))
+        or not math.isfinite(max_mttr_seconds)
+        or max_mttr_seconds < 0
+    ):
+        raise ValueError(
+            "Parâmetro 'max_mttr_seconds' deve ser número finito não negativo "
+            f"(obtido: {max_mttr_seconds!r})."
+        )
+    alerts_batch = parse_alert_batch(alert_payload, mode=mode)
+    alert = alerts_batch[0]
+    secondary_alerts = alerts_batch[1:]
+
+    alerted_dt = min(parse_utc_timestamp(item.starts_at) for item in alerts_batch)
+    detected_dt = parse_utc_timestamp(detected_at) if detected_at else alerted_dt
+    if detected_dt > alerted_dt:
+        raise ValueError("detected_at não pode ser posterior a alerted_at (startsAt).")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if contained_at is not None:
+        contained_dt = parse_utc_timestamp(contained_at)
+    else:
+        now_dt = datetime.now(UTC)
+        contained_dt = now_dt if now_dt >= alerted_dt else alerted_dt + timedelta(seconds=1)
+    contained_iso = format_utc_timestamp(contained_dt)
+
+    primary_entry = _build_target_containment_plan(
+        alert,
+        mode=mode,
+        output_dir=output_dir,
+        runtime_state_dir=runtime_state_dir,
+        contained_iso=contained_iso,
+        target_index=0,
+    )
+    additional_entries = [
+        _build_target_containment_plan(
+            sec_alert,
+            mode=mode,
+            output_dir=output_dir,
+            runtime_state_dir=runtime_state_dir,
+            contained_iso=contained_iso,
+            target_index=idx,
+        )
+        for idx, sec_alert in enumerate(secondary_alerts, start=1)
+    ]
+
+    drill_report: dict[str, Any] | None = None
+    if run_recovery_drill:
+        drill_report = run_security_recovery_drill(drill_script=drill_script)
+
+    playbook_default_ceiling = min(
+        PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(item.severity_level, 300.0)
+        for item in alerts_batch
+    )
+    playbook_ceiling = (
+        min(max_mttr_seconds, playbook_default_ceiling)
+        if max_mttr_seconds is not None
+        else playbook_default_ceiling
+    )
+    mttd_seconds = round((alerted_dt - detected_dt).total_seconds(), 3)
+    mttr_seconds = round((contained_dt - alerted_dt).total_seconds(), 3)
+    timeline = TimelineMetrics(
+        detected_at=format_utc_timestamp(detected_dt),
+        alerted_at=format_utc_timestamp(alerted_dt),
+        contained_at=contained_iso,
+        mttd_seconds=mttd_seconds,
+        mttr_containment_seconds=mttr_seconds,
+        playbook_mttr_ceiling_seconds=playbook_ceiling,
+        within_mttr_sla=mttr_seconds <= playbook_ceiling,
+    )
+
+    is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
+    is_tenant_scope = alert.target_scope == AlertTargetScope.TENANT
+    if is_tenant_scope:
+        incident_key = (
+            f"{alert.alertname}|{alert.target_scope.value}|{alert.tenant_id}|{alert.starts_at}"
+        )
+    elif is_runtime_instance:
+        incident_key = (
+            f"{alert.alertname}|{alert.target_scope.value}|{alert.instance}|{alert.starts_at}"
+        )
+    else:
+        incident_key = (
+            f"{alert.alertname}|{alert.k8s_ns_name}|{alert.k8s_pod_name}|{alert.starts_at}"
+        )
+    if secondary_alerts:
+        sec_keys = ",".join(
+            f"{s.alertname}|{'|'.join(_alert_target_key(s))}|{s.starts_at}"
+            for s in secondary_alerts
+        )
+        incident_key = f"{incident_key}||{sec_keys}"
+    incident_id = hashlib.sha256(incident_key.encode()).hexdigest()[:16]
+
+    incident_metadata_raw: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "incident_id": f"ir-{incident_id}",
+        "mode": mode,
+        "preserve_evidence_before_termination": True,
+        "alert": alert.to_dict(),
+        "playbook_containment_ceiling_seconds": playbook_ceiling,
+        "playbook_mttr_ceiling_seconds": playbook_ceiling,
+        "recovery_drill": drill_report,
+    }
+    if secondary_alerts:
+        incident_metadata_raw["additional_alerts"] = [item.to_dict() for item in secondary_alerts]
+    incident_metadata = sanitize_structure(incident_metadata_raw)
+
+    plan_doc_raw: dict[str, Any] = {
+        "schema_version": QUARANTINE_PLAN_SCHEMA_VERSION,
+        "mode": mode,
+        "target_scope": primary_entry["target_scope"],
+        "applied": primary_entry["applied"],
+        "target": primary_entry["target"],
+        "destructive_actions_prohibited": list(PROHIBITED_DESTRUCTIVE_COMMANDS),
+        "label_patch": primary_entry["label_patch"],
+        "network_policy": primary_entry["network_policy"],
+        "commands": primary_entry["commands"],
+        "containment_actions": primary_entry["containment_actions"],
+        "runtime_halt": primary_entry["runtime_halt"],
+        "tenant_containment": primary_entry["tenant_containment"],
+        "additional_targets": additional_entries,
+    }
+    for l5_key in ("trace_level", "audit_anchor", "v1_h5_integrity_check"):
+        if l5_key in primary_entry:
+            plan_doc_raw[l5_key] = primary_entry[l5_key]
 
     quarantine_plan = sanitize_structure(plan_doc_raw)
 
@@ -2103,26 +2497,26 @@ def execute_incident_response(
     process_snapshot = _capture_process_socket_snapshot(alert, mode=mode)
 
     (output_dir / "incident-metadata.json").write_text(
-        json.dumps(incident_metadata, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(incident_metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     (output_dir / "quarantine-plan.json").write_text(
-        json.dumps(quarantine_plan, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(quarantine_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     (output_dir / "logs-redacted.log").write_text(logs_redacted, encoding="utf-8")
     (output_dir / "process-socket-snapshot.json").write_text(
-        json.dumps(process_snapshot, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(process_snapshot, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     (output_dir / "timeline.json").write_text(
-        json.dumps(timeline.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        json.dumps(timeline.to_dict(), indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
     sha256_manifest = build_sha256sums_manifest(output_dir, generated_at=contained_iso)
     (output_dir / SHA256SUMS_FILENAME).write_text(
-        json.dumps(sha256_manifest, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(sha256_manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
@@ -2228,7 +2622,7 @@ def main(argv: list[str] | None = None) -> int:
             max_mttr_seconds=args.max_mttr_seconds,
         )
         if args.json:
-            print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+            print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         elif result.ok:
             print(
                 f"OK: Bundle forense íntegro ({result.verified_files} arquivos verificados "
@@ -2275,7 +2669,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.json:
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        print(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False))
     elif verification.ok:
         print(
             f"OK: Contenção ({args.mode}) e bundle forense gerados e verificados em "
