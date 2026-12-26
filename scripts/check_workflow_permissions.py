@@ -1029,6 +1029,78 @@ def audit_workflow_file(path: Path, display_path: str | None = None) -> list[Vio
     return violations
 
 
+def audit_workflow_concurrency(path: Path, display_path: str | None = None) -> list[Violation]:
+    """Audita de forma fail-closed a presença de ``concurrency`` de nível superior no workflow."""
+    label = display_path or str(path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [Violation(label, "", f"Failed to read workflow file: {exc}")]
+
+    if not raw_text.strip():
+        return []
+
+    yaml_exc_types: tuple[type[BaseException], ...] = (
+        (_StdlibYamlError, yaml.YAMLError) if yaml is not None else (_StdlibYamlError,)
+    )
+    try:
+        data = _load_yaml_document(raw_text)
+    except yaml_exc_types as exc:
+        return [Violation(label, "", f"YAML parse error (fail-closed): {exc}")]
+
+    if not isinstance(data, dict):
+        return [Violation(label, "", "Workflow root document must be a YAML mapping (fail-closed)")]
+
+    concurrency = data.get("concurrency")
+    if concurrency is None:
+        return [
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED [missing-concurrency]: bloco 'concurrency' de nível superior ausente.",
+            )
+        ]
+
+    if not isinstance(concurrency, dict):
+        return [
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED [missing-concurrency]: bloco 'concurrency' de nível superior deve ser "
+                "um mapeamento YAML com 'group' e 'cancel-in-progress'.",
+            )
+        ]
+
+    violations: list[Violation] = []
+    group = concurrency.get("group")
+    if not isinstance(group, str) or not group.strip():
+        violations.append(
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED [concurrency-missing-group]: bloco 'concurrency' sem campo 'group' "
+                "não vazio.",
+            )
+        )
+
+    cip = concurrency.get("cancel-in-progress")
+    if (
+        "cancel-in-progress" not in concurrency
+        or cip is None
+        or (isinstance(cip, str) and not cip.strip())
+    ):
+        violations.append(
+            Violation(
+                label,
+                "",
+                "FAIL_CLOSED [concurrency-missing-cancel-in-progress]: bloco 'concurrency' sem "
+                "campo 'cancel-in-progress'.",
+            )
+        )
+
+    return violations
+
+
 def evaluate_ci_aggregator_results(
     needs_results: dict[str, str],
     required_jobs: tuple[str, ...] = CI_REQUIRED_EVIDENCE_JOBS,
@@ -2344,6 +2416,7 @@ def audit_workflows_dir(
         if required_gates_only:
             continue
         violations.extend(audit_workflow_file(wf_path, display_path=display))
+        violations.extend(audit_workflow_concurrency(wf_path, display_path=display))
         if wf_path.name == CI_WORKFLOW_FILENAME:
             violations.extend(audit_ci_aggregator_fail_closed(wf_path, display_path=display))
             violations.extend(audit_ci_cache_isolation(wf_path, display_path=display))
@@ -2365,6 +2438,7 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Audit GitHub Actions workflows to verify no pull_request-triggered job "
             "declares write permissions without a job-level pull_request exclusion, "
+            "every workflow declares a top-level concurrency block, "
             "no required gate job/step sets continue-on-error: true, "
             "and that ci.yml enforces a fail-closed evidence aggregator contract."
         )
@@ -2401,6 +2475,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.required_gates_only:
                 continue
             violations.extend(audit_workflow_file(file_path))
+            violations.extend(audit_workflow_concurrency(file_path))
             if file_path.name == CI_WORKFLOW_FILENAME:
                 violations.extend(audit_ci_aggregator_fail_closed(file_path))
                 violations.extend(audit_ci_cache_isolation(file_path))

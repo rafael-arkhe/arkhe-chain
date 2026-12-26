@@ -1,4 +1,4 @@
-﻿"""Suite F4.5-v0.2.3: endurece T01 (escopo externo), T08 (arestas duplicadas), R-06 (propagacao real) e R-02 (tz/finito/nao-negativo)."""
+"""Suite F4.5-v0.2.3: endurece T01 (escopo externo), T08 (arestas duplicadas), R-06 (propagacao real) e R-02 (tz/finito/nao-negativo)."""
 from __future__ import annotations
 
 import hashlib

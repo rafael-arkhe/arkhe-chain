@@ -11,9 +11,10 @@ process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-govtech-test-'
 const cwd=fileURLToPath(new URL('..',import.meta.url));
 execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
 const {handle}=await import('../lib/http.mjs');
+const {resetAuthProtection}=await import('../lib/auth-protection.mjs');
 const {accounts,publicUser}=await import('../lib/auth.mjs');
 const {db,transaction}=await import('../lib/store.mjs');
-const {govState,govCreate,govSettings,govChallenge,govAction,govEventIntegrity,GOV_STATE_EVENT_LIMIT,GOV_STATE_CASE_LIMIT,GOV_STATE_JOURNAL_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
+const {govState,govRead,govCreate,govSettings,govChallenge,govAction,govEventIntegrity,GOV_STATE_EVENT_LIMIT,GOV_STATE_CASE_LIMIT,GOV_STATE_JOURNAL_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
 const {verifyGovBundle}=await import('../public/govtech/verify.mjs');
 const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
 const cookies={},origin='http://127.0.0.1:3003';
@@ -665,4 +666,149 @@ test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases
  // Retoma operação normal e confirma integridade da cadeia gov_events
  govSettings(ownerUser,{action:'stop',revision:stopCfg.revision,stopped:false});
  assert.equal(govEventIntegrity(db()),true);
+});
+
+test('govCreate rejects explicit PII obfuscated with Unicode Cf, dashes, NBSP, and fullwidth digits',async()=>{
+ const govtechSrc=readFileSync(join(cwd,'lib/govtech.mjs'),'utf8');
+ for(const forbidden of [
+  /\bEMAIL_PATTERN\b/,
+  /\bFORMATTED_CPF_PATTERN\b/,
+  /\bLABELED_CPF_PATTERN\b/,
+  /\bRAW_ELEVEN_DIGITS_PATTERN\b/,
+  /\bfunction\s+isValidCpfDigits\b/,
+ ]){
+  assert.equal(forbidden.test(govtechSrc),false,`lib/govtech.mjs não deve manter detector duplicado (${forbidden})`);
+ }
+ assert.match(govtechSrc,/\bhasExplicitPii\b/,'lib/govtech.mjs deve delegar detecção de PII para hasExplicitPii de lgpd-retention.mjs');
+
+ const authorUser=accounts().map(publicUser).find(u=>u.role==='author');
+ assert.ok(authorUser);
+
+ const casesBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n;
+ const eventsBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n;
+
+ const obfuscatedPayloads=[
+  {title:'Atendimento CPF 123\u200B.456.789\u201301'},
+  {reference:'CPF\u2014123\u00AD.456.789\u221201'},
+  {body:'Protocolo com CPF fullwidth \uFF11\uFF12\uFF13\uFF0E\uFF14\uFF15\uFF16\uFF0E\uFF17\uFF18\uFF19\uFF0D\uFF10\uFF11 em anexo.'},
+  {body:'Protocolo com CPF\u00A0\uFF11\uFF12\uFF13\uFF14\uFF15\uFF16\uFF17\uFF18\uFF19\uFF10\uFF11 rotulado.'},
+  {body:'Titular validado \uFF15\uFF12\uFF19\u200B\uFF19\uFF18\uFF12\u00AD\uFF12\uFF14\uFF17\uFEFF\uFF12\uFF15 sem máscara.'},
+  {title:'Contato joao\u200B.silva@empresa.com.br para retorno'},
+  {body:'Enviar recibo para maria\u00AD.souza\uFF20empresa\uFF0Ecom\uFF0Ebr após conferência.'},
+  {items:[{label:'Notificação ana\u2060.lima@orgao.gov.br',amount:1000}]},
+ ];
+
+ for(const override of obfuscatedPayloads){
+  assert.throws(
+   ()=>govCreate(authorUser,{...proposal,...override}),
+   err=>err?.status===400,
+   `govCreate deve rejeitar PII ofuscado com HTTP 400: ${JSON.stringify(override)}`,
+  );
+ }
+ const httpRes=await request('govtech/cases','owner',{...proposal,title:'Contato joao\u200B.silva@empresa.com.br para retorno'});
+ assert.equal(httpRes.status,400,'POST /api/govtech/cases deve rejeitar PII ofuscado com HTTP 400');
+
+ assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n,casesBefore,'nenhum registro deve ser persistido em gov_cases ao rejeitar PII ofuscado');
+ assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n,eventsBefore,'nenhum evento deve ser persistido em gov_events ao rejeitar PII ofuscado');
+
+ // CNPJ e telefone ofuscados também passam pela normalização pré-scan e são redigidos sem vazamento parcial
+ const obfuscatedCnpj='\uFF11\uFF12\u200B\uFF0E\uFF13\uFF14\uFF15\uFF0E\uFF16\uFF17\uFF18\uFF0F\uFF10\uFF10\uFF10\uFF11\u2014\uFF19\uFF19';
+ const obfuscatedPhone='\uFF08\uFF11\uFF11\uFF09\u00A0\uFF19\uFF18\uFF17\uFF16\uFF15\u2013\uFF14\uFF13\uFF12\uFF11';
+ const created=govCreate(authorUser,{
+  ...proposal,
+  title:`Fornecedor ${obfuscatedCnpj}`,
+  reference:'SYNTH-2026/OBF-OK',
+  body:`Contato comercial ${obfuscatedPhone} referente ao CNPJ ${obfuscatedCnpj}.`,
+ });
+ assert.ok(created.title.includes('[REDACTED_CNPJ]'));
+ assert.ok(created.body.includes('[REDACTED_CNPJ]'));
+ assert.ok(created.body.includes('[REDACTED_PHONE]'));
+ assert.equal(created.body.includes(obfuscatedCnpj),false);
+ assert.equal(created.body.includes(obfuscatedPhone),false);
+});
+
+test('GovTech: GET govtech/cases/:id retorna processo paginado com isolamento de autor e 404 fail-closed',async()=>{
+ resetAuthProtection();
+ for(const role of ['owner','author','reviewer']){
+  if(!cookies[role]){
+   const login=await request('login',role,credentials.find(c=>c.email.startsWith(role+'@')));
+   assert.equal(login.status,200);
+   cookies[role]=login.response.headers.get('set-cookie').split(';')[0];
+  }
+ }
+ const allUsers=accounts().map(publicUser);
+ const ownerUser=allUsers.find(u=>u.role==='owner');
+ const authorUser=allUsers.find(u=>u.role==='author');
+ const reviewerUser=allUsers.find(u=>u.role==='reviewer');
+ govState(ownerUser);
+
+ // Garante um processo do autor e um do owner fora da primeira página (GOV_STATE_CASE_LIMIT)
+ const olderAuthorCase=govCreate(authorUser,{...proposal,reference:'PAG-GET/AUTHOR-OLD',title:'Processo antigo do autor fora da primeira página'});
+ const olderOwnerCase=govCreate(ownerUser,{...proposal,reference:'PAG-GET/OWNER-OLD',title:'Processo antigo da governança fora da primeira página'});
+ transaction(()=>{
+  const stmt=db().prepare('INSERT INTO gov_cases(id,value,expires_at) VALUES(?,?,?)');
+  for(let i=0;i<GOV_STATE_CASE_LIMIT+5;i++){
+   const id=`00000000-0000-4000-9000-${String(100000000000+i).slice(-12)}`;
+   const record={
+    ...proposal,
+    id,
+    title:`Processo de preenchimento ${i}`,
+    reference:`FILL-2026/${String(i).padStart(4,'0')}`,
+    authorId:i%2===0?authorUser.id:ownerUser.id,
+    createdAt:new Date(Date.now()+i*1000).toISOString(),
+    revision:1,
+    status:'draft',
+    review:null,
+    receipt:null,
+    digest:'b'.repeat(64),
+   };
+   stmt.run(id,JSON.stringify(record),null);
+  }
+ });
+
+ // Confirma que ambos os processos estão fora da primeira página de GET /api/govtech
+ const firstPage=await request('govtech','owner');
+ assert.equal(firstPage.status,200);
+ assert.equal(firstPage.value.cases.some(item=>item.id===olderAuthorCase.id),false);
+ assert.equal(firstPage.value.cases.some(item=>item.id===olderOwnerCase.id),false);
+ assert.ok(firstPage.value.nextCursor,'primeira página deve expor nextCursor');
+
+ // 1. Não autenticado recebe 401
+ assert.equal((await request(`govtech/cases/${olderAuthorCase.id}`)).status,401);
+
+ // 2. Papéis elevados (owner e reviewer) conseguem ler qualquer processo paginado por ID
+ for(const role of ['owner','reviewer']){
+  const resAuthor=await request(`govtech/cases/${olderAuthorCase.id}`,role);
+  assert.equal(resAuthor.status,200,resAuthor.value.error);
+  assert.equal(resAuthor.value.id,olderAuthorCase.id);
+  assert.equal(resAuthor.value.title,olderAuthorCase.title);
+
+  const resOwner=await request(`govtech/cases/${olderOwnerCase.id}`,role);
+  assert.equal(resOwner.status,200,resOwner.value.error);
+  assert.equal(resOwner.value.id,olderOwnerCase.id);
+  assert.equal(resOwner.value.title,olderOwnerCase.title);
+ }
+
+ // 3. Autor lê o próprio processo paginado e recebe 404 fail-closed para processo de outro autor
+ const authorOwnRes=await request(`govtech/cases/${olderAuthorCase.id}`,'author');
+ assert.equal(authorOwnRes.status,200,authorOwnRes.value.error);
+ assert.equal(authorOwnRes.value.id,olderAuthorCase.id);
+ assert.equal(authorOwnRes.value.authorId,authorUser.id);
+
+ const authorOtherRes=await request(`govtech/cases/${olderOwnerCase.id}`,'author');
+ assert.equal(authorOtherRes.status,404,'autor não pode ler processo de outro autor via GET govtech/cases/:id');
+
+ // 4. UUID inexistente retorna 404 fail-closed para todos os papéis
+ const missingId='00000000-0000-4000-8000-000000000000';
+ for(const role of ['owner','reviewer','author']){
+  const resMissing=await request(`govtech/cases/${missingId}`,role);
+  assert.equal(resMissing.status,404,`esperado 404 fail-closed para UUID inexistente (${role})`);
+ }
+
+ // 5. Contrato direto de govRead(user, id) com isolamento e 404 fail-closed
+ assert.equal(govRead(ownerUser,olderAuthorCase.id).id,olderAuthorCase.id);
+ assert.equal(govRead(reviewerUser,olderOwnerCase.id).id,olderOwnerCase.id);
+ assert.equal(govRead(authorUser,olderAuthorCase.id).id,olderAuthorCase.id);
+ assert.throws(()=>govRead(authorUser,olderOwnerCase.id),err=>err?.status===404);
+ assert.throws(()=>govRead(ownerUser,missingId),err=>err?.status===404);
 });

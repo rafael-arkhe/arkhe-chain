@@ -1994,3 +1994,159 @@ async fn test_gateway_dispatches_l7_hold_and_recovery_via_safety_plane_client() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn admin_socket_and_daemon_client_reject_oversized_ipc_lines_fail_closed() {
+    use arkhe_kernel::safety_client::SafetyClientError;
+    use arkhe_safety_daemon::ipc::SafetyIpcCommand;
+    use arkhe_safety_gateway::admin_socket::{
+        GatewayAdminResponse, FAIL_CLOSED_PAYLOAD_TOO_LARGE, MAX_SAFETY_IPC_LINE_BYTES,
+    };
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = unique_dir("oversized-ipc-limits");
+    let uid = current_uid();
+
+    // 1. Socket admin (handle_admin_peer): peer enviando > MAX_SAFETY_IPC_LINE_BYTES sem '\n'
+    //    deve receber GatewayAdminResponse fail-closed imediatamente, antes do timeout.
+    let admin_sock = dir.join("admin.sock");
+    let unused_daemon_sock = dir.join("unused-daemon.sock");
+    let daemon_client = SafetyDaemonClient::new(&unused_daemon_sock, Duration::from_millis(300));
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client, vec![uid]));
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let admin_read_timeout = Duration::from_secs(3);
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        admin_read_timeout,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .expect("iniciar socket admin");
+
+    {
+        let stream = UnixStream::connect(&admin_sock)
+            .await
+            .expect("conectar ao socket admin");
+        let (read_half, mut write_half) = stream.into_split();
+        let oversized = vec![b'A'; MAX_SAFETY_IPC_LINE_BYTES + 256];
+        let writer_task = tokio::spawn(async move {
+            let _ = write_half.write_all(&oversized).await;
+            let _ = write_half.flush().await;
+            // Mantém a metade de escrita aberta para comprovar que a rejeição ocorre
+            // pelo limite de bytes e não por EOF.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let started = Instant::now();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let n = tokio::time::timeout(admin_read_timeout, reader.read_line(&mut line))
+            .await
+            .expect("handle_admin_peer não respondeu antes do timeout")
+            .expect("erro de leitura ao aguardar resposta fail-closed");
+        let elapsed = started.elapsed();
+        writer_task.abort();
+
+        assert!(n > 0, "handle_admin_peer deve enviar resposta fail-closed");
+        assert!(
+            elapsed < admin_read_timeout,
+            "rejeição de payload oversized deve ocorrer antes do timeout (elapsed={elapsed:?})"
+        );
+        let resp: GatewayAdminResponse =
+            serde_json::from_str(line.trim()).expect("resposta JSON válida de handle_admin_peer");
+        assert!(!resp.ok, "payload oversized deve retornar ok=false");
+        assert_eq!(resp.code, FAIL_CLOSED_PAYLOAD_TOO_LARGE);
+        assert!(
+            resp.estop_active,
+            "payload oversized deve manter estop_active=true"
+        );
+        assert_eq!(resp.safety_state, EStopState::ActiveStop);
+        assert!(
+            resp.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("ipc_payload_too_large"),
+            "campo error deve sinalizar ipc_payload_too_large, obtido: {:?}",
+            resp.error
+        );
+    }
+
+    // 2. Cliente admin (send_admin_command): listener respondendo > MAX_SAFETY_IPC_LINE_BYTES
+    //    sem '\n' deve falhar fechado sem leitura ilimitada.
+    let mock_admin_sock = dir.join("mock-oversized-admin.sock");
+    let mock_admin_listener =
+        UnixListener::bind(&mock_admin_sock).expect("vincular mock admin listener");
+    let mock_admin_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = mock_admin_listener.accept().await {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut req_reader = BufReader::new(read_half);
+            let mut req_line = String::new();
+            let _ = req_reader.read_line(&mut req_line).await;
+            let oversized = vec![b'B'; MAX_SAFETY_IPC_LINE_BYTES + 256];
+            let _ = write_half.write_all(&oversized).await;
+            let _ = write_half.flush().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+
+    let started = Instant::now();
+    let admin_client_err = send_admin_command(&mock_admin_sock, &GatewayAdminCommand::Status)
+        .await
+        .expect_err("send_admin_command deve rejeitar resposta oversized em modo fail-closed");
+    let elapsed = started.elapsed();
+    mock_admin_task.abort();
+    assert!(
+        admin_client_err.contains(FAIL_CLOSED_PAYLOAD_TOO_LARGE),
+        "erro de send_admin_command deve conter {FAIL_CLOSED_PAYLOAD_TOO_LARGE}, obtido: {admin_client_err}"
+    );
+    assert!(
+        elapsed < DEFAULT_ADMIN_READ_TIMEOUT,
+        "rejeição em send_admin_command deve ocorrer antes de DEFAULT_ADMIN_READ_TIMEOUT (elapsed={elapsed:?})"
+    );
+
+    // 3. Cliente do daemon (SafetyDaemonClient::send_command): listener respondendo
+    //    > MAX_SAFETY_IPC_LINE_BYTES sem '\n' deve retornar InvalidResponse("ipc_payload_too_large").
+    let mock_daemon_sock = dir.join("mock-oversized-daemon.sock");
+    let mock_daemon_listener =
+        UnixListener::bind(&mock_daemon_sock).expect("vincular mock daemon listener");
+    let mock_daemon_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = mock_daemon_listener.accept().await {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut req_reader = BufReader::new(read_half);
+            let mut req_line = String::new();
+            let _ = req_reader.read_line(&mut req_line).await;
+            let oversized = vec![b'C'; MAX_SAFETY_IPC_LINE_BYTES + 256];
+            let _ = write_half.write_all(&oversized).await;
+            let _ = write_half.flush().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+
+    let client_timeout = Duration::from_secs(2);
+    let oversized_daemon_client = SafetyDaemonClient::new(&mock_daemon_sock, client_timeout);
+    let started = Instant::now();
+    let daemon_err = oversized_daemon_client
+        .send_command(&SafetyIpcCommand::Status)
+        .await
+        .expect_err("SafetyDaemonClient::send_command deve rejeitar resposta oversized");
+    let elapsed = started.elapsed();
+    mock_daemon_task.abort();
+
+    assert!(
+        matches!(
+            daemon_err,
+            SafetyClientError::InvalidResponse(ref msg) if msg == "ipc_payload_too_large"
+        ),
+        "esperado SafetyClientError::InvalidResponse(\"ipc_payload_too_large\"), obtido: {daemon_err:?}"
+    );
+    assert!(
+        elapsed < client_timeout,
+        "rejeição em SafetyDaemonClient::send_command deve ocorrer antes do timeout (elapsed={elapsed:?})"
+    );
+
+    admin_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

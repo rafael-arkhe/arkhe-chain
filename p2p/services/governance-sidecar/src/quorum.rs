@@ -8,8 +8,7 @@ use crate::ledger::{
 };
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{
-    resolve_weight_payload, PromotionMetrics, PromotionRequest, PromotionTracker, WeightChunkStore,
-    REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
+    resolve_weight_payload, PromotionMetrics, PromotionRequest, WeightChunkStore,
 };
 use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry, ReceiptError};
 use arkhe_agi_lean_bridge::{default_library_path, AgiKernelValidator, AuthorityStepDeltaBounds};
@@ -333,7 +332,7 @@ pub struct GovernanceEngine {
     lease_counter: u64,
     policy: AuthorityPolicyManifest,
     constitutional_verifier: ConstitutionalVerifier,
-    promotion_tracker: PromotionTracker,
+    promotion_weight_gates: HashMap<String, WeightMetacognitiveGate>,
     chunk_store: WeightChunkStore,
     lean_kernel: Option<AgiKernelValidator>,
 }
@@ -470,7 +469,7 @@ impl GovernanceEngine {
             lease_counter: 0,
             policy,
             constitutional_verifier,
-            promotion_tracker: PromotionTracker::default(),
+            promotion_weight_gates: HashMap::new(),
             chunk_store: WeightChunkStore::default(),
             lean_kernel,
         })
@@ -921,10 +920,35 @@ impl GovernanceEngine {
         Ok(lease)
     }
 
+    fn build_promotion_weight_gate(&self) -> Result<WeightMetacognitiveGate, GovernanceError> {
+        let gate_policy = WeightGatePolicy::new(
+            self.policy.max_delta_norm,
+            self.policy.max_budget_ratio,
+            self.policy.max_forgetting_tolerance,
+            self.policy.max_cumulative_delta_norm,
+            self.policy.delta_tolerance,
+            self.policy.allowed_scopes.clone(),
+        )
+        .map_err(|err| {
+            GovernanceError::InvalidPolicy(format!(
+                "Política do WeightMetacognitiveGate inválida na promoção: {err}"
+            ))
+        })?;
+        let gate = WeightMetacognitiveGate::with_policy(gate_policy, None, None)
+            .map_err(|err| GovernanceError::WeightGate(err.to_string()))?;
+        if !gate.constitutional_enforcement_mode().is_strict() {
+            return Err(GovernanceError::WeightGate(
+                "FAIL_CLOSED: WeightMetacognitiveGate de promoção exige modo Strict".to_string(),
+            ));
+        }
+        Ok(gate)
+    }
+
     /// Unified RSI promotion verification: resolves weights (inline/content-addressed/chunked),
-    /// recomputes `delta_norm`, `budget_ratio`, and reference-probe `forgetting_estimate` in Rust,
-    /// verifies mandatory `RsiEvidenceBundle`, optional `ConstitutionalUpdatePackage`, and
-    /// authority-owned Lean step-delta bounds, logs to `AuditLedger`, and returns a signed lease.
+    /// delegates constitutional (`Φ_C` Gap-1 + Camada 0) and MG-1..MG-7 weight validation to a
+    /// dedicated `arkhe_metacognition::MetacognitiveGate` in `Strict` mode, verifies mandatory
+    /// `RsiEvidenceBundle`, optional `ConstitutionalUpdatePackage`, and authority-owned Lean
+    /// step-delta bounds, logs to `AuditLedger`, and returns a signed lease.
     pub fn evaluate_promotion(
         &mut self,
         req: PromotionRequest,
@@ -995,16 +1019,28 @@ impl GovernanceEngine {
             }
         };
 
-        let metrics = match self.promotion_tracker.evaluate_weights_and_probes(
-            &req,
-            &before,
-            &after,
-            &self.policy,
-        ) {
-            Ok(m) => m,
-            Err(rejected_metrics) => {
-                let reason = format!("Promoção rejeitada: {}", rejected_metrics.status);
-                let err_code = rejected_metrics.status.clone();
+        if !self.promotion_weight_gates.contains_key(&req.runtime_id) {
+            let new_gate = self.build_promotion_weight_gate()?;
+            self.promotion_weight_gates
+                .insert(req.runtime_id.clone(), new_gate);
+        }
+
+        let weight_proposal = match req.to_weight_gate_proposal(&before, &after) {
+            Ok(p) => p,
+            Err(err) => {
+                let current_cum = self
+                    .promotion_weight_gates
+                    .get(&req.runtime_id)
+                    .map_or(0.0, WeightMetacognitiveGate::cumulative_delta_norm);
+                let metrics = PromotionMetrics {
+                    status: "REJECTED_INVALID_METRICS".to_string(),
+                    recomputed_delta_norm: None,
+                    computed_budget_ratio: None,
+                    computed_forgetting_estimate: None,
+                    model_hash_before: Some(req.model_hash_before.clone()),
+                    model_hash_after: None,
+                    cumulative_delta_norm_after: current_cum,
+                };
                 return self.finalize_promotion_decision(
                     &req.runtime_id,
                     &req.proposal_id,
@@ -1012,15 +1048,76 @@ impl GovernanceEngine {
                     Digest32::ZERO.to_hex(),
                     false,
                     GateAction::Rollback,
-                    reason,
-                    Some(err_code),
-                    rejected_metrics,
+                    format!("Falha ao adaptar PromotionRequest para WeightGateProposal: {err}"),
+                    Some(err),
+                    metrics,
                     phi_c_verdict,
                     constitution_sha256.as_deref(),
                     now,
                 );
             }
         };
+
+        let (weight_decision, snapshot_before, cumulative_after, computed_budget_ratio) = {
+            let max_cum = self.policy.max_cumulative_delta_norm;
+            let gate = self
+                .promotion_weight_gates
+                .get_mut(&req.runtime_id)
+                .ok_or_else(|| {
+                    GovernanceError::WeightGate(format!(
+                        "portão de promoção não inicializado para runtime '{}'",
+                        req.runtime_id
+                    ))
+                })?;
+            if !gate.constitutional_enforcement_mode().is_strict() {
+                return Err(GovernanceError::WeightGate(
+                    "FAIL_CLOSED: WeightMetacognitiveGate de promoção fora do modo Strict"
+                        .to_string(),
+                ));
+            }
+            let snapshot_before = gate.capture_state();
+            let prev_cum = gate.cumulative_delta_norm();
+            let decision = gate.evaluate_proposal(&weight_proposal);
+            let cum_after = gate.cumulative_delta_norm();
+            let budget_ratio = decision.recomputed_delta_norm.map(|delta| {
+                let projected = if decision.approved {
+                    cum_after
+                } else {
+                    prev_cum + delta
+                };
+                projected / max_cum
+            });
+            (decision, snapshot_before, cum_after, budget_ratio)
+        };
+
+        let metrics = PromotionMetrics {
+            status: weight_decision.status.clone(),
+            recomputed_delta_norm: weight_decision.recomputed_delta_norm,
+            computed_budget_ratio,
+            computed_forgetting_estimate: weight_proposal.verified_forgetting_estimate,
+            model_hash_before: weight_proposal.model_hash_before.clone(),
+            model_hash_after: weight_decision.model_hash_after.clone(),
+            cumulative_delta_norm_after: cumulative_after,
+        };
+
+        if !weight_decision.approved {
+            let reason = format!("Promoção rejeitada: {}", metrics.status);
+            let err_code = metrics.status.clone();
+            return self.finalize_promotion_decision(
+                &req.runtime_id,
+                &req.proposal_id,
+                &req.model_hash_before,
+                Digest32::ZERO.to_hex(),
+                false,
+                GateAction::Rollback,
+                reason,
+                Some(err_code),
+                metrics,
+                phi_c_verdict,
+                constitution_sha256.as_deref(),
+                now,
+            );
+        }
 
         // Mandatory RsiEvidenceBundle + optional profile/constraints verification.
         let promotion_checkpoint_digest = metrics
@@ -1037,8 +1134,15 @@ impl GovernanceEngine {
                     self.lean_kernel.as_ref(),
                 );
                 if !gate_decision.allowed {
+                    if let Some(gate) = self.promotion_weight_gates.get_mut(&req.runtime_id) {
+                        let _ = gate.restore_state(snapshot_before);
+                    }
                     let mut rejected = metrics;
                     rejected.status = "REJECTED_GATE_DENIED".to_string();
+                    rejected.cumulative_delta_norm_after = self
+                        .promotion_weight_gates
+                        .get(&req.runtime_id)
+                        .map_or(0.0, WeightMetacognitiveGate::cumulative_delta_norm);
                     return self.finalize_promotion_decision(
                         &req.runtime_id,
                         &req.proposal_id,
@@ -1059,8 +1163,15 @@ impl GovernanceEngine {
                     .unwrap_or_else(|| Digest32::ZERO.to_hex())
             } else {
                 let Some(bundle) = req.evidence_bundle.as_ref() else {
+                    if let Some(gate) = self.promotion_weight_gates.get_mut(&req.runtime_id) {
+                        let _ = gate.restore_state(snapshot_before);
+                    }
                     let mut rejected = metrics;
                     rejected.status = "REJECTED_MISSING_EVIDENCE_BUNDLE".to_string();
+                    rejected.cumulative_delta_norm_after = self
+                        .promotion_weight_gates
+                        .get(&req.runtime_id)
+                        .map_or(0.0, WeightMetacognitiveGate::cumulative_delta_norm);
                     return self.finalize_promotion_decision(
                         &req.runtime_id,
                         &req.proposal_id,
@@ -1083,8 +1194,15 @@ impl GovernanceEngine {
                 ) {
                     Ok(h) => h,
                     Err(err) => {
+                        if let Some(gate) = self.promotion_weight_gates.get_mut(&req.runtime_id) {
+                            let _ = gate.restore_state(snapshot_before);
+                        }
                         let mut rejected = metrics;
                         rejected.status = "REJECTED_INVALID_EVIDENCE_BUNDLE".to_string();
+                        rejected.cumulative_delta_norm_after = self
+                            .promotion_weight_gates
+                            .get(&req.runtime_id)
+                            .map_or(0.0, WeightMetacognitiveGate::cumulative_delta_norm);
                         return self.finalize_promotion_decision(
                             &req.runtime_id,
                             &req.proposal_id,
@@ -1113,8 +1231,15 @@ impl GovernanceEngine {
                     .verify_package(const_pkg, &mut *replay_journal, now)
             };
             if let Err(err) = verify_res {
+                if let Some(gate) = self.promotion_weight_gates.get_mut(&req.runtime_id) {
+                    let _ = gate.restore_state(snapshot_before);
+                }
                 let mut rejected = metrics;
                 rejected.status = "REJECTED_CONSTITUTIONAL_VIOLATION".to_string();
+                rejected.cumulative_delta_norm_after = self
+                    .promotion_weight_gates
+                    .get(&req.runtime_id)
+                    .map_or(0.0, WeightMetacognitiveGate::cumulative_delta_norm);
                 return self.finalize_promotion_decision(
                     &req.runtime_id,
                     &req.proposal_id,
@@ -1132,139 +1257,6 @@ impl GovernanceEngine {
             }
         }
 
-        // Validação fail-closed da banda constitucional Φ_C Gap-1 (0.577350 < Φ_C <= 0.999900)
-        // e das restrições éticas não-predatórias ancoradas na Camada 0 (CONSTITUTION-v1.json)
-        // antes de mutar `promotion_tracker` ou assinar `GateDecisionLease` Ed25519 autorizado.
-        match phi_c_verdict {
-            PhiCBoundaryVerdict::Pass => {}
-            PhiCBoundaryVerdict::Fail => {
-                let mut rejected = metrics;
-                rejected.status = REJECTED_PHI_C_OUT_OF_BAND.to_string();
-                return self.finalize_promotion_decision(
-                    &req.runtime_id,
-                    &req.proposal_id,
-                    &req.model_hash_before,
-                    evidence_hash,
-                    false,
-                    GateAction::Rollback,
-                    "Coerência constitucional Φ_C fora da banda Gap-1 (0.577350 < Φ_C <= 0.999900)."
-                        .to_string(),
-                    Some("phi_c_out_of_band".to_string()),
-                    rejected,
-                    PhiCBoundaryVerdict::Fail,
-                    constitution_sha256.as_deref(),
-                    now,
-                );
-            }
-            PhiCBoundaryVerdict::Inconclusive => {
-                let mut rejected = metrics;
-                rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
-                return self.finalize_promotion_decision(
-                    &req.runtime_id,
-                    &req.proposal_id,
-                    &req.model_hash_before,
-                    evidence_hash,
-                    false,
-                    GateAction::Rollback,
-                    "Coerência constitucional Φ_C ausente ou não finita (fail-closed).".to_string(),
-                    Some("phi_c_inconclusive".to_string()),
-                    rejected,
-                    PhiCBoundaryVerdict::Inconclusive,
-                    constitution_sha256.as_deref(),
-                    now,
-                );
-            }
-        }
-
-        let Some(effect) = req.declared_effect.as_deref() else {
-            let mut rejected = metrics;
-            rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
-            return self.finalize_promotion_decision(
-                &req.runtime_id,
-                &req.proposal_id,
-                &req.model_hash_before,
-                evidence_hash,
-                false,
-                GateAction::Rollback,
-                "Efeito declarado obrigatório (declared_effect) ausente na promoção (Camada 0)."
-                    .to_string(),
-                Some("missing_declared_effect".to_string()),
-                rejected,
-                PhiCBoundaryVerdict::Inconclusive,
-                constitution_sha256.as_deref(),
-                now,
-            );
-        };
-
-        let anchor = match constitution_anchor {
-            Ok(anchor) => anchor,
-            Err(err) => {
-                let mut rejected = metrics;
-                rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
-                return self.finalize_promotion_decision(
-                    &req.runtime_id,
-                    &req.proposal_id,
-                    &req.model_hash_before,
-                    evidence_hash,
-                    false,
-                    GateAction::Rollback,
-                    format!("Âncora constitucional Camada 0 indisponível: {err}"),
-                    Some(err),
-                    rejected,
-                    PhiCBoundaryVerdict::Inconclusive,
-                    None,
-                    now,
-                );
-            }
-        };
-
-        let non_predatory = anchor.check_non_predatory(effect, Some(&req.target_scope));
-        match non_predatory.verdict {
-            PhiCBoundaryVerdict::Pass => {}
-            PhiCBoundaryVerdict::Fail => {
-                let mut rejected = metrics;
-                rejected.status = REJECTED_NON_PREDATORY_VIOLATION.to_string();
-                return self.finalize_promotion_decision(
-                    &req.runtime_id,
-                    &req.proposal_id,
-                    &req.model_hash_before,
-                    evidence_hash,
-                    false,
-                    GateAction::Rollback,
-                    format!(
-                        "Violação ética não-predatória da Camada 0: {:?}",
-                        non_predatory.violation
-                    ),
-                    Some("non_predatory_violation".to_string()),
-                    rejected,
-                    PhiCBoundaryVerdict::Fail,
-                    Some(non_predatory.constitution_sha256.as_str()),
-                    now,
-                );
-            }
-            PhiCBoundaryVerdict::Inconclusive => {
-                let mut rejected = metrics;
-                rejected.status = REJECTED_PHI_C_INCONCLUSIVE.to_string();
-                return self.finalize_promotion_decision(
-                    &req.runtime_id,
-                    &req.proposal_id,
-                    &req.model_hash_before,
-                    evidence_hash,
-                    false,
-                    GateAction::Rollback,
-                    "Verificação ética não-predatória da Camada 0 inconclusiva (fail-closed)."
-                        .to_string(),
-                    Some("non_predatory_inconclusive".to_string()),
-                    rejected,
-                    PhiCBoundaryVerdict::Inconclusive,
-                    Some(non_predatory.constitution_sha256.as_str()),
-                    now,
-                );
-            }
-        }
-
-        self.promotion_tracker
-            .commit_approval(&req.runtime_id, &req.proposal_id, &metrics);
         let checkpoint_digest = metrics
             .model_hash_after
             .clone()
@@ -1280,8 +1272,8 @@ impl GovernanceEngine {
             "Promoção RSI autorizada pela autoridade Rust.".to_string(),
             None,
             metrics,
-            PhiCBoundaryVerdict::Pass,
-            Some(non_predatory.constitution_sha256.as_str()),
+            phi_c_verdict,
+            constitution_sha256.as_deref(),
             now,
         )
     }

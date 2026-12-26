@@ -292,7 +292,7 @@ class RustAuthorityClient:
         self, proposal: SelfImprovementProposal
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Delega avaliação de promoção à autoridade Rust e retorna `(lease, metrics)`."""
-        phi_c_payload: float | None = (
+        phi_c_value: float | None = (
             float(proposal.phi_c)
             if proposal.phi_c is not None and _is_valid_real_number(proposal.phi_c)
             else None
@@ -308,7 +308,7 @@ class RustAuthorityClient:
             "evidence_bundle": proposal.evidence_bundle,
             "constitutional_update": proposal.constitutional_update,
             "reference_probes": proposal.reference_probes,
-            "phi_c": phi_c_payload,
+            "phi_c": phi_c_value,
             "declared_effect": proposal.declared_effect,
         }
         resp = self.send({"type": "evaluate_promotion", "request": req})
