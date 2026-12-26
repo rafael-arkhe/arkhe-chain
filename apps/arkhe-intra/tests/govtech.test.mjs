@@ -11,8 +11,9 @@ process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-govtech-test-'
 const cwd=fileURLToPath(new URL('..',import.meta.url));
 execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
 const {handle}=await import('../lib/http.mjs');
+const {accounts,publicUser}=await import('../lib/auth.mjs');
 const {db,transaction}=await import('../lib/store.mjs');
-const {govEventIntegrity,govState,GOV_STATE_EVENT_LIMIT,GOV_STATE_CASE_LIMIT,GOV_STATE_JOURNAL_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
+const {govState,govCreate,govSettings,govChallenge,govAction,govEventIntegrity,GOV_STATE_EVENT_LIMIT,GOV_STATE_CASE_LIMIT,GOV_STATE_JOURNAL_LIMIT,purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
 const {verifyGovBundle}=await import('../public/govtech/verify.mjs');
 const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
 const cookies={},origin='http://127.0.0.1:3003';
@@ -545,4 +546,123 @@ test('GovTech: init executa DDL uma única vez por (connection, key) e permanece
   conn.close();
   conn2.close();
  }
+});
+
+test('GovTech: govState e govSettings usam índices SQLite sem SCAN em gov_cases/gov_journal e preservam isolamento por autor',()=>{
+ const allUsers=accounts().map(publicUser);
+ const ownerUser=allUsers.find(u=>u.role==='owner');
+ const authorUser=allUsers.find(u=>u.role==='author');
+ const reviewerUser=allUsers.find(u=>u.role==='reviewer');
+ assert.ok(ownerUser&&authorUser&&reviewerUser,'usuários padrão owner/author/reviewer devem existir');
+ const reviewerPrivateKey=readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'reviewer.private.pem'));
+ const approveDirect=caseRecord=>{
+  const ch=govChallenge(reviewerUser,caseRecord.id);
+  const signature=sign(null,Buffer.from(ch.statement),reviewerPrivateKey).toString('base64');
+  return govAction(reviewerUser,caseRecord.id,{revision:caseRecord.revision,action:'approve',statement:ch.statement,signature});
+ };
+
+ // Garante inicialização do schema GovTech na conexão principal
+ govState(ownerUser);
+
+ // 1. Contrato de índices de expressão em gov_cases
+ const govIndexes=db()
+  .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='gov_cases' AND name IN ('gov_cases_author_id','gov_cases_status_agency')")
+  .all()
+  .map(row=>row.name);
+ assert.ok(govIndexes.includes('gov_cases_author_id'),`índice ausente: gov_cases_author_id (${govIndexes.join(', ')})`);
+ assert.ok(govIndexes.includes('gov_cases_status_agency'),`índice ausente: gov_cases_status_agency (${govIndexes.join(', ')})`);
+
+ // 2. Contrato de planos EXPLAIN QUERY PLAN sem SCAN em gov_cases nem gov_journal
+ const authorCasesPlan=db()
+  .prepare("EXPLAIN QUERY PLAN SELECT value FROM gov_cases WHERE json_extract(value, '$.authorId') = ? ORDER BY rowid DESC")
+  .all('author-probe')
+  .map(row=>row.detail)
+  .join('\n');
+ assert.ok(authorCasesPlan.includes('SEARCH gov_cases USING INDEX gov_cases_author_id'),`plano inesperado para gov_cases por autor:\n${authorCasesPlan}`);
+ assert.equal(authorCasesPlan.includes('SCAN gov_cases'),false,`SCAN gov_cases proibido:\n${authorCasesPlan}`);
+
+ const authorJournalPlan=db()
+  .prepare("EXPLAIN QUERY PLAN SELECT j.value FROM gov_journal j JOIN gov_cases c ON c.id = j.case_id WHERE json_extract(c.value, '$.authorId') = ? ORDER BY j.rowid DESC")
+  .all('author-probe')
+  .map(row=>row.detail)
+  .join('\n');
+ assert.ok(authorJournalPlan.includes('SEARCH c USING INDEX gov_cases_author_id'),`plano inesperado para JOIN gov_cases:\n${authorJournalPlan}`);
+ assert.ok(authorJournalPlan.includes('SEARCH j USING INDEX sqlite_autoindex_gov_journal_2'),`plano inesperado para JOIN gov_journal:\n${authorJournalPlan}`);
+ assert.equal(/\bSCAN (?:gov_cases|gov_journal|c|j)\b/.test(authorJournalPlan),false,`SCAN proibido no JOIN gov_journal:\n${authorJournalPlan}`);
+
+ const stopCasesPlan=db()
+  .prepare("EXPLAIN QUERY PLAN SELECT value FROM gov_cases WHERE json_extract(value, '$.status') = 'authorized' ORDER BY rowid DESC")
+  .all()
+  .map(row=>row.detail)
+  .join('\n');
+ assert.ok(stopCasesPlan.includes('SEARCH gov_cases USING INDEX gov_cases_status_agency'),`plano inesperado para stop:\n${stopCasesPlan}`);
+ assert.equal(stopCasesPlan.includes('SCAN gov_cases'),false,`SCAN gov_cases proibido em stop:\n${stopCasesPlan}`);
+
+ const policyCasesPlan=db()
+  .prepare("EXPLAIN QUERY PLAN SELECT value FROM gov_cases WHERE json_extract(value, '$.status') = 'authorized' AND json_extract(value, '$.agency') = ? ORDER BY rowid DESC")
+  .all('inovacao')
+  .map(row=>row.detail)
+  .join('\n');
+ assert.ok(policyCasesPlan.includes('SEARCH gov_cases USING INDEX gov_cases_status_agency'),`plano inesperado para policy:\n${policyCasesPlan}`);
+ assert.equal(policyCasesPlan.includes('SCAN gov_cases'),false,`SCAN gov_cases proibido em policy:\n${policyCasesPlan}`);
+
+ // 3. Isolamento fail-closed por autor em gov_cases e gov_journal + visibilidade integral para owner/reviewer
+ let ownerExecCase=govCreate(ownerUser,{...proposal,reference:'SYNTH-2026/IDX-OWNER-EXEC',agency:'fazenda',title:'Execução restrita de governança'});
+ ownerExecCase=govAction(ownerUser,ownerExecCase.id,{revision:ownerExecCase.revision,action:'submit'});
+ ownerExecCase=approveDirect(ownerExecCase);
+ ownerExecCase=govAction(ownerUser,ownerExecCase.id,{revision:ownerExecCase.revision,action:'execute'});
+ assert.equal(ownerExecCase.status,'executed');
+
+ let authorExecCase=govCreate(authorUser,{...proposal,reference:'SYNTH-2026/IDX-AUTHOR-EXEC',agency:'inovacao',title:'Execução restrita de autoria'});
+ authorExecCase=govAction(authorUser,authorExecCase.id,{revision:authorExecCase.revision,action:'submit'});
+ authorExecCase=approveDirect(authorExecCase);
+ authorExecCase=govAction(ownerUser,authorExecCase.id,{revision:authorExecCase.revision,action:'execute'});
+ assert.equal(authorExecCase.status,'executed');
+
+ const authorState=govState(authorUser);
+ const ownerState=govState(ownerUser);
+ const reviewerState=govState(reviewerUser);
+
+ // Autor vê somente seus próprios casos e entradas de gov_journal (nunca vaza journal de outro autor)
+ assert.ok(authorState.cases.some(item=>item.id===authorExecCase.id));
+ assert.equal(authorState.cases.some(item=>item.id===ownerExecCase.id),false);
+ assert.equal(authorState.cases.every(item=>item.authorId===authorUser.id),true);
+ assert.ok(authorState.journal.some(entry=>entry.caseId===authorExecCase.id));
+ assert.equal(authorState.journal.some(entry=>entry.caseId===ownerExecCase.id),false,'author não pode receber gov_journal de outro autor');
+ assert.deepEqual(authorState.events,[]);
+
+ // owner e reviewer mantêm visibilidade integral e limite determinístico de eventos
+ for(const elevatedState of [ownerState,reviewerState]){
+  assert.ok(elevatedState.cases.some(item=>item.id===ownerExecCase.id));
+  assert.ok(elevatedState.cases.some(item=>item.id===authorExecCase.id));
+  assert.ok(elevatedState.journal.some(entry=>entry.caseId===ownerExecCase.id));
+  assert.ok(elevatedState.journal.some(entry=>entry.caseId===authorExecCase.id));
+  assert.ok(elevatedState.events.length<=GOV_STATE_EVENT_LIMIT);
+  assert.equal(elevatedState.integrity,true);
+ }
+
+ // 4. govSettings (policy e stop) usa consultas indexadas mantendo escopo por órgão e integridade de gov_events
+ let fazendaAuth=govCreate(authorUser,{...proposal,reference:'SYNTH-2026/IDX-FAZENDA',agency:'fazenda',title:'Autorizado fazenda para teste de índice'});
+ fazendaAuth=govAction(authorUser,fazendaAuth.id,{revision:fazendaAuth.revision,action:'submit'});
+ fazendaAuth=approveDirect(fazendaAuth);
+ assert.equal(fazendaAuth.status,'authorized');
+
+ let seadAuth=govCreate(ownerUser,{...proposal,reference:'SYNTH-2026/IDX-SEAD',agency:'administracao',title:'Autorizado administração para teste de índice'});
+ seadAuth=govAction(ownerUser,seadAuth.id,{revision:seadAuth.revision,action:'submit'});
+ seadAuth=approveDirect(seadAuth);
+ assert.equal(seadAuth.status,'authorized');
+
+ const cfgBefore=govState(ownerUser).config;
+ const policyCfg=govSettings(ownerUser,{action:'policy',revision:cfgBefore.revision,agency:'fazenda',limit:8000000,humanAbove:400000});
+ const afterPolicyCases=govState(ownerUser).cases;
+ assert.equal(afterPolicyCases.find(item=>item.id===fazendaAuth.id).status,'revalidation_required');
+ assert.equal(afterPolicyCases.find(item=>item.id===seadAuth.id).status,'authorized');
+
+ const stopCfg=govSettings(ownerUser,{action:'stop',revision:policyCfg.revision,stopped:true});
+ const afterStopCases=govState(ownerUser).cases;
+ assert.equal(afterStopCases.find(item=>item.id===seadAuth.id).status,'revalidation_required');
+
+ // Retoma operação normal e confirma integridade da cadeia gov_events
+ govSettings(ownerUser,{action:'stop',revision:stopCfg.revision,stopped:false});
+ assert.equal(govEventIntegrity(db()),true);
 });
