@@ -165,6 +165,25 @@ SEVERITY_TO_SEV_LEVEL: dict[str, str] = {
     "sev3": "SEV-3",
 }
 
+_SEV_LEVEL_RANK: dict[str, int] = {
+    "SEV-1": 1,
+    "SEV-2": 2,
+    "SEV-3": 3,
+}
+
+
+def _resolve_effective_severity_level(
+    *,
+    alertname: str,
+    severity: str,
+    category: str,
+) -> str:
+    """Resolve o nível SEV efetivo com piso imutável SEV-1 para alertas TRACE L5 obrigatórios."""
+    if alertname in MANDATORY_L5_ALERTNAMES or category in MANDATORY_L5_CATEGORIES:
+        return "SEV-1"
+    return SEVERITY_TO_SEV_LEVEL.get(severity.strip().lower(), "SEV-1")
+
+
 PROHIBITED_DESTRUCTIVE_COMMANDS: tuple[str, ...] = (
     "kubectl delete pod",
     "kubectl delete pods",
@@ -243,10 +262,7 @@ class AlertContext:
     @property
     def requires_l5(self) -> bool:
         """Indica se o alerta exige contenção obrigatória TRACE L5."""
-        return (
-            self.category in MANDATORY_L5_CATEGORIES
-            or self.alertname in MANDATORY_L5_ALERTNAMES
-        )
+        return self.category in MANDATORY_L5_CATEGORIES or self.alertname in MANDATORY_L5_ALERTNAMES
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -931,7 +947,6 @@ def _verify_timeline(
     max_mttr_seconds: float | None = None,
     alert_meta: dict[str, Any] | None = None,
 ) -> None:
-    _ = alert_meta
     rel = "timeline.json"
     required_ts = ("detected_at", "alerted_at", "contained_at")
     parsed_ts: dict[str, datetime] = {}
@@ -1040,10 +1055,61 @@ def _verify_timeline(
         )
         max_mttr_seconds = None
 
+    expected_ceiling: float | None = None
+    if isinstance(alert_meta, dict):
+        meta_alertname = str(alert_meta.get("alertname", "")).strip()
+        meta_severity = str(alert_meta.get("severity", "")).strip().lower()
+        meta_category = str(alert_meta.get("category", "")).strip()
+        expected_sev = _resolve_effective_severity_level(
+            alertname=meta_alertname,
+            severity=meta_severity,
+            category=meta_category,
+        )
+        recorded_sev = str(alert_meta.get("severity_level", "")).strip().upper()
+        if recorded_sev and recorded_sev != expected_sev:
+            findings.append(
+                VerificationFinding(
+                    code=TIMELINE_SEVERITY_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"severity_level registrado ({recorded_sev!r}) diverge da severidade "
+                        f"canônica esperada ({expected_sev!r}) para '{meta_alertname}'."
+                    ),
+                )
+            )
+        expected_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS[expected_sev]
+        declared_ceilings = [
+            float(raw_c)
+            for raw_c in (
+                timeline.get("playbook_containment_ceiling_seconds"),
+                timeline.get("playbook_mttr_ceiling_seconds"),
+            )
+            if isinstance(raw_c, (int, float))
+            and not isinstance(raw_c, bool)
+            and math.isfinite(raw_c)
+        ]
+        if declared_ceilings and max(declared_ceilings) > expected_ceiling:
+            findings.append(
+                VerificationFinding(
+                    code=TIMELINE_CEILING_INFLATED_CODE,
+                    path=rel,
+                    message=(
+                        f"playbook_containment_ceiling_seconds ({max(declared_ceilings)}s) "
+                        f"excede o teto canônico para {expected_sev} ({expected_ceiling}s)."
+                    ),
+                )
+            )
+
     if mttr_finite:
         effective_ceiling: float | None = None
         if ceiling_finite:
             effective_ceiling = float(ceiling)
+        if expected_ceiling is not None:
+            effective_ceiling = (
+                min(effective_ceiling, expected_ceiling)
+                if effective_ceiling is not None
+                else expected_ceiling
+            )
         if max_mttr_seconds is not None:
             effective_ceiling = (
                 min(effective_ceiling, max_mttr_seconds)
@@ -1252,7 +1318,12 @@ def verify_forensic_bundle(
     if timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
-            _verify_timeline(timeline_doc, findings, max_mttr_seconds=max_mttr_seconds)
+            _verify_timeline(
+                timeline_doc,
+                findings,
+                max_mttr_seconds=max_mttr_seconds,
+                alert_meta=alert_meta,
+            )
 
     return VerificationResult(
         ok=len(findings) == 0,
@@ -1331,17 +1402,57 @@ def _select_primary_firing_alert(
     *,
     default_status: str = "firing",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Contrato do seletor determinístico multi-alerta (implementação completa no commit seguinte)."""
-    _ = default_status
-    if not alerts or not isinstance(alerts[0], dict):
-        raise ValueError(
-            "Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'."
+    """Filtra alertas firing e seleciona deterministicamente o mais crítico (L5 > SEV-1 > SEV-2 > SEV-3)."""
+    if not alerts or not all(isinstance(item, dict) for item in alerts):
+        raise ValueError("Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'.")
+
+    fallback_status = default_status.strip().lower() if default_status.strip() else "firing"
+    firing_candidates: list[tuple[tuple[bool, int, str, str], str, dict[str, Any]]] = []
+    resolved_count = 0
+
+    for idx, item in enumerate(alerts):
+        raw_status = item.get("status")
+        status_str = (
+            str(raw_status).strip().lower()
+            if raw_status is not None and str(raw_status).strip()
+            else fallback_status
         )
-    return alerts[0], {
-        "firing_alerts_count": len(alerts),
-        "resolved_alerts_ignored": 0,
-        "suppressed_alerts_count": max(0, len(alerts) - 1),
-        "secondary_alertnames": (),
+        if status_str == "resolved":
+            resolved_count += 1
+            continue
+
+        labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
+        cand_alertname = str(labels.get("alertname", "")).strip()
+        cand_severity = str(labels.get("severity", "")).strip().lower()
+        cand_category = str(labels.get("category", "")).strip()
+        is_mandatory_l5 = (
+            cand_alertname in MANDATORY_L5_ALERTNAMES or cand_category in MANDATORY_L5_CATEGORIES
+        )
+        cand_sev_level = _resolve_effective_severity_level(
+            alertname=cand_alertname,
+            severity=cand_severity,
+            category=cand_category,
+        )
+        severity_rank = _SEV_LEVEL_RANK.get(cand_sev_level, 1)
+        fingerprint = str(item.get("fingerprint") or "").strip()
+        fingerprint_or_index = fingerprint if fingerprint else f"{idx:06d}"
+        sort_key = (not is_mandatory_l5, severity_rank, cand_alertname, fingerprint_or_index)
+        firing_candidates.append((sort_key, cand_alertname, item))
+
+    if not firing_candidates:
+        raise ValueError(
+            f"{NO_FIRING_ALERTS_CODE}: Webhook Alertmanager contém apenas alertas 'resolved' "
+            f"({resolved_count} ignorado(s))."
+        )
+
+    firing_candidates.sort(key=lambda entry: entry[0])
+    primary = firing_candidates[0][2]
+    secondary_names = tuple(name for _, name, _ in firing_candidates[1:] if name)
+    return primary, {
+        "firing_alerts_count": len(firing_candidates),
+        "resolved_alerts_ignored": resolved_count,
+        "suppressed_alerts_count": len(firing_candidates) - 1,
+        "secondary_alertnames": secondary_names,
     }
 
 
@@ -1351,23 +1462,32 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
         raise ValueError("Payload de alerta deve ser um objeto JSON.")
 
     if isinstance(payload.get("alerts"), list):
-        alerts = payload["alerts"]
-        if not alerts or not isinstance(alerts[0], dict):
-            raise ValueError(
-                "Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'."
-            )
-        primary = alerts[0]
+        default_status = str(payload.get("status") or "firing").strip().lower()
+        primary, selection_meta = _select_primary_firing_alert(
+            payload["alerts"],
+            default_status=default_status,
+        )
         labels = primary.get("labels") if isinstance(primary.get("labels"), dict) else {}
         annotations = (
             primary.get("annotations") if isinstance(primary.get("annotations"), dict) else {}
         )
         starts_at_raw = primary.get("startsAt") or payload.get("startsAt")
     else:
+        if str(payload.get("status", "firing")).strip().lower() == "resolved":
+            raise ValueError(
+                f"{NO_FIRING_ALERTS_CODE}: Payload de alerta plano possui status 'resolved'."
+            )
         labels = payload
         annotations = (
             payload.get("annotations") if isinstance(payload.get("annotations"), dict) else {}
         )
         starts_at_raw = payload.get("startsAt")
+        selection_meta = {
+            "firing_alerts_count": 1,
+            "resolved_alerts_ignored": 0,
+            "suppressed_alerts_count": 0,
+            "secondary_alertnames": (),
+        }
 
     alertname = str(labels.get("alertname", "")).strip()
     severity = str(labels.get("severity", "")).strip().lower()
@@ -1378,7 +1498,11 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
         )
 
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
-    sev_level = SEVERITY_TO_SEV_LEVEL.get(severity, "SEV-1")
+    sev_level = _resolve_effective_severity_level(
+        alertname=alertname,
+        severity=severity,
+        category=category,
+    )
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
@@ -1440,6 +1564,10 @@ def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> Al
         instance=instance,
         decision=decision,
         tenant_id=tenant_id,
+        firing_alerts_count=int(selection_meta["firing_alerts_count"]),
+        resolved_alerts_ignored=int(selection_meta["resolved_alerts_ignored"]),
+        suppressed_alerts_count=int(selection_meta["suppressed_alerts_count"]),
+        secondary_alertnames=tuple(selection_meta["secondary_alertnames"]),
     )
 
 
@@ -1498,7 +1626,9 @@ def _execute_kubernetes_containment(
 
     for cmd in commands:
         exec_cmd = [kubectl, *cmd[1:]]
-        stdin_payload = json.dumps(network_policy) if "-f" in cmd and "-" in cmd else None
+        stdin_payload = (
+            json.dumps(network_policy, allow_nan=False) if "-f" in cmd and "-" in cmd else None
+        )
         res = subprocess.run(
             exec_cmd,
             input=stdin_payload,
@@ -1576,7 +1706,7 @@ def _execute_runtime_containment(
         "halt_file": str(halt_file),
     }
     revocation_file.write_text(
-        json.dumps(revocation_payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     return {
@@ -1625,7 +1755,7 @@ def _execute_tenant_containment(
         "contained_at": contained_at_iso,
     }
     containment_file.write_text(
-        json.dumps(containment_payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(containment_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
@@ -1646,7 +1776,7 @@ def _execute_tenant_containment(
         "containment_file": str(containment_file),
     }
     revocation_file.write_text(
-        json.dumps(revocation_payload, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     return {
@@ -2036,10 +2166,11 @@ def execute_incident_response(
     if run_recovery_drill:
         drill_report = run_security_recovery_drill(drill_script=drill_script)
 
+    canonical_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(alert.severity_level, 300.0)
     playbook_ceiling = (
-        max_mttr_seconds
+        min(max_mttr_seconds, canonical_ceiling)
         if max_mttr_seconds is not None
-        else PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(alert.severity_level, 300.0)
+        else canonical_ceiling
     )
     mttd_seconds = round((alerted_dt - detected_dt).total_seconds(), 3)
     mttr_seconds = round((contained_dt - alerted_dt).total_seconds(), 3)
@@ -2074,6 +2205,10 @@ def execute_incident_response(
             "mode": mode,
             "preserve_evidence_before_termination": True,
             "alert": alert.to_dict(),
+            "firing_alerts_count": alert.firing_alerts_count,
+            "resolved_alerts_ignored": alert.resolved_alerts_ignored,
+            "suppressed_alerts_count": alert.suppressed_alerts_count,
+            "secondary_alertnames": list(alert.secondary_alertnames),
             "playbook_containment_ceiling_seconds": playbook_ceiling,
             "playbook_mttr_ceiling_seconds": playbook_ceiling,
             "recovery_drill": drill_report,
@@ -2121,26 +2256,26 @@ def execute_incident_response(
     process_snapshot = _capture_process_socket_snapshot(alert, mode=mode)
 
     (output_dir / "incident-metadata.json").write_text(
-        json.dumps(incident_metadata, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(incident_metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     (output_dir / "quarantine-plan.json").write_text(
-        json.dumps(quarantine_plan, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(quarantine_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     (output_dir / "logs-redacted.log").write_text(logs_redacted, encoding="utf-8")
     (output_dir / "process-socket-snapshot.json").write_text(
-        json.dumps(process_snapshot, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(process_snapshot, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     (output_dir / "timeline.json").write_text(
-        json.dumps(timeline.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        json.dumps(timeline.to_dict(), indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
     sha256_manifest = build_sha256sums_manifest(output_dir, generated_at=contained_iso)
     (output_dir / SHA256SUMS_FILENAME).write_text(
-        json.dumps(sha256_manifest, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(sha256_manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
@@ -2246,7 +2381,7 @@ def main(argv: list[str] | None = None) -> int:
             max_mttr_seconds=args.max_mttr_seconds,
         )
         if args.json:
-            print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+            print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         elif result.ok:
             print(
                 f"OK: Bundle forense íntegro ({result.verified_files} arquivos verificados "
@@ -2293,7 +2428,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.json:
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        print(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False))
     elif verification.ok:
         print(
             f"OK: Contenção ({args.mode}) e bundle forense gerados e verificados em "
