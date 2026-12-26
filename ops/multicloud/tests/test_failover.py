@@ -6,10 +6,14 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evidence"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+_MULTICLOUD_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_MULTICLOUD_DIR / "evidence"))
+sys.path.insert(0, str(_MULTICLOUD_DIR / "scripts"))
 from failover import STEPS, drill, load_failover_config  # noqa: E402
-from strict_io import StrictDuplicateKeyError, StrictNonFiniteNumberError  # noqa: E402
+from strict_io import (  # noqa: E402
+    StrictDuplicateKeyError,
+    StrictNonFiniteNumberError,
+)
 
 
 class FailoverTests(unittest.TestCase):
@@ -80,8 +84,15 @@ class FailoverTests(unittest.TestCase):
         self.assertEqual(self.ran, [])
 
 
-def test_failover_rejects_duplicate_and_nan_config(tmp_path):
-    commands_json = json.dumps({s: [s] for s in STEPS})
+def test_failover_rejects_duplicate_and_nan_config(tmp_path: Path) -> None:
+    """Rejeita chave duplicada 'environment' e 'extra': NaN em modo fail-closed antes de drill()."""
+    marker = tmp_path / "drill_executed.marker"
+    touch_cmd = [
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')",
+    ]
+    commands_json = json.dumps({step: touch_cmd for step in STEPS})
 
     valid_cfg = tmp_path / "valid.json"
     valid_cfg.write_text(
@@ -91,20 +102,37 @@ def test_failover_rejects_duplicate_and_nan_config(tmp_path):
     loaded = load_failover_config(valid_cfg)
     assert loaded["environment"] == "staging"
 
-    dup_cfg = tmp_path / "dup.json"
-    dup_cfg.write_text(
+    duplicate_env_cfg = tmp_path / "duplicate_env.json"
+    duplicate_env_cfg.write_text(
         '{"environment": "production", "environment": "staging", '
         f'"commands": {commands_json}, "failover_timeout_seconds": 10}}',
         encoding="utf-8",
     )
-    with pytest.raises(StrictDuplicateKeyError):
-        load_failover_config(dup_cfg)
 
-    nan_cfg = tmp_path / "nan.json"
+    nan_cfg = tmp_path / "nan_extra.json"
     nan_cfg.write_text(
-        f'{{"environment": "staging", "commands": {commands_json}, '
-        '"failover_timeout_seconds": 10, "extra": NaN}',
+        '{"environment": "staging", '
+        f'"commands": {commands_json}, "failover_timeout_seconds": 10, "extra": NaN}}',
         encoding="utf-8",
     )
+
+    with pytest.raises(StrictDuplicateKeyError):
+        load_failover_config(duplicate_env_cfg)
+
     with pytest.raises(StrictNonFiniteNumberError):
         load_failover_config(nan_cfg)
+
+    failover_script = _MULTICLOUD_DIR / "evidence" / "failover.py"
+    for cfg_path, expected_err in (
+        (duplicate_env_cfg, "StrictDuplicateKeyError"),
+        (nan_cfg, "StrictNonFiniteNumberError"),
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(failover_script), str(cfg_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert expected_err in proc.stderr
+        assert not marker.exists()

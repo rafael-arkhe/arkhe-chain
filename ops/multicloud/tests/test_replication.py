@@ -1,6 +1,7 @@
 import base64
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,21 +11,25 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-EVIDENCE = Path(__file__).resolve().parents[1] / "evidence"
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+MULTICLOUD = Path(__file__).resolve().parents[1]
+EVIDENCE = MULTICLOUD / "evidence"
 sys.path.insert(0, str(EVIDENCE))
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(MULTICLOUD / "scripts"))
 from export import export  # noqa: E402
 from promote import freeze  # noqa: E402
 from replicate import (  # noqa: E402
     DOMAIN,
     FileStore,
     canonical,
+    load_manifest,
     load_verifier_config,
     replicate,
     sha,
 )
-from strict_io import StrictDuplicateKeyError, StrictNonFiniteNumberError  # noqa: E402
+from strict_io import (  # noqa: E402
+    StrictDuplicateKeyError,
+    StrictNonFiniteNumberError,
+)
 from upload import upload  # noqa: E402
 
 
@@ -317,8 +322,9 @@ class VerifierTests(unittest.TestCase):
                 module.verify(root, "missing", "missing", "missing", "missing", "missing")
 
 
-def test_verify_and_verifier_config_reject_duplicate_keys_and_nan(tmp_path):
+def test_verify_and_verifier_config_reject_duplicate_keys_and_nan(tmp_path: Path) -> None:
     spec = importlib.util.spec_from_file_location("replica_verify_strict", EVIDENCE / "verify.py")
+    assert spec is not None and spec.loader is not None
     verify_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(verify_module)
 
@@ -428,6 +434,146 @@ def test_verify_and_verifier_config_reject_duplicate_keys_and_nan(tmp_path):
     nan_vc.write_text('["python3", NaN]', encoding="utf-8")
     with pytest.raises(StrictNonFiniteNumberError):
         load_verifier_config(nan_vc)
+
+
+def test_evidence_pipeline_rejects_nfc_duplicate_keys_and_nan(tmp_path: Path) -> None:
+    """Rejeita colisão NFC ('caf\\u00e9'/'cafe\\u0301') e NaN em export, replicate, promote e verify."""
+    key = Ed25519PrivateKey.generate()
+    public_key = key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    block = b"A" * 32
+    records_json = json.dumps([{"envelope": {"record_hash": list(block)}}])
+
+    # 1. export.py
+    export_store = FileStore(tmp_path / "export_store")
+    nfc_checkpoint = (
+        '{"schema":"arkhe-replica-bundle-v1","writer_epoch":1,'
+        '"caf\u00e9":1,"cafe\u0301":2,'
+        f'"records":{records_json}}}'
+    ).encode()
+    nan_checkpoint = (
+        '{"schema":"arkhe-replica-bundle-v1","writer_epoch":1,'
+        '"score":NaN,'
+        f'"records":{records_json}}}'
+    ).encode()
+
+    with pytest.raises(StrictDuplicateKeyError):
+        export(
+            export_store, nfc_checkpoint, b"rekor", [block], key, "tenant", "stream", 1, "0" * 64
+        )
+
+    with pytest.raises(StrictNonFiniteNumberError):
+        export(
+            export_store, nan_checkpoint, b"rekor", [block], key, "tenant", "stream", 1, "0" * 64
+        )
+
+    # 2. replicate.py (load_manifest e CLI --verifier-config)
+    nfc_manifest = b'{"manifest":{"caf\xc3\xa9":1,"cafe\xcc\x81":2},"signature":"AA=="}'
+    nan_manifest = b'{"manifest":{"score":NaN},"signature":"AA=="}'
+
+    with pytest.raises(StrictDuplicateKeyError):
+        load_manifest(nfc_manifest, public_key, "tenant", "stream")
+
+    with pytest.raises(StrictNonFiniteNumberError):
+        load_manifest(nan_manifest, public_key, "tenant", "stream")
+
+    nfc_verifier_cfg = tmp_path / "verifier_nfc.json"
+    nfc_verifier_cfg.write_text('[{"caf\u00e9": 1, "cafe\u0301": 2}]', encoding="utf-8")
+    nan_verifier_cfg = tmp_path / "verifier_nan.json"
+    nan_verifier_cfg.write_text('["/bin/true", NaN]', encoding="utf-8")
+
+    for cfg_path, expected_err in (
+        (nfc_verifier_cfg, "StrictDuplicateKeyError"),
+        (nan_verifier_cfg, "StrictNonFiniteNumberError"),
+    ):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(EVIDENCE / "replicate.py"),
+                "--bucket",
+                "test-bucket",
+                "--account-url",
+                "https://example.invalid",
+                "--manifest-key",
+                "manifests/" + "0" * 64 + ".json",
+                "--public-key-hex",
+                public_key.hex(),
+                "--tenant",
+                "tenant",
+                "--stream",
+                "stream",
+                "--verifier-config",
+                str(cfg_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert expected_err in proc.stderr
+
+    # 3. promote.py (freeze)
+    promote_src = tmp_path / "promote_src"
+    promote_dst = tmp_path / "promote_dst"
+    promote_src.mkdir()
+    promote_dst.mkdir()
+
+    (promote_src / "manifest.json").write_bytes(nfc_manifest)
+    with pytest.raises(StrictDuplicateKeyError):
+        freeze(promote_src, promote_dst)
+
+    (promote_src / "manifest.json").write_bytes(nan_manifest)
+    with pytest.raises(StrictNonFiniteNumberError):
+        freeze(promote_src, promote_dst)
+
+    # 4. verify.py (manifest, checkpoint e bundle)
+    spec = importlib.util.spec_from_file_location("replica_verify_strict", EVIDENCE / "verify.py")
+    assert spec is not None and spec.loader is not None
+    verify_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify_mod)
+
+    valid_manifest = json.dumps(
+        {
+            "manifest": {
+                "schema": "arkhe-replica-v2",
+                "writer_epoch": 1,
+                "objects": [
+                    {"key": "checkpoint"},
+                    {"key": "bundle"},
+                    {"key": "records"},
+                ],
+            }
+        }
+    ).encode("utf-8")
+    valid_checkpoint = b'{"schema":"arkhe-replica-bundle-v1","writer_epoch":1}'
+    valid_bundle = (
+        b'{"verificationMaterial":{"tlogEntries":'
+        b'[{"inclusionProof":{"checkpoint":{"envelope":"ok"}}}]}}'
+    )
+
+    for target_file, nfc_payload, nan_payload in (
+        ("manifest.json", nfc_manifest, nan_manifest),
+        ("checkpoint", nfc_checkpoint, nan_checkpoint),
+        (
+            "bundle",
+            b'{"caf\xc3\xa9":1,"cafe\xcc\x81":2}',
+            b'{"verificationMaterial":{"score":NaN}}',
+        ),
+    ):
+        vroot = tmp_path / f"verify_{target_file.replace('.', '_')}"
+        vroot.mkdir()
+        (vroot / "manifest.json").write_bytes(valid_manifest)
+        (vroot / "checkpoint").write_bytes(valid_checkpoint)
+        (vroot / "bundle").write_bytes(valid_bundle)
+
+        (vroot / target_file).write_bytes(nfc_payload)
+        with pytest.raises(StrictDuplicateKeyError):
+            verify_mod.verify(vroot, "missing", "missing", "missing", "missing", "missing")
+
+        (vroot / target_file).write_bytes(nan_payload)
+        with pytest.raises(StrictNonFiniteNumberError):
+            verify_mod.verify(vroot, "missing", "missing", "missing", "missing", "missing")
 
 
 if __name__ == "__main__":

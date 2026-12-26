@@ -2,6 +2,12 @@
 
 No mutable 'latest' pointer is trusted: the caller supplies an exact manifest key.
 The manifest describes the complete prefix; only missing objects are transferred.
+
+Contrato de entrada JSON estrita (AACA/F0.1):
+    Manifestos, recibos anteriores e ``--verifier-config`` devem cumprir parsing
+    estrito (``ops/multicloud/scripts/strict_io.py``), rejeitando UTF-8 inválido,
+    chaves duplicadas (literais ou colisão NFC) e ``NaN``/``Infinity``/``-Infinity``
+    com ``StrictParseError`` (fail-closed).
 """
 
 import argparse
@@ -20,7 +26,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from strict_io import strict_json_loads  # noqa: E402
+from strict_io import strict_json_load_object, strict_json_loads  # noqa: E402
 
 DOMAIN = b"ARKHE:REPLICA:MANIFEST:v1\0"
 MAX_MANIFEST = 4 * 1024 * 1024
@@ -35,19 +41,10 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
-def unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
 def load_manifest(raw, public_key, tenant, stream):
     if len(raw) > MAX_MANIFEST:
         raise ValueError("manifest too large")
-    envelope = json.loads(raw, object_pairs_hook=unique_object)
+    envelope = strict_json_load_object(raw, source="manifest")
     if set(envelope) != {"manifest", "signature"}:
         raise ValueError("invalid envelope")
     m = envelope["manifest"]
@@ -217,7 +214,7 @@ def replicate(
         previous = target.get(previous_key, MAX_MANIFEST)
         if previous is None:
             raise ValueError("previous receipt missing")
-        receipt = json.loads(previous, object_pairs_hook=unique_object)
+        receipt = strict_json_load_object(previous, source=previous_key)
         if receipt["manifest_sha256"] != m["previous"]:
             raise ValueError("checkpoint fork")
         # Previous signed manifest must be present and bind every prefix object.

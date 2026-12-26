@@ -1,6 +1,12 @@
 """Trusted verifier invoked by replicate.py. Requires native gate and Cosign 3.x.
 
 All trust paths are outside the replica. No trust material is downloaded from it.
+
+Contrato de entrada JSON estrita (AACA/F0.1):
+    Manifesto, checkpoint/snapshot e bundle Sigstore devem cumprir parsing
+    estrito (``ops/multicloud/scripts/strict_io.py``), rejeitando UTF-8 inválido,
+    chaves duplicadas (literais ou colisão NFC) e ``NaN``/``Infinity``/``-Infinity``
+    com ``StrictParseError`` (fail-closed) antes de acionar verificadores nativos.
 """
 
 import argparse
