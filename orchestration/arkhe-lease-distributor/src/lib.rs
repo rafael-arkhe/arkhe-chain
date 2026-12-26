@@ -147,6 +147,7 @@ impl OnChainAuthorityGrant {
 /// Envelope operacional on-chain (`ISeamS7OperationalEnvelope.OperationalEnvelope`) vinculado
 /// aos atestados `AuthorityToken` L8/L9 no contrato `SeamS7AuthorityVerifier.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OnChainOperationalEnvelope {
     pub model_id: [u8; 32],
     pub chain_id: u64,
@@ -157,6 +158,7 @@ pub struct OnChainOperationalEnvelope {
 /// Contexto operacional observado (`ISeamS7OperationalEnvelope.OperationalContext`) enviado a
 /// `SeamS7AuthorityVerifier.sol::enforceSeamS7WithEnvelope`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OnChainOperationalContext {
     pub model_id: [u8; 32],
     pub chain_id: u64,

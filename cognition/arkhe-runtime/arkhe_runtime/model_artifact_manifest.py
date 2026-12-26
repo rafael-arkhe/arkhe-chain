@@ -109,6 +109,13 @@ class AgencyThreshold(str, Enum):
     GATED_EXECUTION = "GATED_EXECUTION"
 
 
+def is_executable_threshold(threshold: AgencyThreshold) -> bool:
+    """Indica se o `AgencyThreshold` representa efeito executável (não consultivo)."""
+    if not isinstance(threshold, AgencyThreshold):
+        threshold = AgencyThreshold(str(threshold).strip())
+    return threshold not in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY)
+
+
 ALLOWED_AGENCY_THRESHOLDS: frozenset[str] = frozenset(
     {
         AgencyThreshold.ADVISORY_ONLY.value,
@@ -181,7 +188,7 @@ class AllowedInterface(str, Enum):
 
     def permits(self, threshold: AgencyThreshold) -> bool:
         """Indica se esta interface autoriza o limiar de agência solicitado."""
-        if threshold in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY):
+        if not is_executable_threshold(threshold):
             return True
         return self == AllowedInterface.EXECUTABLE_WITH_TEE
 
@@ -998,6 +1005,8 @@ class PretrainingArchitectureMetadata:
                 expressivity_class=expr_dict["expressivity_class"],
                 uses_external_tools=expr_dict["uses_external_tools"],
                 uses_external_memory=expr_dict["uses_external_memory"],
+                uses_explicit_state_scratchpad=expr_dict["uses_explicit_state_scratchpad"],
+                external_capabilities=expr_dict["external_capabilities"],
                 architecture_family=expr_dict["architecture_family"],
             )
         except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
@@ -1018,6 +1027,8 @@ class PretrainingArchitectureMetadata:
                 expressivity_class=expr_dict["expressivity_class"],
                 uses_external_tools=expr_dict["uses_external_tools"],
                 uses_external_memory=expr_dict["uses_external_memory"],
+                uses_explicit_state_scratchpad=expr_dict["uses_explicit_state_scratchpad"],
+                external_capabilities=expr_dict["external_capabilities"],
                 architecture_family=expr_dict["architecture_family"],
             )
         except (ArchExpressivityContractError, PretrainingArchContractError) as exc:

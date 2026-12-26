@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ARKHE-ASCEND-P3-UNDECIDABLE-v0.1-draft",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "timeout_budget",
+    "fallback_policy",
+    "policy_version"
+  ],
+  "properties": {
+    "status": {
+      "enum": [
+        "PROVED",
+        "REFUTED",
+        "UNKNOWN",
+        "TIMEOUT",
+        "UNDECIDABLE"
+      ]
+    },
+    "timeout_budget": {
+      "type": "object"
+    },
+    "fallback_policy": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "proof_reference": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "policy_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "decision": {
+      "enum": [
+        "ALLOW_ONLY_WITH_PROOF",
+        "BLOCK",
+        "FAIL_STATIC_AUTHORIZED"
+      ]
+    }
+  }
+}
