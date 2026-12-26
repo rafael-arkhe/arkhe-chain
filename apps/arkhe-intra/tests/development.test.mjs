@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, createHash, scryptSync } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-development-test-'));
 delete process.env.ARKHE_SANDBOX_IMAGE;
 const devMod = await import('../lib/development.mjs');
-const { catalog, deriveRustMembers, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = devMod;
+const { catalog, catalogManifestSignature, resetCatalogCache, deriveRustMembers, developmentCatalog, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = devMod;
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
 const { handle, origin } = await import('../lib/http.mjs');
 const { login } = await import('../lib/auth.mjs');
@@ -446,4 +446,95 @@ test('GET /api/development/catalog returns ETag and 304 Not Modified while GET /
   const evalPageSource = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
   assert.match(evalPageSource, /api<DevelopmentOverview>\('development'\)/, 'app/avaliacoes/page.tsx deve usar DevelopmentOverview leve no polling de 5s');
   assert.doesNotMatch(evalPageSource, /development\/catalog/, 'app/avaliacoes/page.tsx não deve requisitar o catálogo estático');
+});
+
+test('catalog caches parsed manifests across repeated polls until root manifest signature changes', (t) => {
+  resetCatalogCache();
+  const realReadFileSync = fs.readFileSync;
+  const realStatSync = fs.statSync;
+  let readCount = 0;
+  let statOffset = 0;
+  let failStat = false;
+
+  t.mock.method(fs, 'readFileSync', (...args) => {
+    readCount += 1;
+    return realReadFileSync(...args);
+  });
+  t.mock.method(fs, 'statSync', (targetPath, ...rest) => {
+    if (failStat) {
+      throw new Error('EIO: simulated statSync failure');
+    }
+    const stat = realStatSync(targetPath, ...rest);
+    if (statOffset !== 0 && String(targetPath).endsWith('Cargo.toml')) {
+      return { mtimeMs: stat.mtimeMs + statOffset, size: stat.size + statOffset };
+    }
+    return stat;
+  });
+
+  try {
+    const sig1 = catalogManifestSignature();
+    assert.equal(typeof sig1, 'string');
+    assert.ok(sig1.includes('architecture-registry.toml:'));
+    assert.ok(sig1.includes('Cargo.toml:'));
+    assert.ok(sig1.includes('config/architecture.json:'));
+
+    // 1. Primeira chamada (cache frio): lê os manifestos e devolve estrutura imutável
+    const first = catalog();
+    const coldReads = readCount;
+    assert.ok(coldReads > 10, `esperava leitura dos manifestos no cache frio, obteve ${coldReads}`);
+    assert.ok(Object.isFrozen(first), 'lista retornada por catalog() deve estar congelada');
+    assert.ok(Object.isFrozen(first[0]), 'itens retornados por catalog() devem estar congelados');
+    assert.throws(() => { first.push({ id: 'mutated' }); }, TypeError);
+    assert.throws(() => { first[0].id = 'mutated'; }, TypeError);
+
+    // 2. Pollings repetidos (catalog, developmentCatalog e overview): 0 chamadas adicionais a readFileSync
+    readCount = 0;
+    const second = catalog();
+    const third = developmentCatalog(owner).modules;
+    overview(owner);
+    assert.equal(readCount, 0, 'chamadas repetidas com mesma assinatura não devem reler arquivos');
+    assert.strictEqual(second, first);
+    assert.strictEqual(third, first);
+
+    // 3. Alteração de assinatura em manifesto raiz invalida o cache e relê os manifestos
+    statOffset = 1000;
+    const sig2 = catalogManifestSignature();
+    assert.notEqual(sig2, sig1);
+    readCount = 0;
+    const refreshed = catalog();
+    assert.equal(readCount, coldReads, 'mudança na assinatura raiz deve disparar releitura completa');
+    assert.notStrictEqual(refreshed, first);
+    assert.deepEqual(refreshed, first);
+
+    // Nova chamada com a assinatura atualizada volta a acertar o cache
+    readCount = 0;
+    assert.strictEqual(catalog(), refreshed);
+    assert.equal(readCount, 0);
+
+    // 4. Falha em statSync é fail-closed: assinatura null invalida cache e força releitura
+    failStat = true;
+    assert.equal(catalogManifestSignature(), null);
+    readCount = 0;
+    const uncached = catalog();
+    assert.equal(readCount, coldReads, 'erro em statSync deve invalidar o cache (fail-closed)');
+    assert.deepEqual(uncached, first);
+
+    // 5. Recuperação de statSync + resetCatalogCache() força nova leitura
+    failStat = false;
+    statOffset = 0;
+    readCount = 0;
+    const recached = catalog();
+    assert.equal(readCount, coldReads);
+    readCount = 0;
+    assert.strictEqual(catalog(), recached);
+    assert.equal(readCount, 0);
+
+    resetCatalogCache();
+    readCount = 0;
+    const afterReset = catalog();
+    assert.equal(readCount, coldReads, 'resetCatalogCache() deve forçar releitura dos manifestos');
+    assert.deepEqual(afterReset, first);
+  } finally {
+    resetCatalogCache();
+  }
 });
