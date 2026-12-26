@@ -944,14 +944,18 @@ export const evaluatorIdentityContract = Object.freeze({
   deterministic: true,
   hashAlgorithm: 'sha256',
 });
+let cachedEvaluatorIdentityRecord = null;
 export function evaluatorIdentityRecord() {
-  const digest = hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())});
-  return Object.freeze({
-    digest,
-    protocol,
-    harnessDigest: CanonicalHarnessSpec.harnessDigest,
-    contract: evaluatorIdentityContract,
-  });
+  if (!cachedEvaluatorIdentityRecord) {
+    const digest = hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())});
+    cachedEvaluatorIdentityRecord = Object.freeze({
+      digest,
+      protocol,
+      harnessDigest: CanonicalHarnessSpec.harnessDigest,
+      contract: evaluatorIdentityContract,
+    });
+  }
+  return cachedEvaluatorIdentityRecord;
 }
 export function evaluatorIdentity() { return evaluatorIdentityRecord().digest; }
 export function assertIndependentEvaluator(executor,evaluator) {
