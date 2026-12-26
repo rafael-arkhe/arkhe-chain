@@ -4173,45 +4173,68 @@ def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
 
 
 def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
-    """ASM B7: `suite.jsonl` não duplica `asm_working_memory`, `asm_suite.jsonl` é preservado e os 4 casos ASM passam."""
+    """ASM B7: `suite.jsonl` não duplica `asm_working_memory` e `asm_suite.jsonl` é a fonte única validada no ciclo real."""
     from arkhe_runtime.agi_eval_protocol import (
-        ASM_BENCHMARK_CASE_IDS,
         ASM_WORKING_MEMORY_DOMAIN,
-        evaluate_asm_benchmark_case,
+        DEFAULT_ASM_G2_POLICY_ID,
+        AegisClaimRegistryAdapter,
+        evaluate_asm_suite,
         filter_suite_cases_by_domain,
+        load_asm_benchmark_suite,
     )
+    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.orchestrator import SimulatedBody
 
+    # Fonte única ASM: `suite.jsonl` não deve conter casos duplicados de `asm_working_memory`.
     assert (
         filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN) == ()
     ), "suite.jsonl não deve duplicar casos domain='asm_working_memory'"
     canonical_asm_cases = filter_suite_cases_by_domain(_ASM_CANONICAL_SUITE_PATH, domain="asm_g2")
     assert len(canonical_asm_cases) == 4
 
-    asm_cases = filter_suite_cases_by_domain(
-        _ASM_WORKING_MEMORY_FIXTURE_CASES, domain=ASM_WORKING_MEMORY_DOMAIN
-    )
+    asm_cases = load_asm_benchmark_suite(_ASM_CANONICAL_SUITE_PATH)
     assert len(asm_cases) == 4
-    assert tuple(c["case_id"] for c in asm_cases) == ASM_BENCHMARK_CASE_IDS
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
-    covered_invariants: set[str] = set()
-    for case in asm_cases:
-        passed, score_bps, receipts, summary = evaluate_asm_benchmark_case(case, gate_client=gate)
-        assert passed is True, f"Falha no benchmark ASM {case['case_id']}: {summary}"
-        assert score_bps == 10_000
-        assert len(receipts) >= len(case["events"])
-        covered_invariants.update(case["invariants"])
+    def _cycle_factory(seed: int) -> AgenticCognitiveCycle:
+        return AgenticCognitiveCycle(
+            identity=f"asm-l4-node-{seed}",
+            encoder_seed=seed,
+            body=SimulatedBody(),
+            asm_controller=AutonomousStateManager(
+                max_active_slots=8,
+                compress_uncertainty_threshold=0.98,
+                retire_uncertainty_threshold=0.99,
+            ),
+            action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+            strict_onchain_finality=False,
+            require_authority_token=False,
+        )
+
+    records = evaluate_asm_suite(
+        _ASM_CANONICAL_SUITE_PATH,
+        cycle_factory=_cycle_factory,
+        adapter=AegisClaimRegistryAdapter(),
+        policy_id=DEFAULT_ASM_G2_POLICY_ID,
+        policy_version=1,
+    )
+    assert len(records) == 4
+    covered_behaviors: set[str] = set()
+    for case, rec in zip(asm_cases, records, strict=True):
+        assert rec.benchmark_id == case["benchmark_id"]
+        assert rec.global_agi_validated is False
+        assert all(b.passed for b in rec.evidence_bundle.behavior_results)
+        assert len(rec.evidence_bundle.cycle_actions) == len(case["events"])
+        covered_behaviors.update(case["target_behaviors"])
         serialized = json.dumps(case, ensure_ascii=False).lower()
         assert "confirmado" not in serialized
         assert "iit φ" not in serialized
 
-    assert covered_invariants == {"B1", "B2", "B3", "B4", "B5", "B6", "B7"}
+    assert len(covered_behaviors) == 7
 
 
 def test_asm_claim_registry_export() -> None:
     """Consumidor Claim Registry: exporta `AsmClaimExport` compatível com `AegisPolicyRegistry.sol`."""
     from arkhe_runtime.agi_eval_protocol import (
-        ASM_BENCHMARK_CASE_IDS,
         ASM_WORKING_MEMORY_DOMAIN,
         AegisClaimKind,
         AgiEvalProtocolError,
@@ -4234,8 +4257,7 @@ def test_asm_claim_registry_export() -> None:
         policy_version=2,
         gate_client=gate_b,
     )
-    assert len(claims_a) == 4
-    assert tuple(c.case_id for c in claims_a) == ASM_BENCHMARK_CASE_IDS
+    assert len(claims_a) == len(_ASM_WORKING_MEMORY_FIXTURE_CASES)
     assert claims_a == claims_b
 
     for claim in claims_a:
@@ -4274,10 +4296,10 @@ def test_asm_claim_registry_export() -> None:
             kind=AegisClaimKind.GOVERNANCE_RULE,
         )
 
-    # Fail-closed: ausência de casos no domínio asm_working_memory falha imediatamente.
+    # Fail-closed: `suite.jsonl` sem domínio `asm_working_memory` falha imediatamente neste exportador legado.
     with pytest.raises(AgiEvalProtocolError, match="Nenhum caso encontrado"):
         export_asm_benchmark_claims(
-            [{"case_id": "other-01", "domain": "causal"}],
+            _ASM_SUITE_V2_PATH,
             policy_id=_ASM_TEST_POLICY_ID,
             policy_version=1,
             gate_client=gate_a,
