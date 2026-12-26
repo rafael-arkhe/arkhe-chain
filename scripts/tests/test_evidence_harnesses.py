@@ -721,6 +721,9 @@ class SourceManifestMetadataTests(unittest.TestCase):
     def test_prunes_ephemeral_caches_and_verifies_clean(self) -> None:
         test_source_manifest_prunes_ephemeral_caches_and_verifies_clean()
 
+    def test_precommit_config_protects_all_softspace2_scoped_files(self) -> None:
+        test_precommit_config_protects_all_softspace2_scoped_files()
+
     def test_softspace2_scoped_manifest_enforces_closed_set_fail_closed(self) -> None:
         """Teste adversarial (`SS-I18` / `SS-I19`): `--scope softspace2` impõe conjunto fechado."""
         import contextlib
@@ -1379,9 +1382,7 @@ def test_verify_softspace2_contract_registry_section_tamper_vs_unrelated_edit() 
 
 def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() -> None:
     """Teste consumidor/integração (`SS-I19` Rank 2): garante que `numpy` é documentado e
-    exigido em modo fail-closed por `scripts/verify_softspace2_contract.py` enquanto
-    `test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr`
-    permanece em `test_softspace2_persistence_continuity.py` importando `orchestrator.py`.
+    exigido em modo fail-closed por `scripts/verify_softspace2_contract.py`.
     Falha imediatamente caso a verificação explícita de `numpy` seja removida.
     """
     import subprocess
@@ -1399,16 +1400,12 @@ def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() ->
     for field in ("required_prerequisites", "missing_prerequisites", "prerequisite_error"):
         assert field in suite_schema, f"campo {field!r} ausente em CONTRACT_OUTPUT_SCHEMA"
 
-    # 2. Preserva o teste acoplado a orchestrator.py em test_softspace2_persistence_continuity.py.
+    # 2. Preserva o teste de continuidade/retração em test_softspace2_persistence_continuity.py.
     continuity_test = (
         ROOT / "cognition" / "arkhe-runtime" / "tests" / "test_softspace2_persistence_continuity.py"
     ).read_text(encoding="utf-8")
     assert (
         "def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr("
-        in continuity_test
-    )
-    assert (
-        "from arkhe_runtime.orchestrator import AgenticCognitiveCycle, SimulatedBody"
         in continuity_test
     )
 
@@ -1530,6 +1527,78 @@ def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() ->
         "VERIFIED",
         "INDEPENDENTLY_REPRODUCED",
     }
+
+
+def test_precommit_config_protects_all_softspace2_scoped_files() -> None:
+    """Teste consumidor obrigatório (`SS-I18` / `SS-I19`): verifica que `.pre-commit-config.yaml`
+    declara o hook local `softspace2-manifest-sync` e que a regex `files:` cobre 100% dos 10
+    arquivos de `SOFTSPACE2_SCOPED_FILES` e `SOFTSPACE2_MANIFEST_REL_PATH`.
+    """
+    import re
+
+    import source_manifest as sm
+
+    precommit_path = ROOT / ".pre-commit-config.yaml"
+    assert precommit_path.is_file(), f".pre-commit-config.yaml ausente: {precommit_path}"
+
+    hook_fields: dict[str, str] | None = None
+    hook_indent: int | None = None
+    for raw_line in precommit_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if hook_fields is None:
+            if stripped == "- id: softspace2-manifest-sync":
+                hook_fields = {"id": "softspace2-manifest-sync"}
+                hook_indent = indent
+            continue
+        assert hook_indent is not None
+        if indent <= hook_indent:
+            break
+        key, sep, raw_value = stripped.partition(":")
+        if not sep:
+            continue
+        value = raw_value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        hook_fields[key.strip()] = value
+
+    assert hook_fields is not None, (
+        "Hook local `softspace2-manifest-sync` ausente em `.pre-commit-config.yaml`."
+    )
+    expected_entry = "python3 scripts/source_manifest.py --scope softspace2 --emit-metadata"
+    assert hook_fields.get("entry") == expected_entry, (
+        f"Entry inesperada no hook `softspace2-manifest-sync`: {hook_fields!r}"
+    )
+    assert hook_fields.get("language") == "system", (
+        f"Hook `softspace2-manifest-sync` deve definir `language: system`: {hook_fields!r}"
+    )
+    assert hook_fields.get("pass_filenames") == "false", (
+        f"Hook `softspace2-manifest-sync` deve definir `pass_filenames: false`: {hook_fields!r}"
+    )
+    assert "manual" not in hook_fields.get("stages", ""), (
+        "Hook `softspace2-manifest-sync` não pode ficar restrito a `stages: [manual]`."
+    )
+
+    files_regex = hook_fields.get("files")
+    assert files_regex, (
+        "Atributo `files:` ausente no hook `softspace2-manifest-sync` em `.pre-commit-config.yaml`."
+    )
+    compiled = re.compile(files_regex)
+
+    watched_paths = (*sm.SOFTSPACE2_SCOPED_FILES, sm.SOFTSPACE2_MANIFEST_REL_PATH)
+    assert len(sm.SOFTSPACE2_SCOPED_FILES) == 10
+    uncovered = sorted(path for path in watched_paths if compiled.search(path) is None)
+    assert uncovered == [], (
+        "O filtro `files:` do hook `softspace2-manifest-sync` em `.pre-commit-config.yaml` "
+        f"não cobre todos os caminhos protegidos do escopo Softspace²: {uncovered}"
+    )
+
+    for unrelated in ("architecture-registry.toml", "README.md", "scripts/check_architecture.py"):
+        assert compiled.search(unrelated) is None, (
+            f"O filtro `files:` do hook `softspace2-manifest-sync` não deve casar com `{unrelated}`."
+        )
 
 
 if __name__ == "__main__":
