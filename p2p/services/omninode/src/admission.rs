@@ -58,7 +58,8 @@ impl AdmissionSnapshotFile {
         }
         let first_non_ws = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
         if first_non_ws == Some(b'{') {
-            serde_json::from_slice(bytes).map_err(|err| AdmissionLoadError::Decode(err.to_string()))
+            arkhe_core::from_strict_json_slice(bytes)
+                .map_err(|err| AdmissionLoadError::Decode(err.to_string()))
         } else {
             from_canonical_cbor(bytes).map_err(|err| AdmissionLoadError::Decode(err.to_string()))
         }
@@ -775,6 +776,38 @@ mod tests {
         assert!(
             matches!(err, AdmissionLoadError::Decode(_)),
             "esperado AdmissionLoadError::Decode, obtido {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_admission_snapshot_json_rejects_duplicate_keys() {
+        let tracker = AgentReputationTracker::with_policy(100_000, 1);
+        let rep_snap =
+            ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+        let valid_payload = AdmissionSnapshotFile {
+            reputation_snapshot: rep_snap,
+            validator_registry: None,
+            captured_at_unix_secs: 5_000,
+            expected_reputation_state_root: None,
+            config: None,
+        };
+
+        let valid_json = serde_json::to_string(&valid_payload).expect("serializar snapshot JSON");
+        let dup_json = valid_json.replacen(
+            r#""captured_at_unix_secs":5000"#,
+            r#""captured_at_unix_secs":5000,"captured_at_unix_secs":9999"#,
+            1,
+        );
+        assert_ne!(
+            dup_json, valid_json,
+            "substituição de chave duplicada deve alterar o JSON"
+        );
+
+        let err = AdmissionSnapshotFile::from_bytes(dup_json.as_bytes())
+            .expect_err("AdmissionSnapshotFile::from_bytes deve rejeitar chaves JSON duplicadas");
+        assert!(
+            matches!(err, AdmissionLoadError::Decode(ref msg) if msg.contains("chave JSON duplicada")),
+            "esperado erro de chave JSON duplicada, obtido {err:?}"
         );
     }
 }

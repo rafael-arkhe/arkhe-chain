@@ -935,7 +935,7 @@ async fn handle_connection(
             }
         };
 
-        let response = match serde_json::from_str::<IpcRequest>(line) {
+        let response = match arkhe_core::from_strict_json_slice::<IpcRequest>(line.as_bytes()) {
             Ok(req) => {
                 let is_weight_route = matches!(
                     req,
@@ -1027,7 +1027,7 @@ impl SidecarIpcClient {
                 )
             })?;
 
-            serde_json::from_str(response_line.trim())
+            arkhe_core::from_strict_json_slice(response_line.trim().as_bytes())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         })
         .await
@@ -1152,5 +1152,84 @@ mod tests {
         let roundtrip: IpcResponse = serde_json::from_str(&encoded)
             .expect("encode_ipc_response deve gerar JSON válido para IpcResponse::Error");
         assert!(matches!(roundtrip, IpcResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_ipc_rejects_duplicate_json_keys() {
+        use crate::GovernanceConfig;
+        use arkhe_openclaw::GatewayTrustPolicy;
+        use ed25519_dalek::SigningKey;
+        use rand::rngs::OsRng;
+        use std::collections::HashMap;
+
+        let mut rng = OsRng;
+        let sidecar_signing_key = SigningKey::generate(&mut rng);
+        let validator_key = SigningKey::generate(&mut rng);
+        let operator_key = SigningKey::generate(&mut rng);
+
+        let mut validators = HashMap::new();
+        validators.insert("validator_0".to_string(), validator_key.verifying_key());
+        let mut human_operators = HashMap::new();
+        human_operators.insert("operator_0".to_string(), operator_key.verifying_key());
+
+        let engine = GovernanceEngine::new(GovernanceConfig {
+            sidecar_signing_key,
+            validators,
+            byzantine_nodes: 0,
+            human_operators,
+            human_quorum_threshold: 1,
+            lease_ttl_secs: 60,
+            ledger_path: None,
+            replay_journal_path: None,
+            trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
+            policy_manifest: None,
+            gateway_policy: GatewayTrustPolicy::default(),
+        })
+        .expect("construir GovernanceEngine de teste");
+        let health_ctx = HealthProbeContext::from_engine(&engine);
+        let shared_engine = Arc::new(RwLock::new(engine));
+
+        let socket_path = unique_test_socket_path("dup-keys");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("vincular socket UDS de teste");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("aceitar conexão UDS");
+            handle_connection(stream, shared_engine, health_ctx).await
+        });
+
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("conectar ao socket UDS de teste");
+        let (reader, mut writer) = stream.into_split();
+        let dup_request = r#"{"type":"get_audit_ledger","limit":1,"limit":100}"#;
+        writer
+            .write_all(dup_request.as_bytes())
+            .await
+            .expect("escrever requisição com chave duplicada");
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut resp_line = String::new();
+        buf_reader
+            .read_line(&mut resp_line)
+            .await
+            .expect("ler resposta IPC");
+        let resp: IpcResponse = arkhe_core::from_strict_json_slice(resp_line.trim().as_bytes())
+            .expect("resposta IPC de erro deve ser JSON estrito válido");
+        assert!(
+            matches!(
+                resp,
+                IpcResponse::Error { ref message }
+                    if message.contains("Requisição IPC malformada")
+                        && message.contains("chave JSON duplicada")
+            ),
+            "handle_connection deve rejeitar IpcRequest com chave JSON duplicada, obtido: {resp:?}"
+        );
+
+        let _ = server_task.await;
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

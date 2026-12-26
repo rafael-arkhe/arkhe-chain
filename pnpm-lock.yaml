@@ -291,6 +291,9 @@ importers:
       jsdom:
         specifier: ^27.0.0
         version: 27.4.0(@noble/hashes@1.8.0)(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
+      playwright:
+        specifier: 1.65.2
+        version: 1.65.2
       postcss:
         specifier: ^8.5.3
         version: 8.5.30
@@ -397,6 +400,9 @@ importers:
       jsdom:
         specifier: ^27.0.0
         version: 27.4.0(@noble/hashes@1.8.0)(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
+      playwright:
+        specifier: 1.65.2
+        version: 1.65.2
       postcss:
         specifier: ^8.5.3
         version: 8.5.30
@@ -831,7 +837,7 @@ packages:
         optional: true
 
   '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz':
-    resolution: {integrity: sha512-DubRH1RxWJ8wIm/YRqcRuhVBK8jYhjv952O3LwJ353Pxm9NPjsog3b5nDqmrbOKu79alJxCsEqWliS3m5JHokg==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
+    resolution: {integrity: sha512-2TNVu0j/TfGORrzm4oW+0GvjEqhsQgVgTWQhCRXOhWXpslL0dquUTt1SbG6ml3h1Ihb2f/CslEh+isuptdK1mA==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=22.22.2'}
     peerDependencies:
@@ -5545,6 +5551,7 @@ packages:
 
   rpc-websockets@9.3.9:
     resolution: {integrity: sha512-2iQDaTB4g5fDB2ihrTFSJSibCEuxaRi1q7qTW7ZO9/M5/TC+ToHA4D9/ffNLEbAoHNNrcdeP05oATNk44SKZXA==}
+    deprecated: This version is deprecated. Please upgrade to rpc-websockets@10.
 
   run-async@2.4.1:
     resolution: {integrity: sha512-tvVnVv01b8c1RrA6Ep7JkStj85Guv/YrMcwqYQnwjsAS2cTmmPGBBjAjpCW7RrSodNSoE2/qg9O4bceNvUuDgQ==}

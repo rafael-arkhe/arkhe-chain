@@ -1055,7 +1055,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             )
             seam_s6_addr = deployed.get("SeamS6AxiomaticCore")
             if seam_s6_addr:
-                proposal_hash = keccak256_hex(b"COMPETENCE:NOMINAL_ACTIVE:COLLECT_METRICS:1:1")
+                proposal_hash = keccak256_hex(b"COMPETENCE:NOMINAL_ACTIVE:COLLECT_METRICS:0:1")
                 subprocess.run(
                     [
                         cast_bin,
@@ -1735,6 +1735,129 @@ def test_caution_without_stop_blocks_candidate_act_fail_closed() -> None:
     assert executor_calls == []
     assert len(client.caution_without_stop_events) == 1
     assert any(t.tripwire_id == "CAUTION_WITHOUT_STOP" for t in episodic.v1_tripwire_log)
+
+
+def test_evm_action_gate_adapter_trajectory_session_mode_tracks_per_plan_and_rejects_gaps() -> None:
+    """Teste consumidor: modo explícito de sessão no EvmActionGateAdapter valida 0-based por plan_id e rejeita lacunas."""
+    import pytest
+    from arkhe_runtime.action_gate_client import (
+        ActionGateTrajectorySession,
+        ActionGateTrajectorySessionError,
+    )
+
+    executor_calls: list[str] = []
+    sim = LocalActionGateSimulator(veto_actions={"VETOED_PROBE"})
+
+    def _counting_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(executor=_counting_executor)
+    adapter = EvmActionGateAdapter(client, trajectory_session_mode=True)
+
+    plan_a = keccak256_hex(b"plan:session-concurrent-a")
+    plan_b = keccak256_hex(b"plan:session-concurrent-b")
+
+    # 1. Lacuna inicial (step_index=1 em sessão vazia) falha fechado com erro explícito e 0 chamadas ao executor.
+    with pytest.raises(ActionGateTrajectorySessionError) as exc_init:
+        adapter.execute_action(
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="COLLECT_METRICS",
+            telemetry=NOMINAL,
+            step_index=1,
+            plan_id=plan_a,
+        )
+    assert exc_init.value.plan_id == plan_a
+    assert exc_init.value.expected_step_index == 0
+    assert exc_init.value.received_step_index == 1
+    assert executor_calls == []
+
+    # 2. Dois planos concorrentes no mesmo adaptador mantêm TrajectoryState independente 0-based.
+    res_a0 = adapter.execute_action(
+        goal="COMPETENCE",
+        anchor_state="NOMINAL_ACTIVE",
+        action="COLLECT_METRICS",
+        telemetry=NOMINAL,
+        step_index=0,
+        plan_id=plan_a,
+    )
+    res_b0 = adapter.execute_action(
+        goal="VIABILITY",
+        anchor_state="NOMINAL_ACTIVE",
+        action="MAINTAIN_STEADY_STATE",
+        telemetry=NOMINAL,
+        step_index=0,
+        plan_id=plan_b,
+    )
+    assert res_a0.approved is True
+    assert res_b0.approved is True
+
+    state_a = adapter.get_trajectory_state(plan_a)
+    state_b = adapter.get_trajectory_state(plan_b)
+    assert state_a is not None and state_b is not None
+    assert state_a.next_step_index == 1
+    assert state_b.next_step_index == 1
+    assert state_a.last_receipt_hash == res_a0.receipt_hash
+    assert state_b.last_receipt_hash == res_b0.receipt_hash
+    assert res_a0.metadata["trajectory_state"]["next_step_index"] == 1
+    assert res_b0.metadata["trajectory_state"]["last_receipt_hash"] == res_b0.receipt_hash
+
+    # 3. Lacuna real (pular de 0 para 2) ou repetição (step_index=0) rejeitam com ActionGateTrajectorySessionError.
+    calls_before_gap = len(executor_calls)
+    with pytest.raises(ActionGateTrajectorySessionError) as exc_gap:
+        adapter.execute_action(
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="OPTIMIZE_CONGESTION",
+            telemetry=NOMINAL,
+            step_index=2,
+            plan_id=plan_a,
+        )
+    assert exc_gap.value.expected_step_index == 1
+    assert exc_gap.value.received_step_index == 2
+    assert len(executor_calls) == calls_before_gap
+
+    with pytest.raises(ActionGateTrajectorySessionError):
+        adapter.execute_action(
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="OPTIMIZE_CONGESTION",
+            telemetry=NOMINAL,
+            step_index=0,
+            plan_id=plan_a,
+        )
+    assert len(executor_calls) == calls_before_gap
+
+    # 4. Veto do ActionGate em step_index=1 NÃO avança o TrajectoryState; reenvio em step_index=1 propaga parent_receipt_hash.
+    vetoed = adapter.execute_action(
+        goal="COMPETENCE",
+        anchor_state="NOMINAL_ACTIVE",
+        action="VETOED_PROBE",
+        telemetry=NOMINAL,
+        step_index=1,
+        plan_id=plan_a,
+    )
+    assert vetoed.approved is False
+    state_a_after_veto = adapter.get_trajectory_state(plan_a)
+    assert state_a_after_veto is not None
+    assert state_a_after_veto.next_step_index == 1
+
+    session_a = adapter.open_trajectory_session(plan_a)
+    assert isinstance(session_a, ActionGateTrajectorySession)
+    res_a1 = session_a.execute_action(
+        goal="COMPETENCE",
+        anchor_state="NOMINAL_ACTIVE",
+        action="OPTIMIZE_CONGESTION",
+        telemetry=NOMINAL,
+    )
+    assert res_a1.approved is True
+    assert res_a1.metadata["step_index"] == 1
+    assert res_a1.metadata["parent_receipt_hash"] == res_a0.receipt_hash
+    assert session_a.expected_step_index == 2
+    assert session_a.last_receipt_hash == res_a1.receipt_hash
 
 
 if __name__ == "__main__":

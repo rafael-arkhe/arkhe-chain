@@ -204,6 +204,9 @@ def _is_empty_or_zero_hex(value: Any) -> bool:
     return not body or set(body) == {"0"}
 
 
+ACTION_GATE_STEP_ORIGIN: int = 0
+
+
 def _dispatch_action_gate(
     client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
     *,
@@ -213,6 +216,7 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
+    plan_id: str | None = None,
     strict_onchain_finality: bool = True,
 ) -> tuple[
     bool,
@@ -221,7 +225,7 @@ def _dispatch_action_gate(
     ActionGateReceipt | ActionGateExecutionResult,
     ActuationGrant | None,
 ]:
-    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph.
+    """Despacha exatamente uma chamada `execute_action` sob contrato 0-based (`step_index >= 0`), adaptando clientes EVM e WormGraph.
 
     O parâmetro `step_index` deve ser estritamente 0-based (`0, 1, 2, ...`) e contíguo
     por `plan_id` para conformidade com `TrajectorySafetyEvaluator.evaluate_next_step`.
@@ -229,18 +233,29 @@ def _dispatch_action_gate(
     Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
     em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).
     """
+    if (
+        isinstance(step_index, bool)
+        or not isinstance(step_index, int)
+        or step_index < ACTION_GATE_STEP_ORIGIN
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: step_index deve ser inteiro >= {ACTION_GATE_STEP_ORIGIN} (recebido {step_index!r})."
+        )
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
     accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
     if accepts_anchor_state and not isinstance(client, EvmActionGateClient):
-        result = client.execute_action(
-            goal=goal,
-            anchor_state=anchor,
-            action=action,
-            telemetry=telemetry,
-            step_index=step_index,
-            causal_parents=causal_parents,
-        )
+        adapter_kwargs: dict[str, Any] = {
+            "goal": goal,
+            "anchor_state": anchor,
+            "action": action,
+            "telemetry": telemetry,
+            "step_index": step_index,
+            "causal_parents": causal_parents,
+        }
+        if plan_id is not None and "plan_id" in params:
+            adapter_kwargs["plan_id"] = plan_id
+        result = client.execute_action(**adapter_kwargs)
     else:
         call_kwargs: dict[str, Any] = {
             "action": action,
@@ -251,6 +266,8 @@ def _dispatch_action_gate(
         }
         if "causal_parents" in params:
             call_kwargs["causal_parents"] = causal_parents
+        if plan_id is not None and "plan_id" in params:
+            call_kwargs["plan_id"] = plan_id
         result = client.execute_action(**call_kwargs)
 
     s3_approved = bool(result.approved)
@@ -2325,6 +2342,7 @@ class AgenticCognitiveCycle:
 
         decision: dict | None = None
         try:
+            gate_step_index = max(ACTION_GATE_STEP_ORIGIN, int(self.step_index))
             self.step_index += 1
             decision = self.decide(
                 telemetry,
@@ -2590,7 +2608,6 @@ class AgenticCognitiveCycle:
                 causal_parents = tuple(
                     ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
                 )
-                gate_step_index = max(0, self.step_index - 1)
                 (
                     actuation_allowed,
                     action_gate_payload,
@@ -2847,7 +2864,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=topo_telemetry,
-                            step_index=max(0, self.step_index - 1),
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
@@ -2927,7 +2944,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=sig_telemetry,
-                            step_index=max(0, self.step_index - 1),
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
