@@ -710,6 +710,9 @@ pub fn verify_model_promotion_receipt(
 ) -> Result<Option<WindowClosingAlert>, ComputeAttestationError> {
     receipt.verify(policy)?;
     let Some(snapshot) = fab_snapshot else {
+        if policy.block_on_window_closing {
+            return Err(ComputeAttestationError::MissingFabConcentrationSnapshot);
+        }
         return Ok(None);
     };
     let alert = evaluate_window_closing_alert(receipt, snapshot)?;
