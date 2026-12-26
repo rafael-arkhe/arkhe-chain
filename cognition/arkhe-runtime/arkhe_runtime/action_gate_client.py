@@ -3185,6 +3185,9 @@ class ActionGateClient:
         tx_hash: str | None = None,
         inference_envelope: InferenceEnvelope | None = None,
         traj_verdict: TrajectorySafetyVerdict | None = None,
+        cumulative_risk_bps: int = 0,
+        trajectory_mask: int = 0,
+        trajectory_halted: bool = False,
     ) -> ActionGateReceipt:
         return ActionGateReceipt(
             approved=False,
@@ -3211,6 +3214,9 @@ class ActionGateClient:
             seam_s7_digest=ZERO_BYTES32_HEX,
             terminal_state=TERMINAL_STATE_G_FAIL,
             inference_envelope=inference_envelope,
+            cumulative_risk_bps=cumulative_risk_bps,
+            trajectory_mask=trajectory_mask,
+            trajectory_halted=trajectory_halted,
             trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
             trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
             trajectory_triggered_rule=(
@@ -3287,6 +3293,8 @@ class ActionGateClient:
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
+        step_risk_bps: int | None = None,
+        step_capability_mask: int | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
