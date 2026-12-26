@@ -430,15 +430,51 @@ test('test_intra_http_roleplay_n1_end_to_end_and_tamper_rejection', async () => 
   assert.equal(tamperedVerification.valid, false);
   assert.equal(tamperedVerification.code, 'receipt_digest_mismatch');
 
-  // 6. Overview lista o manifesto e o recibo persistidos
-  const overviewRes = await handle(
-    new Request(`${baseOrigin}/api/evaluations/roleplay`, { headers: { cookie: cookieHeader } }),
-    ['evaluations', 'roleplay'],
-  );
+  // 6. Overview lista o manifesto e o recibo persistidos com chainSummary O(1) (sem varredura completa verifyReceiptChain)
+  const conn = db();
+  const origPrepare = conn.prepare.bind(conn);
+  const overviewQueries = [];
+  conn.prepare = (sql, ...args) => {
+    overviewQueries.push(String(sql));
+    return origPrepare(sql, ...args);
+  };
+  let overviewRes;
+  try {
+    overviewRes = await handle(
+      new Request(`${baseOrigin}/api/evaluations/roleplay`, { headers: { cookie: cookieHeader } }),
+      ['evaluations', 'roleplay'],
+    );
+  } finally {
+    conn.prepare = origPrepare;
+  }
   assert.equal(overviewRes.status, 200);
   const overview = await overviewRes.json();
   assert.ok(overview.manifests.some(item => item.manifestDigest === savedManifest.manifestDigest));
   assert.ok(overview.receipts.some(item => item.receiptId === issued.receipt.receiptId));
+  assert.equal(overview.chain, undefined, 'roleplayOverview não deve embutir resultado completo de verifyReceiptChain no polling de 5s');
+  assert.ok(overview.chainSummary, 'roleplayOverview deve expor chainSummary O(1)');
+  assert.equal(overview.chainSummary.verificationMode, 'summary');
+  assert.ok(overview.chainSummary.length >= 1);
+  assert.ok(overview.chainSummary.maxChainSeq >= 1);
+  assert.equal(overview.chainSummary.headReceiptDigest, issued.receipt.receiptDigest);
+  assert.equal(overview.chainSummary.headChainHash, issued.receipt.chainHash);
+  assert.equal(
+    overviewQueries.some(sql => /SELECT\s+value\s+FROM\s+roleplay_n1_receipts\s+ORDER\s+BY\s+chain_seq\s+ASC/i.test(sql)),
+    false,
+    'GET /api/evaluations/roleplay não pode executar varredura completa da cadeia de recibos',
+  );
+
+  // Verificação criptográfica completa permanece dedicada em GET /api/evaluations/roleplay/chain
+  const chainStatusRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/chain`, { headers: { cookie: cookieHeader } }),
+    ['evaluations', 'roleplay', 'chain'],
+  );
+  assert.equal(chainStatusRes.status, 200);
+  const chainStatus = await chainStatusRes.json();
+  assert.equal(chainStatus.verificationMode, 'full');
+  assert.equal(chainStatus.valid, true);
+  assert.equal(chainStatus.headReceiptDigest, issued.receipt.receiptDigest);
+  assert.equal(chainStatus.headChainHash, issued.receipt.chainHash);
 
   // 7. Verifica integração na superfície existente app/avaliacoes/page.tsx (sem stack paralela)
   const avaliacoesSrc = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
@@ -871,10 +907,21 @@ test('test_avaliacoes_ui_roleplay_section_a11y_ptbr_and_observability_wiring', (
   // Estado explícito de queueEligible e motivo
   assert.ok(src.includes('queueEligible'), 'UI deve exibir estado explícito de queueEligible');
   assert.ok(src.includes('Elegível para fila N1') && src.includes('Bloqueado para fila N1'), 'UI deve exibir rótulos claros em pt-BR para elegibilidade');
-  // Cadeia de recibos (prevReceiptDigest / chainHash / verificação da cadeia)
+  // Cadeia de recibos (prevReceiptDigest / chainHash / chainSummary O(1) e verificação da cadeia desacoplada)
   assert.ok(src.includes('prevReceiptDigest'), 'UI deve exibir prevReceiptDigest dos recibos');
   assert.ok(src.includes('chainHash'), 'UI deve exibir chainHash da cadeia');
+  assert.ok(src.includes('chainSummary'), 'UI deve consumir chainSummary O(1) do roleplayOverview');
+  assert.equal(
+    /roleplay\.data\?\.chain\b/.test(src),
+    false,
+    'UI não deve depender de roleplay.data?.chain no polling de 5s',
+  );
   assert.ok(src.includes('evaluations/roleplay/chain'), 'UI deve permitir verificar a cadeia de recibos');
+  assert.match(
+    src,
+    /evaluations\/roleplay\/chain['"`][\s\S]{0,120}refetchInterval\s*:\s*60000/,
+    'UI deve consultar evaluations/roleplay/chain em intervalo desacoplado de 60s (ou sob demanda)',
+  );
   // Métricas de observabilidade
   assert.ok(src.includes('verificationFailures'), 'UI deve exibir contador de falhas de verificação/adulteração');
   assert.ok(src.includes('safetyVeto'), 'UI deve exibir contador de veto de segurança');

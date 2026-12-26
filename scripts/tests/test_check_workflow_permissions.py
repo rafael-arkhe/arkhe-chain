@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import io
 import re
 import sys
 import tempfile
@@ -645,6 +647,141 @@ jobs:
         self.assertIn("guard_ref=a32075c1280c2286e04db67289cc027dd6e7800b", violations[0])
         self.assertIn("tools_ref=9772ff843095f57b760c62e21a8f2f50b50f62d0", violations[1])
         self.assertIn("input 'hub_ref' deve ser SHA-40", violations[2])
+
+    def test_missing_top_level_concurrency_fails_audit(self) -> None:
+        missing_concurrency_yaml = """
+name: Missing Concurrency
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        missing_group_yaml = """
+name: Missing Group
+on:
+  pull_request:
+concurrency:
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        missing_cancel_yaml = """
+name: Missing Cancel In Progress
+on:
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        valid_concurrency_yaml = """
+name: Valid Concurrency
+on:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"""
+        valid_false_cancel_yaml = """
+name: Release Concurrency
+on:
+  push:
+    tags: ["v*"]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo release
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+
+            # 1. Sem bloco concurrency de nível superior -> deve falhar no auditor e na CLI
+            dir_missing = tmp_root / "missing"
+            dir_missing.mkdir()
+            wf_missing = dir_missing / "no-concurrency.yml"
+            wf_missing.write_text(missing_concurrency_yaml, encoding="utf-8")
+            violations = cwp.audit_workflows_dir(dir_missing, repo_root=tmp_root)
+            self.assertTrue(
+                any("missing-concurrency" in v.message for v in violations),
+                msg=f"Esperava violação [missing-concurrency], obtido: {violations}",
+            )
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with (
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = cwp.main([str(wf_missing)])
+            self.assertEqual(
+                rc, 1, msg=f"Esperava RC=1 na CLI sem concurrency (stderr={stderr_buf.getvalue()})"
+            )
+            self.assertIn("missing-concurrency", stderr_buf.getvalue())
+
+            # 2. Bloco concurrency sem campo group -> deve falhar
+            dir_no_group = tmp_root / "no-group"
+            dir_no_group.mkdir()
+            (dir_no_group / "no-group.yml").write_text(missing_group_yaml, encoding="utf-8")
+            group_violations = cwp.audit_workflows_dir(dir_no_group, repo_root=tmp_root)
+            self.assertTrue(
+                any("concurrency-missing-group" in v.message for v in group_violations),
+                msg=f"Esperava violação [concurrency-missing-group], obtido: {group_violations}",
+            )
+
+            # 3. Bloco concurrency sem campo cancel-in-progress -> deve falhar
+            dir_no_cancel = tmp_root / "no-cancel"
+            dir_no_cancel.mkdir()
+            (dir_no_cancel / "no-cancel.yml").write_text(missing_cancel_yaml, encoding="utf-8")
+            cancel_violations = cwp.audit_workflows_dir(dir_no_cancel, repo_root=tmp_root)
+            self.assertTrue(
+                any(
+                    "concurrency-missing-cancel-in-progress" in v.message for v in cancel_violations
+                ),
+                msg=f"Esperava violação [concurrency-missing-cancel-in-progress], obtido: {cancel_violations}",
+            )
+
+            # 4. Blocos concurrency válidos (expressão e booleano false) -> devem passar
+            dir_valid = tmp_root / "valid"
+            dir_valid.mkdir()
+            wf_valid = dir_valid / "valid.yml"
+            wf_valid.write_text(valid_concurrency_yaml, encoding="utf-8")
+            (dir_valid / "release.yml").write_text(valid_false_cancel_yaml, encoding="utf-8")
+            self.assertEqual(cwp.audit_workflows_dir(dir_valid, repo_root=tmp_root), [])
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with (
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc_valid = cwp.main([str(wf_valid)])
+            self.assertEqual(rc_valid, 0, msg=stderr_buf.getvalue())
 
 
 if __name__ == "__main__":
