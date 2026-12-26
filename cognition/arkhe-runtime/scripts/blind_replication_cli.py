@@ -421,6 +421,11 @@ def export_patchwork_package_from_args(
         if receipts_arg
         else build_default_execution_receipts()
     )
+    if not receipts:
+        raise PatchworkAuditError(
+            "lista de recibos de execução não pode estar vazia ao exportar pacote Patchwork",
+            reason="missing_or_unverified_execution_receipt",
+        )
     if repo_root is not None:
         scorecard = verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts)
     else:
