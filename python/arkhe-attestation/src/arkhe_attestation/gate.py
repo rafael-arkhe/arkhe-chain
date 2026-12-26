@@ -135,6 +135,23 @@ class SignedAttestationGate:
         request_id: str,
         receipt: dict[str, str],
     ) -> bool:
+        """Verifica um recibo de autorização em modo estritamente *fail-closed*.
+
+        Campos obrigatórios em ``receipt`` (todos do tipo ``str``):
+        - ``decision``: deve ser exatamente ``"Allow"``;
+        - ``operation_id``: digest BLAKE3 hexadecimal re-derivado do payload canônico
+          (comparado em tempo constante);
+        - ``authorization_ref``: digest BLAKE3 hexadecimal re-derivado de
+          ``signature + public_key`` (comparado em tempo constante);
+        - ``signature_hex``: assinatura Ed25519 em hexadecimal (não vazia e não nula);
+        - ``public_key_hex``: chave pública Ed25519 em hexadecimal correspondente à
+          chave confiável do gate.
+
+        Também impõe a política de ``allowed_intents`` (com fallback seguro para
+        ``DEFAULT_ALLOWED_INTENTS`` caso ``allowed_intents`` não esteja inicializado),
+        rejeita telemetria observacional como prova e impõe
+        ``len(payload) <= MAX_AUTHORIZATION_REQUEST_BYTES``.
+        """
         if not isinstance(receipt, Mapping):
             return False
         if receipt.get("telemetry_only") is True or receipt.get("observational_only") is True:
