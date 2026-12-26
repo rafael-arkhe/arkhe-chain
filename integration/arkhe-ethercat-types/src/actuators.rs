@@ -155,6 +155,7 @@ pub struct JointSpec {
 
 /// Comando articular solicitado pelo runtime cognitivo ou controlador de trajetória.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JointCommand {
     pub target_position_rad: f32,
     pub target_velocity_rad_s: f32,

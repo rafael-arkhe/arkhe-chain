@@ -31,7 +31,9 @@ pub use photonic::{
     PhotonicH5Ring6ChainView, PhotonicH5V1EnvelopeView, PhotonicIetfProfile,
     PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicRejectionCode, RevocationState,
 };
-pub use workload_identity::{WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError};
+pub use workload_identity::{
+    SessionIdentityBinding, WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError,
+};
 
 #[cfg(feature = "compat-l4")]
 pub mod compat_l4;

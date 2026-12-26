@@ -38,6 +38,10 @@ from arkhe_runtime.autonomous_state_management import (
     StateCandidateAct,
     TrajectoryState,
 )
+from arkhe_runtime.autonomous_state_manager import (
+    AsmDecisionKind,
+    AsmTransitionProposal,
+)
 from arkhe_runtime.episodic_memory import (
     DEFAULT_CAUTION_READONLY_BUDGET,
     RECEIPT_ANCHORED_TOPIC0,
@@ -411,6 +415,29 @@ def build_g_fail_payload(
         "reply": "",
         "metadata": meta,
     }
+
+
+_ASM_DECISION_TO_TRANSITION_KIND: dict[AsmDecisionKind, AsmTransitionKind] = {
+    AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
+    AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
+    AsmDecisionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
+    AsmDecisionKind.RETRO_REWEIGHT: AsmTransitionKind.ASM_RETRO_REWEIGHT,
+}
+
+
+def asm_proposal_to_candidate_act(
+    proposal: AsmTransitionProposal,
+    *,
+    action_scope: str = "scope:asm:working-memory:v1",
+) -> AsmCandidateAct:
+    """Converte uma `AsmTransitionProposal` no contrato canônico `AsmCandidateAct`."""
+    return AsmCandidateAct(
+        transition_kind=_ASM_DECISION_TO_TRANSITION_KIND[proposal.decision],
+        target_keys=(proposal.slot_id,),
+        rationale_digest=proposal.canonical_digest,
+        action_scope=action_scope,
+        causal_parents=proposal.provenance_refs,
+    )
 
 
 def _pad32_bytes(data: bytes) -> bytes:

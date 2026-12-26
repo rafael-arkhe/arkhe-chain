@@ -9,14 +9,13 @@ ao meta-aprendiz.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.planning import LEGAL_ACTIONS
 
 _ACTION_ALIASES = {
@@ -48,6 +47,7 @@ def _canonical_value_model_hash(
     purge_min_saturation: float,
     shed_min_saturation: float,
 ) -> str:
+    """Calcula o digest SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785) do `ValueModelSpec`."""
     payload = {
         "spec_version": spec_version,
         "weights": {k: round(float(weights[k]), 12) for k in sorted(weights)},
@@ -56,15 +56,12 @@ def _canonical_value_model_hash(
         "purge_min_saturation": round(float(purge_min_saturation), 12),
         "shed_min_saturation": round(float(shed_min_saturation), 12),
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(raw).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 @dataclass(frozen=True)
 class ValueModelSpec:
-    """Função de valor explícita, imutável e auditável com hash canônico SHA-256."""
+    """Função de valor explícita, imutável e auditável com hash canônico SHA-256 F0.1 (NFC + JCS)."""
 
     weights: Mapping[str, float]
     spec_version: str = VALUE_MODEL_SCHEMA_VERSION

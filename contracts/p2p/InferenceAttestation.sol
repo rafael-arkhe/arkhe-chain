@@ -73,6 +73,7 @@ contract InferenceAttestation {
     error InvalidProof();
     error AttestationNotFound();
     error AttestationAlreadyRevoked();
+    error AttestationAlreadyRecorded();
 
     event RouteVKeyRotated(
         ProvenanceRoute indexed route, uint256 indexed version, bytes32 previousVKey, bytes32 newVKey
@@ -158,23 +159,20 @@ contract InferenceAttestation {
             revert InvalidProof();
         }
 
-        uint256 sequence = attestationCount;
-        attestationCount = sequence + 1;
-        uint256 version = routeVKeyVersion[pv.provenanceRoute];
-
-        bytes32 attestationId = keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                pv.inferenceRoot,
-                pv.modelWeightsCidHash,
-                uint8(pv.provenanceRoute),
-                pv.proofDigest,
-                pv.measurementDigest,
-                pv.proverPubkeyHash,
-                sequence
-            )
+        bytes32 attestationId = computeAttestationId(
+            block.chainid,
+            address(this),
+            pv.inferenceRoot,
+            pv.modelWeightsCidHash,
+            pv.provenanceRoute,
+            pv.proofDigest,
+            pv.measurementDigest,
+            pv.proverPubkeyHash
         );
+        if (attestations[attestationId].exists) revert AttestationAlreadyRecorded();
+
+        attestationCount += 1;
+        uint256 version = routeVKeyVersion[pv.provenanceRoute];
 
         attestations[attestationId] = Attestation({
             inferenceRoot: pv.inferenceRoot,
@@ -205,6 +203,35 @@ contract InferenceAttestation {
         );
 
         return attestationId;
+    }
+
+    /**
+     * @notice Computes the deterministic claim-bound attestation identifier without sequence nonce.
+     * @dev Maps `(chainId, verifyingContract, inferenceRoot, modelWeightsCidHash, provenanceRoute,
+     *      proofDigest, measurementDigest, proverPubkeyHash)` 1:1 to a unique `attestationId`.
+     */
+    function computeAttestationId(
+        uint256 chainId,
+        address verifyingContract,
+        bytes32 inferenceRoot,
+        bytes32 modelWeightsCidHash,
+        ProvenanceRoute provenanceRoute,
+        bytes32 proofDigest,
+        bytes32 measurementDigest,
+        bytes32 proverPubkeyHash
+    ) public pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                chainId,
+                verifyingContract,
+                inferenceRoot,
+                modelWeightsCidHash,
+                uint8(provenanceRoute),
+                proofDigest,
+                measurementDigest,
+                proverPubkeyHash
+            )
+        );
     }
 
     /**
