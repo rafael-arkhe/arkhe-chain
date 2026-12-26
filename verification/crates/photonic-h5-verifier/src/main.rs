@@ -2081,4 +2081,19 @@ mod tests {
         let v_extra = verify_bundle_json_text(&serde_json::to_string(&extra).unwrap(), &pubkey_hex);
         assert_eq!(v_extra["status"], "FAIL_CLOSED");
     }
+
+    #[test]
+    fn rejects_expired_descriptor_age_above_ceiling() {
+        let (mut bundle, pubkey, _) = build_valid_canonical_bundle("IETF-204");
+        bundle["descriptor"]["freshness_ns"] = Value::from(1u64);
+        let verdict = verify_bundle_json_text(&serde_json::to_string(&bundle).unwrap(), &pubkey);
+        assert_eq!(verdict["status"], "FAIL_CLOSED", "{verdict}");
+        let codes = verdict["rejection_codes"]
+            .as_array()
+            .expect("rejection_codes deve ser array");
+        assert!(
+            codes.iter().any(|c| c == REJECTION_FRESHNESS_EXPIRED),
+            "esperado código FRESHNESS_EXPIRED: {verdict}"
+        );
+    }
 }
