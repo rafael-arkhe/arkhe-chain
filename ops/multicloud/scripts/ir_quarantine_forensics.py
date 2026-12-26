@@ -80,9 +80,12 @@ V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
-MTTR_CEILING_INFLATED_CODE = "MTTR_CEILING_INFLATED"
+NO_FIRING_ALERTS_CODE = "NO_FIRING_ALERTS"
+NO_FIRING_ALERTS_ERROR_CODE = NO_FIRING_ALERTS_CODE
+TIMELINE_CEILING_INFLATED_CODE = "TIMELINE_CEILING_INFLATED"
+MTTR_CEILING_INFLATED_CODE = TIMELINE_CEILING_INFLATED_CODE
+TIMELINE_SEVERITY_MISMATCH_CODE = "TIMELINE_SEVERITY_MISMATCH"
 L5_SEVERITY_FLOOR_VIOLATION_CODE = "L5_SEVERITY_FLOOR_VIOLATION"
-NO_FIRING_ALERTS_ERROR_CODE = "NO_FIRING_ALERTS"
 ADDITIONAL_TARGET_INVALID_CODE = "ADDITIONAL_TARGET_INVALID"
 ADDITIONAL_TARGETS_MISSING_CODE = "ADDITIONAL_TARGETS_MISSING"
 QUARANTINE_SCHEMA_VERSION_INVALID_CODE = "QUARANTINE_SCHEMA_VERSION_INVALID"
@@ -172,6 +175,25 @@ SEVERITY_TO_SEV_LEVEL: dict[str, str] = {
     "sev3": "SEV-3",
 }
 
+_SEV_LEVEL_RANK: dict[str, int] = {
+    "SEV-1": 1,
+    "SEV-2": 2,
+    "SEV-3": 3,
+}
+
+
+def _resolve_effective_severity_level(
+    *,
+    alertname: str,
+    severity: str,
+    category: str,
+) -> str:
+    """Resolve o nível SEV efetivo com piso imutável SEV-1 para alertas TRACE L5 obrigatórios."""
+    if alertname in MANDATORY_L5_ALERTNAMES or category in MANDATORY_L5_CATEGORIES:
+        return "SEV-1"
+    return SEVERITY_TO_SEV_LEVEL.get(severity.strip().lower(), "SEV-1")
+
+
 PROHIBITED_DESTRUCTIVE_COMMANDS: tuple[str, ...] = (
     "kubectl delete pod",
     "kubectl delete pods",
@@ -242,6 +264,15 @@ class AlertContext:
     instance: str = ""
     decision: str = ""
     tenant_id: str = ""
+    firing_alerts_count: int = 1
+    resolved_alerts_ignored: int = 0
+    suppressed_alerts_count: int = 0
+    secondary_alertnames: tuple[str, ...] = ()
+
+    @property
+    def requires_l5(self) -> bool:
+        """Indica se o alerta exige contenção obrigatória TRACE L5."""
+        return self.category in MANDATORY_L5_CATEGORIES or self.alertname in MANDATORY_L5_ALERTNAMES
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1086,9 +1117,18 @@ def _expected_playbook_ceiling_for_alerts(
 
     strictest_ceiling: float | None = None
     for item in alerts:
+        meta_alertname = str(item.get("alertname", "")).strip()
+        meta_severity = str(item.get("severity", "")).strip().lower()
+        meta_category = str(item.get("category", "")).strip()
+        expected_sev = _resolve_effective_severity_level(
+            alertname=meta_alertname,
+            severity=meta_severity,
+            category=meta_category,
+        )
+        recorded_sev = str(item.get("severity_level", "")).strip().upper()
         if _requires_l5_alert_meta(item):
             item_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS["SEV-1"]
-            if item.get("severity_level") != "SEV-1":
+            if recorded_sev != "SEV-1":
                 findings.append(
                     VerificationFinding(
                         code=L5_SEVERITY_FLOOR_VIOLATION_CODE,
@@ -1101,15 +1141,26 @@ def _expected_playbook_ceiling_for_alerts(
                     )
                 )
         else:
-            raw_sev_level = str(item.get("severity_level") or "").strip().upper()
-            raw_severity = str(item.get("severity") or "").strip().lower()
-            level_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(raw_sev_level, 300.0)
-            if raw_severity:
-                mapped_sev = SEVERITY_TO_SEV_LEVEL.get(raw_severity, "SEV-1")
-                severity_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(mapped_sev, 300.0)
-                item_ceiling = min(level_ceiling, severity_ceiling)
+            expected_item_ceiling = PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(expected_sev, 300.0)
+            if recorded_sev in PLAYBOOK_CONTAINMENT_CEILING_SECONDS:
+                item_ceiling = min(
+                    expected_item_ceiling,
+                    PLAYBOOK_CONTAINMENT_CEILING_SECONDS[recorded_sev],
+                )
             else:
-                item_ceiling = level_ceiling
+                item_ceiling = expected_item_ceiling
+
+        if recorded_sev and recorded_sev != expected_sev:
+            findings.append(
+                VerificationFinding(
+                    code=TIMELINE_SEVERITY_MISMATCH_CODE,
+                    path="timeline.json",
+                    message=(
+                        f"severity_level registrado ({recorded_sev!r}) diverge da severidade "
+                        f"canônica esperada ({expected_sev!r}) para '{meta_alertname}'."
+                    ),
+                )
+            )
 
         strictest_ceiling = (
             item_ceiling if strictest_ceiling is None else min(strictest_ceiling, item_ceiling)
@@ -1253,7 +1304,7 @@ def _verify_timeline(
         if declared_ceilings and max(declared_ceilings) > expected_playbook_ceiling:
             findings.append(
                 VerificationFinding(
-                    code=MTTR_CEILING_INFLATED_CODE,
+                    code=TIMELINE_CEILING_INFLATED_CODE,
                     path=rel,
                     message=(
                         f"Teto MTTR auto-declarado ({max(declared_ceilings)}s) excede o teto "
@@ -1571,17 +1622,10 @@ def _validate_tenant_id(value: str) -> str:
     return cleaned
 
 
-_SEV_PRIORITY_RANK: dict[str, int] = {
-    "SEV-1": 0,
-    "SEV-2": 1,
-    "SEV-3": 2,
-}
-
-
 def _alert_priority_key(alert: AlertContext) -> tuple[int, int, str, tuple[str, str, str], str]:
     """Chave determinística de priorização: L5 obrigatório > severidade > startsAt > alvo > nome."""
     l5_rank = 0 if _requires_l5_containment(alert) else 1
-    sev_rank = _SEV_PRIORITY_RANK.get(alert.severity_level, 0)
+    sev_rank = _SEV_LEVEL_RANK.get(alert.severity_level, 1)
     return (l5_rank, sev_rank, alert.starts_at, _alert_target_key(alert), alert.alertname)
 
 
@@ -1602,9 +1646,11 @@ def _parse_single_alert(
         )
 
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
-    sev_level = SEVERITY_TO_SEV_LEVEL.get(severity, "SEV-1")
-    if alertname in MANDATORY_L5_ALERTNAMES or category in MANDATORY_L5_CATEGORIES:
-        sev_level = "SEV-1"
+    sev_level = _resolve_effective_severity_level(
+        alertname=alertname,
+        severity=severity,
+        category=category,
+    )
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
@@ -1680,15 +1726,23 @@ def parse_alert_batch(payload: dict[str, Any], *, mode: str = "dry-run") -> list
             raise ValueError(
                 "Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'."
             )
-        default_status = str(payload.get("status", "firing")).strip().lower()
+        default_status = str(payload.get("status") or "firing").strip().lower() or "firing"
         firing_by_target: dict[tuple[str, str, str], AlertContext] = {}
+        total_firing_count = 0
+        resolved_count = 0
         for idx, item in enumerate(alerts_raw):
             if not isinstance(item, dict):
                 raise ValueError(
                     f"Item alerts[{idx}] do webhook Alertmanager deve ser um objeto JSON."
                 )
-            item_status = str(item.get("status", default_status)).strip().lower()
+            raw_item_status = item.get("status")
+            item_status = (
+                str(raw_item_status).strip().lower()
+                if raw_item_status is not None and str(raw_item_status).strip()
+                else default_status
+            )
             if item_status == "resolved":
+                resolved_count += 1
                 continue
             if item_status != "firing":
                 raise ValueError(
@@ -1707,6 +1761,7 @@ def parse_alert_batch(payload: dict[str, Any], *, mode: str = "dry-run") -> list
                 payload=payload,
                 mode=mode,
             )
+            total_firing_count += 1
             target_key = _alert_target_key(parsed)
             existing = firing_by_target.get(target_key)
             if existing is None or _alert_priority_key(parsed) < _alert_priority_key(existing):
@@ -1714,10 +1769,19 @@ def parse_alert_batch(payload: dict[str, Any], *, mode: str = "dry-run") -> list
 
         if not firing_by_target:
             raise ValueError(
-                f"{NO_FIRING_ALERTS_ERROR_CODE}: Webhook Alertmanager contém apenas alertas "
-                "'resolved' (nenhum alerta 'firing' ativo para contenção)."
+                f"{NO_FIRING_ALERTS_CODE}: Webhook Alertmanager contém apenas alertas "
+                f"'resolved' ({resolved_count} ignorado(s); nenhum alerta 'firing' ativo para contenção)."
             )
-        return sorted(firing_by_target.values(), key=_alert_priority_key)
+        ordered = sorted(firing_by_target.values(), key=_alert_priority_key)
+        secondary_names = tuple(item.alertname for item in ordered[1:] if item.alertname)
+        ordered[0] = dataclasses.replace(
+            ordered[0],
+            firing_alerts_count=total_firing_count,
+            resolved_alerts_ignored=resolved_count,
+            suppressed_alerts_count=max(0, total_firing_count - 1),
+            secondary_alertnames=secondary_names,
+        )
+        return ordered
 
     flat_status = str(payload.get("status", "firing")).strip().lower()
     if flat_status == "resolved":
@@ -2464,6 +2528,10 @@ def execute_incident_response(
         "mode": mode,
         "preserve_evidence_before_termination": True,
         "alert": alert.to_dict(),
+        "firing_alerts_count": alert.firing_alerts_count,
+        "resolved_alerts_ignored": alert.resolved_alerts_ignored,
+        "suppressed_alerts_count": alert.suppressed_alerts_count,
+        "secondary_alertnames": list(alert.secondary_alertnames),
         "playbook_containment_ceiling_seconds": playbook_ceiling,
         "playbook_mttr_ceiling_seconds": playbook_ceiling,
         "recovery_drill": drill_report,
