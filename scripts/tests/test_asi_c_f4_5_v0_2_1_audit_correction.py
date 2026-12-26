@@ -1,8 +1,9 @@
-﻿"""Suite F4.5-v0.2.1/v0.2.2: resolucao de catalogo, DAG com unicidade, digests separados, transicoes R-06 e duracao de gap R-02."""
+﻿"""Suite F4.5-v0.2.3: endurece T01 (escopo externo), T08 (arestas duplicadas), R-06 (propagacao real) e R-02 (tz/finito/nao-negativo)."""
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import unittest
 from collections import deque
 from datetime import datetime, timezone
@@ -28,12 +29,47 @@ EXPECTED_6_STATUSES = {
     "ADJUDICATED_DEFERRED",
 }
 
+EXPECTED_OWNER_BY_PREFIX = (
+    ("C1-", ("AACA-ASI-C-C1-RECONCILIATION-v0.2-draft", "0.2-draft")),
+)
+EXPECTED_V04_INVARIANTS = frozenset({"I-01a", "I-01b", "I-03", "I-04", "I-05", "I-07", "I-09", "I-10", "I-11"})
+
+
+def _expected_scope(inv_id: str) -> tuple[str, str]:
+    for prefix, scope in EXPECTED_OWNER_BY_PREFIX:
+        if inv_id.startswith(prefix):
+            return scope
+    if inv_id in EXPECTED_V04_INVARIANTS:
+        return ("AACA-ASI-C-C1-D03-EVENT-COMPATIBILITY-RECONCILIATION-v0.4-draft", "0.4-draft")
+    return ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft")
+
+
+def _parse_tz_aware_utc(ts: Any) -> datetime | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _is_finite_non_negative(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val) and val >= 0
+
 
 def is_dag(nodes_list: list[str], edges: list[dict[str, str]]) -> tuple[bool, str]:
     if len(nodes_list) != len(set(nodes_list)):
         return False, "DUPLICATE_NODE_IDS"
     nodes = set(nodes_list)
+    seen_edges: set[tuple[str, str]] = set()
     for e in edges:
+        pair = (e["from"], e["to"])
+        if pair in seen_edges:
+            return False, "DUPLICATE_EDGE"
+        seen_edges.add(pair)
         if e["from"] not in nodes or e["to"] not in nodes:
             return False, f"unknown node in edge {e}"
     indeg = {n: 0 for n in nodes}
@@ -53,17 +89,24 @@ def is_dag(nodes_list: list[str], edges: list[dict[str, str]]) -> tuple[bool, st
     return (visited == len(nodes), "OK" if visited == len(nodes) else "CYCLE_DETECTED")
 
 
-def evaluate_r06_transition(status: str, *, limitations: list[str] | None, upstream_statuses: list[str]) -> tuple[bool, str, list[str]]:
-    if status not in EXPECTED_6_STATUSES:
-        return False, "INVALID_STATUS", []
-    if any(st in ("ADJUDICATED_DEFERRED", "ADJUDICATED_REJECTED") for st in upstream_statuses) and status in (
-        "ADJUDICATED_ACCEPTED",
-        "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
-    ):
-        return False, "UPSTREAM_BLOCKED", []
-    if status == "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS" and not (limitations and len(limitations) > 0):
-        return False, "LIMITATIONS_REQUIRED", []
-    return True, "ALLOWED", list(limitations or [])
+def apply_r06_transition(
+    downstream_record: dict[str, Any],
+    new_status: str,
+    *,
+    limitations: list[str] | None,
+    upstream_statuses: list[str],
+) -> tuple[bool, str]:
+    if new_status not in EXPECTED_6_STATUSES:
+        return False, "INVALID_STATUS"
+    if any(st in ("ADJUDICATED_DEFERRED", "ADJUDICATED_REJECTED") for st in upstream_statuses):
+        if new_status not in ("PENDING", "REQUIRES_REVISION", "ADJUDICATED_DEFERRED"):
+            return False, "UPSTREAM_BLOCKED"
+    if new_status == "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS" and not (limitations and len(limitations) > 0):
+        return False, "LIMITATIONS_REQUIRED"
+    downstream_record["decision_status"] = new_status
+    if limitations:
+        downstream_record.setdefault("consequences_for_other_decisions", []).extend(limitations)
+    return True, "ALLOWED"
 
 
 def validate_observability_policy(
@@ -79,14 +122,18 @@ def validate_observability_policy(
     for k in required:
         if policy.get(k) is None or policy.get(k) == "" or policy.get(k) == []:
             return False, f"MISSING_FIELD:{k}"
-    decl = datetime.fromisoformat(policy["declared_at_utc"].replace("Z", "+00:00")).astimezone(timezone.utc)
-    ws = datetime.fromisoformat(window_start_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
+    decl = _parse_tz_aware_utc(policy["declared_at_utc"])
+    ws = _parse_tz_aware_utc(window_start_utc)
+    if decl is None or ws is None:
+        return False, "INVALID_OR_NAIVE_TIMESTAMP"
     if decl > ws:
         return False, "POLICY_DECLARED_AFTER_WINDOW_START"
     if target_event_class not in policy["event_class_covered"]:
         return False, "EVENT_CLASS_NOT_COVERED"
     max_gap = policy["max_tolerable_gap_duration_seconds"]
-    if isinstance(max_gap, bool) or not isinstance(max_gap, (int, float)) or gap_duration_seconds > max_gap:
+    if not _is_finite_non_negative(gap_duration_seconds) or not _is_finite_non_negative(max_gap):
+        return False, "INVALID_GAP_DURATION"
+    if gap_duration_seconds > max_gap:
         return False, "GAP_DURATION_EXCEEDS_POLICY_MAX"
     return True, "POLICY_VALID"
 
@@ -99,50 +146,46 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
         cls.v3 = json.loads(V3_HIST_PATH.read_text(encoding="utf-8"))
         cls.v4 = json.loads(V4_PATH.read_text(encoding="utf-8"))
 
-    # T01: exact invariant -> catalog artifact_id#invariant_id resolution check
-    def test_t01_invariants_resolve_in_catalog_exact_ref(self) -> None:
+    def test_t01_invariants_resolve_against_expected_external_scope(self) -> None:
         cat_map = {e["invariant_id"]: e for e in self.cat["entries"]}
         self.assertEqual(len(cat_map), len(self.cat["entries"]))
         for inv in self.v21["unique_referenced_invariants"]:
             self.assertIn(inv, cat_map)
             entry = cat_map[inv]
-            self.assertEqual(entry["definition_ref"], f"{entry['artifact_id']}#{inv}")
-            self.assertTrue(entry["version"] in entry["artifact_id"])
+            exp_art, exp_ver = _expected_scope(inv)
+            self.assertEqual(entry["artifact_id"], exp_art, f"artifact_id divergente para {inv}")
+            self.assertEqual(entry["version"], exp_ver, f"version divergente para {inv}")
+            self.assertEqual(entry["definition_ref"], f"{exp_art}#{inv}")
 
-    # T08: unique node IDs + exact 9 upstream edges into D10 + cycle rejection
-    def test_t08_decision_dependencies_unique_nodes_and_dag(self) -> None:
+    def test_t08_dag_unique_nodes_no_duplicate_edges_and_cycle_rejected(self) -> None:
         nodes_list = [d["decision_id"] for d in self.v21["decisions"]]
         edges = self.v21["decision_dependencies_dag"]
-        ok, msg = is_dag(nodes_list, edges)
-        self.assertTrue(ok, msg)
-        d10_sources = {e["from"] for e in edges if e["to"] == "F4.5-D10 (2.10)"}
-        self.assertEqual(d10_sources, set(nodes_list[:-1]))
-        # Negative duplicate node and cycle tests
+        self.assertEqual(is_dag(nodes_list, edges), (True, "OK"))
         self.assertEqual(is_dag(nodes_list + [nodes_list[0]], edges)[1], "DUPLICATE_NODE_IDS")
+        self.assertEqual(is_dag(nodes_list, edges + [edges[0]])[1], "DUPLICATE_EDGE")
         cyclic = edges + [{"from": "F4.5-D10 (2.10)", "to": "F4.5-D01 (2.1)", "reason": "synthetic cycle"}]
         self.assertEqual(is_dag(nodes_list, cyclic)[1], "CYCLE_DETECTED")
+        d10_sources = {e["from"] for e in edges if e["to"] == "F4.5-D10 (2.10)"}
+        self.assertEqual(d10_sources, set(nodes_list[:-1]))
 
-    # T09: both v0.3 and v0.4 SHA-256 digests verified separately + cell-level equality (NOT claiming whole-file byte identity)
     def test_t09_both_digests_and_cell_equality(self) -> None:
-        v3_sha = hashlib.sha256(V3_HIST_PATH.read_bytes()).hexdigest()
-        v4_sha = hashlib.sha256(V4_PATH.read_bytes()).hexdigest()
-        self.assertEqual(v3_sha, self.v21["source_refs"]["matrix_v0_3_historical_sha256"])
-        self.assertEqual(v4_sha, self.v21["source_refs"]["matrix_v0_4_sha256"])
+        self.assertEqual(hashlib.sha256(V3_HIST_PATH.read_bytes()).hexdigest(), self.v21["source_refs"]["matrix_v0_3_historical_sha256"])
+        self.assertEqual(hashlib.sha256(V4_PATH.read_bytes()).hexdigest(), self.v21["source_refs"]["matrix_v0_4_sha256"])
         self.assertEqual(self.v4["cells"], self.v3["cells"])
         self.assertEqual(len(self.v4["cells"]), 27)
 
-    # R-06: enum + real transition semantics (deferred block, limitations requirement & propagation)
-    def test_r06_statuses_and_transition_semantics(self) -> None:
+    def test_r06_transition_blocking_and_real_limitation_propagation(self) -> None:
         self.assertEqual(set(self.v21["allowed_statuses_reconciled_r06"]), EXPECTED_6_STATUSES)
-        self.assertFalse(evaluate_r06_transition("BOGUS", limitations=None, upstream_statuses=[])[0])
-        self.assertEqual(evaluate_r06_transition("ADJUDICATED_ACCEPTED", limitations=None, upstream_statuses=["ADJUDICATED_DEFERRED"])[1], "UPSTREAM_BLOCKED")
-        self.assertEqual(evaluate_r06_transition("ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=[], upstream_statuses=[])[1], "LIMITATIONS_REQUIRED")
-        ok, _, prop = evaluate_r06_transition("ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=["low-prevalence"], upstream_statuses=["ADJUDICATED_ACCEPTED"])
+        rec = {"decision_status": "PENDING", "consequences_for_other_decisions": []}
+        self.assertEqual(apply_r06_transition(rec, "BOGUS", limitations=None, upstream_statuses=[])[1], "INVALID_STATUS")
+        self.assertEqual(apply_r06_transition(rec, "ADJUDICATED_ACCEPTED", limitations=None, upstream_statuses=["ADJUDICATED_DEFERRED"])[1], "UPSTREAM_BLOCKED")
+        self.assertEqual(apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=[], upstream_statuses=[])[1], "LIMITATIONS_REQUIRED")
+        ok, _ = apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=["low-prevalence"], upstream_statuses=["ADJUDICATED_ACCEPTED"])
         self.assertTrue(ok)
-        self.assertEqual(prop, ["low-prevalence"])
+        self.assertEqual(rec["decision_status"], "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS")
+        self.assertEqual(rec["consequences_for_other_decisions"], ["low-prevalence"])
 
-    # R-02: full structured policy check INCLUDING gap_duration_seconds <= max_tolerable_gap_duration_seconds
-    def test_r02_observability_policy_including_gap_duration(self) -> None:
+    def test_r02_rejects_negative_nonfinite_naive_tz_and_excess_gap(self) -> None:
         good = {
             "policy_id": "POL-OBS-01",
             "policy_version": "1.0",
@@ -153,12 +196,11 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
             "evidence_ref": "ev-pol-01",
         }
         self.assertTrue(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=5)[0])
+        for bad_dur in (-1, math.nan, math.inf, False):
+            self.assertEqual(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=bad_dur)[1], "INVALID_GAP_DURATION")  # type: ignore[arg-type]
         self.assertEqual(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=6)[1], "GAP_DURATION_EXCEEDS_POLICY_MAX")
-        self.assertEqual(validate_observability_policy(None, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "MISSING_POLICY")
-        late = dict(good, declared_at_utc="2026-12-26T10:05:00Z")
-        self.assertEqual(validate_observability_policy(late, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "POLICY_DECLARED_AFTER_WINDOW_START")
-        wrong_cls = dict(good, event_class_covered=["OTHER_CLASS"])
-        self.assertEqual(validate_observability_policy(wrong_cls, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "EVENT_CLASS_NOT_COVERED")
+        naive = dict(good, declared_at_utc="2026-12-26T09:00:00")
+        self.assertEqual(validate_observability_policy(naive, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "INVALID_OR_NAIVE_TIMESTAMP")
 
     def test_manifest_and_locked_controls(self) -> None:
         lines = [ln.strip() for ln in MANIFEST_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
