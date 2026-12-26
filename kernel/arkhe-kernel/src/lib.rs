@@ -1158,6 +1158,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
     /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo `ExecutionHandle` `SINGLE_USE`
     /// e [`FinalityReceipt`].
+    ///
+    /// Restrito exclusivamente a `#[cfg(any(test, feature = "test-utils"))]` para impedir
+    /// o contorno do caminho canônico com evidência gNMI/V1/H5
+    /// ([`Self::authorize_photonic_act_with_evidence`]) em builds de produção.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn authorize_photonic_act(
         &self,
         act: &OpticalCandidateAct,

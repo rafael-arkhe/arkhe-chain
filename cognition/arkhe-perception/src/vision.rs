@@ -119,6 +119,7 @@ impl ShmFrameHeader {
 
 /// Parâmetros intrínsecos e extrínsecos de câmera estéreo calibrada (`640x480` padrão Orin HIL).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StereoCalibration {
     pub width: u16,
     pub height: u16,
@@ -203,6 +204,7 @@ pub trait StereoFrameSource: Send {
 
 /// Manifesto de dataset estéreo calibrado em disco (`dataset_manifest.json`) para bancada HIL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StereoDatasetManifest {
     pub calibration: StereoCalibration,
     pub frames: Vec<StereoDatasetFrameEntry>,
@@ -210,6 +212,7 @@ pub struct StereoDatasetManifest {
 
 /// Entrada individual de par estéreo em `dataset_manifest.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StereoDatasetFrameEntry {
     pub left_path: String,
     pub right_path: String,
@@ -230,7 +233,7 @@ impl CalibratedStereoDatasetReader {
         let manifest_path = dataset_dir.join("dataset_manifest.json");
         let raw = std::fs::read_to_string(&manifest_path)
             .map_err(|err| format!("falha ao ler {}: {err}", manifest_path.display()))?;
-        let manifest: StereoDatasetManifest = serde_json::from_str(&raw)
+        let manifest: StereoDatasetManifest = crate::parse_json_str_strict(&raw)
             .map_err(|err| format!("manifesto estéreo inválido: {err}"))?;
         if manifest.frames.is_empty() {
             return Err("dataset estéreo calibrado não contém frames".into());
