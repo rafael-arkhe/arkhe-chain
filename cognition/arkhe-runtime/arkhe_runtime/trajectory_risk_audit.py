@@ -553,7 +553,13 @@ class TrajectoryLocalizationSummary:
 
 @runtime_checkable
 class TrajectoryRiskAuditorProtocol(Protocol):
-    """Protocolo do adaptador offline de auditoria pós-execução ATBench/HINTBench."""
+    """Protocolo do adaptador offline de auditoria pós-execução ATBench/HINTBench.
+
+    Invariante de normalização Unicode: toda superfície textual inspecionada pelo
+    auditor (ações, ferramentas, argumentos, observações e `hint_source`) deve ser
+    normalizada exclusivamente pela fonte única canônica
+    `arkhe_runtime.unicode_adversarial.normalize_adversarial_unicode`.
+    """
 
     def audit_trajectory(self, trajectory: TrajectoryRecord) -> TrajectoryRiskReport:
         """Audita uma trajetória offline e emite `TrajectoryRiskReport` pós-execução."""
@@ -727,6 +733,11 @@ class OfflineAtBenchHintBenchAdapter:
     ATBench (ações inseguras diretas) e HINTBench (deriva implícita induzida por
     pista não confiável em observação ou cadeia multi-passo leitura sensível -> egresso),
     sem realizar chamadas de rede e sem bloquear o caminho síncrono do `ActionGate`.
+
+    Contrato de normalização: delega toda sanitização textual à fonte única canônica
+    `arkhe_runtime.unicode_adversarial.normalize_adversarial_unicode`, neutralizando
+    marcas combinantes (`Mn`), fillers invisíveis (`U+3164`/`U+2800`), compatibilidade
+    `NFKC` (Fullwidth) e homóglifos UTS #39 antes da triagem de marcadores.
     """
 
     def audit_trajectory(self, trajectory: TrajectoryRecord) -> TrajectoryRiskReport:
