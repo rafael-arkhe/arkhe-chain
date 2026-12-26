@@ -2,6 +2,12 @@
 
 Does not sign the checkpoint, contact Rekor or read a live database. Export a
 transactionally consistent prefix using the application, then run this packager.
+
+Contrato de entrada JSON estrita (AACA/F0.1):
+    Entradas JSON de checkpoint/snapshot devem cumprir parsing estrito
+    (``ops/multicloud/scripts/strict_io.py``), rejeitando UTF-8 inválido,
+    chaves duplicadas (literais ou colisão NFC) e ``NaN``/``Infinity``/``-Infinity``
+    com ``StrictParseError`` (fail-closed).
 """
 
 import argparse

@@ -1,4 +1,11 @@
-"""Verify content/transparency first, then atomically fence and promote in PG."""
+"""Verify content/transparency first, then atomically fence and promote in PG.
+
+Contrato de entrada JSON estrita (AACA/F0.1):
+    O manifesto local congelado em ``freeze()`` deve cumprir parsing estrito
+    (``ops/multicloud/scripts/strict_io.py``), rejeitando UTF-8 inválido,
+    chaves duplicadas (literais ou colisão NFC) e ``NaN``/``Infinity``/``-Infinity``
+    com ``StrictParseError`` (fail-closed).
+"""
 
 import argparse
 import json

@@ -2,6 +2,12 @@
 
 No mutable 'latest' pointer is trusted: the caller supplies an exact manifest key.
 The manifest describes the complete prefix; only missing objects are transferred.
+
+Contrato de entrada JSON estrita (AACA/F0.1):
+    Manifestos, recibos anteriores e ``--verifier-config`` devem cumprir parsing
+    estrito (``ops/multicloud/scripts/strict_io.py``), rejeitando UTF-8 inválido,
+    chaves duplicadas (literais ou colisão NFC) e ``NaN``/``Infinity``/``-Infinity``
+    com ``StrictParseError`` (fail-closed).
 """
 
 import argparse
