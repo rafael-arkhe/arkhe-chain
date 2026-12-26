@@ -1657,8 +1657,12 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             "unbounded_parity_and_state_tracking_without_external_scratchpad",
         ),
     )
+    from arkhe_runtime.arch_expressivity_bench import PermutationCompositionSuite
     from arkhe_runtime.experiment_contract import GeneralizationGateReport
 
+    valid_perm_report = PermutationCompositionSuite(seed=20260401, instances_per_length=4).evaluate(
+        lambda _seq: (0, 1, 2, 3, 4)
+    )
     valid_gen_report = GeneralizationGateReport(
         gen_g1_hypothesis_preregistered=True,
         gen_g2_grokking_verified=True,
@@ -1674,6 +1678,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         aibom_document=valid_aibom,
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        permutation_composition_report=valid_perm_report,
         negative_benchmark_report=valid_negative_benchmark,
         generalization_gate_report=valid_gen_report,
         expected_dvc_manifest_sha256=expected_dvc_manifest,

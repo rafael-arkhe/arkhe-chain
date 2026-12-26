@@ -2627,6 +2627,11 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             assert exc_tok.value.reason == "tokenizer_digest_mismatch"
 
             # 3c. Promoção válida com bundle assinado e evidência OOD F6 aprovada -> promovido e resolvido
+            from arkhe_runtime.arch_expressivity_bench import PermutationCompositionSuite
+
+            ft_perm_report = PermutationCompositionSuite(
+                seed=20260401, instances_per_length=4
+            ).evaluate(lambda _seq: (0, 1, 2, 3, 4))
             ft_gen_report = GeneralizationGateReport(
                 gen_g1_hypothesis_preregistered=True,
                 gen_g2_grokking_verified=True,
@@ -2644,6 +2649,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 ),
                 algorithm_card=aaca_card,
                 gate_evidence_bundle=aaca_gate_bundle,
+                permutation_composition_report=ft_perm_report,
                 negative_benchmark_report=_make_valid_negative_benchmark_report(),
                 generalization_gate_report=ft_gen_report,
                 expected_dvc_manifest_sha256=dvc_manifest_sha256,

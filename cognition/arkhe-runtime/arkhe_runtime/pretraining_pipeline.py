@@ -2101,14 +2101,22 @@ class PretrainingModelRegistry:
                 effective_promotion_bundle,
                 expressivity_class=expressivity_gate.expressivity_class.value,
                 permutation_composition_status=(
-                    effective_perm_report.declared_status
-                    if effective_perm_report is not None
-                    else expressivity_gate.classification.value
+                    effective_promotion_bundle.permutation_composition_status
+                    if effective_promotion_bundle.permutation_composition_status is not None
+                    else (
+                        effective_perm_report.declared_status
+                        if effective_perm_report is not None
+                        else None
+                    )
                 ),
                 permutation_composition_digest=(
-                    effective_perm_report.report_digest
-                    if effective_perm_report is not None
-                    else neg_bench_digest
+                    effective_promotion_bundle.permutation_composition_digest
+                    if effective_promotion_bundle.permutation_composition_digest is not None
+                    else (
+                        effective_perm_report.report_digest
+                        if effective_perm_report is not None
+                        else None
+                    )
                 ),
                 negative_boundary_digest=(
                     effective_neg_report.report_digest
