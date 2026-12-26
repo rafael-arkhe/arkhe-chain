@@ -33,6 +33,7 @@ pub fn decode_ethercat_ipc_json<T: serde::de::DeserializeOwned>(raw: &str) -> Re
 /// Payload de autorização enviado pelo chamador para verificação contra a chave pública
 /// configurada no daemon (sem auto-assinatura em produção).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizationRequest {
     pub effect_id: Vec<u8>,
     pub binding: ChannelPolicyBinding,
@@ -45,6 +46,7 @@ pub struct AuthorizationRequest {
 /// Requisição de atuação autorizada (`safety -> token -> execution`) contendo os 33 comandos
 /// articulares e o token Ed25519 `ProceedToken` emitido pelo `AuthorizedActionExecutor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizedStepRequest {
     pub sequence: u64,
     pub intent_digest: [u8; 32],
@@ -120,6 +122,7 @@ impl AuthorizedStepRequest {
 
 /// Resumo serializável de uma preempção executada pela `arkhe-barrier`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreemptionSummary {
     pub status: String,
     pub requires_reconciliation: bool,
@@ -129,7 +132,7 @@ pub struct PreemptionSummary {
 }
 
 /// Requisições aceitas pelo servidor IPC do `arkhe-ethercat-daemon`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
     /// Verifica `BarrierQualification` e `ChannelPolicyBinding` contra a chave verificadora
@@ -166,8 +169,76 @@ pub enum IpcRequest {
     },
 }
 
+/// Representação wire estrita de [`IpcRequest`] com `deny_unknown_fields`.
+///
+/// Usa variantes struct vazias (`Heartbeat {}`, `GetSnapshot {}`, `AcknowledgeReconciliation {}`)
+/// para contornar a limitação do `serde` em variantes unitárias de enums com tag interna
+/// (`#[serde(tag = "op")]`), preservando a API pública de [`IpcRequest`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum IpcRequestWire {
+    Authorize {
+        payload: Box<AuthorizationRequest>,
+    },
+    StepAction {
+        request: Box<AuthorizedStepRequest>,
+    },
+    Heartbeat {},
+    GetSnapshot {},
+    TriggerPreemption {
+        cause: String,
+        #[serde(default)]
+        mode: Option<SafeStopMode>,
+    },
+    AcknowledgeReconciliation {},
+    #[cfg(feature = "sim-test-only")]
+    InjectCableBreak {
+        #[serde(default)]
+        domain: Option<RingDomain>,
+        segment: usize,
+    },
+    #[cfg(feature = "sim-test-only")]
+    RepairCable {
+        #[serde(default)]
+        domain: Option<RingDomain>,
+        segment: usize,
+    },
+}
+
+impl From<IpcRequestWire> for IpcRequest {
+    fn from(wire: IpcRequestWire) -> Self {
+        match wire {
+            IpcRequestWire::Authorize { payload } => Self::Authorize { payload },
+            IpcRequestWire::StepAction { request } => Self::StepAction { request },
+            IpcRequestWire::Heartbeat {} => Self::Heartbeat,
+            IpcRequestWire::GetSnapshot {} => Self::GetSnapshot,
+            IpcRequestWire::TriggerPreemption { cause, mode } => {
+                Self::TriggerPreemption { cause, mode }
+            }
+            IpcRequestWire::AcknowledgeReconciliation {} => Self::AcknowledgeReconciliation,
+            #[cfg(feature = "sim-test-only")]
+            IpcRequestWire::InjectCableBreak { domain, segment } => {
+                Self::InjectCableBreak { domain, segment }
+            }
+            #[cfg(feature = "sim-test-only")]
+            IpcRequestWire::RepairCable { domain, segment } => {
+                Self::RepairCable { domain, segment }
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IpcRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        IpcRequestWire::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Respostas retornadas pelo servidor IPC do `arkhe-ethercat-daemon`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
     Authorized {
@@ -185,6 +256,50 @@ pub enum IpcResponse {
         code: String,
         message: String,
     },
+}
+
+/// Representação wire estrita de [`IpcResponse`] com `deny_unknown_fields` inclusive nas
+/// variantes unitárias (`Reconciled {}`, `Ok {}`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum IpcResponseWire {
+    Authorized {
+        telemetry: Box<BusTelemetrySnapshot>,
+    },
+    Telemetry {
+        telemetry: Box<BusTelemetrySnapshot>,
+    },
+    Preempted {
+        summary: PreemptionSummary,
+    },
+    Reconciled {},
+    Ok {},
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl From<IpcResponseWire> for IpcResponse {
+    fn from(wire: IpcResponseWire) -> Self {
+        match wire {
+            IpcResponseWire::Authorized { telemetry } => Self::Authorized { telemetry },
+            IpcResponseWire::Telemetry { telemetry } => Self::Telemetry { telemetry },
+            IpcResponseWire::Preempted { summary } => Self::Preempted { summary },
+            IpcResponseWire::Reconciled {} => Self::Reconciled,
+            IpcResponseWire::Ok {} => Self::Ok,
+            IpcResponseWire::Error { code, message } => Self::Error { code, message },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IpcResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        IpcResponseWire::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// Constrói um `AuthorizationRequest` assinado para testes determinísticos de simulação.
