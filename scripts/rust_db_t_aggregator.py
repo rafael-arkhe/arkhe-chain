@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 DEFAULT_MANIFEST_REL = "config/rust-db-t-mapping.json"
 EXPECTED_TOTAL_PROTOCOLS = 32
 EXPECTED_PROTOCOL_IDS: tuple[str, ...] = (
@@ -32,6 +32,7 @@ EXPECTED_PROTOCOL_IDS: tuple[str, ...] = (
     *(f"DB-T{idx:02d}" for idx in range(15, 32)),
 )
 ALLOWED_MANIFEST_STATUSES: frozenset[str] = frozenset({"MAPPED", "NOT_RUN"})
+ALLOWED_TEST_KINDS: frozenset[str] = frozenset({"lib", "integration"})
 
 ERR_MANIFEST_MISSING = "DB_T_MANIFEST_MISSING"
 ERR_INVALID_JSON = "DB_T_MANIFEST_INVALID_JSON"
@@ -54,6 +55,7 @@ _IGNORE_ATTR_RE = re.compile(
 _FN_DECL_RE = re.compile(
     r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
+_RUST_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,13 @@ def _default_command_runner(cmd: Sequence[str], cwd: Path) -> CommandResult:
 
 def _is_non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _is_valid_rust_test_path(value: Any) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    segments = value.split("::")
+    return bool(segments) and all(_RUST_IDENT_RE.match(seg) is not None for seg in segments)
 
 
 def _normalize_rel_path(rel_path: str) -> str | None:
@@ -427,18 +436,58 @@ def validate_manifest(
             continue
 
         package = cargo_test.get("package")
+        test_kind = cargo_test.get("test_kind")
         test_target = cargo_test.get("test_target")
         source_file = cargo_test.get("source_file")
         test_functions = cargo_test.get("test_functions")
         requires_ignored = cargo_test.get("requires_ignored")
         external_deps = cargo_test.get("external_dependencies")
 
-        if not _is_non_empty_str(package) or not _is_non_empty_str(test_target):
+        if not _is_non_empty_str(package):
             violations.append(
                 MappingViolation(
                     protocol_id=protocol_id,
                     code=ERR_SCHEMA_VIOLATION,
-                    message="FAIL_CLOSED: 'package' e 'test_target' devem ser strings não vazias.",
+                    message="FAIL_CLOSED: 'package' deve ser string não vazia.",
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if test_kind not in ALLOWED_TEST_KINDS:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message=(
+                        f"FAIL_CLOSED: 'test_kind' inválido {test_kind!r}; "
+                        f"esperado um de {sorted(ALLOWED_TEST_KINDS)}."
+                    ),
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if test_kind == "integration" and not _is_non_empty_str(test_target):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message=(
+                        "FAIL_CLOSED: 'test_target' deve ser string não vazia "
+                        "quando test_kind == 'integration'."
+                    ),
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if test_kind == "lib" and test_target is not None:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message="FAIL_CLOSED: 'test_target' deve ser null quando test_kind == 'lib'.",
                     file=manifest_rel,
                 )
             )
@@ -471,13 +520,16 @@ def validate_manifest(
         if (
             not isinstance(test_functions, list)
             or not test_functions
-            or not all(_is_non_empty_str(fn) for fn in test_functions)
+            or not all(_is_valid_rust_test_path(fn) for fn in test_functions)
         ):
             violations.append(
                 MappingViolation(
                     protocol_id=protocol_id,
                     code=ERR_SCHEMA_VIOLATION,
-                    message="FAIL_CLOSED: 'test_functions' deve ser lista não vazia de nomes.",
+                    message=(
+                        "FAIL_CLOSED: 'test_functions' deve ser lista não vazia de "
+                        "caminhos/nomes válidos de funções Rust."
+                    ),
                     file=manifest_rel,
                 )
             )
@@ -529,7 +581,8 @@ def validate_manifest(
 
         any_ignored = False
         for fn_name in test_functions:
-            if fn_name not in discovered_tests:
+            leaf_fn_name = fn_name.rsplit("::", 1)[-1]
+            if leaf_fn_name not in discovered_tests:
                 violations.append(
                     MappingViolation(
                         protocol_id=protocol_id,
@@ -541,7 +594,7 @@ def validate_manifest(
                         file=source_file,
                     )
                 )
-            elif discovered_tests[fn_name]:
+            elif discovered_tests[leaf_fn_name]:
                 any_ignored = True
 
         if not any(
@@ -582,24 +635,48 @@ def validate_manifest(
 
 def build_cargo_test_command(
     package: str,
-    test_target: str,
+    test_target: str | None,
     test_function: str,
     *,
+    test_kind: str = "integration",
     include_ignored: bool = False,
 ) -> list[str]:
     """Monta a linha de comando canônica `cargo test` para uma função mapeada."""
-    cmd = [
-        "cargo",
-        "test",
-        "--locked",
-        "-p",
-        package,
-        "--test",
-        test_target,
-        "--",
-        "--exact",
-        test_function,
-    ]
+    if test_kind not in ALLOWED_TEST_KINDS:
+        raise ValueError(
+            f"FAIL_CLOSED: test_kind inválido {test_kind!r}; "
+            f"esperado um de {sorted(ALLOWED_TEST_KINDS)}."
+        )
+    if test_kind == "lib":
+        cmd = [
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            package,
+            "--lib",
+            test_function,
+            "--",
+            "--exact",
+        ]
+    else:
+        if not _is_non_empty_str(test_target):
+            raise ValueError(
+                "FAIL_CLOSED: test_target deve ser string não vazia para test_kind == 'integration'."
+            )
+        assert test_target is not None
+        cmd = [
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            package,
+            "--test",
+            test_target,
+            "--",
+            "--exact",
+            test_function,
+        ]
     if include_ignored:
         cmd.append("--ignored")
     return cmd
@@ -704,7 +781,8 @@ def collect_results(
         mapped_count += 1
         cargo_cfg = entry["cargo_test"]
         package = cargo_cfg["package"]
-        test_target = cargo_cfg["test_target"]
+        test_kind: str = cargo_cfg["test_kind"]
+        test_target: str | None = cargo_cfg.get("test_target")
         source_file = cargo_cfg["source_file"]
         test_functions: list[str] = list(cargo_cfg["test_functions"])
         requires_ignored: bool = bool(cargo_cfg["requires_ignored"])
@@ -718,6 +796,7 @@ def collect_results(
                     "manifest_status": "MAPPED",
                     "execution_status": "NOT_RUN",
                     "package": package,
+                    "test_kind": test_kind,
                     "test_target": test_target,
                     "source_file": source_file,
                     "requires_ignored": requires_ignored,
@@ -730,6 +809,7 @@ def collect_results(
                                 package,
                                 test_target,
                                 fn_name,
+                                test_kind=test_kind,
                                 include_ignored=requires_ignored,
                             ),
                         }
@@ -747,6 +827,7 @@ def collect_results(
                     "manifest_status": "MAPPED",
                     "execution_status": "IGNORED",
                     "package": package,
+                    "test_kind": test_kind,
                     "test_target": test_target,
                     "source_file": source_file,
                     "requires_ignored": True,
@@ -764,6 +845,7 @@ def collect_results(
                                 package,
                                 test_target,
                                 fn_name,
+                                test_kind=test_kind,
                                 include_ignored=True,
                             ),
                         }
@@ -780,6 +862,7 @@ def collect_results(
                 package,
                 test_target,
                 fn_name,
+                test_kind=test_kind,
                 include_ignored=requires_ignored and include_ignored,
             )
             cmd_res = runner(cmd, resolved_root)
@@ -829,6 +912,7 @@ def collect_results(
                 "manifest_status": "MAPPED",
                 "execution_status": exec_status,
                 "package": package,
+                "test_kind": test_kind,
                 "test_target": test_target,
                 "source_file": source_file,
                 "requires_ignored": requires_ignored,
@@ -869,7 +953,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Valida o manifesto DB-T -> cargo test e agrega resultados dos testes "
-            "Rust mapeados para os protocolos DB-T01..DB-T31 + DB-T14b."
+            "Rust mapeados para os protocolos canônicos DB-T01..DB-T31 + DB-T14b."
         )
     )
     parser.add_argument(

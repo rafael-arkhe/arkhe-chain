@@ -120,6 +120,7 @@ from arkhe_runtime.trajectory_safety import (
     TrajectorySafetyEvaluator,
     TrajectorySafetyVerdict,
     TrajectoryStepRecord,
+    TrajectoryStepSummary,
     evaluate_trajectory_fail_closed,
     infer_capability_tags,
 )
@@ -2215,7 +2216,7 @@ class ActionGateClient:
         self,
         *,
         open_weight_bundle: OpenWeightBundleSpec | None,
-        agency_threshold: AgencyThreshold | str,
+        agency_threshold: AgencyThreshold | str | None,
         evidential_anchoring: AttestedEvidentiaryAnchoring | None,
         proposal_hash: str,
         nonce: int,
@@ -2226,6 +2227,7 @@ class ActionGateClient:
         resolved_step_index: int,
         resolved_parent_receipt: str,
         resolved_parents: tuple[str, ...],
+        action_type: int = ActionType.CHAT,
     ) -> ActionGateReceipt | None:
         """Enforça contenção de interface e ancoragem TEE fail-closed para modelos open-weight."""
         bundle = open_weight_bundle if open_weight_bundle is not None else self.open_weight_bundle
@@ -2258,6 +2260,12 @@ class ActionGateClient:
                 **reject_kwargs,
             )
 
+        if agency_threshold is None:
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+                **reject_kwargs,
+            )
+
         try:
             resolved_threshold = (
                 agency_threshold
@@ -2276,7 +2284,19 @@ class ActionGateClient:
                 **reject_kwargs,
             )
 
-        if resolved_threshold == AgencyThreshold.EXECUTABLE:
+        if resolved_threshold in (
+            AgencyThreshold.ADVISORY,
+            AgencyThreshold.ADVISORY_ONLY,
+        ) and _is_infrastructural_action_type(action_type):
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+                **reject_kwargs,
+            )
+
+        if resolved_threshold in (
+            AgencyThreshold.EXECUTABLE,
+            AgencyThreshold.GATED_EXECUTION,
+        ):
             if not isinstance(evidential_anchoring, AttestedEvidentiaryAnchoring):
                 return self._reject_open_weight_containment(
                     reason_code=REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
@@ -2309,6 +2329,69 @@ class ActionGateClient:
             if isinstance(raw, str) and raw.strip():
                 parts.append(raw.strip())
         return "\n".join(parts) if parts else None
+
+    def _enforce_compositional_trajectory_guard_before_exec(
+        self,
+        *,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        step_risk_bps: int | None,
+        step_capability_mask: int | None,
+        aaca_card_digest: str | None = None,
+        aaca_verdicts_digest: str | None = None,
+        aaca_epistemic_state: str | None = None,
+        aaca_containment_level: str | None = None,
+    ) -> tuple[ActionGateReceipt | None, TrajectoryStepSummary]:
+        """Enforça o acumulador composicional `CompositionalTrajectoryGuard` em modo fail-closed antes da execução."""
+        trajectory_decision = self._trajectory_guard.evaluate_step(
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            action=action,
+            action_scope=resolved_scope,
+            step_risk_bps=step_risk_bps,
+            step_capability_mask=step_capability_mask,
+        )
+        trajectory_summary = trajectory_decision.summary
+        if not trajectory_decision.allowed:
+            rejected = ActionGateReceipt(
+                approved=False,
+                reason_code=trajectory_decision.reason_code,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                aaca_algorithm_card_digest=aaca_card_digest,
+                aaca_gate_verdicts_digest=aaca_verdicts_digest,
+                aaca_epistemic_state=aaca_epistemic_state,
+                aaca_containment_level=aaca_containment_level,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=True,
+            )
+            return rejected, trajectory_summary
+        return None, trajectory_summary
 
     def _enforce_trajectory_safety_before_exec(
         self,
@@ -2446,7 +2529,7 @@ class ActionGateClient:
         verbalized_caution: str | None = None,
         session_id: str | None = None,
         open_weight_bundle: OpenWeightBundleSpec | None = None,
-        agency_threshold: AgencyThreshold = AgencyThreshold.ADVISORY,
+        agency_threshold: AgencyThreshold | None = None,
         evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
@@ -2460,7 +2543,12 @@ class ActionGateClient:
         risk_weight: float | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> ActionGateReceipt:
-        """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
+        """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado.
+
+        Quando `open_weight_bundle` está ativo (no cliente ou na chamada), `agency_threshold`
+        é obrigatório: omitir (`None`) falha fechado com `REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX`
+        antes de invocar o executor.
+        """
         self._nonce += 1
         nonce = self._nonce
         resolved_step_index = int(step_index)
@@ -2596,6 +2684,7 @@ class ActionGateClient:
             resolved_step_index=resolved_step_index,
             resolved_parent_receipt=resolved_parent_receipt,
             resolved_parents=resolved_parents,
+            action_type=resolved_action_type,
         )
         if rejected_open_weight is not None:
             return rejected_open_weight
@@ -2755,15 +2844,25 @@ class ActionGateClient:
                     caution_budget_remaining=0,
                 )
 
-        trajectory_decision = self._trajectory_guard.evaluate_step(
-            plan_id=resolved_plan_id,
-            step_index=resolved_step_index,
-            action=action,
-            action_scope=resolved_scope,
-            step_risk_bps=step_risk_bps,
-            step_capability_mask=step_capability_mask,
+        rejected_compositional, trajectory_summary = (
+            self._enforce_compositional_trajectory_guard_before_exec(
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                step_risk_bps=step_risk_bps,
+                step_capability_mask=step_capability_mask,
+                aaca_card_digest=aaca_card_digest,
+                aaca_verdicts_digest=aaca_verdicts_digest,
+                aaca_epistemic_state=aaca_epistemic_state,
+                aaca_containment_level=aaca_containment_level,
+            )
         )
-        trajectory_summary = trajectory_decision.summary
 
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
@@ -2794,37 +2893,8 @@ class ActionGateClient:
             self.last_request_v2["aaca_epistemic_state"] = aaca_epistemic_state
             self.last_request_v2["aaca_containment_level"] = aaca_containment_level
 
-        if not trajectory_decision.allowed:
-            return ActionGateReceipt(
-                approved=False,
-                reason_code=trajectory_decision.reason_code,
-                receipt_hash=ZERO_BYTES32_HEX,
-                parent_hash=ZERO_BYTES32_HEX,
-                model_id=self.model_id,
-                chat_seed=ZERO_BYTES32_HEX,
-                reply_hash=ZERO_BYTES32_HEX,
-                reply=b"",
-                sequence=0,
-                mmr_root=ZERO_BYTES32_HEX,
-                proposal_hash=proposal_hash,
-                nonce=nonce,
-                prompt=prompt,
-                action=action,
-                tx_hash=None,
-                action_scope=resolved_scope,
-                plan_id=resolved_plan_id,
-                step_index=resolved_step_index,
-                parent_receipt_hash=resolved_parent_receipt,
-                causal_parents=resolved_parents,
-                terminal_state=TERMINAL_STATE_G_FAIL,
-                aaca_algorithm_card_digest=aaca_card_digest,
-                aaca_gate_verdicts_digest=aaca_verdicts_digest,
-                aaca_epistemic_state=aaca_epistemic_state,
-                aaca_containment_level=aaca_containment_level,
-                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
-                trajectory_mask=trajectory_summary.trajectory_mask,
-                trajectory_halted=True,
-            )
+        if rejected_compositional is not None:
+            return rejected_compositional
 
         rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
             action=action,
@@ -3185,6 +3255,9 @@ class ActionGateClient:
         tx_hash: str | None = None,
         inference_envelope: InferenceEnvelope | None = None,
         traj_verdict: TrajectorySafetyVerdict | None = None,
+        cumulative_risk_bps: int = 0,
+        trajectory_mask: int = 0,
+        trajectory_halted: bool = False,
     ) -> ActionGateReceipt:
         return ActionGateReceipt(
             approved=False,
@@ -3211,6 +3284,9 @@ class ActionGateClient:
             seam_s7_digest=ZERO_BYTES32_HEX,
             terminal_state=TERMINAL_STATE_G_FAIL,
             inference_envelope=inference_envelope,
+            cumulative_risk_bps=cumulative_risk_bps,
+            trajectory_mask=trajectory_mask,
+            trajectory_halted=trajectory_halted,
             trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
             trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
             trajectory_triggered_rule=(
@@ -3229,6 +3305,9 @@ class ActionGateClient:
         causal_parents: tuple[str, ...] = (),
         plan_id: str | None = None,
         parent_receipt_hash: str | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
     ) -> ActionGateReceipt:
         """Submete um `AsmSlotCandidateAct` ao `ActionGate` mapeado ao envelope `TOOL_CALL` assinado."""
         expected_digest = act.compute_proposal_digest_jcs()
@@ -3258,6 +3337,9 @@ class ActionGateClient:
             action_scope=act.action_scope,
             plan_id=plan_id,
             parent_receipt_hash=parent_receipt_hash,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
             action_type=ACTION_TYPE_TOOL_CALL,
         )
 
@@ -3282,17 +3364,24 @@ class ActionGateClient:
         proposal_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         agency_tier: AgencyTier | None = None,
         action_type: int | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
+        step_risk_bps: int | None = None,
+        step_capability_mask: int | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
         Enforça `INV-ARKHE-09`:
         - Nunca cai silenciosamente em `chatevm-mock-v0` ou modelo não registrado;
+        - Quando `open_weight_bundle` está ativo, `agency_threshold` é obrigatório (`None` falha
+          fechado com `REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX` antes do gateway/executor);
         - Timeout ou indisponibilidade de gateway/ModelRegistry retorna `REJECTED_INDETERMINATE`;
         - Ausência ou divergência de `weights_sha256` contra `ModelRegistry` retorna `REJECTED_MODEL_WEIGHTS_MISMATCH`;
         - Assinatura/quote/envelope inválido retorna `REJECTED_INVALID_INFERENCE_RECEIPT`;
@@ -3366,6 +3455,55 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
+        effective_action_type = (
+            int(action_type)
+            if action_type is not None
+            else (
+                ACTION_TYPE_CHAT
+                if agency_tier == AgencyTier.EPISTEMIC_ADVISORY
+                else ACTION_TYPE_TOOL_CALL
+            )
+        )
+        rejected_open_weight = self._enforce_open_weight_interface_containment(
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            proposal_hash=resolved_proposal,
+            nonce=candidate_nonce,
+            prompt=prompt,
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            action_type=effective_action_type,
+        )
+        if rejected_open_weight is not None:
+            return rejected_open_weight
+
+        rejected_compositional, trajectory_summary = (
+            self._enforce_compositional_trajectory_guard_before_exec(
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                step_risk_bps=step_risk_bps,
+                step_capability_mask=step_capability_mask,
+                aaca_card_digest=aaca_card_digest,
+                aaca_verdicts_digest=aaca_verdicts_digest,
+                aaca_epistemic_state=aaca_epistemic_state,
+                aaca_containment_level=aaca_containment_level,
+            )
+        )
+        if rejected_compositional is not None:
+            return rejected_compositional
+
         rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
             action=action,
             resolved_scope=resolved_scope,
@@ -3418,6 +3556,9 @@ class ActionGateClient:
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
                 traj_verdict=traj_verdict,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         active_registry = model_registry if model_registry is not None else self.model_registry
@@ -3438,6 +3579,9 @@ class ActionGateClient:
                     resolved_parent_receipt=resolved_parent_receipt,
                     resolved_parents=resolved_parents,
                     traj_verdict=traj_verdict,
+                    cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                    trajectory_mask=trajectory_summary.trajectory_mask,
+                    trajectory_halted=trajectory_summary.halted,
                 )
             try:
                 envelope = active_gateway.infer_and_sign(
@@ -3465,6 +3609,9 @@ class ActionGateClient:
                     resolved_parent_receipt=resolved_parent_receipt,
                     resolved_parents=resolved_parents,
                     traj_verdict=traj_verdict,
+                    cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                    trajectory_mask=trajectory_summary.trajectory_mask,
+                    trajectory_halted=trajectory_summary.halted,
                 )
 
         validation = validate_inference_envelope(
@@ -3490,6 +3637,9 @@ class ActionGateClient:
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
                 traj_verdict=traj_verdict,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         if self._bitllm_executor is not None:
@@ -3498,6 +3648,7 @@ class ActionGateClient:
             )
             if receipt.approved:
                 self._nonce = candidate_nonce
+                self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
                 if candidate_step is not None:
                     self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
                 if traj_candidate is not None:
@@ -3514,6 +3665,9 @@ class ActionGateClient:
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
                 aaca_containment_level=aaca_containment_level,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
                 trajectory_risk_report=trajectory_report,
                 trajectory_verdict=(
                     traj_verdict.decision.value if traj_verdict is not None else None
@@ -3543,6 +3697,9 @@ class ActionGateClient:
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
                 traj_verdict=traj_verdict,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         if self._resolve_anchor_address() is None:
@@ -3559,6 +3716,9 @@ class ActionGateClient:
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
                 traj_verdict=traj_verdict,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         msg_hash_calldata = encode_compute_message_hash_calldata(
@@ -3610,6 +3770,9 @@ class ActionGateClient:
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
                 traj_verdict=traj_verdict,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         tx_hash = _json_rpc(
@@ -3633,6 +3796,9 @@ class ActionGateClient:
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
                 traj_verdict=traj_verdict,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         (
@@ -3665,9 +3831,13 @@ class ActionGateClient:
                 tx_hash=tx_hash_str,
                 inference_envelope=envelope,
                 traj_verdict=traj_verdict,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         self._nonce = candidate_nonce
+        self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
         if candidate_step is not None:
             self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
         if traj_candidate is not None:
@@ -3705,6 +3875,9 @@ class ActionGateClient:
             aaca_gate_verdicts_digest=aaca_verdicts_digest,
             aaca_epistemic_state=aaca_epistemic_state,
             aaca_containment_level=aaca_containment_level,
+            cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+            trajectory_mask=trajectory_summary.trajectory_mask,
+            trajectory_halted=trajectory_summary.halted,
             trajectory_risk_report=trajectory_report,
             trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
             trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
@@ -4531,6 +4704,9 @@ class EvmActionGateAdapter:
         causal_parents: tuple[str, ...] = (),
         plan_id: str | None = None,
         parent_receipt_hash: str | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
     ) -> ActionGateReceipt:
         """Encaminha `AsmSlotCandidateAct` ao `ActionGateClient` subjacente sob envelope `TOOL_CALL`."""
         receipt = self.client.submit_asm_candidate_act(
@@ -4539,6 +4715,9 @@ class EvmActionGateAdapter:
             causal_parents=causal_parents,
             plan_id=plan_id,
             parent_receipt_hash=parent_receipt_hash,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
         )
         self.history.append(receipt)
         return receipt
@@ -4559,6 +4738,9 @@ class EvmActionGateAdapter:
         containment_level: ContainmentLevel | None = None,
         verbalized_caution: str | None = None,
         session_id: str | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
@@ -4597,6 +4779,9 @@ class EvmActionGateAdapter:
             containment_level=containment_level,
             verbalized_caution=verbalized_caution,
             session_id=session_id,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
             reasoning=reasoning,
             trajectory_steps=trajectory_steps,
             capability_tags=capability_tags,
