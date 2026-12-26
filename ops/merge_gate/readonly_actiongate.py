@@ -104,6 +104,9 @@ def evaluate_merge_gate(
         if manifest.get("invariant_matrix_digest") != invariant_matrix.get("matrix_digest"):
             reasons.append("manifesto aponta para digest diferente da Invariant Impact Matrix")
             failed_gates.append("AG-04")
+        if invariant_matrix.get("candidate_sha") != candidate_sha:
+            reasons.append("Invariant Impact Matrix refere-se a candidate_sha diferente do manifesto")
+            failed_gates.append("AG-04")
         for entry in invariant_matrix.get("entries", []):
             app = entry.get("applicability")
             inv_id = entry.get("invariant_id")
@@ -184,6 +187,9 @@ def evaluate_merge_gate(
             reasons.append("explicit_approval deve ser true")
         if authorization.get("revocation_status") != "ACTIVE":
             reasons.append(f"autorizacao nao ativa: {authorization.get('revocation_status')!r}")
+        auth_at = _parse_iso_utc(authorization.get("authorized_at"))
+        if auth_at is None or auth_at > now:
+            reasons.append("authorized_at ausente, invalido ou no futuro")
         exp = _parse_iso_utc(authorization.get("expiration"))
         if exp is None or exp <= now:
             reasons.append("autorizacao ausente ou expirada")
@@ -230,8 +236,8 @@ def evaluate_delete_gate(
     branch_category: str,
     ahead_by_main: int | None,
     authorization: dict[str, Any] | None,
-    repository: str | None = None,
-    branch_name: str | None = None,
+    repository: str,
+    branch_name: str,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Avalia elegibilidade fail-closed para exclusao de branch via allowlist positiva fechada."""
@@ -240,8 +246,12 @@ def evaluate_delete_gate(
 
     if branch_category not in ELIGIBLE_DELETE_CATEGORIES:
         reasons.append(f"categoria {branch_category!r} fora da allowlist fechada de exclusao")
-    if ahead_by_main is None or ahead_by_main > 0:
-        reasons.append("branch possui commits exclusivos ou comparacao ausente/nao reconciliada")
+    if ahead_by_main is None or ahead_by_main != 0:
+        reasons.append("branch possui commits exclusivos, ahead_by_main negativo ou comparacao ausente")
+    if not isinstance(repository, str) or not repository.strip():
+        reasons.append("repository obrigatorio e nao pode ser vazio para exclusao")
+    if not isinstance(branch_name, str) or not branch_name.strip():
+        reasons.append("branch_name obrigatorio e nao pode ser vazio para exclusao")
 
     if not isinstance(authorization, dict):
         reasons.append("autorizacao DELETE_AUTHORIZED ausente")
@@ -250,12 +260,15 @@ def evaluate_delete_gate(
             reasons.append("autorizacao incorreta: DELETE exige DELETE_AUTHORIZED (MERGE/ARCHIVE nao autorizam delete)")
         if authorization.get("explicit_approval") is not True or authorization.get("revocation_status") != "ACTIVE":
             reasons.append("autorizacao DELETE_AUTHORIZED inativa ou sem aprovacao explicita")
+        auth_at = _parse_iso_utc(authorization.get("authorized_at"))
+        if auth_at is None or auth_at > now:
+            reasons.append("autorizacao DELETE_AUTHORIZED com authorized_at ausente, invalido ou no futuro")
         exp = _parse_iso_utc(authorization.get("expiration"))
         if exp is None or exp <= now:
             reasons.append("autorizacao DELETE_AUTHORIZED expirada ou invalida")
-        if repository is not None and authorization.get("repository") != repository:
+        if not isinstance(repository, str) or not repository.strip() or authorization.get("repository") != repository:
             reasons.append("autorizacao DELETE_AUTHORIZED com repository divergente")
-        if branch_name is not None and authorization.get("source_branch") != branch_name:
+        if not isinstance(branch_name, str) or not branch_name.strip() or authorization.get("source_branch") != branch_name:
             reasons.append("autorizacao DELETE_AUTHORIZED com branch divergente")
 
     return {
