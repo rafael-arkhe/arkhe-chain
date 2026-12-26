@@ -56,8 +56,7 @@ pub mod gov_lifecycle;
 #[cfg(any(
     feature = "full",
     feature = "wasm-verifier",
-    feature = "kernel-verifier",
-    feature = "belief-state"
+    feature = "kernel-verifier"
 ))]
 pub mod hash;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]

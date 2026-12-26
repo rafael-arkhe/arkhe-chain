@@ -395,6 +395,217 @@ class ReceiptReceiverTests(unittest.TestCase):
         self.assertEqual(st_r, 200)
         self.assertEqual(json.loads(body_r)["ready"], True)
 
+    def test_rejects_duplicate_nfc_keys_nan_and_unknown_vault_keys(self) -> None:
+        # Contractual closed-key sets must be exported by server.py
+        self.assertIn("clients", receiver.ALLOWED_VAULT_ROOT_KEYS)
+        self.assertEqual(receiver.ALLOWED_OAUTH_CLIENT_KEYS, frozenset({"secret", "scopes"}))
+        self.assertEqual(receiver.ALLOWED_JWT_HEADER_KEYS, frozenset({"alg", "typ"}))
+        self.assertEqual(
+            receiver.ALLOWED_TOKEN_REQUEST_KEYS,
+            frozenset({"grant_type", "client_id", "client_secret", "scope"}),
+        )
+
+        # 1. load_vault_config: duplicate key ("c1" repeated), NFC collision ("e\u0301" vs "\u00e9"),
+        #    NaN/Infinity, and unknown root/client keys must fail closed with ValueError.
+        bad_vault_payloads = [
+            (
+                "duplicate_client_key",
+                '{"signing_secret":"vault-hmac-signing-secret-at-least-32-bytes-long",'
+                '"clients":{"c1":{"secret":"s1"},"c1":{"secret":"s2"}}}',
+            ),
+            (
+                "nfc_colliding_client_key",
+                '{"signing_secret":"vault-hmac-signing-secret-at-least-32-bytes-long",'
+                '"clients":{"e\\u0301":{"secret":"s1"},"\\u00e9":{"secret":"s2"}}}',
+            ),
+            (
+                "nan_token_ttl",
+                '{"signing_secret":"vault-hmac-signing-secret-at-least-32-bytes-long",'
+                '"token_ttl_seconds":NaN,'
+                '"clients":{"c1":{"secret":"s1"}}}',
+            ),
+            (
+                "infinity_token_ttl",
+                '{"signing_secret":"vault-hmac-signing-secret-at-least-32-bytes-long",'
+                '"token_ttl_seconds":Infinity,'
+                '"clients":{"c1":{"secret":"s1"}}}',
+            ),
+            (
+                "unknown_vault_root_key",
+                '{"signing_secret":"vault-hmac-signing-secret-at-least-32-bytes-long",'
+                '"unexpected_root_key":true,'
+                '"clients":{"c1":{"secret":"s1"}}}',
+            ),
+            (
+                "unknown_oauth_client_key",
+                '{"signing_secret":"vault-hmac-signing-secret-at-least-32-bytes-long",'
+                '"clients":{"c1":{"secret":"s1","extra_field":"nope"}}}',
+            ),
+        ]
+        for label, raw_vault in bad_vault_payloads:
+            bad_file = self.tmp_path / f"vault-{label}.json"
+            bad_file.write_text(raw_vault, encoding="utf-8")
+            with self.assertRaises(ValueError, msg=f"load_vault_config should reject {label}"):
+                receiver.load_vault_config(db_path=self.db_path, vault_file=bad_file)
+
+        # Also test clients_json env fallback against duplicate & NFC-colliding keys
+        for label, raw_clients in [
+            ("clients_json_dup", '{"c1":{"secret":"s1"},"c1":{"secret":"s2"}}'),
+            ("clients_json_nfc", '{"e\\u0301":{"secret":"s1"},"\\u00e9":{"secret":"s2"}}'),
+        ]:
+            with self.assertRaises(ValueError, msg=f"clients_json should reject {label}"):
+                receiver.load_vault_config(
+                    db_path=self.db_path,
+                    clients_json=raw_clients,
+                    signing_secret="vault-hmac-signing-secret-at-least-32-bytes-long",
+                )
+
+        # 2. POST /oauth/token (JSON) via real HTTP against duplicate keys, NFC collisions,
+        #    NaN/Infinity, and unknown request keys.
+        basic_auth = base64.b64encode(b"sf-outbox-prod:sf-vault-client-secret-01").decode("ascii")
+        token_headers = {
+            "Authorization": f"Basic {basic_auth}",
+            "Content-Type": "application/json",
+        }
+        bad_token_bodies = [
+            (
+                "dup_grant_type",
+                b'{"grant_type":"client_credentials","grant_type":"client_credentials"}',
+            ),
+            (
+                "nfc_collision",
+                b'{"grant_type":"client_credentials","e\\u0301":"a","\\u00e9":"b"}',
+            ),
+            (
+                "nan_value",
+                b'{"grant_type":"client_credentials","scope":NaN}',
+            ),
+            (
+                "infinity_value",
+                b'{"grant_type":"client_credentials","scope":Infinity}',
+            ),
+            (
+                "unknown_key",
+                b'{"grant_type":"client_credentials","unexpected":"x"}',
+            ),
+        ]
+        for label, raw_body in bad_token_bodies:
+            st, _ = _http_request(
+                f"{self.base_url}/oauth/token",
+                method="POST",
+                data=raw_body,
+                headers=token_headers,
+            )
+            self.assertEqual(st, 400, msg=f"POST /oauth/token should reject {label} with 400")
+
+        # 3. POST /v1/receipts via real HTTP against duplicate event_id, NFC-equivalent keys,
+        #    and NaN/Infinity.
+        st_tok, tok = self._get_token()
+        self.assertEqual(st_tok, 200)
+        receipt_headers = {
+            "Authorization": f"Bearer {tok['access_token']}",
+            "Content-Type": "application/json",
+        }
+        req_hash = hashlib.sha256(b"req-strict").hexdigest()
+        chk_hash = hashlib.sha256(b"chk-strict").hexdigest()
+        bad_receipt_bodies = [
+            (
+                "duplicate_event_id_key",
+                (
+                    '{"schema":1,"events":[{'
+                    '"event_id":"evt-1","event_id":"evt-2",'
+                    f'"request_hash":"{req_hash}","checkpoint_hash":"{chk_hash}",'
+                    '"consumed_at":"2026-10-25T12:00:00.123Z"}]}'
+                ).encode(),
+            ),
+            (
+                "nfc_equivalent_keys",
+                (
+                    '{"schema":1,"e\\u0301":1,"\\u00e9":2,"events":[{'
+                    '"event_id":"evt-nfc",'
+                    f'"request_hash":"{req_hash}","checkpoint_hash":"{chk_hash}",'
+                    '"consumed_at":"2026-10-25T12:00:00.123Z"}]}'
+                ).encode(),
+            ),
+            (
+                "nan_schema",
+                (
+                    '{"schema":NaN,"events":[{'
+                    '"event_id":"evt-nan",'
+                    f'"request_hash":"{req_hash}","checkpoint_hash":"{chk_hash}",'
+                    '"consumed_at":"2026-10-25T12:00:00.123Z"}]}'
+                ).encode(),
+            ),
+            (
+                "infinity_schema",
+                (
+                    '{"schema":Infinity,"events":[{'
+                    '"event_id":"evt-inf",'
+                    f'"request_hash":"{req_hash}","checkpoint_hash":"{chk_hash}",'
+                    '"consumed_at":"2026-10-25T12:00:00.123Z"}]}'
+                ).encode(),
+            ),
+        ]
+        for label, raw_body in bad_receipt_bodies:
+            st, body_resp = _http_request(
+                f"{self.base_url}/v1/receipts",
+                method="POST",
+                data=raw_body,
+                headers=receipt_headers,
+            )
+            self.assertEqual(st, 400, msg=f"POST /v1/receipts should reject {label} with 400")
+            self.assertIn(
+                "invalid_json",
+                body_resp,
+                msg=f"POST /v1/receipts should report invalid_json for {label}",
+            )
+
+        # 4. JWT header with unknown key or duplicate key must be rejected with 401
+        valid_payload = json.dumps(
+            {"schema": 1, "events": [self._sample_event("evt-jwt-strict")]}
+        ).encode("utf-8")
+        now = int(time.time())
+        valid_claims_raw = json.dumps(
+            {
+                "iss": self.app.config.issuer,
+                "aud": self.app.config.audience,
+                "sub": "sf-outbox-prod",
+                "scope": "receipts:write",
+                "iat": now,
+                "exp": now + 300,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        def _sign_raw_jwt(header_raw: bytes, claims_raw: bytes) -> str:
+            signing_input = (
+                receiver._b64url_encode(header_raw) + "." + receiver._b64url_encode(claims_raw)
+            )
+            sig = hmac.new(
+                self.app.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256
+            ).digest()
+            return f"{signing_input}.{receiver._b64url_encode(sig)}"
+
+        for label, bad_header_raw in [
+            ("unknown_jwt_header_key", b'{"alg":"HS256","typ":"JWT","kid":"untrusted"}'),
+            ("dup_jwt_header_key", b'{"alg":"none","alg":"HS256","typ":"JWT"}'),
+        ]:
+            forged = _sign_raw_jwt(bad_header_raw, valid_claims_raw)
+            st, body_resp = _http_request(
+                f"{self.base_url}/v1/receipts",
+                method="POST",
+                data=valid_payload,
+                headers={
+                    "Authorization": f"Bearer {forged}",
+                    "Content-Type": "application/json",
+                },
+            )
+            self.assertEqual(st, 401, msg=f"verify_bearer should reject {label} with 401")
+            self.assertIn("invalid_header", body_resp)
+
+        # Ensure zero events were persisted across all rejected requests
+        self.assertEqual(self.app.store.count(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

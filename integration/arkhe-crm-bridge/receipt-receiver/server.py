@@ -23,12 +23,14 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +46,19 @@ MAX_BODY_BYTES = 1_048_576
 MAX_BATCH_EVENTS = 200
 ALLOWED_TOP_KEYS = frozenset({"schema", "events"})
 ALLOWED_EVENT_KEYS = frozenset({"event_id", "request_hash", "checkpoint_hash", "consumed_at"})
+ALLOWED_VAULT_ROOT_KEYS = frozenset(
+    {
+        "clients",
+        "signing_secret",
+        "issuer",
+        "audience",
+        "token_ttl_seconds",
+        "dead_letter_webhook_url",
+    }
+)
+ALLOWED_OAUTH_CLIENT_KEYS = frozenset({"secret", "scopes"})
+ALLOWED_JWT_HEADER_KEYS = frozenset({"alg", "typ"})
+ALLOWED_TOKEN_REQUEST_KEYS = frozenset({"grant_type", "client_id", "client_secret", "scope"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
@@ -56,6 +71,67 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(encoded: str) -> bytes:
     padding = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + padding)
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    """Fail closed on non-finite JSON constants (NaN, Infinity, -Infinity) under F0.1."""
+    raise ValueError(f"Non-finite JSON constant forbidden under F0.1: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    """Fail closed on JSON floats that overflow to non-finite values under F0.1."""
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON float forbidden under F0.1: {token!r}")
+    return val
+
+
+def _normalize_utf8_nfc_str(value: str) -> str:
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Invalid UTF-8 string forbidden under F0.1: {exc}") from exc
+    return unicodedata.normalize("NFC", value)
+
+
+def _normalize_nfc_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _normalize_utf8_nfc_str(value)
+    if isinstance(value, list):
+        return [_normalize_nfc_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _normalize_nfc_value(v) for k, v in value.items()}
+    return value
+
+
+def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate JSON keys and post-NFC key collisions under F0.1."""
+    result: dict[str, Any] = {}
+    for raw_key, raw_val in pairs:
+        norm_key = _normalize_utf8_nfc_str(raw_key)
+        if norm_key in result:
+            raise ValueError(
+                f"Duplicate or NFC-colliding JSON key forbidden under F0.1: {norm_key!r}"
+            )
+        result[norm_key] = raw_val
+    return result
+
+
+def _strict_json_loads(raw: str) -> Any:
+    """Self-contained F0.1 strict JSON decoder (UTF-8 strict, NFC, no duplicate keys, no NaN/Inf)."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Strict JSON input must be str, got {type(raw).__name__}")
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Invalid UTF-8 JSON input forbidden under F0.1: {exc}") from exc
+    parsed = json.loads(
+        raw,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_finite_float,
+        object_pairs_hook=_strict_object_pairs_hook,
+    )
+    return _normalize_nfc_value(parsed)
 
 
 _BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
@@ -138,21 +214,30 @@ def load_vault_config(
     """Load OAuth client credentials and token signing secret from vault mount or env."""
     raw_vault: dict[str, Any] = {}
     if vault_file is not None and vault_file.is_file():
-        raw_vault = json.loads(vault_file.read_text(encoding="utf-8"))
+        loaded_vault = _strict_json_loads(vault_file.read_text(encoding="utf-8"))
+        if not isinstance(loaded_vault, dict):
+            raise ValueError("Vault credentials file must contain a JSON object.")
+        unknown_vault_keys = set(loaded_vault.keys()) - ALLOWED_VAULT_ROOT_KEYS
+        if unknown_vault_keys:
+            raise ValueError(f"Unknown vault configuration keys: {sorted(unknown_vault_keys)}")
+        raw_vault = loaded_vault
 
     clients_raw = raw_vault.get("clients")
     if clients_raw is None and clients_json:
-        clients_raw = json.loads(clients_json)
+        clients_raw = _strict_json_loads(clients_json)
     if not isinstance(clients_raw, dict) or not clients_raw:
         raise ValueError("Vault credentials must define at least one OAuth client under 'clients'.")
 
     clients: dict[str, dict[str, Any]] = {}
     for client_id, meta in clients_raw.items():
-        if (
-            not isinstance(meta, dict)
-            or not isinstance(meta.get("secret"), str)
-            or not meta["secret"]
-        ):
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid OAuth client entry for {client_id!r}")
+        unknown_client_keys = set(meta.keys()) - ALLOWED_OAUTH_CLIENT_KEYS
+        if unknown_client_keys:
+            raise ValueError(
+                f"Unknown OAuth client keys for {client_id!r}: {sorted(unknown_client_keys)}"
+            )
+        if not isinstance(meta.get("secret"), str) or not meta["secret"]:
             raise ValueError(f"Invalid OAuth client entry for {client_id!r}")
         scopes = meta.get("scopes", [REQUIRED_SCOPE])
         if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
@@ -436,9 +521,13 @@ class ReceiptReceiverApp:
             "jti": secrets.token_hex(16),
         }
         signing_input = (
-            _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+            _b64url_encode(
+                json.dumps(header, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            )
             + "."
-            + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+            + _b64url_encode(
+                json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            )
         )
         sig = hmac.new(
             self.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256
@@ -462,12 +551,13 @@ class ReceiptReceiverApp:
             self.metrics.inc_oauth_failure()
             raise PermissionError("malformed_token")
         try:
-            header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+            header = _strict_json_loads(_b64url_decode(parts[0]).decode("utf-8"))
         except Exception:
             self.metrics.inc_oauth_failure()
             raise PermissionError("invalid_header")
         if (
             not isinstance(header, dict)
+            or not set(header.keys()).issubset(ALLOWED_JWT_HEADER_KEYS)
             or header.get("alg") != "HS256"
             or header.get("typ") not in (None, "JWT")
         ):
@@ -486,7 +576,7 @@ class ReceiptReceiverApp:
             self.metrics.inc_oauth_failure()
             raise PermissionError("invalid_signature")
         try:
-            payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+            payload = _strict_json_loads(_b64url_decode(parts[1]).decode("utf-8"))
         except Exception:
             self.metrics.inc_oauth_failure()
             raise PermissionError("invalid_claims")
@@ -597,7 +687,7 @@ class ReceiptReceiverApp:
                 return
             req = urllib.request.Request(
                 webhook_url,
-                data=json.dumps(alert).encode("utf-8"),
+                data=json.dumps(alert, allow_nan=False).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -616,7 +706,7 @@ def make_handler(app: ReceiptReceiverApp):
             app.logger.info("http %s", fmt % args)
 
         def _send_json(self, status: int, body: dict[str, Any], route: str, start: float) -> None:
-            encoded = json.dumps(body).encode("utf-8")
+            encoded = json.dumps(body, allow_nan=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -688,14 +778,31 @@ def make_handler(app: ReceiptReceiverApp):
             params: dict[str, str] = {}
             if "application/json" in content_type:
                 try:
-                    parsed = json.loads(raw.decode("utf-8"))
-                    if isinstance(parsed, dict):
-                        params = {str(k): str(v) for k, v in parsed.items()}
+                    parsed = _strict_json_loads(raw.decode("utf-8"))
                 except Exception:
+                    app.metrics.inc_oauth_failure()
                     self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
                     return
+                if (
+                    not isinstance(parsed, dict)
+                    or not set(parsed.keys()).issubset(ALLOWED_TOKEN_REQUEST_KEYS)
+                    or not all(isinstance(v, str) for v in parsed.values())
+                ):
+                    app.metrics.inc_oauth_failure()
+                    self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
+                    return
+                params = dict(parsed)
             else:
-                parsed_qs = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=False)
+                try:
+                    parsed_qs = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=False)
+                except UnicodeDecodeError:
+                    app.metrics.inc_oauth_failure()
+                    self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
+                    return
+                if not set(parsed_qs.keys()).issubset(ALLOWED_TOKEN_REQUEST_KEYS):
+                    app.metrics.inc_oauth_failure()
+                    self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
+                    return
                 params = {k: v[0] for k, v in parsed_qs.items() if v}
 
             if params.get("grant_type") != "client_credentials":
@@ -733,7 +840,7 @@ def make_handler(app: ReceiptReceiverApp):
                 return
 
             try:
-                parsed = json.loads(raw.decode("utf-8"))
+                parsed = _strict_json_loads(raw.decode("utf-8"))
             except Exception:
                 app.metrics.inc_rejected("invalid_json")
                 self._send_json(400, {"error": "invalid_json"}, "/v1/receipts", start)

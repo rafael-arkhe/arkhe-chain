@@ -6,8 +6,15 @@
 pub mod genomic_eval;
 pub mod invariant;
 pub mod model_provider;
+pub use arkhe_core::belief_state::{
+    verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
+    BeliefStateError, BeliefStateSnapshot, BELIEF_STATE_SCHEMA_VERSION, BELIEF_UNCERTAINTY_MAX_BPS,
+};
 pub use arkhe_core::evidence::EvidenceEnvelope;
 pub use arkhe_core::{CanonicalEncode, Digest32};
+pub mod belief_state {
+    pub use arkhe_core::belief_state::*;
+}
 pub use genomic_eval::{
     count_tandem_repeats, cpg_oe_bps, evaluate_genomic_bridge_json,
     evaluate_genomic_bridge_json_with_policy, evaluate_genomic_candidate, format_bps_decimal,
@@ -60,13 +67,6 @@ pub mod agi_invariants {
 pub mod agi_params {
     pub use arkhe_verify_core::agi_params::*;
 }
-pub mod belief_state {
-    pub use arkhe_verify_core::belief_state::*;
-}
-pub use arkhe_verify_core::belief_state::{
-    verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
-    BeliefStateError, BeliefStateSnapshot, BELIEF_STATE_SCHEMA_VERSION, BELIEF_UNCERTAINTY_MAX_BPS,
-};
 
 /// Deterministic fixed-point AGI invariant verdict returned by `AgiInvariantGate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,10 +1,7 @@
 use arkhe_core::{evidence::EvidenceReader, Digest32, WorkloadIdentity};
-use arkhe_verify_core::{
-    belief_state::is_empty_or_zero_hex_ref,
-    mmr::{
-        profile::{AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID},
-        verify_inclusion_proof_bytes_checked, InclusionProof, Mmr,
-    },
+use arkhe_verify_core::mmr::{
+    profile::{AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID},
+    verify_inclusion_proof_bytes_checked, InclusionProof, Mmr,
 };
 use arkhe_wormgraph::akg_mmr::{MmrWormGraph, RetractionEvent};
 use serde::{Deserialize, Serialize};
@@ -13,6 +10,8 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::RwLock;
+
+pub use arkhe_core::belief_state::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Episode {
@@ -170,13 +169,8 @@ pub fn verify_episode_bundle(
 }
 
 // ============================================================================
-// Contrato Canônico M1 BeliefState (`arkhe.belief-state.v1`)
+// Armazenamento Append-Only M1 BeliefState (`arkhe.belief-state.v1`)
 // ============================================================================
-
-pub use arkhe_verify_core::belief_state::{
-    verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
-    BeliefStateError, BeliefStateSnapshot, BELIEF_STATE_SCHEMA_VERSION, BELIEF_UNCERTAINTY_MAX_BPS,
-};
 
 /// Contrato canônico append-only para armazenamento e consulta de `BeliefState` (`M1`).
 pub trait BeliefStateStore {
@@ -200,6 +194,15 @@ pub trait BeliefStateStore {
     fn snapshot(&self) -> BeliefStateSnapshot;
 }
 
+fn is_empty_or_zero_hex_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let hex_body = lower.strip_prefix("0x").unwrap_or(&lower);
+    !hex_body.is_empty() && hex_body.chars().all(|c| c == '0')
+}
 /// Implementação append-only em memória de `BeliefStateStore` (`M1`) integrada ao `MmrWormGraph`.
 #[derive(Debug, Default, Clone)]
 pub struct MemoryBeliefStateStore {
