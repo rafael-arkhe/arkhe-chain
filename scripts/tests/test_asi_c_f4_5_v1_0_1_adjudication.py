@@ -1,0 +1,69 @@
+﻿"""Validacao do registro consolidado F4.5-v1.0.1 (10/10 decisoes adjudicadas, zero assinatura fabricada, C2 bloqueado)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import unittest
+from collections import deque
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DIR = REPO_ROOT / "docs" / "evidence" / "2026-12-26-asi-c-f4-5-v1-0-1"
+DOC_PATH = DIR / "AACA-ASI-C-C1-D03-F4.5-HUMAN-ADJUDICATION-v1.0.1-draft.json"
+MANIFEST_PATH = DIR / "MANIFEST.sha256"
+EXPECTED_AUTHOR = "Rafael Oliveira (ORCID: 0009-0005-2697-4668)"
+
+
+class TestAsiCF45V101Adjudication(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = json.loads(DOC_PATH.read_text(encoding="utf-8"))
+
+    def test_ten_of_ten_adjudicated_with_limitations(self) -> None:
+        decs = self.doc["decisions"]
+        self.assertEqual(len(decs), 10)
+        self.assertEqual(self.doc["decisions_filled"], 10)
+        self.assertEqual(self.doc["decisions_adjudicated"], 10)
+        for d in decs:
+            self.assertEqual(d["decision_status"], "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS")
+            self.assertIsNotNone(d["selected_option"])
+            self.assertEqual(d["author"], EXPECTED_AUTHOR)
+            self.assertIsNone(d["cryptographic_signature"])
+            self.assertEqual(d["signature_status"], "NOT_CAPTURED")
+
+    def test_dag_15_edges_acyclic(self) -> None:
+        nodes = {d["decision_id"] for d in self.doc["decisions"]}
+        edges = self.doc["decision_dependencies_dag"]
+        self.assertEqual(len(edges), 15)
+        indeg = {n: 0 for n in nodes}
+        adj: dict[str, list[str]] = {n: [] for n in nodes}
+        for e in edges:
+            adj[e["from"]].append(e["to"])
+            indeg[e["to"]] += 1
+        q = deque(n for n, d in indeg.items() if d == 0)
+        visited = 0
+        while q:
+            u = q.popleft()
+            visited += 1
+            for v in adj[u]:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    q.append(v)
+        self.assertEqual(visited, len(nodes))
+
+    def test_manifest_integrity_and_no_circular_hash(self) -> None:
+        lines = [ln.strip() for ln in MANIFEST_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 3)
+        for ln in lines:
+            exp, fname = ln.split(None, 1)
+            self.assertNotEqual(fname, "MANIFEST.sha256")
+            self.assertEqual(hashlib.sha256((DIR / fname).read_bytes()).hexdigest(), exp)
+
+    def test_governance_locks_preserved(self) -> None:
+        self.assertFalse(self.doc["c2_preregistration_authorized"])
+        self.assertEqual(self.doc["approved_thresholds"], 0)
+        self.assertFalse(self.doc["frozen"])
+
+
+if __name__ == "__main__":
+    unittest.main()
