@@ -19,7 +19,9 @@ from typing import Any
 
 from arkhe_runtime.aaca_db_arch_adversarial_contracts import (
     DB_PROTOCOL_CATALOG,
+    EXPECTED_PROTOCOL_IDS,
     REQUIRED_DB_PROTOCOL_IDS,
+    TM_DB_THREAT_TITLES,
     DbArchAdversarialContractError,
     DbArchAdversarialReport,
     DbArchEngineProtocol,
@@ -1207,6 +1209,8 @@ def evaluate_db_arch_adversarial_pass(report: Any) -> bool:
 
 __all__ = [
     "DEFAULT_CLOCK_SKEW_MAX_MS",
+    "EXPECTED_PROTOCOL_IDS",
+    "TM_DB_THREAT_TITLES",
     "AacaDbArchAdversarialHarness",
     "DeterministicDbProtocolRunner",
     "HermeticDbArchEngine",
