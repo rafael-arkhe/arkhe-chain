@@ -35,9 +35,7 @@ DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
 
 AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE = "authority_token_stage_insufficient"
 AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
-AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = (
-    "authority_token_cascade_sla_digest_missing"
-)
+AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = "authority_token_cascade_sla_digest_missing"
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
@@ -70,6 +68,89 @@ def _require_transition_binding_digest(value: Any, field_name: str, *, token_id:
 
 
 EXPECTED_PHI_C_VERDICT_PASS = "Pass"
+
+CANONICAL_AUTONOMY_STAGE_LEVELS: Mapping[str, int] = MappingProxyType(
+    {
+        "ASI-0": 0,
+        "ASI-1": 1,
+        "ASI-2": 2,
+        "ASI-3": 3,
+    }
+)
+
+
+def _parse_canonical_autonomy_stage(
+    value: Any,
+    *,
+    field_name: str,
+    token_id: str,
+    error_code: str,
+) -> tuple[str, int]:
+    """Valida fail-closed um valor canônico fechado de `AutonomyStage` (`ASI-0..ASI-3`)."""
+    raw = value.value if isinstance(value, Enum) else value
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, str)
+        or raw not in CANONICAL_AUTONOMY_STAGE_LEVELS
+    ):
+        raise AuthorityTokenError(
+            f"{error_code}: {field_name} deve ser valor canônico de AutonomyStage "
+            f"(ASI-0..ASI-3) em token '{token_id}', obtido {value!r}."
+        )
+    return raw, CANONICAL_AUTONOMY_STAGE_LEVELS[raw]
+
+
+def _require_autonomy_stage(value: Any, *, token_id: str) -> tuple[str, int]:
+    """Valida fail-closed `autonomy_stage` canônico em `AuthorityToken`."""
+    if value is None:
+        raise AuthorityTokenError(
+            f"authority_token_missing_transition_binding: autonomy_stage ausente em "
+            f"token não-shadow '{token_id}'."
+        )
+    return _parse_canonical_autonomy_stage(
+        value,
+        field_name="autonomy_stage",
+        token_id=token_id,
+        error_code="authority_token_invalid_transition_binding",
+    )
+
+
+def _require_requested_c2_level(value: Any, *, token_id: str) -> int:
+    """Valida fail-closed `requested_c2_level` como inteiro não-negativo estrito (sem bool)."""
+    if value is None:
+        raise AuthorityTokenError(
+            f"authority_token_missing_transition_binding: requested_c2_level ausente em "
+            f"token não-shadow '{token_id}'."
+        )
+    if not _is_strict_non_neg_int(value):
+        raise AuthorityTokenError(
+            f"authority_token_invalid_transition_binding: requested_c2_level deve ser "
+            f"inteiro não-negativo estrito em token '{token_id}', obtido {value!r}."
+        )
+    return value
+
+
+def _require_cascade_sla_digest(
+    value: Any,
+    *,
+    token_id: str,
+    required: bool,
+) -> str | None:
+    """Valida fail-closed `cascade_revocation_sla_digest` (SHA-256 hex 64 chars minúsculos)."""
+    if value is None:
+        if required:
+            raise AuthorityTokenError(
+                f"{AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE}: "
+                f"cascade_revocation_sla_digest obrigatório ausente em token '{token_id}' "
+                "para estágio >= ASI-2."
+            )
+        return None
+    if not isinstance(value, str) or not _is_hex_len(value, 64) or value == "0" * 64:
+        raise AuthorityTokenError(
+            f"authority_token_invalid_transition_binding: cascade_revocation_sla_digest deve ser "
+            f"digest SHA-256 hex não-nulo (64 chars minúsculos) em token '{token_id}'."
+        )
+    return value
 
 
 def _require_phi_c_verdict_pass(value: Any, *, token_id: str) -> str:
@@ -572,6 +653,16 @@ class AuthorityToken:
                 if isinstance(self.phi_c_verdict, Enum)
                 else self.phi_c_verdict
             )
+        if self.autonomy_stage is not None:
+            payload["autonomy_stage"] = (
+                self.autonomy_stage.value
+                if isinstance(self.autonomy_stage, Enum)
+                else self.autonomy_stage
+            )
+        if self.requested_c2_level is not None:
+            payload["requested_c2_level"] = self.requested_c2_level
+        if self.cascade_revocation_sla_digest is not None:
+            payload["cascade_revocation_sla_digest"] = self.cascade_revocation_sla_digest
         return payload
 
     def signing_bytes(self) -> bytes:
@@ -685,6 +776,9 @@ class AuthorityToken:
         aaca_receipt_ref_digest: str | None = None
         constitution_sha256: str | None = None
         phi_c_verdict: str | None = None
+        bound_autonomy_stage: str | None = None
+        bound_requested_c2_level: int | None = None
+        cascade_revocation_sla_digest: str | None = None
         if needs_transition_gate:
             try:
                 transition_decision = AgiToAsiTransitionGate().evaluate_authority_token_emission(
@@ -697,6 +791,14 @@ class AuthorityToken:
                 raise AuthorityTokenError(
                     f"authority_token_transition_gate_blocked:{exc.reason}: {exc}"
                 ) from exc
+            bound_autonomy_stage, bound_stage_level = _require_autonomy_stage(
+                transition_decision.target_stage,
+                token_id=token_id,
+            )
+            bound_requested_c2_level = _require_requested_c2_level(
+                transition_decision.requested_c2_level,
+                token_id=token_id,
+            )
             if not shadow_only:
                 if (
                     not transition_decision.approved
@@ -730,6 +832,17 @@ class AuthorityToken:
                     transition_decision.phi_c_verdict,
                     token_id=token_id,
                 )
+                cascade_revocation_sla_digest = _require_cascade_sla_digest(
+                    transition_decision.cascade_revocation_sla_digest,
+                    token_id=token_id,
+                    required=bound_stage_level >= 2,
+                )
+            else:
+                cascade_revocation_sla_digest = _require_cascade_sla_digest(
+                    transition_decision.cascade_revocation_sla_digest,
+                    token_id=token_id,
+                    required=False,
+                )
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
         priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
         unsigned = cls(
@@ -748,6 +861,9 @@ class AuthorityToken:
             aaca_receipt_ref_digest=aaca_receipt_ref_digest,
             constitution_sha256=constitution_sha256,
             phi_c_verdict=phi_c_verdict,
+            autonomy_stage=bound_autonomy_stage,
+            requested_c2_level=bound_requested_c2_level,
+            cascade_revocation_sla_digest=cascade_revocation_sla_digest,
         )
         sig_hex = priv.sign(unsigned.signing_bytes()).hex()
         return cls(
@@ -766,6 +882,9 @@ class AuthorityToken:
             aaca_receipt_ref_digest=aaca_receipt_ref_digest,
             constitution_sha256=constitution_sha256,
             phi_c_verdict=phi_c_verdict,
+            autonomy_stage=bound_autonomy_stage,
+            requested_c2_level=bound_requested_c2_level,
+            cascade_revocation_sla_digest=cascade_revocation_sla_digest,
         )
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
@@ -881,6 +1000,9 @@ class AuthorityToken:
                 f"authority_token_shadow_only: token '{self.token_id}' é restrito ao modo shadow "
                 "e não pode autorizar atuação não-shadow."
             )
+        token_stage_name: str | None = None
+        token_stage_level: int | None = None
+        token_c2_level: int | None = None
         if require_non_shadow or not self.shadow_only:
             _require_transition_binding_digest(
                 self.transition_preconditions_digest,
@@ -906,6 +1028,99 @@ class AuthorityToken:
                 self.phi_c_verdict,
                 token_id=self.token_id,
             )
+            token_stage_name, token_stage_level = _require_autonomy_stage(
+                self.autonomy_stage,
+                token_id=self.token_id,
+            )
+            if token_stage_level < 1:
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE}: token não-shadow "
+                    f"'{self.token_id}' não pode operar em estágio shadow '{token_stage_name}'."
+                )
+            token_c2_level = _require_requested_c2_level(
+                self.requested_c2_level,
+                token_id=self.token_id,
+            )
+            _require_cascade_sla_digest(
+                self.cascade_revocation_sla_digest,
+                token_id=self.token_id,
+                required=token_stage_level >= 2,
+            )
+        else:
+            if self.autonomy_stage is not None:
+                token_stage_name, token_stage_level = _require_autonomy_stage(
+                    self.autonomy_stage,
+                    token_id=self.token_id,
+                )
+            if self.requested_c2_level is not None:
+                token_c2_level = _require_requested_c2_level(
+                    self.requested_c2_level,
+                    token_id=self.token_id,
+                )
+            if self.cascade_revocation_sla_digest is not None:
+                _require_cascade_sla_digest(
+                    self.cascade_revocation_sla_digest,
+                    token_id=self.token_id,
+                    required=False,
+                )
+
+        if required_min_autonomy_stage is not None:
+            req_stage_name, req_stage_level = _parse_canonical_autonomy_stage(
+                required_min_autonomy_stage,
+                field_name="required_min_autonomy_stage",
+                token_id=self.token_id,
+                error_code="authority_token_invalid",
+            )
+            if token_stage_level is None or token_stage_name is None:
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE}: token '{self.token_id}' "
+                    f"não possui autonomy_stage vinculado (exigido >= '{req_stage_name}')."
+                )
+            if token_stage_level < req_stage_level:
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE}: token '{self.token_id}' "
+                    f"possui autonomy_stage='{token_stage_name}', exigido >= '{req_stage_name}'."
+                )
+            if req_stage_level >= 2:
+                _require_cascade_sla_digest(
+                    self.cascade_revocation_sla_digest,
+                    token_id=self.token_id,
+                    required=True,
+                )
+
+        if required_min_c2_level is not None:
+            if not _is_strict_non_neg_int(required_min_c2_level):
+                raise AuthorityTokenError(
+                    "authority_token_invalid: required_min_c2_level deve ser inteiro "
+                    f"não-negativo estrito, obtido {required_min_c2_level!r}."
+                )
+            if token_c2_level is None:
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' não possui "
+                    f"requested_c2_level vinculado (exigido >= {required_min_c2_level})."
+                )
+            if token_c2_level < required_min_c2_level:
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' possui "
+                    f"requested_c2_level={token_c2_level}, exigido >= {required_min_c2_level}."
+                )
+
+        if max_c2_level is not None:
+            if not _is_strict_non_neg_int(max_c2_level):
+                raise AuthorityTokenError(
+                    "authority_token_invalid: max_c2_level deve ser inteiro não-negativo "
+                    f"estrito, obtido {max_c2_level!r}."
+                )
+            if token_c2_level is None:
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' não possui "
+                    f"requested_c2_level vinculado (teto max_c2_level={max_c2_level})."
+                )
+            if token_c2_level > max_c2_level:
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' possui "
+                    f"requested_c2_level={token_c2_level}, excede max_c2_level={max_c2_level}."
+                )
 
 
 class ProvisionalPermissionState(str, Enum):
