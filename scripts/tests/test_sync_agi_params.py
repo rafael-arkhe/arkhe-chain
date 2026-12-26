@@ -528,6 +528,69 @@ class SyncAgiParamsTests(unittest.TestCase):
             self.assertIn("FAIL_CLOSED: SHA-256 divergente", drift_proc.stderr)
             self.assertIn("lakefile.toml", drift_proc.stderr)
 
+    def test_strict_json_f01_rejects_duplicate_keys_nfc_collisions_and_nan(self) -> None:
+        from decimal import Decimal
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        def _inject_before_closing_brace(raw_json: str, fragment: str) -> str:
+            idx = raw_json.rfind("}")
+            self.assertNotEqual(idx, -1)
+            return f"{raw_json[:idx]}, {fragment}{raw_json[idx:]}"
+
+        f01_injections = (
+            ("duplicate_key", '"schema_version": "dup"'),
+            ("nfc_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+            ("nan_constant", '"bad_float": NaN'),
+        )
+
+        base_lock_text = (ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8")
+        base_params_text = json.dumps(self._base_valid_params())
+        base_build_manifest_text = (ROOT / sync_agi_params.BUILD_MANIFEST_REL).read_text(
+            encoding="utf-8"
+        )
+
+        # Preserva parse_float=Decimal em parse_agi_params
+        parsed_valid = sync_agi_params.parse_agi_params(base_params_text.encode("utf-8"))
+        self.assertIsInstance(parsed_valid["safety_floor"], Decimal)
+        self.assertEqual(parsed_valid["safety_floor"], Decimal("0.8"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            lock_path = tmp_root / "formal" / "bundle.lock.json"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            build_manifest_path = tmp_root / sync_agi_params.BUILD_MANIFEST_REL
+            build_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+
+            for case_name, fragment in f01_injections:
+                with self.subTest(target="bundle.lock.json", case=case_name):
+                    lock_path.write_text(
+                        _inject_before_closing_brace(base_lock_text, fragment),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        sync_agi_params.load_lockfile(lock_path)
+
+                with self.subTest(target="agi_params.json", case=case_name):
+                    params_fragment = (
+                        '"safety_floor": 0.9' if case_name == "duplicate_key" else fragment
+                    )
+                    mutated_params = _inject_before_closing_brace(base_params_text, params_fragment)
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        sync_agi_params.parse_agi_params(mutated_params.encode("utf-8"))
+
+                with self.subTest(target="build-manifest.json", case=case_name):
+                    build_manifest_path.write_text(
+                        _inject_before_closing_brace(base_build_manifest_text, fragment),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        sync_agi_params.verify_build_manifest_parity(tmp_root)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    canonicalize_nfc_jcs_bytes,
+    loads_strict_json_object,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_REL = Path("formal/constitutional_invariants.json")
 RUST_MODULE_REL = Path("kernel/arkhe-core/src/invariants.rs")
@@ -64,11 +73,13 @@ def canonical_sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def canonical_json_bytes(obj: Any) -> bytes:
+    """Serializa objeto em bytes UTF-8 canônicos `UTF-8 -> NFC -> RFC 8785 (JCS)` (sem NaN/Infinity)."""
+    return canonicalize_nfc_jcs_bytes(obj)
+
+
 def canonical_json_sha256(obj: Any) -> str:
-    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return canonical_sha256_bytes(encoded)
+    return canonical_sha256_bytes(canonical_json_bytes(obj))
 
 
 def load_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
@@ -77,10 +88,11 @@ def load_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
 
     raw_bytes = manifest_path.read_bytes()
     manifest_sha256 = canonical_sha256_bytes(raw_bytes)
-    data = json.loads(raw_bytes.decode("utf-8"))
+    data = loads_strict_json_object(
+        raw_bytes.decode("utf-8"),
+        context=str(manifest_path),
+    )
 
-    if not isinstance(data, dict):
-        raise ValueError("Manifesto constitucional deve ser um objeto JSON de topo.")
     if data.get("schema_version") != 1:
         raise ValueError(f"schema_version não suportada: {data.get('schema_version')!r}")
 
@@ -370,9 +382,10 @@ def build_invariant_locale_entries(manifest: dict[str, Any], locale: str) -> dic
 
 def merge_locale_catalog(existing_path: Path, invariant_entries: dict[str, str]) -> str:
     if existing_path.is_file():
-        existing = json.loads(existing_path.read_text(encoding="utf-8"))
-        if not isinstance(existing, dict):
-            raise ValueError(f"Catálogo inválido (esperado objeto JSON): {existing_path}")
+        existing = loads_strict_json_object(
+            existing_path.read_text(encoding="utf-8"),
+            context=str(existing_path),
+        )
     else:
         existing = {}
 
