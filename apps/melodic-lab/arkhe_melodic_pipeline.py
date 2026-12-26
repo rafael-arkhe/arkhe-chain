@@ -279,6 +279,67 @@ def normalize_nfc_structure(obj: Any) -> Any:
     raise TypeError(f"Tipo não suportado em serialização canônica JSON: {type(obj).__name__}")
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Rejeita constantes JSON não finitas (NaN, Infinity, -Infinity) sob F0.1."""
+    raise ValueError(f"Constante JSON não finita proibida sob F0.1: {token!r}")
+
+
+def _strict_json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves duplicadas e colisões pós-NFC ao decodificar objetos JSON (F0.1)."""
+    result: dict[str, Any] = {}
+    for raw_key, raw_val in pairs:
+        norm_key = _normalize_utf8_nfc_str(raw_key)
+        if norm_key in result:
+            raise ValueError(
+                f"Chave JSON duplicada ou colisão pós-NFC proibida sob F0.1: {norm_key!r}"
+            )
+        result[norm_key] = raw_val
+    return result
+
+
+def _loads_strict_json(raw: str) -> Any:
+    """Decodifica JSON em modo fail-closed sob disciplina F0.1 (UTF-8 -> NFC -> JCS).
+
+    Rejeita com ValueError:
+    - entrada que não seja string UTF-8 estrita (incluindo surrogates isolados);
+    - constantes não finitas (NaN, Infinity, -Infinity) e overflow para infinito;
+    - chaves duplicadas e colisões de chaves após normalização Unicode NFC.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"Entrada JSON deve ser string UTF-8, recebido: {type(raw).__name__}")
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Entrada JSON inválida para UTF-8 estrito: {exc}") from exc
+    parsed = json.loads(
+        raw,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_strict_json_object_pairs_hook,
+    )
+    return normalize_nfc_structure(parsed)
+
+
+def _dumps_strict_json(
+    obj: Any,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = True,
+    separators: tuple[str, str] | None = (",", ":"),
+) -> str:
+    """Serializa JSON em modo fail-closed sob disciplina F0.1 (UTF-8 -> NFC -> JCS, allow_nan=False)."""
+    normalized = normalize_nfc_structure(obj)
+    dump_kwargs: dict[str, Any] = {
+        "sort_keys": sort_keys,
+        "ensure_ascii": False,
+        "allow_nan": False,
+    }
+    if indent is not None:
+        dump_kwargs["indent"] = indent
+    elif separators is not None:
+        dump_kwargs["separators"] = separators
+    return json.dumps(normalized, **dump_kwargs)
+
+
 def canonical(obj: Any) -> str:
     """Serialização canônica (UTF-8 -> NFC -> JCS / RFC 8785, allow_nan=False).
 
@@ -1377,6 +1438,15 @@ def validate_calibration_pairs(raw: Any) -> list[dict]:
         validated.append(normalized_item)
 
     return validated
+
+
+def load_calibration_pairs_json(raw: str) -> list[dict[str, Any]]:
+    """Carrega e valida calibration_pairs.json em modo fail-closed (F0.1 + Gate A-G0).
+
+    Garante decodificação JSON estrita (sem NaN/Infinity, sem chaves duplicadas e sem
+    colisões pós-NFC) antes de aplicar validate_calibration_pairs().
+    """
+    return validate_calibration_pairs(_loads_strict_json(raw))
 
 
 def _pair_paths(pair: dict) -> tuple[Path, Path]:
