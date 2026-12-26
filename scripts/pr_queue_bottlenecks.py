@@ -76,6 +76,10 @@ DEFAULT_REPOS: tuple[str, ...] = (
 
 _NON_BLOCKING_CI_CONCLUSIONS: frozenset[str] = frozenset({"success", "skipped", "neutral"})
 _CONFLICTING_MERGE_STATES: frozenset[str] = frozenset({"dirty", "conflicting"})
+
+ALLOWED_SNAPSHOT_ROOT_KEYS: frozenset[str] = frozenset(
+    {"prs", "repos", "merged_prs", "recent_merged_prs"}
+)
 _MIN_BRANCH_PREFIX_LEN: int = 10
 _MIN_TITLE_PREFIX_LEN: int = 16
 _MIN_TITLE_PREFIX_TOKENS: int = 3
