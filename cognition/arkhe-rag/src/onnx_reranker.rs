@@ -33,6 +33,56 @@ fn shared_ort_environment() -> Result<Environment, RerankerError> {
 /// Dimensão do vetor de features estruturais/lexicais para o cross-encoder ONNX canônico.
 pub const CROSS_ENCODER_FEATURE_DIM: usize = 8;
 
+/// Tamanho padrão do pool bounded de sessões ONNX Runtime (compatibilidade de memória).
+pub const DEFAULT_SESSION_POOL_SIZE: usize = 1;
+
+/// Configuração de execução do [`OnnxCrossEncoderReranker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnnxRerankerConfig {
+    /// Comprimento máximo de sequência para grafos cross-encoder baseados em tokens.
+    pub max_seq_len: usize,
+    /// Quantidade de sessões `ort` pré-alocadas no pool bounded (`>= 1`).
+    pub session_pool_size: usize,
+}
+
+impl Default for OnnxRerankerConfig {
+    fn default() -> Self {
+        Self {
+            max_seq_len: DEFAULT_RERANKER_MAX_SEQ_LEN,
+            session_pool_size: DEFAULT_SESSION_POOL_SIZE,
+        }
+    }
+}
+
+impl OnnxRerankerConfig {
+    /// Define o comprimento máximo de sequência para grafos baseados em tokens.
+    pub fn with_max_seq_len(mut self, max_seq_len: usize) -> Self {
+        self.max_seq_len = max_seq_len;
+        self
+    }
+
+    /// Define o tamanho do pool bounded de sessões `ort`.
+    pub fn with_session_pool_size(mut self, session_pool_size: usize) -> Self {
+        self.session_pool_size = session_pool_size;
+        self
+    }
+
+    /// Valida a configuração em modo fail-closed.
+    pub fn validate(&self) -> Result<(), RerankerError> {
+        if self.max_seq_len == 0 {
+            return Err(RerankerError::Inference(
+                "max_seq_len deve ser maior que zero".into(),
+            ));
+        }
+        if self.session_pool_size == 0 {
+            return Err(RerankerError::Inference(
+                "session_pool_size deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Modo de entrada detectado automaticamente a partir do grafo ONNX carregado no `ort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OnnxInputMode {
@@ -45,29 +95,57 @@ enum OnnxInputMode {
 /// Reranker cross-encoder local executado via ONNX Runtime (`ort`) sobre artefato pinado por SHA-256.
 pub struct OnnxCrossEncoderReranker {
     session: Arc<Mutex<Session>>,
+    session_pool_size: usize,
     model_sha256: String,
     input_mode: OnnxInputMode,
     max_seq_len: usize,
 }
 
 impl OnnxCrossEncoderReranker {
-    /// Lê o modelo ONNX do disco, valida o digest SHA-256 em modo fail-closed e inicializa a sessão `ort`.
+    /// Lê o modelo ONNX do disco, valida o digest SHA-256 em modo fail-closed e inicializa a sessão `ort`
+    /// com `session_pool_size = 1` (default para compatibilidade de memória).
     pub fn from_pin(pin: &PinnedRerankerModel) -> Result<Self, RerankerError> {
-        let (bytes, digest) = pin.read_and_verify()?;
-        Self::from_verified_bytes(&bytes, digest, pin.max_seq_len())
+        Self::from_pin_with_pool_size(pin, DEFAULT_SESSION_POOL_SIZE)
     }
 
-    /// Valida o digest SHA-256 de `bytes` em memória e inicializa a sessão `ort`.
+    /// Lê o modelo ONNX do disco, valida o digest SHA-256 em modo fail-closed e inicializa o pool bounded
+    /// de sessões `ort` com `session_pool_size` sessões pré-alocadas.
+    pub fn from_pin_with_pool_size(
+        pin: &PinnedRerankerModel,
+        session_pool_size: usize,
+    ) -> Result<Self, RerankerError> {
+        let config = OnnxRerankerConfig {
+            max_seq_len: pin.max_seq_len(),
+            session_pool_size,
+        };
+        config.validate()?;
+        let (bytes, digest) = pin.read_and_verify()?;
+        Self::from_verified_bytes(&bytes, digest, config)
+    }
+
+    /// Valida o digest SHA-256 de `bytes` em memória e inicializa a sessão `ort` com `session_pool_size = 1`.
     pub fn from_bytes(
         bytes: &[u8],
         expected_sha256: &str,
         max_seq_len: usize,
     ) -> Result<Self, RerankerError> {
-        if max_seq_len == 0 {
-            return Err(RerankerError::Inference(
-                "max_seq_len deve ser maior que zero".into(),
-            ));
-        }
+        Self::from_bytes_with_config(
+            bytes,
+            expected_sha256,
+            OnnxRerankerConfig {
+                max_seq_len,
+                session_pool_size: DEFAULT_SESSION_POOL_SIZE,
+            },
+        )
+    }
+
+    /// Valida o digest SHA-256 de `bytes` em memória e inicializa o reranker conforme `config`.
+    pub fn from_bytes_with_config(
+        bytes: &[u8],
+        expected_sha256: &str,
+        config: OnnxRerankerConfig,
+    ) -> Result<Self, RerankerError> {
+        config.validate()?;
         let normalized = normalize_sha256_hex(expected_sha256)?;
         let actual = crate::citation::sha256_hex(bytes);
         if actual != normalized {
@@ -76,13 +154,13 @@ impl OnnxCrossEncoderReranker {
                 actual,
             });
         }
-        Self::from_verified_bytes(bytes, actual, max_seq_len)
+        Self::from_verified_bytes(bytes, actual, config)
     }
 
     fn from_verified_bytes(
         bytes: &[u8],
         verified_sha256: String,
-        max_seq_len: usize,
+        config: OnnxRerankerConfig,
     ) -> Result<Self, RerankerError> {
         let env = shared_ort_environment()?;
         let session = Session::builder(&env)
@@ -116,15 +194,21 @@ impl OnnxCrossEncoderReranker {
 
         Ok(Self {
             session: Arc::new(Mutex::new(session)),
+            session_pool_size: config.session_pool_size,
             model_sha256: verified_sha256,
             input_mode,
-            max_seq_len,
+            max_seq_len: config.max_seq_len,
         })
     }
 
     /// Retorna o digest SHA-256 hexadecimal verificado do modelo ONNX carregado.
     pub fn model_sha256(&self) -> &str {
         &self.model_sha256
+    }
+
+    /// Retorna a quantidade de sessões `ort` configuradas no pool bounded.
+    pub fn session_pool_size(&self) -> usize {
+        self.session_pool_size
     }
 
     /// Pontua pares `(query, documento)` diretamente via inferência ONNX Runtime (`ort`).
