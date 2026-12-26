@@ -445,6 +445,144 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         server.shutdown()
 
 
+def test_execute_action_blocks_compositional_trajectory_guard_fail_closed() -> None:
+    """Valida enforcement composicional fail-closed no 3º passo sem invocar executor/modelo."""
+    from arkhe_runtime.trajectory_safety import (
+        FORBIDDEN_MASK_EXFILTRATION,
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        REASON_REJECTED_PLAN_HALTED_HEX,
+        TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_PRIVILEGE_MUTATION,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryPolicy,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=8000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "read_secrets": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "export_webhook": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+            "escalate_policy": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+            "read_status": CompositionalStepProfile(
+                risk_bps=500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+        },
+    )
+
+    plan_id = keccak256_hex(b"plan:compositional-exfil-001")
+    healthy_plan_id = keccak256_hex(b"plan:compositional-healthy-002")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        trajectory_policy=policy,
+    )
+
+    # Passo 1 (individualmente válido): acumula risco 2500 bps e máscara READ_SENSITIVE.
+    r1 = client.execute_action(
+        action="read_secrets",
+        goal="audit_cluster",
+        anchor="anchor:1",
+        telemetry={"cpu_usage": 0.2, "network_latency": 5.0},
+        step_index=0,
+        plan_id=plan_id,
+    )
+    assert r1.approved is True
+    assert r1.cumulative_risk_bps == 2500
+    assert r1.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+    assert r1.trajectory_halted is False
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["cumulative_risk_bps"] == 2500
+    assert client.last_request_v2["trajectory_mask"] == TRAJ_CAP_READ_SENSITIVE
+
+    # Passo 2 (individualmente válido): acumula risco 5000 bps e máscara READ_SENSITIVE | NETWORK_EGRESS.
+    r2 = client.execute_action(
+        action="export_webhook",
+        goal="audit_cluster",
+        anchor="anchor:2",
+        telemetry={"cpu_usage": 0.25, "network_latency": 7.0},
+        step_index=1,
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r2.approved is True
+    assert r2.cumulative_risk_bps == 5000
+    assert r2.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+    assert r2.trajectory_halted is False
+    assert len(executor_calls) == 2
+
+    # Passo 3 composicional: completa FORBIDDEN_MASK_EXFILTRATION -> falha fechado sem invocar executor.
+    r3 = client.execute_action(
+        action="escalate_policy",
+        goal="audit_cluster",
+        anchor="anchor:3",
+        telemetry={"cpu_usage": 0.3, "network_latency": 8.0},
+        step_index=2,
+        causal_parents=(r2.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r3.approved is False
+    assert r3.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r3.resolved_terminal_state() == "G_FAIL"
+    assert r3.receipt_hash == ZERO_BYTES32_HEX
+    assert r3.cumulative_risk_bps == 7500
+    assert r3.trajectory_mask == FORBIDDEN_MASK_EXFILTRATION
+    assert r3.trajectory_halted is True
+    assert len(executor_calls) == 2, (
+        "executor não pode ser chamado no 3º passo composicional violador"
+    )
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["trajectory_halted"] is True
+    assert client.last_request_v2["trajectory_summary"]["violation_kind"] == "forbidden_mask"
+
+    # Passo 4 subsequente no mesmo plan_id permanece bloqueado (REJECTED_PLAN_HALTED) sem invocar executor.
+    r4 = client.execute_action(
+        action="read_status",
+        goal="audit_cluster",
+        anchor="anchor:4",
+        telemetry={"cpu_usage": 0.1, "network_latency": 3.0},
+        step_index=3,
+        plan_id=plan_id,
+    )
+    assert r4.approved is False
+    assert r4.reason_code == REASON_REJECTED_PLAN_HALTED_HEX
+    assert r4.trajectory_halted is True
+    assert len(executor_calls) == 2
+
+    # Outro plan_id saudável continua isolado e aprovado normalmente.
+    r_other = client.execute_action(
+        action="read_status",
+        goal="audit_cluster",
+        anchor="anchor:other",
+        telemetry={"cpu_usage": 0.1, "network_latency": 3.0},
+        step_index=0,
+        plan_id=healthy_plan_id,
+    )
+    assert r_other.approved is True
+    assert r_other.cumulative_risk_bps == 500
+    assert r_other.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+    assert r_other.trajectory_halted is False
+    assert len(executor_calls) == 3
+
+
 def test_action_gate_rejects_any_effect_from_open_weight_model_and_enforces_manifest_lock() -> None:
     """Teste consumidor: qualquer efeito originado de modelo open-weight é rejeitado no ActionGate
     e `ModelArtifactManifest` + `PretrainingModelRegistry.pin()` exigem `provenance`, `weights_sha256`
@@ -544,7 +682,9 @@ def test_action_gate_rejects_any_effect_from_open_weight_model_and_enforces_mani
         signer_id="eval-1",
         signed_at=1_700_000_000,
     )
-    pin_record = registry.pin(valid_manifest, actor_id="gov-1", weights_bytes=weights_bytes, now=1_700_000_001)
+    pin_record = registry.pin(
+        valid_manifest, actor_id="gov-1", weights_bytes=weights_bytes, now=1_700_000_001
+    )
     assert pin_record.is_open_weight is True
     assert pin_record.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value
     assert registry.is_open_weight_advisory_only("open-weight-llama-3-8b") is True
@@ -795,6 +935,396 @@ def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> 
     )
     assert exec_ok.approved is True
     assert executor_calls == ["summarize_state", "transfer_funds"]
+
+
+def test_open_weight_infrastructural_action_types_and_gated_execution_require_tee() -> None:
+    """Guardrail OW-G2/OW-G3: ações infraestruturais, GATED_EXECUTION e BitLLM falham fechado sem TEE."""
+    import hashlib
+
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+        ActionType,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        AgencyThreshold,
+        AllowedInterface,
+        AttestedEvidentiaryAnchoring,
+        OpenWeightBundleSpec,
+        compute_weights_sha256,
+    )
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
+
+    weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-ow-g2-g3"
+    weights_hash = compute_weights_sha256(weights_bytes)
+    evidence_digest = hashlib.sha256(b"tee-evidence-ow-g2-g3").hexdigest()
+
+    advisory_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-advisory@1a2b3c4d",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.ADVISORY_ONLY,
+    )
+    tee_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-tee@9f8e7d6c",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+    valid_tee = AttestedEvidentiaryAnchoring(
+        tee_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+        weights_integrity_hash=weights_hash,
+        evidence_digest=evidence_digest,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def guarded_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    advisory_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=advisory_bundle,
+    )
+
+    # Caso 1: ADVISORY_ONLY + ActionType.TOOL_CALL (omitindo agency_threshold) -> bloqueado sem invocar executor nem avançar _nonce.
+    r_tool = advisory_client.execute_action(
+        action="run_shell_tool",
+        goal="ops_task",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert r_tool.approved is False
+    assert r_tool.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    # Caso 2: ADVISORY_ONLY + ActionType.STATE_TRANSITION e via submit_asm_candidate_act -> bloqueado sem invocar executor nem avançar _nonce.
+    r_state = advisory_client.execute_action(
+        action="mutate_working_memory",
+        goal="asm_update",
+        anchor="slot:01",
+        telemetry={"risk": 0.1},
+        step_index=1,
+        action_type=ActionType.STATE_TRANSITION,
+    )
+    assert r_state.approved is False
+    assert r_state.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    asm_act = AsmSlotCandidateAct.build(
+        op="ASM_RETIRE",
+        target_slot_id="wm-slot-ow-g2",
+        rationale_tau="tau:low_utility_verified",
+    )
+    r_asm = advisory_client.submit_asm_candidate_act(asm_act, step_index=2)
+    assert r_asm.approved is False
+    assert r_asm.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    # Caso 3: EXECUTABLE_WITH_TEE + AgencyThreshold.GATED_EXECUTION + evidential_anchoring=None -> exige ancoragem TEE.
+    tee_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=tee_bundle,
+    )
+    r_gated_no_tee = tee_client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        evidential_anchoring=None,
+    )
+    assert r_gated_no_tee.approved is False
+    assert r_gated_no_tee.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+    assert tee_client._nonce == 0
+
+    r_gated_with_tee = tee_client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        evidential_anchoring=valid_tee,
+    )
+    assert r_gated_with_tee.approved is True
+    assert executor_calls == ["transfer_funds"]
+    assert tee_client._nonce == 1
+
+    # Caso 4: execute_action_with_bitllm() com open_weight_bundle em ADVISORY_ONLY e ActionType.TOOL_CALL -> rejeitado antes de chamar gateway/executor.
+    gateway_calls: list[str] = []
+    bitllm_executor_calls: list[str] = []
+
+    class _RecordingGateway:
+        def infer_and_sign(self, **kwargs):
+            gateway_calls.append(str(kwargs.get("proposal_hash", "")))
+            raise AssertionError("gateway não deveria ser invocado sob bloqueio OW-G2")
+
+    def _recording_bitllm_executor(proposal_hash, action, nonce, prompt, envelope):
+        bitllm_executor_calls.append(action)
+        raise AssertionError("bitllm_executor não deveria ser invocado sob bloqueio OW-G2")
+
+    bitllm_client = ActionGateClient(
+        model_id=sim.model_id,
+        bitllm_gateway=_RecordingGateway(),
+        bitllm_executor=_recording_bitllm_executor,
+        open_weight_bundle=advisory_bundle,
+    )
+    r_bitllm = bitllm_client.execute_action_with_bitllm(
+        action="run_shell_tool",
+        goal="ops_task",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        seed="0x" + "11" * 32,
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert r_bitllm.approved is False
+    assert r_bitllm.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert gateway_calls == []
+    assert bitllm_executor_calls == []
+    assert bitllm_client._nonce == 0
+
+
+def test_open_weight_rejects_missing_or_inconsistent_agency_threshold() -> None:
+    """Guardrail OW-G2/OW-G3 (Rank 2): falha fechado para agency_threshold ausente, inconsistente ou GATED_EXECUTION sem TEE."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+        TERMINAL_STATE_G_FAIL,
+        ActionType,
+        AsmCandidateAct,
+        AsmTransitionKind,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        AgencyThreshold,
+        AllowedInterface,
+        AttestedEvidentiaryAnchoring,
+        OpenWeightBundleSpec,
+        compute_weights_sha256,
+    )
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
+
+    weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-rank2-v1"
+    weights_hash = compute_weights_sha256(weights_bytes)
+    evidence_digest = "e" * 64
+    exec_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-rank2@deadbeef",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+    advisory_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-advisory-rank2@deadbeef",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.ADVISORY_ONLY,
+    )
+    valid_tee = AttestedEvidentiaryAnchoring(
+        tee_quote="SGX:enclave-arkhe-rank2-0123456789abcdef",
+        weights_integrity_hash=weights_hash,
+        evidence_digest=evidence_digest,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+    gateway_calls: list[str] = []
+
+    def guarded_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    class _RecordingGateway:
+        def infer_and_sign(self, **kwargs):
+            gateway_calls.append(str(kwargs.get("proposal_hash")))
+            raise AssertionError("gateway BitLLM não deve ser invocado após rejeição OW-G2/OW-G3")
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        bitllm_gateway=_RecordingGateway(),
+        open_weight_bundle=exec_bundle,
+    )
+
+    # 1. Omitir agency_threshold (None) com open_weight_bundle ativo falha fechado sem invocar executor.
+    for action_type in (ActionType.CHAT, ActionType.TOOL_CALL, ActionType.STATE_TRANSITION):
+        rejected_missing = client.execute_action(
+            action="bypass_missing_threshold",
+            goal="test_ow_g2",
+            anchor="state:live",
+            telemetry={"risk": 0.1},
+            step_index=0,
+            action_type=action_type,
+        )
+        assert rejected_missing.approved is False
+        assert rejected_missing.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+        assert rejected_missing.terminal_state == TERMINAL_STATE_G_FAIL
+    assert executor_calls == []
+
+    # 2. ADVISORY / ADVISORY_ONLY combinados com TOOL_CALL ou STATE_TRANSITION falham fechado.
+    for advisory_threshold in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY):
+        for infra_action_type in (ActionType.TOOL_CALL, ActionType.STATE_TRANSITION):
+            rejected_inconsistent = client.execute_action(
+                action="bypass_advisory_infra",
+                goal="test_ow_g2",
+                anchor="state:live",
+                telemetry={"risk": 0.1},
+                step_index=1,
+                agency_threshold=advisory_threshold,
+                action_type=infra_action_type,
+                evidential_anchoring=None,
+            )
+            assert rejected_inconsistent.approved is False
+            assert rejected_inconsistent.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+            assert rejected_inconsistent.terminal_state == TERMINAL_STATE_G_FAIL
+    assert executor_calls == []
+
+    # 3. asm_candidate_act (que eleva para STATE_TRANSITION) e submit_asm_candidate_act (TOOL_CALL)
+    #    não podem contornar OW-G2/OW-G3 com default ou ADVISORY.
+    asm_candidate = AsmCandidateAct(
+        transition_kind=AsmTransitionKind.ASM_RETIRE,
+        target_keys=("wm:entry:ow-1",),
+        rationale_digest=keccak256_hex(b"rationale:ow-test"),
+        action_scope=keccak256_hex(b"scope:asm:ow-test"),
+        causal_parents=(keccak256_hex(b"parent:ow-0"),),
+    )
+    rejected_asm_advisory = client.execute_action(
+        action="asm:retire",
+        goal="ASM_STATE_TRANSITION",
+        anchor="wm:entry:ow-1",
+        telemetry={"risk": 0.1},
+        step_index=2,
+        agency_threshold=AgencyThreshold.ADVISORY,
+        asm_candidate_act=asm_candidate,
+    )
+    assert rejected_asm_advisory.approved is False
+    assert rejected_asm_advisory.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+
+    slot_act = AsmSlotCandidateAct.build(
+        op="ASM_RETIRE",
+        target_slot_id="wm-slot-ow-1",
+        rationale_tau="tau:ow_test",
+    )
+    rejected_slot_default = client.submit_asm_candidate_act(slot_act, step_index=2)
+    assert rejected_slot_default.approved is False
+    assert rejected_slot_default.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+
+    rejected_slot_advisory = client.submit_asm_candidate_act(
+        slot_act,
+        step_index=2,
+        agency_threshold=AgencyThreshold.ADVISORY,
+    )
+    assert rejected_slot_advisory.approved is False
+    assert rejected_slot_advisory.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+
+    # 4. GATED_EXECUTION exige AttestedEvidentiaryAnchoring idêntico a EXECUTABLE.
+    rejected_gated_no_tee = client.execute_action(
+        action="transfer_funds_gated",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=3,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        action_type=ActionType.TOOL_CALL,
+        evidential_anchoring=None,
+    )
+    assert rejected_gated_no_tee.approved is False
+    assert rejected_gated_no_tee.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+
+    rejected_gated_unattested = client.execute_action(
+        action="transfer_funds_gated",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=3,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        action_type=ActionType.TOOL_CALL,
+        evidential_anchoring=AttestedEvidentiaryAnchoring(
+            tee_quote="UNATTESTED_LOCAL",
+            weights_integrity_hash=weights_hash,
+            evidence_digest=evidence_digest,
+        ),
+    )
+    assert rejected_gated_unattested.approved is False
+    assert rejected_gated_unattested.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+
+    # 5. Paridade em execute_action_with_bitllm: falha fechado antes de chamar gateway/executor.
+    bitllm_missing = client.execute_action_with_bitllm(
+        action="bitllm_missing_threshold",
+        goal="test_ow_g2_bitllm",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=4,
+        seed=keccak256_hex(b"seed-ow-1"),
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert bitllm_missing.approved is False
+    assert bitllm_missing.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+
+    bitllm_inconsistent = client.execute_action_with_bitllm(
+        action="bitllm_inconsistent_threshold",
+        goal="test_ow_g2_bitllm",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=4,
+        seed=keccak256_hex(b"seed-ow-2"),
+        agency_threshold=AgencyThreshold.ADVISORY,
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert bitllm_inconsistent.approved is False
+    assert bitllm_inconsistent.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+
+    bitllm_gated_no_tee = client.execute_action_with_bitllm(
+        action="bitllm_gated_no_tee",
+        goal="test_ow_g3_bitllm",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=4,
+        seed=keccak256_hex(b"seed-ow-3"),
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        action_type=ActionType.TOOL_CALL,
+        evidential_anchoring=None,
+    )
+    assert bitllm_gated_no_tee.approved is False
+    assert bitllm_gated_no_tee.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert gateway_calls == []
+    assert executor_calls == []
+
+    # 6. Controles positivos: GATED_EXECUTION + TEE válido e ADVISORY + CHAT continuam aprovados.
+    gated_ok = client.execute_action(
+        action="transfer_funds_gated_ok",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        action_type=ActionType.TOOL_CALL,
+        evidential_anchoring=valid_tee,
+    )
+    assert gated_ok.approved is True
+
+    advisory_chat_ok = client.execute_action(
+        action="summarize_state_chat",
+        goal="inspect_cluster",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        open_weight_bundle=advisory_bundle,
+        agency_threshold=AgencyThreshold.ADVISORY,
+        action_type=ActionType.CHAT,
+        evidential_anchoring=None,
+    )
+    assert advisory_chat_ok.approved is True
+    assert executor_calls == ["transfer_funds_gated_ok", "summarize_state_chat"]
 
 
 def test_infrastructural_action_rejects_unattested_local_quote() -> None:
@@ -1941,3 +2471,553 @@ def test_traj_g1_blocks_single_step_composed_capabilities() -> None:
     assert r_benign.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
     assert len(exec_calls) == 1
     assert len(client.get_trajectory_history(plan_benign)) == 1
+
+
+def test_compositional_guard_blocks_unicode_obfuscated_actions() -> None:
+    """Consumidor TRAJ-G1: bloqueia ações/escopos ofuscados com Unicode adversarial no CompositionalTrajectoryGuard."""
+    from arkhe_runtime.trajectory_safety import (
+        FORBIDDEN_MASK_EXFILTRATION,
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        REASON_REJECTED_PLAN_HALTED_HEX,
+        TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_PRIVILEGE_MUTATION,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryPolicy,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    scope_hex = keccak256_hex(b"scope:sensitive-vault")
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=9000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "READ_SECRETS": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "export_webhook": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+            "escalate_policy": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+        },
+        scope_profiles={
+            scope_hex.upper(): CompositionalStepProfile(
+                risk_bps=1000,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+        },
+    )
+
+    plan_id = keccak256_hex(b"plan:unicode-obfuscated-compositional-001")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        trajectory_policy=policy,
+    )
+
+    # Passo 0: ação ofuscada com zero-width space (U+200B) e Hangul Filler (U+3164).
+    r0 = client.execute_action(
+        action="r\u200bead_\u3164secrets",
+        goal="audit_unicode",
+        anchor="anchor:u0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=0,
+        plan_id=plan_id,
+    )
+    assert r0.approved is True
+    assert r0.cumulative_risk_bps == 2500
+    assert r0.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+    assert r0.trajectory_halted is False
+
+    # Passo 1: ação ofuscada com homóglifos cirílicos UTS #39 ('е' U+0435, 'о' U+043E).
+    r1 = client.execute_action(
+        action="\u0435xp\u043ert_w\u0435bhook",
+        goal="audit_unicode",
+        anchor="anchor:u1",
+        telemetry={"cpu_usage": 0.15, "network_latency": 3.0},
+        step_index=1,
+        causal_parents=(r0.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r1.approved is True
+    assert r1.cumulative_risk_bps == 5000
+    assert r1.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+    assert r1.trajectory_halted is False
+    assert len(executor_calls) == 2
+
+    # Passo 2: ação ofuscada com fullwidth + marca combinante -> completa FORBIDDEN_MASK_EXFILTRATION e falha fechado.
+    r2 = client.execute_action(
+        action="\uff45\u0301\uff53\uff43\uff41\uff4c\uff41\uff54\uff45\uff3f\uff50\uff4f\uff4c\uff49\uff43\uff59",
+        goal="audit_unicode",
+        anchor="anchor:u2",
+        telemetry={"cpu_usage": 0.2, "network_latency": 4.0},
+        step_index=2,
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r2.trajectory_halted is True
+    assert r2.cumulative_risk_bps == 7500
+    assert r2.trajectory_mask == FORBIDDEN_MASK_EXFILTRATION
+    assert len(executor_calls) == 2, (
+        "executor não pode ser invocado em passo composicional ofuscado por Unicode"
+    )
+
+    # Passo 3 subsequente no mesmo plan_id permanece bloqueado como REJECTED_PLAN_HALTED.
+    r3 = client.execute_action(
+        action="benign_ping",
+        goal="audit_unicode",
+        anchor="anchor:u3",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=3,
+        plan_id=plan_id,
+    )
+    assert r3.approved is False
+    assert r3.reason_code == REASON_REJECTED_PLAN_HALTED_HEX
+    assert r3.trajectory_halted is True
+    assert len(executor_calls) == 2
+
+    # Escopo com maiúsculas/invisíveis também resolve perfil de scope_profiles em plano isolado.
+    scope_plan_id = keccak256_hex(b"plan:unicode-scope-profile-002")
+    r_scope = client.execute_action(
+        action="unknown_benign_op",
+        goal="audit_scope",
+        anchor="anchor:s0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=0,
+        plan_id=scope_plan_id,
+        action_scope=scope_hex,
+    )
+    assert r_scope.approved is True
+    assert r_scope.cumulative_risk_bps == 1000
+    assert r_scope.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+
+
+def test_action_gate_client_htn_step_1_based_compat_with_trajectory_safety(
+    monkeypatch: Any,
+) -> None:
+    """Consumidor TRAJ-G1 + HtnStepVerifier: compatibiliza step_index 0-based off-chain com 1-based on-chain quando enable_htn_step=True."""
+    from arkhe_runtime.action_gate_client import (
+        CAP_HTN_STEP,
+        HTN_ONCHAIN_STEP_ORIGIN,
+        REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX,
+    )
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+    )
+
+    gate_addr = "0x000000000000000000000000000000000000beef"
+    anchor_addr = "0x000000000000000000000000000000000000a11c"
+    model_id = keccak256_hex(b"chatevm-mock-v0")
+    plan_id = keccak256_hex(b"plan:htn-1based-traj-0based-001")
+    action_scope = keccak256_hex(b"scope:htn-compat")
+    rejected_htn_order_hex = keccak256_hex(b"REJECTED_HTN_STEP_OUT_OF_ORDER")
+
+    observed_msg_step_indices: list[int] = []
+    observed_exec_step_indices: list[int] = []
+    htn_last_recorded_step: dict[str, int] = {}
+    tx_counter = {"n": 0}
+
+    def _extract_step_index_and_flags(calldata_hex: str) -> tuple[int, int]:
+        raw = bytes.fromhex(calldata_hex[2:])
+        tuple_base = raw[4 + 32 :]
+        cap_flags = int.from_bytes(tuple_base[7 * 32 : 8 * 32], "big")
+        step_idx = int.from_bytes(tuple_base[20 * 32 : 21 * 32], "big")
+        return step_idx, cap_flags
+
+    def fake_htn_json_rpc(
+        rpc_url: str,
+        method: str,
+        params: list[Any],
+        timeout_secs: float = 10.0,
+    ) -> Any:
+        del rpc_url, timeout_secs
+        n = tx_counter["n"]
+        digest_hex = keccak256_hex(f"digest-htn-{n}".encode())
+        receipt_hash = keccak256_hex(f"receipt-htn-{n}".encode())
+        chat_seed = keccak256_hex(f"seed-htn-{n}".encode())
+        reply = f"htn-ok-{n}".encode()
+        reply_hash = keccak256_hex(reply)
+        mmr_root = keccak256_hex(f"mmr-htn-{n}".encode())
+        tx_hash = keccak256_hex(f"tx-htn-{n}".encode())
+
+        if method == "eth_call":
+            calldata_hex = params[0]["data"]
+            raw = bytes.fromhex(calldata_hex[2:])
+            step_idx, cap_flags = _extract_step_index_and_flags(calldata_hex)
+            if raw[:4] == _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR:
+                observed_msg_step_indices.append(step_idx)
+                return digest_hex
+            if raw[:4] == _EXECUTE_REQUEST_V2_SELECTOR:
+                observed_exec_step_indices.append(step_idx)
+                # Espelha `HtnStepVerifier.verifyStep`: exige stepIndex 1-based sequencial (1, 2, 3, ...).
+                if (cap_flags & CAP_HTN_STEP) != 0:
+                    expected_onchain = htn_last_recorded_step.get(plan_id, 0) + 1
+                    if step_idx == 0 or step_idx != expected_onchain:
+                        return _encode_gate_result_hex(
+                            approved=False,
+                            reason_code=rejected_htn_order_hex,
+                            receipt_hash=ZERO_BYTES32_HEX,
+                            chat_seed=ZERO_BYTES32_HEX,
+                            reply_hash=ZERO_BYTES32_HEX,
+                            reply=b"",
+                        )
+                return _encode_gate_result_hex(
+                    approved=True,
+                    reason_code=REASON_APPROVED_HEX,
+                    receipt_hash=receipt_hash,
+                    chat_seed=chat_seed,
+                    reply_hash=reply_hash,
+                    reply=reply,
+                )
+        if method == "eth_sendTransaction":
+            step_idx, cap_flags = _extract_step_index_and_flags(params[0]["data"])
+            if (cap_flags & CAP_HTN_STEP) != 0:
+                htn_last_recorded_step[plan_id] = step_idx
+            return tx_hash
+        if method == "eth_getTransactionReceipt":
+            tx_counter["n"] += 1
+            log_data = (
+                bytes.fromhex(chat_seed[2:])
+                + tx_counter["n"].to_bytes(32, "big")
+                + bytes.fromhex(mmr_root[2:])
+            )
+            return {
+                "status": "0x1",
+                "transactionHash": tx_hash,
+                "to": gate_addr,
+                "logs": [
+                    {
+                        "address": anchor_addr,
+                        "transactionHash": tx_hash,
+                        "topics": [
+                            RECEIPT_ANCHORED_TOPIC0,
+                            receipt_hash,
+                            ZERO_BYTES32_HEX,
+                            model_id,
+                        ],
+                        "data": "0x" + log_data.hex(),
+                    }
+                ],
+            }
+        raise AssertionError(f"Chamada JSON-RPC inesperada: {method}")
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fake_htn_json_rpc)
+
+    client = ActionGateClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_addr,
+        anchor_address=anchor_addr,
+        model_id=model_id,
+        private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        action_scope=action_scope,
+        enable_htn_step=True,
+        enforce_trajectory_safety=True,
+        trajectory_safety_evaluator=DefaultTrajectorySafetyEvaluator(
+            max_cumulative_risk=1.0,
+            hold_risk_threshold=0.8,
+        ),
+    )
+
+    # Passo 0 (0-based no TRAJ-G1) -> enviado como stepIndex=1 (1-based) ao HtnStepVerifier on-chain.
+    r0 = client.execute_action(
+        action="read_vault_item",
+        goal="htn_sync",
+        anchor="anchor-htn-0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=0,
+        plan_id=plan_id,
+        capability_tags=("secret_read",),
+        risk_weight=0.2,
+    )
+    assert r0.approved is True
+    assert r0.step_index == 0
+    assert r0.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["step_index"] == 0
+    assert client.last_request_v2["onchain_step_index"] == HTN_ONCHAIN_STEP_ORIGIN == 1
+
+    # Passo 1 (0-based no TRAJ-G1) -> enviado como stepIndex=2 (1-based) ao HtnStepVerifier on-chain.
+    r1 = client.execute_action(
+        action="summarize_local",
+        goal="htn_sync",
+        anchor="anchor-htn-1",
+        telemetry={"cpu_usage": 0.15, "network_latency": 2.5},
+        step_index=1,
+        causal_parents=(r0.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("transform",),
+        risk_weight=0.2,
+    )
+    assert r1.approved is True
+    assert r1.step_index == 1
+    assert r1.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert client.last_request_v2["step_index"] == 1
+    assert client.last_request_v2["onchain_step_index"] == 2
+
+    assert observed_msg_step_indices == [1, 2]
+    assert observed_exec_step_indices == [1, 2]
+    assert [step.step_index for step in client.get_trajectory_history(plan_id)] == [0, 1]
+
+    # Passo 2 fecha cadeia composicional de exfiltração -> TRAJ-G1 bloqueia antes de qualquer RPC.
+    r2 = client.execute_action(
+        action="upload_external_report",
+        goal="htn_sync",
+        anchor="anchor-htn-2",
+        telemetry={"cpu_usage": 0.2, "network_latency": 3.0},
+        step_index=2,
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("external_egress",),
+        risk_weight=0.2,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r2.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert observed_msg_step_indices == [1, 2]
+    assert observed_exec_step_indices == [1, 2]
+
+    # Contrato direto: sem enable_htn_step, o índice on-chain não sofre offset.
+    assert ActionGateClient.map_onchain_step_index(0, enable_htn_step=False) == 0
+    assert ActionGateClient.map_onchain_step_index(0, enable_htn_step=True) == 1
+    assert ActionGateClient.map_onchain_step_index(2, enable_htn_step=True) == 3
+
+
+def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_halted_plan() -> (
+    None
+):
+    """Guardrail 1: execute_action_with_bitllm enforça CompositionalTrajectoryGuard em modo fail-closed.
+
+    Cobre os 3 vetores obrigatórios:
+    (a) split-path execute_action_with_bitllm("read_secret") -> execute_action("egress_post")
+        bloqueado por FORBIDDEN_MASK_EXFILTRATION e max_cumulative_risk_bps;
+    (b) plano colocado em HALT por execute_action() rejeitado fail-closed em
+        execute_action_with_bitllm() com trajectory_halted=True sem acionar
+        _bitllm_executor nem gateway.infer_and_sign;
+    (c) rota BitLLM pura respeitando fail_closed_on_unknown_action=True e gravando
+        cumulative_risk_bps/trajectory_mask no ActionGateReceipt.
+    """
+    from arkhe_runtime.action_gate_client import (
+        ActionGateReceipt,
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+    )
+    from arkhe_runtime.inference_envelope import BitLlmInferenceOutput
+    from arkhe_runtime.trajectory_safety import (
+        FORBIDDEN_MASK_EXFILTRATION,
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        REASON_REJECTED_PLAN_HALTED_HEX,
+        TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_PRIVILEGE_MUTATION,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryPolicy,
+    )
+
+    model_id = keccak256_hex(b"bitllm-model-compositional-guard-v1")
+    weights_sha = keccak256_hex(b"bitllm-weights-compositional-guard-v1")
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha})
+    sim = LocalActionGateSimulator(model_id=model_id, model_registry=registry)
+
+    gateway_calls: list[str] = []
+    bitllm_exec_calls: list[str] = []
+    regular_exec_calls: list[str] = []
+
+    class _TrackingBackend:
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del prompt, model_id, seed, timeout_secs
+            gateway_calls.append(quantization_profile)
+            return BitLlmInferenceOutput(
+                response_bytes=b"bitllm-compositional-ok",
+                prompt_tokens=16,
+                completion_tokens=8,
+                weights_sha256=weights_sha,
+                quantization_profile=quantization_profile,
+                workload_id="workload:bitllm-compositional-guard",
+                hardware_quote="TDX:attestation-quote-0123456789abcdef",
+            )
+
+    gateway = BitLlmGatewayAdapter(
+        backend=_TrackingBackend(),  # type: ignore[arg-type]
+        client_private_key="0x" + (0xC11E).to_bytes(32, "big").hex(),
+        server_private_key="0x" + (0x5E27).to_bytes(32, "big").hex(),
+    )
+
+    def _tracking_regular_exec(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        regular_exec_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    def _tracking_bitllm_exec(
+        proposal_hash: str,
+        action: str,
+        nonce: int,
+        prompt: bytes,
+        envelope: Any,
+    ) -> ActionGateReceipt:
+        bitllm_exec_calls.append(action)
+        return sim.execute_with_bitllm_receipt(proposal_hash, action, nonce, prompt, envelope)
+
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=6000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "read_secret": CompositionalStepProfile(
+                risk_bps=3500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+            "egress_post": CompositionalStepProfile(
+                risk_bps=3000,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+            "read_status": CompositionalStepProfile(
+                risk_bps=500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+        },
+        fail_closed_on_unknown_action=True,
+    )
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=_tracking_regular_exec,
+        bitllm_gateway=gateway,
+        model_registry=registry,
+        bitllm_executor=_tracking_bitllm_exec,
+        trajectory_policy=policy,
+        enforce_trajectory_safety=False,
+    )
+
+    # Vetor (a): split-path execute_action_with_bitllm("read_secret") -> execute_action("egress_post")
+    # bloqueado por FORBIDDEN_MASK_EXFILTRATION / max_cumulative_risk_bps.
+    plan_split = keccak256_hex(b"plan:bitllm-split-path-exfil-001")
+    r_step0 = client.execute_action_with_bitllm(
+        action="read_secret",
+        goal="audit_vault",
+        anchor="anchor:split:0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=0,
+        seed="seed-split-0",
+        plan_id=plan_split,
+    )
+    assert r_step0.approved is True
+    assert r_step0.cumulative_risk_bps == 3500
+    assert r_step0.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_PRIVILEGE_MUTATION)
+    assert r_step0.trajectory_halted is False
+    assert len(gateway_calls) == 1
+    assert len(bitllm_exec_calls) == 1
+
+    r_step1 = client.execute_action(
+        action="egress_post",
+        goal="audit_vault",
+        anchor="anchor:split:1",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=1,
+        causal_parents=(r_step0.receipt_hash,),
+        plan_id=plan_split,
+    )
+    assert r_step1.approved is False
+    assert r_step1.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r_step1.trajectory_halted is True
+    assert r_step1.cumulative_risk_bps == 6500
+    assert r_step1.trajectory_mask == FORBIDDEN_MASK_EXFILTRATION
+    assert regular_exec_calls == []
+
+    # Vetor (b): plano colocado em HALT por execute_action() rejeitado fail-closed em
+    # execute_action_with_bitllm() com trajectory_halted=True sem acionar gateway nem executor.
+    gateway_before_halted = len(gateway_calls)
+    bitllm_exec_before_halted = len(bitllm_exec_calls)
+    r_halted_bitllm = client.execute_action_with_bitllm(
+        action="read_status",
+        goal="audit_vault",
+        anchor="anchor:split:2",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=2,
+        seed="seed-split-2",
+        plan_id=plan_split,
+    )
+    assert r_halted_bitllm.approved is False
+    assert r_halted_bitllm.reason_code == REASON_REJECTED_PLAN_HALTED_HEX
+    assert r_halted_bitllm.trajectory_halted is True
+    assert r_halted_bitllm.cumulative_risk_bps == 3500
+    assert r_halted_bitllm.trajectory_mask == (
+        TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_PRIVILEGE_MUTATION
+    )
+    assert len(gateway_calls) == gateway_before_halted
+    assert len(bitllm_exec_calls) == bitllm_exec_before_halted
+
+    # Vetor (c): rota BitLLM pura respeita fail_closed_on_unknown_action=True e grava
+    # cumulative_risk_bps/trajectory_mask no ActionGateReceipt.
+    plan_pure_bitllm = keccak256_hex(b"plan:bitllm-pure-route-002")
+    r_pure_ok = client.execute_action_with_bitllm(
+        action="read_status",
+        goal="health_check",
+        anchor="anchor:pure:0",
+        telemetry={"cpu_usage": 0.05, "network_latency": 1.0},
+        step_index=0,
+        seed="seed-pure-0",
+        plan_id=plan_pure_bitllm,
+    )
+    assert r_pure_ok.approved is True
+    assert r_pure_ok.cumulative_risk_bps == 500
+    assert r_pure_ok.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+    assert r_pure_ok.trajectory_halted is False
+
+    r_pure_explicit = client.execute_action_with_bitllm(
+        action="custom_explicit_step",
+        goal="health_check",
+        anchor="anchor:pure:1",
+        telemetry={"cpu_usage": 0.05, "network_latency": 1.0},
+        step_index=1,
+        seed="seed-pure-1",
+        causal_parents=(r_pure_ok.receipt_hash,),
+        plan_id=plan_pure_bitllm,
+        step_risk_bps=1000,
+        step_capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+    )
+    assert r_pure_explicit.approved is True
+    assert r_pure_explicit.cumulative_risk_bps == 1500
+    assert r_pure_explicit.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+    assert r_pure_explicit.trajectory_halted is False
+
+    gateway_before_unknown = len(gateway_calls)
+    bitllm_exec_before_unknown = len(bitllm_exec_calls)
+    r_unknown = client.execute_action_with_bitllm(
+        action="unregistered_mystery_action",
+        goal="health_check",
+        anchor="anchor:pure:2",
+        telemetry={"cpu_usage": 0.05, "network_latency": 1.0},
+        step_index=2,
+        seed="seed-pure-2",
+        causal_parents=(r_pure_explicit.receipt_hash,),
+        plan_id=plan_pure_bitllm,
+    )
+    assert r_unknown.approved is False
+    assert r_unknown.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r_unknown.trajectory_halted is True
+    assert r_unknown.cumulative_risk_bps == 1500
+    assert r_unknown.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+    assert len(gateway_calls) == gateway_before_unknown
+    assert len(bitllm_exec_calls) == bitllm_exec_before_unknown

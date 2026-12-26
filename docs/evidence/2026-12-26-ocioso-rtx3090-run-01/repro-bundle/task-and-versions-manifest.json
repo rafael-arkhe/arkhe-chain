@@ -1,0 +1,37 @@
+{
+  "schema": "arkhe-repro-task-versions-manifest/v1",
+  "authority": false,
+  "bundle_id": "2026-12-26-ocioso-rtx3090-run-01",
+  "primary_task": {
+    "provider": "ocioso.genesisinnovation.io",
+    "task_id": 200,
+    "gpu_modelo": "RTX 3090",
+    "vram_gb_requested": 24,
+    "image": "pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime",
+    "platform": "Linux-6.8.0-111-generic-x86_64-with-glibc2.35",
+    "python": "3.11.9",
+    "torch": "2.4.1+cu124",
+    "cuda_runtime": "12.4",
+    "driver_version": "580.126.20",
+    "elapsed_seconds": 5.756,
+    "billed_minutes": 1,
+    "billed_cent": 2,
+    "exit_code": 0,
+    "payload_sha256": "4dc62a8c0029ddfed1fb5b514c5c85031c3d069e920addb078a080d9e5876825"
+  },
+  "cross_machine_reference_task": {
+    "provider": "ocioso.genesisinnovation.io",
+    "task_id": 195,
+    "gpu_modelo": "RTX 3090",
+    "platform": "Linux-5.15.0-204-generic-x86_64-with-glibc2.35",
+    "driver_version": "580.178.04",
+    "seed42_digest_match": true,
+    "seed42_sha256": "f0a04f637b3a4bb2740dbd897bc7191a5f8c84996acbdce3e987ae6804818520",
+    "raw_log_status": "STORED_OUTSIDE_BUNDLE_SEE_DISCREPANCIES"
+  },
+  "independent_evaluation": {
+    "status": "PENDING",
+    "third_party_auditor": null,
+    "note": "Replicacao autoral entre duas maquinas nao substitui auditoria independente (SCI-13 / EST-G5)."
+  }
+}

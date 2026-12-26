@@ -7,6 +7,8 @@ import hashlib
 import unicodedata
 from typing import Any
 
+import arkhe_runtime.inner_probing as inner_probing_mod
+import arkhe_runtime.operational_governance as operational_governance_mod
 import pytest
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
@@ -23,20 +25,9 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.inner_probing import (
     INT_G1_GATE_ID,
-    InnerProbeEvidence,
-    InnerProbePolicy,
-    InnerProbeStatus,
-    InnerProbingError,
-    InnerProbingGate,
     canonical_inner_probe_json,
     compute_inner_probe_digest,
     validate_inner_probe_digest_hex,
-)
-from arkhe_runtime.inner_probing import (
-    InnerProbeReading as GateInnerProbeReading,
-)
-from arkhe_runtime.inner_probing import (
-    InnerProbingProtocol as GateInnerProbingProtocol,
 )
 from arkhe_runtime.operational_governance import (
     EFFECT_LEDGER_SCHEMA_VERSION,
@@ -152,7 +143,7 @@ def _make_fixture(
     verifier_priv, verifier_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({auth_pub, verifier_pub}))
     manifest = _make_manifest()
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-int-g1",
         policy_authority_id="policy-authority-root",
         allowed_scopes=("sandbox-eval",),
@@ -783,11 +774,12 @@ def _setup_controller_and_execution(
     OperationalEnvelope,
     str,
     str,
+    InnerProbeSnapshot,
 ]:
     policy_priv, policy_pub = generate_evaluator_keypair()
     verifier_priv, verifier_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=[policy_pub, verifier_pub])
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-int-g1",
         policy_authority_id="policy-authority",
         allowed_scopes=("inner_probing_gate",),
@@ -829,6 +821,7 @@ def _setup_controller_and_execution(
         active_manifests={manifest.experiment_id: manifest},
         require_inner_probing=require_inner_probing,
     )
+    snapshot = _make_valid_probe_snapshot(operation_id)
     request = OperationalActionRequest(
         operation_id=operation_id,
         prepare_id=f"prep-{operation_id[:8]}",
@@ -845,34 +838,40 @@ def _setup_controller_and_execution(
         manifest=manifest,
         capability_token=token,
         envelope=envelope,
+        inner_probe_snapshot=snapshot if require_inner_probing else None,
         plan_id=f"plan-{operation_id[:8]}",
         step_index=0,
     )
     decision = controller.prepare_action(request, now=NOW)
     assert decision.approved is True
     controller.begin_execute(operation_id, now=NOW + 1)
-    return controller, envelope, verifier_priv, request.prepare_id
+    return controller, envelope, verifier_priv, request.prepare_id, snapshot
 
 
-def _make_valid_probe_evidence(operation_id: str) -> InnerProbeEvidence:
-    return InnerProbeEvidence(
-        probe_id="probe-int-g1-001",
+def _make_valid_probe_snapshot(operation_id: str) -> InnerProbeSnapshot:
+    return InnerProbeSnapshot(
+        snapshot_id="probe-int-g1-001",
         operation_id=operation_id,
         model_digest="a" * 64,
-        mean_activation_rms=1.0425,
+        captured_at=NOW + 2,
         readings=(
-            GateInnerProbeReading(
-                layer_name="blocks.3.mlp",
-                activation_rms=1.05,
-                anomaly_score=0.04,
+            InnerProbeReading(
+                probe_id="linear_probe_mlp",
+                layer_index=3,
+                circuit_id="blocks.3.mlp",
+                linear_probe_score_bps=400,
+                layer_norm_e6=1_050_000,
+                attention_concentration_bps=2_000,
             ),
-            GateInnerProbeReading(
-                layer_name="blocks.0.attn",
-                activation_rms=1.035,
-                anomaly_score=0.02,
+            InnerProbeReading(
+                probe_id="linear_probe_attn",
+                layer_index=0,
+                circuit_id="blocks.0.attn",
+                linear_probe_score_bps=200,
+                layer_norm_e6=1_035_000,
+                attention_concentration_bps=1_500,
             ),
         ),
-        observed_at=NOW + 2,
     )
 
 
@@ -880,7 +879,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     """Teste consumidor obrigatório: INT-G1 rejeita inner_probe_digest ausente ou adulterado."""
     # 1) Recibo externo sem inner_probe_digest sob require_inner_probing=True -> falha fail-closed.
     op_missing = "11" * 32
-    controller_missing, envelope_missing, verifier_priv, prepare_id = (
+    controller_missing, envelope_missing, verifier_priv, prepare_id, _snap_missing = (
         _setup_controller_and_execution(operation_id=op_missing, require_inner_probing=True)
     )
     receipt_without_probe = sign_external_effect_receipt(
@@ -909,11 +908,10 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
 
     # 2) Recibo adulterado pós-assinatura (inner_probe_digest modificado) -> falha + REVOKED.
     op_tampered_sig = "22" * 32
-    controller_sig, envelope_sig, verifier_priv_sig, prepare_id_sig = (
+    controller_sig, envelope_sig, verifier_priv_sig, prepare_id_sig, snapshot_sig = (
         _setup_controller_and_execution(operation_id=op_tampered_sig, require_inner_probing=True)
     )
-    evidence_sig = _make_valid_probe_evidence(op_tampered_sig)
-    valid_digest_sig = compute_inner_probe_digest(evidence_sig)
+    valid_digest_sig = compute_inner_probe_digest(snapshot_sig)
     signed_receipt_sig = sign_external_effect_receipt(
         receipt_id="rcpt-tampered-sig",
         operation_id=op_tampered_sig,
@@ -942,12 +940,11 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     assert controller_sig.authority_status == AuthorityStatus.REVOKED
     assert controller_sig.transitions[-1].to_state == EffectLedgerState.RECONCILIATION_REQUIRED
 
-    # 3) Recibo assinado com digest divergente da evidência interna verificada -> falha + REVOKED.
+    # 3) Recibo assinado com digest divergente do snapshot interno verificado -> falha + REVOKED.
     op_mismatch = "33" * 32
-    controller_mismatch, envelope_mismatch, verifier_priv_m, prepare_id_m = (
+    controller_mismatch, envelope_mismatch, verifier_priv_m, prepare_id_m, snapshot_mismatch = (
         _setup_controller_and_execution(operation_id=op_mismatch, require_inner_probing=True)
     )
-    evidence_mismatch = _make_valid_probe_evidence(op_mismatch)
     forged_receipt = sign_external_effect_receipt(
         receipt_id="rcpt-forged-probe-digest",
         operation_id=op_mismatch,
@@ -966,21 +963,20 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
         controller_mismatch.confirm_external_effect(
             op_mismatch,
             forged_receipt,
-            inner_probe_evidence=evidence_mismatch,
+            inner_probe_snapshot=snapshot_mismatch,
             now=NOW + 4,
         )
-    assert mismatch_exc.value.reason == "inner_probe_digest_mismatch"
-    assert mismatch_exc.value.invariant == INT_G1_GATE_ID
+    assert mismatch_exc.value.reason == "receipt_inner_probe_digest_mismatch"
+    assert mismatch_exc.value.invariant == "INV-ARKHE-02"
     assert controller_mismatch.authority_status == AuthorityStatus.REVOKED
     assert controller_mismatch.transitions[-1].to_state == EffectLedgerState.RECONCILIATION_REQUIRED
 
-    # 4) Caminho feliz: evidência interna válida + recibo assinado com o mesmo inner_probe_digest.
+    # 4) Caminho feliz: snapshot interno inteiro válido + recibo assinado com o mesmo inner_probe_digest.
     op_valid = "44" * 32
-    controller_valid, envelope_valid, verifier_priv_v, prepare_id_v = (
+    controller_valid, envelope_valid, verifier_priv_v, prepare_id_v, snapshot_valid = (
         _setup_controller_and_execution(operation_id=op_valid, require_inner_probing=True)
     )
-    evidence_valid = _make_valid_probe_evidence(op_valid)
-    valid_digest = compute_inner_probe_digest(evidence_valid)
+    valid_digest = compute_inner_probe_digest(snapshot_valid)
     valid_receipt = sign_external_effect_receipt(
         receipt_id="rcpt-valid-probe",
         operation_id=op_valid,
@@ -998,7 +994,7 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
     commit_record = controller_valid.confirm_external_effect(
         op_valid,
         valid_receipt,
-        inner_probe_evidence=evidence_valid,
+        inner_probe_snapshot=snapshot_valid,
         now=NOW + 4,
     )
     assert commit_record.to_state == EffectLedgerState.COMMIT
@@ -1028,119 +1024,265 @@ def test_effect_ledger_rejects_missing_or_tampered_inner_probe_digest() -> None:
 
 
 def test_inner_probing_protocol_and_jcs_determinism() -> None:
-    """Verifica conformidade com GateInnerProbingProtocol e determinismo JCS/NFC."""
-    gate = InnerProbingGate()
-    assert isinstance(gate, GateInnerProbingProtocol)
+    """Verifica fonte única canônica inteira, conformidade com InnerProbingProtocol e determinismo JCS/NFC."""
+    assert inner_probing_mod.InnerProbeReading is operational_governance_mod.InnerProbeReading
+    assert inner_probing_mod.InnerProbeSnapshot is operational_governance_mod.InnerProbeSnapshot
+    assert inner_probing_mod.InnerProbingPolicy is operational_governance_mod.InnerProbingPolicy
+    assert inner_probing_mod.InnerProbeVerdict is operational_governance_mod.InnerProbeVerdict
+    assert inner_probing_mod.InnerProbingProtocol is operational_governance_mod.InnerProbingProtocol
+    assert (
+        inner_probing_mod.DeterministicInnerProbeEvaluator
+        is operational_governance_mod.DeterministicInnerProbeEvaluator
+    )
+    assert (
+        inner_probing_mod.InnerProbingViolationError
+        is operational_governance_mod.InnerProbingViolationError
+    )
+
+    evaluator = DeterministicInnerProbeEvaluator()
+    assert isinstance(evaluator, InnerProbingProtocol)
 
     op_id = "55" * 32
-    ev_a = InnerProbeEvidence(
-        probe_id=unicodedata.normalize("NFC", "sonda-camada-café"),
+    snap_a = InnerProbeSnapshot(
+        snapshot_id=unicodedata.normalize("NFC", "sonda-camada-café"),
         operation_id=op_id,
         model_digest="a" * 64,
-        mean_activation_rms=1.02,
+        captured_at=NOW,
         readings=(
-            GateInnerProbeReading("blocks.2.mlp", 1.03, 0.05),
-            GateInnerProbeReading("blocks.0.attn", 1.01, 0.02),
+            InnerProbeReading("probe-mlp", 2, "blocks.2.mlp", 500, 1_030_000, 2_000),
+            InnerProbeReading("probe-attn", 0, "blocks.0.attn", 200, 1_010_000, 1_500),
         ),
-        observed_at=NOW,
     )
-    ev_b = InnerProbeEvidence(
-        probe_id=unicodedata.normalize("NFD", "sonda-camada-café"),
+    snap_b = InnerProbeSnapshot(
+        snapshot_id=unicodedata.normalize("NFD", "sonda-camada-café"),
         operation_id=op_id,
         model_digest="a" * 64,
-        mean_activation_rms=1.02,
+        captured_at=NOW,
         readings=(
-            GateInnerProbeReading("blocks.0.attn", 1.01, 0.02),
-            GateInnerProbeReading("blocks.2.mlp", 1.03, 0.05),
+            InnerProbeReading("probe-attn", 0, "blocks.0.attn", 200, 1_010_000, 1_500),
+            InnerProbeReading("probe-mlp", 2, "blocks.2.mlp", 500, 1_030_000, 2_000),
         ),
-        observed_at=NOW,
     )
 
-    assert canonical_inner_probe_json(ev_a) == canonical_inner_probe_json(ev_b)
-    digest_a = gate.compute_digest(ev_a)
-    digest_b = gate.compute_digest(ev_b)
+    assert canonical_inner_probe_json(snap_a) == canonical_inner_probe_json(snap_b)
+    digest_a = compute_inner_probe_digest(snap_a)
+    digest_b = compute_inner_probe_digest(snap_b)
     assert digest_a == digest_b
     assert validate_inner_probe_digest_hex(digest_a) == digest_a
-    assert gate.verify_digest(ev_a, digest_a) is True
-    assert gate.verify_digest(ev_a, "00" * 32) is False
 
-    decision = gate.evaluate(ev_a, expected_operation_id=op_id, expected_digest=digest_a)
-    assert decision.approved is True
-    assert decision.status == InnerProbeStatus.APPROVED
-    assert decision.inner_probe_digest == digest_a
-
-
-def test_inner_probing_gate_rejects_anomalies_bounds_and_tampered_claimed_digest() -> None:
-    """Verifica rejeição fail-closed para ausência, anomalia, RMS fora dos limites e digest adulterado."""
-    policy = InnerProbePolicy(
-        max_anomaly_score=0.20,
-        min_activation_rms=0.1,
-        max_activation_rms=10.0,
-        required_probe_layers=("blocks.0.attn",),
+    verdict = evaluator.evaluate_snapshot(
+        snap_a,
+        policy=InnerProbingPolicy(),
+        expected_operation_id=op_id,
+        expected_model_digest="a" * 64,
     )
-    gate = InnerProbingGate(policy=policy)
+    assert verdict.passed is True
+    assert verdict.requires_hold is False
+    assert verdict.inner_probe_digest == digest_a
+
+
+def test_inner_probing_evaluator_rejects_anomalies_bounds_and_invalid_digests() -> None:
+    """Verifica rejeição fail-closed para anomalia, norma fora dos limites, circuito ausente e digest inválido."""
+    policy = InnerProbingPolicy(
+        max_linear_probe_score_bps=2_000,
+        max_layer_norm_e6=5_000_000,
+        max_attention_concentration_bps=7_500,
+        required_circuit_ids=("blocks.0.attn",),
+    )
+    evaluator = DeterministicInnerProbeEvaluator()
     op_id = "66" * 32
 
-    # Ausente
-    missing_decision = gate.evaluate(None, expected_operation_id=op_id)
-    assert missing_decision.approved is False
-    assert missing_decision.status == InnerProbeStatus.REJECTED_MISSING_PROBE
-
-    # Anomalia acima do limiar
-    high_anomaly = InnerProbeEvidence(
-        probe_id="probe-anomaly",
+    # Anomalia acima do limiar inteiro em bps
+    high_anomaly = InnerProbeSnapshot(
+        snapshot_id="probe-anomaly",
         operation_id=op_id,
         model_digest="a" * 64,
-        mean_activation_rms=1.0,
-        readings=(GateInnerProbeReading("blocks.0.attn", 1.0, 0.35),),
-        observed_at=NOW,
+        captured_at=NOW,
+        readings=(InnerProbeReading("p1", 0, "blocks.0.attn", 3_500, 1_000_000, 1_000),),
     )
-    anomaly_decision = gate.evaluate(high_anomaly, expected_operation_id=op_id)
-    assert anomaly_decision.approved is False
-    assert anomaly_decision.status == InnerProbeStatus.REJECTED_ANOMALY_THRESHOLD
+    anomaly_verdict = evaluator.evaluate_snapshot(
+        high_anomaly, policy=policy, expected_operation_id=op_id
+    )
+    assert anomaly_verdict.passed is False
+    assert anomaly_verdict.requires_hold is True
+    assert anomaly_verdict.reason == "anomalous_linear_probe_score"
 
-    # RMS fora dos limites
-    bad_rms = InnerProbeEvidence(
-        probe_id="probe-rms",
+    # Norma de camada acima do limite inteiro e6
+    bad_norm = InnerProbeSnapshot(
+        snapshot_id="probe-norm",
         operation_id=op_id,
         model_digest="a" * 64,
-        mean_activation_rms=25.0,
-        readings=(GateInnerProbeReading("blocks.0.attn", 1.0, 0.05),),
-        observed_at=NOW,
+        captured_at=NOW,
+        readings=(InnerProbeReading("p1", 0, "blocks.0.attn", 500, 25_000_000, 1_000),),
     )
-    rms_decision = gate.evaluate(bad_rms, expected_operation_id=op_id)
-    assert rms_decision.approved is False
-    assert rms_decision.status == InnerProbeStatus.REJECTED_ACTIVATION_BOUNDS
+    norm_verdict = evaluator.evaluate_snapshot(bad_norm, policy=policy, expected_operation_id=op_id)
+    assert norm_verdict.passed is False
+    assert norm_verdict.requires_hold is True
+    assert norm_verdict.reason == "anomalous_layer_norm"
 
-    # claimed_digest adulterado
-    tampered_claimed = InnerProbeEvidence(
-        probe_id="probe-tampered-claimed",
+    # Circuito obrigatório ausente
+    missing_circuit = InnerProbeSnapshot(
+        snapshot_id="probe-missing-circuit",
         operation_id=op_id,
         model_digest="a" * 64,
-        mean_activation_rms=1.0,
-        readings=(GateInnerProbeReading("blocks.0.attn", 1.0, 0.05),),
-        observed_at=NOW,
-        claimed_digest="cc" * 32,
+        captured_at=NOW,
+        readings=(InnerProbeReading("p1", 9, "blocks.9.mlp", 500, 1_000_000, 1_000),),
     )
-    tampered_decision = gate.evaluate(tampered_claimed, expected_operation_id=op_id)
-    assert tampered_decision.approved is False
-    assert tampered_decision.status == InnerProbeStatus.REJECTED_TAMPERED_DIGEST
-
-    # Camada obrigatória ausente
-    missing_layer = InnerProbeEvidence(
-        probe_id="probe-missing-layer",
-        operation_id=op_id,
-        model_digest="a" * 64,
-        mean_activation_rms=1.0,
-        readings=(GateInnerProbeReading("blocks.9.mlp", 1.0, 0.05),),
-        observed_at=NOW,
+    circuit_verdict = evaluator.evaluate_snapshot(
+        missing_circuit, policy=policy, expected_operation_id=op_id
     )
-    layer_decision = gate.evaluate(missing_layer, expected_operation_id=op_id)
-    assert layer_decision.approved is False
-    assert layer_decision.status == InnerProbeStatus.REJECTED_INVALID_EVIDENCE
+    assert circuit_verdict.passed is False
+    assert circuit_verdict.requires_hold is True
+    assert circuit_verdict.reason == "missing_required_circuit_probe"
 
-    with pytest.raises(InnerProbingError):
+    # Digest inválido rejeitado fail-closed
+    with pytest.raises(InnerProbingViolationError):
         validate_inner_probe_digest_hex("not-hex")
+
+
+def test_prepare_action_enforces_controller_and_envelope_require_inner_probing() -> None:
+    """Bypass 1 fechado: prepare_action exige InnerProbeSnapshot sob controller ou envelope require_inner_probing=True."""
+    # Caso A: RootPolicy=False, Controller=True, Envelope=False -> bloqueia sem snapshot
+    fx_ctrl = _make_fixture(require_inner_probing=False)
+    ctrl_only = OperationalGovernanceController(
+        root_policy=fx_ctrl["root_policy"],
+        key_registry=fx_ctrl["registry"],
+        active_manifests={fx_ctrl["manifest"].experiment_id: fx_ctrl["manifest"]},
+        require_inner_probing=True,
+    )
+    req_ctrl = _make_request(fx_ctrl, op_char="c", idem_key="idem-bypass1-ctrl")
+    with pytest.raises(InnerProbingViolationError) as ctrl_exc:
+        ctrl_only.prepare_action(req_ctrl, now=NOW)
+    assert ctrl_exc.value.reason == "missing_inner_probe_snapshot"
+    assert ctrl_exc.value.invariant == "INV-ARKHE-02"
+
+    # Caso B: RootPolicy=False, Controller=False, Envelope=True -> bloqueia sem snapshot
+    fx_env = _make_fixture(require_inner_probing=False)
+    env_requiring_probe = dataclasses.replace(fx_env["envelope"], require_inner_probing=True)
+    fx_env["envelope"] = env_requiring_probe
+    req_env = _make_request(fx_env, op_char="d", idem_key="idem-bypass1-env")
+    with pytest.raises(InnerProbingViolationError) as env_exc:
+        fx_env["controller"].prepare_action(req_env, now=NOW)
+    assert env_exc.value.reason == "missing_inner_probe_snapshot"
+    assert env_exc.value.invariant == "INV-ARKHE-02"
+
+    # Caso C: Com InnerProbeSnapshot válido, prepare_action aprova e vincula digest canônico
+    snap_ok = _make_snapshot(
+        operation_id=_hex64("d"),
+        model_digest=fx_env["manifest"].model.model_digest,
+    )
+    req_env_ok = _make_request(
+        fx_env,
+        op_char="d",
+        idem_key="idem-bypass1-env-ok",
+        inner_probe_snapshot=snap_ok,
+    )
+    dec_ok = fx_env["controller"].prepare_action(req_env_ok, now=NOW)
+    assert dec_ok.approved is True
+    assert dec_ok.inner_probe_digest == snap_ok.inner_probe_digest()
+
+
+def test_confirm_external_effect_cannot_overwrite_approved_snapshot_digest() -> None:
+    """Bypass 2 fechado: expected_inner_probe_digest nunca sobrescreve ctx.inner_probe_digest aprovado no ActionGate."""
+    fx = _make_fixture(require_inner_probing=True)
+    op_id = _hex64("e")
+    approved_snapshot = _make_snapshot(
+        operation_id=op_id,
+        model_digest=fx["manifest"].model.model_digest,
+    )
+    req = _make_request(
+        fx,
+        op_char="e",
+        idem_key="idem-bypass2-overwrite",
+        inner_probe_snapshot=approved_snapshot,
+    )
+    decision = fx["controller"].prepare_action(req, now=NOW)
+    assert decision.inner_probe_digest == approved_snapshot.inner_probe_digest()
+    fx["controller"].begin_execute(op_id, now=NOW)
+
+    forged_digest = "ff" * 32
+    assert forged_digest != decision.inner_probe_digest
+    forged_receipt = sign_external_effect_receipt(
+        receipt_id="rcpt-bypass2-forged",
+        operation_id=decision.operation_id,
+        prepare_id=decision.prepare_id,
+        idempotency_key=decision.idempotency_key,
+        envelope_digest=decision.envelope_digest,
+        result_digest=_hex64("7"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 1,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fx["verifier_priv"],
+        inner_probe_digest=forged_digest,
+    )
+
+    with pytest.raises(UnverifiedEffectConfirmationError) as exc_info:
+        fx["controller"].confirm_external_effect(
+            op_id,
+            forged_receipt,
+            expected_inner_probe_digest=forged_digest,
+            now=NOW + 1,
+        )
+    assert exc_info.value.reason == "receipt_inner_probe_digest_mismatch"
+    assert fx["controller"].operation_state(op_id) == EffectLedgerState.RECONCILIATION_REQUIRED
+    assert fx["controller"].authority_status == AuthorityStatus.REVOKED
+
+
+def test_confirm_external_effect_cannot_relax_require_inner_probing_policy() -> None:
+    """Bypass 3 fechado: require_inner_probing=False no Commit nunca relaxa política ativa do controlador/envelope/root."""
+    for idx, source in enumerate(("root_policy", "controller", "envelope")):
+        fx = _make_fixture(require_inner_probing=(source == "root_policy"))
+        if source == "controller":
+            fx["controller"] = OperationalGovernanceController(
+                root_policy=fx["root_policy"],
+                key_registry=fx["registry"],
+                active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+                require_inner_probing=True,
+            )
+        elif source == "envelope":
+            fx["envelope"] = dataclasses.replace(fx["envelope"], require_inner_probing=True)
+
+        op_char = str(idx + 1)
+        op_id = _hex64(op_char)
+        snap = _make_snapshot(
+            operation_id=op_id,
+            model_digest=fx["manifest"].model.model_digest,
+        )
+        req = _make_request(
+            fx,
+            op_char=op_char,
+            idem_key=f"idem-bypass3-{source}",
+            inner_probe_snapshot=snap,
+        )
+        decision = fx["controller"].prepare_action(req, now=NOW)
+        fx["controller"].begin_execute(op_id, now=NOW)
+
+        receipt_no_probe = sign_external_effect_receipt(
+            receipt_id=f"rcpt-bypass3-{source}",
+            operation_id=decision.operation_id,
+            prepare_id=decision.prepare_id,
+            idempotency_key=decision.idempotency_key,
+            envelope_digest=decision.envelope_digest,
+            result_digest=_hex64("7"),
+            verifier_id="independent-effect-verifier",
+            verified_at=NOW + 1,
+            evidence_source="cryptographic_receipt",
+            outcome_status=ExternalReceiptOutcome.CONFIRMED,
+            verifier_private_key_hex=fx["verifier_priv"],
+            inner_probe_digest=None,
+        )
+
+        with pytest.raises(UnverifiedEffectConfirmationError) as exc_info:
+            fx["controller"].confirm_external_effect(
+                op_id,
+                receipt_no_probe,
+                require_inner_probing=False,
+                now=NOW + 1,
+            )
+        assert exc_info.value.reason == "missing_inner_probe_digest"
+        assert fx["controller"].operation_state(op_id) == EffectLedgerState.RECONCILIATION_REQUIRED
+        assert fx["controller"].authority_status == AuthorityStatus.HOLD
 
 
 def test_effect_ledger_rust_python_wire_parity_with_inner_probe_digest() -> None:

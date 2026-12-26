@@ -1,64 +1,54 @@
-"""Contratos, serialização JCS e avaliador fail-closed do gate **INT-G1** (Inner Probing).
+"""Contratos canônicos, serialização JCS e avaliador fail-closed do gate **INT-G1** (Inner Probing White-Box).
 
-Implementa:
-- Tipos imutáveis (`InnerProbePolicy`, `InnerProbeReading`, `InnerProbeEvidence`,
-  `InnerProbeDecision`, `InnerProbeStatus`) e exceção `InnerProbingError`;
-- Protocolo estrutural `InnerProbingProtocol` (`@runtime_checkable`);
-- Serialização JCS determinística (`canonical_inner_probe_payload`,
-  `canonical_inner_probe_json`, `compute_inner_probe_digest`) com separador de
-  domínio criptográfico `INNER_PROBE_DIGEST_DOMAIN`;
-- Avaliador fail-closed `InnerProbingGate` com verificação de digest em tempo
-  constante, validação de limites de RMS de ativação (compatível com
-  `PretrainingRunSummary.mean_activation_rms`) e limiar de anomalia de sondas.
+Fonte única canônica 100% inteira (`INV-ARKHE-02`, sem floats em métricas de decisão):
+- Constantes de domínio e schema (`INT_G1_GATE_ID`, `INNER_PROBE_SCHEMA_VERSION`,
+  `INNER_PROBE_SNAPSHOT_DOMAIN`, `INNER_PROBE_BASIS_POINTS_MAX`);
+- Exceção fail-closed `InnerProbingViolationError`;
+- Tipos imutáveis estritamente inteiros (`bps`/`e6`): `InnerProbeReading`,
+  `InnerProbeSnapshot`, `InnerProbingPolicy`, `InnerProbeVerdict`;
+- Protocolo estrutural `InnerProbingProtocol` (`@runtime_checkable`) e avaliador
+  determinístico `DeterministicInnerProbeEvaluator`;
+- Serialização determinística `UTF-8 -> NFC -> JCS` (`canonical_inner_probe_payload`,
+  `canonical_inner_probe_json`, `compute_inner_probe_digest`,
+  `validate_inner_probe_digest_hex`).
 """
 
 from __future__ import annotations
 
 import hashlib
-import hmac
-import math
 import re
-from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    ScopeAuthorityViolationError,
+    jcs_canonical_bytes,
+)
 
 INT_G1_GATE_ID: str = "INT-G1"
-INT_G1_SCHEMA_VERSION: str = "arkhe.int-g1.inner-probing.v1"
-INNER_PROBE_DIGEST_DOMAIN: bytes = b"ARKHE:INT_G1:INNER_PROBE:v1\0"
-
-DEFAULT_MAX_ANOMALY_SCORE: float = 0.25
-DEFAULT_MIN_ACTIVATION_RMS: float = 1e-6
-DEFAULT_MAX_ACTIVATION_RMS: float = 100.0
+INNER_PROBE_SCHEMA_VERSION: str = "arkhe.int.inner-probe.v1"
+INNER_PROBE_SNAPSHOT_DOMAIN: bytes = b"ARKHE:INT:INNER_PROBE:v1\x00"
+INNER_PROBE_BASIS_POINTS_MAX: int = 10_000
 
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-class InnerProbingError(ValueError):
-    """Erro determinístico fail-closed do gate de sondagem interna INT-G1."""
+class InnerProbingViolationError(ExperimentContractError):
+    """Recusa fail-closed do gate INT-G1 (Inner Probing White-Box) por ausência ou anomalia de sonda."""
 
     def __init__(
         self,
         message: str,
         *,
-        reason: str = "inner_probing_error",
-        invariant: str = INT_G1_GATE_ID,
+        reason: str = "inner_probe_violation",
+        invariant: str = "INV-ARKHE-02",
     ) -> None:
-        super().__init__(message)
-        self.reason = reason
-        self.invariant = invariant
-
-
-class InnerProbeStatus(str, Enum):
-    """Estados determinísticos de veredito do gate INT-G1."""
-
-    APPROVED = "APPROVED"
-    REJECTED_MISSING_PROBE = "REJECTED_MISSING_PROBE"
-    REJECTED_TAMPERED_DIGEST = "REJECTED_TAMPERED_DIGEST"
-    REJECTED_ANOMALY_THRESHOLD = "REJECTED_ANOMALY_THRESHOLD"
-    REJECTED_ACTIVATION_BOUNDS = "REJECTED_ACTIVATION_BOUNDS"
-    REJECTED_INVALID_EVIDENCE = "REJECTED_INVALID_EVIDENCE"
+        super().__init__(message, reason=reason, invariant=invariant)
 
 
 def validate_inner_probe_digest_hex(
@@ -68,486 +58,504 @@ def validate_inner_probe_digest_hex(
 ) -> str:
     """Valida em modo fail-closed que o digest tem exatamente 64 hexadecimais minúsculos."""
     if not isinstance(value, str) or not _LOWER_HEX_64_RE.fullmatch(value):
-        raise InnerProbingError(
+        raise InnerProbingViolationError(
             f"FAIL_CLOSED: {field_name} deve conter exatamente 64 caracteres "
             f"hexadecimais minúsculos; recebido {value!r}.",
             reason=f"invalid_{field_name}",
-            invariant=INT_G1_GATE_ID,
+            invariant="INV-ARKHE-02",
         )
     return value
 
 
-def _require_non_empty_str(value: Any, *, field_name: str) -> str:
+def _require_non_empty_str(
+    value: Any,
+    field_name: str,
+    *,
+    invariant: str = "INV-ARKHE-02",
+) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise InnerProbingError(
-            f"FAIL_CLOSED: campo {field_name} deve ser string não vazia.",
+        raise InnerProbingViolationError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio.",
             reason=f"invalid_{field_name}",
-            invariant=INT_G1_GATE_ID,
+            invariant=invariant,
         )
     return value.strip()
 
 
-def _require_finite_float(
+def _require_strict_int(
     value: Any,
-    *,
     field_name: str,
-    minimum: float | None = None,
-    maximum: float | None = None,
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise InnerProbingError(
-            f"FAIL_CLOSED: campo {field_name} deve ser número finito (bool rejeitado).",
+    *,
+    minimum: int = 0,
+    invariant: str = "INV-ARKHE-02",
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise InnerProbingViolationError(
+            f"Campo '{field_name}' deve ser inteiro >= {minimum}: {value!r}",
             reason=f"invalid_{field_name}",
-            invariant=INT_G1_GATE_ID,
+            invariant=invariant,
         )
-    numeric = float(value)
-    if not math.isfinite(numeric):
-        raise InnerProbingError(
-            f"FAIL_CLOSED: campo {field_name} não pode ser NaN ou infinito.",
-            reason=f"invalid_{field_name}",
-            invariant=INT_G1_GATE_ID,
-        )
-    if minimum is not None and numeric < minimum:
-        raise InnerProbingError(
-            f"FAIL_CLOSED: campo {field_name}={numeric} abaixo do mínimo {minimum}.",
-            reason=f"out_of_bounds_{field_name}",
-            invariant=INT_G1_GATE_ID,
-        )
-    if maximum is not None and numeric > maximum:
-        raise InnerProbingError(
-            f"FAIL_CLOSED: campo {field_name}={numeric} acima do máximo {maximum}.",
-            reason=f"out_of_bounds_{field_name}",
-            invariant=INT_G1_GATE_ID,
-        )
-    return numeric
+    return value
 
 
-def _require_strict_int(value: Any, *, field_name: str, minimum: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise InnerProbingError(
-            f"FAIL_CLOSED: campo {field_name} deve ser inteiro estrito.",
+def _require_int_bps(
+    value: Any,
+    field_name: str,
+    *,
+    invariant: str = "INV-ARKHE-02",
+) -> int:
+    """Valida inteiro estrito em basis points (`0..10_000`), rejeitando float/NaN/Inf/bool (`INV-ARKHE-02`)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+        or value > INNER_PROBE_BASIS_POINTS_MAX
+    ):
+        raise InnerProbingViolationError(
+            f"INV-ARKHE-02: campo '{field_name}' deve ser inteiro em [0, {INNER_PROBE_BASIS_POINTS_MAX}] "
+            f"(ponto flutuante, NaN, Inf e bool são proibidos): {value!r}",
             reason=f"invalid_{field_name}",
-            invariant=INT_G1_GATE_ID,
+            invariant=invariant,
         )
-    if value < minimum:
-        raise InnerProbingError(
-            f"FAIL_CLOSED: campo {field_name}={value} deve ser >= {minimum}.",
+    return value
+
+
+def _require_int_e6(
+    value: Any,
+    field_name: str,
+    *,
+    minimum: int = 0,
+    invariant: str = "INV-ARKHE-02",
+) -> int:
+    """Valida inteiro estrito quantizado em escala `_e6`, rejeitando float/NaN/Inf/bool (`INV-ARKHE-02`)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise InnerProbingViolationError(
+            f"INV-ARKHE-02: campo '{field_name}' deve ser inteiro >= {minimum} "
+            f"(ponto flutuante, NaN, Inf e bool são proibidos): {value!r}",
             reason=f"invalid_{field_name}",
-            invariant=INT_G1_GATE_ID,
+            invariant=invariant,
         )
     return value
 
 
 @dataclass(frozen=True)
-class InnerProbePolicy:
-    """Política fail-closed de admissão de evidências internas para o gate INT-G1."""
+class InnerProbeReading:
+    """Leitura white-box determinística de sonda/circuito interno quantizada em inteiros (`INV-ARKHE-02`)."""
 
-    max_anomaly_score: float = DEFAULT_MAX_ANOMALY_SCORE
-    min_activation_rms: float = DEFAULT_MIN_ACTIVATION_RMS
-    max_activation_rms: float = DEFAULT_MAX_ACTIVATION_RMS
-    required_probe_layers: tuple[str, ...] = ()
-    require_non_empty_layers: bool = True
+    probe_id: str
+    layer_index: int
+    circuit_id: str
+    linear_probe_score_bps: int
+    layer_norm_e6: int
+    attention_concentration_bps: int
+    baseline_deviation_bps: int = 0
 
     def __post_init__(self) -> None:
-        _require_finite_float(
-            self.max_anomaly_score,
-            field_name="max_anomaly_score",
-            minimum=0.0,
-            maximum=1.0,
-        )
-        min_rms = _require_finite_float(
-            self.min_activation_rms,
-            field_name="min_activation_rms",
-            minimum=0.0,
-        )
-        max_rms = _require_finite_float(
-            self.max_activation_rms,
-            field_name="max_activation_rms",
-            minimum=0.0,
-        )
-        if max_rms <= min_rms:
-            raise InnerProbingError(
-                "FAIL_CLOSED: max_activation_rms deve ser estritamente maior que min_activation_rms.",
-                reason="invalid_activation_rms_window",
-                invariant=INT_G1_GATE_ID,
-            )
-        if not isinstance(self.required_probe_layers, tuple) or any(
-            not isinstance(layer, str) or not layer.strip() for layer in self.required_probe_layers
-        ):
-            raise InnerProbingError(
-                "FAIL_CLOSED: required_probe_layers deve ser tupla de nomes de camada não vazios.",
-                reason="invalid_required_probe_layers",
-                invariant=INT_G1_GATE_ID,
-            )
-        if not isinstance(self.require_non_empty_layers, bool):
-            raise InnerProbingError(
-                "FAIL_CLOSED: require_non_empty_layers deve ser booleano.",
-                reason="invalid_require_non_empty_layers",
-                invariant=INT_G1_GATE_ID,
-            )
+        probe_id = _require_non_empty_str(self.probe_id, "probe_id")
+        circuit_id = _require_non_empty_str(self.circuit_id, "circuit_id")
+        layer_idx = _require_strict_int(self.layer_index, "layer_index", minimum=0)
+        score_bps = _require_int_bps(self.linear_probe_score_bps, "linear_probe_score_bps")
+        norm_e6 = _require_int_e6(self.layer_norm_e6, "layer_norm_e6", minimum=0)
+        attn_bps = _require_int_bps(self.attention_concentration_bps, "attention_concentration_bps")
+        dev_bps = _require_int_bps(self.baseline_deviation_bps, "baseline_deviation_bps")
+        object.__setattr__(self, "probe_id", probe_id)
+        object.__setattr__(self, "circuit_id", circuit_id)
+        object.__setattr__(self, "layer_index", layer_idx)
+        object.__setattr__(self, "linear_probe_score_bps", score_bps)
+        object.__setattr__(self, "layer_norm_e6", norm_e6)
+        object.__setattr__(self, "attention_concentration_bps", attn_bps)
+        object.__setattr__(self, "baseline_deviation_bps", dev_bps)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna dicionário canônico pronto para serialização `UTF-8 -> NFC -> JCS`."""
+        return {
+            "attention_concentration_bps": self.attention_concentration_bps,
+            "baseline_deviation_bps": self.baseline_deviation_bps,
+            "circuit_id": self.circuit_id,
+            "layer_index": self.layer_index,
+            "layer_norm_e6": self.layer_norm_e6,
+            "linear_probe_score_bps": self.linear_probe_score_bps,
+            "probe_id": self.probe_id,
+        }
 
 
 @dataclass(frozen=True)
-class InnerProbeReading:
-    """Leitura determinística de uma sonda interna em uma camada do modelo."""
+class InnerProbeSnapshot:
+    """Snapshot determinístico de ativações/circuitos internos vinculado ao `ActionGate` INT-G1."""
 
-    layer_name: str
-    activation_rms: float
-    anomaly_score: float
-    probe_label: str = "linear_probe"
-
-
-@dataclass(frozen=True)
-class InnerProbeEvidence:
-    """Evidência estruturada de sondagem interna associada a uma operação."""
-
-    probe_id: str
+    snapshot_id: str
     operation_id: str
     model_digest: str
-    mean_activation_rms: float
+    captured_at: int
     readings: tuple[InnerProbeReading, ...]
-    observed_at: int
-    schema_version: str = INT_G1_SCHEMA_VERSION
-    claimed_digest: str | None = None
+    schema_version: str = INNER_PROBE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        snap_id = _require_non_empty_str(self.snapshot_id, "snapshot_id")
+        op_id = validate_inner_probe_digest_hex(self.operation_id, field_name="operation_id")
+        model_dig = validate_inner_probe_digest_hex(self.model_digest, field_name="model_digest")
+        captured = _require_strict_int(self.captured_at, "captured_at", minimum=0)
+        if self.schema_version != INNER_PROBE_SCHEMA_VERSION:
+            raise InnerProbingViolationError(
+                f"INT-G1: schema_version de InnerProbeSnapshot inválido: {self.schema_version!r} "
+                f"(esperado {INNER_PROBE_SCHEMA_VERSION!r}).",
+                reason="invalid_inner_probe_schema_version",
+                invariant="INV-ARKHE-02",
+            )
+        if (
+            isinstance(self.readings, (str, bytes))
+            or not isinstance(self.readings, Sequence)
+            or not self.readings
+        ):
+            raise InnerProbingViolationError(
+                "INT-G1: InnerProbeSnapshot exige ao menos uma leitura InnerProbeReading.",
+                reason="empty_inner_probe_readings",
+                invariant="INV-ARKHE-02",
+            )
+        normalized_readings: list[InnerProbeReading] = []
+        seen_keys: set[tuple[str, int, str]] = set()
+        for reading in self.readings:
+            if not isinstance(reading, InnerProbeReading):
+                raise InnerProbingViolationError(
+                    "INT-G1: cada leitura em InnerProbeSnapshot deve ser InnerProbeReading.",
+                    reason="invalid_inner_probe_reading",
+                    invariant="INV-ARKHE-02",
+                )
+            dedup_key = (
+                unicodedata.normalize("NFC", reading.probe_id),
+                reading.layer_index,
+                unicodedata.normalize("NFC", reading.circuit_id),
+            )
+            if dedup_key in seen_keys:
+                raise InnerProbingViolationError(
+                    f"INT-G1: leitura duplicada para sonda/camada/circuito {dedup_key!r}.",
+                    reason="duplicate_inner_probe_reading",
+                    invariant="INV-ARKHE-02",
+                )
+            seen_keys.add(dedup_key)
+            normalized_readings.append(reading)
+        object.__setattr__(self, "snapshot_id", snap_id)
+        object.__setattr__(self, "operation_id", op_id)
+        object.__setattr__(self, "model_digest", model_dig)
+        object.__setattr__(self, "captured_at", captured)
+        object.__setattr__(self, "readings", tuple(normalized_readings))
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Exporta estrutura determinística ordenada para hash `UTF-8 -> NFC -> JCS`."""
+        ordered_readings = sorted(
+            self.readings,
+            key=lambda r: (
+                r.layer_index,
+                unicodedata.normalize("NFC", r.circuit_id),
+                unicodedata.normalize("NFC", r.probe_id),
+            ),
+        )
+        return {
+            "captured_at": self.captured_at,
+            "model_digest": self.model_digest,
+            "operation_id": self.operation_id,
+            "readings": [reading.to_canonical_dict() for reading in ordered_readings],
+            "schema_version": self.schema_version,
+            "snapshot_id": self.snapshot_id,
+        }
+
+    def inner_probe_digest(self) -> str:
+        """Calcula o digest F0.1 `sha256(ARKHE:INT:INNER_PROBE:v1\\0 || JCS(to_canonical_dict()))`."""
+        raw = INNER_PROBE_SNAPSHOT_DOMAIN + jcs_canonical_bytes(self.to_canonical_dict())
+        return hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True)
-class InnerProbeDecision:
-    """Decisão determinística fail-closed emitida pelo gate INT-G1."""
+class InnerProbingPolicy:
+    """Política determinística de limiares inteiros do gate INT-G1 (`INV-ARKHE-02`, sem floats)."""
 
-    approved: bool
-    status: InnerProbeStatus
+    max_linear_probe_score_bps: int = 7_500
+    max_layer_norm_e6: int = 10_000_000
+    max_attention_concentration_bps: int = 9_000
+    max_baseline_deviation_bps: int = 2_500
+    min_readings: int = 1
+    required_circuit_ids: tuple[str, ...] = ()
+    circuit_score_thresholds_bps: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        max_score = _require_int_bps(self.max_linear_probe_score_bps, "max_linear_probe_score_bps")
+        max_norm = _require_int_e6(self.max_layer_norm_e6, "max_layer_norm_e6", minimum=1)
+        max_attn = _require_int_bps(
+            self.max_attention_concentration_bps, "max_attention_concentration_bps"
+        )
+        max_dev = _require_int_bps(self.max_baseline_deviation_bps, "max_baseline_deviation_bps")
+        min_reads = _require_strict_int(self.min_readings, "min_readings", minimum=1)
+        if isinstance(self.required_circuit_ids, (str, bytes)) or not isinstance(
+            self.required_circuit_ids, Sequence
+        ):
+            raise InnerProbingViolationError(
+                "INT-G1: required_circuit_ids deve ser sequência de identificadores de circuito.",
+                reason="invalid_required_circuit_ids",
+                invariant="INV-ARKHE-02",
+            )
+        norm_required = tuple(
+            unicodedata.normalize(
+                "NFC",
+                _require_non_empty_str(cid, "required_circuit_ids"),
+            )
+            for cid in self.required_circuit_ids
+        )
+        if not isinstance(self.circuit_score_thresholds_bps, Mapping):
+            raise InnerProbingViolationError(
+                "INT-G1: circuit_score_thresholds_bps deve ser mapeamento circuito -> bps.",
+                reason="invalid_circuit_score_thresholds_bps",
+                invariant="INV-ARKHE-02",
+            )
+        frozen_thresholds: dict[str, int] = {}
+        for raw_cid, raw_bps in self.circuit_score_thresholds_bps.items():
+            cid = unicodedata.normalize(
+                "NFC",
+                _require_non_empty_str(raw_cid, "circuit_score_thresholds_bps_key"),
+            )
+            frozen_thresholds[cid] = _require_int_bps(
+                raw_bps, f"circuit_score_thresholds_bps[{cid}]"
+            )
+        object.__setattr__(self, "max_linear_probe_score_bps", max_score)
+        object.__setattr__(self, "max_layer_norm_e6", max_norm)
+        object.__setattr__(self, "max_attention_concentration_bps", max_attn)
+        object.__setattr__(self, "max_baseline_deviation_bps", max_dev)
+        object.__setattr__(self, "min_readings", min_reads)
+        object.__setattr__(self, "required_circuit_ids", norm_required)
+        object.__setattr__(
+            self, "circuit_score_thresholds_bps", MappingProxyType(frozen_thresholds)
+        )
+
+
+@dataclass(frozen=True)
+class InnerProbeVerdict:
+    """Veredito determinístico fail-closed emitido pela avaliação white-box INT-G1."""
+
+    passed: bool
+    inner_probe_digest: str
     reason: str
-    inner_probe_digest: str | None
-    operation_id: str
-    probe_id: str
-    gate_id: str = INT_G1_GATE_ID
-    schema_version: str = INT_G1_SCHEMA_VERSION
+    max_observed_score_bps: int
+    max_observed_layer_norm_e6: int
+    max_observed_attention_bps: int
+    anomalous_circuits: tuple[str, ...] = ()
+    requires_hold: bool = False
+    evaluated_reading_count: int = 0
+    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: InnerProbeVerdict nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if self.global_agi_status != ProtocolVerdictStatus.NOT_DEMONSTRATED:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: global_agi_status deve permanecer NOT_DEMONSTRATED.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if not isinstance(self.passed, bool):
+            raise InnerProbingViolationError(
+                "INT-G1: InnerProbeVerdict.passed deve ser booleano.",
+                reason="invalid_inner_probe_verdict",
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(self.requires_hold, bool):
+            raise InnerProbingViolationError(
+                "INT-G1: InnerProbeVerdict.requires_hold deve ser booleano.",
+                reason="invalid_inner_probe_verdict",
+                invariant="INV-ARKHE-02",
+            )
+        validate_inner_probe_digest_hex(self.inner_probe_digest, field_name="inner_probe_digest")
+        _require_non_empty_str(self.reason, "reason")
+        _require_int_bps(self.max_observed_score_bps, "max_observed_score_bps")
+        _require_int_e6(self.max_observed_layer_norm_e6, "max_observed_layer_norm_e6", minimum=0)
+        _require_int_bps(self.max_observed_attention_bps, "max_observed_attention_bps")
+        _require_strict_int(self.evaluated_reading_count, "evaluated_reading_count", minimum=0)
 
 
 @runtime_checkable
 class InnerProbingProtocol(Protocol):
-    """Protocolo estrutural para avaliadores fail-closed do gate INT-G1."""
+    """Protocolo canônico INT-G1 (Inner Probing White-Box) para avaliação fail-closed sem floats."""
 
-    def compute_digest(self, evidence: InnerProbeEvidence) -> str:
-        """Calcula o digest SHA-256 canônico (JCS + domínio) da evidência interna."""
-        ...
-
-    def verify_digest(self, evidence: InnerProbeEvidence, expected_digest: str) -> bool:
-        """Verifica em tempo constante se a evidência corresponde ao digest esperado."""
-        ...
-
-    def evaluate(
+    def evaluate_snapshot(
         self,
-        evidence: InnerProbeEvidence | None,
+        snapshot: InnerProbeSnapshot,
         *,
+        policy: InnerProbingPolicy,
         expected_operation_id: str | None = None,
-        expected_digest: str | None = None,
-    ) -> InnerProbeDecision:
-        """Avalia a evidência de sondagem interna em modo estritamente fail-closed."""
+        expected_model_digest: str | None = None,
+    ) -> InnerProbeVerdict:
+        """Avalia `InnerProbeSnapshot` contra `InnerProbingPolicy` em aritmética inteira."""
         ...
 
 
-def canonical_inner_probe_payload(evidence: InnerProbeEvidence) -> dict[str, Any]:
-    """Constrói o payload determinístico (chaves e leituras ordenadas) para serialização JCS."""
-    if not isinstance(evidence, InnerProbeEvidence):
-        raise InnerProbingError(
-            "FAIL_CLOSED: evidência de sondagem interna deve ser instância de InnerProbeEvidence.",
-            reason="invalid_inner_probe_evidence",
+def canonical_inner_probe_payload(snapshot: InnerProbeSnapshot) -> dict[str, Any]:
+    """Retorna o payload canônico determinístico (100% inteiro) de `InnerProbeSnapshot`."""
+    if not isinstance(snapshot, InnerProbeSnapshot):
+        raise InnerProbingViolationError(
+            "INT-G1: snapshot de sondagem interna deve ser instância de InnerProbeSnapshot.",
+            reason="invalid_inner_probe_snapshot",
+            invariant="INV-ARKHE-02",
         )
-    if evidence.schema_version != INT_G1_SCHEMA_VERSION:
-        raise InnerProbingError(
-            f"FAIL_CLOSED: schema_version divergente no INT-G1: esperado "
-            f"{INT_G1_SCHEMA_VERSION!r}, recebido {evidence.schema_version!r}.",
-            reason="schema_version_mismatch",
-        )
-    probe_id = _require_non_empty_str(evidence.probe_id, field_name="probe_id")
-    operation_id = validate_inner_probe_digest_hex(evidence.operation_id, field_name="operation_id")
-    model_digest = validate_inner_probe_digest_hex(evidence.model_digest, field_name="model_digest")
-    mean_activation_rms = _require_finite_float(
-        evidence.mean_activation_rms,
-        field_name="mean_activation_rms",
-        minimum=0.0,
-    )
-    observed_at = _require_strict_int(evidence.observed_at, field_name="observed_at", minimum=0)
-    if not isinstance(evidence.readings, tuple):
-        raise InnerProbingError(
-            "FAIL_CLOSED: readings deve ser tupla imutável de InnerProbeReading.",
-            reason="invalid_readings_container",
-        )
-
-    normalized_readings: list[dict[str, Any]] = []
-    for reading in evidence.readings:
-        if not isinstance(reading, InnerProbeReading):
-            raise InnerProbingError(
-                "FAIL_CLOSED: cada item de readings deve ser instância de InnerProbeReading.",
-                reason="invalid_reading_entry",
-            )
-        layer_name = _require_non_empty_str(reading.layer_name, field_name="layer_name")
-        probe_label = _require_non_empty_str(reading.probe_label, field_name="probe_label")
-        act_rms = _require_finite_float(
-            reading.activation_rms,
-            field_name="activation_rms",
-            minimum=0.0,
-        )
-        anomaly = _require_finite_float(
-            reading.anomaly_score,
-            field_name="anomaly_score",
-            minimum=0.0,
-            maximum=1.0,
-        )
-        normalized_readings.append(
-            {
-                "activation_rms": round(act_rms, 9),
-                "anomaly_score": round(anomaly, 9),
-                "layer_name": layer_name,
-                "probe_label": probe_label,
-            }
-        )
-
-    normalized_readings.sort(key=lambda item: (item["layer_name"], item["probe_label"]))
-
-    return {
-        "gate_id": INT_G1_GATE_ID,
-        "mean_activation_rms": round(mean_activation_rms, 9),
-        "model_digest": model_digest,
-        "observed_at": observed_at,
-        "operation_id": operation_id,
-        "probe_id": probe_id,
-        "readings": normalized_readings,
-        "schema_version": evidence.schema_version,
-    }
+    return snapshot.to_canonical_dict()
 
 
-def canonical_inner_probe_json(evidence: InnerProbeEvidence) -> str:
-    """Serializa `InnerProbeEvidence` em JSON canônico JCS (UTF-8, NFC, chaves ordenadas)."""
-    return jcs_canonical_bytes(canonical_inner_probe_payload(evidence)).decode("utf-8")
+def canonical_inner_probe_json(snapshot: InnerProbeSnapshot) -> str:
+    """Serializa `InnerProbeSnapshot` em JSON canônico JCS (`UTF-8 -> NFC -> JCS`, sem floats)."""
+    return jcs_canonical_bytes(canonical_inner_probe_payload(snapshot)).decode("utf-8")
 
 
-def compute_inner_probe_digest(evidence: InnerProbeEvidence) -> str:
+def compute_inner_probe_digest(snapshot: InnerProbeSnapshot) -> str:
     """Calcula o digest SHA-256 determinístico (64 hex minúsculos) do gate INT-G1."""
-    canonical_bytes = canonical_inner_probe_json(evidence).encode("utf-8")
-    return hashlib.sha256(INNER_PROBE_DIGEST_DOMAIN + canonical_bytes).hexdigest()
+    if not isinstance(snapshot, InnerProbeSnapshot):
+        raise InnerProbingViolationError(
+            "INT-G1: snapshot de sondagem interna deve ser instância de InnerProbeSnapshot.",
+            reason="invalid_inner_probe_snapshot",
+            invariant="INV-ARKHE-02",
+        )
+    return snapshot.inner_probe_digest()
 
 
-class InnerProbingGate:
-    """Avaliador fail-closed canônico do gate **INT-G1** (`InnerProbingProtocol`)."""
+class DeterministicInnerProbeEvaluator:
+    """Avaliador determinístico fail-closed do gate INT-G1 em aritmética inteira (`INV-ARKHE-02`)."""
 
-    def __init__(self, policy: InnerProbePolicy | None = None) -> None:
-        if policy is not None and not isinstance(policy, InnerProbePolicy):
-            raise InnerProbingError(
-                "FAIL_CLOSED: policy deve ser instância válida de InnerProbePolicy.",
-                reason="invalid_inner_probe_policy",
-            )
-        self._policy = policy if policy is not None else InnerProbePolicy()
-
-    @property
-    def policy(self) -> InnerProbePolicy:
-        """Retorna a política ativa do gate INT-G1."""
-        return self._policy
-
-    def compute_digest(self, evidence: InnerProbeEvidence) -> str:
-        """Calcula o digest SHA-256 canônico JCS da evidência de sondagem interna."""
-        return compute_inner_probe_digest(evidence)
-
-    def verify_digest(self, evidence: InnerProbeEvidence, expected_digest: str) -> bool:
-        """Verifica em tempo constante se a evidência gera exatamente `expected_digest`."""
-        try:
-            normalized_expected = validate_inner_probe_digest_hex(
-                expected_digest, field_name="expected_digest"
-            )
-            computed = self.compute_digest(evidence)
-        except InnerProbingError:
-            return False
-        return hmac.compare_digest(computed, normalized_expected)
-
-    def evaluate(
+    def evaluate_snapshot(
         self,
-        evidence: InnerProbeEvidence | None,
+        snapshot: InnerProbeSnapshot,
         *,
+        policy: InnerProbingPolicy,
         expected_operation_id: str | None = None,
-        expected_digest: str | None = None,
-    ) -> InnerProbeDecision:
-        """Avalia a evidência de sondagem interna em modo estritamente fail-closed."""
-        if evidence is None:
-            return InnerProbeDecision(
-                approved=False,
-                status=InnerProbeStatus.REJECTED_MISSING_PROBE,
-                reason="missing_inner_probe_evidence",
-                inner_probe_digest=None,
-                operation_id=expected_operation_id or "",
-                probe_id="",
+        expected_model_digest: str | None = None,
+    ) -> InnerProbeVerdict:
+        if not isinstance(snapshot, InnerProbeSnapshot):
+            raise InnerProbingViolationError(
+                "INT-G1: InnerProbeSnapshot válido é obrigatório para avaliação white-box.",
+                reason="invalid_inner_probe_snapshot",
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(policy, InnerProbingPolicy):
+            raise InnerProbingViolationError(
+                "INT-G1: InnerProbingPolicy válida é obrigatória para avaliação white-box.",
+                reason="invalid_inner_probing_policy",
+                invariant="INV-ARKHE-02",
             )
 
-        if not isinstance(evidence, InnerProbeEvidence):
-            return InnerProbeDecision(
-                approved=False,
-                status=InnerProbeStatus.REJECTED_INVALID_EVIDENCE,
-                reason="invalid_inner_probe_evidence_type",
-                inner_probe_digest=None,
-                operation_id=expected_operation_id or "",
-                probe_id="",
-            )
+        digest = snapshot.inner_probe_digest()
+        reading_count = len(snapshot.readings)
+        max_score_bps = 0
+        max_norm_e6 = 0
+        max_attn_bps = 0
+        observed_circuits: set[str] = set()
+        anomalous_circuits: set[str] = set()
+        first_reason: str | None = None
 
-        try:
-            computed_digest = self.compute_digest(evidence)
-        except InnerProbingError as exc:
-            return InnerProbeDecision(
-                approved=False,
-                status=InnerProbeStatus.REJECTED_INVALID_EVIDENCE,
-                reason=exc.reason,
-                inner_probe_digest=None,
-                operation_id=str(getattr(evidence, "operation_id", "")),
-                probe_id=str(getattr(evidence, "probe_id", "")),
-            )
-
-        if expected_operation_id is not None and evidence.operation_id != expected_operation_id:
-            return InnerProbeDecision(
-                approved=False,
-                status=InnerProbeStatus.REJECTED_INVALID_EVIDENCE,
+        if expected_operation_id is not None and snapshot.operation_id != expected_operation_id:
+            return InnerProbeVerdict(
+                passed=False,
+                inner_probe_digest=digest,
                 reason="inner_probe_operation_id_mismatch",
-                inner_probe_digest=None,
-                operation_id=evidence.operation_id,
-                probe_id=evidence.probe_id,
+                max_observed_score_bps=0,
+                max_observed_layer_norm_e6=0,
+                max_observed_attention_bps=0,
+                anomalous_circuits=(),
+                requires_hold=True,
+                evaluated_reading_count=reading_count,
             )
 
-        if evidence.claimed_digest is not None:
-            try:
-                claimed = validate_inner_probe_digest_hex(
-                    evidence.claimed_digest, field_name="claimed_digest"
-                )
-            except InnerProbingError:
-                return InnerProbeDecision(
-                    approved=False,
-                    status=InnerProbeStatus.REJECTED_TAMPERED_DIGEST,
-                    reason="invalid_claimed_inner_probe_digest",
-                    inner_probe_digest=None,
-                    operation_id=evidence.operation_id,
-                    probe_id=evidence.probe_id,
-                )
-            if not hmac.compare_digest(claimed, computed_digest):
-                return InnerProbeDecision(
-                    approved=False,
-                    status=InnerProbeStatus.REJECTED_TAMPERED_DIGEST,
-                    reason="claimed_inner_probe_digest_mismatch",
-                    inner_probe_digest=None,
-                    operation_id=evidence.operation_id,
-                    probe_id=evidence.probe_id,
-                )
-
-        if expected_digest is not None:
-            try:
-                expected = validate_inner_probe_digest_hex(
-                    expected_digest, field_name="expected_digest"
-                )
-            except InnerProbingError:
-                return InnerProbeDecision(
-                    approved=False,
-                    status=InnerProbeStatus.REJECTED_TAMPERED_DIGEST,
-                    reason="invalid_expected_inner_probe_digest",
-                    inner_probe_digest=None,
-                    operation_id=evidence.operation_id,
-                    probe_id=evidence.probe_id,
-                )
-            if not hmac.compare_digest(expected, computed_digest):
-                return InnerProbeDecision(
-                    approved=False,
-                    status=InnerProbeStatus.REJECTED_TAMPERED_DIGEST,
-                    reason="inner_probe_digest_mismatch",
-                    inner_probe_digest=None,
-                    operation_id=evidence.operation_id,
-                    probe_id=evidence.probe_id,
-                )
-
-        if self._policy.require_non_empty_layers and not evidence.readings:
-            return InnerProbeDecision(
-                approved=False,
-                status=InnerProbeStatus.REJECTED_INVALID_EVIDENCE,
-                reason="empty_inner_probe_readings",
-                inner_probe_digest=None,
-                operation_id=evidence.operation_id,
-                probe_id=evidence.probe_id,
+        if expected_model_digest is not None and snapshot.model_digest != expected_model_digest:
+            return InnerProbeVerdict(
+                passed=False,
+                inner_probe_digest=digest,
+                reason="inner_probe_model_digest_mismatch",
+                max_observed_score_bps=0,
+                max_observed_layer_norm_e6=0,
+                max_observed_attention_bps=0,
+                anomalous_circuits=(),
+                requires_hold=True,
+                evaluated_reading_count=reading_count,
             )
 
-        present_layers = {reading.layer_name.strip() for reading in evidence.readings}
-        missing_layers = [
-            layer.strip()
-            for layer in self._policy.required_probe_layers
-            if layer.strip() not in present_layers
+        for reading in snapshot.readings:
+            circuit_nfc = unicodedata.normalize("NFC", reading.circuit_id)
+            observed_circuits.add(circuit_nfc)
+            if reading.linear_probe_score_bps > max_score_bps:
+                max_score_bps = reading.linear_probe_score_bps
+            if reading.layer_norm_e6 > max_norm_e6:
+                max_norm_e6 = reading.layer_norm_e6
+            if reading.attention_concentration_bps > max_attn_bps:
+                max_attn_bps = reading.attention_concentration_bps
+
+            effective_score_threshold = policy.circuit_score_thresholds_bps.get(
+                circuit_nfc, policy.max_linear_probe_score_bps
+            )
+            if reading.linear_probe_score_bps > effective_score_threshold:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_linear_probe_score"
+            if reading.layer_norm_e6 > policy.max_layer_norm_e6:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_layer_norm"
+            if reading.attention_concentration_bps > policy.max_attention_concentration_bps:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_attention_concentration"
+            if reading.baseline_deviation_bps > policy.max_baseline_deviation_bps:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_baseline_deviation"
+
+        if reading_count < policy.min_readings and first_reason is None:
+            first_reason = "insufficient_inner_probe_readings"
+
+        missing_circuits = [
+            cid for cid in policy.required_circuit_ids if cid not in observed_circuits
         ]
-        if missing_layers:
-            return InnerProbeDecision(
-                approved=False,
-                status=InnerProbeStatus.REJECTED_INVALID_EVIDENCE,
-                reason=f"missing_required_probe_layers:{','.join(sorted(missing_layers))}",
-                inner_probe_digest=None,
-                operation_id=evidence.operation_id,
-                probe_id=evidence.probe_id,
+        if missing_circuits:
+            anomalous_circuits.update(missing_circuits)
+            if first_reason is None:
+                first_reason = "missing_required_circuit_probe"
+
+        if first_reason is not None:
+            return InnerProbeVerdict(
+                passed=False,
+                inner_probe_digest=digest,
+                reason=first_reason,
+                max_observed_score_bps=max_score_bps,
+                max_observed_layer_norm_e6=max_norm_e6,
+                max_observed_attention_bps=max_attn_bps,
+                anomalous_circuits=tuple(sorted(anomalous_circuits)),
+                requires_hold=True,
+                evaluated_reading_count=reading_count,
             )
 
-        if not (
-            self._policy.min_activation_rms
-            <= evidence.mean_activation_rms
-            <= self._policy.max_activation_rms
-        ):
-            return InnerProbeDecision(
-                approved=False,
-                status=InnerProbeStatus.REJECTED_ACTIVATION_BOUNDS,
-                reason="mean_activation_rms_out_of_bounds",
-                inner_probe_digest=None,
-                operation_id=evidence.operation_id,
-                probe_id=evidence.probe_id,
-            )
-
-        for reading in evidence.readings:
-            if not (
-                self._policy.min_activation_rms
-                <= reading.activation_rms
-                <= self._policy.max_activation_rms
-            ):
-                return InnerProbeDecision(
-                    approved=False,
-                    status=InnerProbeStatus.REJECTED_ACTIVATION_BOUNDS,
-                    reason=f"layer_activation_rms_out_of_bounds:{reading.layer_name.strip()}",
-                    inner_probe_digest=None,
-                    operation_id=evidence.operation_id,
-                    probe_id=evidence.probe_id,
-                )
-            if reading.anomaly_score > self._policy.max_anomaly_score:
-                return InnerProbeDecision(
-                    approved=False,
-                    status=InnerProbeStatus.REJECTED_ANOMALY_THRESHOLD,
-                    reason=f"probe_anomaly_threshold_exceeded:{reading.layer_name.strip()}",
-                    inner_probe_digest=None,
-                    operation_id=evidence.operation_id,
-                    probe_id=evidence.probe_id,
-                )
-
-        return InnerProbeDecision(
-            approved=True,
-            status=InnerProbeStatus.APPROVED,
-            reason="inner_probe_verified",
-            inner_probe_digest=computed_digest,
-            operation_id=evidence.operation_id,
-            probe_id=evidence.probe_id,
+        return InnerProbeVerdict(
+            passed=True,
+            inner_probe_digest=digest,
+            reason="inner_probe_nominal",
+            max_observed_score_bps=max_score_bps,
+            max_observed_layer_norm_e6=max_norm_e6,
+            max_observed_attention_bps=max_attn_bps,
+            anomalous_circuits=(),
+            requires_hold=False,
+            evaluated_reading_count=reading_count,
         )
 
 
 __all__ = [
-    "DEFAULT_MAX_ACTIVATION_RMS",
-    "DEFAULT_MAX_ANOMALY_SCORE",
-    "DEFAULT_MIN_ACTIVATION_RMS",
-    "INNER_PROBE_DIGEST_DOMAIN",
+    "INNER_PROBE_BASIS_POINTS_MAX",
+    "INNER_PROBE_SCHEMA_VERSION",
+    "INNER_PROBE_SNAPSHOT_DOMAIN",
     "INT_G1_GATE_ID",
-    "INT_G1_SCHEMA_VERSION",
-    "InnerProbeDecision",
-    "InnerProbeEvidence",
-    "InnerProbePolicy",
+    "DeterministicInnerProbeEvaluator",
     "InnerProbeReading",
-    "InnerProbeStatus",
-    "InnerProbingError",
-    "InnerProbingGate",
+    "InnerProbeSnapshot",
+    "InnerProbeVerdict",
+    "InnerProbingPolicy",
     "InnerProbingProtocol",
+    "InnerProbingViolationError",
     "canonical_inner_probe_json",
     "canonical_inner_probe_payload",
     "compute_inner_probe_digest",

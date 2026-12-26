@@ -4,20 +4,22 @@
 //! `PhotonicPolicyBundleView`, da camada assíncrona de evidência fotônica fail-closed
 //! (telemetria gNMI 100 ms, reconciliação de fingerprint óptico V1/H5 e tripwire
 //! `pre-FEC BER` com escalonamento `L2`/`L3` em Ring 6) e dos testes consumidores ponta
-//! a ponta do verificador externo independente `scripts/verify_photonic_receipt_v1_h5.py`.
+//! a ponta do verificador externo independente `verification/crates/photonic-h5-verifier`.
 //!
 //! Todos os testes AGF utilizam [`AssertivePhotonicFinalitySink`], um mock assertivo
 //! que valida ativamente o contrato (descritor completo, `policy_epoch`,
 //! `safety_plane_epoch`, `route_commitment` e unicidade `SINGLE_USE` do handle)
 //! antes de devolver qualquer recibo ao gate.
 
+#[cfg(feature = "test-utils")]
+use arkhe_core::photonic::OpticalTelemetry;
 use arkhe_core::photonic::{
     ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,
-    OpticalCandidateAct, OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier,
-    PhotonicEvidenceProvider, PhotonicFinalityError, PhotonicFinalitySink, PhotonicIetfProfile,
-    PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicRejectionCode, RevocationState,
-    EXECUTION_HANDLE_SINGLE_USE, GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS,
-    MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, PHOTONIC_POLICY_SCHEMA,
+    OpticalCandidateAct, OpticalIoFingerprint, PhotonicDegradationTier, PhotonicEvidenceProvider,
+    PhotonicFinalityError, PhotonicFinalitySink, PhotonicIetfProfile, PhotonicPolicyEnvelope,
+    PhotonicPolicyRules, PhotonicRejectionCode, RevocationState, EXECUTION_HANDLE_SINGLE_USE,
+    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS, MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS,
+    PHOTONIC_H5_VERDICT_SCHEMA, PHOTONIC_POLICY_SCHEMA,
 };
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
@@ -25,17 +27,20 @@ use arkhe_governance::policy_bundle::{
     sign_policy_bundle, PolicyPayload, SignedPolicyBundle, TrustStore,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+#[cfg(feature = "test-utils")]
+use arkhe_kernel::PHOTONIC_RING6_BIAS_DRIFT_EVENT;
 use arkhe_kernel::{
     kill_switch_model::EStopState, CanonicalSafetyReceipt, CapabilityChecker, ContainmentGate,
     GateDecision, PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
-    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt, PHOTONIC_RING6_BIAS_DRIFT_EVENT,
+    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt,
 };
 use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -262,6 +267,7 @@ struct AssertivePhotonicFinalitySink {
     expected_safety_plane_epoch: u64,
     now_ns: u64,
     handle_seq: AtomicU64,
+    commit_calls: AtomicU64,
     issued_handles: Mutex<HashSet<String>>,
     consumed_handles: Mutex<HashSet<String>>,
     consumed_nonces: Mutex<HashSet<String>>,
@@ -274,6 +280,7 @@ impl AssertivePhotonicFinalitySink {
             expected_safety_plane_epoch,
             now_ns,
             handle_seq: AtomicU64::new(1),
+            commit_calls: AtomicU64::new(0),
             issued_handles: Mutex::new(HashSet::new()),
             consumed_handles: Mutex::new(HashSet::new()),
             consumed_nonces: Mutex::new(HashSet::new()),
@@ -286,6 +293,10 @@ impl AssertivePhotonicFinalitySink {
 
     fn consumed_count(&self) -> usize {
         self.consumed_handles.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn commit_count(&self) -> usize {
+        self.commit_calls.load(Ordering::SeqCst) as usize
     }
 }
 
@@ -380,6 +391,7 @@ impl PhotonicFinalitySink for AssertivePhotonicFinalitySink {
         act: &OpticalCandidateAct,
         handle: &ExecutionHandle,
     ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+        self.commit_calls.fetch_add(1, Ordering::SeqCst);
         // 1. Validação ativa do descritor e do vínculo handle <-> ato.
         act.validate_descriptor()?;
         if handle.semantics != HandleSemantics::SingleUse {
@@ -519,6 +531,7 @@ fn fixture_act() -> OpticalCandidateAct {
     }
 }
 
+#[cfg(feature = "test-utils")]
 fn fixture_telemetry() -> OpticalTelemetry {
     OpticalTelemetry {
         tfln_bias_drift_mv: 4,
@@ -609,6 +622,7 @@ fn build_gate(sink: Arc<AssertivePhotonicFinalitySink>) -> ContainmentGate<Stati
     build_gate_with_policy_rules(sink, &fixture_policy_rules())
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_unauthorized_route_rejected() {
     let envelope = fixture_envelope();
@@ -633,6 +647,7 @@ async fn test_unauthorized_route_rejected() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_stale_policy_epoch_rejected() {
     let envelope = fixture_envelope();
@@ -1089,6 +1104,7 @@ async fn test_concurrent_single_use_handle_and_nonce_allow_exactly_one_commit() 
     );
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_bias_drift_outside_envelope_rejected() {
     let envelope = fixture_envelope();
@@ -1268,6 +1284,7 @@ async fn test_bias_drift_outside_envelope_anchored_in_v1_h5_mmr() {
     );
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_incomplete_descriptor_rejected() {
     let envelope = fixture_envelope();
@@ -1295,6 +1312,7 @@ async fn test_incomplete_descriptor_rejected() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_walking_skeleton_activate_1tbps_optical_link() {
     // Passo 1: Proposta OpticalCandidateAct ("Ativar link óptico de 1 Tbps")
@@ -1342,6 +1360,7 @@ async fn test_walking_skeleton_activate_1tbps_optical_link() {
     assert!(gate.ring6_photonic_escalations().is_empty());
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_remaining_closed_rejection_codes_fail_closed() {
     let envelope = fixture_envelope();
@@ -1425,6 +1444,7 @@ async fn test_remaining_closed_rejection_codes_fail_closed() {
     assert_eq!(sink.issued_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bundle() {
     let envelope = fixture_envelope();
@@ -1577,6 +1597,7 @@ async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bund
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_rejects_disallowed_data_class() {
     let envelope = fixture_envelope();
@@ -1600,11 +1621,9 @@ async fn test_containment_gate_rejects_disallowed_data_class() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profiles() {
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-
     let envelope = fixture_envelope();
     let sink = Arc::new(AssertivePhotonicFinalitySink::new(
         envelope.current_policy_epoch,
@@ -1655,14 +1674,13 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
     assert_eq!(sink.issued_count(), 0);
 
     // 3. Todos os 3 perfis válidos propagam o perfil real ao PhotonicH5BundleV1 (nunca string estática)
-    //    e passam no verificador externo Python scripts/verify_photonic_receipt_v1_h5.py.
+    //    e passam no verificador externo canônico Rust `photonic-h5-verifier`.
     let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
     let full_gate = build_gate(Arc::clone(&sink))
         .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
         .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
 
-    let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/verify_photonic_receipt_v1_h5.py");
+    let verifier_bin = compile_and_locate_external_verifier();
 
     let cases = [
         (
@@ -1708,34 +1726,109 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
         assert_ne!(bundle.profile, "IETF-204/205/Optical-Lane");
 
         let bundle_json = serde_json::to_string(&bundle).expect("serializar bundle H5");
-        let mut child = Command::new("python3")
-            .arg(&verifier_script)
-            .arg("--trusted-pubkey-hex")
-            .arg(&bundle.public_key_hex)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("invocar verificador H5");
-        {
-            use std::io::Write as _;
-            child
-                .stdin
-                .as_mut()
-                .expect("stdin")
-                .write_all(bundle_json.as_bytes())
-                .expect("escrever stdin");
-        }
-        let output = child.wait_with_output().expect("aguardar verificador H5");
-        let verdict: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("veredito JSON válido");
+        let (ok, verdict) = invoke_photonic_h5_verifier(
+            &verifier_bin,
+            &bundle_json,
+            &["--trusted-pubkey-hex", &bundle.public_key_hex],
+        );
         assert!(
-            output.status.success() && verdict["status"] == "PASS",
+            ok && verdict["status"] == "PASS",
             "verificador externo H5 deve aprovar perfil {expected_profile_str}: {verdict}"
         );
     }
     assert_eq!(sink.consumed_count(), 3);
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("deve resolver raiz do workspace Cargo")
+}
+
+fn compile_and_locate_external_verifier() -> PathBuf {
+    let root = workspace_root();
+    let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
+    assert!(
+        manifest_path.is_file(),
+        "manifesto do verificador externo ausente em {}",
+        manifest_path.display()
+    );
+
+    let output = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args([
+            "build",
+            "-p",
+            "photonic-h5-verifier",
+            "--locked",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("falha ao invocar cargo build -p photonic-h5-verifier");
+    assert!(
+        output.status.success(),
+        "falha ao compilar o binário independente photonic-h5-verifier: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("saída JSON do cargo deve ser UTF-8");
+    for line in stdout.lines() {
+        if let Ok(msg) = serde_json::from_str::<Value>(line) {
+            if msg.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                && msg
+                    .get("target")
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("photonic-h5-verifier")
+            {
+                if let Some(exe) = msg.get("executable").and_then(Value::as_str) {
+                    let bin_path = PathBuf::from(exe);
+                    assert!(
+                        bin_path.is_file(),
+                        "binário compilado photonic-h5-verifier não encontrado em {}",
+                        bin_path.display()
+                    );
+                    return bin_path;
+                }
+            }
+        }
+    }
+    panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
+}
+
+fn invoke_photonic_h5_verifier(
+    verifier_bin: &Path,
+    payload: &str,
+    extra_args: &[&str],
+) -> (bool, Value) {
+    let mut cmd = Command::new(verifier_bin);
+    cmd.args(["--bundle", "-", "--verdict-json"]);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("invocar binário canônico photonic-h5-verifier");
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().expect("stdin do verificador");
+        stdin
+            .write_all(payload.as_bytes())
+            .expect("escrever bundle H5 no stdin");
+    }
+    let output = child.wait_with_output().expect("aguardar verificador H5");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let verdict: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "saída JSON inválida do verificador ({e}): stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.success(), verdict)
 }
 
 /// Mock de streaming gNMI (100 ms) + network tap de I/O para testes fail-closed do Commit 3.
@@ -2022,7 +2115,33 @@ async fn test_prefec_ber_tripwire_escalates_to_l2_l3_ring6() {
 
 #[tokio::test]
 async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering() {
-    use std::process::Stdio;
+    // Passo 0: Garante isolamento de TCB — Cargo.toml do verificador canônico não depende de arkhe-kernel nem de arkhe-core.
+    let verifier_manifest_path =
+        workspace_root().join("verification/crates/photonic-h5-verifier/Cargo.toml");
+    let manifest_raw = std::fs::read_to_string(&verifier_manifest_path).unwrap_or_else(|err| {
+        panic!(
+            "manifesto do verificador externo ausente em {}: {err}",
+            verifier_manifest_path.display()
+        )
+    });
+    assert!(
+        !manifest_raw.contains("arkhe-kernel"),
+        "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-kernel"
+    );
+    assert!(
+        !manifest_raw.contains("arkhe-core"),
+        "verification/crates/photonic-h5-verifier/Cargo.toml não pode depender de arkhe-core"
+    );
+    assert!(
+        !manifest_raw.contains("PhotonicFinalitySink"),
+        "verification/crates/photonic-h5-verifier/Cargo.toml não pode referenciar PhotonicFinalitySink"
+    );
+    for required_dep in ["serde_json", "blake3", "ed25519-dalek"] {
+        assert!(
+            manifest_raw.contains(required_dep),
+            "dependência obrigatória ausente em verification/crates/photonic-h5-verifier/Cargo.toml: {required_dep}"
+        );
+    }
 
     // Passo 1: Proposta OpticalCandidateAct ("Ativar link óptico de 1 Tbps")
     let envelope = fixture_envelope();
@@ -2060,46 +2179,12 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         .expect("exportação do pacote H5 com assinador configurado deve ter sucesso");
     let bundle_json = serde_json::to_string_pretty(&bundle).expect("serializar PhotonicH5BundleV1");
 
-    let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/verify_photonic_receipt_v1_h5.py");
-    assert!(
-        verifier_script.is_file(),
-        "verificador externo ausente em {}",
-        verifier_script.display()
-    );
-
-    let run_verifier_with_args =
-        |payload: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
-            let mut cmd = Command::new("python3");
-            cmd.arg(&verifier_script).arg("-");
-            for arg in extra_args {
-                cmd.arg(arg);
-            }
-            let mut child = cmd
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("invocar python3 scripts/verify_photonic_receipt_v1_h5.py");
-            {
-                use std::io::Write as _;
-                let stdin = child.stdin.as_mut().expect("stdin do verificador");
-                stdin
-                    .write_all(payload.as_bytes())
-                    .expect("escrever bundle H5 no stdin");
-            }
-            let output = child.wait_with_output().expect("aguardar verificador H5");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-                panic!(
-                    "saída JSON inválida do verificador ({e}): stdout={stdout} stderr={}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            });
-            (output.status.success(), verdict)
-        };
+    let verifier_bin = compile_and_locate_external_verifier();
     let trusted_pubkey_hex = bundle.public_key_hex.clone();
-    let run_verifier = |payload: &str| -> (bool, serde_json::Value) {
+    let run_verifier_with_args = |payload: &str, extra_args: &[&str]| -> (bool, Value) {
+        invoke_photonic_h5_verifier(&verifier_bin, payload, extra_args)
+    };
+    let run_verifier = |payload: &str| -> (bool, Value) {
         run_verifier_with_args(payload, &["--trusted-pubkey-hex", &trusted_pubkey_hex])
     };
 
@@ -2122,6 +2207,7 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         ok,
         "verificador externo deve aprovar o bundle H5 real: {verdict}"
     );
+    assert_eq!(verdict["schema"], PHOTONIC_H5_VERDICT_SCHEMA);
     assert_eq!(verdict["status"], "PASS");
     assert_eq!(verdict["act_digest_hex"], bundle.act_digest_hex);
     assert_eq!(
@@ -2204,6 +2290,19 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         "esperado código FRESHNESS_EXPIRED para descriptor.freshness_ns antigo: {v_aged}"
     );
 
+    // Passo 7a-sexies: Descritor com idade acima do teto máximo (freshness_ns = 1) deve falhar fechado
+    let mut tampered_stale_freshness = bundle.clone();
+    tampered_stale_freshness.descriptor.freshness_ns = 1;
+    let (ok_stale_fresh, v_stale_fresh) =
+        run_verifier(&serde_json::to_string(&tampered_stale_freshness).unwrap());
+    assert!(!ok_stale_fresh && v_stale_fresh["status"] == "FAIL_CLOSED");
+    assert!(
+        v_stale_fresh["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "FRESHNESS_EXPIRED")),
+        "esperado código FRESHNESS_EXPIRED para descritor antigo (freshness_ns=1): {v_stale_fresh}"
+    );
+
     // Passo 7b: Adulterações obrigatórias devem falhar fechado (exit != 0 + FAIL_CLOSED)
     let mut tampered_wl = bundle.clone();
     tampered_wl.descriptor.wavelength_nm += 1;
@@ -2246,6 +2345,24 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         .replace_range(0..1, &flipped.to_string());
     let (ok_sig, v_sig) = run_verifier(&serde_json::to_string(&tampered_sig).unwrap());
     assert!(!ok_sig && v_sig["status"] == "FAIL_CLOSED");
+
+    // Passo 7c: Campo desconhecido e chave JSON duplicada devem falhar fechado
+    let mut with_unknown: Value = serde_json::to_value(&bundle).expect("converter bundle em Value");
+    with_unknown
+        .as_object_mut()
+        .expect("objeto raiz")
+        .insert("extra_rogue_field".to_string(), serde_json::json!(true));
+    let (ok_unk, v_unk) = run_verifier(&serde_json::to_string(&with_unknown).unwrap());
+    assert!(!ok_unk && v_unk["status"] == "FAIL_CLOSED");
+
+    let compact_json = serde_json::to_string(&bundle).expect("serializar bundle compacto");
+    let with_duplicate = format!(
+        "{{\"h5_root_hex\":\"{}\",{}",
+        "c".repeat(64),
+        &compact_json[1..]
+    );
+    let (ok_dup, v_dup) = run_verifier(&with_duplicate);
+    assert!(!ok_dup && v_dup["status"] == "FAIL_CLOSED");
 }
 
 #[tokio::test]
@@ -2315,6 +2432,196 @@ async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
         err_export.code,
         PhotonicRejectionCode::RejectedInvalidReceipt
     );
+}
+
+#[cfg(feature = "test-utils")]
+struct ControlledDelaySafetyPlaneClient {
+    inner: NominalPhotonicSafetyPlaneClient,
+    fail_pre_dispatch: std::sync::atomic::AtomicBool,
+    pre_dispatch_calls: AtomicU64,
+    yield_on_async: bool,
+}
+
+#[cfg(feature = "test-utils")]
+impl ControlledDelaySafetyPlaneClient {
+    fn new(fail_pre_dispatch: bool, yield_on_async: bool) -> Self {
+        Self {
+            inner: NominalPhotonicSafetyPlaneClient::nominal(),
+            fail_pre_dispatch: std::sync::atomic::AtomicBool::new(fail_pre_dispatch),
+            pre_dispatch_calls: AtomicU64::new(0),
+            yield_on_async,
+        }
+    }
+
+    fn set_fail_pre_dispatch(&self, fail: bool) {
+        self.fail_pre_dispatch.store(fail, Ordering::SeqCst);
+    }
+
+    fn pre_dispatch_calls(&self) -> u64 {
+        self.pre_dispatch_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[async_trait]
+impl CapabilityChecker for ControlledDelaySafetyPlaneClient {
+    async fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision {
+        self.inner
+            .check_capability(principal, action, scope, now)
+            .await
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[async_trait]
+impl SafetyPlaneClient for ControlledDelaySafetyPlaneClient {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        if self.yield_on_async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        self.inner.fetch_status().await
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        self.inner.check_pre_dispatch_clamp(cmd).await
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        self.inner.verify_signed_receipt(receipt)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+        if self.yield_on_async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        if self.fail_pre_dispatch.load(Ordering::SeqCst) {
+            return Err(SafetyClientError::Rejected(
+                "pre_dispatch vetado pelo SafetyPlane de teste".into(),
+            ));
+        }
+        self.inner
+            .pre_dispatch(intent_digest, action, principal)
+            .await
+    }
+
+    async fn record_post_execution(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.inner
+            .record_post_execution(intent_digest, authorization_ref, outcome)
+            .await
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_pre_dispatch.load(Ordering::SeqCst) {
+            return Err(SafetyClientError::Rejected(
+                "pre_dispatch vetado pelo SafetyPlane de teste".into(),
+            ));
+        }
+        self.inner
+            .pre_dispatch_blocking(intent_digest, action, principal)
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.inner
+            .record_post_execution_blocking(intent_digest, authorization_ref, outcome)
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn test_authorize_photonic_act_rolls_back_reservation_on_pre_dispatch_veto() {
+    let envelope = fixture_envelope();
+    let telemetry = fixture_telemetry();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let safety = Arc::new(ControlledDelaySafetyPlaneClient::new(true, false));
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let mut gate = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::clone(&safety) as Arc<dyn SafetyPlaneClient>)
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+    gate.with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle de política válido");
+
+    let mut act = fixture_act();
+    act.nonce = "nonce-pre-dispatch-rollback-01".into();
+
+    let err_veto = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .await
+        .expect_err("veto de SafetyPlane::pre_dispatch deve bloquear authorize_photonic_act");
+    assert_eq!(err_veto.code, PhotonicRejectionCode::RejectedInvalidReceipt);
+    assert_eq!(safety.pre_dispatch_calls(), 1);
+    assert_eq!(
+        sink.commit_count(),
+        0,
+        "sink.commit_execution não pode ser chamado quando SafetyPlane::pre_dispatch veta"
+    );
+
+    // Recupera SafetyPlane: como a falha ocorreu ANTES de sink.commit_execution, o rollback RAII
+    // da reserva pré-commit permite a execução nominal subsequente exatamente 1 vez.
+    safety.set_fail_pre_dispatch(false);
+    let outcome = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .await
+        .expect("authorize_photonic_act nominal após recuperação de pre_dispatch deve passar");
+    assert_eq!(safety.pre_dispatch_calls(), 2);
+    assert_eq!(sink.commit_count(), 1);
+    assert_eq!(outcome.receipt.handle_id, outcome.handle.handle_id);
+
+    // Após atuação concluída, o mesmo nonce permanece irreversivelmente consumido (SINGLE_USE).
+    let replay_err = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .await
+        .expect_err("replay após efetivação concluída deve retornar REJECTED_REPLAY");
+    assert_eq!(replay_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.commit_count(), 1);
 }
 
 // ============================================================================
@@ -2419,7 +2726,6 @@ async fn test_async_gnmi_collector_wired_into_containment_gate_enforces_100ms_an
         Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
         PhotonicTelemetryCollectorConfig {
             poll_interval: Duration::from_millis(10),
-            fail_closed_on_source_error: true,
             stream_id: "gnmi-cpo-lockfree-01".into(),
             tap_id: "optical-tap-lockfree-01".into(),
         },
@@ -2739,6 +3045,7 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     let signer = SigningKey::from_bytes(&[0x5Au8; 32]);
     let trusted_pubkey_hex = hex::encode(signer.verifying_key().as_bytes());
     let mut nominal_bundle_value: Option<serde_json::Value> = None;
+    let mut nominal_bundle_struct: Option<arkhe_core::photonic::PhotonicH5BundleV1> = None;
 
     for (idx, (profile, act_type, data_class, expected_profile)) in [
         (
@@ -2809,10 +3116,12 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
             nominal_bundle_value = Some(
                 serde_json::to_value(&bundle).expect("converter PhotonicH5BundleV1 para JSON"),
             );
+            nominal_bundle_struct = Some(bundle);
         }
     }
 
     let base_bundle = nominal_bundle_value.expect("bundle nominal construído");
+    let base_bundle_struct = nominal_bundle_struct.expect("struct nominal construída");
 
     // 4a. gNMI stale (> 100 ms) deve falhar fechado.
     let mut stale_gnmi = base_bundle.clone();
@@ -2924,4 +3233,440 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         !ok_extra && v_extra["status"] == "FAIL_CLOSED",
         "campo desconhecido deve retornar FAIL_CLOSED: {v_extra}"
     );
+
+    // 4h-4k. Bundles re-assinados com Ed25519 válido que violam pré-condições de perfil IETF
+    // e coerência temporal de finality_receipt.issued_at_ns / io_fingerprint.captured_at_ns.
+    let recompute_and_sign_bundle = |mut b: arkhe_core::photonic::PhotonicH5BundleV1| -> String {
+        use arkhe_core::canonical::{encode_value, CanonicalEncode};
+        use arkhe_core::photonic::{
+            PHOTONIC_FINALITY_RECEIPT_DOMAIN, PHOTONIC_H5_ANCHOR_DOMAIN,
+            PHOTONIC_IO_FINGERPRINT_DOMAIN, PHOTONIC_RING6_CHAIN_DOMAIN,
+            PHOTONIC_V1_H5_EVIDENCE_DOMAIN, PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+        };
+
+        b.profile = b.descriptor.ietf_profile.as_str().to_string();
+        let act_digest = b.descriptor.digest();
+        b.act_digest_hex = act_digest.to_hex();
+
+        let route_commitment = b.descriptor.route_commitment(
+            &b.finality_receipt.wavelength_id,
+            &b.finality_receipt.switch_port,
+        );
+        b.finality_receipt.route_commitment_hex = route_commitment.to_hex();
+
+        let receipt_digest = Digest32::blake3(
+            PHOTONIC_FINALITY_RECEIPT_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "act_id": b.finality_receipt.act_id,
+                "handle_id": b.finality_receipt.handle_id,
+                "policy_epoch": b.finality_receipt.policy_epoch,
+                "safety_plane_epoch": b.finality_receipt.safety_plane_epoch,
+                "route_commitment": b.finality_receipt.route_commitment_hex,
+                "wavelength_id": b.finality_receipt.wavelength_id,
+                "switch_port": b.finality_receipt.switch_port,
+                "route": b.finality_receipt.route,
+                "tenant": b.finality_receipt.tenant,
+                "issued_at_ns": b.finality_receipt.issued_at_ns,
+            })),
+        );
+        b.receipt_digest_hex = receipt_digest.to_hex();
+        b.io_fingerprint.receipt_digest_hex = b.receipt_digest_hex.clone();
+
+        let fp_digest = Digest32::blake3(
+            PHOTONIC_IO_FINGERPRINT_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "tap_id": b.io_fingerprint.tap_id,
+                "route": b.io_fingerprint.route,
+                "tenant": b.io_fingerprint.tenant,
+                "wavelength_id": b.io_fingerprint.wavelength_id,
+                "switch_port": b.io_fingerprint.switch_port,
+                "egress_digest": b.io_fingerprint.egress_digest_hex,
+                "receipt_digest": b.io_fingerprint.receipt_digest_hex,
+                "captured_at_ns": b.io_fingerprint.captured_at_ns,
+            })),
+        );
+        b.io_fingerprint.fingerprint_digest_hex = fp_digest.to_hex();
+
+        let ring6_digest = Digest32::blake3(
+            PHOTONIC_RING6_CHAIN_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "escalation_path": b.ring6_chain.escalation_path,
+                "reconciliation_route": b.ring6_chain.reconciliation_route,
+                "verdict": b.ring6_chain.verdict,
+                "prefec_ber_status": b.ring6_chain.prefec_ber_status,
+                "bias_drift_status": b.ring6_chain.bias_drift_status,
+                "policy_epoch": b.ring6_chain.policy_epoch,
+                "safety_plane_epoch": b.ring6_chain.safety_plane_epoch,
+                "sample_digest_hex": b.gnmi_evidence.sample_digest_hex,
+                "fingerprint_digest_hex": b.io_fingerprint.fingerprint_digest_hex,
+                "receipt_digest_hex": b.receipt_digest_hex,
+            })),
+        );
+        b.ring6_chain.chain_digest_hex = ring6_digest.to_hex();
+
+        let payload_digest = Digest32::blake3(
+            PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "kind": b.v1_envelope.kind,
+                "act_digest": b.act_digest_hex,
+                "policy_epoch": b.finality_receipt.policy_epoch,
+                "safety_plane_epoch": b.finality_receipt.safety_plane_epoch,
+                "gnmi_sample_digest": b.gnmi_evidence.sample_digest_hex,
+                "io_fingerprint_digest": b.io_fingerprint.fingerprint_digest_hex,
+                "receipt_digest": b.receipt_digest_hex,
+                "ring6_escalation_tier": serde_json::Value::Null,
+                "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+            })),
+        );
+        let policy_digest = Digest32::blake3(
+            PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "current_policy_epoch": b.finality_receipt.policy_epoch,
+                "safety_plane_epoch": b.finality_receipt.safety_plane_epoch,
+                "wavelength_id": b.finality_receipt.wavelength_id,
+                "switch_port": b.finality_receipt.switch_port,
+            })),
+        );
+        let causal_parents = vec![
+            b.gnmi_evidence.sample_digest_hex.clone(),
+            b.receipt_digest_hex.clone(),
+            b.io_fingerprint.fingerprint_digest_hex.clone(),
+        ];
+        let record_hash = Digest32::blake3(
+            PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "kind": b.v1_envelope.kind,
+                "subject": b.act_digest_hex,
+                "payload_digest": payload_digest.to_hex(),
+                "policy_digest": policy_digest.to_hex(),
+                "causal_parents": causal_parents,
+            })),
+        );
+        b.v1_envelope.subject_hex = b.act_digest_hex.clone();
+        b.v1_envelope.payload_digest_hex = payload_digest.to_hex();
+        b.v1_envelope.policy_digest_hex = policy_digest.to_hex();
+        b.v1_envelope.causal_parents_hex = causal_parents;
+        b.v1_envelope.record_hash_hex = record_hash.to_hex();
+
+        let h5_root = Digest32::blake3(
+            PHOTONIC_H5_ANCHOR_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "v1_record_hash": b.v1_envelope.record_hash_hex,
+                "mmr_leaf_index": b.mmr_leaf_index,
+                "mmr_root": b.mmr_root_hex,
+                "policy_epoch": b.finality_receipt.policy_epoch,
+                "safety_plane_epoch": b.finality_receipt.safety_plane_epoch,
+                "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+            })),
+        );
+        b.h5_root_hex = h5_root.to_hex();
+
+        let canonical_bytes = b.canonical_bytes();
+        b.bundle_digest_hex = b.compute_bundle_digest().to_hex();
+        b.signature_hex = hex::encode(signer.sign(&canonical_bytes).to_bytes());
+        serde_json::to_string(&b).expect("serializar PhotonicH5BundleV1 re-assinado")
+    };
+
+    // Sanidade: bundle nominal re-assinado passa integralmente no verificador Rust.
+    let (ok_resigned, v_resigned) = invoke_rust_verifier(
+        &recompute_and_sign_bundle(base_bundle_struct.clone()),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        ok_resigned && v_resigned["status"] == "PASS",
+        "bundle nominal re-assinado deve passar: {v_resigned}"
+    );
+
+    // 4h. Bundle assinado IETF-204 fora de 1260..=1625 nm deve retornar IETF_PROFILE_NOT_ALLOWED.
+    for bad_wavelength in [1259u32, 1626u32] {
+        let mut bad_wl_bundle = base_bundle_struct.clone();
+        bad_wl_bundle.descriptor.ietf_profile = PhotonicIetfProfile::Ietf204WavelengthRetune;
+        bad_wl_bundle.descriptor.act_type = OpticalActType::ReconfigureOpticalRoute;
+        bad_wl_bundle.descriptor.wavelength_nm = bad_wavelength;
+        let (ok_wl, v_wl) = invoke_rust_verifier(
+            &recompute_and_sign_bundle(bad_wl_bundle),
+            &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+        );
+        assert!(
+            !ok_wl
+                && v_wl["status"] == "FAIL_CLOSED"
+                && v_wl["rejection_codes"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|c| c == "IETF_PROFILE_NOT_ALLOWED")),
+            "IETF-204 com wavelength_nm={bad_wavelength} deve retornar IETF_PROFILE_NOT_ALLOWED: {v_wl}"
+        );
+    }
+
+    // 4i. Bundle assinado Optical-Lane-Activation com RECONFIGURE_OPTICAL_ROUTE -> IETF_PROFILE_NOT_ALLOWED.
+    let mut bad_ola_bundle = base_bundle_struct.clone();
+    bad_ola_bundle.descriptor.ietf_profile = PhotonicIetfProfile::OpticalLaneActivation;
+    bad_ola_bundle.descriptor.act_type = OpticalActType::ReconfigureOpticalRoute;
+    let (ok_ola, v_ola) = invoke_rust_verifier(
+        &recompute_and_sign_bundle(bad_ola_bundle),
+        &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+    );
+    assert!(
+        !ok_ola
+            && v_ola["status"] == "FAIL_CLOSED"
+            && v_ola["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "IETF_PROFILE_NOT_ALLOWED")),
+        "Optical-Lane-Activation com RECONFIGURE_OPTICAL_ROUTE deve retornar IETF_PROFILE_NOT_ALLOWED: {v_ola}"
+    );
+
+    // 4j. finality_receipt.issued_at_ns fora de [freshness_ns, observed_at_now_ns + GNMI_MAX_AGE_NS] -> TIMESTAMP_INCOHERENT.
+    let freshness_ns = base_bundle_struct.descriptor.freshness_ns;
+    let sampled_at_ns = base_bundle_struct.gnmi_evidence.sampled_at_ns;
+    let observed_now_ns = base_bundle_struct.gnmi_evidence.observed_at_now_ns;
+    for bad_issued_at in [freshness_ns - 1, observed_now_ns + GNMI_MAX_AGE_NS + 1] {
+        let mut bad_rcpt_ts = base_bundle_struct.clone();
+        bad_rcpt_ts.finality_receipt.issued_at_ns = bad_issued_at;
+        let (ok_ts, v_ts) = invoke_rust_verifier(
+            &recompute_and_sign_bundle(bad_rcpt_ts),
+            &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+        );
+        assert!(
+            !ok_ts
+                && v_ts["status"] == "FAIL_CLOSED"
+                && v_ts["rejection_codes"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|c| c == "TIMESTAMP_INCOHERENT")),
+            "issued_at_ns={bad_issued_at} fora da janela temporal deve retornar TIMESTAMP_INCOHERENT: {v_ts}"
+        );
+    }
+
+    // 4k. io_fingerprint.captured_at_ns fora de [max(freshness_ns, sampled_at_ns), observed_at_now_ns + GNMI_MAX_AGE_NS] -> TIMESTAMP_INCOHERENT.
+    for bad_captured_at in [
+        freshness_ns - 1,
+        sampled_at_ns - 1,
+        observed_now_ns + GNMI_MAX_AGE_NS + 1,
+    ] {
+        let mut bad_tap_ts = base_bundle_struct.clone();
+        bad_tap_ts.io_fingerprint.captured_at_ns = bad_captured_at;
+        let (ok_tap, v_tap) = invoke_rust_verifier(
+            &recompute_and_sign_bundle(bad_tap_ts),
+            &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+        );
+        assert!(
+            !ok_tap
+                && v_tap["status"] == "FAIL_CLOSED"
+                && v_tap["rejection_codes"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|c| c == "TIMESTAMP_INCOHERENT")),
+            "captured_at_ns={bad_captured_at} fora da janela temporal deve retornar TIMESTAMP_INCOHERENT: {v_tap}"
+        );
+    }
+}
+
+#[cfg(not(feature = "test-utils"))]
+mod production_excludes_authorize_photonic_act {
+    use super::{build_gate, fixture_act, fixture_envelope, AssertivePhotonicFinalitySink};
+    use arkhe_core::photonic::{OpticalCandidateAct, OpticalTelemetry, PhotonicPolicyEnvelope};
+    use arkhe_kernel::ContainmentGate;
+    use std::sync::Arc;
+
+    trait ProbeNoAuthorizePhotonicAct {
+        fn authorize_photonic_act(
+            &self,
+            _act: &OpticalCandidateAct,
+            _envelope: &PhotonicPolicyEnvelope,
+            _telemetry: Option<&OpticalTelemetry>,
+        ) -> &'static str {
+            "absent_in_production"
+        }
+    }
+
+    impl<P: arkhe_governance::PolicyResolver> ProbeNoAuthorizePhotonicAct for ContainmentGate<P> {}
+
+    #[test]
+    fn authorize_photonic_act_is_not_exposed_without_test_utils() {
+        // Em builds de produção sem `test-utils`, `ContainmentGate::authorize_photonic_act`
+        // não pode existir como método inerente; caso contrário, sombrearia o trait acima.
+        let envelope = fixture_envelope();
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let gate = build_gate(sink);
+        let act = fixture_act();
+        let marker: &'static str = gate.authorize_photonic_act(&act, &envelope, None);
+        assert_eq!(marker, "absent_in_production");
+    }
+}
+
+/// Teste consumidor/integração fail-closed para `PhotonicTelemetryCollector::start`:
+/// - Limita `poll_interval` acima de `100 ms` (`GNMI_TELEMETRY_CADENCE_MS`) para `<= 100 ms`
+///   e `Duration::ZERO` para `>= 1 ms`;
+/// - Invalida obrigatoriamente o buffer em erro da fonte gNMI, bloqueando
+///   `ContainmentGate::authorize_photonic_act_with_evidence` com `RejectedTelemetryMissing`.
+#[tokio::test]
+async fn test_collector_clamps_cadence_to_100ms_and_invalidates_buffer_on_source_error() {
+    use arkhe_kernel::photonic_telemetry_collector::{
+        PhotonicCollectorSample, PhotonicTelemetryCollector, PhotonicTelemetryCollectorConfig,
+        PhotonicTelemetrySource,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct FlakyCadenceSource {
+        seq: AtomicU64,
+        fail_next: AtomicBool,
+        sample: PhotonicCollectorSample,
+    }
+
+    #[async_trait]
+    impl PhotonicTelemetrySource for FlakyCadenceSource {
+        async fn sample(&self) -> Result<PhotonicCollectorSample, String> {
+            if self.fail_next.load(Ordering::Acquire) {
+                return Err("falha de transporte na subscrição gNMI".into());
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut next = self.sample;
+            next.sequence = seq;
+            Ok(next)
+        }
+    }
+
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let expected_egress = OpticalIoFingerprint::expected_egress_digest(
+        &act.route,
+        &act.tenant,
+        &envelope.wavelength_id,
+        &envelope.switch_port,
+    );
+    let base_sample = PhotonicCollectorSample {
+        sequence: 1,
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - 15_000_000,
+        pre_fec_ber_e12: 12,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: 4,
+        measured_power_mw: 250,
+        measured_temp_c: 64,
+        hardware_fingerprint: envelope.expected_fingerprint,
+        observed_egress_digest: expected_egress,
+    };
+
+    // 1) Cadência configurada em 60 s (>> 100 ms) deve sofrer clamping fail-closed para <= 100 ms:
+    // 3 ciclos completos (t=0, t=100ms, t=200ms) devem ocorrer em menos de 800 ms.
+    let source = Arc::new(FlakyCadenceSource {
+        seq: AtomicU64::new(0),
+        fail_next: AtomicBool::new(false),
+        sample: base_sample,
+    });
+    let collector = PhotonicTelemetryCollector::start(
+        Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
+        PhotonicTelemetryCollectorConfig {
+            poll_interval: Duration::from_secs(60),
+            stream_id: "gnmi-clamp-test-01".into(),
+            tap_id: "optical-tap-clamp-01".into(),
+        },
+    );
+    let reader = collector.reader();
+
+    tokio::time::timeout(Duration::from_millis(800), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            < 3
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("poll_interval acima de 100 ms deve sofrer clamping para <= 100 ms");
+    assert!(
+        collector.telemetry().poll_cycles.load(Ordering::Relaxed) >= 3,
+        "clamping para <= 100 ms deve executar ao menos 3 ciclos de coleta dentro de 800 ms"
+    );
+    assert!(reader.is_healthy());
+
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(
+            Arc::new(reader.clone()) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+
+    gate.authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect("autorização nominal com coletor saudável deve passar");
+    assert_eq!(sink.commit_count(), 1);
+
+    // 2) Erro na fonte gNMI deve invalidar obrigatoriamente o buffer (sem caminho fail-open)
+    // e fazer o ContainmentGate rejeitar com RejectedTelemetryMissing sem efetivar no sink.
+    source.fail_next.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_millis(800), async {
+        while collector.telemetry().source_errors.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("coletor com cadência limitada a <= 100 ms deve observar erro da fonte rapidamente");
+
+    assert!(
+        !reader.is_healthy(),
+        "erro da fonte deve invalidar obrigatoriamente a saúde do buffer"
+    );
+    let latest_err = reader
+        .latest_sample()
+        .expect_err("leitura do buffer após erro da fonte deve falhar fechado");
+    assert_eq!(
+        latest_err.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+
+    let mut act_after_err = fixture_act();
+    act_after_err.nonce = "nonce-clamp-source-error-fail-closed".into();
+    let gate_err = gate
+        .authorize_photonic_act_with_evidence(&act_after_err, &envelope)
+        .await
+        .expect_err("ContainmentGate deve falhar fechado quando o coletor registra erro de fonte");
+    assert_eq!(
+        gate_err.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert_eq!(
+        sink.commit_count(),
+        1,
+        "nenhum commit adicional pode ocorrer após invalidação do buffer por erro de fonte"
+    );
+
+    collector.shutdown().await;
+
+    // 3) Limite inferior fail-closed: Duration::ZERO deve sofrer clamping para >= 1 ms sem pânico.
+    let zero_source = Arc::new(FlakyCadenceSource {
+        seq: AtomicU64::new(0),
+        fail_next: AtomicBool::new(false),
+        sample: base_sample,
+    });
+    let zero_collector = PhotonicTelemetryCollector::start(
+        Arc::clone(&zero_source) as Arc<dyn PhotonicTelemetrySource>,
+        PhotonicTelemetryCollectorConfig {
+            poll_interval: Duration::ZERO,
+            stream_id: "gnmi-clamp-zero-01".into(),
+            tap_id: "optical-tap-clamp-zero-01".into(),
+        },
+    );
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while zero_collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            < 1
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("poll_interval igual a zero deve sofrer clamping para >= 1 ms e publicar amostras");
+    zero_collector.shutdown().await;
 }

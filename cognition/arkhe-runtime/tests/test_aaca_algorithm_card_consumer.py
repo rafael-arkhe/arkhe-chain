@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.aaca_algorithm_card import (
@@ -30,6 +32,7 @@ from arkhe_runtime.aaca_algorithm_card import (
     verify_competence_graph,
 )
 from arkhe_runtime.eval_receipt import (
+    EvaluationReceiptError,
     EvaluatorKeyRegistry,
     canonical_json_bytes,
     generate_evaluator_keypair,
@@ -42,6 +45,7 @@ from arkhe_runtime.experiment_contract import (
     DatasetIdentity,
     EnvironmentIdentity,
     EvaluationOutcome,
+    ExperimentContractError,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
@@ -50,6 +54,8 @@ from arkhe_runtime.experiment_contract import (
     TaskState,
     evaluate_task_completion,
     invalidate_on_dependency_change,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
     sign_measurement,
     transition_task_state,
 )
@@ -367,3 +373,48 @@ def test_epistemic_state_derived_from_artifacts_rejects_unlabeled_claim() -> Non
             ),
         )
         assert validate_algorithm_card(card_k) is card_k
+
+
+def test_eval_receipt_canonical_enforces_f01_nfc_jcs_parity_and_rejects_nfc_collision() -> None:
+    """Guardrail F0.1: eval_receipt delega para NFC + JCS (RFC 8785) e rejeita colisão NFC."""
+    payload_nfc = {"k": "caf\u00e9"}
+    payload_nfd = {"k": "cafe\u0301"}
+
+    assert payload_nfc["k"] != payload_nfd["k"]
+    assert canonical_json_bytes(payload_nfc) == canonical_json_bytes(payload_nfd)
+    assert canonical_json_bytes(payload_nfc) == jcs_canonical_bytes(payload_nfc)
+    assert sha256_canonical(payload_nfc) == sha256_canonical(payload_nfd)
+    assert sha256_canonical(payload_nfc) == sha256_jcs_canonical(payload_nfc)
+
+    # Normalização -0.0 -> 0.0 e rejeição fail-closed de NaN/Inf permanecem preservadas.
+    assert canonical_json_bytes({"z": -0.0}) == canonical_json_bytes({"z": 0.0})
+    with pytest.raises(EvaluationReceiptError):
+        canonical_json_bytes({"bad": float("nan")})
+    with pytest.raises(EvaluationReceiptError):
+        canonical_json_bytes({"bad": float("inf")})
+
+    # Colisão de chaves após normalização NFC deve falhar fechado (F0-I03).
+    colliding = {"caf\u00e9": 1, "cafe\u0301": 2}
+    with pytest.raises(ExperimentContractError) as exc_bytes:
+        canonical_json_bytes(colliding)
+    assert exc_bytes.value.reason == "jcs_nfc_key_collision"
+    with pytest.raises(ExperimentContractError) as exc_hash:
+        sha256_canonical(colliding)
+    assert exc_hash.value.reason == "jcs_nfc_key_collision"
+
+
+def test_eval_receipt_canonical_parity_with_aaca_conformance_v1_vectors() -> None:
+    """Guarda anti-drift: qualquer mudança em eval_receipt.canonical_json_bytes() falha se divergir de aaca_conformance_v1.json."""
+    vectors_path = (
+        Path(__file__).resolve().parents[3] / "tests" / "vectors" / "aaca_conformance_v1.json"
+    )
+    assert vectors_path.is_file(), f"Vetor dourado AACA ausente: {vectors_path}"
+    doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    card_vec = doc["algorithm_card_v1"]
+
+    graph = build_canonical_competence_graph()
+    a3_card = graph.card_by_id("A3")
+
+    assert a3_card.canonical_digest() == card_vec["a3_canonical_digest"]
+    assert sha256_canonical(a3_card.to_canonical_dict()) == card_vec["a3_canonical_digest"]
+    assert graph.canonical_digest() == card_vec["competence_graph_digest"]

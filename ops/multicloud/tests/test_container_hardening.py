@@ -21,6 +21,9 @@ FEDERATION_COMPOSE_FILE = ROOT / "deploy" / "federation" / "docker-compose.yml"
 SOLANA_FIREWALL_COMPOSE_FILE = ROOT / "ops" / "solana-swap-firewall" / "docker-compose.yml"
 ONPREM_CORE_COMPOSE_FILE = ROOT / "packaging" / "core" / "deploy" / "compose.yaml"
 TESTNET_COMPOSE_FILE = ROOT / "testnet" / "docker-compose.yml"
+JOBPLAN_COMPOSE_FILE = ROOT / "ops" / "jobplan" / "docker-compose.yml"
+GPU_COMPOSE_FILE = ROOT / "ops" / "gpu" / "docker-compose.gpu.yml"
+KERNEL_TESTNET_COMPOSE_FILE = ROOT / "kernel" / "arkhe-chain" / "testnet" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
 
@@ -627,6 +630,47 @@ class ContainerHardeningTests(unittest.TestCase):
                 },
                 ("private",),
                 True,
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                {},
+                (),
+                (),
+                {},
+                (),
+                False,
+            ),
+            (
+                "ops/gpu/docker-compose.gpu.yml",
+                GPU_COMPOSE_FILE,
+                {},
+                (),
+                (),
+                {
+                    "arkhe-gpu": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    },
+                },
+                (),
+                True,
+            ),
+            (
+                "kernel/arkhe-chain/testnet/docker-compose.yml",
+                KERNEL_TESTNET_COMPOSE_FILE,
+                {
+                    "node1": {"127.0.0.1:19001:19001"},
+                    "node2": {"127.0.0.1:19002:19002"},
+                    "node3": {"127.0.0.1:19003:19003"},
+                    "observer": {"127.0.0.1:19004:19004"},
+                },
+                (),
+                (),
+                {},
+                (),
+                False,
             ),
         )
 

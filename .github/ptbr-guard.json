@@ -18,6 +18,7 @@
     "docs/audits/delegated-52d508d/*/bundle/report.md",
     "docs/audits/recovery-ebbecaa/*/task/bundle/report.md",
     "docs/evidence/2026-10-24-gravit-review/BENCHMARK.md",
+    "docs/merge-protocol/*.en.md",
     "cognition/arkhe-main/DeepInfer-main/**",
     "examples/sde-publication/golden-set/models/**",
     "examples/sde-publication/golden-set/sources/**/README.upstream.md",

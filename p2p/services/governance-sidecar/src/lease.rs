@@ -75,6 +75,7 @@ struct LeaseSigningPayload<'a> {
 
 /// Signed commit lease issued by the Rust governance sidecar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateDecisionLease {
     pub lease_id: String,
     pub runtime_id: String,
@@ -554,4 +555,51 @@ pub fn verifying_key_from_hex(hex_str: &str) -> Result<VerifyingKey, LeaseError>
     let mut bytes = [0u8; 32];
     bytes.copy_from_slice(&raw);
     VerifyingKey::from_bytes(&bytes).map_err(|e| LeaseError::InvalidPublicKey(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gate_decision_lease_and_decision_deny_unknown_fields() {
+        let sk = SigningKey::from_bytes(&[0x42; 32]);
+        let decision = GateDecision {
+            allowed: true,
+            action: GateAction::Continue,
+            reason: "aprovado".to_string(),
+            interrupt_signal: None,
+            verdict: None,
+            evidence_accumulator_hash: None,
+            evaluator_receipt_hash: None,
+            benchmark_suite_digest: None,
+            error: None,
+        };
+        let lease = GateDecisionLease::new_signed(
+            "lease-1".to_string(),
+            "runtime-1".to_string(),
+            "a".repeat(64),
+            "b".repeat(64),
+            decision.clone(),
+            1_700_000_000,
+            1_700_000_300,
+            "c".repeat(64),
+            &sk,
+        )
+        .unwrap();
+
+        let mut decision_val = serde_json::to_value(&decision).unwrap();
+        decision_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_decision_field".to_string(), serde_json::json!(1));
+        assert!(serde_json::from_value::<GateDecision>(decision_val).is_err());
+
+        let mut lease_val = serde_json::to_value(&lease).unwrap();
+        lease_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_lease_field".to_string(), serde_json::json!(true));
+        assert!(serde_json::from_value::<GateDecisionLease>(lease_val).is_err());
+    }
 }

@@ -129,6 +129,70 @@ class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
                         f"esperava falha de paridade ao remover {missing_arm}",
                     )
 
+    def test_check_bridge_pins_rejects_non_strict_json_f01(self) -> None:
+        """Rejeita fail-closed chaves duplicadas, colisão NFC, NaN/Infinity e raiz não-objeto em canonical-agi-kernel.json."""
+        rev = "a" * 40
+        cargo_toml_content = (
+            "[workspace.dependencies]\n"
+            f'arkhe-agi-lean-bridge = {{ git = "https://github.com/rafael-arkhe/arkhe", rev = "{rev}", features = ["serde"] }}\n'
+        )
+        malicious_payloads = (
+            ("duplicate_key", f'{{"canonical_rev": "{rev}", "canonical_rev": "{rev}"}}'),
+            ("nfc_collision", f'{{"canonical_rev": "{rev}", "caf\\u00e9": 1, "cafe\\u0301": 2}}'),
+            ("nan_constant", f'{{"canonical_rev": "{rev}", "score": NaN}}'),
+            ("infinity_constant", f'{{"canonical_rev": "{rev}", "score": Infinity}}'),
+            ("non_object_root", '["not-an-object"]'),
+        )
+
+        for label, raw_json in malicious_payloads:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_root = Path(tmpdir)
+                (tmp_root / "Cargo.toml").write_text(cargo_toml_content, encoding="utf-8")
+                canonical_json = tmp_root / "formal/lean-llm-agi/canonical-agi-kernel.json"
+                canonical_json.parent.mkdir(parents=True, exist_ok=True)
+                canonical_json.write_text(raw_json, encoding="utf-8")
+
+                errors = parity.check_bridge_pins(tmp_root)
+                self.assertTrue(
+                    any("FAIL_CLOSED" in err for err in errors),
+                    f"{label}: esperado erro FAIL_CLOSED em check_bridge_pins, obtido: {errors}",
+                )
+
+    def test_check_bridge_pins_rejects_duplicate_keys_nfc_collisions_and_nan(self) -> None:
+        cargo_toml_src = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        canonical_json_src = (
+            REPO_ROOT / "formal/lean-llm-agi/canonical-agi-kernel.json"
+        ).read_text(encoding="utf-8")
+        closing_idx = canonical_json_src.rfind("}")
+        self.assertNotEqual(closing_idx, -1)
+
+        cases = (
+            ("duplicate_key", '"canonical_rev": "0000000000000000000000000000000000000000"'),
+            ("nfc_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+            ("nan_constant", '"bad_float": NaN'),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            (tmp_root / "Cargo.toml").write_text(cargo_toml_src, encoding="utf-8")
+            manifest_path = tmp_root / "formal/lean-llm-agi/canonical-agi-kernel.json"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(canonical_json_src, encoding="utf-8")
+            self.assertEqual(parity.check_bridge_pins(tmp_root), [])
+
+            for case_name, fragment in cases:
+                with self.subTest(case=case_name):
+                    mutated = (
+                        f"{canonical_json_src[:closing_idx]}, "
+                        f"{fragment}{canonical_json_src[closing_idx:]}"
+                    )
+                    manifest_path.write_text(mutated, encoding="utf-8")
+                    errors = parity.check_bridge_pins(tmp_root)
+                    self.assertTrue(
+                        any("FAIL_CLOSED" in err for err in errors),
+                        f"esperava rejeição FAIL_CLOSED para {case_name}, obtido: {errors}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

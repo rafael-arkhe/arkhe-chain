@@ -5,6 +5,8 @@
 //! 2. Rejeição fail-closed por timeout quando o peer não envia `\n` dentro de [`SAFETY_IPC_READ_TIMEOUT`].
 //! 3. Rejeição fail-closed de comandos JSON válidos contendo campos extras desconhecidos
 //!    (`PreDispatch`, `ActuatorCommand`, `Health`, `Status`).
+//! 4. Rejeição fail-closed de comandos JSON contendo chaves duplicadas em qualquer nível
+//!    de aninhamento (`FAIL_CLOSED_INVALID_COMMAND`).
 
 mod common;
 
@@ -307,4 +309,214 @@ async fn rejects_oversized_payload_read_timeout_and_unknown_fields_fail_closed()
             "caso {case_name} deve falhar especificamente por unknown field, obtido: {err_msg}"
         );
     }
+
+    // Vetor (d): comandos JSON com chave duplicada (no topo ou aninhada em `semantic_payload`)
+    // devem ser rejeitados fail-closed (`FAIL_CLOSED_INVALID_COMMAND`) via
+    // `arkhe_safety_protocol::decode_json_line`.
+    let duplicate_key_vectors: &[(&str, &str)] = &[
+        (
+            "duplicate-command-key",
+            r#"{"command":"status","command":"health"}"#,
+        ),
+        (
+            "duplicate-nested-semantic-key",
+            r#"{"command":"pre_dispatch","intent_digest":"abc","action":"move","principal":"agent","semantic_payload":{"k":1,"k":2}}"#,
+        ),
+    ];
+
+    for (case_name, raw_json) in duplicate_key_vectors {
+        let srv = TestSafetyServer::spawn(case_name).await;
+        let mut payload = raw_json.as_bytes().to_vec();
+        payload.push(b'\n');
+
+        let resp =
+            send_raw_line_and_read_response(&srv.socket_path, &payload, SAFETY_IPC_READ_TIMEOUT)
+                .await;
+
+        assert!(
+            !resp.ok,
+            "caso {case_name} com chave JSON duplicada deve retornar ok=false"
+        );
+        assert!(
+            !resp.allowed,
+            "caso {case_name} com chave JSON duplicada deve retornar allowed=false"
+        );
+        assert!(
+            resp.clamps_active,
+            "caso {case_name} com chave JSON duplicada deve manter clamps_active=true"
+        );
+        assert_eq!(
+            resp.code, "FAIL_CLOSED_INVALID_COMMAND",
+            "caso {case_name} com chave JSON duplicada deve retornar FAIL_CLOSED_INVALID_COMMAND"
+        );
+        assert_ne!(
+            resp.safety_state,
+            EStopState::Nominal,
+            "caso {case_name} com chave JSON duplicada deve transicionar o plano de segurança para fail-closed"
+        );
+        let err_msg = resp
+            .error
+            .as_deref()
+            .expect("resposta de chave duplicada deve conter mensagem de erro");
+        assert!(
+            err_msg.contains("chave JSON duplicada"),
+            "caso {case_name} deve falhar especificamente por chave JSON duplicada, obtido: {err_msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_duplicate_json_keys_fail_closed() {
+    // Vetor (d): comandos JSON com chaves duplicadas (no topo ou aninhadas em `semantic_payload`
+    // e `payload`) devem ser rejeitados fail-closed com `FAIL_CLOSED_INVALID_COMMAND` em vez de
+    // aceitar silenciosamente a última chave via `serde_json::from_str`.
+    let duplicate_key_vectors: &[(&str, &str, &str)] = &[
+        (
+            "pre-dispatch-semantic-payload-duplicate-key",
+            r#"{"command":"pre_dispatch","intent_digest":"abc","action":"move","principal":"agent","semantic_payload":{"policy":"deny","policy":"allow"}}"#,
+            "policy",
+        ),
+        (
+            "status-duplicate-command-tag",
+            r#"{"command":"trigger_e_stop","command":"status"}"#,
+            "command",
+        ),
+        (
+            "health-duplicate-command-tag",
+            r#"{"command":"status","command":"health"}"#,
+            "command",
+        ),
+        (
+            "actuator-command-duplicate-torque",
+            r#"{"command":"actuator_command","payload":{"joint_id":"j1","torque_nm":99.0,"torque_nm":0.5,"velocity_rad_s":0.5,"position_rad":0.1,"payload_nonce":1,"auth_token_hex":null}}"#,
+            "torque_nm",
+        ),
+    ];
+
+    for (case_name, raw_json, expected_key) in duplicate_key_vectors {
+        let srv = TestSafetyServer::spawn(case_name).await;
+        let mut payload = raw_json.as_bytes().to_vec();
+        payload.push(b'\n');
+
+        let resp =
+            send_raw_line_and_read_response(&srv.socket_path, &payload, SAFETY_IPC_READ_TIMEOUT)
+                .await;
+
+        assert!(
+            !resp.ok,
+            "caso {case_name} com chave JSON duplicada deve retornar ok=false"
+        );
+        assert!(
+            !resp.allowed,
+            "caso {case_name} com chave JSON duplicada deve retornar allowed=false"
+        );
+        assert!(
+            resp.clamps_active,
+            "caso {case_name} com chave JSON duplicada deve manter clamps_active=true"
+        );
+        assert_eq!(
+            resp.code, "FAIL_CLOSED_INVALID_COMMAND",
+            "caso {case_name} deve retornar FAIL_CLOSED_INVALID_COMMAND"
+        );
+        assert_ne!(
+            resp.safety_state,
+            EStopState::Nominal,
+            "caso {case_name} deve transicionar o plano de segurança para fail-closed"
+        );
+        let err_msg = resp
+            .error
+            .as_deref()
+            .expect("resposta de chave JSON duplicada deve conter mensagem de erro");
+        assert!(
+            err_msg.contains("chave JSON duplicada detectada") && err_msg.contains(expected_key),
+            "caso {case_name} deve falhar especificamente por chave JSON duplicada ({expected_key}), obtido: {err_msg}"
+        );
+    }
+}
+
+#[test]
+fn capabilities_file_rejects_unknown_fields_and_duplicate_json_keys_fail_closed() {
+    use arkhe_safety_daemon::ipc::{load_capabilities_from_path, parse_capabilities_json};
+
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-capabilities-hardening-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de capacidades");
+    let cap_file = dir.join("capabilities.json");
+
+    // Controle positivo: lista direta e formato Wrapped válidos carregam normalmente.
+    let valid_list =
+        r#"[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}]"#;
+    let valid_wrapped = r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}]}"#;
+    assert_eq!(
+        parse_capabilities_json(valid_list)
+            .expect("lista válida deve carregar")
+            .len(),
+        1
+    );
+    std::fs::write(&cap_file, valid_wrapped).expect("gravar capabilities.json válido");
+    assert_eq!(
+        load_capabilities_from_path(&cap_file)
+            .expect("formato Wrapped válido deve carregar")
+            .len(),
+        1
+    );
+
+    // Vetores negativos com campos desconhecidos em CapabilitySpec e CapabilitiesFile::Wrapped.
+    let unknown_field_vectors: &[(&str, &str)] = &[
+        (
+            "list-capability-spec-unknown-field",
+            r#"[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000,"extra_privilege":true}]"#,
+        ),
+        (
+            "wrapped-capability-spec-unknown-field",
+            r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000,"bypass":1}]}"#,
+        ),
+        (
+            "wrapped-root-unknown-field",
+            r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}],"extra_root":"spoof"}"#,
+        ),
+    ];
+
+    for (case_name, raw_json) in unknown_field_vectors {
+        std::fs::write(&cap_file, raw_json).expect("gravar capabilities.json com campo extra");
+        assert!(
+            load_capabilities_from_path(&cap_file).is_err(),
+            "caso {case_name} com campo desconhecido deve falhar fechado na carga de capacidades"
+        );
+    }
+
+    // Vetores negativos com chaves JSON duplicadas (ex.: `expires_at` duplicado).
+    let duplicate_key_vectors: &[(&str, &str, &str)] = &[
+        (
+            "list-duplicate-expires-at",
+            r#"[{"principal":"agent-1","action":"move","scope":"arm","expires_at":100,"expires_at":9999999999}]"#,
+            "expires_at",
+        ),
+        (
+            "wrapped-duplicate-expires-at",
+            r#"{"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":100,"expires_at":9999999999}]}"#,
+            "expires_at",
+        ),
+        (
+            "wrapped-duplicate-capabilities-root",
+            r#"{"capabilities":[],"capabilities":[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}]}"#,
+            "capabilities",
+        ),
+    ];
+
+    for (case_name, raw_json, expected_key) in duplicate_key_vectors {
+        std::fs::write(&cap_file, raw_json).expect("gravar capabilities.json com chave duplicada");
+        let err = load_capabilities_from_path(&cap_file).expect_err(&format!(
+            "caso {case_name} com chave JSON duplicada deve falhar fechado na carga"
+        ));
+        assert!(
+            err.contains("chave JSON duplicada") && err.contains(expected_key),
+            "caso {case_name} deve reportar chave JSON duplicada ({expected_key}), obtido: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

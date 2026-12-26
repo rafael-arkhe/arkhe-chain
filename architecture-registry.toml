@@ -7,7 +7,7 @@
 schema_version = 1
 canonical_source = "rafael-arkhe/arkhe-chain"
 canonical_registry_path = "architecture-registry.toml"
-min_guard_workflow_rev = "b3596f943b7dd21c582e5008553dad910736fe95"
+min_guard_workflow_rev = "e1eae91c9e843a864384bfeb2954e693b21a2340"
 
 [constitutional_manifest]
 version = "1.0.0"
@@ -131,6 +131,14 @@ license = "Apache-2.0 OR MIT"
 layer = "kernel"
 description = "Catálogo i18n canônico embutido em tempo de compilação (pt-BR, pt-PT, en-US) com precedência ARKHE_LANG -> LANG -> pt-BR"
 
+[reserved_crates.arkhe-safety-protocol]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "kernel/arkhe-safety-protocol"
+min_rev = "d7119d81d8ba831ee51a143df80da2b92a36cae0"
+license = "Apache-2.0 OR MIT"
+layer = "kernel"
+description = "Protocolo IPC JSON delimitado por nova linha canônico do plano de segurança (comandos de contenção unificados, deny_unknown_fields, rejeição de chaves JSON duplicadas com ProtocolError::DuplicateJsonKey e recibos encadeados BLAKE3+Ed25519)"
+
 [reserved_crates.arkhe-governance]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "governance/arkhe-governance"
@@ -190,10 +198,10 @@ description = "Runtime unificado de orquestração das camadas da AGI"
 [reserved_crates.arkhe-runtime-client]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "orchestration/arkhe-runtime-client"
-min_rev = "0ab953ea3eb65d562481aa754d805a3b1a571de2"
+min_rev = "233faf80c5cb27573519b7e07a8a6c13c92377ca"
 license = "Apache-2.0 OR MIT"
 layer = "orchestration"
-description = "SDK cliente compartilhado e contratos tipados para o arkhe-runtime (inclui verificação delegada com TTL <= 300s, desvio de relógio <= 30s e claims obrigatórios)"
+description = "SDK cliente compartilhado e contratos tipados para o arkhe-runtime (inclui verificação delegada com TTL <= 300s, desvio de relógio <= 30s, RuntimeEgressPolicy, Policy::none(), MAX_RUNTIME_RESPONSE_BYTES e propagação W3C traceparent/tracestate)"
 
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -1059,6 +1067,8 @@ workspace = "arkhe-chain-root"
 crate = "photonic-h5-verifier"
 canonical_path = "verification/crates/photonic-h5-verifier"
 trust_tier = "core-tcb"
+bundle_schema = "arkhe-photonic-h5-bundle/v1"
+cli_contract = ["--bundle", "--trusted-pubkey-hex", "--verdict-json"]
 
 [tcb_graph.verifiers.arkhe-verify]
 repo = "rafael-arkhe/arkhe"
@@ -1198,7 +1208,9 @@ description = "Contrato Arbitrum Stylus canônico verificador secp256r1/P-256 em
 [canonical_verifiers.photonic-h5-verifier]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "verification/crates/photonic-h5-verifier"
-description = "Verificador independente canônico de bundles fotônicos H5 (IETF-204, IETF-205, Optical-Lane) em rafael-arkhe/arkhe-chain"
+bundle_schema = "arkhe-photonic-h5-bundle/v1"
+cli_contract = ["--bundle", "--trusted-pubkey-hex", "--verdict-json"]
+description = "Verificador independente canônico de bundles fotônicos H5 (arkhe-photonic-h5-bundle/v1: IETF-204, IETF-205, Optical-Lane-Activation) em rafael-arkhe/arkhe-chain"
 
 [canonical_verifiers.arkhe-verify]
 owner_repo = "rafael-arkhe/arkhe"

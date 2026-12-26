@@ -1,9 +1,9 @@
 use crate::{
     config::ProbeScope,
-    probers::{ProbeOutcome, Prober},
+    probers::{ProbeOutcome, Prober, MAX_HTTP_PROBE_BODY_BYTES},
 };
 use async_trait::async_trait;
-use reqwest::{Client, Method};
+use reqwest::{redirect::Policy, Client, Method};
 use std::time::Duration;
 
 pub struct HttpProber {
@@ -35,6 +35,8 @@ impl HttpProber {
         let client = Client::builder()
             .timeout(timeout)
             .pool_max_idle_per_host(1)
+            .no_proxy()
+            .redirect(Policy::none())
             .build()
             .map_err(|e| format!("falha ao construir cliente HTTP: {e}"))?;
         Ok(Self {
@@ -70,7 +72,7 @@ impl Prober for HttpProber {
     }
 
     async fn check(&self) -> ProbeOutcome {
-        let resp = match self
+        let mut resp = match self
             .client
             .request(self.method.clone(), &self.url)
             .send()
@@ -87,17 +89,45 @@ impl Prober for HttpProber {
             ));
         }
         if let Some(needle) = &self.expected_body_contains {
-            match resp.text().await {
-                Ok(body) => {
-                    if !body.contains(needle) {
-                        return ProbeOutcome::fail(format!(
-                            "corpo HTTP nao contem trecho esperado '{needle}'"
-                        ));
+            if let Some(content_len) = resp.content_length() {
+                if content_len > MAX_HTTP_PROBE_BODY_BYTES as u64 {
+                    return ProbeOutcome::fail(format!(
+                        "corpo HTTP excede limite de {MAX_HTTP_PROBE_BODY_BYTES} bytes (Content-Length: {content_len})"
+                    ));
+                }
+            }
+            let initial_cap = resp
+                .content_length()
+                .map(|len| (len as usize).min(MAX_HTTP_PROBE_BODY_BYTES))
+                .unwrap_or(0);
+            let mut body_bytes = Vec::with_capacity(initial_cap);
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if body_bytes.len().saturating_add(chunk.len()) > MAX_HTTP_PROBE_BODY_BYTES
+                        {
+                            return ProbeOutcome::fail(format!(
+                                "corpo HTTP excedeu limite de {MAX_HTTP_PROBE_BODY_BYTES} bytes"
+                            ));
+                        }
+                        body_bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        return ProbeOutcome::fail(format!("falha ao ler corpo HTTP: {err}"));
                     }
                 }
+            }
+            let body = match String::from_utf8(body_bytes) {
+                Ok(text) => text,
                 Err(err) => {
-                    return ProbeOutcome::fail(format!("falha ao ler corpo HTTP: {err}"));
+                    return ProbeOutcome::fail(format!("corpo HTTP contem UTF-8 invalido: {err}"));
                 }
+            };
+            if !body.contains(needle) {
+                return ProbeOutcome::fail(format!(
+                    "corpo HTTP nao contem trecho esperado '{needle}'"
+                ));
             }
         }
         ProbeOutcome::ok(format!("HTTP {status}"))

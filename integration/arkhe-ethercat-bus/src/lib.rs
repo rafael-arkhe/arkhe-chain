@@ -28,8 +28,8 @@ pub use daemon::{
     MAX_CONTROL_SLOTS_PER_TICK, MAX_STEP_ACTIONS_PER_TICK,
 };
 pub use ipc::{
-    AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
-    DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    decode_ethercat_ipc_json, AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse,
+    PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{EtherCatMaster, MasterError};
 #[cfg(any(test, feature = "sim-test-only"))]

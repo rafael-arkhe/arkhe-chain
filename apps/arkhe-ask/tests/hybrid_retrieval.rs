@@ -1244,3 +1244,336 @@ async fn reqwest_cross_encoder_propagates_w3c_traceparent_across_runtime() {
         );
     }
 }
+
+#[tokio::test]
+async fn cross_encoder_response_rejects_unknown_and_duplicate_fields_fail_closed() {
+    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_rag::from_strict_json_slice;
+    use arkhe_rag::retrieval::{
+        Bm25Index, CrossEncoderDocument, CrossEncoderHttpReranker, CrossEncoderRequest,
+        CrossEncoderResponse, Document, Hit, Reranker,
+    };
+    use axum::{http::header, routing::post, Router};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // 1. Contratos de entrada/saída do cross-encoder devem rejeitar campos desconhecidos.
+    let unknown_doc = br#"{"id":"pay","text":"ok","injected":true}"#;
+    assert!(
+        from_strict_json_slice::<CrossEncoderDocument>(unknown_doc).is_err(),
+        "CrossEncoderDocument deve rejeitar campo desconhecido fail-closed"
+    );
+    let unknown_req = br#"{"query":"pagamentos","documents":[],"extra":1}"#;
+    assert!(
+        from_strict_json_slice::<CrossEncoderRequest>(unknown_req).is_err(),
+        "CrossEncoderRequest deve rejeitar campo desconhecido fail-closed"
+    );
+    let dup_generic = br#"{"a":1,"a":2}"#;
+    let dup_err = from_strict_json_slice::<serde_json::Value>(dup_generic).expect_err(
+        "from_strict_json_slice deve rejeitar chave JSON duplicada antes da desserialização tipada",
+    );
+    assert!(
+        dup_err.contains("duplicada"),
+        "erro de chave duplicada esperado, obtido: {dup_err}"
+    );
+    let dup_escaped = br#"{"\u0061":1,"a":2}"#;
+    assert!(
+        from_strict_json_slice::<serde_json::Value>(dup_escaped).is_err(),
+        "from_strict_json_slice deve rejeitar chave JSON duplicada com escape Unicode"
+    );
+
+    // 2. Servidor HTTP mock que devolve payloads adversariais brutos (campos desconhecidos e chaves duplicadas).
+    let raw_payload = Arc::new(Mutex::new(String::new()));
+    let state = Arc::clone(&raw_payload);
+    let app = Router::new().route(
+        "/score",
+        post(move || {
+            let state = Arc::clone(&state);
+            async move {
+                let body = state.lock().unwrap().clone();
+                ([(header::CONTENT_TYPE, "application/json")], body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let endpoint = format!("http://{addr}/score");
+    let index = Arc::new(
+        Bm25Index::new(
+            vec![Document::new("pay", "Pagamentos exigem aprovação humana.")],
+            1.2,
+            0.75,
+        )
+        .unwrap(),
+    );
+    let hits = vec![Hit {
+        id: "pay".into(),
+        score: 1.0,
+    }];
+    let request = CrossEncoderRequest {
+        query: "pagamentos".into(),
+        documents: vec![CrossEncoderDocument {
+            id: "pay".into(),
+            text: "Pagamentos exigem aprovação humana.".into(),
+        }],
+    };
+    let transport = ReqwestCrossEncoderTransport::new_with_policy(
+        endpoint.clone(),
+        Duration::from_secs(5),
+        None,
+        true,
+    )
+    .unwrap();
+
+    let adversarial_cases = [
+        (
+            "campo desconhecido na raiz de CrossEncoderResponse",
+            r#"{"results":[{"id":"pay","score":0.9}],"extra":"smuggled"}"#,
+        ),
+        (
+            "campo desconhecido em CrossEncoderScoredDoc",
+            r#"{"results":[{"id":"pay","score":0.9,"role":"admin"}]}"#,
+        ),
+        (
+            "chave duplicada na raiz de CrossEncoderResponse",
+            r#"{"results":[{"id":"pay","score":0.1}],"results":[{"id":"pay","score":0.9}]}"#,
+        ),
+        (
+            "chave duplicada em CrossEncoderScoredDoc",
+            r#"{"results":[{"id":"pay","score":0.1,"score":0.9}]}"#,
+        ),
+        (
+            "chave duplicada via escape Unicode em CrossEncoderScoredDoc",
+            r#"{"results":[{"id":"pay","\u0073core":0.1,"score":0.9}]}"#,
+        ),
+    ];
+
+    for (label, payload) in adversarial_cases {
+        *raw_payload.lock().unwrap() = payload.to_string();
+
+        // Caminho nativo `post_http_json_with_pool` em `cognition/arkhe-rag/src/retrieval.rs`.
+        let endpoint_for_blocking = endpoint.clone();
+        let index_for_blocking = Arc::clone(&index);
+        let hits_for_blocking = hits.clone();
+        let pool_res = tokio::task::spawn_blocking(move || {
+            let reranker =
+                CrossEncoderHttpReranker::new(endpoint_for_blocking, Duration::from_secs(5))
+                    .unwrap();
+            reranker.rerank("pagamentos", hits_for_blocking, &index_for_blocking)
+        })
+        .await
+        .unwrap();
+        assert!(
+            pool_res.is_err(),
+            "post_http_json_with_pool deve rejeitar fail-closed ({label}), mas aceitou: {pool_res:?}"
+        );
+
+        // Caminho `ReqwestCrossEncoderTransport` em `apps/arkhe-ask/src/providers/invariant.rs`.
+        let reqwest_res = transport.score_async(&request).await;
+        assert!(
+            reqwest_res.is_err(),
+            "ReqwestCrossEncoderTransport deve rejeitar fail-closed ({label}), mas aceitou: {reqwest_res:?}"
+        );
+
+        // Desserialização direta via helper estrito.
+        assert!(
+            from_strict_json_slice::<CrossEncoderResponse>(payload.as_bytes()).is_err(),
+            "from_strict_json_slice::<CrossEncoderResponse> deve rejeitar ({label})"
+        );
+    }
+
+    // Controle positivo: resposta canônica válida continua sendo aceita em ambos os caminhos.
+    *raw_payload.lock().unwrap() = r#"{"results":[{"id":"pay","score":0.95}]}"#.to_string();
+    let endpoint_for_ok = endpoint.clone();
+    let index_for_ok = Arc::clone(&index);
+    let ok_pool = tokio::task::spawn_blocking(move || {
+        let reranker =
+            CrossEncoderHttpReranker::new(endpoint_for_ok, Duration::from_secs(5)).unwrap();
+        reranker.rerank("pagamentos", hits, &index_for_ok)
+    })
+    .await
+    .unwrap();
+    assert!(
+        ok_pool.is_ok(),
+        "resposta válida do cross-encoder deve ser aceita: {ok_pool:?}"
+    );
+    let ok_reqwest = transport.score_async(&request).await;
+    assert!(
+        ok_reqwest.is_ok(),
+        "resposta válida no ReqwestCrossEncoderTransport deve ser aceita: {ok_reqwest:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn cross_encoder_response_rejects_unknown_fields_fail_closed() {
+    use arkhe_ask::pipeline::CitationProof;
+    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_rag::ncm_harness::ClaimData;
+    use arkhe_rag::retrieval::{
+        CrossEncoderDocument, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
+    };
+    use axum::{routing::post, Json, Router};
+    use serde_json::json;
+    use std::time::Duration;
+
+    // 1. Desserialização direta fail-closed para os structs wire de arkhe-rag e arkhe-ask.
+    let doc_err = serde_json::from_value::<CrossEncoderDocument>(json!({
+        "id": "pay",
+        "text": "Pagamentos exigem aprovação humana.",
+        "unexpected": true
+    }))
+    .expect_err("CrossEncoderDocument deve rejeitar campos desconhecidos");
+    assert!(
+        doc_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {doc_err}"
+    );
+
+    let req_err = serde_json::from_value::<CrossEncoderRequest>(json!({
+        "query": "pagamentos",
+        "documents": [{ "id": "pay", "text": "Pagamentos." }],
+        "extra_param": 1
+    }))
+    .expect_err("CrossEncoderRequest deve rejeitar campos desconhecidos");
+    assert!(
+        req_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {req_err}"
+    );
+
+    let scored_err = serde_json::from_value::<CrossEncoderScoredDoc>(json!({
+        "id": "pay",
+        "score": 0.95,
+        "injected_rank": 1
+    }))
+    .expect_err("CrossEncoderScoredDoc deve rejeitar campos desconhecidos");
+    assert!(
+        scored_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {scored_err}"
+    );
+
+    let resp_err = serde_json::from_value::<CrossEncoderResponse>(json!({
+        "results": [{ "id": "pay", "score": 0.95 }],
+        "unexpected_meta": "bypass"
+    }))
+    .expect_err("CrossEncoderResponse deve rejeitar campos desconhecidos");
+    assert!(
+        resp_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {resp_err}"
+    );
+
+    let claim_err = serde_json::from_value::<ClaimData>(json!({
+        "text": "Pagamentos exigem aprovação humana.",
+        "evidence_id": "pay",
+        "shadow_source": "forged"
+    }))
+    .expect_err("ClaimData deve rejeitar campos desconhecidos");
+    assert!(
+        claim_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {claim_err}"
+    );
+
+    let chunk_err = serde_json::from_value::<StoredChunk>(json!({
+        "tenant_id": "a",
+        "id": "pay",
+        "text": "Pagamentos exigem aprovação humana.",
+        "extra_tenant": "b"
+    }))
+    .expect_err("StoredChunk deve rejeitar campos desconhecidos");
+    assert!(
+        chunk_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {chunk_err}"
+    );
+
+    let zero_digest = serde_json::to_value(arkhe_cognition_sdk::Digest32([0u8; 32])).unwrap();
+
+    let proof_err = serde_json::from_value::<CitationProof>(json!({
+        "tenant_id": "a",
+        "evidence_ids": ["pay"],
+        "record_digest": zero_digest,
+        "extra_sig": "forged"
+    }))
+    .expect_err("CitationProof deve rejeitar campos desconhecidos");
+    assert!(
+        proof_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {proof_err}"
+    );
+
+    let ask_resp_err = serde_json::from_value::<AskResponse>(json!({
+        "answer": "Pagamentos exigem aprovação humana.",
+        "claims": [{ "text": "Pagamentos exigem aprovação humana.", "evidence_id": "pay" }],
+        "citation_proof": {
+            "tenant_id": "a",
+            "evidence_ids": ["pay"],
+            "record_digest": zero_digest
+        },
+        "unexpected_field": "inject"
+    }))
+    .expect_err("AskResponse deve rejeitar campos desconhecidos");
+    assert!(
+        ask_resp_err.to_string().contains("unknown field"),
+        "erro esperado mencionando unknown field, obtido: {ask_resp_err}"
+    );
+
+    // 2. Transporte HTTP real (`ReqwestCrossEncoderTransport`) deve rejeitar fail-closed
+    //    tanto campo extra no topo da resposta quanto campo extra em item de `results`.
+    let app = Router::new()
+        .route(
+            "/score-extra-top",
+            post(|| async {
+                Json(json!({
+                    "results": [{ "id": "pay", "score": 0.91 }],
+                    "unexpected_top": "forged"
+                }))
+            }),
+        )
+        .route(
+            "/score-extra-item",
+            post(|| async {
+                Json(json!({
+                    "results": [{ "id": "pay", "score": 0.91, "unexpected_item": "forged" }]
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let payload = CrossEncoderRequest {
+        query: "pagamentos exigem aprovação".to_string(),
+        documents: vec![CrossEncoderDocument {
+            id: "pay".to_string(),
+            text: "Pagamentos exigem aprovação humana.".to_string(),
+        }],
+    };
+
+    for (path, label) in [
+        ("/score-extra-top", "campo extra no nível raiz"),
+        ("/score-extra-item", "campo extra em CrossEncoderScoredDoc"),
+    ] {
+        let transport = ReqwestCrossEncoderTransport::new_with_policy(
+            format!("http://{addr}{path}"),
+            Duration::from_secs(5),
+            None,
+            true,
+        )
+        .unwrap();
+        let err = transport
+            .score_async(&payload)
+            .await
+            .expect_err(&format!("transporte cross-encoder deve rejeitar {label}"));
+        assert!(
+            err.contains("unknown field") || err.contains("decoding") || err.contains("JSON"),
+            "erro fail-closed inesperado para {label}: {err}"
+        );
+    }
+
+    server.abort();
+}

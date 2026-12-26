@@ -189,7 +189,7 @@ def _make_governance_fixture(
 ) -> dict[str, Any]:
     authority_priv, authority_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub])
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-oversight-v1",
         policy_authority_id="p0-oversight-authority",
         allowed_scopes=("bounded_operational_execution",),

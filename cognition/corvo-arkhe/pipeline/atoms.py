@@ -18,7 +18,6 @@ motivo, porque a historia tem de ser completa pra identidade ser auditavel.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import re
@@ -27,6 +26,8 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import patterns as P  # noqa: E402
+
+import contracts as C  # noqa: E402
 
 try:
     import blake3 as _b3
@@ -159,7 +160,7 @@ def run(out_dir):
     topic_epoch = defaultdict(Counter)
     with open(norm_path, encoding="utf-8") as fh:
         for raw in fh:
-            r = json.loads(raw)
+            r = C.loads_strict_json(raw)
             for t in r["topics"]:
                 topic_epoch[t][r["epoch"]] += 1
             if not r["fp"]:
@@ -262,20 +263,23 @@ def run(out_dir):
     def dump(path, lst):
         with open(path, "w", encoding="utf-8") as fh:
             for a in lst:
-                fh.write(json.dumps(a, ensure_ascii=False) + "\n")
+                fh.write(C.dumps_strict_json(a) + "\n")
 
     dump(os.path.join(mem_dir, "atoms.jsonl"), atoms_pub)
     dump(os.path.join(mem_dir, "atoms.restricted.jsonl"), atoms_res)
 
     with open(os.path.join(mem_dir, "topics.json"), "w", encoding="utf-8") as fh:
-        json.dump(
-            {
-                "note": "epoca = decil da posicao no corpus (tempo ordinal, nao data)",
-                "topic_by_epoch": {t: dict(sorted(c.items())) for t, c in topic_epoch.items()},
-            },
-            fh,
-            ensure_ascii=False,
-            indent=2,
+        fh.write(
+            C.dumps_strict_json(
+                {
+                    "note": "epoca = decil da posicao no corpus (tempo ordinal, nao data)",
+                    "topic_by_epoch": {
+                        t: {str(ep): cnt for ep, cnt in sorted(c.items())}
+                        for t, c in topic_epoch.items()
+                    },
+                },
+                indent=2,
+            )
         )
 
     # indice invertido sobre os atomos ADMITIDOS do tier publico
@@ -289,14 +293,14 @@ def run(out_dir):
             inv[w].append(a["atom_id"])
     inv = {w: ids for w, ids in inv.items() if len(ids) <= 400}
     with open(os.path.join(mem_dir, "index.json"), "w", encoding="utf-8") as fh:
-        json.dump(
-            {
-                "note": "token -> atom_id, apenas atomos Allow do tier publico",
-                "tokens": len(inv),
-                "index": inv,
-            },
-            fh,
-            ensure_ascii=False,
+        fh.write(
+            C.dumps_strict_json(
+                {
+                    "note": "token -> atom_id, apenas atomos Allow do tier publico",
+                    "tokens": len(inv),
+                    "index": inv,
+                }
+            )
         )
 
     print(f"[atoms] grupos: {len(groups)}")

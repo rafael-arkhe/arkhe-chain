@@ -525,7 +525,7 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
             gate_id="A-G8",
         )
 
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-aaca-e2e-v1",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("bounded_operational_execution",),
@@ -705,3 +705,309 @@ def test_ast_guard_forbids_duplicate_ece_or_conformal_report_definitions() -> No
         "Redefinição paralela de EceReport/ConformalCoverageReport proibida fora de "
         f"{canonical_file}: {violations}"
     )
+
+
+def test_single_source_of_truth_no_duplicate_asm_or_belief_modules() -> None:
+    """Guarda AST F2/M1: garante fonte única de ASM e `BeliefState` em `autonomous_state_management.py`."""
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    canonical_file = "autonomous_state_management.py"
+    deleted_legacy_module = runtime_pkg_dir / "autonomous_state_manager.py"
+
+    assert not deleted_legacy_module.exists(), (
+        f"Módulo paralelo legado deve permanecer deletado: {deleted_legacy_module}"
+    )
+
+    canonical_symbols = {
+        "BeliefKind",
+        "BeliefRecord",
+        "BeliefConflictRecord",
+        "BeliefStateSnapshot",
+        "BeliefStateStore",
+        "BeliefStateError",
+        "InMemoryBeliefStateStore",
+        "AutonomousStateController",
+        "WormGraphAsmStateManager",
+    }
+
+    canonical_defined: set[str] = set()
+    duplicate_definitions: list[str] = []
+    legacy_imports: list[str] = []
+
+    for py_file in sorted(runtime_pkg_dir.rglob("*.py")):
+        rel = py_file.relative_to(runtime_pkg_dir).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in canonical_symbols:
+                if py_file.name == canonical_file:
+                    canonical_defined.add(node.name)
+                else:
+                    duplicate_definitions.append(f"{rel}:{node.lineno}: class {node.name}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "autonomous_state_manager" in alias.name:
+                        legacy_imports.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if "autonomous_state_manager" in mod:
+                    legacy_imports.append(f"{rel}:{node.lineno}: from {mod} import ...")
+
+    assert canonical_symbols.issubset(canonical_defined), (
+        f"Contratos canônicos ASM/BeliefState ausentes em {canonical_file}: "
+        f"faltando {sorted(canonical_symbols - canonical_defined)}"
+    )
+    assert not duplicate_definitions, (
+        f"Definições paralelas de ASM/BeliefState proibidas fora de {canonical_file}: "
+        f"{duplicate_definitions}"
+    )
+    assert not legacy_imports, (
+        f"Imports proibidos do módulo deletado `autonomous_state_manager`: {legacy_imports}"
+    )
+
+
+def test_orchestrator_consumes_pinned_model_manifest_and_rejects_unpinned(tmp_path: Path) -> None:
+    """Teste em consumidor INT-04 (M2 -> M3): consome pin verificável e rejeita unpinned/revogado/autoridade."""
+    from dataclasses import replace
+    from typing import Any
+
+    from arkhe_runtime.model_artifact_manifest import (
+        REASON_MODEL_AUTHORITY_VIOLATION,
+        REASON_MODEL_DIGEST_MISMATCH,
+        REASON_MODEL_REVOKED_IN_REGISTRY,
+        REASON_MUTABLE_MODEL_ALIAS_REJECTED,
+        REASON_UNPINNED_MODEL_REJECTED,
+        ModelArtifactManifest,
+        ModelArtifactManifestError,
+        ModelInferenceProposal,
+        ModelRegistryLifecycleError,
+        PretrainingArchitectureMetadata,
+        QatProfileMetadata,
+        ResolvedModelArtifact,
+        VerifiedModelPinSpec,
+    )
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+
+    repo_root = Path(__file__).resolve().parents[3]
+    assert not (repo_root / "models" / "pins" / "unpinned.toml").exists(), (
+        "models/pins/unpinned.toml deve permanecer removido (INT-04)"
+    )
+    assert (repo_root / "models" / "pins" / "verified-baseline.toml").is_file()
+
+    pin_spec = VerifiedModelPinSpec.from_client_toml(repo_root / "models" / "client.toml")
+    assert pin_spec.holds_keys is False
+    assert pin_spec.writes_evidence is False
+    assert pin_spec.releases_effect is False
+
+    manifest = ModelArtifactManifest(
+        model_id=pin_spec.pin_id,
+        model_version=pin_spec.model_version,
+        scale_tier="10M",
+        architecture=PretrainingArchitectureMetadata(
+            attention_type="GQA",
+            qk_norm=True,
+            rope_enabled=True,
+            rope_theta=10000.0,
+            d_model=256,
+            n_layers=4,
+            n_heads=8,
+            n_kv_heads=2,
+            ffn_hidden_dim=1024,
+            vocab_size=32768,
+            max_seq_len=1024,
+            total_params=10_000_000,
+            active_params=10_000_000,
+            mup_enabled=True,
+        ),
+        qat_profile=QatProfileMetadata(
+            scheme="1.58-bit/BitLLM",
+            weight_bits=1.58,
+            quantization_levels=(-1, 0, 1),
+            absmean_scaling=True,
+            quantized_layer_count=4,
+            quantized_params=8_000_000,
+            export_digest="b" * 64,
+        ),
+        weights_sha256=pin_spec.weights_sha256,
+        dataset_manifest_blake3="a" * 64,
+        mup_coordinate_digest="c" * 64,
+        shard_report_digest="d" * 64,
+        arch_contract_digest="e" * 64,
+        tokenizer_digest=pin_spec.tokenizer_digest,
+        seed=42,
+    )
+
+    class _PinnedRegistryAdapter:
+        def __init__(self, m: ModelArtifactManifest, *, revoked: bool = False) -> None:
+            self._manifest = m
+            self._revoked = revoked
+
+        def resolve(
+            self,
+            model_id: str | None = None,
+            *,
+            expected_weights_sha256: str | None = None,
+            weights_bytes: bytes | None = None,
+        ) -> ResolvedModelArtifact:
+            if self._revoked or model_id != self._manifest.model_id:
+                raise ModelRegistryLifecycleError(
+                    f"modelo '{model_id}' revogado ou ausente no ModelRegistry",
+                    reason="model_revoked_or_missing",
+                )
+            if (
+                expected_weights_sha256 is not None
+                and expected_weights_sha256.lower() != self._manifest.weights_sha256.lower()
+            ):
+                raise ModelRegistryLifecycleError(
+                    "digest divergente no ModelRegistry",
+                    reason="digest_mismatch",
+                )
+            return ResolvedModelArtifact(
+                manifest=self._manifest,
+                pin_record=None,
+                promotion_record=None,
+                weights_sha256=self._manifest.weights_sha256,
+                manifest_digest=self._manifest.weights_sha256,
+                verified=True,
+            )
+
+    registry = _PinnedRegistryAdapter(manifest)
+
+    class _CountingProposalClient:
+        def __init__(
+            self,
+            spec: VerifiedModelPinSpec,
+            *,
+            holds_keys: bool = False,
+            writes_evidence: bool = False,
+            releases_effect: bool = False,
+        ) -> None:
+            self._spec = spec
+            self.holds_keys = holds_keys
+            self.writes_evidence = writes_evidence
+            self.releases_effect = releases_effect
+            self.calls = 0
+
+        @property
+        def pin_spec(self) -> VerifiedModelPinSpec:
+            return self._spec
+
+        def propose(self, *, prompt: str, context: dict[str, Any]) -> ModelInferenceProposal:
+            self.calls += 1
+            return ModelInferenceProposal(
+                model_id=self._spec.pin_id,
+                model_version=self._spec.model_version,
+                weights_sha256=self._spec.weights_sha256,
+                suggested_action="HOLD",
+                confidence_bps=8_500,
+                rationale=f"proposal_only:{prompt}:{context.get('anchor')}",
+                holds_keys=False,
+                writes_evidence=False,
+                releases_effect=False,
+            )
+
+    telemetry = {
+        "battery": 0.9,
+        "temp": 34.0,
+        "cpu_load": 0.25,
+        "memory_pressure": 0.2,
+        "stability": 0.95,
+    }
+
+    # 1. Caminho válido: pin verificável + manifesto + ModelRegistry -> proposta sem autoridade.
+    good_client = _CountingProposalClient(pin_spec)
+    cycle = AgenticCognitiveCycle(
+        identity="int04-verified-node",
+        checkpoint_db_path=tmp_path / "ckpt-ok.db",
+        allow_simulation_fallback=True,
+        model_client=good_client,
+        model_manifest=manifest,
+        model_registry=registry,
+        require_pinned_model=True,
+    )
+    decision = cycle.decide(telemetry)
+    assert good_client.calls == 1
+    proposal = decision["model_proposal"]
+    assert isinstance(proposal, ModelInferenceProposal)
+    assert proposal.model_id == pin_spec.pin_id
+    assert proposal.weights_sha256 == pin_spec.weights_sha256
+    assert proposal.holds_keys is False
+    assert proposal.writes_evidence is False
+    assert proposal.releases_effect is False
+
+    # 2. Rejeição fail-closed: unpinned.
+    unpinned_spec = replace(pin_spec, pin_id="unpinned", snapshot="")
+    with pytest.raises(ModelArtifactManifestError) as exc_unpinned:
+        AgenticCognitiveCycle(
+            identity="int04-unpinned",
+            checkpoint_db_path=tmp_path / "ckpt-unpinned.db",
+            allow_simulation_fallback=True,
+            model_client=_CountingProposalClient(unpinned_spec),
+            model_manifest=manifest,
+            require_pinned_model=True,
+        ).decide(telemetry)
+    assert exc_unpinned.value.reason == REASON_UNPINNED_MODEL_REJECTED
+
+    # 3. Rejeição fail-closed: alias mutável ("latest").
+    mutable_spec = replace(pin_spec, model_version="latest")
+    with pytest.raises(ModelArtifactManifestError) as exc_mutable:
+        AgenticCognitiveCycle(
+            identity="int04-mutable",
+            checkpoint_db_path=tmp_path / "ckpt-mutable.db",
+            allow_simulation_fallback=True,
+            model_client=_CountingProposalClient(mutable_spec),
+            require_pinned_model=True,
+        ).decide(telemetry)
+    assert exc_mutable.value.reason == REASON_MUTABLE_MODEL_ALIAS_REJECTED
+
+    # 4. Rejeição fail-closed: modelo revogado no ModelRegistry.
+    with pytest.raises(ModelArtifactManifestError) as exc_revoked:
+        AgenticCognitiveCycle(
+            identity="int04-revoked",
+            checkpoint_db_path=tmp_path / "ckpt-revoked.db",
+            allow_simulation_fallback=True,
+            model_client=_CountingProposalClient(pin_spec),
+            model_manifest=manifest,
+            revoked_model_ids=(pin_spec.pin_id,),
+            require_pinned_model=True,
+        ).decide(telemetry)
+    assert exc_revoked.value.reason == REASON_MODEL_REVOKED_IN_REGISTRY
+
+    # 5. Rejeição fail-closed: digest divergente contra ModelArtifactManifest.
+    divergent_manifest = replace(manifest, weights_sha256="a" * 64)
+    with pytest.raises(ModelArtifactManifestError) as exc_digest:
+        AgenticCognitiveCycle(
+            identity="int04-digest",
+            checkpoint_db_path=tmp_path / "ckpt-digest.db",
+            allow_simulation_fallback=True,
+            model_client=_CountingProposalClient(pin_spec),
+            model_manifest=divergent_manifest,
+            require_pinned_model=True,
+        ).decide(telemetry)
+    assert exc_digest.value.reason == REASON_MODEL_DIGEST_MISMATCH
+
+    # 6. Rejeição fail-closed: violação da barreira de não-autoridade (holds_keys/writes_evidence/releases_effect).
+    for kwargs in (
+        {"holds_keys": True},
+        {"writes_evidence": True},
+        {"releases_effect": True},
+    ):
+        with pytest.raises(ModelArtifactManifestError) as exc_auth:
+            AgenticCognitiveCycle(
+                identity="int04-auth",
+                checkpoint_db_path=tmp_path / f"ckpt-auth-{next(iter(kwargs))}.db",
+                allow_simulation_fallback=True,
+                model_client=_CountingProposalClient(pin_spec, **kwargs),
+                model_manifest=manifest,
+                require_pinned_model=True,
+            ).decide(telemetry)
+        assert exc_auth.value.reason == REASON_MODEL_AUTHORITY_VIOLATION
+
+    # 7. Rejeição fail-closed: require_pinned_model=True sem model_client (sem fallback implícito).
+    with pytest.raises(ModelArtifactManifestError) as exc_missing:
+        AgenticCognitiveCycle(
+            identity="int04-missing",
+            checkpoint_db_path=tmp_path / "ckpt-missing.db",
+            allow_simulation_fallback=True,
+            model_client=None,
+            require_pinned_model=True,
+        ).decide(telemetry)
+    assert exc_missing.value.reason == REASON_UNPINNED_MODEL_REJECTED

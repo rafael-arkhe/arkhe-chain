@@ -63,6 +63,7 @@ pub struct TeleologicalVerdict {
 
 /// Outcome emitted by the Rust L4 `L4GovernanceGate` enforcement boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateDecision {
     pub allowed: bool,
     pub action: GateAction,

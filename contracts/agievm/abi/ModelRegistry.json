@@ -1410,6 +1410,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "requiresProvenanceAndIntegrityOnActivate",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
       "name": "resolve",
       "outputs": [
         {
@@ -2785,7 +2804,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "c7755f530f19200ef8d14ef58bdf0a51591fd9590f3df7608006a4b3ca601e1a",
+  "abi_sha256": "dbc02e8c55fa2e4ae97405aece49954c77faf2a5992e738565eac6183bc5c934",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

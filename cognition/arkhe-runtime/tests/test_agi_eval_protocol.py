@@ -2523,7 +2523,8 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     for item_id in ("C1", "C3", "C4", "D2", "E2"):
         assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items[item_id].evidence)
 
-    # (b) Remover o recibo de C1 falha fechado na verificação executável.
+    # (b) Remover o recibo de C1 falha fechado na verificação executável de um scorecard Nível 3
+    # e degrada fail-closed C1 (e Dim C) para Nível 2 na construção dinâmica do scorecard padrão.
     receipts_without_c1 = tuple(
         r
         for r in default_receipts
@@ -2534,9 +2535,22 @@ def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_
     )
     assert len(receipts_without_c1) == len(default_receipts) - 1
     with pytest.raises(PatchworkAuditError) as exc_missing_c1:
-        verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts_without_c1)
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            scorecard=scorecard,
+            execution_receipts=receipts_without_c1,
+        )
     assert exc_missing_c1.value.reason == "missing_or_unverified_execution_receipt"
     assert exc_missing_c1.value.item_id == "C1"
+
+    degraded_without_c1 = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=receipts_without_c1,
+    )
+    assert degraded_without_c1.items["C1"].level == 2
+    assert degraded_without_c1.dimension_scores()["C"] == 2
+    assert degraded_without_c1.items["C2"].level == 0
+    assert degraded_without_c1.global_agi_validated is False
 
     # (c) Promover D4 ou G1 para Nível 3 sem GateEvidenceBundle + EvaluatorKeyRegistry reais falha com
     # REASON_AACA_EPISTEMIC_FLOOR_VIOLATION, e passa somente com bundle real (>= EMPIRICALLY_TESTED).
@@ -2945,3 +2959,379 @@ def test_patchwork_audit_dim_e_level3_requires_valid_e1_e3_e4_receipts() -> None
         with pytest.raises(PatchworkAuditError) as exc_tampered:
             verify_patchwork_scorecard_gate(repo_root, execution_receipts=tampered_receipts)
         assert exc_tampered.value.reason == "missing_or_unverified_execution_receipt"
+
+
+def test_patchwork_scorecard_promotes_non_aaca_items_from_verified_receipts_and_degrades_fail_closed() -> (
+    None
+):
+    """Consumidor: promove itens não-AACA/não-C2 (A1–A5, H1–H4) via recibos verificados, degrada C1/D2 sem recibo para nível 2 e preserva C2=0."""
+    from arkhe_runtime.patchwork_audit import (
+        AACA_BOUND_PATCHWORK_ITEMS,
+        PATCHWORK_V2_ITEM_IDS,
+        RECEIPT_PROMOTABLE_PATCHWORK_ITEMS,
+        ExecutionEvidenceReceipt,
+        build_default_execution_receipts,
+        build_default_patchwork_scorecard_v2,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+
+    # 0. Contrato de partição exata dos 36 itens: RECEIPT_PROMOTABLE ⊔ AACA_BOUND ⊔ {"C2"} == 36 itens.
+    assert RECEIPT_PROMOTABLE_PATCHWORK_ITEMS.isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
+    assert "C2" not in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
+    assert "C2" not in AACA_BOUND_PATCHWORK_ITEMS
+    assert (RECEIPT_PROMOTABLE_PATCHWORK_ITEMS | AACA_BOUND_PATCHWORK_ITEMS | {"C2"}) == frozenset(
+        PATCHWORK_V2_ITEM_IDS
+    )
+    assert len(PATCHWORK_V2_ITEM_IDS) == 36
+
+    default_receipts = build_default_execution_receipts()
+    baseline = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=default_receipts,
+    )
+
+    # 1. Passa ExecutionEvidenceReceipts válidos (multi_seed=True / cross_domain=True) cobrindo H1–H4 e A1–A5
+    # e verifica promoção para nível 3 (dimension_scores()["H"] == 3 e dimension_scores()["A"] == 3).
+    dim_a_tests = tuple(
+        dict.fromkeys(
+            f"{ref.test_path}::{ref.test_name}"
+            for item_id in ("A1", "A2", "A3", "A4", "A5")
+            for ref in baseline.items[item_id].evidence
+        )
+    )
+    dim_h_tests = tuple(
+        dict.fromkeys(
+            f"{ref.test_path}::{ref.test_name}"
+            for item_id in ("H1", "H2", "H3", "H4")
+            for ref in baseline.items[item_id].evidence
+        )
+    )
+    dim_a_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        git_commit="7f86581de",
+        passed_tests=dim_a_tests,
+        failed_tests=(),
+        multi_seed=True,
+    )
+    dim_h_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        git_commit="7f86581de",
+        passed_tests=dim_h_tests,
+        failed_tests=(),
+        cross_domain=True,
+    )
+    promoted = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=(*default_receipts, dim_a_receipt, dim_h_receipt),
+    )
+    for item_id in ("A1", "A2", "A3", "A4", "A5", "H1", "H2", "H3", "H4"):
+        assert promoted.items[item_id].level == 3
+        assert all(len(ref.evidence_digest) == 64 for ref in promoted.items[item_id].evidence)
+    assert promoted.dimension_scores()["A"] == 3
+    assert promoted.dimension_scores()["H"] == 3
+    assert promoted.items["C2"].level == 0
+    assert promoted.global_agi_validated is False
+
+    # 2. Omitir recibo de C1 ou D2 degrada fail-closed para nível 2 (em vez de manter nível 3 hardcoded).
+    receipts_without_c1 = tuple(
+        r
+        for r in default_receipts
+        if not any(
+            "test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion" in t
+            for t in r.passed_tests
+        )
+    )
+    assert len(receipts_without_c1) == len(default_receipts) - 1
+    degraded_c1 = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=receipts_without_c1,
+    )
+    assert degraded_c1.items["C1"].level == 2
+    assert degraded_c1.dimension_scores()["C"] == 2
+    assert degraded_c1.items["C3"].level == 3
+    assert degraded_c1.items["C4"].level == 3
+    assert degraded_c1.items["C2"].level == 0
+    assert degraded_c1.global_agi_validated is False
+
+    receipts_without_d2 = tuple(
+        r
+        for r in default_receipts
+        if not any(
+            "test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier" in t
+            for t in r.passed_tests
+        )
+    )
+    assert len(receipts_without_d2) == len(default_receipts) - 1
+    degraded_d2 = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=receipts_without_d2,
+    )
+    assert degraded_d2.items["D2"].level == 2
+    assert degraded_d2.items["C2"].level == 0
+    assert degraded_d2.global_agi_validated is False
+
+    # 3. Mesmo passando recibo válido cobrindo C2, items["C2"].level == 0 e global_agi_validated is False são preservados.
+    c2_tests = tuple(f"{ref.test_path}::{ref.test_name}" for ref in baseline.items["C2"].evidence)
+    c2_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        git_commit="7f86581de",
+        passed_tests=c2_tests,
+        failed_tests=(),
+        multi_seed=True,
+        cross_domain=True,
+    )
+    with_c2_receipt = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=(*default_receipts, c2_receipt),
+    )
+    assert with_c2_receipt.items["C2"].level == 0
+    assert with_c2_receipt.to_dict()["c2_score"] == 0
+    assert with_c2_receipt.global_agi_validated is False
+
+
+def _write_sample_junit_xml(
+    path: Path,
+    test_ids: tuple[str, ...],
+    *,
+    extra_case_xml: str = "",
+) -> None:
+    """Escreve um relatório JUnit XML compatível com `pytest --junitxml=...` para os `test_ids` informados."""
+    cases: list[str] = []
+    for test_id in test_ids:
+        test_path, test_name = test_id.split("::", 1)
+        classname = test_path.removesuffix(".py").replace("/", ".")
+        cases.append(f'<testcase classname="{classname}" name="{test_name}" time="0.010" />')
+    total = len(cases) + (1 if extra_case_xml else 0)
+    body = "".join(cases) + extra_case_xml
+    xml_text = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        f'<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="{total}" time="0.100">'
+        f"{body}"
+        "</testsuite></testsuites>"
+    )
+    path.write_text(xml_text, encoding="utf-8")
+
+
+def test_required_test_ids_covers_dim_a_and_dim_h_items() -> None:
+    """Consumidor: `derive_required_test_ids_by_item()` cobre exatamente os 29 itens promotáveis (incluindo A1–A5 e H2–H4)."""
+    from arkhe_runtime.patchwork_audit import (
+        AACA_BOUND_PATCHWORK_ITEMS,
+        EXECUTION_RECEIPT_REQUIRED_TEST_IDS,
+        RECEIPT_PROMOTABLE_PATCHWORK_ITEMS,
+        build_default_patchwork_scorecard_v2,
+        derive_required_test_ids_by_item,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    derived = derive_required_test_ids_by_item()
+    assert set(derived.keys()) == set(RECEIPT_PROMOTABLE_PATCHWORK_ITEMS)
+    assert len(derived) == 29
+    assert "C2" not in derived
+    assert set(derived.keys()).isdisjoint(AACA_BOUND_PATCHWORK_ITEMS)
+
+    # A1–A5 e H1–H4 (incluindo H2–H4) devem estar cobertos com test_ids não vazios.
+    for item_id in ("A1", "A2", "A3", "A4", "A5", "H1", "H2", "H3", "H4"):
+        assert item_id in derived
+        assert len(derived[item_id]) >= 1
+        assert all("::" in tid for tid in derived[item_id])
+
+    # Deve corresponder 1:1 às evidências canônicas do scorecard e ao alias derivado EXECUTION_RECEIPT_REQUIRED_TEST_IDS.
+    baseline = build_default_patchwork_scorecard_v2(repo_root=repo_root, execution_receipts=())
+    for item_id in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS:
+        expected_ids = tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in baseline.items[item_id].evidence
+        )
+        assert derived[item_id] == expected_ids
+        assert EXECUTION_RECEIPT_REQUIRED_TEST_IDS[item_id] == expected_ids
+
+
+def test_build_execution_receipt_from_junit_xml_fails_closed_on_failed_or_skipped(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: rejeita XML malformado, <failure>, <error>, <skipped>, suíte vazia e test_id ausente."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_execution_receipt_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    required = derive_required_test_ids_by_item()
+    e1_ids = required["E1"]
+
+    # 1. XML malformado -> fail-closed.
+    malformed = tmp_path / "malformed.xml"
+    malformed.write_text("<testsuites><testsuite><testcase", encoding="utf-8")
+    with pytest.raises(PatchworkAuditError) as exc_malformed:
+        build_execution_receipt_from_junit_xml(
+            malformed,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=malformed.xml",
+        )
+    assert exc_malformed.value.reason == "invalid_junit_xml"
+
+    # 2. <failure>, <error> e <skipped> -> fail-closed.
+    for tag, expected_reason in (
+        ("failure", "junit_xml_contains_failures_or_skipped"),
+        ("error", "junit_xml_contains_failures_or_skipped"),
+        ("skipped", "junit_xml_contains_failures_or_skipped"),
+    ):
+        bad_xml = tmp_path / f"with_{tag}.xml"
+        _write_sample_junit_xml(
+            bad_xml,
+            e1_ids,
+            extra_case_xml=(
+                f'<testcase classname="cognition.arkhe-runtime.tests.test_extra" name="test_bad" time="0.001">'
+                f'<{tag} message="boom">details</{tag}>'
+                "</testcase>"
+            ),
+        )
+        with pytest.raises(PatchworkAuditError) as exc_bad:
+            build_execution_receipt_from_junit_xml(
+                bad_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command="pytest --junitxml=bad.xml",
+            )
+        assert exc_bad.value.reason == expected_reason
+
+    # 3. Suíte vazia (tests="0") -> fail-closed.
+    empty_xml = tmp_path / "empty.xml"
+    empty_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites><testsuite name="pytest" tests="0" failures="0" errors="0" skipped="0" /></testsuites>',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_empty:
+        build_execution_receipt_from_junit_xml(
+            empty_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=empty.xml",
+        )
+    assert exc_empty.value.reason == "empty_junit_testsuite"
+
+    # 4. Ausência de qualquer test_id exigido para o item -> fail-closed.
+    partial_xml = tmp_path / "partial.xml"
+    _write_sample_junit_xml(partial_xml, e1_ids[:1])
+    with pytest.raises(PatchworkAuditError) as exc_missing:
+        build_execution_receipt_from_junit_xml(
+            partial_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=partial.xml",
+        )
+    assert exc_missing.value.reason == "missing_required_junit_test_id"
+    assert exc_missing.value.item_id == "E1"
+
+    # 5. Item C2 ou desconhecido -> fail-closed.
+    valid_e1_xml = tmp_path / "valid_e1.xml"
+    _write_sample_junit_xml(valid_e1_xml, e1_ids)
+    with pytest.raises(PatchworkAuditError) as exc_c2:
+        build_execution_receipt_from_junit_xml(
+            valid_e1_xml,
+            item_ids=("C2",),
+            git_commit="abc1234",
+            suite_name="dim-c",
+            command="pytest --junitxml=valid_e1.xml",
+        )
+    assert exc_c2.value.reason == "invalid_receipt_promotable_item"
+
+
+def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Path) -> None:
+    """Consumidor E2E: gera PatchworkEvidenceManifest F0.1 via API e CLI `--emit-manifest`, faz round-trip e valida no gate."""
+    from arkhe_runtime.eval_receipt import canonical_json_bytes
+    from arkhe_runtime.patchwork_audit import (
+        build_manifest_from_junit_xml,
+        derive_required_test_ids_by_item,
+        load_execution_receipts_from_manifest,
+        load_patchwork_evidence_manifest_file,
+        verify_patchwork_scorecard_gate,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        main as patchwork_audit_main,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    required = derive_required_test_ids_by_item()
+    target_items = ("A1", "A2", "A3", "A4", "A5", "H1", "H2", "H3", "H4")
+    all_target_test_ids = tuple(
+        dict.fromkeys(tid for item_id in target_items for tid in required[item_id])
+    )
+
+    junit_xml = tmp_path / "dim_a_h.xml"
+    _write_sample_junit_xml(junit_xml, all_target_test_ids)
+
+    # 1. API direta: gera manifesto F0.1 determinístico.
+    manifest_api = build_manifest_from_junit_xml(
+        junit_xml,
+        item_ids=target_items,
+        git_commit="deadbeef",
+        suite_name="dim-a-h",
+        command="pytest --junitxml=dim_a_h.xml",
+    )
+    assert manifest_api.verify_digest()
+    assert len(manifest_api.receipts) == 1
+    assert manifest_api.receipts[0].verify_digest()
+    assert manifest_api.receipts[0].git_commit == "deadbeef"
+
+    # 2. CLI `--emit-manifest`: gera arquivo JSON canônico F0.1 (NFC+JCS).
+    manifest_path = tmp_path / "patchwork_manifest.json"
+    rc_emit = patchwork_audit_main(
+        [
+            "--emit-manifest",
+            "--junit-xml",
+            str(junit_xml),
+            "--item-ids",
+            ",".join(target_items),
+            "--git-commit",
+            "deadbeef",
+            "--suite-name",
+            "dim-a-h",
+            "--command",
+            "pytest --junitxml=dim_a_h.xml",
+            "--output",
+            str(manifest_path),
+        ]
+    )
+    assert rc_emit == 0
+    raw_bytes = manifest_path.read_bytes()
+    assert raw_bytes == canonical_json_bytes(manifest_api.to_dict())
+
+    # 3. Round-trip via `load_execution_receipts_from_manifest` e `load_patchwork_evidence_manifest_file`.
+    loaded_manifest = load_patchwork_evidence_manifest_file(manifest_path)
+    loaded_receipts = load_execution_receipts_from_manifest(manifest_path)
+    assert loaded_manifest.manifest_digest == manifest_api.manifest_digest
+    assert loaded_receipts == manifest_api.receipts
+
+    # 4. Gate `verify_patchwork_scorecard_gate` promove A1–A5 e H1–H4 ao nível 3 preservando C2=0 e global_agi_validated=False.
+    scorecard = verify_patchwork_scorecard_gate(
+        repo_root,
+        evidence_manifest=loaded_manifest,
+    )
+    for item_id in target_items:
+        assert scorecard.items[item_id].level == 3
+        assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items[item_id].evidence)
+    assert scorecard.dimension_scores()["A"] == 3
+    assert scorecard.dimension_scores()["H"] == 3
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.global_agi_validated is False
+
+    # 5. CLI `--check --receipts-manifest` aprova o manifesto emitido.
+    rc_check = patchwork_audit_main(
+        [
+            "--check",
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_path),
+        ]
+    )
+    assert rc_check == 0

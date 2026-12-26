@@ -28,9 +28,34 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
+_MULTICLOUD_SCRIPTS_DIR = str(
+    Path(__file__).resolve().parents[1] / "ops" / "multicloud" / "scripts"
+)
+if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
+
+from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
+
 MANIFEST_SCHEMA = "arkhe-backup-restore-manifest/v1"
 REPORT_SCHEMA = "arkhe-backup-restore-report/v1"
 CHECKSUM_ALGORITHM = "sha256"
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+TABLE_SNAPSHOT_ALLOWED_KEYS = frozenset({"name", "row_count", "content_sha256"})
+BACKUP_MANIFEST_ALLOWED_KEYS = frozenset(
+    {
+        "schema",
+        "engine",
+        "created_at_utc",
+        "backup_filename",
+        "backup_format",
+        "backup_bytes",
+        "checksum_algorithm",
+        "backup_sha256",
+        "source_target",
+        "total_rows",
+        "tables",
+    }
+)
 
 EngineName = Literal["postgres", "sqlite"]
 ModeName = Literal["verify", "restore-only", "self-test"]
@@ -85,6 +110,12 @@ class TableSnapshot:
             raise FailClosedVerificationError(
                 "INVALID_MANIFEST", "Entrada de tabela no manifesto deve ser um objeto JSON."
             )
+        unknown_keys = sorted(set(raw.keys()) - TABLE_SNAPSHOT_ALLOWED_KEYS)
+        if unknown_keys:
+            raise FailClosedVerificationError(
+                "INVALID_MANIFEST",
+                f"Campos desconhecidos na entrada de tabela do manifesto: {', '.join(unknown_keys)}.",
+            )
         name = raw.get("name")
         row_count = raw.get("row_count")
         content_sha256 = raw.get("content_sha256")
@@ -97,12 +128,12 @@ class TableSnapshot:
                 "INVALID_MANIFEST",
                 f"Contagem de linhas inválida para tabela {name!r} no manifesto.",
             )
-        if not isinstance(content_sha256, str) or len(content_sha256) != 64:
+        if not isinstance(content_sha256, str) or not SHA256_HEX_RE.fullmatch(content_sha256):
             raise FailClosedVerificationError(
                 "INVALID_MANIFEST",
                 f"Digest SHA-256 inválido para tabela {name!r} no manifesto.",
             )
-        return cls(name=name, row_count=row_count, content_sha256=content_sha256)
+        return cls(name=name, row_count=row_count, content_sha256=content_sha256.lower())
 
 
 @dataclass(frozen=True)
@@ -142,6 +173,12 @@ class BackupManifest:
             raise FailClosedVerificationError(
                 "INVALID_MANIFEST", "Manifesto de backup deve ser um objeto JSON."
             )
+        unknown_keys = sorted(set(raw.keys()) - BACKUP_MANIFEST_ALLOWED_KEYS)
+        if unknown_keys:
+            raise FailClosedVerificationError(
+                "INVALID_MANIFEST",
+                f"Campos desconhecidos no manifesto de backup: {', '.join(unknown_keys)}.",
+            )
         schema = raw.get("schema")
         if schema != MANIFEST_SCHEMA:
             raise FailClosedVerificationError(
@@ -165,7 +202,7 @@ class BackupManifest:
                 f"Algoritmo de checksum inválido: esperado {CHECKSUM_ALGORITHM!r}, recebido {checksum_algorithm!r}.",
             )
         backup_sha256 = raw.get("backup_sha256")
-        if not isinstance(backup_sha256, str) or len(backup_sha256) != 64:
+        if not isinstance(backup_sha256, str) or not SHA256_HEX_RE.fullmatch(backup_sha256):
             raise FailClosedVerificationError(
                 "INVALID_MANIFEST", "Campo 'backup_sha256' deve conter 64 caracteres hexadecimais."
             )
@@ -407,8 +444,8 @@ def load_manifest(manifest_path: Path) -> BackupManifest:
             "INVALID_MANIFEST", f"Manifesto de backup inexistente: {manifest_path}"
         )
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = strict_json_load_object(manifest_path)
+    except (OSError, StrictParseError) as exc:
         raise FailClosedVerificationError(
             "INVALID_MANIFEST", f"Falha ao interpretar JSON do manifesto {manifest_path}: {exc}"
         ) from exc

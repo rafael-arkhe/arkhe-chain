@@ -7,9 +7,11 @@ license.workspace = true
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-wormgraph = { path = "../arkhe-wormgraph" }
+hex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 async-trait.workspace = true

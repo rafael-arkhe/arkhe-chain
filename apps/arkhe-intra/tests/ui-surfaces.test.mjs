@@ -159,8 +159,8 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   );
 
   const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
-  assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid #64748b/);
-  assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid #64748b/);
+  assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid var\(--arkhe-input-border\)/);
+  assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid var\(--arkhe-input-border\)/);
 
   const shellChunk = findUiTarballEntry(/^package\/dist\/shell-[^/]+\.js$/);
   const appLauncher = readFromUiTarball(shellChunk);
@@ -663,65 +663,79 @@ test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:
     return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
   }
 
+  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+
+  const rootVars = {};
+  const rootBlock = offlineCss.match(/:root\{([^}]+)\}/);
+  if (rootBlock) {
+    for (const [, name, value] of rootBlock[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+)/gi)) {
+      rootVars[name.trim()] = value.trim();
+    }
+  }
+
   function extractHex(css, pattern, label) {
     const match = css.match(pattern);
     assert.ok(match, `expected CSS rule for ${label}`);
-    return match[1].toLowerCase();
+    let raw = match[1].trim();
+    const varRef = raw.match(/^var\((--[a-z0-9-]+)\)$/i);
+    if (varRef) {
+      raw = rootVars[varRef[1]];
+      assert.ok(raw, `expected :root token ${varRef[1]} for ${label}`);
+    }
+    return raw.toLowerCase();
   }
-
-  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
 
   // SC 1.4.3: 10 text selectors in public/offline/style.css must reach >= 4.5:1 on all rendered backgrounds
   const textChecks = [
     {
       label: '.header-label,.eyebrow',
-      pattern: /\.header-label,\.eyebrow\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#ffffff', '#f3f5f9', '#eef3fd'],
+      pattern: /\.header-label,\.eyebrow\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#ffffff', '#fafafa', '#eff4ff'],
     },
     {
       label: 'p',
-      pattern: /\}p\{color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#ffffff', '#f3f5f9', '#f1f5fc', '#eef3fd', '#f5f8fe'],
+      pattern: /\}p\{color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#ffffff', '#fafafa', '#eff4ff'],
     },
     {
       label: '.step-icon',
-      pattern: /\.step-icon\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#eef3fd'],
+      pattern: /\.step-icon\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#eff4ff'],
     },
     {
       label: '.required,.optional',
-      pattern: /\.required,\.optional\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /\.required,\.optional\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'small',
-      pattern: /\}small\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /\}small\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'li:before',
-      pattern: /li:before\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /li:before\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'li span',
-      pattern: /li span\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /li span\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'dd[data-state=INCONCLUSIVE]',
-      pattern: /dd\[data-state=INCONCLUSIVE\]\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#fff7e8'],
+      pattern: /dd\[data-state=INCONCLUSIVE\]\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#fdf3d7'],
     },
     {
       label: 'summary',
-      pattern: /\}summary\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#f9fbfe'],
+      pattern: /\}summary\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#fafafa'],
     },
     {
       label: 'footer',
-      pattern: /\}footer\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#f3f5f9'],
+      pattern: /\}footer\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#fafafa'],
     },
   ];
 
@@ -739,29 +753,29 @@ test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:
   // SC 1.4.11 & SC 2.4.7 in public/offline/style.css
   const inputBorder = extractHex(
     offlineCss,
-    /\}input\{[^}]*border:1px dashed (#[0-9a-f]{3,6})/i,
+    /\}input\{[^}]*border:1px dashed (#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
     'input border',
   );
-  assert.equal(inputBorder, '#64748b', 'public/offline/style.css input border must be #64748b');
+  assert.equal(inputBorder, '#71717a', 'public/offline/style.css input border must resolve to contracted #71717a (--border-control)');
   assert.ok(contrastRatio(inputBorder, '#ffffff') >= 3.0);
-  assert.ok(contrastRatio(inputBorder, '#fbfcff') >= 3.0);
+  assert.ok(contrastRatio(inputBorder, '#fafafa') >= 3.0);
 
   const secondaryBorder = extractHex(
     offlineCss,
-    /button\.secondary\{[^}]*border-color:(#[0-9a-f]{3,6})/i,
+    /button\.secondary\{[^}]*border-color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
     'button.secondary border-color',
   );
-  assert.equal(secondaryBorder, '#64748b', 'public/offline/style.css button.secondary border-color must be #64748b');
+  assert.equal(secondaryBorder, '#71717a', 'public/offline/style.css button.secondary border-color must resolve to contracted #71717a (--border-control)');
   assert.ok(contrastRatio(secondaryBorder, '#ffffff') >= 3.0);
 
   const focusOutline = extractHex(
     offlineCss,
-    /button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6})/i,
+    /button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
     ':focus-visible outline',
   );
-  assert.equal(focusOutline, '#1d4ed8', 'public/offline/style.css :focus-visible outline must be #1d4ed8');
+  assert.equal(focusOutline, '#004ac6', 'public/offline/style.css :focus-visible outline must resolve to contracted #004ac6 (--accent)');
   assert.ok(contrastRatio(focusOutline, '#ffffff') >= 3.0);
-  assert.ok(contrastRatio(focusOutline, '#f3f5f9') >= 3.0);
+  assert.ok(contrastRatio(focusOutline, '#fafafa') >= 3.0);
 
   // SC 1.4.11 & SC 2.4.7 in public/govtech/offline.html
   const govtechOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
@@ -867,18 +881,20 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     return rules;
   };
 
-  const extractColor = value => {
-    assert.ok(value, 'Expected non-empty CSS declaration');
-    const hex = value.match(/#[0-9a-f]{3,6}\b/i);
-    if (hex) return normalizeHex(hex[0]);
-    if (/\bwhite\b/i.test(value)) return '#ffffff';
-    if (/\bblack\b/i.test(value)) return '#000000';
-    assert.fail(`Could not extract color from "${value}"`);
-  };
-
   // 1. SC 1.4.3 (Contrast Minimum >= 4.5:1) for apps/arkhe-intra/public/offline/style.css
   const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
   const rules = parseTopLevelRules(offlineCss);
+  const rootDecls = rules.get(':root') ?? new Map();
+
+  const extractColor = value => {
+    assert.ok(value, 'Expected non-empty CSS declaration');
+    const resolved = value.replace(/var\((--[a-z0-9-]+)\)/gi, (_, name) => rootDecls.get(name) ?? '');
+    const hex = resolved.match(/#[0-9a-f]{3,6}\b/i);
+    if (hex) return normalizeHex(hex[0]);
+    if (/\bwhite\b/i.test(resolved)) return '#ffffff';
+    if (/\bblack\b/i.test(resolved)) return '#000000';
+    assert.fail(`Could not extract color from "${value}" (resolved: "${resolved}")`);
+  };
 
   const textContrastChecks = [
     { selector: ':root', bgs: ['#f3f5f9'] },
@@ -985,14 +1001,14 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     const outlineDecl = focusRule.get('outline') ?? '';
     assert.match(
       outlineDecl,
-      /^3px\s+solid\s+#1d4ed8$/i,
-      `${focusSelector} must use outline: 3px solid #1d4ed8, got "${outlineDecl}"`,
+      /^3px\s+solid\s+(?:#004ac6|var\(--accent\))$/i,
+      `${focusSelector} must use outline: 3px solid var(--accent) (#004ac6), got "${outlineDecl}"`,
     );
     assert.equal(focusRule.get('outline-offset'), '2px', `${focusSelector} must set outline-offset: 2px`);
     assert.match(
       focusRule.get('box-shadow') ?? '',
-      /^0\s+0\s+0\s+2px\s+#(?:fff|ffffff)$/i,
-      `${focusSelector} must set box-shadow: 0 0 0 2px #ffffff`,
+      /^0\s+0\s+0\s+2px\s+(?:#(?:fff|ffffff)|var\(--panel\))$/i,
+      `${focusSelector} must set box-shadow: 0 0 0 2px var(--panel) (#ffffff)`,
     );
     const outlineColor = extractColor(outlineDecl);
     for (const bg of ['#ffffff', '#f3f5f9']) {
@@ -1140,6 +1156,96 @@ test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input',
   );
 });
 
+test('test_recovery_page_uses_password_field_for_token', () => {
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+
+  assert.equal(
+    /<input\b[^>]*name=["']token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']token["']/.test(
+      recoverySrc,
+    ),
+    false,
+    '/recuperar não deve renderizar <input name="token" type="password"> cru',
+  );
+  assert.ok(
+    (recoverySrc.match(/<PasswordField\b/g) || []).length >= 3,
+    '/recuperar deve renderizar PasswordField para código de recuperação, nova senha e confirmação de nova senha',
+  );
+  assert.match(
+    recoverySrc,
+    /<PasswordField\b[\s\S]*?id=["']recovery-token["'][\s\S]*?label=["']Código de recuperação["'][\s\S]*?showLabel=["']Mostrar código de recuperação["'][\s\S]*?hideLabel=["']Ocultar código de recuperação["'][\s\S]*?inputProps=\{\{[\s\S]*?name:\s*['"]token['"][\s\S]*?required:\s*true[\s\S]*?maxLength:\s*43[\s\S]*?autoComplete:\s*['"]off['"][\s\S]*?value:\s*token[\s\S]*?onChange:\s*event\s*=>\s*setToken\(event\.target\.value\)[\s\S]*?\}\}/,
+    '/recuperar deve usar PasswordField com id="recovery-token", label="Código de recuperação", rótulos de visibilidade em pt-BR e inputProps preservando name, required, maxLength={43}, autoComplete="off" e estado controlado token',
+  );
+});
+
+test('test_recovery_page_uses_password_field_for_token_and_copy_button_for_public_key', () => {
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  const clipboardHookSrc = readFileSync(join(root, 'lib/use-clipboard-copy.ts'), 'utf8');
+
+  // 1. Contrato de importação do barrel @/components/ui (PasswordField + CopyButton)
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar CopyButton de @/components/ui',
+  );
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bPasswordField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar PasswordField de @/components/ui',
+  );
+
+  // 2. Token de recuperação deve usar PasswordField (sem <input name="token" type="password"> cru)
+  assert.equal(
+    /<input\b[^>]*name=["']token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']token["']/.test(
+      recoverySrc,
+    ),
+    false,
+    '/recuperar não deve renderizar <input name="token" type="password"> cru',
+  );
+  assert.match(
+    recoverySrc,
+    /<PasswordField\b[\s\S]*?id=["']recovery-token["'][\s\S]*?showLabel=["']Mostrar código de recuperação["'][\s\S]*?hideLabel=["']Ocultar código de recuperação["'][\s\S]*?name:\s*['"]token['"]/,
+    '/recuperar deve renderizar PasswordField para o código de recuperação com showLabel/hideLabel em pt-BR',
+  );
+
+  // 3. Bloco da chave pública deve expor CopyButton fail-closed com onCopyError -> setError(...)
+  assert.match(
+    recoverySrc,
+    /\{signingKey\.publicKey\s*\?[\s\S]*?<textarea\s+readOnly\s+rows=\{3\}\s+value=\{signingKey\.publicKey\}\s*\/>[\s\S]*?<CopyButton\b[\s\S]*?value=\{signingKey\.publicKey\}[\s\S]*?label=["']Copiar chave pública["'][\s\S]*?copiedLabel=["']Chave pública copiada["'][\s\S]*?copiedAnnouncement=["'][^"']*chave pública[^"']*["'][\s\S]*?failedAnnouncement=["'][^"']*chave pública[^"']*["'][\s\S]*?disabled=\{isBusy\}[\s\S]*?onCopyError=\{[\s\S]*?setError\([\s\S]*?\)\s*\}[\s\S]*?\/>[\s\S]*?:\s*null\}/i,
+    '/recuperar deve renderizar CopyButton no bloco da chave pública com rótulos/anúncios em pt-BR, disabled={isBusy} e onCopyError populando setError(...)',
+  );
+
+  // 4. Fail-closed: erro de clipboard não pode limpar silenciosamente o estado da chave ou do token
+  const copyButtonMatch = recoverySrc.match(/<CopyButton\b[\s\S]*?\/>/);
+  assert.ok(copyButtonMatch, '/recuperar deve conter <CopyButton ... />');
+  assert.equal(
+    copyButtonMatch[0].includes('signingKey.reset('),
+    false,
+    'onCopyError do CopyButton não deve limpar signingKey silenciosamente',
+  );
+  assert.equal(
+    copyButtonMatch[0].includes("setToken('')"),
+    false,
+    'onCopyError do CopyButton não deve limpar token silenciosamente',
+  );
+  assert.equal(
+    copyButtonMatch[0].includes('setSaved(false)'),
+    false,
+    'onCopyError do CopyButton não deve limpar saved silenciosamente',
+  );
+
+  // 5. Garantia de acessibilidade: CopyButton mantém região aria-live="polite" via useClipboardCopy
+  assert.ok(
+    copyButtonSrc.includes('liveRegionProps'),
+    'CopyButton deve espalhar liveRegionProps para anúncio acessível',
+  );
+  assert.match(
+    clipboardHookSrc,
+    /['"]aria-live['"]\s*:\s*['"]polite['"]/,
+    'useClipboardCopy deve definir aria-live="polite" na região de status do CopyButton',
+  );
+});
+
 test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem_input', () => {
   const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
 
@@ -1168,6 +1274,71 @@ test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem
     registrationSrc,
     /accept=["']\.pem["'][^>]*onChange=\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]/,
     '/registro deve limpar event.target.value = \'\' no onChange do input .pem',
+  );
+});
+
+test('test_registration_page_uses_password_field_for_invite_and_fail_closed_change_invite', () => {
+  const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+
+  assert.equal(
+    /<input\b[^>]*id=["']invitation-token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*id=["']invitation-token["']/.test(
+      registrationSrc,
+    ),
+    false,
+    '/registro não deve renderizar <input id="invitation-token" type="password"> cru na Etapa 01',
+  );
+  assert.ok(
+    (registrationSrc.match(/<PasswordField\b/g) || []).length >= 3,
+    '/registro deve renderizar PasswordField para código do convite, senha e confirmação de senha',
+  );
+  assert.match(
+    registrationSrc,
+    /<PasswordField\b[^>]*id=["']invitation-token["'][^>]*label=["']Código do convite["'][^>]*inputProps=\{\{[\s\S]*?autoComplete:\s*['"]off['"][\s\S]*?maxLength:\s*128[\s\S]*?disabled:\s*busy[\s\S]*?['"]aria-describedby['"]:\s*['"]invitation-help['"][\s\S]*?\}\}/,
+    '/registro deve usar PasswordField com id="invitation-token", label="Código do convite" preservando autoComplete="off", maxLength={128}, disabled={busy} e aria-describedby="invitation-help"',
+  );
+
+  const handlerMatch = registrationSrc.match(
+    /function\s+handleChangeInvite\s*\(\s*\)\s*\{([\s\S]*?)\}/,
+  );
+  assert.ok(
+    handlerMatch,
+    '/registro deve definir o handler handleChangeInvite() para reset fail-closed do convite',
+  );
+  const handlerBody = handlerMatch[1];
+  assert.match(
+    handlerBody,
+    /if\s*\(\s*busy\s*\|\|\s*signingKey\.busy\s*\)\s*return\s*;/,
+    'handleChangeInvite deve retornar imediatamente se busy || signingKey.busy (fail-closed)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetInvite\s*\(\s*null\s*\)/,
+    'handleChangeInvite deve limpar o convite com setInvite(null)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsigningKey\.reset\s*\(\s*\)/,
+    'handleChangeInvite deve resetar a chave de assinatura com signingKey.reset()',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetDownloaded\s*\(\s*false\s*\)/,
+    'handleChangeInvite deve resetar downloaded com setDownloaded(false)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetError\s*\(\s*['"]['"]\s*\)/,
+    'handleChangeInvite deve limpar o erro com setError(\'\')',
+  );
+
+  const summaryMatch = registrationSrc.match(
+    /<div\s+className=["']invitation-summary["']>[\s\S]*?<\/div>\s*\n/,
+  );
+  assert.ok(summaryMatch, '/registro deve renderizar div.invitation-summary na Etapa 02');
+  assert.match(
+    summaryMatch[0],
+    /<button\b[^>]*type=["']button["'][^>]*className=["']button secondary["'][^>]*disabled=\{\s*busy\s*\|\|\s*signingKey\.busy\s*\}[^>]*onClick=\{\s*handleChangeInvite\s*\}>Usar outro convite<\/button>/,
+    'div.invitation-summary deve renderizar botão type="button" "Usar outro convite" desabilitado durante busy || signingKey.busy chamando handleChangeInvite',
   );
 });
 
@@ -1981,8 +2152,8 @@ test('recovery link 1-click CopyButton in AccountManagement and #token= prefill 
   );
   assert.match(
     recuperarSrc,
-    /<input[\s\S]*?name="token"[\s\S]*?value=\{token\}[\s\S]*?onChange=\{event\s*=>\s*setToken\(event\.target\.value\)\}/,
-    'app/recuperar/page.tsx deve vincular o campo name="token" ao estado controlado token',
+    /<PasswordField\b[\s\S]*?inputProps=\{\{[\s\S]*?name:\s*['"]token['"][\s\S]*?value:\s*token[\s\S]*?onChange:\s*event\s*=>\s*setToken\(event\.target\.value\)[\s\S]*?\}\}/,
+    'app/recuperar/page.tsx deve vincular o campo name="token" no PasswordField ao estado controlado token',
   );
   assert.ok(
     recuperarSrc.includes("setToken('');"),
@@ -2796,15 +2967,18 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
 
   // 2. apps/arkhe-intra/public/offline/style.css (SC 1.4.11)
   const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+  const offlineRootTokens = parseBlockVars(offlineCss, /:root\{([^}]+)\}/g);
   const detailsRule = offlineCss.match(/\}details\{([^}]+)\}/);
   assert.ok(detailsRule, 'public/offline/style.css deve declarar a regra details');
-  const detailsBorderMatch = detailsRule[1].match(/border:\s*1px solid (#[0-9a-f]{6})/i);
-  assert.ok(detailsBorderMatch, 'details em public/offline/style.css deve definir border: 1px solid <hex>');
-  const detailsBorderHex = detailsBorderMatch[1].toLowerCase();
+  const detailsBorderMatch = detailsRule[1].match(/border:\s*1px solid (#[0-9a-f]{6}|var\(--[a-z0-9-]+\))/i);
+  assert.ok(detailsBorderMatch, 'details em public/offline/style.css deve definir border: 1px solid <token|hex>');
+  const detailsBorderRaw = detailsBorderMatch[1];
+  const detailsBorderVar = detailsBorderRaw.match(/^var\((--[a-z0-9-]+)\)$/i);
+  const detailsBorderHex = (detailsBorderVar ? offlineRootTokens[detailsBorderVar[1]] : detailsBorderRaw).toLowerCase();
   assert.equal(
     detailsBorderHex,
-    '#64748b',
-    'details em public/offline/style.css deve usar border: 1px solid #64748b (>= 3:1)',
+    '#71717a',
+    'details em public/offline/style.css deve resolver border para #71717a (--border-control, >= 3:1)',
   );
   assert.equal(
     /#e3eaf4/i.test(detailsRule[1]),
@@ -2812,8 +2986,8 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
     'details em public/offline/style.css não deve usar #e3eaf4 (< 3:1)',
   );
   assert.ok(
-    contrastRatio(detailsBorderHex, '#ffffff') >= 3.0 && contrastRatio(detailsBorderHex, '#f9fbfe') >= 3.0,
-    `borda de details (${detailsBorderHex}) deve atingir >= 3:1 sobre #ffffff e #f9fbfe (SC 1.4.11)`,
+    contrastRatio(detailsBorderHex, '#ffffff') >= 3.0 && contrastRatio(detailsBorderHex, '#fafafa') >= 3.0,
+    `borda de details (${detailsBorderHex}) deve atingir >= 3:1 sobre #ffffff e #fafafa (SC 1.4.11)`,
   );
 
   // 3. apps/arkhe-intra/app/credenciais/page.tsx (SC 4.1.2)
