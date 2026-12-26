@@ -2837,4 +2837,3 @@ def test_rollback_verify_checkpoint_row_rejects_duplicate_keys_and_nan():
                 dup_live_digest,
                 _CHECKPOINT_SCHEMA_V2,
             )
-
