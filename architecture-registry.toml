@@ -26,6 +26,7 @@ min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
 allowed_arkhe_core_revs = [
     "ed9f2a4918998b196b3b2b1ad0be9043c8968412",
     "233faf80c5cb27573519b7e07a8a6c13c92377ca",
+    "1cc283c4d6e69346fdcc426aa89bd647c1397755",
 ]
 
 [constitutional_manifest.allowed_legacy_arkhe_core_revs]
