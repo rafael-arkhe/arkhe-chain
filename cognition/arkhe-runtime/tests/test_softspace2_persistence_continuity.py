@@ -1149,3 +1149,182 @@ def test_deserialize_self_reference_rejects_unknown_keys() -> None:
         SelfReferenceContinuityError, match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS"
     ):
         deserialize_self_reference_envelope({**valid_payload, "non_predatory_verdict": "pass"})
+
+
+def test_episodic_disk_json_and_pii_enforce_f01_strict_loads_and_jcs(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1 (`F0-I03`): falha se qualquer dos 2 `json.loads` ou 4 `json.dumps` em `episodic_memory.py` voltar ao modo permissivo."""
+    from arkhe_runtime.episodic_memory import (
+        SelfReferenceContinuityError,
+        _loads_json_bounded,
+    )
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        jcs_canonical_bytes,
+        strict_json_loads,
+    )
+
+    # ------------------------------------------------------------------
+    # 1. `_loads_json_bounded` rejeita duplicatas, colisões NFC, NaN/Infinity e UTF-8 inválido
+    # ------------------------------------------------------------------
+    for raw_bad in (
+        '{"k": 1, "k": 2}',
+        b'{"k": 1, "k": 2}',
+        '{"e\\u0301": 1, "\\u00e9": 2}',
+        '{"e\u0301": 1, "\u00e9": 2}'.encode(),
+        '{"x": NaN}',
+        b'{"x": Infinity}',
+        '{"x": -Infinity}',
+    ):
+        with pytest.raises(ExperimentContractError):
+            _loads_json_bounded(raw_bad, context="unit_f01")
+
+    with pytest.raises(UnicodeDecodeError):
+        _loads_json_bounded(b"\xff\xfe", context="unit_f01_utf8")
+
+    # Continua convertendo RecursionError em SelfReferenceContinuityError.
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
+        _loads_json_bounded(("[" * 1500) + ("]" * 1500), context="unit_f01_recursion")
+
+    # ------------------------------------------------------------------
+    # 2. Escrita canônica JCS/NFC em `_atomic_write_json`, WAL, `commit.anchor` e PII plaintext
+    # ------------------------------------------------------------------
+    storage_dir = tmp_path / "f01_strict_disk"
+    replay_secret = b"arkhe-softspace2-f01-strict-32b!"
+    _, memory, receipt_hashes = _seed_anchored_receipts(count=2)
+    target_hash = receipt_hashes[0]
+
+    # Usa `session_id` em forma NFD ("cafe\u0301") para comprovar normalização NFC + UTF-8 literal JCS.
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="sessao-cafe\u0301",
+        replay_secret=replay_secret,
+    )
+    anchor = wg.commit_atomic_snapshot(timestamp_unix=1_000)
+    assert anchor.anchor_seq == 1
+
+    # (a) `_atomic_write_json`: emite JCS/NFC (UTF-8 literal, float inteiro como `1`) e rejeita NaN/NFC collision.
+    wg._atomic_write_json("probe_jcs.json", {"caf\u0065\u0301": 1.0})
+    assert (storage_dir / "probe_jcs.json").read_bytes() == b'{"caf\xc3\xa9":1}'
+    for bad_payload in (
+        {"x": float("nan")},
+        {"x": float("inf")},
+        {"e\u0301": 1, "\u00e9": 2},
+    ):
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:CANONICAL_JCS_REJECTED"):
+            wg._atomic_write_json("probe_bad.json", bad_payload)
+
+    # (b) WAL frame (`wal.log`) e `commit.anchor` / `anchor_history.log` em JCS/NFC estrito.
+    wal_bytes = (storage_dir / "wal.log").read_bytes()
+    anchor_bytes = (storage_dir / "commit.anchor").read_bytes()
+    history_bytes = (storage_dir / "anchor_history.log").read_bytes()
+    for artifact_bytes in (wal_bytes, anchor_bytes, history_bytes):
+        assert b"caf\xc3\xa9" in artifact_bytes
+        assert b"cafe\\u0301" not in artifact_bytes
+    wal_line = wal_bytes.splitlines()[0]
+    assert wal_line == jcs_canonical_bytes(strict_json_loads(wal_line.decode("utf-8")))
+    assert anchor_bytes == jcs_canonical_bytes(strict_json_loads(anchor_bytes.decode("utf-8")))
+
+    # (c) Serialização do plaintext PII (`store_subject_pii_payload`): rejeita NaN/Infinity/NFC collision e grava JCS/NFC.
+    for bad_pii in (
+        {"nota": float("nan")},
+        {"nota": float("inf")},
+        {"nota": float("-inf")},
+        {"e\u0301": 1, "\u00e9": 2},
+    ):
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:CANONICAL_JCS_REJECTED"):
+            wg.store_subject_pii_payload(
+                receipt_hash=target_hash,
+                subject_id="titular-f01-bad",
+                pii_payload=bad_pii,
+                timestamp_unix=1_100,
+            )
+    assert target_hash not in wg._pii_envelopes
+
+    wg.store_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id="titular-f01-ok",
+        pii_payload={"caf\u0065\u0301": 1.0},
+        timestamp_unix=1_150,
+    )
+    subject_hash = wg._hash_subject_id("titular-f01-ok")
+    dek = bytes(wg._subject_keys[subject_hash])
+    env = wg._pii_envelopes[target_hash]
+    aesgcm = wg._get_aesgcm_cls()(dek)
+    aad = f"{target_hash}|{subject_hash}".encode()
+    decrypted_raw = aesgcm.decrypt(
+        bytes.fromhex(env["nonce_hex"]),
+        bytes.fromhex(env["ciphertext_hex"]),
+        aad,
+    )
+    assert decrypted_raw == b'{"caf\xc3\xa9":1}'
+    assert wg.read_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id="titular-f01-ok",
+    ) == {"caf\u00e9": 1}
+
+    # ------------------------------------------------------------------
+    # 3. Decriptação de envelope PII (`read_subject_pii_payload`) rejeita JSON não-F0.1 ou não-dict
+    # ------------------------------------------------------------------
+    saved_env = dict(wg._pii_envelopes[target_hash])
+    for malformed_plaintext in (
+        b'{"k":1,"k":2}',
+        '{"e\u0301":1,"\u00e9":2}'.encode(),
+        b'{"x":NaN}',
+        b'{"x":Infinity}',
+        b"[1,2,3]",
+    ):
+        nonce = b"\x01" * 12
+        ct = aesgcm.encrypt(nonce, malformed_plaintext, aad)
+        wg._pii_envelopes[target_hash] = {
+            **saved_env,
+            "nonce_hex": nonce.hex(),
+            "ciphertext_hex": ct.hex(),
+        }
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:PII_PAYLOAD_INVALID"):
+            wg.read_subject_pii_payload(
+                receipt_hash=target_hash,
+                subject_id="titular-f01-ok",
+            )
+    wg._pii_envelopes[target_hash] = saved_env
+
+    # ------------------------------------------------------------------
+    # 4. Recovery em disco (`commit.anchor`, `wal.log`, `anchor_history.log`, `pii_vault.json`)
+    #    rejeita fail-closed duplicatas, colisões NFC e NaN/Infinity
+    # ------------------------------------------------------------------
+    adversarial_json_samples = (
+        '{"k":1,"k":2}',
+        '{"e\u0301":1,"\u00e9":2}',
+        '{"x":NaN}',
+        '{"x":Infinity}',
+    )
+    orig_anchor = (storage_dir / "commit.anchor").read_bytes()
+    orig_wal = (storage_dir / "wal.log").read_bytes()
+    orig_history = (storage_dir / "anchor_history.log").read_bytes()
+    orig_vault = (storage_dir / "pii_vault.json").read_bytes()
+
+    for sample in adversarial_json_samples:
+        sample_bytes = sample.encode("utf-8")
+
+        (storage_dir / "commit.anchor").write_bytes(sample_bytes)
+        with pytest.raises(PersistenceContinuityError, match="POISONED_SNAPSHOT:INVALID_JSON"):
+            wg.recover_from_crash()
+        (storage_dir / "commit.anchor").write_bytes(orig_anchor)
+
+        (storage_dir / "wal.log").write_bytes(sample_bytes + b"\n")
+        with pytest.raises(PersistenceContinuityError, match="WAL_CORRUPTION:COMMITTED_FRAME_TORN"):
+            wg.recover_from_crash()
+        (storage_dir / "wal.log").write_bytes(orig_wal)
+
+        (storage_dir / "anchor_history.log").write_bytes(sample_bytes + b"\n")
+        with pytest.raises(PersistenceContinuityError, match="HISTORY_CORRUPTION"):
+            wg.recover_from_crash()
+        (storage_dir / "anchor_history.log").write_bytes(orig_history)
+
+        (storage_dir / "pii_vault.json").write_bytes(sample_bytes)
+        with pytest.raises(PersistenceContinuityError, match="VAULT_CORRUPTION"):
+            wg._load_vault_and_keys()
+        (storage_dir / "pii_vault.json").write_bytes(orig_vault)
