@@ -159,8 +159,8 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   );
 
   const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
-  assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid #64748b/);
-  assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid #64748b/);
+  assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid var\(--arkhe-input-border\)/);
+  assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid var\(--arkhe-input-border\)/);
 
   const shellChunk = findUiTarballEntry(/^package\/dist\/shell-[^/]+\.js$/);
   const appLauncher = readFromUiTarball(shellChunk);
