@@ -34,8 +34,8 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
         return dt.astimezone(timezone.utc)
     except ValueError:
         return None
@@ -246,8 +246,8 @@ def evaluate_delete_gate(
 
     if branch_category not in ELIGIBLE_DELETE_CATEGORIES:
         reasons.append(f"categoria {branch_category!r} fora da allowlist fechada de exclusao")
-    if ahead_by_main is None or ahead_by_main != 0:
-        reasons.append("branch possui commits exclusivos, ahead_by_main negativo ou comparacao ausente")
+    if isinstance(ahead_by_main, bool) or not isinstance(ahead_by_main, int) or ahead_by_main != 0:
+        reasons.append("ahead_by_main deve ser inteiro estrito (nao bool) igual a zero")
     if not isinstance(repository, str) or not repository.strip():
         reasons.append("repository obrigatorio e nao pode ser vazio para exclusao")
     if not isinstance(branch_name, str) or not branch_name.strip():
