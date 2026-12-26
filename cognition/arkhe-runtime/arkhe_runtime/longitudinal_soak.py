@@ -1529,12 +1529,17 @@ class LongitudinalSoakRunner:
 
         if manifest_file.exists():
             try:
-                raw_json = json.loads(manifest_file.read_text(encoding="utf-8"))
-            except Exception as exc:
+                raw_text = manifest_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
                 raise LongitudinalSoakError(
                     f"Falha ao ler SoakManifestState em {manifest_file}: {exc}",
                     reason="corrupt_soak_manifest_json",
                 ) from exc
+            raw_json = _loads_soak_json_strict(
+                raw_text,
+                context=f"SoakManifestState em {manifest_file}",
+                reason="corrupt_soak_manifest_json",
+            )
             prior_state = SoakManifestState.from_json_dict(raw_json)
             prior_state.verify(key_registry=key_registry)
             if (
@@ -1654,7 +1659,28 @@ def resume_or_append_soak_manifest(
 def _load_or_create_cli_keypair(key_file: Path) -> tuple[str, str]:
     """Carrega ou gera par Ed25519 persistente do avaliador para invocações sequenciais do CLI."""
     if key_file.is_file():
-        parsed = json.loads(key_file.read_text(encoding="utf-8"))
+        try:
+            raw_text = key_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise LongitudinalSoakError(
+                f"Falha ao ler arquivo de chaves CLI '{key_file}': {exc}",
+                reason="corrupt_cli_keypair_json",
+            ) from exc
+        parsed = _loads_soak_json_strict(
+            raw_text,
+            context=f"Arquivo de chaves CLI '{key_file}'",
+            reason="corrupt_cli_keypair_json",
+        )
+        if (
+            not isinstance(parsed, Mapping)
+            or "private_key_hex" not in parsed
+            or "public_key_hex" not in parsed
+        ):
+            raise LongitudinalSoakError(
+                f"Arquivo de chaves CLI '{key_file}' deve conter objeto JSON com "
+                "'private_key_hex' e 'public_key_hex'.",
+                reason="corrupt_cli_keypair_json",
+            )
         return str(parsed["private_key_hex"]), str(parsed["public_key_hex"])
     priv_hex, pub_hex = generate_evaluator_keypair()
     _atomic_write_json(

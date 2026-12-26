@@ -21,7 +21,6 @@ from __future__ import annotations
 import ast
 import hashlib
 import inspect
-import json
 import math
 import time
 import unicodedata
@@ -5396,13 +5395,6 @@ def _loads_suite_jsonl_record_strict(
         ) from exc
 
 
-def _reject_non_finite_json_constant(token: str) -> Any:
-    raise OodPreregistrationError(
-        f"Constante JSON não finita proibida no arquivo de pré-registro OOD: {token!r}.",
-        reason=OOD_PREREG_INVALID_FILE_REASON,
-    )
-
-
 def _assert_no_forecast_in_ood_prereg_payload(
     payload: Any, *, path: str = "preregistration"
 ) -> None:
@@ -5480,15 +5472,7 @@ def load_ood_preregistration_file(
             reason=OOD_PREREG_INVALID_FILE_REASON,
         ) from exc
 
-    try:
-        parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
-    except OodPreregistrationError:
-        raise
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise OodPreregistrationError(
-            f"JSON inválido no arquivo de pré-registro OOD '{path}': {exc}",
-            reason=OOD_PREREG_INVALID_FILE_REASON,
-        ) from exc
+    parsed = _loads_ood_prereg_json_strict(raw_text, path=path)
 
     if not isinstance(parsed, Mapping):
         raise OodPreregistrationError(
@@ -5497,6 +5481,14 @@ def load_ood_preregistration_file(
         )
 
     _assert_no_forecast_in_ood_prereg_payload(parsed)
+
+    unknown_fields = sorted(key for key in parsed if key not in OOD_PREREG_ALLOWED_FIELDS)
+    if unknown_fields:
+        raise OodPreregistrationError(
+            "Campos desconhecidos proibidos no arquivo de pré-registro OOD: "
+            f"{', '.join(unknown_fields)}.",
+            reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+        )
 
     required_fields = (
         "schema_version",
@@ -6784,14 +6776,12 @@ def filter_suite_cases_by_domain(
             stripped = raw_line.strip()
             if not stripped:
                 continue
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise AgiEvalProtocolError(
-                    f"Linha JSONL inválida ({suite_path}:{line_no}): {exc}",
-                    reason="invalid_suite_jsonl",
-                    invariant="F0-I03",
-                ) from exc
+            parsed = _loads_suite_jsonl_record_strict(
+                stripped,
+                path=suite_path,
+                line_no=line_no,
+                reason="invalid_suite_jsonl",
+            )
             if not isinstance(parsed, dict):
                 raise AgiEvalProtocolError(
                     f"Caso JSONL deve ser objeto JSON ({suite_path}:{line_no}).",
@@ -7725,7 +7715,12 @@ def load_asm_benchmark_suite(suite_path: str | Path) -> tuple[dict[str, Any], ..
         stripped = raw_line.strip()
         if not stripped:
             continue
-        parsed = json.loads(stripped)
+        parsed = _loads_suite_jsonl_record_strict(
+            stripped,
+            path=path,
+            line_no=line_no,
+            reason="invalid_asm_suite_record",
+        )
         if not isinstance(parsed, dict):
             raise AgiEvalProtocolError(
                 f"Linha {line_no} de {path} não é um objeto JSON válido.",

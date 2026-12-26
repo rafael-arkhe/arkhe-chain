@@ -8,7 +8,6 @@ dinâmico de chaves com suporte a rotação e revogação sem recompilação dos
 from __future__ import annotations
 
 import hmac
-import json
 import math
 import struct
 import time
@@ -615,14 +614,28 @@ class EvaluatorKeyRegistry:
         return normalized
 
     def reload_from_file(self) -> None:
-        """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado."""
+        """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado sob disciplina F0.1."""
         if self._key_file_path is None:
             return
-        raw = json.loads(self._key_file_path.read_text(encoding="utf-8"))
+        try:
+            raw_text = self._key_file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise EvaluationReceiptError(
+                f"Falha ao ler arquivo de chaves do avaliador '{self._key_file_path}': {exc}",
+                reason="invalid_key_file",
+            ) from exc
+        raw = _loads_evaluator_key_file_strict(raw_text, key_file_path=self._key_file_path)
         if not isinstance(raw, Mapping):
             raise EvaluationReceiptError(
                 "Arquivo de chaves do avaliador deve ser objeto JSON.",
                 reason="invalid_key_file",
+            )
+        unknown_fields = sorted(key for key in raw if key not in EVALUATOR_KEY_FILE_ALLOWED_FIELDS)
+        if unknown_fields:
+            raise EvaluationReceiptError(
+                "Campos desconhecidos proibidos no arquivo de chaves do avaliador: "
+                f"{', '.join(unknown_fields)}.",
+                reason="invalid_key_file_schema",
             )
         revoked = {self._normalize_pubkey(pk) for pk in raw.get("revoked_pubkeys", ())}
         trusted = {self._normalize_pubkey(pk) for pk in raw.get("trusted_pubkeys", ())} - revoked
