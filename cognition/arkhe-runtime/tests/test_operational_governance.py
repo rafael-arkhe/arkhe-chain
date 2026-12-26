@@ -6714,3 +6714,151 @@ def test_python_controller_enters_revoke_when_rust_kill_switch_engaged_or_unreac
         )
     assert exc_unreachable.value.reason == "global_kill_switch_unreachable"
     assert controller_unreachable.authority_status == AuthorityStatus.REVOKE
+
+
+def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_downgrades_stage_to_asi0() -> (
+    None
+):
+    """Teste consumidor INT-10: `authorize_stage_promotion()` consulta `GlobalKillSwitch` e `REVOKED` rebaixa `autonomy_stage` para `ASI-0`."""
+    from arkhe_runtime.operational_governance import KillSwitchStatus
+
+    class _ToggleKillSwitchProvider:
+        def __init__(self, *, engaged: bool, epoch: int = 1) -> None:
+            self.engaged = engaged
+            self.epoch = epoch
+
+        def get_kill_switch_status(self) -> KillSwitchStatus:
+            return KillSwitchStatus(engaged=self.engaged, epoch=self.epoch, operator="ops-int10")
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub, l8_pub])
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-int10-stage-promotion-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-int10-kill-switch-stage-downgrade")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    l7_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    asi1_preconditions = replace(
+        _make_full_agi_preconditions(),
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+    cap_token_l7 = issue_capability_token(
+        token_id="cap-tok-l7-int10-check",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-int10",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l7-int10-check",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi1_preconditions.go_no_go_snapshot,
+    )
+
+    # 1. Com GlobalKillSwitch já engajado, promoção ASI-0 -> ASI-1 deve ser bloqueada fail-closed.
+    provider_engaged = _ToggleKillSwitchProvider(engaged=True, epoch=2)
+    ctrl_blocked = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        kill_switch_provider=provider_engaged,
+    )
+    with pytest.raises(ContainmentActiveError) as exc_blocked:
+        ctrl_blocked.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=l7_gate,
+            manifest=manifest,
+            capability_token=cap_token_l7,
+            now=NOW + 5,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions,
+        )
+    assert exc_blocked.value.reason == "global_kill_switch_engaged"
+    assert ctrl_blocked.authority_status == AuthorityStatus.REVOKED
+    assert ctrl_blocked.autonomy_stage is AutonomyStage.ASI_0
+
+    # 2. Promove ASI-0 -> ASI-1 com kill-switch desengajado; ao engajar, REVOKED rebaixa stage para ASI-0.
+    provider_toggle = _ToggleKillSwitchProvider(engaged=False, epoch=1)
+    ctrl = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        kill_switch_provider=provider_toggle,
+    )
+    tok_asi1 = ctrl.issue_authority_token(
+        token_id="auth-asi1-int10-downgrade-test",
+        subject_did="did:arkhe:agent-int10",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    ctrl.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        manifest=manifest,
+        capability_token=cap_token_l7,
+        now=NOW + 5,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        non_shadow_authority_token=tok_asi1,
+    )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_1
+
+    provider_toggle.engaged = True
+    provider_toggle.epoch = 2
+    with pytest.raises(ContainmentActiveError) as exc_revoked:
+        ctrl.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=l7_gate,
+            manifest=manifest,
+            capability_token=cap_token_l7,
+            now=NOW + 10,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions,
+            non_shadow_authority_token=tok_asi1,
+        )
+    assert exc_revoked.value.reason == "global_kill_switch_engaged"
+    assert ctrl.authority_status == AuthorityStatus.REVOKED
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_0
+    assert ctrl.containment_events[-1].trigger == ContainmentTrigger.GLOBAL_KILL_SWITCH
+    assert ctrl.containment_events[-1].new_status == AuthorityStatus.REVOKED

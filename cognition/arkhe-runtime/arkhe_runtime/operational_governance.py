@@ -6854,6 +6854,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
+        """Registra evento de contenção (`HOLD`/`REVOKED`) e rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` sempre que `effective_status == AuthorityStatus.REVOKED`."""
         prev = self._authority_status
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
         effective_status = (
@@ -8296,7 +8297,13 @@ class OperationalGovernanceController:
         authority_expected_epoch_id: int | None = None,
         authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
-        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
+        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed.
+
+        Contrato `INT-10`: consulta obrigatoriamente `self.enforce_kill_switch(now=decided_at)`
+        antes de avaliar qualquer promoção de estágio ou o estado `self._authority_status`;
+        caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
+        `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
+        """
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Promoção de estágio bloqueada: autoridade em '{self._authority_status.value}'.",
