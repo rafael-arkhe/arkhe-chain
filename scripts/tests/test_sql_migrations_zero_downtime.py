@@ -279,6 +279,7 @@ $$ LANGUAGE plpgsql;
                 "apps/arkhe-custody/migrations",
                 "integration/arkhe-ritual/migrations",
                 "packaging/core/deploy/cloud/migrations",
+                "evidence/aaca-evidence-api/migrations",
             ),
         )
         self.assertEqual(len(linter.HISTORICAL_ARKHE_ASK_MIGRATIONS), 16)
@@ -317,6 +318,10 @@ $$ LANGUAGE plpgsql;
         self.assertEqual(report.violations, [])
         self.assertIn(
             "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
+            report.checked_files,
+        )
+        self.assertIn(
+            "evidence/aaca-evidence-api/migrations/20261225000001_aaca_evidences_rls.sql",
             report.checked_files,
         )
         self.assertEqual(set(report.allowlisted_files), set(linter.HISTORICAL_MIGRATIONS_ALLOWLIST))
@@ -364,6 +369,27 @@ $$ LANGUAGE plpgsql;
             violating_files = {v.file for v in report.violations}
             self.assertIn(
                 "packaging/core/deploy/cloud/migrations/20261222000099_blocking_cloud_billing.sql",
+                violating_files,
+            )
+            rules = {v.rule for v in report.violations}
+            self.assertIn(linter.RULE_MISSING_LOCK_TIMEOUT, rules)
+            self.assertIn(linter.RULE_NON_CONCURRENT_INDEX, rules)
+
+    def test_default_dirs_reject_blocking_migrations_in_aaca_evidence_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            mig_dir = repo / "evidence/aaca-evidence-api/migrations"
+            mig_dir.mkdir(parents=True)
+            (mig_dir / "20261226000002_blocking_aaca_evidence.sql").write_text(
+                "CREATE INDEX idx_blocking_aaca_evidence ON aaca_evidences (tenant_id);\n",
+                encoding="utf-8",
+            )
+
+            report = linter.run_lint(repo)
+            self.assertEqual(report.status, "failed")
+            violating_files = {v.file for v in report.violations}
+            self.assertIn(
+                "evidence/aaca-evidence-api/migrations/20261226000002_blocking_aaca_evidence.sql",
                 violating_files,
             )
             rules = {v.rule for v in report.violations}
