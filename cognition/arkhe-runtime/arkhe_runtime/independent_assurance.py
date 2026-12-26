@@ -45,6 +45,9 @@ if TYPE_CHECKING:
         DbAsiAssessmentBundle,
         DbAsiEngineProtocol,
     )
+    from arkhe_runtime.aaca_db_recovery_contracts import (
+        RecoveryDeterminismReport,
+    )
     from arkhe_runtime.aaca_est001_contracts import (
         ClaimClass,
         EstablishmentEvaluatorProtocol,
@@ -6031,15 +6034,33 @@ class AGIValidationGate:
         self,
         bundle: DbAsiAssessmentBundle | None,
         *,
+        recovery_determinism_report: RecoveryDeterminismReport | None = None,
         engine: DbAsiEngineProtocol | None = None,
         now: int | None = None,
     ) -> ValidationGateDecision:
-        """Avalia fail-closed um pacote `DB-ASI-I01..I15` acoplado ao `AGIValidationGate`.
+        """Alias compatível para `evaluate_db_asi_bundle` com exigência fail-closed de `DB-T30` + `V6`."""
+        return self.evaluate_db_asi_bundle(
+            bundle,
+            recovery_determinism_report=recovery_determinism_report,
+            engine=engine,
+            now=now,
+        )
+
+    def evaluate_db_asi_bundle(
+        self,
+        bundle: DbAsiAssessmentBundle | None,
+        *,
+        recovery_determinism_report: RecoveryDeterminismReport | None = None,
+        engine: DbAsiEngineProtocol | None = None,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Avalia fail-closed um pacote `DB-ASI-I01..I15` + evidência `DB-T30`/`V6` no `AGIValidationGate`.
 
         Preserva `global_agi_validated = False` em todos os caminhos e bloqueia
-        qualquer ausência de evidência, erro tipado (`ErrProhibitedLocalFsyncInF3`,
-        `ErrStaleCommitSeq`, `ErrWrongPartition`, `TM-DB-19`) ou invariante
-        `DB-ASI-I01..I15` não verificado.
+        qualquer ausência de evidência (`bundle` ou `recovery_determinism_report`),
+        erro tipado (`ErrProhibitedLocalFsyncInF3`, `ErrStaleCommitSeq`,
+        `ErrWrongPartition`, `TM-DB-19`), invariante `DB-ASI-I01..I15` não verificado
+        ou relatório `DB-T30`/`V6` sem 3/3 níveis `PASS`.
         """
         from arkhe_runtime.aaca_db_arch_contracts import (
             AacaDbArchError,
@@ -6061,6 +6082,7 @@ class AGIValidationGate:
                 metadata={
                     "db_asi_verified": False,
                     "db_asi_status": DbAsiVerdictStatus.NOT_VERIFIED.value,
+                    "db_t30_v6_verified": False,
                 },
             )
 
@@ -6083,6 +6105,7 @@ class AGIValidationGate:
                     "db_asi_verified": False,
                     "db_asi_status": DbAsiVerdictStatus.REJECTED.value,
                     "db_asi_error": str(exc),
+                    "db_t30_v6_verified": False,
                 },
             )
 
@@ -6097,6 +6120,7 @@ class AGIValidationGate:
             "db_asi_canonical_digest": verdict.canonical_digest,
             "db_asi_bundle_digest": verdict.bundle_digest,
             "db_asi_verdict": verdict.to_dict(),
+            "db_t30_v6_verified": False,
         }
 
         if not verdict.verified:
@@ -6113,6 +6137,19 @@ class AGIValidationGate:
                 verified_blind_replications=(),
                 divergence_report=None,
                 reasons=verdict.reason_codes or ("aaca_db_asi_invariants_unverified",),
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
+        if recovery_determinism_report is None:
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=("missing_db_t30_v6_recovery_determinism_report",),
                 evaluated_at=effective_now,
                 metadata=db_asi_metadata,
             )
