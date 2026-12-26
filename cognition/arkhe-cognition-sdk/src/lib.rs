@@ -987,13 +987,126 @@ impl std::fmt::Display for StrictF01JsonError {
 
 impl std::error::Error for StrictF01JsonError {}
 
+struct StrictF01KeyGuard<'a>(&'a mut Option<StrictF01JsonError>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictF01KeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictF01KeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("qualquer valor JSON F01 válido sem chaves duplicadas ou colisões NFC")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element_seed(StrictF01KeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        use unicode_normalization::UnicodeNormalization;
+
+        let mut seen_raw = std::collections::BTreeSet::new();
+        let mut seen_nfc = std::collections::BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen_raw.insert(key.clone()) {
+                *self.0 = Some(StrictF01JsonError::DuplicateKey(key));
+                return Err(serde::de::Error::custom("chave JSON duplicada"));
+            }
+            let nfc_key: String = key.nfc().collect();
+            if !seen_nfc.insert(nfc_key.clone()) {
+                *self.0 = Some(StrictF01JsonError::NfcKeyCollision(nfc_key));
+                return Err(serde::de::Error::custom(
+                    "colisão de chaves após normalização NFC",
+                ));
+            }
+            map.next_value_seed(StrictF01KeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
 /// Decodifica um payload JSON UTF-8 sob disciplina estrita F01, rejeitando chaves
 /// duplicadas, colisões de chaves após normalização Unicode NFC e dados excedentes.
 pub fn decode_strict_f01_json<T: serde::de::DeserializeOwned>(
     raw: &[u8],
 ) -> Result<T, StrictF01JsonError> {
+    use serde::de::DeserializeSeed;
+
     let text =
         std::str::from_utf8(raw).map_err(|e| StrictF01JsonError::InvalidUtf8(e.to_string()))?;
+    let mut violation: Option<StrictF01JsonError> = None;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let scan = StrictF01KeyGuard(&mut violation).deserialize(&mut deserializer);
+    if let Some(err) = violation {
+        return Err(err);
+    }
+    scan.map_err(|e| StrictF01JsonError::InvalidJson(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| StrictF01JsonError::InvalidJson(e.to_string()))?;
     serde_json::from_str(text).map_err(|e| StrictF01JsonError::InvalidJson(e.to_string()))
 }
 
@@ -1423,5 +1536,78 @@ mod tests {
         nonzero.verdict_code = 7;
         record.formal_invariant_proof = Some(nonzero);
         assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+    }
+
+    #[test]
+    fn decode_strict_f01_json_rejects_duplicate_keys_nfc_collisions_and_unknown_fields() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Nested {
+            score: u32,
+        }
+
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Sample {
+            id: String,
+            nested: Nested,
+        }
+
+        let valid = br#"{"id":"case-1","nested":{"score":42}}"#;
+        assert_eq!(
+            decode_strict_f01_json::<Sample>(valid).unwrap(),
+            Sample {
+                id: "case-1".into(),
+                nested: Nested { score: 42 },
+            }
+        );
+
+        // 1. Chave duplicada na raiz.
+        let dup_root = br#"{"id":"a","id":"b","nested":{"score":1}}"#;
+        assert_eq!(
+            decode_strict_f01_json::<Sample>(dup_root).unwrap_err(),
+            StrictF01JsonError::DuplicateKey("id".into())
+        );
+
+        // 2. Chave duplicada aninhada.
+        let dup_nested = br#"{"id":"a","nested":{"score":1,"score":2}}"#;
+        assert_eq!(
+            decode_strict_f01_json::<Sample>(dup_nested).unwrap_err(),
+            StrictF01JsonError::DuplicateKey("score".into())
+        );
+
+        // 3. Colisão de chaves após normalização Unicode NFC (NFC vs NFD).
+        let nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}".as_bytes();
+        assert_eq!(
+            decode_strict_f01_json::<serde_json::Value>(nfc_collision).unwrap_err(),
+            StrictF01JsonError::NfcKeyCollision("caf\u{00e9}".into())
+        );
+
+        // 4. Colisão NFC aninhada dentro de array/objeto.
+        let nested_nfc = "{\"items\":[{\"a\u{00e7}\u{00e3}o\":1,\"ac\u{0327}a\u{0303}o\":2}]}";
+        assert_eq!(
+            decode_strict_f01_json::<serde_json::Value>(nested_nfc.as_bytes()).unwrap_err(),
+            StrictF01JsonError::NfcKeyCollision("a\u{00e7}\u{00e3}o".into())
+        );
+
+        // 5. Campo desconhecido rejeitado via deny_unknown_fields.
+        let extra = br#"{"id":"a","nested":{"score":1},"extra":true}"#;
+        assert!(matches!(
+            decode_strict_f01_json::<Sample>(extra),
+            Err(StrictF01JsonError::InvalidJson(_))
+        ));
+
+        // 6. Dados excedentes após o objeto JSON.
+        let trailing = br#"{"id":"a","nested":{"score":1}} {"extra":1}"#;
+        assert!(matches!(
+            decode_strict_f01_json::<Sample>(trailing),
+            Err(StrictF01JsonError::InvalidJson(_))
+        ));
+
+        // 7. UTF-8 inválido.
+        assert!(matches!(
+            decode_strict_f01_json::<Sample>(&[0xff, 0xfe]),
+            Err(StrictF01JsonError::InvalidUtf8(_))
+        ));
     }
 }

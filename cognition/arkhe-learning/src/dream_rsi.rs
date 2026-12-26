@@ -16,9 +16,10 @@ use arkhe_agi_invariant_plane::{
     VerifyCoreBackend,
 };
 use arkhe_cognition_sdk::{
-    agi_invariants::CODE_ERR_OVERFLOW, agi_params, worker::WorkerExecutionRecord, AgiInvariantGate,
-    AgiInvariantVerdict, AgiVerdictCode, Digest32, EvidenceReader, HostAdmission, LeanGateError,
-    LeanInvariantGate, MetaGeneralizationMetrics, VerifyCoreInvariantGate,
+    agi_invariants::CODE_ERR_OVERFLOW, agi_params, decode_strict_f01_json,
+    worker::WorkerExecutionRecord, AgiInvariantGate, AgiInvariantVerdict, AgiVerdictCode, Digest32,
+    EvidenceReader, HostAdmission, LeanGateError, LeanInvariantGate, MetaGeneralizationMetrics,
+    VerifyCoreInvariantGate,
 };
 pub use arkhe_metacognition::{
     evaluate_phi_c_boundary, Camada0ConstitutionAnchor, ConstitutionalTransitionCheck,
@@ -149,6 +150,7 @@ pub struct SignedShadowReportAttestation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowComparisonConfig {
     pub min_cases: u32,
     pub min_score_delta_bps: i32,
@@ -169,6 +171,7 @@ impl Default for ShadowComparisonConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowRunReport {
     pub baseline_ref: Digest32,
     pub candidate_ref: Digest32,
@@ -456,7 +459,7 @@ fn evaluate_shadow_run_inner(
             &case.evaluator_signature,
         )
         .map_err(DreamRsiError::InvalidEvaluatorSignature)?;
-        let payload: HostShadowCaseAttestationPayload = serde_json::from_slice(&case.payload_bytes)
+        let payload: HostShadowCaseAttestationPayload = decode_strict_f01_json(&case.payload_bytes)
             .map_err(|_| {
                 DreamRsiError::MalformedAttestationPayload(
                     "failed to decode HostShadowCaseAttestationPayload JSON",
@@ -839,7 +842,7 @@ pub fn propose_with_shadow_evidence(
     )
     .map_err(DreamRsiError::InvalidEvaluatorSignature)?;
     let attested_report: ShadowRunReport =
-        serde_json::from_slice(&report_attestation.payload_bytes).map_err(|_| {
+        decode_strict_f01_json(&report_attestation.payload_bytes).map_err(|_| {
             DreamRsiError::MalformedAttestationPayload(
                 "failed to decode ShadowRunReport attestation payload JSON",
             )
@@ -907,6 +910,7 @@ pub struct ShadowTraceEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowRunInput {
     pub baseline_ref: Digest32,
     pub candidate_ref: Digest32,
@@ -918,6 +922,7 @@ pub struct ShadowRunInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShadowMetrics {
     pub total_tasks: u32,
     pub correct_tasks: u32,
@@ -971,7 +976,7 @@ fn compute_metrics(
             &entry.evaluator_signature,
         )?;
         let payload: HostShadowTraceAttestationPayload =
-            serde_json::from_slice(&entry.payload_bytes)
+            decode_strict_f01_json(&entry.payload_bytes)
                 .map_err(|_| "malformed host shadow trace attestation payload")?;
 
         if payload.task_id.trim().is_empty() || payload.predicted_bps > 10_000 {
