@@ -27,6 +27,7 @@ const GROUNDED_SYSTEM_PROMPT: &str = "Answer ONLY with a JSON object \
     Every claim must cite one of the provided chunk ids. Use only facts present in the context.";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerJson {
     answer: String,
     claims: Vec<ClaimData>,
