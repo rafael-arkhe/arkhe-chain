@@ -34,6 +34,9 @@ RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 METRIC_SCALE_E6 = 1_000_000
 VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
+EVALUATOR_KEY_FILE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
+)
 
 REASON_EXACT_DIGEST_MISMATCH = "exact_digest_mismatch"
 REASON_INVALID_EXACT_DIGEST = "invalid_exact_digest"
@@ -477,6 +480,23 @@ def sha256_canonical(payload: Any) -> str:
 
     normalized = normalize_canonical_payload(payload)
     return sha256_jcs_canonical(normalized)
+
+
+def _loads_evaluator_key_file_strict(raw_text: str, *, key_file_path: Path) -> Any:
+    """Desserializa arquivo de chaves do avaliador sob disciplina F0.1 (fail-closed)."""
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        strict_json_loads,
+    )
+
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise EvaluationReceiptError(
+            f"Arquivo de chaves do avaliador '{key_file_path}' viola JSON estrito F0.1 "
+            f"({exc.reason}): {exc}",
+            reason="invalid_key_file",
+        ) from exc
 
 
 def generate_evaluator_keypair() -> tuple[str, str]:

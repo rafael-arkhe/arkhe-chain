@@ -57,11 +57,13 @@ from arkhe_runtime.experiment_contract import (
     CodeIdentity,
     DatasetIdentity,
     EnvironmentIdentity,
+    ExperimentContractError,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle, CheckpointIntegrityError
 
@@ -90,6 +92,22 @@ class LongitudinalSoakError(ValueError):
         self.reason = reason
         self.epistemic_label = epistemic_label
         self.gate_status = gate_status
+
+
+def _loads_soak_json_strict(
+    raw_text: str,
+    *,
+    context: str,
+    reason: str,
+) -> Any:
+    """Desserializa artefato JSON do soak longitudinal sob disciplina F0.1 (fail-closed)."""
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise LongitudinalSoakError(
+            f"{context} viola JSON estrito F0.1 ({exc.reason}): {exc}",
+            reason=reason,
+        ) from exc
 
 
 def _require_strict_int(

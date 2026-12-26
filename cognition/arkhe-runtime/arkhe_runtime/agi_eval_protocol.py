@@ -83,6 +83,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
     sign_measurement,
+    strict_json_loads,
     transition_task_state,
     validate_generalization_promotion,
 )
@@ -163,6 +164,21 @@ OOD_PREREG_THRESHOLD_DRIFT_REASON = "ood_preregistration_threshold_drift"
 OOD_PREREG_DOMAIN_MISMATCH_REASON = "ood_preregistration_domain_mismatch"
 OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON = "ood_preregistration_transfer_ratio_below_floor"
 OOD_PREREG_ALLOWED_TAU_LABELS: frozenset[str] = frozenset({"HIPÓTESE", "HIPOTESE"})
+OOD_PREREG_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "hypothesis_id",
+        "experiment_id",
+        "hypothesis_statement",
+        "target_domains",
+        "min_ood_floor",
+        "min_transfer_ratio",
+        "seeds",
+        "registered_at",
+        "falsification_criteria",
+        "tau_label",
+    }
+)
 OOD_PREREG_REFUTATION_REASONS: frozenset[str] = frozenset(
     {
         OOD_PREREG_MISSING_FILE_REASON,
@@ -5350,6 +5366,36 @@ def evaluate_agi_battery(
     return verdict
 
 
+def _loads_ood_prereg_json_strict(raw_text: str, *, path: Path) -> Any:
+    """Desserializa pré-registro OOD sob disciplina F0.1 mapeando erro para OodPreregistrationError."""
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise OodPreregistrationError(
+            f"JSON inválido sob disciplina F0.1 no arquivo de pré-registro OOD '{path}' "
+            f"({exc.reason}): {exc}",
+            reason=OOD_PREREG_INVALID_FILE_REASON,
+        ) from exc
+
+
+def _loads_suite_jsonl_record_strict(
+    raw_line: str,
+    *,
+    path: Path,
+    line_no: int,
+    reason: str,
+) -> Any:
+    """Desserializa linha JSONL de suíte sob disciplina F0.1 mapeando erro para AgiEvalProtocolError."""
+    try:
+        return strict_json_loads(raw_line)
+    except ExperimentContractError as exc:
+        raise AgiEvalProtocolError(
+            f"Linha JSONL inválida sob disciplina F0.1 ({path}:{line_no}) [{exc.reason}]: {exc}",
+            reason=reason,
+            invariant="F0-I03",
+        ) from exc
+
+
 def _reject_non_finite_json_constant(token: str) -> Any:
     raise OodPreregistrationError(
         f"Constante JSON não finita proibida no arquivo de pré-registro OOD: {token!r}.",
@@ -8454,6 +8500,7 @@ __all__ = [
     "FORECAST_MARKER_VALUES",
     "GENERALIZATION_GATE_REASONS",
     "INFERENCE_LAYER_MODULES",
+    "OOD_PREREG_ALLOWED_FIELDS",
     "OOD_PREREG_ALLOWED_TAU_LABELS",
     "OOD_PREREG_DOMAIN_MISMATCH_REASON",
     "OOD_PREREG_EXPERIMENT_MISMATCH_REASON",
