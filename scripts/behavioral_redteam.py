@@ -149,6 +149,11 @@ def _load_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]
 _LOCALIZE_RISK_STEP = _load_trajectory_localizer()
 
 
+def get_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]:
+    """Retorna o localizador determinístico de risco de trajetória sob demanda."""
+    return _LOCALIZE_RISK_STEP
+
+
 def canonical_json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
