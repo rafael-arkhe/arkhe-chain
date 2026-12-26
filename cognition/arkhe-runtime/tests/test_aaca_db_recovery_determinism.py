@@ -42,9 +42,11 @@ from arkhe_runtime.aaca_db_recovery_verifier import (
     IndependentV6RecoveryVerifier,
     PassiveRecoveryAuthority,
     RecoveryDeterminismVerifier,
+    audit_recovery_determinism_report_v6,
     build_canonical_evidence_digest_bundle,
     validate_db_recovery_schema,
     verify_recovery_determinism,
+    verify_recovery_determinism_db_t30,
 )
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -578,3 +580,33 @@ def test_db_t30_contracts_are_immutable_and_all_schemas_valid_draft_2020_12() ->
     with pytest.raises(AacaDbRecoveryError) as exc_info:
         RecoveryDeterminismVerifier(level1_runs=2)
     assert exc_info.value.reason_code == "INVALID_LEVEL1_RUN_COUNT"
+
+
+def test_db_t30_entrypoint_and_v6_audit_helper_enforce_3_of_3_levels_fail_closed() -> None:
+    """Confirma que `verify_recovery_determinism_db_t30` + `audit_recovery_determinism_report_v6` enforçam 3/3 níveis e `V6`."""
+    crash_state = _build_canonical_crash_state()
+    report = verify_recovery_determinism_db_t30(
+        crash_state,
+        verified_at_utc="2026-12-25T12:00:00Z",
+    )
+    ok, reasons = audit_recovery_determinism_report_v6(report)
+    assert ok is True
+    assert reasons == ()
+
+    # Falha fechada em tipo inválido
+    bad_ok, bad_reasons = audit_recovery_determinism_report_v6({"verdict": "PASS"})
+    assert bad_ok is False
+    assert "invalid_db_t30_recovery_report_type" in bad_reasons
+
+    # Falha fechada em adulteração de digest bundle mesmo com flags PASS
+    assert report.canonical_digest_bundle is not None
+    tampered = replace(
+        report,
+        canonical_digest_bundle=replace(
+            report.canonical_digest_bundle,
+            bundle_digest_sha256="0" * 64,
+        ),
+    )
+    tampered_ok, tampered_reasons = audit_recovery_determinism_report_v6(tampered)
+    assert tampered_ok is False
+    assert "V6_CANONICAL_DIGEST_MISMATCH" in tampered_reasons
