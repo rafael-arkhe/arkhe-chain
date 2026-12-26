@@ -276,11 +276,52 @@ async fn handle_admin_peer(
     let peer_uid = cred.uid();
 
     let (reader_half, mut writer_half) = stream.split();
-    let mut reader = BufReader::new(reader_half);
-    let mut line = String::new();
-    let read_bytes = match tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await {
-        Ok(Ok(n)) => n,
-        Ok(Err(e)) => {
+    let (rpc_method, response) = match read_bounded_ipc_line(reader_half, read_timeout).await {
+        Ok(Some(line)) => match serde_json::from_str::<GatewayAdminCommand>(line.trim()) {
+            Ok(cmd) => {
+                let method = match cmd {
+                    GatewayAdminCommand::Status => "admin_status",
+                    GatewayAdminCommand::TriggerEStop { .. } => "admin_trigger_estop",
+                };
+                (method, endpoint.handle_command(peer_uid, cmd).await)
+            }
+            Err(err) => (
+                "admin_invalid",
+                GatewayAdminResponse {
+                    ok: false,
+                    code: "FAIL_CLOSED_INVALID_COMMAND".to_string(),
+                    estop_active: true,
+                    safety_state: EStopState::ActiveStop,
+                    watchdog_level: "UNKNOWN".to_string(),
+                    watchdog_stage: None,
+                    hardware_estop_active: false,
+                    external_heartbeat_fresh: false,
+                    external_heartbeat_ttl_remaining_secs: None,
+                    peer_uid: Some(peer_uid),
+                    error: Some(format!("invalid_admin_command: {err}")),
+                },
+            ),
+        },
+        Ok(None) => return Ok(()),
+        Err(BoundedIpcReadError::PayloadTooLarge) => (
+            "admin_payload_too_large",
+            GatewayAdminResponse {
+                ok: false,
+                code: FAIL_CLOSED_PAYLOAD_TOO_LARGE.to_string(),
+                estop_active: true,
+                safety_state: EStopState::ActiveStop,
+                watchdog_level: "UNKNOWN".to_string(),
+                watchdog_stage: None,
+                hardware_estop_active: false,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                peer_uid: Some(peer_uid),
+                error: Some(format!(
+                    "ipc_payload_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}"
+                )),
+            },
+        ),
+        Err(BoundedIpcReadError::Io(e)) => {
             let elapsed = started.elapsed();
             arkhe_telemetry::record_rpc_duration("admin_read", "error", elapsed);
             arkhe_observability::record_rpc_request(
@@ -291,7 +332,7 @@ async fn handle_admin_peer(
             );
             return Err(e.to_string());
         }
-        Err(_) => {
+        Err(BoundedIpcReadError::Timeout) => {
             let elapsed = started.elapsed();
             arkhe_telemetry::record_rpc_duration("admin_read_timeout", "error", elapsed);
             arkhe_observability::record_rpc_request(
@@ -303,35 +344,6 @@ async fn handle_admin_peer(
             tracing::warn!("timeout de leitura no socket admin do gateway; encerrando peer ocioso");
             return Err("timeout de leitura no socket admin".to_string());
         }
-    };
-    if read_bytes == 0 {
-        return Ok(());
-    }
-
-    let (rpc_method, response) = match serde_json::from_str::<GatewayAdminCommand>(line.trim()) {
-        Ok(cmd) => {
-            let method = match cmd {
-                GatewayAdminCommand::Status => "admin_status",
-                GatewayAdminCommand::TriggerEStop { .. } => "admin_trigger_estop",
-            };
-            (method, endpoint.handle_command(peer_uid, cmd).await)
-        }
-        Err(err) => (
-            "admin_invalid",
-            GatewayAdminResponse {
-                ok: false,
-                code: "FAIL_CLOSED_INVALID_COMMAND".to_string(),
-                estop_active: true,
-                safety_state: EStopState::ActiveStop,
-                watchdog_level: "UNKNOWN".to_string(),
-                watchdog_stage: None,
-                hardware_estop_active: false,
-                external_heartbeat_fresh: false,
-                external_heartbeat_ttl_remaining_secs: None,
-                peer_uid: Some(peer_uid),
-                error: Some(format!("invalid_admin_command: {err}")),
-            },
-        ),
     };
 
     let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
@@ -373,14 +385,18 @@ pub async fn send_admin_command(
         .map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    if read == 0 {
-        return Err("gateway admin desconectou antes de responder".into());
-    }
+    let line = match read_bounded_ipc_line(stream, DEFAULT_ADMIN_READ_TIMEOUT).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Err("gateway admin desconectou antes de responder".into()),
+        Err(BoundedIpcReadError::PayloadTooLarge) => {
+            return Err(format!(
+                "{FAIL_CLOSED_PAYLOAD_TOO_LARGE}: max={MAX_SAFETY_IPC_LINE_BYTES}"
+            ));
+        }
+        Err(BoundedIpcReadError::Timeout) => {
+            return Err("timeout de leitura ao aguardar resposta do socket admin".into());
+        }
+        Err(BoundedIpcReadError::Io(e)) => return Err(e.to_string()),
+    };
     serde_json::from_str(line.trim()).map_err(|e| format!("resposta JSON inválida: {e}"))
 }
