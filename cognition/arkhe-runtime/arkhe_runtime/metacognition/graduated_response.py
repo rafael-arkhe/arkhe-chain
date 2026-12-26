@@ -33,6 +33,19 @@ from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
 
+_DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "token_id",
+        "operation_id",
+        "epoch_id",
+        "nonce",
+        "issued_at_unix_secs",
+        "ttl_secs",
+        "approver_pubkey_hex",
+        "signature_hex",
+    }
+)
+
 
 def _is_hex_len(value: Any, length: int) -> bool:
     if not isinstance(value, str) or len(value) != length:
