@@ -3,6 +3,7 @@
 //! Garantia de segurança: nunca armazena cache otimista de estado nominal. Toda
 //! operação consulta o estado ao vivo do daemon respeitando timeout estrito.
 
+use crate::admin_socket::{read_bounded_ipc_line, BoundedIpcReadError};
 use arkhe_kernel::{
     kill_switch_model::EStopState,
     safety_client::{SafetyClientError, SafetyPlaneStatus, SignedSafetyReceipt},
@@ -10,7 +11,7 @@ use arkhe_kernel::{
 use arkhe_safety_daemon::ipc::{SafetyIpcCommand, SafetyIpcResponse};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
 pub const DEFAULT_DAEMON_IPC_TIMEOUT: Duration = Duration::from_millis(500);
@@ -46,6 +47,7 @@ impl SafetyDaemonClient {
         payload.push(b'\n');
 
         let socket_path = self.socket_path.clone();
+        let read_timeout = self.timeout;
         let fut = async move {
             let mut stream = UnixStream::connect(&socket_path)
                 .await
@@ -59,17 +61,16 @@ impl SafetyDaemonClient {
                 .await
                 .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
 
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let read = reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            if read == 0 {
-                return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+            match read_bounded_ipc_line(stream, read_timeout).await {
+                Ok(Some(line)) => serde_json::from_str::<SafetyIpcResponse>(line.trim())
+                    .map_err(|e| SafetyClientError::InvalidResponse(e.to_string())),
+                Ok(None) => Err(SafetyClientError::InvalidResponse("empty_response".into())),
+                Err(BoundedIpcReadError::PayloadTooLarge) => Err(
+                    SafetyClientError::InvalidResponse("ipc_payload_too_large".into()),
+                ),
+                Err(BoundedIpcReadError::Timeout) => Err(SafetyClientError::Timeout),
+                Err(BoundedIpcReadError::Io(e)) => Err(SafetyClientError::Transport(e.to_string())),
             }
-            serde_json::from_str::<SafetyIpcResponse>(line.trim())
-                .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
         };
 
         tokio::time::timeout(self.timeout, fut)
