@@ -17,6 +17,12 @@ pub mod aid;
 pub mod anchor_attestation;
 #[cfg(feature = "full")]
 pub mod attestation;
+#[cfg(any(
+    feature = "full",
+    feature = "kernel-verifier",
+    feature = "belief-state"
+))]
+pub mod belief_state;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod budget_pco;
 #[cfg(any(feature = "full", feature = "wasm-verifier"))]
@@ -50,7 +56,8 @@ pub mod gov_lifecycle;
 #[cfg(any(
     feature = "full",
     feature = "wasm-verifier",
-    feature = "kernel-verifier"
+    feature = "kernel-verifier",
+    feature = "belief-state"
 ))]
 pub mod hash;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]

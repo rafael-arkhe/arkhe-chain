@@ -51,6 +51,14 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [features]
 default = ["full", "tee-tdx"]
 dev-simulated-zk = []
+belief-state = [
+    "dep:arkhe-core",
+    "dep:blake3",
+    "dep:hex",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+]
 f02-verifier = [
     "dep:hex",
     "dep:serde",

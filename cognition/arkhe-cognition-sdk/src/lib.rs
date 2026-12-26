@@ -60,6 +60,13 @@ pub mod agi_invariants {
 pub mod agi_params {
     pub use arkhe_verify_core::agi_params::*;
 }
+pub mod belief_state {
+    pub use arkhe_verify_core::belief_state::*;
+}
+pub use arkhe_verify_core::belief_state::{
+    verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
+    BeliefStateError, BeliefStateSnapshot, BELIEF_STATE_SCHEMA_VERSION, BELIEF_UNCERTAINTY_MAX_BPS,
+};
 
 /// Deterministic fixed-point AGI invariant verdict returned by `AgiInvariantGate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
