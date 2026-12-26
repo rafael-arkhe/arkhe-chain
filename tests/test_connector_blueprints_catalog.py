@@ -298,16 +298,16 @@ def test_connector_blueprints_and_slo_budgets_reject_duplicate_nfc_nan_and_unkno
         encoding="utf-8",
     )
     slo_dup_errors = check_architecture.check_slo_budgets_parity(ROOT, budgets_path=slo_dup)
-    assert any("duplicada" in err.lower() or "duplicate" in err.lower() for err in slo_dup_errors), (
-        slo_dup_errors
-    )
+    assert any(
+        "duplicada" in err.lower() or "duplicate" in err.lower() for err in slo_dup_errors
+    ), slo_dup_errors
 
     slo_nfc = tmp_path / "slo-nfc.json"
     slo_nfc.write_text('{"caf\\u00e9": 1, "cafe\\u0301": 2}', encoding="utf-8")
     slo_nfc_errors = check_architecture.check_slo_budgets_parity(ROOT, budgets_path=slo_nfc)
-    assert any("duplicada" in err.lower() or "duplicate" in err.lower() for err in slo_nfc_errors), (
-        slo_nfc_errors
-    )
+    assert any(
+        "duplicada" in err.lower() or "duplicate" in err.lower() for err in slo_nfc_errors
+    ), slo_nfc_errors
 
     for token in ("NaN", "Infinity", "-Infinity"):
         slo_nf = tmp_path / f"slo-{token}.json"
