@@ -2,20 +2,32 @@
 
 Does not sign the checkpoint, contact Rekor or read a live database. Export a
 transactionally consistent prefix using the application, then run this packager.
+
+Contrato de entrada JSON estrita (AACA/F0.1):
+    Entradas JSON de checkpoint/snapshot devem cumprir parsing estrito
+    (``ops/multicloud/scripts/strict_io.py``), rejeitando UTF-8 inválido,
+    chaves duplicadas (literais ou colisão NFC) e ``NaN``/``Infinity``/``-Infinity``
+    com ``StrictParseError`` (fail-closed).
 """
 
 import argparse
 import base64
-import json
+import sys
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from replicate import DOMAIN, MAX_OBJECT, FileStore, canonical, sha
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from strict_io import strict_json_load_object  # noqa: E402
+
 
 def export(store, checkpoint, bundle, blocks, key, tenant, stream, sequence, previous):
-    snapshot = json.loads(checkpoint)
+    snapshot = strict_json_load_object(checkpoint, source="checkpoint")
     if snapshot.get("schema") != "arkhe-replica-bundle-v1" or not snapshot.get("records"):
         raise ValueError("recoverable ReplicaBundle is required; hash-only export is refused")
     if type(snapshot.get("writer_epoch")) is not int or snapshot["writer_epoch"] < 1:
@@ -76,7 +88,10 @@ if __name__ == "__main__":
     blocks = (
         [b.read_bytes() for b in a.blocks]
         if a.blocks
-        else [bytes(r["envelope"]["record_hash"]) for r in json.loads(snapshot)["records"]]
+        else [
+            bytes(r["envelope"]["record_hash"])
+            for r in strict_json_load_object(snapshot, source=str(a.checkpoint))["records"]
+        ]
     )
     print(
         export(

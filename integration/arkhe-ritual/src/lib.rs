@@ -1,5 +1,6 @@
 //! Experimental protocol. Mock platform attestations are explicitly opt-in.
 pub mod anchor;
+pub mod anchor_gateway;
 pub mod arkhe;
 pub mod crypto;
 pub mod destination;

@@ -797,7 +797,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Diretório com arquivos .sql (relativo ao repo-root ou absoluto; pode ser repetido). "
             "Padrão: apps/arkhe-ask/migrations, storage/sql/migrations, "
             "apps/arkhe-custody/migrations, integration/arkhe-ritual/migrations, "
-            "packaging/core/deploy/cloud/migrations e evidence/aaca-evidence-api/migrations."
+            "packaging/core/deploy/cloud/migrations e "
+            "evidence/aaca-evidence-api/migrations."
         ),
     )
     parser.add_argument(

@@ -27,6 +27,7 @@ const GROUNDED_SYSTEM_PROMPT: &str = "Answer ONLY with a JSON object \
     Every claim must cite one of the provided chunk ids. Use only facts present in the context.";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerJson {
     answer: String,
     claims: Vec<ClaimData>,
@@ -44,6 +45,7 @@ fn format_grounded_user_prompt(query: &str, chunks: &[StoredChunk]) -> String {
 fn grounded_answer_json_schema() -> serde_json::Value {
     json!({
         "type": "object",
+        "additionalProperties": false,
         "required": ["answer", "claims"],
         "properties": {
             "answer": { "type": "string" },
@@ -51,6 +53,7 @@ fn grounded_answer_json_schema() -> serde_json::Value {
                 "type": "array",
                 "items": {
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["text", "evidence_id"],
                     "properties": {
                         "text": { "type": "string" },
