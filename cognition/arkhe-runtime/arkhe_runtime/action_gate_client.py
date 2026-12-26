@@ -2283,7 +2283,19 @@ class ActionGateClient:
                 **reject_kwargs,
             )
 
-        if resolved_threshold == AgencyThreshold.EXECUTABLE:
+        if resolved_threshold in (
+            AgencyThreshold.ADVISORY,
+            AgencyThreshold.ADVISORY_ONLY,
+        ) and _is_infrastructural_action_type(action_type):
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+                **reject_kwargs,
+            )
+
+        if resolved_threshold in (
+            AgencyThreshold.EXECUTABLE,
+            AgencyThreshold.GATED_EXECUTION,
+        ):
             if not isinstance(evidential_anchoring, AttestedEvidentiaryAnchoring):
                 return self._reject_open_weight_containment(
                     reason_code=REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
@@ -2608,6 +2620,7 @@ class ActionGateClient:
             resolved_step_index=resolved_step_index,
             resolved_parent_receipt=resolved_parent_receipt,
             resolved_parents=resolved_parents,
+            action_type=resolved_action_type,
         )
         if rejected_open_weight is not None:
             return rejected_open_weight
@@ -3273,6 +3286,9 @@ class ActionGateClient:
             action_scope=act.action_scope,
             plan_id=plan_id,
             parent_receipt_hash=parent_receipt_hash,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
             action_type=ACTION_TYPE_TOOL_CALL,
         )
 
@@ -3385,6 +3401,33 @@ class ActionGateClient:
         )
         if rejected_aaca is not None:
             return rejected_aaca
+
+        effective_action_type = (
+            int(action_type)
+            if action_type is not None
+            else (
+                ACTION_TYPE_CHAT
+                if agency_tier == AgencyTier.EPISTEMIC_ADVISORY
+                else ACTION_TYPE_TOOL_CALL
+            )
+        )
+        rejected_open_weight = self._enforce_open_weight_interface_containment(
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            proposal_hash=resolved_proposal,
+            nonce=candidate_nonce,
+            prompt=prompt,
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            action_type=effective_action_type,
+        )
+        if rejected_open_weight is not None:
+            return rejected_open_weight
 
         rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
             action=action,
@@ -4626,6 +4669,9 @@ class EvmActionGateAdapter:
             containment_level=containment_level,
             verbalized_caution=verbalized_caution,
             session_id=session_id,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
             reasoning=reasoning,
             trajectory_steps=trajectory_steps,
             capability_tags=capability_tags,
