@@ -9,7 +9,8 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use crate::retrieval::{
     normalize_sha256_hex, tokenize, AsyncReranker, Bm25Index, Hit, PinnedRerankerModel, Reranker,
@@ -92,10 +93,64 @@ enum OnnxInputMode {
     TokenIds { has_token_type_ids: bool },
 }
 
+/// Pool bounded de sessões `ort` pré-alocadas na inicialização (sem alocação dinâmica em runtime).
+struct SessionPool {
+    slots: Box<[Mutex<Session>]>,
+    next_slot: AtomicUsize,
+}
+
+impl SessionPool {
+    fn from_bytes(bytes: &[u8], pool_size: usize) -> Result<Self, RerankerError> {
+        if pool_size == 0 {
+            return Err(RerankerError::Inference(
+                "session_pool_size deve ser maior que zero".into(),
+            ));
+        }
+        let env = shared_ort_environment()?;
+        let mut slots = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let session = Session::builder(&env)
+                .map_err(|err| RerankerError::Inference(err.to_string()))?
+                .with_intra_threads(1)
+                .map_err(|err| RerankerError::Inference(err.to_string()))?
+                .commit_from_memory(bytes)
+                .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            slots.push(Mutex::new(session));
+        }
+        Ok(Self {
+            slots: slots.into_boxed_slice(),
+            next_slot: AtomicUsize::new(0),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn acquire(&self) -> Result<MutexGuard<'_, Session>, RerankerError> {
+        let len = self.slots.len();
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.slots[idx].try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(RerankerError::Inference(
+                        "mutex da sessão ort envenenado".into(),
+                    ));
+                }
+            }
+        }
+        self.slots[start]
+            .lock()
+            .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))
+    }
+}
+
 /// Reranker cross-encoder local executado via ONNX Runtime (`ort`) sobre artefato pinado por SHA-256.
 pub struct OnnxCrossEncoderReranker {
-    session: Arc<Mutex<Session>>,
-    session_pool_size: usize,
+    pool: Arc<SessionPool>,
     model_sha256: String,
     input_mode: OnnxInputMode,
     max_seq_len: usize,
@@ -162,15 +217,11 @@ impl OnnxCrossEncoderReranker {
         verified_sha256: String,
         config: OnnxRerankerConfig,
     ) -> Result<Self, RerankerError> {
-        let env = shared_ort_environment()?;
-        let session = Session::builder(&env)
-            .map_err(|err| RerankerError::Inference(err.to_string()))?
-            .with_intra_threads(1)
-            .map_err(|err| RerankerError::Inference(err.to_string()))?
-            .commit_from_memory(bytes)
-            .map_err(|err| RerankerError::Inference(err.to_string()))?;
-
-        let input_names: Vec<String> = session
+        let mut pool = SessionPool::from_bytes(bytes, config.session_pool_size)?;
+        let first_session = pool.slots[0]
+            .get_mut()
+            .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
+        let input_names: Vec<String> = first_session
             .inputs()
             .iter()
             .map(|inp| inp.name().to_string())
@@ -193,8 +244,7 @@ impl OnnxCrossEncoderReranker {
         };
 
         Ok(Self {
-            session: Arc::new(Mutex::new(session)),
-            session_pool_size: config.session_pool_size,
+            pool: Arc::new(pool),
             model_sha256: verified_sha256,
             input_mode,
             max_seq_len: config.max_seq_len,
@@ -208,13 +258,13 @@ impl OnnxCrossEncoderReranker {
 
     /// Retorna a quantidade de sessões `ort` configuradas no pool bounded.
     pub fn session_pool_size(&self) -> usize {
-        self.session_pool_size
+        self.pool.len()
     }
 
     /// Pontua pares `(query, documento)` diretamente via inferência ONNX Runtime (`ort`).
     pub fn score_pairs(&self, query: &str, documents: &[&str]) -> Result<Vec<f64>, RerankerError> {
-        score_pairs_with_session(
-            &self.session,
+        score_pairs_with_pool(
+            &self.pool,
             &self.input_mode,
             self.max_seq_len,
             query,
@@ -244,8 +294,8 @@ impl OnnxCrossEncoderReranker {
     }
 }
 
-fn score_pairs_with_session(
-    session: &Mutex<Session>,
+fn score_pairs_with_pool(
+    pool: &SessionPool,
     input_mode: &OnnxInputMode,
     max_seq_len: usize,
     query: &str,
@@ -255,18 +305,18 @@ fn score_pairs_with_session(
         return Ok(Vec::new());
     }
     let batch = documents.len();
-    let mut session = session
-        .lock()
-        .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
 
+    // Pré-processamento e construção de tensores ocorrem fora de qualquer lock de sessão.
     let raw_scores: Vec<f32> = match input_mode {
         OnnxInputMode::FeatureVector { input_name } => {
+            let prepared_query = PreparedQuery::new(query);
             let mut flat = Vec::with_capacity(batch * CROSS_ENCODER_FEATURE_DIM);
             for doc in documents {
-                flat.extend_from_slice(&extract_pair_features(query, doc));
+                flat.extend_from_slice(&prepared_query.extract_features_for(doc));
             }
             let tensor = Tensor::from_array(([batch, CROSS_ENCODER_FEATURE_DIM], flat))
                 .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            let mut session = pool.acquire()?;
             let outputs = session
                 .run(vec![(input_name.as_str(), tensor.into_dyn())])
                 .map_err(|err| RerankerError::Inference(err.to_string()))?;
@@ -288,6 +338,7 @@ fn score_pairs_with_session(
                     .map_err(|err| RerankerError::Inference(err.to_string()))?;
                 inputs.push(("token_type_ids", types_tensor.into_dyn()));
             }
+            let mut session = pool.acquire()?;
             let outputs = session
                 .run(inputs)
                 .map_err(|err| RerankerError::Inference(err.to_string()))?;
@@ -367,20 +418,15 @@ impl AsyncReranker for OnnxCrossEncoderReranker {
             docs.push(document.text.clone());
         }
 
-        let session = Arc::clone(&self.session);
+        let pool = Arc::clone(&self.pool);
         let input_mode = self.input_mode.clone();
         let max_seq_len = self.max_seq_len;
         let query_owned = query.to_owned();
 
         tokio::task::spawn_blocking(move || {
             let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
-            let scores = score_pairs_with_session(
-                &session,
-                &input_mode,
-                max_seq_len,
-                &query_owned,
-                &doc_refs,
-            )?;
+            let scores =
+                score_pairs_with_pool(&pool, &input_mode, max_seq_len, &query_owned, &doc_refs)?;
             rank_hits_with_scores(hits, scores)
         })
         .await
@@ -432,100 +478,194 @@ fn extract_batch_scores(
     Ok(scores)
 }
 
-/// Extrai 8 features determinísticas para um par `(query, documento)` destinadas ao cross-encoder ONNX.
-pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
-    let q_tokens = tokenize(query);
-    let d_tokens = tokenize(document);
-    if q_tokens.is_empty() || d_tokens.is_empty() {
-        return [0.0; CROSS_ENCODER_FEATURE_DIM];
-    }
-
-    let q_set: BTreeSet<&str> = q_tokens.iter().map(String::as_str).collect();
-    let d_set: BTreeSet<&str> = d_tokens.iter().map(String::as_str).collect();
-    let intersection = q_set.intersection(&d_set).count();
-
-    let query_coverage = intersection as f32 / q_set.len() as f32;
-    let doc_precision = intersection as f32 / d_set.len() as f32;
-
-    let mut doc_tf: BTreeMap<&str, usize> = BTreeMap::new();
-    for tok in &d_tokens {
-        *doc_tf.entry(tok.as_str()).or_insert(0) += 1;
-    }
-    let tf_saturation = q_set
-        .iter()
-        .map(|term| {
-            let tf = *doc_tf.get(term).unwrap_or(&0) as f32;
-            tf / (tf + 1.0)
-        })
-        .sum::<f32>()
-        / q_set.len() as f32;
-
-    let bigram_overlap = if q_tokens.len() >= 2 && d_tokens.len() >= 2 {
-        let q_bigrams: BTreeSet<(&str, &str)> = q_tokens
-            .windows(2)
-            .map(|w| (w[0].as_str(), w[1].as_str()))
-            .collect();
-        let d_bigrams: BTreeSet<(&str, &str)> = d_tokens
-            .windows(2)
-            .map(|w| (w[0].as_str(), w[1].as_str()))
-            .collect();
-        q_bigrams.intersection(&d_bigrams).count() as f32 / q_bigrams.len() as f32
-    } else {
-        0.0
-    };
-
-    let norm_q = q_tokens.join(" ");
-    let norm_d = d_tokens.join(" ");
-    let exact_substring = if !norm_q.is_empty() && norm_d.contains(&norm_q) {
-        1.0
-    } else {
-        0.0
-    };
-
-    let prefix_set: BTreeSet<&str> = d_tokens.iter().take(16).map(String::as_str).collect();
-    let prefix_hit = q_set.intersection(&prefix_set).count() as f32 / q_set.len() as f32;
-
-    let min_len = q_tokens.len().min(d_tokens.len()) as f32;
-    let max_len = q_tokens.len().max(d_tokens.len()) as f32;
-    let length_balance = min_len / max_len;
-
-    let char_trigram_jaccard = char_trigram_similarity(&norm_q, &norm_d);
-
-    [
-        query_coverage,
-        doc_precision,
-        tf_saturation,
-        bigram_overlap,
-        exact_substring,
-        prefix_hit,
-        length_balance,
-        char_trigram_jaccard,
-    ]
+/// Representação sem alocação de `String` por janela para trigramas de caracteres (`[char; 3]`).
+#[derive(Debug, Clone)]
+enum CharTrigrams {
+    Empty,
+    Short1(char),
+    Short2([char; 2]),
+    Trigrams(BTreeSet<[char; 3]>),
 }
 
-fn char_trigram_similarity(a: &str, b: &str) -> f32 {
-    let grams = |s: &str| -> BTreeSet<String> {
-        let chars: Vec<char> = s.chars().collect();
-        if chars.len() < 3 {
-            let mut single = BTreeSet::new();
-            if !s.is_empty() {
-                single.insert(s.to_string());
-            }
-            return single;
+impl CharTrigrams {
+    fn from_text(s: &str) -> Self {
+        let mut iter = s.chars();
+        let Some(c0) = iter.next() else {
+            return Self::Empty;
+        };
+        let Some(c1) = iter.next() else {
+            return Self::Short1(c0);
+        };
+        let Some(c2) = iter.next() else {
+            return Self::Short2([c0, c1]);
+        };
+        let mut grams = BTreeSet::new();
+        let mut window = [c0, c1, c2];
+        grams.insert(window);
+        for c in iter {
+            window = [window[1], window[2], c];
+            grams.insert(window);
         }
-        chars
-            .windows(3)
-            .map(|w| w.iter().collect::<String>())
-            .collect()
-    };
-    let ga = grams(a);
-    let gb = grams(b);
-    if ga.is_empty() || gb.is_empty() {
-        return 0.0;
+        Self::Trigrams(grams)
     }
-    let inter = ga.intersection(&gb).count() as f32;
-    let union = ga.union(&gb).count() as f32;
-    inter / union
+
+    fn jaccard(&self, other: &Self) -> f32 {
+        match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => 0.0,
+            (Self::Short1(a), Self::Short1(b)) => {
+                if a == b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            (Self::Short2(a), Self::Short2(b)) => {
+                if a == b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            (Self::Trigrams(ga), Self::Trigrams(gb)) => {
+                let inter = ga.intersection(gb).count();
+                let union = ga.len() + gb.len() - inter;
+                inter as f32 / union as f32
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// Estado pré-computado da query reutilizado em todos os documentos de um lote (fora do lock da sessão).
+struct PreparedQuery {
+    token_count: usize,
+    token_set: BTreeSet<String>,
+    bigrams: BTreeSet<(String, String)>,
+    norm: String,
+    trigrams: CharTrigrams,
+}
+
+impl PreparedQuery {
+    fn new(query: &str) -> Self {
+        let q_tokens = tokenize(query);
+        let token_count = q_tokens.len();
+        if token_count == 0 {
+            return Self {
+                token_count: 0,
+                token_set: BTreeSet::new(),
+                bigrams: BTreeSet::new(),
+                norm: String::new(),
+                trigrams: CharTrigrams::Empty,
+            };
+        }
+
+        let norm = q_tokens.join(" ");
+        let trigrams = CharTrigrams::from_text(&norm);
+        let bigrams: BTreeSet<(String, String)> = if token_count >= 2 {
+            q_tokens
+                .windows(2)
+                .map(|w| (w[0].clone(), w[1].clone()))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let token_set: BTreeSet<String> = q_tokens.into_iter().collect();
+
+        Self {
+            token_count,
+            token_set,
+            bigrams,
+            norm,
+            trigrams,
+        }
+    }
+
+    fn extract_features_for(&self, document: &str) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
+        if self.token_count == 0 {
+            return [0.0; CROSS_ENCODER_FEATURE_DIM];
+        }
+        let d_tokens = tokenize(document);
+        if d_tokens.is_empty() {
+            return [0.0; CROSS_ENCODER_FEATURE_DIM];
+        }
+
+        let d_set: BTreeSet<&str> = d_tokens.iter().map(String::as_str).collect();
+        let intersection = self
+            .token_set
+            .iter()
+            .filter(|t| d_set.contains(t.as_str()))
+            .count();
+
+        let query_coverage = intersection as f32 / self.token_set.len() as f32;
+        let doc_precision = intersection as f32 / d_set.len() as f32;
+
+        let mut doc_tf: BTreeMap<&str, usize> = BTreeMap::new();
+        for tok in &d_tokens {
+            *doc_tf.entry(tok.as_str()).or_insert(0) += 1;
+        }
+        let tf_saturation = self
+            .token_set
+            .iter()
+            .map(|term| {
+                let tf = *doc_tf.get(term.as_str()).unwrap_or(&0) as f32;
+                tf / (tf + 1.0)
+            })
+            .sum::<f32>()
+            / self.token_set.len() as f32;
+
+        let bigram_overlap = if !self.bigrams.is_empty() && d_tokens.len() >= 2 {
+            let d_bigrams: BTreeSet<(&str, &str)> = d_tokens
+                .windows(2)
+                .map(|w| (w[0].as_str(), w[1].as_str()))
+                .collect();
+            let inter = self
+                .bigrams
+                .iter()
+                .filter(|(a, b)| d_bigrams.contains(&(a.as_str(), b.as_str())))
+                .count();
+            inter as f32 / self.bigrams.len() as f32
+        } else {
+            0.0
+        };
+
+        let norm_d = d_tokens.join(" ");
+        let exact_substring = if !self.norm.is_empty() && norm_d.contains(&self.norm) {
+            1.0
+        } else {
+            0.0
+        };
+
+        let prefix_set: BTreeSet<&str> = d_tokens.iter().take(16).map(String::as_str).collect();
+        let prefix_hit = self
+            .token_set
+            .iter()
+            .filter(|t| prefix_set.contains(t.as_str()))
+            .count() as f32
+            / self.token_set.len() as f32;
+
+        let min_len = self.token_count.min(d_tokens.len()) as f32;
+        let max_len = self.token_count.max(d_tokens.len()) as f32;
+        let length_balance = min_len / max_len;
+
+        let doc_trigrams = CharTrigrams::from_text(&norm_d);
+        let char_trigram_jaccard = self.trigrams.jaccard(&doc_trigrams);
+
+        [
+            query_coverage,
+            doc_precision,
+            tf_saturation,
+            bigram_overlap,
+            exact_substring,
+            prefix_hit,
+            length_balance,
+            char_trigram_jaccard,
+        ]
+    }
+}
+
+/// Extrai 8 features determinísticas para um par `(query, documento)` destinadas ao cross-encoder ONNX.
+pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
+    PreparedQuery::new(query).extract_features_for(document)
 }
 
 struct EncodedTokenBatch {
