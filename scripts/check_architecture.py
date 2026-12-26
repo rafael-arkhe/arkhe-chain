@@ -2,7 +2,6 @@
 
 import datetime
 import hashlib
-import json
 import math
 import os
 import re
@@ -81,6 +80,12 @@ CONNECTOR_BLUEPRINT_ROOT_KEYS = frozenset(
         "connectors",
     }
 )
+CONNECTOR_BLUEPRINTS_SCHEMA_ALLOWED_KEYS = frozenset(
+    {
+        "required_connector_fields",
+        "required_sla_fields",
+    }
+)
 CONNECTOR_ENTRY_ALLOWED_KEYS = frozenset(
     {
         "diagram_ref",
@@ -112,6 +117,37 @@ SLO_SERVICE_ALLOWED_KEYS = frozenset(
         "timeout_ms",
         "max_error_rate",
         "routes",
+    }
+)
+SLO_BUDGET_ROUTE_ALLOWED_KEYS = frozenset(
+    {
+        "name",
+        "method",
+        "path",
+        "expected_status",
+        "requires_auth",
+        "auth_mode",
+        "origin_header",
+        "requires_signed_body",
+        "body_env",
+        "headers",
+        "body",
+        "body_schema_example",
+    }
+)
+SLO_BUDGET_PROFILE_ALLOWED_KEYS = frozenset(
+    {
+        "vus",
+        "duration",
+        "stages",
+        "sleep_s",
+        "fail_on_missing_auth",
+    }
+)
+SLO_BUDGET_PROFILE_STAGE_ALLOWED_KEYS = frozenset(
+    {
+        "duration",
+        "target",
     }
 )
 CONNECTOR_MAX_TIMEOUT_MS = {
@@ -528,11 +564,11 @@ def _section_has_mermaid_or_ascii_diagram(markdown_text, anchor):
     return True, False
 
 
-def _unknown_keys_error(prefix, mapping, allowed_keys):
+def _check_unknown_keys(mapping, allowed_keys, prefix, errors):
+    """Append a fail-closed error if mapping contains any key outside allowed_keys."""
     unknown = sorted(set(mapping.keys()) - allowed_keys)
-    if not unknown:
-        return None
-    return f"{prefix}: unknown keys {unknown!r}"
+    if unknown:
+        errors.append(f"{prefix}: unknown keys not allowed by closed schema: {', '.join(unknown)}")
 
 
 def check_connector_blueprints(root=ROOT, catalog_path=None):
@@ -562,11 +598,22 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
     except (OSError, StrictParseError) as exc:
         return [f"connector_blueprints: invalid JSON in {resolved_catalog}: {exc}"]
 
-    unknown_root = _unknown_keys_error(
-        "connector_blueprints", catalog, CONNECTOR_BLUEPRINT_ROOT_KEYS
+    _check_unknown_keys(
+        catalog,
+        CONNECTOR_BLUEPRINT_ROOT_KEYS,
+        "connector_blueprints",
+        errors,
     )
-    if unknown_root:
-        errors.append(unknown_root)
+    if "schema" in catalog:
+        if isinstance(catalog["schema"], dict):
+            _check_unknown_keys(
+                catalog["schema"],
+                CONNECTOR_BLUEPRINTS_SCHEMA_ALLOWED_KEYS,
+                "connector_blueprints.schema",
+                errors,
+            )
+        else:
+            errors.append("connector_blueprints: 'schema' must be a JSON object")
 
     if catalog.get("contract") != CONNECTOR_BLUEPRINTS_CONTRACT:
         errors.append(
@@ -599,9 +646,12 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
             errors.append(f"{prefix}: connector entry must be a JSON object")
             continue
 
-        unknown_entry = _unknown_keys_error(prefix, entry, CONNECTOR_ENTRY_ALLOWED_KEYS)
-        if unknown_entry:
-            errors.append(unknown_entry)
+        _check_unknown_keys(
+            entry,
+            CONNECTOR_ENTRY_ALLOWED_KEYS,
+            prefix,
+            errors,
+        )
 
         # 1. diagram_ref: <relative-markdown-file>#<section-anchor> with Mermaid/ASCII diagram.
         diagram_ref = entry.get("diagram_ref")
@@ -645,9 +695,12 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         if not isinstance(sla, dict):
             errors.append(f"{prefix}: missing or invalid 'sla' object")
         else:
-            unknown_sla = _unknown_keys_error(f"{prefix}.sla", sla, CONNECTOR_SLA_ALLOWED_KEYS)
-            if unknown_sla:
-                errors.append(unknown_sla)
+            _check_unknown_keys(
+                sla,
+                CONNECTOR_SLA_ALLOWED_KEYS,
+                f"{prefix}.sla",
+                errors,
+            )
             sla_values = {}
             for field in REQUIRED_CONNECTOR_SLA_FIELDS:
                 val = sla.get(field)
@@ -699,13 +752,12 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
             if not isinstance(failover, dict):
                 errors.append(f"{prefix}: missing or invalid 'multi_endpoint_failover' object")
             else:
-                unknown_failover = _unknown_keys_error(
-                    f"{prefix}.multi_endpoint_failover",
+                _check_unknown_keys(
                     failover,
                     CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                    f"{prefix}.multi_endpoint_failover",
+                    errors,
                 )
-                if unknown_failover:
-                    errors.append(unknown_failover)
                 if failover.get("supported") is not True:
                     errors.append(
                         f"{prefix}: multi_endpoint_failover.supported must be true, "
@@ -727,13 +779,12 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
             if not isinstance(failover, dict):
                 errors.append(f"{prefix}: invalid 'multi_endpoint_failover' object")
             else:
-                unknown_failover = _unknown_keys_error(
-                    f"{prefix}.multi_endpoint_failover",
+                _check_unknown_keys(
                     failover,
                     CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                    f"{prefix}.multi_endpoint_failover",
+                    errors,
                 )
-                if unknown_failover:
-                    errors.append(unknown_failover)
 
         # 3. fail_closed_modes: non-empty list of verifiable error/rejection codes.
         modes = entry.get("fail_closed_modes")
@@ -1035,7 +1086,7 @@ def check_migration_manifest(root, ignored_roots=None, waivers=None):
         arch_path = root / "config/architecture.json"
         if arch_path.is_file():
             try:
-                arch_data = json.loads(arch_path.read_text(encoding="utf-8"))
+                arch_data = strict_json_load_object(arch_path)
                 waivers, waiver_errors = parse_boundary_waivers(arch_data)
                 errors.extend(waiver_errors)
             except Exception:
@@ -1046,7 +1097,7 @@ def check_migration_manifest(root, ignored_roots=None, waivers=None):
     if not manifest_path.is_file():
         return ["missing unified migration manifest: config/migrations.lock.json"], 0
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = strict_json_load_object(manifest_path)
     except Exception as error:
         return ["invalid config/migrations.lock.json: " + str(error)], 0
     if (
@@ -1114,7 +1165,7 @@ def check_preflight_verifier(root):
         errors.append("missing canonical preflight manifest: verification/preflight/version.json")
         return errors
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = strict_json_load_object(manifest_path)
     except Exception as error:
         errors.append("invalid verification/preflight/version.json: " + str(error))
         return errors
@@ -1159,7 +1210,7 @@ def check_preflight_verifier(root):
         errors.append("missing apps/preflight/metadata.json")
     else:
         try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata = strict_json_load_object(metadata_path)
             verify_version_label(
                 "apps/preflight/metadata.json", str(metadata.get("name", "")), "name"
             )
@@ -1179,7 +1230,7 @@ def check_preflight_verifier(root):
         errors.append("missing packages/i18n-pt-br/catalogs/preflight.pt-br.json")
     else:
         try:
-            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            catalog = strict_json_load_object(catalog_path)
             verify_version_label(
                 "packages/i18n-pt-br/catalogs/preflight.pt-br.json",
                 str(catalog.get("meta.title", "")),
@@ -1375,9 +1426,12 @@ def check_slo_budgets_parity(
     except (OSError, StrictParseError) as exc:
         return [f"slo_budgets: invalid JSON: {exc}"]
 
-    unknown_slo_root = _unknown_keys_error("slo_budgets", budgets, SLO_BUDGETS_ROOT_KEYS)
-    if unknown_slo_root:
-        errors.append(unknown_slo_root)
+    _check_unknown_keys(
+        budgets,
+        SLO_BUDGETS_ROOT_KEYS,
+        "slo_budgets",
+        errors,
+    )
     if budgets.get("contract") != SLO_BUDGETS_CONTRACT:
         errors.append(
             f"slo_budgets: contract must be {SLO_BUDGETS_CONTRACT!r}, got {budgets.get('contract')!r}"
@@ -1399,16 +1453,21 @@ def check_slo_budgets_parity(
         errors.append("slo_budgets: missing 'connectors' object")
         slo_connectors = {}
     else:
+        _check_unknown_keys(
+            slo_connectors,
+            frozenset(bp_connectors.keys()),
+            "slo_budgets.connectors",
+            errors,
+        )
         for conn_name in sorted(slo_connectors.keys()):
             slo_entry = slo_connectors[conn_name]
             if isinstance(slo_entry, dict):
-                unknown_conn = _unknown_keys_error(
-                    f"slo_budgets[connectors.{conn_name}]",
+                _check_unknown_keys(
                     slo_entry,
                     SLO_CONNECTOR_ALLOWED_KEYS,
+                    f"slo_budgets[connectors.{conn_name}]",
+                    errors,
                 )
-                if unknown_conn:
-                    errors.append(unknown_conn)
 
     for conn_name, bp_entry in bp_connectors.items():
         bp_sla = bp_entry.get("sla", {}) if isinstance(bp_entry, dict) else {}
@@ -1482,15 +1541,25 @@ def check_slo_budgets_parity(
         services = {}
     else:
         for svc_name in sorted(services.keys()):
-            svc = services[svc_name]
-            if isinstance(svc, dict):
-                unknown_svc = _unknown_keys_error(
-                    f"slo_budgets[services.{svc_name}]",
-                    svc,
-                    SLO_SERVICE_ALLOWED_KEYS,
-                )
-                if unknown_svc:
-                    errors.append(unknown_svc)
+            svc_cfg = services[svc_name]
+            if not isinstance(svc_cfg, dict):
+                continue
+            _check_unknown_keys(
+                svc_cfg,
+                SLO_SERVICE_ALLOWED_KEYS,
+                f"slo_budgets[services.{svc_name}]",
+                errors,
+            )
+            svc_routes = svc_cfg.get("routes")
+            if isinstance(svc_routes, list):
+                for idx, route in enumerate(svc_routes):
+                    if isinstance(route, dict):
+                        _check_unknown_keys(
+                            route,
+                            SLO_BUDGET_ROUTE_ALLOWED_KEYS,
+                            f"slo_budgets[services.{svc_name}.routes[{idx}]]",
+                            errors,
+                        )
     for svc_name in REQUIRED_SLO_SERVICES:
         svc = services.get(svc_name)
         if not isinstance(svc, dict):
@@ -1566,6 +1635,31 @@ def check_slo_budgets_parity(
     if not isinstance(profiles, dict):
         errors.append("slo_budgets: missing 'profiles' object")
     else:
+        _check_unknown_keys(
+            profiles,
+            frozenset(REQUIRED_SLO_PROFILES),
+            "slo_budgets.profiles",
+            errors,
+        )
+        for profile_name, profile_cfg in profiles.items():
+            if not isinstance(profile_cfg, dict):
+                continue
+            _check_unknown_keys(
+                profile_cfg,
+                SLO_BUDGET_PROFILE_ALLOWED_KEYS,
+                f"slo_budgets[profiles.{profile_name}]",
+                errors,
+            )
+            stages = profile_cfg.get("stages")
+            if isinstance(stages, list):
+                for idx, stage in enumerate(stages):
+                    if isinstance(stage, dict):
+                        _check_unknown_keys(
+                            stage,
+                            SLO_BUDGET_PROFILE_STAGE_ALLOWED_KEYS,
+                            f"slo_budgets[profiles.{profile_name}.stages[{idx}]]",
+                            errors,
+                        )
         for profile in REQUIRED_SLO_PROFILES:
             profile_cfg = profiles.get(profile)
             if not isinstance(profile_cfg, dict):
@@ -1713,7 +1807,7 @@ def check_rust_members_against_registry(
         if not arch_path.is_file():
             return ["missing config/architecture.json"]
         try:
-            architecture = json.loads(arch_path.read_text(encoding="utf-8"))
+            architecture = strict_json_load_object(arch_path)
         except Exception as exc:
             return [f"invalid config/architecture.json: {exc}"]
 
@@ -1822,7 +1916,7 @@ def check_pure_verifier_dependencies(manifest, forbid_dependencies):
 
 
 def main():
-    architecture = json.loads((ROOT / "config/architecture.json").read_text())
+    architecture = strict_json_load_object(ROOT / "config/architecture.json")
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     errors = []
     waivers, waiver_errors = parse_boundary_waivers(architecture)
@@ -1993,7 +2087,7 @@ def main():
     for key in ["id", "snapshot", "weights_in_git", "may_sign", "authority"]:
         check(pin.get(key) == client[key], "unpinned client drifted: " + key)
     task_spec = architecture["eval_task"]
-    task = json.loads((ROOT / task_spec["path"]).read_text())
+    task = strict_json_load_object(ROOT / task_spec["path"])
     check(
         task.get("id") == task_spec["id"]
         and task.get("frozen") is task_spec["frozen"]
@@ -2255,7 +2349,7 @@ def main():
     )
     node_names = []
     for path in architecture["node_packages"]:
-        node_names.append(json.loads((ROOT / path / "package.json").read_text())["name"])
+        node_names.append(strict_json_load_object(ROOT / path / "package.json")["name"])
     check(len(node_names) == len(set(node_names)), "duplicate active Node package names")
     for path in ["Cargo.lock", "pnpm-lock.yaml", "rust-toolchain.toml", "pnpm-workspace.yaml"]:
         check((ROOT / path).is_file(), "missing root authority " + path)
