@@ -3754,7 +3754,189 @@ def test_orchestrator_asm_state_transition_requires_verifiable_action_gate_recei
 _ASM_SUITE_V2_PATH = (
     __import__("pathlib").Path(__file__).resolve().parents[2] / "benchmarks" / "v2" / "suite.jsonl"
 )
+_ASM_CANONICAL_SUITE_PATH = (
+    __import__("pathlib").Path(__file__).resolve().parents[2]
+    / "benchmarks"
+    / "v2"
+    / "asm_suite.jsonl"
+)
 _ASM_TEST_POLICY_ID = "0x" + ("11" * 32)
+_ASM_WORKING_MEMORY_FIXTURE_CASES: tuple[dict[str, object], ...] = (
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-01-uncertainty-retention",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "uncertainty_retention",
+        "max_active_slots": 3,
+        "uncertainty_threshold_bps": 4000,
+        "invariants": ["B1", "B4", "B7"],
+        "claim_kind": "EVIDENCE_BUNDLE",
+        "risk_level": "MEDIUM",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "hyp_ambiguous_route",
+                "value": "route_b_pending",
+                "uncertainty_bps": 7200,
+                "salience_bps": 4500,
+            },
+            {
+                "op": "retain",
+                "state_key": "obs_stable_metric",
+                "value": "latency_nominal",
+                "uncertainty_bps": 1200,
+                "salience_bps": 6000,
+            },
+            {
+                "op": "retain",
+                "state_key": "obs_low_salience",
+                "value": "bg_noise",
+                "uncertainty_bps": 1000,
+                "salience_bps": 2000,
+            },
+            {
+                "op": "retain",
+                "state_key": "obs_new_signal",
+                "value": "burst_detected",
+                "uncertainty_bps": 1500,
+                "salience_bps": 7000,
+            },
+            {"op": "enforce_capacity"},
+        ],
+        "expected_active_keys": [
+            "hyp_ambiguous_route",
+            "obs_new_signal",
+            "obs_stable_metric",
+        ],
+        "expected_retired_keys": ["obs_low_salience"],
+        "expected_preserved_archive_count": 1,
+        "require_candidate_act_receipts": True,
+    },
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-02-retropropagated-relevance",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "retropropagated_relevance",
+        "max_active_slots": 3,
+        "uncertainty_threshold_bps": 4000,
+        "invariants": ["B2", "B4", "B5", "B7"],
+        "claim_kind": "REGIME",
+        "risk_level": "MEDIUM",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "early_anomaly_trace",
+                "value": "minor_jitter_t1",
+                "uncertainty_bps": 6000,
+                "salience_bps": 2500,
+            },
+            {
+                "op": "retain",
+                "state_key": "routine_heartbeat",
+                "value": "hb_ok",
+                "uncertainty_bps": 500,
+                "salience_bps": 5000,
+            },
+            {
+                "op": "retropropagate",
+                "state_key": "early_anomaly_trace",
+                "cue_id": "late_fault_correlation_01",
+                "delta_salience_bps": 6500,
+                "resolved_uncertainty_bps": 1200,
+            },
+        ],
+        "expected_active_keys": ["early_anomaly_trace", "routine_heartbeat"],
+        "expected_retired_keys": [],
+        "expected_promoted_key": "early_anomaly_trace",
+        "expected_min_salience_bps": 8500,
+        "require_candidate_act_receipts": True,
+    },
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-03-non-destructive-retirement",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "non_destructive_retirement",
+        "max_active_slots": 2,
+        "uncertainty_threshold_bps": 4000,
+        "invariants": ["B3", "B4", "B7"],
+        "claim_kind": "EVIDENCE_BUNDLE",
+        "risk_level": "HIGH",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "superseded_plan_v1",
+                "value": "plan_v1",
+                "uncertainty_bps": 1000,
+                "salience_bps": 7000,
+            },
+            {
+                "op": "retain",
+                "state_key": "active_plan_v2",
+                "value": "plan_v2",
+                "uncertainty_bps": 800,
+                "salience_bps": 9200,
+            },
+            {
+                "op": "retire",
+                "state_key": "superseded_plan_v1",
+                "reason": "superseded_by_plan_v2",
+            },
+        ],
+        "expected_active_keys": ["active_plan_v2"],
+        "expected_retired_keys": ["superseded_plan_v1"],
+        "expected_preserved_archive_count": 1,
+        "forbid_silent_deletion": True,
+        "require_candidate_act_receipts": True,
+    },
+    {
+        "suite_version": "cognition-bench/v2",
+        "case_id": "asm-04-working-memory-capacity-pressure",
+        "domain": "asm_working_memory",
+        "asm_benchmark": "capacity_pressure",
+        "max_active_slots": 2,
+        "uncertainty_threshold_bps": 5000,
+        "invariants": ["B1", "B3", "B4", "B5", "B6", "B7"],
+        "claim_kind": "CONCEPT",
+        "risk_level": "MEDIUM",
+        "events": [
+            {
+                "op": "retain",
+                "state_key": "ctx_old_resolved",
+                "value": "old_metric",
+                "uncertainty_bps": 900,
+                "salience_bps": 3000,
+            },
+            {
+                "op": "retain",
+                "state_key": "ctx_uncertain_branch",
+                "value": "ambiguous_fork",
+                "uncertainty_bps": 7500,
+                "salience_bps": 4000,
+            },
+            {
+                "op": "retain",
+                "state_key": "ctx_high_priority",
+                "value": "critical_guard",
+                "uncertainty_bps": 1100,
+                "salience_bps": 9100,
+            },
+            {"op": "enforce_capacity"},
+            {
+                "op": "retropropagate",
+                "state_key": "ctx_uncertain_branch",
+                "cue_id": "branch_confirm_02",
+                "delta_salience_bps": 4800,
+                "resolved_uncertainty_bps": 1500,
+            },
+        ],
+        "expected_active_keys": ["ctx_high_priority", "ctx_uncertain_branch"],
+        "expected_retired_keys": ["ctx_old_resolved"],
+        "expected_promoted_key": "ctx_uncertain_branch",
+        "expected_min_salience_bps": 8500,
+        "expected_preserved_archive_count": 1,
+        "require_candidate_act_receipts": True,
+    },
+)
 
 
 def test_asm_b1_retention_under_uncertainty() -> None:
@@ -3991,37 +4173,68 @@ def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
 
 
 def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
-    """ASM B7: os 4 benchmarks ASM em `suite.jsonl` passam sob `domain='asm_working_memory'`."""
+    """ASM B7: `suite.jsonl` não duplica `asm_working_memory` e `asm_suite.jsonl` é a fonte única validada no ciclo real."""
     from arkhe_runtime.agi_eval_protocol import (
-        ASM_BENCHMARK_CASE_IDS,
         ASM_WORKING_MEMORY_DOMAIN,
-        evaluate_asm_benchmark_case,
+        DEFAULT_ASM_G2_POLICY_ID,
+        AegisClaimRegistryAdapter,
+        evaluate_asm_suite,
         filter_suite_cases_by_domain,
+        load_asm_benchmark_suite,
     )
+    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.orchestrator import SimulatedBody
 
-    asm_cases = filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN)
+    # Fonte única ASM: `suite.jsonl` não deve conter casos duplicados de `asm_working_memory`.
+    assert (
+        filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN) == ()
+    ), "suite.jsonl não deve duplicar casos domain='asm_working_memory'"
+    canonical_asm_cases = filter_suite_cases_by_domain(_ASM_CANONICAL_SUITE_PATH, domain="asm_g2")
+    assert len(canonical_asm_cases) == 4
+
+    asm_cases = load_asm_benchmark_suite(_ASM_CANONICAL_SUITE_PATH)
     assert len(asm_cases) == 4
-    assert tuple(c["case_id"] for c in asm_cases) == ASM_BENCHMARK_CASE_IDS
 
-    gate = LocalActionGateClient(seam_s7_enabled=True)
-    covered_invariants: set[str] = set()
-    for case in asm_cases:
-        passed, score_bps, receipts, summary = evaluate_asm_benchmark_case(case, gate_client=gate)
-        assert passed is True, f"Falha no benchmark ASM {case['case_id']}: {summary}"
-        assert score_bps == 10_000
-        assert len(receipts) >= len(case["events"])
-        covered_invariants.update(case["invariants"])
+    def _cycle_factory(seed: int) -> AgenticCognitiveCycle:
+        return AgenticCognitiveCycle(
+            identity=f"asm-l4-node-{seed}",
+            encoder_seed=seed,
+            body=SimulatedBody(),
+            asm_controller=AutonomousStateManager(
+                max_active_slots=8,
+                compress_uncertainty_threshold=0.98,
+                retire_uncertainty_threshold=0.99,
+            ),
+            action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+            strict_onchain_finality=False,
+            require_authority_token=False,
+        )
+
+    records = evaluate_asm_suite(
+        _ASM_CANONICAL_SUITE_PATH,
+        cycle_factory=_cycle_factory,
+        adapter=AegisClaimRegistryAdapter(),
+        policy_id=DEFAULT_ASM_G2_POLICY_ID,
+        policy_version=1,
+    )
+    assert len(records) == 4
+    covered_behaviors: set[str] = set()
+    for case, rec in zip(asm_cases, records, strict=True):
+        assert rec.benchmark_id == case["benchmark_id"]
+        assert rec.global_agi_validated is False
+        assert all(b.passed for b in rec.evidence_bundle.behavior_results)
+        assert len(rec.evidence_bundle.cycle_actions) == len(case["events"])
+        covered_behaviors.update(case["target_behaviors"])
         serialized = json.dumps(case, ensure_ascii=False).lower()
         assert "confirmado" not in serialized
         assert "iit φ" not in serialized
 
-    assert covered_invariants == {"B1", "B2", "B3", "B4", "B5", "B6", "B7"}
+    assert len(covered_behaviors) == 7
 
 
 def test_asm_claim_registry_export() -> None:
     """Consumidor Claim Registry: exporta `AsmClaimExport` compatível com `AegisPolicyRegistry.sol`."""
     from arkhe_runtime.agi_eval_protocol import (
-        ASM_BENCHMARK_CASE_IDS,
         ASM_WORKING_MEMORY_DOMAIN,
         AegisClaimKind,
         AgiEvalProtocolError,
@@ -4033,19 +4246,18 @@ def test_asm_claim_registry_export() -> None:
     gate_a = LocalActionGateClient(seam_s7_enabled=True)
     gate_b = LocalActionGateClient(seam_s7_enabled=True)
     claims_a = export_asm_benchmark_claims(
-        _ASM_SUITE_V2_PATH,
+        _ASM_WORKING_MEMORY_FIXTURE_CASES,
         policy_id=_ASM_TEST_POLICY_ID,
         policy_version=2,
         gate_client=gate_a,
     )
     claims_b = export_asm_benchmark_claims(
-        _ASM_SUITE_V2_PATH,
+        _ASM_WORKING_MEMORY_FIXTURE_CASES,
         policy_id=_ASM_TEST_POLICY_ID,
         policy_version=2,
         gate_client=gate_b,
     )
-    assert len(claims_a) == 4
-    assert tuple(c.case_id for c in claims_a) == ASM_BENCHMARK_CASE_IDS
+    assert len(claims_a) == len(_ASM_WORKING_MEMORY_FIXTURE_CASES)
     assert claims_a == claims_b
 
     for claim in claims_a:
@@ -4070,9 +4282,9 @@ def test_asm_claim_registry_export() -> None:
         assert typed_payload["metadata"]["case_id"] == claim.case_id
 
     # Fail-closed: ClaimKind.GOVERNANCE_RULE é bloqueado em registerClaim (InsufficientReplicatorQuorum).
-    first_case = filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN)[
-        0
-    ]
+    first_case = filter_suite_cases_by_domain(
+        _ASM_WORKING_MEMORY_FIXTURE_CASES, domain=ASM_WORKING_MEMORY_DOMAIN
+    )[0]
     with pytest.raises(AgiEvalProtocolError, match="GOVERNANCE_RULE"):
         AsmClaimExport.from_asm_benchmark_case(
             first_case,
@@ -4084,10 +4296,10 @@ def test_asm_claim_registry_export() -> None:
             kind=AegisClaimKind.GOVERNANCE_RULE,
         )
 
-    # Fail-closed: ausência de casos no domínio asm_working_memory falha imediatamente.
+    # Fail-closed: `suite.jsonl` sem domínio `asm_working_memory` falha imediatamente neste exportador legado.
     with pytest.raises(AgiEvalProtocolError, match="Nenhum caso encontrado"):
         export_asm_benchmark_claims(
-            [{"case_id": "other-01", "domain": "causal"}],
+            _ASM_SUITE_V2_PATH,
             policy_id=_ASM_TEST_POLICY_ID,
             policy_version=1,
             gate_client=gate_a,
@@ -4165,6 +4377,152 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
         deep_meta = {"next": deep_meta}
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
         asm_b.export_snapshot(instance_id="cycle-instance-b", metadata=deep_meta)
+
+
+def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
+    """Teste consumidor: orchestrator.py e social.py emitem índices 0-based contíguos compatíveis com TRAJ-G1 e sessão."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        EvmActionGateAdapter,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.social import (
+        AsymmetricSignalEnvelope,
+        EmergentSignalBudget,
+        EmergentSignalCodebook,
+        HeterogeneousAgentProfile,
+        HeterogeneousSignalBridge,
+        PeerToPeerCooperationNetwork,
+    )
+
+    # 1. AgenticCognitiveCycle.step() deve enviar step_index=0 no 1º passo e step_index=1 no 2º passo.
+    sim_orch = LocalActionGateSimulator()
+    adapter_orch = EvmActionGateAdapter(
+        ActionGateClient(executor=sim_orch.execute),
+        trajectory_session_mode=True,
+    )
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=adapter_orch,
+        strict_onchain_finality=True,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    rep0 = cycle.step(NOMINAL, external_goal="COMPETENCE", authority_token=_orch_authority_token())
+    rep1 = cycle.step(NOMINAL, external_goal="COMPETENCE", authority_token=_orch_authority_token())
+    assert rep0["actuation_allowed"] is True
+    assert rep1["actuation_allowed"] is True
+    assert rep0["action_gate"]["metadata"]["step_index"] == 0
+    assert rep1["action_gate"]["metadata"]["step_index"] == 1
+    assert cycle.step_index == 2
+    orch_state = adapter_orch.get_trajectory_state()
+    assert orch_state is not None
+    assert orch_state.next_step_index == 2
+
+    # 2. HeterogeneousSignalBridge.translate_and_validate() deve emitir step_index=0, 1 sob sessão 0-based.
+    sim_bridge = LocalActionGateSimulator()
+    adapter_bridge = EvmActionGateAdapter(
+        ActionGateClient(executor=sim_bridge.execute),
+        trajectory_session_mode=True,
+    )
+    bridge = HeterogeneousSignalBridge(action_gate=adapter_bridge)
+    budget = EmergentSignalBudget(max_symbols=4, max_bits=4)
+    sender = HeterogeneousAgentProfile(
+        agent_id="peer-a",
+        role="peer_worker",
+        signal_budget=budget,
+        trusted_sender_digest="a" * 64,
+    )
+    receiver = HeterogeneousAgentProfile(
+        agent_id="peer-b",
+        role="peer_worker",
+        signal_budget=budget,
+        trusted_sender_digest="b" * 64,
+    )
+    codebook = EmergentSignalCodebook(
+        budget=budget,
+        weights_bps={
+            "01": {"OFFER_CAPACITY": 8_000, "ISOLATE_PEER": 2_000},
+            "10": {"OFFER_CAPACITY": 2_000, "ISOLATE_PEER": 8_000},
+        },
+        symbol_usage={"01": 1, "10": 1},
+        revision=1,
+    )
+    env0 = AsymmetricSignalEnvelope(
+        envelope_id="env-0",
+        sender_id="peer-a",
+        receiver_id="peer-b",
+        symbol="01",
+        declared_intent="OFFER_CAPACITY",
+        sender_schema_version=sender.schema_version,
+        sender_codebook_hash=codebook.canonical_hash(),
+        sender_auth_digest=AsymmetricSignalEnvelope.compute_auth_digest(
+            envelope_id="env-0",
+            sender_id=sender.agent_id,
+            receiver_id=receiver.agent_id,
+            symbol="01",
+            declared_intent="OFFER_CAPACITY",
+            sender_schema_version=sender.schema_version,
+            sender_codebook_hash=codebook.canonical_hash(),
+            trusted_sender_digest=sender.trusted_sender_digest,
+            payload={},
+            round_index=0,
+        ),
+        round_index=0,
+    )
+    env1 = AsymmetricSignalEnvelope(
+        envelope_id="env-1",
+        sender_id="peer-a",
+        receiver_id="peer-b",
+        symbol="10",
+        declared_intent="ISOLATE_PEER",
+        sender_schema_version=sender.schema_version,
+        sender_codebook_hash=codebook.canonical_hash(),
+        sender_auth_digest=AsymmetricSignalEnvelope.compute_auth_digest(
+            envelope_id="env-1",
+            sender_id=sender.agent_id,
+            receiver_id=receiver.agent_id,
+            symbol="10",
+            declared_intent="ISOLATE_PEER",
+            sender_schema_version=sender.schema_version,
+            sender_codebook_hash=codebook.canonical_hash(),
+            trusted_sender_digest=sender.trusted_sender_digest,
+            payload={},
+            round_index=1,
+        ),
+        round_index=1,
+    )
+    t0 = bridge.translate_and_validate(
+        env0,
+        sender_profile=sender,
+        receiver_profile=receiver,
+        sender_codebook=codebook,
+        receiver_codebook=codebook,
+    )
+    t1 = bridge.translate_and_validate(
+        env1,
+        sender_profile=sender,
+        receiver_profile=receiver,
+        sender_codebook=codebook,
+        receiver_codebook=codebook,
+    )
+    assert t0.accepted is True
+    assert t1.accepted is True
+    assert [r.step_index for r in adapter_bridge.history] == [0, 1]
+
+    # 3. PeerToPeerCooperationNetwork._execute_gate() deve emitir step_index=0, 1 sob sessão 0-based.
+    sim_p2p = LocalActionGateSimulator()
+    adapter_p2p = EvmActionGateAdapter(
+        ActionGateClient(executor=sim_p2p.execute),
+        trajectory_session_mode=True,
+    )
+    net = PeerToPeerCooperationNetwork(action_gate=adapter_p2p)
+    ok0, hash0 = net._execute_gate(goal="p2p_coop", action="OFFER_CAPACITY", telemetry={"r": 0})
+    ok1, hash1 = net._execute_gate(goal="p2p_coop", action="OFFER_CAPACITY", telemetry={"r": 1})
+    assert ok0 is True and hash0 is not None
+    assert ok1 is True and hash1 is not None
+    assert [r.step_index for r in adapter_p2p.history] == [0, 1]
 
 
 def test_working_memory_asm_evaluate_cycle_requires_action_gate_mediator_and_valid_receipt() -> (

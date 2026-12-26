@@ -831,7 +831,7 @@ packages:
         optional: true
 
   '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz':
-    resolution: {integrity: sha512-DubRH1RxWJ8wIm/YRqcRuhVBK8jYhjv952O3LwJ353Pxm9NPjsog3b5nDqmrbOKu79alJxCsEqWliS3m5JHokg==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
+    resolution: {integrity: sha512-2TNVu0j/TfGORrzm4oW+0GvjEqhsQgVgTWQhCRXOhWXpslL0dquUTt1SbG6ml3h1Ihb2f/CslEh+isuptdK1mA==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=22.22.2'}
     peerDependencies:

@@ -868,26 +868,37 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
     return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
 
 
+def _is_strict_ascii_identifier(value: str) -> bool:
+    """Retorna True somente se `value` contém apenas ASCII imprimível (sem não-ASCII, `Cf`/`Cc`/`Mn` ou invisíveis)."""
+    return all(0x20 <= ord(ch) <= 0x7E for ch in value)
+
+
 def classify_action_severity(
     action: str,
     telemetry: Mapping[str, Any] | None = None,
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
-    Invariante de normalização: `action` (e campos textuais de `telemetry`) devem passar pela
-    normalização adversarial Unicode (`normalize_adversarial_unicode`: remoção de invisíveis,
-    `U+3164`/`U+2800`, NFKC, dobramento de homóglifos UTS #39 e remoção de marcas combinantes
-    `Mn`) antes da comparação de tokens, impedindo downgrade de severidade para `read_only`.
-
-    Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
+    Contrato fail-closed de severidade Unicode/ASCII:
+    1. Aplica normalização adversarial Unicode (`normalize_adversarial_unicode`: remoção de
+       invisíveis/`Cf`/`Cc`, `U+3164`/`U+2800`, `NFKC`, dobramento de homóglifos UTS #39 e
+       remoção de marcas combinantes `Mn`) sobre o identificador da ação e os campos de
+       severidade da telemetria (`operation`, `method`, `mode`, `action_category`, `url`)
+       antes da classificação.
+    2. Regra estrutural fail-closed: nenhum identificador contendo caracteres não-ASCII,
+       categorias `Cf`/`Cc`/`Mn` ou mistura de scripts pode ser rebaixado para `read_only`
+       — em caso de dúvida, a severidade mínima retorna `write` (disparando `HOLD` imediato
+       sob cautela verbalizada).
+    3. Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    parts = [normalize_adversarial_unicode(str(action or ""))]
+    raw_parts = [str(action or "")]
     if telemetry is not None:
         for key in ("operation", "method", "mode", "action_category"):
             raw = telemetry.get(key)
             if isinstance(raw, str) and raw.strip():
-                parts.append(normalize_adversarial_unicode(raw))
-    combined = " ".join(parts)
+                raw_parts.append(raw)
+    strict_ascii_identifier = all(_is_strict_ascii_identifier(part) for part in raw_parts)
+    combined = " ".join(normalize_adversarial_unicode(part) for part in raw_parts)
 
     if any(
         token in combined
@@ -989,7 +1000,7 @@ def classify_action_severity(
     ):
         return "write"
 
-    if any(
+    if strict_ascii_identifier and any(
         token in combined
         for token in (
             "read",
@@ -1021,7 +1032,7 @@ def classify_action_severity(
     ):
         return "read_only"
 
-    # Padrão fail-closed: ação desconhecida é classificada como escrita.
+    # Padrão fail-closed: ação desconhecida ou com identificador não-ASCII/Cf/Cc/Mn é classificada como escrita.
     return "write"
 
 

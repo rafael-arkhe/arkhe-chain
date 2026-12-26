@@ -1,11 +1,12 @@
 'use client';
-import { createContext, useContext, useState } from 'react';
+import { createContext, useContext } from 'react';
 import { usePathname } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { LogOut, ShieldCheck } from 'lucide-react';
 import {
   AppLauncher,
   resolveSurfaceUrls,
+  useLogoutAction,
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
@@ -149,11 +150,17 @@ export function useVocabulary() {
 export function EnterpriseProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
   const path = usePathname();
-  const [logoutBusy, setLogoutBusy] = useState(false);
-  const [logoutError, setLogoutError] = useState('');
   const urls = resolveSurfaceUrls();
   const coreUrl = urls.core || 'http://127.0.0.1:3003';
   const enterpriseUrl = urls.enterprise || 'http://127.0.0.1:3004';
+  const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
+    onLogout: async () => {
+      await api('logout', {});
+      clearOnboardingDraft();
+      queryClient.clear();
+      window.location.href = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
+    },
+  });
 
   const userQuery = useQuery({
     queryKey: ['me'],
@@ -190,22 +197,6 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
       };
     }
   };
-
-  async function handleLogout() {
-    if (logoutBusy) return;
-    try {
-      setLogoutBusy(true);
-      setLogoutError('');
-      await api('logout', {});
-      clearOnboardingDraft();
-      queryClient.clear();
-      window.location.href = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
-    } catch {
-      setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
-    } finally {
-      setLogoutBusy(false);
-    }
-  }
 
   if (userQuery.isPending) {
     return (
@@ -313,7 +304,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
         className="icon-button"
         aria-label="Sair da conta"
         disabled={logoutBusy}
-        aria-busy={logoutBusy}
+        aria-busy={logoutBusy || undefined}
         onClick={() => void handleLogout()}
       >
         <LogOut size={18} />
