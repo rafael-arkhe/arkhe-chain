@@ -78,6 +78,7 @@ struct EmbeddingData {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerJson {
     answer: String,
     claims: Vec<ClaimData>,
@@ -225,7 +226,7 @@ impl LlmProvider for AzureOpenAiProvider {
             .message
             .content;
         let answer: AnswerJson =
-            serde_json::from_str(&content).map_err(|e| format!("answer json: {e}"))?;
+            arkhe_rag::from_strict_json_str(&content).map_err(|e| format!("answer json: {e}"))?;
         if answer.claims.is_empty() {
             return Err("model returned no claims; refusing unverifiable answer".into());
         }
