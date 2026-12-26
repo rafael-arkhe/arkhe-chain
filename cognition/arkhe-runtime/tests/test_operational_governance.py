@@ -6883,4 +6883,3 @@ def test_issue_authority_token_asi3_propagates_and_binds_supervised_rsi_digest()
     )
     assert tok_asi2.asi3_supervised_rsi_evidence_digest is None
     assert "asi3_supervised_rsi_evidence_digest" not in tok_asi2.signing_payload()
-
