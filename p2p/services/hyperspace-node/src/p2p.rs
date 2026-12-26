@@ -1,6 +1,6 @@
 use crate::handshake::{write_handshake_v2, HandshakeError, P2pHandshakeV2, HANDSHAKE_V2_TIMEOUT};
 use arkhe_afir::AfirReceipt;
-use arkhe_core::Digest32;
+use arkhe_core::{CanonicalError, Digest32};
 use arkhe_crypto::{CryptoError, DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use arkhe_hyperspace_sdk::DagBlock;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 
 /// Snapshot of the AFiR replay guard state exchanged on DAG broadcasts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirReplaySnapshot {
     pub tracked_entries: usize,
 }
@@ -68,6 +69,8 @@ pub enum P2pError {
     Io(#[from] std::io::Error),
     #[error("Erro de serialização na camada P2P: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Erro de desserialização JSON estrita na camada P2P: {0}")]
+    StrictJson(#[from] CanonicalError),
     #[error("Falha no handshake binário P2P v2: {0}")]
     Handshake(#[from] HandshakeError),
     #[error("Frame P2P excede o limite máximo permitido ({size} > {max} bytes)")]
@@ -525,6 +528,7 @@ impl PeerConnectionPool {
 
 /// Compromisso de raiz MMR móvel L3 ancorado no DAG Mysticeti com assinatura híbrida verificável.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MmrAnchorCommitment {
     pub device_id: String,
     pub checkpoint_seq: u64,
@@ -592,6 +596,7 @@ impl MmrAnchorCommitment {
 
 /// Payload committed inside a Mysticeti [`DagBlock`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AnchorPayload {
     AfirReceipt(Box<AfirReceipt>),
     MmrRoot(MmrAnchorCommitment),
@@ -618,6 +623,7 @@ pub enum HyperspaceMessage {
 
 /// Responses returned by [`crate::consensus::MysticetiConsensusEngine`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum HyperspaceResponse {
     Anchored {
         block_hash: Digest32,

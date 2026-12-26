@@ -130,7 +130,7 @@ impl OmniNodeConfig {
 
 /// Requisições suportadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum OmniNodeRequest {
     /// Consulta a próxima raiz candidata `inference_root` sem mutar a `InferenceChain`.
@@ -151,7 +151,7 @@ pub enum OmniNodeRequest {
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum OmniNodeResponse {
     NextRoot {

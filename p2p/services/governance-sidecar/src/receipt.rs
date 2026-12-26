@@ -27,6 +27,8 @@ pub enum ReceiptError {
     InvalidSignature,
     #[error("Falha de serialização canônica do recibo: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Falha de desserialização JSON estrita: {0}")]
+    StrictJson(#[from] arkhe_core::CanonicalError),
     #[error("Falha de E/S ao carregar registro de chaves do avaliador: {0}")]
     Io(#[from] std::io::Error),
 }
