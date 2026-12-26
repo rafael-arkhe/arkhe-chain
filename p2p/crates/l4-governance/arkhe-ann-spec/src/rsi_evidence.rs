@@ -1275,41 +1275,6 @@ mod tests {
     }
 
     #[test]
-    fn test_policy_digest_binds_non_default_numerical_envelope() {
-        let default_bounds = ConvergenceBounds::default();
-        let default_digest = compute_policy_digest(&default_bounds).unwrap();
-
-        // Compatibilidade retroativa: envelope padrão é omitido no JSON canônico de 4 campos.
-        let expected_default_json = r#"{"max_entropy_fp":100000000,"max_loss_delta_fp":100000,"max_weight_norm_fp":100000000,"min_entropy_fp":0}"#;
-        assert_eq!(
-            default_digest,
-            hash_blake3(expected_default_json.as_bytes())
-        );
-
-        // Envelope não-padrão deve alterar o digest e coincidir com o JSON canônico ordenado.
-        let strict_envelope =
-            crate::NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 250).unwrap();
-        let strict_bounds = default_bounds
-            .with_numerical_envelope(strict_envelope)
-            .unwrap();
-        let strict_digest = compute_policy_digest(&strict_bounds).unwrap();
-        assert_ne!(strict_digest, default_digest);
-
-        let expected_strict_json = r#"{"max_entropy_fp":100000000,"max_loss_delta_fp":100000,"max_weight_norm_fp":100000000,"min_entropy_fp":0,"numerical_envelope":{"max_condition_number_fp":500000000,"max_iterations":250,"max_precision_bits":64,"min_precision_bits":32}}"#;
-        assert_eq!(strict_digest, hash_blake3(expected_strict_json.as_bytes()));
-
-        // Alteração adicional no envelope deve produzir outro digest distinto.
-        let tighter_envelope =
-            crate::NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 251).unwrap();
-        let tighter_bounds = default_bounds
-            .with_numerical_envelope(tighter_envelope)
-            .unwrap();
-        let tighter_digest = compute_policy_digest(&tighter_bounds).unwrap();
-        assert_ne!(tighter_digest, strict_digest);
-        assert_ne!(tighter_digest, default_digest);
-    }
-
-    #[test]
     fn test_validate_step_physical_bounds_enforces_loss_delta_consistency() {
         let zero_hex = "00".repeat(32);
         let bounds = ConvergenceBounds::default();
@@ -1379,5 +1344,188 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn test_policy_digest_binds_non_default_numerical_envelope() {
+        let default_bounds = ConvergenceBounds::default();
+        let default_digest = compute_policy_digest(&default_bounds).unwrap();
+
+        // Compatibilidade retroativa: envelope padrão é omitido no JSON canônico de 4 campos.
+        let expected_default_json = r#"{"max_entropy_fp":100000000,"max_loss_delta_fp":100000,"max_weight_norm_fp":100000000,"min_entropy_fp":0}"#;
+        assert_eq!(
+            default_digest,
+            hash_blake3(expected_default_json.as_bytes())
+        );
+
+        // Envelope não-padrão deve alterar o digest e coincidir com o JSON canônico ordenado.
+        let strict_envelope =
+            NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 250).unwrap();
+        let strict_bounds = default_bounds
+            .with_numerical_envelope(strict_envelope)
+            .unwrap();
+        let strict_digest = compute_policy_digest(&strict_bounds).unwrap();
+        assert_ne!(strict_digest, default_digest);
+
+        let expected_strict_json = r#"{"max_entropy_fp":100000000,"max_loss_delta_fp":100000,"max_weight_norm_fp":100000000,"min_entropy_fp":0,"numerical_envelope":{"max_condition_number_fp":500000000,"max_iterations":250,"max_precision_bits":64,"min_precision_bits":32}}"#;
+        assert_eq!(strict_digest, hash_blake3(expected_strict_json.as_bytes()));
+
+        // Alteração adicional no envelope deve produzir outro digest distinto.
+        let tighter_envelope =
+            NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 251).unwrap();
+        let tighter_bounds = default_bounds
+            .with_numerical_envelope(tighter_envelope)
+            .unwrap();
+        let tighter_digest = compute_policy_digest(&tighter_bounds).unwrap();
+        assert_ne!(tighter_digest, strict_digest);
+        assert_ne!(tighter_digest, default_digest);
+
+        let altered_precision = default_bounds
+            .with_numerical_envelope(
+                NumericalEnvelope::try_new(
+                    32,
+                    48,
+                    crate::DEFAULT_MAX_CONDITION_NUMBER_FP,
+                    crate::DEFAULT_MAX_ITERATIONS,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let altered_cond = default_bounds
+            .with_numerical_envelope(
+                NumericalEnvelope::try_new(
+                    32,
+                    64,
+                    500 * FIXED_POINT_SCALE,
+                    crate::DEFAULT_MAX_ITERATIONS,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let altered_iters = default_bounds
+            .with_numerical_envelope(
+                NumericalEnvelope::try_new(32, 64, crate::DEFAULT_MAX_CONDITION_NUMBER_FP, 256)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let digest_precision = compute_policy_digest(&altered_precision).unwrap();
+        let digest_cond = compute_policy_digest(&altered_cond).unwrap();
+        let digest_iters = compute_policy_digest(&altered_iters).unwrap();
+
+        assert_ne!(digest_precision, default_digest);
+        assert_ne!(digest_cond, default_digest);
+        assert_ne!(digest_iters, default_digest);
+        assert_ne!(digest_precision, digest_cond);
+        assert_ne!(digest_precision, digest_iters);
+        assert_ne!(digest_cond, digest_iters);
+
+        // Verifica que `verify_rsi_evidence_bundle_with_policy` falha se `policy_digest` não
+        // acompanhar a alteração de `numerical_envelope`.
+        let privkey = [11u8; 32];
+        let mut acc = WindingAccumulatorState::try_new(1000, 4, altered_iters).unwrap();
+        let mut payload = RsiStepDeltaPayload {
+            effective_rank_e6: 1_000_250,
+            entropy_e6: 4_000,
+            grad_norm_e6: 12_000,
+            loss_delta_e6: 0,
+            loss_e6: 500_000,
+            metric_delta_hash: String::new(),
+            mode: "sharp".into(),
+            optimizer: "adam".into(),
+            param_delta_hash: hash_blake3(b"envelope-policy-digest-step-1").to_hex(),
+            purity_e6: 999_750,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            step_index: 1,
+            visibility_e6: 760_000,
+            weight_norm_e6: 1_000_250,
+        };
+        payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
+        let delta = payload.to_canonical_json_bytes().unwrap();
+        let delta_digest = hash_blake3(&delta);
+        let prev = acc.accumulator_hash();
+        let next = acc
+            .wind_step(&delta, &StepMetrics::new(1_000_250, 0, 4_000))
+            .unwrap();
+        let delta_bundle_digest = hash_blake3(delta_digest.as_bytes());
+
+        let mut bundle = RsiEvidenceBundle {
+            alignment_metrics: None,
+            convergence_bounds: altered_iters,
+            coupled_trajectory: None,
+            dim: 16,
+            final_accumulator_hash: next.to_hex(),
+            mode: "sharp".into(),
+            n_samples: 8,
+            nostr_event: RsiNostrEvent {
+                content: String::new(),
+                created_at: 1_765_423_038,
+                id: String::new(),
+                kind: NOSTR_KIND_RSI_EVIDENCE,
+                pubkey: String::new(),
+                sig: String::new(),
+                tags: Vec::new(),
+            },
+            optimizer: "adam".into(),
+            quasi_periodic_modulus: 1000,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            seed: 42,
+            steps: vec![RsiStepDeltaRecord {
+                accumulator_hash: next.to_hex(),
+                delta_digest: delta_digest.to_hex(),
+                payload,
+                previous_accumulator_hash: prev.to_hex(),
+                winding_index: 1,
+            }],
+        };
+
+        let bundle_header_digest = compute_bundle_header_digest(&bundle).unwrap().to_hex();
+        let mut content = RsiNostrContent {
+            accumulator_hash: Some(next.to_hex()),
+            bundle_header_digest,
+            delta_bundle_digest: Some(delta_bundle_digest.to_hex()),
+            dim: 16,
+            effective_rank: 1.00025,
+            lambda_ratio: Some(0.92),
+            mode: "sharp".into(),
+            policy_digest: Some(digest_iters.to_hex()),
+            purity: 0.99975,
+            s_measure: 0.004,
+            schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.into()),
+            state_digest: None,
+            timestamp: "2026-12-12T08:00:00Z".into(),
+            version: "RSI-v3.3".into(),
+            visibility: 0.76,
+        };
+        content.state_digest = Some(compute_nostr_state_digest(&content).unwrap().to_hex());
+        bundle.nostr_event =
+            RsiNostrEvent::sign_nip01(&content, &privkey, 1_765_423_038, Vec::new()).unwrap();
+        let trusted = vec![bundle.nostr_event.pubkey.clone()];
+
+        // Com `policy_digest` coerente com `altered_iters`, a verificação deve passar.
+        assert!(verify_rsi_evidence_bundle_with_policy(
+            &bundle,
+            default_bounds,
+            DEFAULT_MAX_GRAD_NORM_FP,
+            &trusted,
+        )
+        .is_ok());
+
+        // Ao alterar `numerical_envelope` sem atualizar `policy_digest`, a verificação deve falhar.
+        let mut tampered = bundle.clone();
+        tampered.convergence_bounds = altered_cond;
+        assert_eq!(
+            verify_rsi_evidence_bundle_with_policy(
+                &tampered,
+                default_bounds,
+                DEFAULT_MAX_GRAD_NORM_FP,
+                &trusted,
+            ),
+            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "nostr_policy_digest_mismatch".to_string()
+            ))
+        );
     }
 }

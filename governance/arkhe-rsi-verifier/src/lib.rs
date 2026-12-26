@@ -114,6 +114,7 @@ pub struct HarnessSelectionCandidate<'a> {
 
 /// Detalhe estruturado de regressão determinística de seleção abaixo da baseline ativa.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SelectionRegressionError {
     /// Modo de recursão de seleção (`parallel` ou `sequential`).
     pub mode: HarnessSelectionMode,
@@ -158,6 +159,7 @@ impl std::error::Error for SelectionRegressionError {}
 /// Veredito tipado emitido após validação criptográfica e anti-regressão de seleção de harness.
 #[must_use = "o veredito de seleção de harness deve ser verificado pelo consumidor"]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HarnessSelectionVerdict {
     /// Modo de recursão utilizado (`parallel` ou `sequential`).
     pub mode: HarnessSelectionMode,
@@ -1539,5 +1541,51 @@ mod tests {
         assert_eq!(verdict.evaluated_candidates, 2);
         assert_eq!(verdict.rejected_regressions, 1);
         assert_eq!(verdict.regression_rate_ppm, 500_000);
+    }
+
+    #[test]
+    fn test_selection_verdict_and_error_deny_unknown_fields() {
+        let baseline_metrics = SelectionDeterministicMetrics {
+            convergence_score_bps: 9_000,
+            brier_score_ppm: 50_000,
+        };
+        let selected_metrics = SelectionDeterministicMetrics {
+            convergence_score_bps: 9_200,
+            brier_score_ppm: 40_000,
+        };
+
+        let error = SelectionRegressionError {
+            mode: HarnessSelectionMode::Parallel,
+            baseline_id: "baseline-1".to_string(),
+            candidate_id: "cand-1".to_string(),
+            baseline_metrics,
+            candidate_metrics: selected_metrics,
+            reason: "convergence_regression".to_string(),
+        };
+        let mut err_val = serde_json::to_value(&error).unwrap();
+        err_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_error_field".to_string(), serde_json::json!(true));
+        assert!(serde_json::from_value::<SelectionRegressionError>(err_val).is_err());
+
+        let verdict = HarnessSelectionVerdict {
+            mode: HarnessSelectionMode::Sequential,
+            evaluated_candidates: 2,
+            baseline_id: "baseline-1".to_string(),
+            baseline_accumulator_hash: hash_blake3(b"base-acc"),
+            selected_candidate_id: "cand-2".to_string(),
+            selected_accumulator_hash: hash_blake3(b"sel-acc"),
+            baseline_metrics,
+            selected_metrics,
+            convergence_delta_bps: 200,
+            brier_improvement_ppm: 10_000,
+        };
+        let mut verdict_val = serde_json::to_value(&verdict).unwrap();
+        verdict_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_verdict_field".to_string(), serde_json::json!(123));
+        assert!(serde_json::from_value::<HarnessSelectionVerdict>(verdict_val).is_err());
     }
 }
