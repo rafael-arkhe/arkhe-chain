@@ -2565,13 +2565,18 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             Err(reason) => return Ok(self.rejected_evidence(batch, reason)),
         };
 
-        if let Some((ref meta_req, ref meta_cfg)) = self.meta_ood_gate {
-            if let Err(err) = evaluate_meta_learning_ood_gates(meta_req, meta_cfg) {
-                return Ok(
-                    self.rejected_evidence(batch, format!("gate META-G1..G3 fail-closed: {err}"))
-                );
+        let meta_ood_record_digest = if let Some((ref meta_req, ref meta_cfg)) = self.meta_ood_gate
+        {
+            match evaluate_meta_learning_ood_gates(meta_req, meta_cfg) {
+                Ok((outcome, _)) => Some(outcome.worker_record_digest),
+                Err(err) => {
+                    return Ok(self
+                        .rejected_evidence(batch, format!("gate META-G1..G3 fail-closed: {err}")));
+                }
             }
-        }
+        } else {
+            None
+        };
 
         if self.verifier.verifier_id().trim().is_empty() {
             return Ok(
@@ -2687,7 +2692,7 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
         let epistemic_label = epistemic_state.as_str();
 
         let mut preimage = Vec::with_capacity(
-            256 + batch.task_id().len()
+            289 + batch.task_id().len()
                 + self.verifier.verifier_id().len()
                 + algo_id.len()
                 + problem_class.len()
@@ -2725,6 +2730,15 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
                 .as_bytes(),
         );
         preimage.push(0);
+        match meta_ood_record_digest {
+            Some(digest) => {
+                preimage.push(1);
+                preimage.extend_from_slice(&digest.0);
+            }
+            None => {
+                preimage.push(0);
+            }
+        }
         for d in &verification_digests {
             preimage.extend_from_slice(&d.0);
         }
@@ -2749,7 +2763,7 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             policy_delta_bps,
             admitted: true,
             rejection_reason: None,
-            meta_ood_record_digest: None,
+            meta_ood_record_digest,
             evidence_digest,
             epistemic_state,
             tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO.to_owned(),
