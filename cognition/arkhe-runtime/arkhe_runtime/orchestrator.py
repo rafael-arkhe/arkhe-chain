@@ -45,6 +45,9 @@ from arkhe_runtime.autonomous_state_management import (
     AsmValidationError,
     AutonomousStateController,
     AutonomousStateManager,
+    BeliefStateSnapshot,
+    BeliefStateStore,
+    InMemoryBeliefStateStore,
 )
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import (
@@ -616,6 +619,7 @@ class AgenticCognitiveCycle:
         asm: AsmSlotStateManager | None = None,
         asm_controller: AutonomousStateController | AsmPolicyProtocol | None = None,
         working_memory_asm: AsmPolicyProtocol | None = None,
+        belief_state_store: BeliefStateStore | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -676,6 +680,9 @@ class AgenticCognitiveCycle:
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
         self.asm: AsmSlotStateManager = asm if asm is not None else AsmSlotStateManager()
+        self.belief_state_store: BeliefStateStore = (
+            belief_state_store if belief_state_store is not None else InMemoryBeliefStateStore()
+        )
         self.asm_rejection_events: list[dict[str, Any]] = []
         self.asm_receipt_history: list[AsmActionReceipt] = []
         if isinstance(asm_controller, AsmPolicyProtocol):
@@ -1831,6 +1838,7 @@ class AgenticCognitiveCycle:
         security_context: RetrievalSecurityContextBinding | None = None,
         working_signals: Sequence[Mapping[str, Any]] | None = None,
         defer_asm_commit: bool = False,
+        required_verified_beliefs: Sequence[str] = (),
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -2128,6 +2136,10 @@ class AgenticCognitiveCycle:
             proposal=topology_proposal,
         )
 
+        # INT-03: consulta obrigatória ao BeliefStateSnapshot (M1) somente leitura antes do planejamento (M2).
+        belief_state_snapshot: BeliefStateSnapshot = self.belief_state_store.snapshot()
+        belief_state_snapshot.validate_verified_fact_premises(required_verified_beliefs)
+
         hierarchy = self.planner.plan(
             goal=drive["goal"],
             anchor=anchor,
@@ -2198,6 +2210,7 @@ class AgenticCognitiveCycle:
             "asm_candidate_acts": asm_working_memory.candidate_acts,
             "asm_report": asm_report,
             "asm_proposals": asm_report.proposals,
+            "belief_state_snapshot": belief_state_snapshot,
         }
 
     def _build_halt_payload(

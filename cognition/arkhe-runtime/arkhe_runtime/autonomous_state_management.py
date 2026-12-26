@@ -2851,6 +2851,50 @@ class BeliefConflictRecord:
     reason: str
     revision_epoch: int
 
+    def __post_init__(self) -> None:
+        conflict_id = _validate_non_empty_str(self.conflict_id, "conflict_id", invariant="ASM-B5")
+        belief_id = _validate_non_empty_str(self.belief_id, "belief_id", invariant="ASM-B5")
+        conflicting_id = _validate_non_empty_str(
+            self.conflicting_belief_id, "conflicting_belief_id", invariant="ASM-B5"
+        )
+        reason = _validate_non_empty_str(self.reason, "reason", invariant="ASM-B5")
+        if (
+            isinstance(self.revision_epoch, bool)
+            or not isinstance(self.revision_epoch, int)
+            or self.revision_epoch < 0
+        ):
+            raise BeliefStateError(
+                f"revision_epoch deve ser inteiro >= 0; recebido {self.revision_epoch!r}.",
+                invariant="ASM-B5",
+            )
+        object.__setattr__(self, "conflict_id", conflict_id)
+        object.__setattr__(self, "belief_id", belief_id)
+        object.__setattr__(self, "conflicting_belief_id", conflicting_id)
+        object.__setattr__(self, "reason", reason)
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        return {
+            "conflict_id": self.conflict_id,
+            "belief_id": self.belief_id,
+            "conflicting_belief_id": self.conflicting_belief_id,
+            "reason": self.reason,
+            "revision_epoch": int(self.revision_epoch),
+        }
+
+
+def _validate_uncertainty_bps(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BeliefStateError(
+            f"{field_name} deve ser inteiro em 0..={BELIEF_UNCERTAINTY_MAX_BPS}; recebido {value!r}.",
+            invariant="ASM-B1",
+        )
+    if value < 0 or value > BELIEF_UNCERTAINTY_MAX_BPS:
+        raise BeliefStateError(
+            f"{field_name} fora do intervalo fail-closed 0..={BELIEF_UNCERTAINTY_MAX_BPS}: {value}.",
+            invariant="ASM-B1",
+        )
+    return value
+
 
 @dataclass(frozen=True)
 class BeliefRecord:
@@ -2866,6 +2910,114 @@ class BeliefRecord:
     tombstone_ref: str | None = None
     revision_epoch: int = 0
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.belief_id, str) or not self.belief_id.strip():
+            raise BeliefStateError("belief_id deve ser string não vazia.", invariant="ASM-B4")
+        if not isinstance(self.kind, BeliefKind):
+            raise BeliefStateError(
+                f"kind deve ser BeliefKind canônico; recebido {self.kind!r}.",
+                invariant="ASM-B4",
+            )
+        if _is_empty_or_zero_hex(self.content_digest):
+            raise BeliefStateError(
+                "content_digest deve ser digest não vazio e não zerado.",
+                invariant="ASM-B4",
+            )
+        epistemic_bps = _validate_uncertainty_bps(
+            self.epistemic_uncertainty_bps, "epistemic_uncertainty_bps"
+        )
+        aleatoric_bps = _validate_uncertainty_bps(
+            self.aleatoric_uncertainty_bps, "aleatoric_uncertainty_bps"
+        )
+        if isinstance(self.provenance_refs, (str, bytes)) or not isinstance(
+            self.provenance_refs, Sequence
+        ):
+            raise BeliefStateError(
+                "provenance_refs deve ser sequência de referências imutáveis.",
+                invariant="ASM-B4",
+            )
+        cleaned_refs: list[str] = []
+        seen: set[str] = set()
+        for ref in self.provenance_refs:
+            if _is_empty_or_zero_hex(ref):
+                raise BeliefStateError(
+                    f"provenance_refs contém referência vazia ou zerada: {ref!r}.",
+                    invariant="ASM-B4",
+                )
+            item = str(ref).strip()
+            if item not in seen:
+                seen.add(item)
+                cleaned_refs.append(item)
+        if self.kind is BeliefKind.VERIFIED_FACT and not cleaned_refs:
+            raise BeliefStateError(
+                f"Crença VERIFIED_FACT '{self.belief_id}' exige provenance_refs não vazio.",
+                invariant="ASM-B4",
+            )
+
+        supersedes: str | None = None
+        if self.supersedes_belief_id is not None:
+            if (
+                not isinstance(self.supersedes_belief_id, str)
+                or not self.supersedes_belief_id.strip()
+            ):
+                raise BeliefStateError(
+                    "supersedes_belief_id deve ser string não vazia quando informado.",
+                    invariant="ASM-B5",
+                )
+            supersedes = self.supersedes_belief_id.strip()
+
+        tombstone: str | None = None
+        if self.tombstone_ref is not None:
+            if _is_empty_or_zero_hex(self.tombstone_ref):
+                raise BeliefStateError(
+                    "tombstone_ref deve ser referência não vazia e não zerada quando informado.",
+                    invariant="ASM-B3",
+                )
+            tombstone = str(self.tombstone_ref).strip()
+
+        if (
+            isinstance(self.revision_epoch, bool)
+            or not isinstance(self.revision_epoch, int)
+            or self.revision_epoch < 0
+        ):
+            raise BeliefStateError(
+                f"revision_epoch deve ser inteiro >= 0; recebido {self.revision_epoch!r}.",
+                invariant="ASM-B7",
+            )
+
+        object.__setattr__(self, "belief_id", self.belief_id.strip())
+        object.__setattr__(self, "content_digest", str(self.content_digest).strip())
+        object.__setattr__(self, "provenance_refs", tuple(cleaned_refs))
+        object.__setattr__(self, "epistemic_uncertainty_bps", epistemic_bps)
+        object.__setattr__(self, "aleatoric_uncertainty_bps", aleatoric_bps)
+        object.__setattr__(self, "supersedes_belief_id", supersedes)
+        object.__setattr__(self, "tombstone_ref", tombstone)
+
+    @property
+    def is_tombstoned(self) -> bool:
+        return self.tombstone_ref is not None
+
+    @property
+    def is_admissible_verified_fact_premise(self) -> bool:
+        return (
+            not self.is_tombstoned
+            and self.kind.can_be_verified_fact_premise
+            and bool(self.provenance_refs)
+        )
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        return {
+            "belief_id": self.belief_id,
+            "kind": self.kind.value,
+            "content_digest": self.content_digest,
+            "provenance_refs": list(self.provenance_refs),
+            "epistemic_uncertainty_bps": self.epistemic_uncertainty_bps,
+            "aleatoric_uncertainty_bps": self.aleatoric_uncertainty_bps,
+            "supersedes_belief_id": self.supersedes_belief_id,
+            "tombstone_ref": self.tombstone_ref,
+            "revision_epoch": int(self.revision_epoch),
+        }
+
 
 @dataclass(frozen=True)
 class BeliefStateSnapshot:
@@ -2877,6 +3029,113 @@ class BeliefStateSnapshot:
     conflicts: tuple[BeliefConflictRecord, ...] = ()
     mmr_root: str | None = None
     snapshot_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if self.schema_version != BELIEF_STATE_SCHEMA_VERSION:
+            raise BeliefStateError(
+                f"schema_version divergente: esperado '{BELIEF_STATE_SCHEMA_VERSION}', recebido {self.schema_version!r}.",
+                invariant="ASM-B7",
+            )
+        if (
+            isinstance(self.revision_epoch, bool)
+            or not isinstance(self.revision_epoch, int)
+            or self.revision_epoch < 0
+        ):
+            raise BeliefStateError(
+                f"revision_epoch deve ser inteiro >= 0; recebido {self.revision_epoch!r}.",
+                invariant="ASM-B7",
+            )
+        records_tuple = tuple(self.records)
+        conflicts_tuple = tuple(self.conflicts)
+        object.__setattr__(self, "records", records_tuple)
+        object.__setattr__(self, "conflicts", conflicts_tuple)
+
+        computed = self.compute_snapshot_digest()
+        if self.snapshot_digest:
+            if self.snapshot_digest != computed:
+                raise BeliefStateError(
+                    "snapshot_digest divergente do SHA-256 JCS canônico de arkhe.belief-state.v1.",
+                    invariant="ASM-B7",
+                )
+        else:
+            object.__setattr__(self, "snapshot_digest", computed)
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "revision_epoch": int(self.revision_epoch),
+            "records": [record.to_canonical_payload() for record in self.records],
+            "conflicts": [conflict.to_canonical_payload() for conflict in self.conflicts],
+            "mmr_root": self.mmr_root,
+        }
+
+    def compute_snapshot_digest(self) -> str:
+        return _canonical_sha256(self.to_canonical_payload(), invariant="ASM-B7")
+
+    def to_canonical_json(self) -> str:
+        from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
+        full_payload = {
+            **self.to_canonical_payload(),
+            "snapshot_digest": self.snapshot_digest,
+        }
+        return jcs_canonical_bytes(full_payload).decode("utf-8")
+
+    def verify_canonical_integrity(self) -> None:
+        if self.schema_version != BELIEF_STATE_SCHEMA_VERSION:
+            raise BeliefStateError(
+                f"schema_version inválido: {self.schema_version!r}.",
+                invariant="ASM-B7",
+            )
+        expected = self.compute_snapshot_digest()
+        if self.snapshot_digest != expected:
+            raise BeliefStateError(
+                f"snapshot_digest divergente: esperado '{expected}', recebido '{self.snapshot_digest}'.",
+                invariant="ASM-B7",
+            )
+
+    def get(self, belief_id: str) -> BeliefRecord | None:
+        for record in self.records:
+            if record.belief_id == belief_id:
+                return record
+        return None
+
+    def is_admissible_fact_premise(self, belief_id: str) -> bool:
+        record = self.get(belief_id)
+        return record is not None and record.is_admissible_verified_fact_premise
+
+    def verified_facts(self) -> tuple[BeliefRecord, ...]:
+        return tuple(
+            record for record in self.records if record.is_admissible_verified_fact_premise
+        )
+
+    def validate_verified_fact_premises(self, required_belief_ids: Sequence[str]) -> None:
+        """Valida fail-closed premissas exigidas por `M2` antes do planejamento (`INT-03`)."""
+        self.verify_canonical_integrity()
+        for belief_id in required_belief_ids:
+            record = self.get(belief_id)
+            if record is None:
+                raise BeliefStateError(
+                    f"Premissa exigida '{belief_id}' ausente no BeliefStateSnapshot (INT-03).",
+                    invariant="INT-03",
+                )
+            if record.is_tombstoned:
+                raise BeliefStateError(
+                    f"Premissa '{belief_id}' está retratada (tombstone_ref={record.tombstone_ref}) "
+                    "e não pode fundamentar plano em M2 (INT-03).",
+                    invariant="INT-03",
+                )
+            if not record.kind.can_be_verified_fact_premise:
+                raise BeliefStateError(
+                    f"Premissa '{belief_id}' possui kind={record.kind.value} e não pode ser "
+                    "promovida a fato verificado em M2 (INT-03).",
+                    invariant="INT-03",
+                )
+            if not record.provenance_refs:
+                raise BeliefStateError(
+                    f"Premissa '{belief_id}' sem provenance_refs válidos (INT-03).",
+                    invariant="INT-03",
+                )
 
 
 @runtime_checkable
@@ -2903,6 +3162,173 @@ class BeliefStateStore(Protocol):
     def get_belief(self, belief_id: str) -> BeliefRecord | None: ...
 
     def snapshot(self) -> BeliefStateSnapshot: ...
+
+
+class InMemoryBeliefStateStore:
+    """Implementação append-only canônica de `BeliefStateStore` (`M1`) sem sobrescrita silenciosa."""
+
+    def __init__(self, *, mmr_root: str | None = None) -> None:
+        self._records: dict[str, BeliefRecord] = {}
+        self._history: list[BeliefRecord] = []
+        self._conflicts: list[BeliefConflictRecord] = []
+        self._revision_epoch: int = 0
+        self._mmr_root: str | None = mmr_root
+
+    @property
+    def history(self) -> tuple[BeliefRecord, ...]:
+        return tuple(self._history)
+
+    @property
+    def conflicts(self) -> tuple[BeliefConflictRecord, ...]:
+        return tuple(self._conflicts)
+
+    def set_mmr_root(self, mmr_root: str) -> None:
+        if _is_empty_or_zero_hex(mmr_root):
+            raise BeliefStateError(
+                "mmr_root deve ser digest hex não vazio e não zerado.",
+                invariant="ASM-B7",
+            )
+        self._mmr_root = mmr_root.strip()
+
+    def assert_belief(self, record: BeliefRecord) -> BeliefRecord:
+        if not isinstance(record, BeliefRecord):
+            raise BeliefStateError(
+                f"record deve ser BeliefRecord; recebido {type(record).__name__}.",
+                invariant="ASM-B4",
+            )
+        if record.belief_id in self._records:
+            raise BeliefStateError(
+                f"Sobrescrita silenciosa proibida para belief_id '{record.belief_id}'; "
+                "registre supersessão com novo belief_id ou conflito explícito.",
+                invariant="ASM-B5",
+            )
+        if (
+            record.supersedes_belief_id is not None
+            and record.supersedes_belief_id not in self._records
+        ):
+            raise BeliefStateError(
+                f"supersedes_belief_id '{record.supersedes_belief_id}' inexistente no BeliefState.",
+                invariant="ASM-B5",
+            )
+        self._revision_epoch += 1
+        committed = BeliefRecord(
+            belief_id=record.belief_id,
+            kind=record.kind,
+            content_digest=record.content_digest,
+            provenance_refs=record.provenance_refs,
+            epistemic_uncertainty_bps=record.epistemic_uncertainty_bps,
+            aleatoric_uncertainty_bps=record.aleatoric_uncertainty_bps,
+            supersedes_belief_id=record.supersedes_belief_id,
+            tombstone_ref=record.tombstone_ref,
+            revision_epoch=self._revision_epoch,
+        )
+        self._history.append(committed)
+        self._records[committed.belief_id] = committed
+        return committed
+
+    def record_conflict(
+        self,
+        *,
+        belief_id: str,
+        conflicting_belief_id: str,
+        reason: str,
+    ) -> BeliefConflictRecord:
+        if belief_id not in self._records:
+            raise BeliefStateError(
+                f"belief_id '{belief_id}' inexistente para registro de conflito.",
+                invariant="ASM-B5",
+            )
+        if conflicting_belief_id not in self._records:
+            raise BeliefStateError(
+                f"conflicting_belief_id '{conflicting_belief_id}' inexistente para registro de conflito.",
+                invariant="ASM-B5",
+            )
+        self._revision_epoch += 1
+        conflict = BeliefConflictRecord(
+            conflict_id=f"conflict-{len(self._conflicts) + 1:06d}",
+            belief_id=belief_id,
+            conflicting_belief_id=conflicting_belief_id,
+            reason=reason,
+            revision_epoch=self._revision_epoch,
+        )
+        self._conflicts.append(conflict)
+        return conflict
+
+    def retract_belief(
+        self,
+        *,
+        belief_id: str,
+        tombstone_ref: str,
+    ) -> BeliefRecord:
+        if _is_empty_or_zero_hex(tombstone_ref):
+            raise BeliefStateError(
+                "tombstone_ref deve ser hash não vazio e não zerado.",
+                invariant="ASM-B3",
+            )
+        existing = self._records.get(belief_id)
+        if existing is None:
+            raise BeliefStateError(
+                f"belief_id '{belief_id}' inexistente para retração.",
+                invariant="ASM-B3",
+            )
+        if existing.is_tombstoned:
+            raise BeliefStateError(
+                f"belief_id '{belief_id}' já possui tombstone_ref ativo.",
+                invariant="ASM-B3",
+            )
+        self._revision_epoch += 1
+        retracted = BeliefRecord(
+            belief_id=existing.belief_id,
+            kind=existing.kind,
+            content_digest=existing.content_digest,
+            provenance_refs=existing.provenance_refs,
+            epistemic_uncertainty_bps=existing.epistemic_uncertainty_bps,
+            aleatoric_uncertainty_bps=existing.aleatoric_uncertainty_bps,
+            supersedes_belief_id=existing.supersedes_belief_id,
+            tombstone_ref=tombstone_ref.strip(),
+            revision_epoch=self._revision_epoch,
+        )
+        self._history.append(retracted)
+        self._records[retracted.belief_id] = retracted
+        return retracted
+
+    def retract_belief_with_lgpd_tombstone(
+        self,
+        *,
+        belief_id: str,
+        tombstone: Any,
+    ) -> BeliefRecord:
+        """Vincula retração append-only a um `LgpdTombstoneRecord` preservando a integridade do MMR."""
+        from arkhe_runtime.episodic_memory import LgpdTombstoneRecord
+
+        if not isinstance(tombstone, LgpdTombstoneRecord):
+            raise BeliefStateError(
+                "tombstone deve ser instância válida de LgpdTombstoneRecord.",
+                invariant="ASM-B3",
+            )
+        if not tombstone.key_shredded or _is_empty_or_zero_hex(tombstone.tombstone_hash):
+            raise BeliefStateError(
+                "LgpdTombstoneRecord inválido: exige key_shredded=True e tombstone_hash não zerado.",
+                invariant="ASM-B3",
+            )
+        self.set_mmr_root(tombstone.mmr_root_after)
+        return self.retract_belief(
+            belief_id=belief_id,
+            tombstone_ref=tombstone.tombstone_hash,
+        )
+
+    def get_belief(self, belief_id: str) -> BeliefRecord | None:
+        return self._records.get(belief_id)
+
+    def snapshot(self) -> BeliefStateSnapshot:
+        ordered_records = tuple(self._records[bid] for bid in sorted(self._records))
+        return BeliefStateSnapshot(
+            schema_version=BELIEF_STATE_SCHEMA_VERSION,
+            revision_epoch=self._revision_epoch,
+            records=ordered_records,
+            conflicts=tuple(self._conflicts),
+            mmr_root=self._mmr_root,
+        )
 
 
 __all__ = [
@@ -2949,6 +3375,7 @@ __all__ = [
     "BeliefStateError",
     "BeliefStateSnapshot",
     "BeliefStateStore",
+    "InMemoryBeliefStateStore",
     "StateCandidateAct",
     "TrajectoryState",
     "WorkingMemorySlot",
