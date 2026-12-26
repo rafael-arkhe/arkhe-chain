@@ -1034,7 +1034,9 @@ def main(argv: list[str] | None = None) -> int:
         manifest_root=args.manifest_root,
         independent_run_path=args.independent_run_json,
     )
-    rendered = json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    rendered = (
+        json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    )
 
     if args.out is not None:
         out_path = args.out.resolve()

@@ -24,6 +24,12 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
 BUNDLE_SCHEMA_V1 = "arkhe-photonic-h5-bundle/v1"
 VERDICT_SCHEMA_V1 = "arkhe-photonic-h5-verification-verdict/v1"
 MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
@@ -204,15 +210,10 @@ def verify_bundle_json_text(
             "VERIFIER_EMPTY_OUTPUT",
         )
     try:
-        verdict = json.loads(stdout)
-    except json.JSONDecodeError as exc:
+        verdict = loads_strict_json_object(stdout, context="veredito do photonic-h5-verifier")
+    except (json.JSONDecodeError, ValueError) as exc:
         return _fail_closed_verdict(
             f"FAIL_CLOSED: saída JSON inválida do photonic-h5-verifier: {exc}",
-            "VERIFIER_INVALID_OUTPUT",
-        )
-    if not isinstance(verdict, dict):
-        return _fail_closed_verdict(
-            "FAIL_CLOSED: veredito do photonic-h5-verifier não é um objeto JSON",
             "VERIFIER_INVALID_OUTPUT",
         )
     return verdict
@@ -231,7 +232,13 @@ def verify_bundle_dict(
             "FAIL_CLOSED: bundle deve ser um objeto JSON",
             "INVALID_BUNDLE_TYPE",
         )
-    raw_text = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
+    try:
+        raw_text = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        return _fail_closed_verdict(
+            f"FAIL_CLOSED: bundle contém valor não serializável em JSON estrito AACA/F0.1: {exc}",
+            "INVALID_BUNDLE_JSON",
+        )
     return verify_bundle_json_text(
         raw_text,
         trusted_pubkey_hex=trusted_pubkey_hex,
@@ -303,7 +310,7 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertIn(REJECTION_FRESHNESS_EXPIRED, oversized_window["rejection_codes"])
 
         # Chave JSON duplicada deve falhar fechado
-        compact = json.dumps(base, separators=(",", ":"))
+        compact = json.dumps(base, separators=(",", ":"), allow_nan=False)
         dup_json = '{"h5_root_hex":"' + ("c" * 64) + '",' + compact[1:]
         dup_verdict = verify_bundle_json_text(dup_json, trusted_pubkey_hex=trusted_pk)
         self.assertEqual(dup_verdict["status"], "FAIL_CLOSED", dup_verdict)
@@ -381,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
         trusted_pubkey_file=args.trusted_pubkey_file,
         max_freshness_window_ns=args.max_freshness_window_ns,
     )
-    rendered = json.dumps(verdict, ensure_ascii=False, sort_keys=True)
+    rendered = json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False)
     if args.verdict_json == "-":
         print(rendered)
     else:

@@ -5622,7 +5622,7 @@ def main(argv: list[str] | None = None) -> int:
             "errors": parity_errors,
         }
 
-    serialized = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+    serialized = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     if args.report_out:
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
         args.report_out.write_text(serialized, encoding="utf-8")
