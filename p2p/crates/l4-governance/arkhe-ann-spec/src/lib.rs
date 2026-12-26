@@ -1424,4 +1424,57 @@ mod tests {
             Err(AnnSpecError::ConvergenceViolation)
         );
     }
+
+    #[test]
+    fn test_deny_unknown_fields_on_core_accumulator_structs() {
+        // NumericalEnvelope: objeto limpo desserializa; campo desconhecido deve ser rejeitado.
+        let mut envelope_json = serde_json::to_value(NumericalEnvelope::default()).unwrap();
+        assert!(serde_json::from_value::<NumericalEnvelope>(envelope_json.clone()).is_ok());
+        envelope_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_envelope_field".to_string(), serde_json::json!(true));
+        assert!(serde_json::from_value::<NumericalEnvelope>(envelope_json).is_err());
+
+        // ConvergenceBounds: campo desconhecido na raiz deve ser rejeitado.
+        let custom_bounds = ConvergenceBounds::default()
+            .with_numerical_envelope(
+                NumericalEnvelope::try_new(32, 64, 500 * FIXED_POINT_SCALE, 100).unwrap(),
+            )
+            .unwrap();
+        let mut bounds_json = serde_json::to_value(custom_bounds).unwrap();
+        assert!(serde_json::from_value::<ConvergenceBounds>(bounds_json.clone()).is_ok());
+        bounds_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_bounds_field".to_string(), serde_json::json!(123));
+        assert!(serde_json::from_value::<ConvergenceBounds>(bounds_json).is_err());
+
+        // ConvergenceBounds: campo desconhecido aninhado em numerical_envelope deve ser rejeitado.
+        let mut nested_bounds_json = serde_json::to_value(custom_bounds).unwrap();
+        nested_bounds_json["numerical_envelope"]
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_nested_envelope".to_string(), serde_json::json!("x"));
+        assert!(serde_json::from_value::<ConvergenceBounds>(nested_bounds_json).is_err());
+
+        // StepMetrics: objeto limpo desserializa; campo desconhecido deve ser rejeitado.
+        let mut metrics_json = serde_json::to_value(valid_metrics()).unwrap();
+        assert!(serde_json::from_value::<StepMetrics>(metrics_json.clone()).is_ok());
+        metrics_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_metric_field".to_string(), serde_json::json!(42));
+        assert!(serde_json::from_value::<StepMetrics>(metrics_json).is_err());
+
+        // WindingAccumulatorState (via RawWindingAccumulatorState): campo desconhecido deve ser rejeitado.
+        let state = WindingAccumulatorState::try_new(100, 8, custom_bounds).unwrap();
+        let mut state_json = serde_json::to_value(&state).unwrap();
+        assert!(serde_json::from_value::<WindingAccumulatorState>(state_json.clone()).is_ok());
+        state_json
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_accumulator_field".to_string(), serde_json::json!(1));
+        assert!(serde_json::from_value::<WindingAccumulatorState>(state_json).is_err());
+    }
 }
