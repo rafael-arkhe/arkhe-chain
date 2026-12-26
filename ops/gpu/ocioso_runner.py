@@ -64,6 +64,30 @@ def write_strict_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def _reject_non_finite_constant(value: str) -> Any:
+    raise OciosoError(f"valor JSON nao finito: {value}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise OciosoError(f"chave JSON duplicada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def parse_strict_json(raw: str, *, context: str = "payload JSON") -> Any:
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except json.JSONDecodeError as exc:
+        raise OciosoError(f"resposta nao-JSON de {context}: {exc}") from exc
+
+
 def write_manifest(output_dir: Path, filenames: list[str]) -> Path:
     manifest = output_dir / "MANIFEST.sha256"
     lines = [

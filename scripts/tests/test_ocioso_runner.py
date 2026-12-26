@@ -216,6 +216,38 @@ class TestOciosoRunner(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((Path(tmp) / "task.json").is_file())
 
+    def test_http_json_rejects_nan_infinity_and_duplicate_keys_fail_closed(self) -> None:
+        class _FakeResponse:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._payload
+
+        invalid_payloads = (
+            (b'{"total_max_cent": NaN}', "nao finito"),
+            (b'{"total_max_cent": Infinity}', "nao finito"),
+            (b'{"total_max_cent": -Infinity}', "nao finito"),
+            (b'{"total_max_cent": 100, "total_max_cent": 200}', "duplicada"),
+            (b'{"dados": {"maximo_cent": 10, "maximo_cent": 20}}', "duplicada"),
+        )
+        for raw_bytes, expected_msg in invalid_payloads:
+            with self.subTest(payload=raw_bytes.decode("utf-8")):
+                with mock.patch.object(
+                    ocioso.urllib.request,
+                    "urlopen",
+                    return_value=_FakeResponse(raw_bytes),
+                ):
+                    with self.assertRaises(ocioso.OciosoError) as ctx:
+                        ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
+                self.assertIn(expected_msg, str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

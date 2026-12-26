@@ -37,11 +37,51 @@ REQUIRED_MANIFEST_KEYS = (
     "benchmarks",
     "epistemic_limits",
 )
+ALLOWED_MANIFEST_KEYS = frozenset((*REQUIRED_MANIFEST_KEYS, "model_pin_ref"))
+ALLOWED_BUDGET_KEYS = frozenset(
+    (
+        "max_tokens",
+        "output_cap",
+        "max_wall_clock_seconds",
+        "max_tool_calls",
+    )
+)
+ALLOWED_EPISTEMIC_LIMITS_KEYS = frozenset(
+    (
+        "capability_demonstrated",
+        "agi_established",
+        "requires_independent_external_review",
+    )
+)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ValidationError(RuntimeError):
     """Erro fail-closed emitido durante validacao de manifesto, hardware ou modelo."""
+
+
+def _reject_non_finite_constant(value: str) -> Any:
+    raise ValidationError(f"valor JSON nao finito: {value}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValidationError(f"chave JSON duplicada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def parse_strict_json(raw: str) -> Any:
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"manifesto JSON invalido: {exc}") from exc
 
 
 def sha256_file(path: Path) -> str:
