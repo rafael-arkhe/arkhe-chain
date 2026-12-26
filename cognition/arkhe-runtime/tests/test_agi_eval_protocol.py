@@ -3253,8 +3253,10 @@ def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Pat
         derive_required_test_ids_by_item,
         load_execution_receipts_from_manifest,
         load_patchwork_evidence_manifest_file,
-        main as patchwork_audit_main,
         verify_patchwork_scorecard_gate,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        main as patchwork_audit_main,
     )
 
     repo_root = Path(__file__).resolve().parents[3]
@@ -3333,4 +3335,3 @@ def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Pat
         ]
     )
     assert rc_check == 0
-
