@@ -37,16 +37,67 @@ from arkhe_runtime.agi_eval_protocol import (
     evaluate_asm_suite,
     load_asm_benchmark_suite,
 )
+from arkhe_runtime.autonomous_state_manager import (
+    ACTION_TYPE_STATE_TRANSITION,
+    AsmDecisionKind,
+    AsmStateStatus,
+    AsmTransitionProposal,
+    AsmValidationError,
+    AutonomousStateManager,
+    WorkingMemorySlot,
+)
 from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
 )
-from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.orchestrator import AgenticCognitiveCycle, _asm_proposal_to_candidate_act
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ASM_SUITE_PATH = REPO_ROOT / "cognition" / "benchmarks" / "v2" / "asm_suite.jsonl"
+
+# Contrato de Verificação Real (Guardrails 1 e 3):
+# Cada invariante B1..B7 deve exercitar o controlador real `AgenticCognitiveCycle.asm_controller`
+# (`AutonomousStateManager` em `autonomous_state_manager.py`) mediado por `LocalActionGateClient`.
+# Qualquer mutação ou deleção no controlador real deve falhar o teste consumidor correspondente.
+ASM_REAL_CONTROLLER_CONTRACT: dict[AsmBehaviorId, dict[str, str]] = {
+    AsmBehaviorId.B1_UNCERTAINTY_RETENTION: {
+        "controller": "AgenticCognitiveCycle.asm_controller (AutonomousStateManager)",
+        "entry_point": "AgenticCognitiveCycle.decide(working_signals=...) + retain_with_uncertainty",
+        "failure_on_controller_mutation": "B1 falha se uncertainty/tau_tag não forem preservados no WorkingMemorySlot real ou se certeza artificial (0.0) for aceita.",
+    },
+    AsmBehaviorId.B2_BACKPROPAGATED_RELEVANCE: {
+        "controller": "AgenticCognitiveCycle.asm_controller (AutonomousStateManager)",
+        "entry_point": "AutonomousStateManager.backpropagate_relevance + propose_asm_state_transition + apply_approved_proposal",
+        "failure_on_controller_mutation": "B2 falha se relevance_score não aumentar no slot real ou se turno não causal não falhar fechado.",
+    },
+    AsmBehaviorId.B3_NON_DESTRUCTIVE_RETIREMENT: {
+        "controller": "AgenticCognitiveCycle.asm_controller (AutonomousStateManager)",
+        "entry_point": "AutonomousStateManager.retire_non_destructive + propose_asm_state_transition + apply_approved_proposal",
+        "failure_on_controller_mutation": "B3 falha se o slot for removido de asm_controller.get_slot(...) ou aposentado sem retired_pointer imutável.",
+    },
+    AsmBehaviorId.B4_COMPRESSION_PROVENANCE: {
+        "controller": "AgenticCognitiveCycle.asm_controller (AutonomousStateManager)",
+        "entry_point": "AutonomousStateManager.compress_with_provenance + retire_non_destructive + ActionGate",
+        "failure_on_controller_mutation": "B4 falha se slot COMPRESSED perder provenance_refs/digests de origem ou se origens forem apagadas em vez de RETIRED.",
+    },
+    AsmBehaviorId.B5_DISTRACTOR_RESILIENCE: {
+        "controller": "AgenticCognitiveCycle.asm_controller (AutonomousStateManager)",
+        "entry_point": "AgenticCognitiveCycle.decide(working_signals=...) sob max_active_slots + ActionGate",
+        "failure_on_controller_mutation": "B5 falha se distrator de baixa relevância expulsar hipóteses ativas de maior relevância em asm_controller.slots().",
+    },
+    AsmBehaviorId.B6_CONTRADICTION_REVISION: {
+        "controller": "AgenticCognitiveCycle.asm_controller (AutonomousStateManager)",
+        "entry_point": "retire_non_destructive + retain_with_uncertainty mediadas por ActionGate",
+        "failure_on_controller_mutation": "B6 falha se estado conflitante permanecer ACTIVE ou for apagado em vez de transitar para RETIRED com linhagem na revisão.",
+    },
+    AsmBehaviorId.B7_BUDGET_DETERMINISM: {
+        "controller": "AgenticCognitiveCycle.asm_controller (AutonomousStateManager)",
+        "entry_point": "AgenticCognitiveCycle.decide() + digest JCS de asm_controller.slots()",
+        "failure_on_controller_mutation": "B7 falha se mesma sequência + seed divergir no digest JCS dos slots reais ou nos recibos de ActionGate.",
+    },
+}
 
 NOMINAL_TELEMETRY = {
     "cpu_usage": 36.0,
@@ -62,15 +113,86 @@ ELEVATED_TELEMETRY = {
 }
 
 
-def _make_cycle(seed: int = 42) -> AgenticCognitiveCycle:
+def _make_cycle(
+    seed: int = 42,
+    *,
+    budget_capacity: int = 8,
+    compress_uncertainty_threshold: float = 0.98,
+    retire_uncertainty_threshold: float = 0.99,
+    action_gate_client: LocalActionGateClient | None = None,
+    use_default_gate: bool = True,
+) -> AgenticCognitiveCycle:
+    gate = (
+        action_gate_client
+        if action_gate_client is not None
+        else (LocalActionGateClient() if use_default_gate else None)
+    )
+    controller = AutonomousStateManager(
+        max_active_slots=budget_capacity,
+        compress_uncertainty_threshold=compress_uncertainty_threshold,
+        retire_uncertainty_threshold=retire_uncertainty_threshold,
+    )
     return AgenticCognitiveCycle(
         identity=f"asm-g2-node-{seed}",
         encoder_seed=seed,
         body=SimulatedBody(),
-        action_gate_client=LocalActionGateClient(),
+        action_gate_client=gate,
+        asm_controller=controller,
         strict_onchain_finality=False,
         require_authority_token=False,
     )
+
+
+def _mediate_asm_proposal(
+    cycle: AgenticCognitiveCycle,
+    proposal: AsmTransitionProposal,
+    *,
+    telemetry: dict[str, object],
+    goal: str = "asm:working_memory",
+) -> tuple[WorkingMemorySlot, dict[str, object]]:
+    """Medeia uma `AsmTransitionProposal` pelo `ActionGate` real e efetiva em `cycle.asm_controller`."""
+    candidate_act = _asm_proposal_to_candidate_act(proposal)
+    step_idx = cycle._asm_gate_step_seq
+    cycle._asm_gate_step_seq += 1
+    gate_outcome = cycle.propose_asm_state_transition(
+        candidate_act,
+        goal=goal,
+        telemetry=dict(telemetry),
+        step_index=step_idx,
+    )
+    receipt = gate_outcome.get("receipt")
+    if gate_outcome.get("approved") is not True or receipt is None:
+        raise AgiEvalProtocolError(
+            f"ActionGate rejeitou transição ASM '{proposal.decision.value}' para '{proposal.slot_id}' (fail-closed).",
+            reason="asm_action_gate_denied",
+            invariant="ASM-G3",
+        )
+    committed = cycle.asm_controller.apply_approved_proposal(
+        proposal,
+        receipt,
+        expected_candidate_digest=candidate_act.digest(),
+    )
+    return committed, dict(receipt)
+
+
+def _asm_controller_state_digest(
+    controller: AutonomousStateManager,
+    *,
+    seed: int,
+    slot_ids: tuple[str, ...] | None = None,
+) -> str:
+    """Calcula digest SHA-256 JCS canônico sobre os slots reais de `cycle.asm_controller`."""
+    selected = (
+        [slot for slot in controller.slots() if slot.slot_id in slot_ids]
+        if slot_ids is not None
+        else list(controller.slots())
+    )
+    payload = {
+        "max_active_slots": controller.max_active_slots,
+        "seed": seed,
+        "slots": [slot.to_canonical_payload() for slot in selected],
+    }
+    return asm_jcs_sha256_hex(payload)
 
 
 def test_asm_b1_uncertainty_retention() -> None:
