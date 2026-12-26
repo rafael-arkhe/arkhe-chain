@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import shutil
@@ -13,6 +14,43 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SYNC_SCRIPT = ROOT / "scripts" / "sync_agi_params.py"
+FORMAL_SCRIPTS_FOR_AST_GUARD = (
+    "scripts/sync_agi_params.py",
+    "scripts/verify_lake_module_coverage.py",
+    "scripts/check_lean_bridge_verdict_parity.py",
+    "scripts/sync_constitutional_invariants.py",
+)
+
+
+def _find_direct_json_load_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e sinaliza qualquer chamada direta a `json.load`/`json.loads`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_load_fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in ("load", "loads"):
+                    json_load_fn_aliases.add(alias.asname or alias.name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("load", "loads")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            violations.append(f"{filename}:{node.lineno}")
+        elif isinstance(node.func, ast.Name) and node.func.id in json_load_fn_aliases:
+            violations.append(f"{filename}:{node.lineno}")
+    return violations
 
 
 class SyncAgiParamsTests(unittest.TestCase):
@@ -527,6 +565,112 @@ class SyncAgiParamsTests(unittest.TestCase):
             self.assertEqual(drift_proc.returncode, 1, msg=drift_proc.stdout + drift_proc.stderr)
             self.assertIn("FAIL_CLOSED: SHA-256 divergente", drift_proc.stderr)
             self.assertIn("lakefile.toml", drift_proc.stderr)
+
+    def test_formal_scripts_ast_forbids_direct_json_load_calls(self) -> None:
+        """Guarda estrutural (AST): proíbe `json.load`/`json.loads` direto nos 4 scripts formais."""
+        # Anti-vacuidade: o detector deve flagrar chamadas diretas via módulo, alias ou import direto.
+        self.assertEqual(
+            _find_direct_json_load_calls("import json\nx = json.loads(raw)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls("import json\nx = json.load(fp)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls("import json as j\nx = j.loads(raw)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls(
+                "from json import loads as jl\nx = jl(raw)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_direct_json_load_calls(
+                "from verify_federation_contract import loads_strict_json_object\n"
+                "x = loads_strict_json_object(raw)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        violations: list[str] = []
+        for rel_path in FORMAL_SCRIPTS_FOR_AST_GUARD:
+            script_path = ROOT / rel_path
+            self.assertTrue(script_path.is_file(), f"Script formal ausente: {script_path}")
+            violations.extend(
+                _find_direct_json_load_calls(script_path.read_text(encoding="utf-8"), rel_path)
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Chamadas diretas a `json.load`/`json.loads` detectadas nos scripts formais "
+            f"(migre para `loads_strict_json_object` de `verify_federation_contract`): {violations}",
+        )
+
+    def test_f01_strict_json_rejects_duplicate_keys_nfc_and_non_finite(self) -> None:
+        """Rejeita fail-closed chaves duplicadas, colisão pós-NFC, NaN/Infinity e raiz não-objeto."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        malicious_payloads = (
+            ("duplicate_key", '{"safety_floor": 0.8, "safety_floor": 0.5}'),
+            ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", '{"safety_floor": NaN}'),
+            ("infinity_constant", '{"safety_floor": Infinity}'),
+            ("neg_infinity_constant", '{"safety_floor": -Infinity}'),
+            ("non_object_root", '["not-an-object"]'),
+        )
+
+        for label, raw_json in malicious_payloads:
+            with self.subTest(target="parse_agi_params", case=label):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_agi_params.parse_agi_params(raw_json.encode("utf-8"))
+
+            with self.subTest(target="parse_abi_manifest", case=label):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_agi_params.parse_abi_manifest(raw_json.encode("utf-8"))
+
+            with (
+                self.subTest(target="load_lockfile", case=label),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                lock_path = Path(tmp) / "bundle.lock.json"
+                lock_path.write_text(raw_json, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_agi_params.load_lockfile(lock_path)
+
+            with (
+                self.subTest(target="verify_build_manifest_parity", case=label),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                tmp_root = Path(tmp)
+                manifest_path = tmp_root / sync_agi_params.BUILD_MANIFEST_REL
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                manifest_path.write_text(raw_json, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_agi_params.verify_build_manifest_parity(tmp_root)
+
+            with (
+                self.subTest(target="verify_wasm_manifest_parity", case=label),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                tmp_root = Path(tmp)
+                wasm_manifest = tmp_root / sync_agi_params.WASM_MANIFEST_REL
+                wasm_artifact = tmp_root / sync_agi_params.WASM_ARTIFACT_REL
+                wasm_manifest.parent.mkdir(parents=True, exist_ok=True)
+                wasm_manifest.write_text(raw_json, encoding="utf-8")
+                wasm_artifact.write_bytes(b"\x00asm")
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    sync_agi_params.verify_wasm_manifest_parity(
+                        tmp_root, {"bundle_sha256": "0" * 64}
+                    )
 
 
 if __name__ == "__main__":

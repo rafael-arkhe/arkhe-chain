@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from decimal import Decimal
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1001,6 +1002,28 @@ class VerifyFederationContractTests(unittest.TestCase):
             contract.loads_strict_json('{"a": 1, "a": 2}')
         with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
             contract.loads_strict_json_object('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+
+        parsed_decimal = contract.loads_strict_json_object(
+            '{"threshold": 0.9, "margin": 0.05}',
+            context="agi_params.json",
+            parse_float=Decimal,
+        )
+        self.assertEqual(parsed_decimal, {"threshold": Decimal("0.9"), "margin": Decimal("0.05")})
+        self.assertIsInstance(parsed_decimal["threshold"], Decimal)
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(parse_float="Decimal", token=token):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    contract.loads_strict_json_object(
+                        f'{{"threshold": {token}}}',
+                        context="agi_params.json",
+                        parse_float=Decimal,
+                    )
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            contract.loads_strict_json_object(
+                '{"threshold": 0.9, "threshold": 0.5}',
+                context="agi_params.json",
+                parse_float=Decimal,
+            )
 
         digest_nfc = contract.sha256_nfc_jcs_json({"caf\u00e9": "a\u00e7\u00e3o", "z": 1})
         digest_nfd = contract.sha256_nfc_jcs_json({"z": 1, "cafe\u0301": "ac\u0327a\u0303o"})
