@@ -212,8 +212,40 @@ func TestConsumerPostgresForceRLSPolicyRequired(t *testing.T) {
 	}
 }
 
+// assertRFC9457Problem valida que a resposta HTTP segue RFC 9457
+// (Content-Type: application/problem+json e campos obrigatórios type, title,
+// status, detail, code, traceparent).
+func assertRFC9457Problem(t *testing.T, rec *httptest.ResponseRecorder, expectedStatus int, expectedCode string) {
+	t.Helper()
+	if rec.Code != expectedStatus {
+		t.Fatalf("esperado status HTTP %d, obtido %d: %s", expectedStatus, rec.Code, rec.Body.String())
+	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.HasPrefix(ct, "application/problem+json") {
+		t.Fatalf("esperado Content-Type application/problem+json para HTTP %d, obtido %q (body=%s)", expectedStatus, ct, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("falha ao decodificar ProblemDetails JSON (HTTP %d): %v (body=%s)", expectedStatus, err, rec.Body.String())
+	}
+	for _, field := range []string{"type", "title", "detail", "code", "traceparent"} {
+		v, ok := payload[field].(string)
+		if !ok || strings.TrimSpace(v) == "" {
+			t.Fatalf("campo RFC 9457 obrigatório %q ausente ou vazio em HTTP %d: %v", field, expectedStatus, payload)
+		}
+	}
+	statusNum, ok := payload["status"].(float64)
+	if !ok || int(statusNum) != expectedStatus {
+		t.Fatalf("campo RFC 9457 status divergente em HTTP %d: esperado %d, obtido %v", expectedStatus, expectedStatus, payload["status"])
+	}
+	if expectedCode != "" && payload["code"] != expectedCode {
+		t.Fatalf("campo RFC 9457 code divergente em HTTP %d: esperado %q, obtido %v", expectedStatus, expectedCode, payload["code"])
+	}
+}
+
 // TestConsumerOpenAPIContractAlignment valida que o contrato OpenAPI 3.1
-// declara os 4 endpoints obrigatórios e proíbe loops cognitivos e aprovação de gates.
+// declara os 4 endpoints obrigatórios, proíbe loops cognitivos e aprovação de gates,
+// e alinha todas as respostas de erro 400/403/404/409/422/503 com RFC 9457 ProblemDetails.
 func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	specPath := filepath.Join("..", "..", "schemas", "aaca", "aaca-evidence-api.openapi.v1.json")
 	raw, err := os.ReadFile(specPath)
@@ -222,9 +254,12 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	}
 
 	var doc struct {
-		OpenAPI string                     `json:"openapi"`
-		Scope   map[string]any             `json:"x-aaca-operational-scope"`
-		Paths   map[string]json.RawMessage `json:"paths"`
+		OpenAPI    string                     `json:"openapi"`
+		Scope      map[string]any             `json:"x-aaca-operational-scope"`
+		Paths      map[string]json.RawMessage `json:"paths"`
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("OpenAPI JSON inválido: %v", err)
@@ -243,6 +278,76 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	if allowed, _ := doc.Scope["scientific_gate_approval_allowed"].(bool); allowed {
 		t.Fatal("escopo operacional violado: scientific_gate_approval_allowed deve ser false")
 	}
+	if _, hasLegacy := doc.Components.Schemas["ErrorResponse"]; hasLegacy {
+		t.Fatal("contrato OpenAPI não deve manter schema legado ErrorResponse")
+	}
+	if _, hasProblem := doc.Components.Schemas["ProblemDetails"]; !hasProblem {
+		t.Fatal("contrato OpenAPI deve declarar components.schemas.ProblemDetails (RFC 9457)")
+	}
+
+	// Valida alinhamento em runtime para 400, 403, 404, 409, 422 e 503.
+	handler, priv, store := helperNewTestAPI(t, PostgresRLSMigrationSQL)
+
+	// 400 Bad Request (JSON malformado).
+	req400 := httptest.NewRequest(http.MethodPost, "/v1/evidences", strings.NewReader("{invalid"))
+	req400.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec400 := httptest.NewRecorder()
+	handler.ServeHTTP(rec400, req400)
+	assertRFC9457Problem(t, rec400, http.StatusBadRequest, CodeInvalidEnvelope)
+
+	// 403 Forbidden (sem cabeçalho X-Arkhe-Tenant-ID).
+	req403 := httptest.NewRequest(http.MethodPost, "/v1/evidences", strings.NewReader("{}"))
+	rec403 := httptest.NewRecorder()
+	handler.ServeHTTP(rec403, req403)
+	assertRFC9457Problem(t, rec403, http.StatusForbidden, CodeRLSTenantViolation)
+
+	// 404 Not Found (evidência inexistente).
+	req404 := httptest.NewRequest(http.MethodGet, "/v1/evidences/evd-inexistente", nil)
+	req404.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec404 := httptest.NewRecorder()
+	handler.ServeHTTP(rec404, req404)
+	assertRFC9457Problem(t, rec404, http.StatusNotFound, CodeEvidenceNotFound)
+
+	// 409 Conflict (mesma idempotency_key com payload divergente).
+	envBase := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rfc9457-409", `{"v":1}`)
+	bodyBase, _ := json.Marshal(envBase)
+	reqSeed := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBase))
+	reqSeed.Header.Set(HeaderTenantID, "tenant-alpha")
+	recSeed := httptest.NewRecorder()
+	handler.ServeHTTP(recSeed, reqSeed)
+	if recSeed.Code != http.StatusCreated {
+		t.Fatalf("esperado 201 no seed de 409, obtido %d: %s", recSeed.Code, recSeed.Body.String())
+	}
+	envConflict := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rfc9457-409", `{"v":2}`)
+	bodyConflict, _ := json.Marshal(envConflict)
+	req409 := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyConflict))
+	req409.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec409 := httptest.NewRecorder()
+	handler.ServeHTTP(rec409, req409)
+	assertRFC9457Problem(t, rec409, http.StatusConflict, CodeIdempotencyConflict)
+
+	// 422 Unprocessable Entity (payload_sha256 adulterado).
+	env422 := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rfc9457-422", `{"v":3}`)
+	env422.PayloadSHA256 = strings.Repeat("0", 64)
+	body422, _ := json.Marshal(env422)
+	req422 := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(body422))
+	req422.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec422 := httptest.NewRecorder()
+	handler.ServeHTTP(rec422, req422)
+	assertRFC9457Problem(t, rec422, http.StatusUnprocessableEntity, CodePayloadHashMismatch)
+
+	// 503 Service Unavailable (POST /v1/evidences e GET /readyz com store indisponível).
+	store.SetReady(false)
+	req503Post := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBase))
+	req503Post.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec503Post := httptest.NewRecorder()
+	handler.ServeHTTP(rec503Post, req503Post)
+	assertRFC9457Problem(t, rec503Post, http.StatusServiceUnavailable, CodeServiceNotReady)
+
+	req503Readyz := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec503Readyz := httptest.NewRecorder()
+	handler.ServeHTTP(rec503Readyz, req503Readyz)
+	assertRFC9457Problem(t, rec503Readyz, http.StatusServiceUnavailable, CodeServiceNotReady)
 }
 
 // --- Suíte Unitária e de Integração (Commit 2) ---
