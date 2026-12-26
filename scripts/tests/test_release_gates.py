@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1043,6 +1045,171 @@ class ReleaseGatesTests(unittest.TestCase):
                 "nos filtros pull_request.paths e push.paths."
             ),
         )
+
+    def test_makefile_and_ci_isolate_release_tcb_unittest_processes(self) -> None:
+        monolithic_re = re.compile(r"unittest\s+discover\s+-s\s+scripts/tests(?:\s+-v)?\s*$")
+        tcb_pattern_re = re.compile(
+            r"""unittest\s+discover\s+-s\s+scripts/tests\s+-p\s+['"]test_\*release_\*\.py['"]"""
+        )
+
+        # 1. Makefile (alvo `test`)
+        makefile_lines = (ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
+        test_recipe: list[str] = []
+        in_test_target = False
+        for line in makefile_lines:
+            if not in_test_target:
+                if re.match(r"^test\s*:", line):
+                    in_test_target = True
+                continue
+            if line.startswith("\t"):
+                test_recipe.append(line.strip())
+            elif line.strip() and not line.lstrip().startswith("#"):
+                break
+
+        self.assertTrue(test_recipe, msg="Alvo `test:` não encontrado em Makefile.")
+        self.assertFalse(
+            any(monolithic_re.search(cmd) for cmd in test_recipe),
+            msg=(
+                "Makefile (alvo `test`) não pode executar `unittest discover -s scripts/tests` "
+                f"monoliticamente no mesmo processo Python: {test_recipe!r}"
+            ),
+        )
+        self.assertTrue(
+            any(tcb_pattern_re.search(cmd) for cmd in test_recipe),
+            msg=(
+                "Makefile (alvo `test`) deve executar `test_*release_*.py` em processo "
+                f"Python isolado de TCB: {test_recipe!r}"
+            ),
+        )
+        self.assertTrue(
+            any(
+                "scripts/tests" in cmd
+                and "test_*release_*.py" in cmd
+                and not tcb_pattern_re.search(cmd)
+                for cmd in test_recipe
+            ),
+            msg=(
+                "Makefile (alvo `test`) deve executar as demais suítes não-TCB de "
+                f"`scripts/tests` em processo Python separado: {test_recipe!r}"
+            ),
+        )
+
+        # 2. .github/workflows/ci.yml (passos `readiness-tests*`)
+        ci_lines = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8").splitlines()
+        readiness_lines = [line.strip() for line in ci_lines if "readiness-tests" in line]
+        self.assertTrue(
+            readiness_lines,
+            msg="Passos `readiness-tests` não encontrados em .github/workflows/ci.yml.",
+        )
+        self.assertFalse(
+            any(monolithic_re.search(line) for line in readiness_lines),
+            msg=(
+                ".github/workflows/ci.yml (`readiness-tests`) não pode executar "
+                "`unittest discover -s scripts/tests` monoliticamente no mesmo processo Python: "
+                f"{readiness_lines!r}"
+            ),
+        )
+        self.assertTrue(
+            any(tcb_pattern_re.search(line) for line in readiness_lines),
+            msg=(
+                ".github/workflows/ci.yml (`readiness-tests`) deve executar "
+                "`test_*release_*.py` em processo Python isolado de TCB: "
+                f"{readiness_lines!r}"
+            ),
+        )
+        self.assertTrue(
+            any(
+                "readiness-tests --" in line
+                and "scripts/tests" in line
+                and "test_*release_*.py" in line
+                and not tcb_pattern_re.search(line)
+                for line in readiness_lines
+            ),
+            msg=(
+                ".github/workflows/ci.yml (`readiness-tests`) deve executar as demais "
+                f"suítes não-TCB em processo Python separado: {readiness_lines!r}"
+            ),
+        )
+
+        # 3. .github/workflows/monorepo-ci.yml (job `python-runtime`)
+        monorepo_jobs = rg._parse_workflow_jobs(
+            (ROOT / ".github/workflows/monorepo-ci.yml").read_text(encoding="utf-8")
+        )
+        self.assertIn(
+            "python-runtime",
+            monorepo_jobs,
+            msg="Job `python-runtime` não encontrado em .github/workflows/monorepo-ci.yml.",
+        )
+        py_runtime_lines = [line.strip() for line in monorepo_jobs["python-runtime"].splitlines()]
+        self.assertFalse(
+            any(monolithic_re.search(line) for line in py_runtime_lines),
+            msg=(
+                ".github/workflows/monorepo-ci.yml (`python-runtime`) não pode executar "
+                "`unittest discover -s scripts/tests` monoliticamente no mesmo processo Python."
+            ),
+        )
+        self.assertTrue(
+            any(tcb_pattern_re.search(line) for line in py_runtime_lines),
+            msg=(
+                ".github/workflows/monorepo-ci.yml (`python-runtime`) deve executar "
+                "`test_*release_*.py` em processo Python isolado de TCB."
+            ),
+        )
+        self.assertTrue(
+            any(
+                "scripts/tests" in line
+                and "test_*release_*.py" in line
+                and not tcb_pattern_re.search(line)
+                for line in py_runtime_lines
+            ),
+            msg=(
+                ".github/workflows/monorepo-ci.yml (`python-runtime`) deve executar as demais "
+                "suítes não-TCB de `scripts/tests` em processo Python separado."
+            ),
+        )
+
+        # 4. Subprocesso de integração comprovando fronteira TCB limpa sem arkhe_runtime
+        if os.environ.get("ARKHE_SKIP_TCB_SUBPROCESS_CHECK") != "1":
+            probe_code = (
+                "import sys, unittest; "
+                "sys.path.insert(0, 'scripts'); "
+                "import verify_release_evidence as ev; "
+                "loader = unittest.defaultTestLoader; "
+                "discovered = loader.discover('scripts/tests', pattern='test_*release_*.py'); "
+                "assert discovered.countTestCases() > 0, 'nenhuma suíte test_*release_*.py descoberta'; "
+                "ev.assert_verifier_tcb_isolated(); "
+                "assert not any(m == 'arkhe_runtime' or m.startswith('arkhe_runtime.') for m in sys.modules), "
+                "'arkhe_runtime vazou durante descoberta de test_*release_*.py'; "
+                "suite = unittest.TestSuite(["
+                "loader.discover('scripts/tests', pattern='test_verify_release_evidence.py'), "
+                "loader.discover('scripts/tests', pattern='test_release_gate_tcb_bundles.py')"
+                "]); "
+                "result = unittest.TextTestRunner(verbosity=0).run(suite); "
+                "assert result.wasSuccessful(), f'falhas={len(result.failures)} erros={len(result.errors)}'; "
+                "ev.assert_verifier_tcb_isolated(); "
+                "assert not any(m == 'arkhe_runtime' or m.startswith('arkhe_runtime.') for m in sys.modules), "
+                "'arkhe_runtime vazou após execução das suítes TCB'"
+            )
+            env = {**os.environ, "ARKHE_SKIP_TCB_SUBPROCESS_CHECK": "1"}
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_code],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined = f"{proc.stdout}\n{proc.stderr}"
+            self.assertNotIn(
+                "EVIDENCE_TCB_ISOLATION_VIOLATION",
+                combined,
+                msg=f"Violação de isolamento TCB no subprocesso:\n{combined}",
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Subprocesso TCB isolado falhou (rc={proc.returncode}):\n{combined}",
+            )
 
 
 if __name__ == "__main__":
