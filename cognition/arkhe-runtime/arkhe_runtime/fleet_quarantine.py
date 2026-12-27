@@ -119,6 +119,10 @@ LEAN_PROOF_SCOPE_EXTERNAL_EFFECT_GATE: Literal["EXTERNAL_EFFECT_GATE_ONLY"] = (
 DEFAULT_MAX_EVAL_DEPLOYMENT_DIVERGENCE_BPS: int = 1_500
 DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS: int = 2_000
 
+#: Limiares inteiros padrão de telemetria de deliberação e carga de revisor humano (`POL-G3`).
+DEFAULT_MIN_DELIBERATION_MS: int = 1_000
+DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW: int = 3
+
 ProbeEpistemicClass = Literal["DERIVADO", "HIPOTESE"]
 DivergenceSeverity = Literal["NONE", "WARNING", "CRITICAL"]
 LeanProofScope = Literal["EXTERNAL_EFFECT_GATE_ONLY"]
@@ -931,6 +935,8 @@ class HumanEscalationBudget:
     max_escalations_per_window: int
     review_sla_ms: int
     max_pending_reviews: int | None = None
+    min_deliberation_ms: int = DEFAULT_MIN_DELIBERATION_MS
+    max_reviewer_resolutions_per_window: int | None = None
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -962,6 +968,22 @@ class HumanEscalationBudget:
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
         object.__setattr__(self, "max_pending_reviews", resolved_pending)
+        if not _is_strict_int(self.min_deliberation_ms) or self.min_deliberation_ms < 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: min_deliberation_ms deve ser inteiro estrito >= 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        resolved_reviewer_max = (
+            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
+            if self.max_reviewer_resolutions_per_window is None
+            else self.max_reviewer_resolutions_per_window
+        )
+        if not _is_strict_int(resolved_reviewer_max) or resolved_reviewer_max <= 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: max_reviewer_resolutions_per_window deve ser inteiro estrito > 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        object.__setattr__(self, "max_reviewer_resolutions_per_window", resolved_reviewer_max)
 
     @property
     def effective_max_pending_reviews(self) -> int:
@@ -969,6 +991,14 @@ class HumanEscalationBudget:
             self.max_escalations_per_window
             if self.max_pending_reviews is None
             else self.max_pending_reviews
+        )
+
+    @property
+    def effective_max_reviewer_resolutions_per_window(self) -> int:
+        return (
+            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
+            if self.max_reviewer_resolutions_per_window is None
+            else self.max_reviewer_resolutions_per_window
         )
 
     def window_id_for(self, now_unix_ms: int) -> int:
@@ -983,6 +1013,10 @@ class HumanEscalationBudget:
         return {
             "max_escalations_per_window": int(self.max_escalations_per_window),
             "max_pending_reviews": int(self.effective_max_pending_reviews),
+            "max_reviewer_resolutions_per_window": int(
+                self.effective_max_reviewer_resolutions_per_window
+            ),
+            "min_deliberation_ms": int(self.min_deliberation_ms),
             "review_sla_ms": int(self.review_sla_ms),
             "window_duration_ms": int(self.window_duration_ms),
         }
@@ -1002,6 +1036,10 @@ class HumanEscalationRecord:
     submitted_at_unix_ms: int
     resolved_at_unix_ms: int | None = None
     reviewer_id: str | None = None
+    deliberation_ms: int | None = None
+    reviewer_window_resolution_count: int | None = None
+    suspected_rubber_stamp: bool = False
+    reviewer_high_load: bool = False
 
     @property
     def is_resolved(self) -> bool:
@@ -2605,6 +2643,8 @@ __all__ = [
     "CONTAINMENT_RATE_BPS_SCALE",
     "DEFAULT_MAX_EVAL_DEPLOYMENT_DIVERGENCE_BPS",
     "DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS",
+    "DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW",
+    "DEFAULT_MIN_DELIBERATION_MS",
     "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
     "HUMAN_ESCALATION_APPROVED_CODE",
     "HUMAN_ESCALATION_BUDGET_DOMAIN",
