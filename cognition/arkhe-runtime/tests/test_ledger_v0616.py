@@ -1879,11 +1879,56 @@ def test_h175_commit_head_advance_rejects_forged_unsigned_event(tmp_path: Path) 
             new_file_sha256=valid_next_sha,
         )
 
-    # 4. Evento assinado com estrutura semântica mínima ausente
+    # 4a. Evento assinado com chaves obrigatórias ausentes (EVENT_ALLOWED_KEYS_BY_KIND)
     malformed_signed = sign_and_finalize_event(
         {
             "event_id": "malformed-01",
             "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "policy_version": POLICY_VERSION,
+        },
+        prev_head,
+        signers["operator"],
+    )
+    with pytest.raises(IntegrityError, match="MISSING_EVENT_KEYS"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=malformed_signed,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 4b. Evento assinado com chave extra não autorizada (EVENT_ALLOWED_KEYS_BY_KIND)
+    extra_key_signed = sign_and_finalize_event(
+        {
+            "event_id": "extra-key-01",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "INV-EXTRA-01",
+            "hypothesis_id": "H-EXTRA",
+            "policy_version": POLICY_VERSION,
+            "injected_extra_field": "forged",
+        },
+        prev_head,
+        signers["operator"],
+    )
+    with pytest.raises(IntegrityError, match="UNEXPECTED_EVENT_KEYS"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=extra_key_signed,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 4c. Evento assinado com todas as chaves, porém identificador inválido
+    bad_ident_signed = sign_and_finalize_event(
+        {
+            "event_id": "bad-ident-01",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "",
+            "hypothesis_id": "H-BAD",
             "policy_version": POLICY_VERSION,
         },
         prev_head,
@@ -1895,7 +1940,7 @@ def test_h175_commit_head_advance_rejects_forged_unsigned_event(tmp_path: Path) 
             expected_prev_head=prev_head,
             expected_prev_count=prev_count,
             expected_prev_file_sha=prev_sha,
-            new_event=malformed_signed,
+            new_event=bad_ident_signed,
             new_file_sha256=valid_next_sha,
         )
 

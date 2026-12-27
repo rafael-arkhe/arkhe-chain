@@ -37,6 +37,7 @@ from .contracts import (
     APPROVAL_SCHEMA,
     APPROVAL_SIGN_DOMAIN,
     BRANCH_B_RESUMABLE_APPROVAL_PHASES,
+    EVENT_ALLOWED_KEYS_BY_KIND,
     EVENT_SIGN_DOMAIN,
     MANIFEST_SCHEMA,
     NCA_001_CONTROLLED_PROFILE,
@@ -826,6 +827,15 @@ class AnchorAuthorityService:
         claimed_digest = event_copy.pop("event_digest", None)
         if not is_hex64(claimed_digest) or sha256_json(event_copy) != claimed_digest:
             raise IntegrityError("H-175: BAD_EVENT_DIGEST")
+
+        allowed_keys = EVENT_ALLOWED_KEYS_BY_KIND[ek]
+        ev_keys = set(new_event.keys())
+        extra_keys = ev_keys - allowed_keys
+        if extra_keys:
+            raise IntegrityError(f"H-175: UNEXPECTED_EVENT_KEYS ({ek}: {sorted(extra_keys)})")
+        missing_keys = allowed_keys - ev_keys
+        if missing_keys:
+            raise IntegrityError(f"H-175: MISSING_EVENT_KEYS ({ek}: {sorted(missing_keys)})")
 
         sig_hex = event_copy.pop("actor_signature_ed25519", None)
         self.trust_store.verify_action_signature(
