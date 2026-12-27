@@ -544,7 +544,7 @@ def assert_not_nfs_filesystem(
     """Falha fechado quando o lockfile reside em filesystem NFS."""
     detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
     fs_type = detector(path)
-    if fs_type is not None and fs_type.lower().startswith("nfs"):
+    if isinstance(fs_type, str) and fs_type.lower().startswith("nfs"):
         raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
 
 
@@ -567,6 +567,8 @@ class KernelFileLock:
     ):
         self.lock_path = lock_path
         self.timeout_sec = float(timeout_sec)
+        if fs_type_detector is not None and not callable(fs_type_detector):
+            raise IntegrityError("FS_TYPE_DETECTOR_MUST_BE_CALLABLE")
         self._fs_type_detector = fs_type_detector
         self._fd: int | None = None
         self._dev_ino: tuple[int, int] | None = None

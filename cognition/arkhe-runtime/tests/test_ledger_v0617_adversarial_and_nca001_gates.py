@@ -45,6 +45,7 @@ from arkhe_runtime.ledger_v0616 import (
     EpistemicPromotionStatus,
     FaultInjectedError,
     FaultRecoveryStatus,
+    FilesystemTypeDetectorProtocol,
     IntegrityError,
     KernelFileLock,
     LedgerV0616,
@@ -957,14 +958,45 @@ def test_fault_injection_matrix_all_persistence_boundaries_consistent_or_fail_cl
 
 
 def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path) -> None:
-    """Matriz Windows/POSIX sem NFS: marca G3=PARTIAL explicitamente quando Windows não rodou."""
+    """Matriz Windows/POSIX sem NFS: exige G3=PARTIAL em SO único, valida guarda de NCA001SignedGateReport, fs_type_detector e promoção via SignedPlatformAttestation."""
+    assert isinstance(evaluate_platform_lock_matrix, PlatformLockMatrixEvaluatorProtocol)
+
     g3_status, matrix, detail = evaluate_platform_lock_matrix(str(tmp_path / "plat_only_current"))
     assert matrix["nfs_negative"] == "PASS"
+    assert g3_status is NCA001GateStatus.PARTIAL
+    assert "G3=PARTIAL" in detail
     if os.name == "posix":
         assert matrix["posix"] == "EXECUTED_PASS"
         assert matrix["windows"] == "NOT_EXECUTED"
-        assert g3_status is NCA001GateStatus.PARTIAL
-        assert "G3=PARTIAL" in detail
+    elif os.name == "nt":
+        assert matrix["windows"] == "EXECUTED_PASS"
+        assert matrix["posix"] == "NOT_EXECUTED"
+
+    # Contrato NCA001SignedGateReport também bloqueia G3=PASS com matriz de SO único
+    with pytest.raises(
+        IntegrityError, match="G3_CANNOT_PASS_WITHOUT_BOTH_PLATFORMS_AND_NFS_NEGATIVE"
+    ):
+        NCA001SignedGateReport(
+            gates={g: NCA001GateStatus.PASS for g in NCA001_GATE_IDS},
+            h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+            fault_injection_outcomes={},
+            promotion_status=EpistemicPromotionStatus.VERIFIED_IN_SCOPE_ONLY,
+            platform_matrix=matrix,
+        )
+
+    # Injeção explícita de fs_type_detector em KernelFileLock (sem unittest.mock)
+    nfs_probe = str(tmp_path / "explicit_detector_nfs.lock")
+    for fs_name in ("nfs", "nfs4"):
+
+        def _detector(_path: str, detected: str = fs_name) -> str | None:
+            return detected
+
+        assert isinstance(_detector, FilesystemTypeDetectorProtocol)
+        with pytest.raises(IntegrityError, match="NFS_UNSUPPORTED_FAIL_CLOSED"):
+            with KernelFileLock(nfs_probe, timeout_sec=0.05, fs_type_detector=_detector):
+                pass
+    with pytest.raises(IntegrityError, match="FS_TYPE_DETECTOR_MUST_BE_CALLABLE"):
+        KernelFileLock(nfs_probe, timeout_sec=0.05, fs_type_detector="not-callable")  # type: ignore[arg-type]
 
     # Com SignedPlatformAttestation assinado em Ed25519 por principal autorizado, G3 atinge PASS
     signers, ts = _make_real_pki()
@@ -1181,6 +1213,8 @@ def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_
             for alias in node.names:
                 if alias.name in {"unittest", "mock"}:
                     forbidden_imports.append(f"{mod_name}.{alias.name}")
+        elif isinstance(node, ast.Attribute) and node.attr in {"patch", "MagicMock", "Mock"}:
+            forbidden_imports.append(f"attr:{node.attr}")
     assert forbidden_imports == [], (
         f"nca001_adapter.py não pode importar unittest/mock: {forbidden_imports}"
     )

@@ -275,11 +275,10 @@ def evaluate_platform_lock_matrix(
             matrix,
             "Execução real POSIX + Windows comprovada por atestação Ed25519 e rejeição NFS fail-closed aprovada.",
         )
-
     return (
         NCA001GateStatus.PARTIAL,
         matrix,
-        f"G3=PARTIAL explícito (sem skip silencioso): posix={posix_status}, windows={windows_status}, nfs_negative=PASS.",
+        f"G3=PARTIAL explícito (sem skip silencioso nem atestação não assinada): posix={posix_status}, windows={windows_status}, nfs_negative=PASS.",
     )
 
 

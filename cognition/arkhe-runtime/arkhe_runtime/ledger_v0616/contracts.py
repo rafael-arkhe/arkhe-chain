@@ -523,6 +523,19 @@ class NCA001SignedGateReport:
         if not isinstance(self.promotion_status, EpistemicPromotionStatus):
             raise IntegrityError(f"INVALID_PROMOTION_STATUS ({self.promotion_status!r})")
 
+        if self.platform_matrix and self.gates["G3"] is NCA001GateStatus.PASS:
+            if (
+                self.platform_matrix.get("posix") != "EXECUTED_PASS"
+                or self.platform_matrix.get("windows") != "EXECUTED_PASS"
+                or self.platform_matrix.get("nfs_negative") != "PASS"
+            ):
+                raise IntegrityError(
+                    "G3_CANNOT_PASS_WITHOUT_BOTH_PLATFORMS_AND_NFS_NEGATIVE "
+                    f"(posix={self.platform_matrix.get('posix')!r}, "
+                    f"windows={self.platform_matrix.get('windows')!r}, "
+                    f"nfs_negative={self.platform_matrix.get('nfs_negative')!r})"
+                )
+
         if self.promotion_status in RESTRICTED_PROMOTION_STATUSES and not self.can_promote():
             failing_gates = [
                 g for g in sorted(NCA001_GATE_IDS) if self.gates[g] is not NCA001GateStatus.PASS
@@ -860,6 +873,13 @@ class LedgerV0616Protocol(Protocol):
 
 
 @runtime_checkable
+class FilesystemTypeDetectorProtocol(Protocol):
+    """Contrato de detector injetável do tipo de filesystem POSIX (sem monkeypatch)."""
+
+    def __call__(self, path: str) -> str | None: ...
+
+
+@runtime_checkable
 class PlatformLockMatrixEvaluatorProtocol(Protocol):
     """Contrato público de `evaluate_platform_lock_matrix()` (v0.6.17).
 
@@ -1081,6 +1101,7 @@ __all__ = [
     "FaultInjectedError",
     "FaultInjectionOutcome",
     "FaultRecoveryStatus",
+    "FilesystemTypeDetectorProtocol",
     "FsTypeDetector",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
