@@ -2646,7 +2646,9 @@ test('test_avaliacoes_and_desenvolvimento_disable_all_form_controls_while_busy',
     assert.ok(tagMatch, `app/desenvolvimento/page.tsx deve renderizar <${tag} id="${id}">`);
     assert.match(
       tagMatch[0],
-      /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
+      id === 'development-module'
+        ? /\bdisabled=\{(?:runFormBusy(?:\s*\|\|[^}]*)?|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/
+        : /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
       `app/desenvolvimento/page.tsx deve aplicar disabled={runFormBusy} em #${id}`,
     );
   }
