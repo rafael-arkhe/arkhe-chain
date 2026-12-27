@@ -1,4 +1,5 @@
 #include "cuda_utils.hpp"
+#include "tensor_boundary_utils.hpp"
 
 #include <cstring>
 #include <optional>
@@ -82,15 +83,17 @@ static void free_npu_memory(void *ptr) {
     }
 }
 
-static size_t round_up_page_size(size_t sz) {
-    const size_t page_size = 4096;
-    return (sz + page_size - 1) / page_size * page_size;
+size_t checked_round_up_page_size(size_t sz) {
+    return deepinfer::checked_round_up_page_size(sz, kCudaPageSize, kMaxAllocBytes);
 }
 
 std::optional<torch::Tensor> alloc_tensor(ssize_t size) {
-    TORCH_CHECK_GT(size, 0) << "alloc_tensor requires positive size, got " << size;
+    TORCH_CHECK(size > 0, "FAIL_CLOSED: alloc_tensor requires positive size, got ", size);
+    const size_t raw_size = static_cast<size_t>(size);
+    TORCH_CHECK(raw_size <= kMaxAllocBytes, "FAIL_CLOSED: alloc_tensor size exceeds kMaxAllocBytes, got ", size);
+    const size_t alloc_bytes = checked_round_up_page_size(raw_size);
     void *ptr = nullptr;
-    aclError ret = aclrtMalloc(&ptr, round_up_page_size(static_cast<size_t>(size)), ACL_MEM_MALLOC_HUGE_FIRST);
+    aclError ret = aclrtMalloc(&ptr, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
     if (ret == ACL_SUCCESS && ptr != nullptr) {
         LOG_INFO("aclrtMalloc: allocated NPU memory of size {} at {}", size, ptr);
         return {make_from_blob(

@@ -455,12 +455,19 @@ impl JointEncoderVector33 {
         }
     }
 
-    /// Valida ordem canônica das 33 juntas, finitude (`NaN`/`Inf`) e deriva temporal (`<= max_stale_ns`).
+    /// Valida timestamp não nulo (`captured_at_ns > 0`), ordem canônica das 33 juntas,
+    /// finitude (`NaN`/`Inf`) e deriva temporal (`<= max_stale_ns`).
     pub fn validate_against_timestamp(
         &self,
         reference_ns: u64,
         max_stale_ns: u64,
     ) -> Result<(), SensorFusionError> {
+        if self.captured_at_ns == 0 {
+            return Err(SensorFusionError::StaleEncoderFeedback {
+                age_ns: reference_ns,
+                max_stale_ns,
+            });
+        }
         if self.captured_at_ns > reference_ns {
             let skew_ns = self.captured_at_ns - reference_ns;
             if skew_ns > max_stale_ns {
@@ -987,8 +994,10 @@ impl ProprioceptiveEkf {
     }
 
     /// Executa fusão conjunta determinística (IMU 6-eixos + vetor `[ProprioceptiveJointEncoderSample; 33]`)
-    /// em modo fail-closed: rejeita `NaN`/`Inf`, ordem incorreta das juntas ou feedback
-    /// obsoleto/desalinhado (`> max_stale_ns`, padrão 5 ms) sem mutar o estado interno.
+    /// em modo fail-closed: rejeita `NaN`/`Inf`, ordem incorreta das juntas, timestamp nulo (`captured_at_ns == 0`),
+    /// feedback obsoleto/desalinhado (`> max_stale_ns`, padrão 5 ms) ou violação de monotonicidade estrita
+    /// (`captured_at_ns <= last_joint_timestamp_ns` quando `last_joint_timestamp_ns > 0`, retornando
+    /// `SensorFusionError::RegressiveTimestamp`) sem mutar o estado interno.
     pub fn step_with_encoders(
         &mut self,
         imu: &ImuSample,
@@ -1005,6 +1014,15 @@ impl ProprioceptiveEkf {
         }
         encoders.validate_against_timestamp(now_ns, max_stale_ns)?;
         encoders.validate_against_timestamp(imu.timing.captured_at_ns, max_stale_ns)?;
+        if self.last_joint_timestamp_ns > 0
+            && encoders.captured_at_ns <= self.last_joint_timestamp_ns
+        {
+            return Err(SensorFusionError::RegressiveTimestamp {
+                modality: SensorModality::JointEncoder,
+                previous_ns: self.last_joint_timestamp_ns,
+                received_ns: encoders.captured_at_ns,
+            });
+        }
 
         let (next_x, next_p) = self
             .compute_imu_candidate(imu, dt_s)

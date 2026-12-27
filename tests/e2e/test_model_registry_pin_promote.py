@@ -86,6 +86,7 @@ from arkhe_runtime.model_artifact_manifest import (
     REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
     REASON_MISSING_EXPRESSIVITY_CLASS,
     REASON_MISSING_NEGATIVE_BENCHMARK_REPORT,
+    REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED,
     REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS,
     AiArtifactPin,
     AibomDocument,
@@ -95,6 +96,7 @@ from arkhe_runtime.model_artifact_manifest import (
     ModelRegistryLifecycleError,
     NegativeBenchmarkReport,
     PermutationCompositionVerdict,
+    evaluate_permutation_composition_gate,
     sign_model_artifact_manifest,
     verify_model_artifact_manifest,
 )
@@ -6489,3 +6491,46 @@ def test_finetuning_promotion_requires_explicit_permutation_status_and_digest(
     )
     assert promoted.model_id == result.manifest.model_id
     assert promoted.global_agi_validated is False
+
+
+def test_evaluate_permutation_gate_rejects_nc1_out_of_class() -> None:
+    """Teste consumidor ARCH-G2: NC1 com falha em S5 deve ser bloqueado mesmo com claims_permutation_composition=False."""
+    failing_nc1_report = NegativeBenchmarkReport(
+        benchmark_id="s5-nc1-failing-boundary-v1",
+        expressivity_class=ExpressivityClass.NC1,
+        task_family="permutation_composition_s5",
+        permutation_group_order=5,
+        sequence_length=16,
+        measured_accuracy=0.008,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_failed_at_chance",),
+    )
+    gate_result = evaluate_permutation_composition_gate(
+        ExpressivityClass.NC1,
+        failing_nc1_report,
+    )
+    assert gate_result.classification is PermutationCompositionVerdict.OUT_OF_CLASS
+    assert gate_result.allowed_for_promotion is False
+    assert gate_result.reason == REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+
+
+def test_evaluate_permutation_gate_rejects_tc0_negative_benchmark_without_failure() -> None:
+    """Teste consumidor ARCH-G2: fronteira negativa TC0/TC0_SSM_LINEAR exige falha empírica (measured_accuracy < 1.0)."""
+    for sub_nc1_class in (ExpressivityClass.TC0, ExpressivityClass.TC0_SSM_LINEAR):
+        perfect_tc0_report = NegativeBenchmarkReport(
+            benchmark_id=f"s5-{sub_nc1_class.value.lower()}-no-failure-v1",
+            expressivity_class=sub_nc1_class,
+            task_family="permutation_composition_s5",
+            permutation_group_order=5,
+            sequence_length=16,
+            measured_accuracy=1.0,
+            chance_baseline=0.008333,
+            claims_permutation_composition=False,
+            has_explicit_external_state=False,
+            unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+        )
+        with pytest.raises(ModelArtifactManifestError) as exc_info:
+            evaluate_permutation_composition_gate(sub_nc1_class, perfect_tc0_report)
+        assert exc_info.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT

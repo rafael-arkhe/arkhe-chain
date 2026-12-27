@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +24,7 @@ ONPREM_CORE_COMPOSE_FILE = ROOT / "packaging" / "core" / "deploy" / "compose.yam
 TESTNET_COMPOSE_FILE = ROOT / "testnet" / "docker-compose.yml"
 JOBPLAN_COMPOSE_FILE = ROOT / "ops" / "jobplan" / "docker-compose.yml"
 GPU_COMPOSE_FILE = ROOT / "ops" / "gpu" / "docker-compose.gpu.yml"
+GPU_DOCKERFILE = ROOT / "ops" / "gpu" / "Dockerfile.gpu"
 KERNEL_TESTNET_COMPOSE_FILE = ROOT / "kernel" / "arkhe-chain" / "testnet" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
@@ -186,6 +188,67 @@ def _parse_rust_version(from_line: str) -> tuple[int, int, int] | None:
     minor = int(match.group(2))
     patch = int(match.group(3) or 0)
     return (major, minor, patch)
+
+
+def _parse_dockerfile_env(stage_lines: list[str]) -> dict[str, str]:
+    """Extrai variáveis declaradas em instruções ENV de um estágio de Dockerfile."""
+    env_vars: dict[str, str] = {}
+    for line in stage_lines:
+        match = re.match(r"^ENV\s+(.+)$", line, flags=re.IGNORECASE)
+        if not match:
+            continue
+        payload = match.group(1).strip()
+        if not payload:
+            continue
+        tokens = shlex.split(payload)
+        if not tokens:
+            continue
+        if "=" in tokens[0]:
+            for token in tokens:
+                if "=" in token:
+                    key, val = token.split("=", 1)
+                    env_vars[key.strip()] = val.strip()
+        else:
+            key = tokens[0].strip()
+            val = " ".join(tokens[1:]).strip()
+            env_vars[key] = val
+    return env_vars
+
+
+def _parse_tmpfs_spec(entry: str) -> tuple[str, tuple[str, ...]]:
+    """Separa caminho de montagem e opções normalizadas de uma entrada tmpfs do Compose."""
+    parts = str(entry).strip().split(":", 1)
+    target = parts[0].strip()
+    if len(parts) < 2 or not parts[1].strip():
+        return target, ()
+    options = tuple(opt.strip().lower() for opt in parts[1].split(",") if opt.strip())
+    return target, options
+
+
+def _has_positive_tmpfs_size(options: tuple[str, ...]) -> bool:
+    """Valida presença de opção `size=<positivo>` (ex.: `size=2g`, `size=512m`) no tmpfs."""
+    for opt in options:
+        match = re.fullmatch(r"size=(\d+)(?:[kmg]i?b?|b)?", opt)
+        if match and int(match.group(1)) > 0:
+            return True
+    return False
+
+
+def _is_tmp_cache_subdir(path_value: str) -> bool:
+    """Verifica que o caminho de cache aponta para um subdiretório seguro sob `/tmp/`."""
+    val = path_value.strip()
+    if not val.startswith("/tmp/") or val == "/tmp/":
+        return False
+    if any(token in val for token in ("..", "$HOME", "${HOME}", "~", "/home/")):
+        return False
+    remainder = val[len("/tmp/") :].strip("/")
+    return bool(remainder)
+
+
+def _is_tmp_root_or_subdir(path_value: str) -> bool:
+    """Verifica que TMPDIR aponta para `/tmp` ou subdiretório seguro sob `/tmp/`."""
+    val = path_value.strip()
+    return val == "/tmp" or _is_tmp_cache_subdir(val)
 
 
 class ContainerHardeningTests(unittest.TestCase):
@@ -652,6 +715,7 @@ class ContainerHardeningTests(unittest.TestCase):
                         "cap_drop": ("ALL",),
                         "read_only": True,
                         "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
                     },
                 },
                 (),
@@ -797,7 +861,8 @@ class ContainerHardeningTests(unittest.TestCase):
                             )
 
                         required_tmpfs = hardening_reqs.get("tmpfs", ())
-                        if required_tmpfs:
+                        bounded_tmpfs = hardening_reqs.get("bounded_tmpfs", ())
+                        if required_tmpfs or bounded_tmpfs:
                             raw_tmpfs = svc.get("tmpfs", [])
                             if isinstance(raw_tmpfs, str):
                                 tmpfs_entries = [raw_tmpfs]
@@ -805,15 +870,38 @@ class ContainerHardeningTests(unittest.TestCase):
                                 tmpfs_entries = [str(item) for item in raw_tmpfs]
                             else:
                                 tmpfs_entries = []
-                            tmpfs_targets = {
-                                entry.split(":", 1)[0].strip() for entry in tmpfs_entries
-                            }
+                            tmpfs_by_target: dict[str, tuple[str, ...]] = {}
+                            for entry in tmpfs_entries:
+                                target, opts = _parse_tmpfs_spec(entry)
+                                tmpfs_by_target[target] = opts
                             for mount in required_tmpfs:
                                 self.assertIn(
                                     mount,
-                                    tmpfs_targets,
+                                    tmpfs_by_target,
                                     f"Serviço '{service_name}' em {rel_path} deve declarar "
                                     f"`tmpfs` contendo {mount!r} (encontrado: {raw_tmpfs!r}).",
+                                )
+                            for mount in bounded_tmpfs:
+                                self.assertIn(
+                                    mount,
+                                    tmpfs_by_target,
+                                    f"Serviço '{service_name}' em {rel_path} deve declarar "
+                                    f"`tmpfs` limitado para {mount!r} (encontrado: {raw_tmpfs!r}).",
+                                )
+                                opts = tmpfs_by_target[mount]
+                                for required_opt in ("nosuid", "nodev"):
+                                    self.assertIn(
+                                        required_opt,
+                                        opts,
+                                        f"Serviço '{service_name}' em {rel_path} deve declarar "
+                                        f"`{required_opt}` no `tmpfs` de {mount!r} "
+                                        f"(encontrado: {raw_tmpfs!r}).",
+                                    )
+                                self.assertTrue(
+                                    _has_positive_tmpfs_size(opts),
+                                    f"Serviço '{service_name}' em {rel_path} deve declarar "
+                                    f"`size=<limite>` explícito no `tmpfs` de {mount!r} "
+                                    f"(encontrado: {raw_tmpfs!r}).",
                                 )
 
                 for service_name, required_ports in expected_ports.items():
@@ -1012,6 +1100,27 @@ class ContainerHardeningTests(unittest.TestCase):
                     for idx in range(1, 5)
                 },
             ),
+            (
+                "ops/gpu/docker-compose.gpu.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(GPU_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {},
+                {
+                    "arkhe-gpu": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                },
+            ),
         )
 
         for rel_path, cmd, extra_env, strict_rendered in rendered_compose_checks:
@@ -1050,9 +1159,152 @@ class ContainerHardeningTests(unittest.TestCase):
                         if reqs.get("read_only"):
                             self.assertIs(svc.get("read_only"), True)
                         tmpfs_list = svc.get("tmpfs", [])
-                        tmpfs_targets = {str(item).split(":", 1)[0].strip() for item in tmpfs_list}
+                        tmpfs_by_target = dict(_parse_tmpfs_spec(str(item)) for item in tmpfs_list)
                         for mount in reqs.get("tmpfs", ()):
-                            self.assertIn(mount, tmpfs_targets)
+                            self.assertIn(mount, tmpfs_by_target)
+                        for mount in reqs.get("bounded_tmpfs", ()):
+                            self.assertIn(mount, tmpfs_by_target)
+                            opts = tmpfs_by_target[mount]
+                            self.assertIn("nosuid", opts)
+                            self.assertIn("nodev", opts)
+                            self.assertTrue(
+                                _has_positive_tmpfs_size(opts),
+                                f"Serviço renderizado '{service_name}' em {rel_path} deve declarar "
+                                f"`size=<limite>` no `tmpfs` de {mount!r} (encontrado: {tmpfs_list!r}).",
+                            )
+
+    def test_gpu_readonly_cache_env_and_bounded_tmpfs(self) -> None:
+        required_cache_subdir_vars = (
+            "TRITON_CACHE_DIR",
+            "CUDA_CACHE_PATH",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+        )
+
+        self.assertTrue(
+            GPU_DOCKERFILE.is_file(),
+            "Dockerfile GPU esperado não encontrado: ops/gpu/Dockerfile.gpu",
+        )
+        stages = _split_dockerfile_stages(GPU_DOCKERFILE.read_text(encoding="utf-8"))
+        self.assertTrue(stages, "ops/gpu/Dockerfile.gpu sem instrução FROM.")
+        dockerfile_env = _parse_dockerfile_env(stages[-1])
+
+        for var_name in required_cache_subdir_vars:
+            with self.subTest(source="ops/gpu/Dockerfile.gpu", env=var_name):
+                val = dockerfile_env.get(var_name, "")
+                self.assertTrue(
+                    _is_tmp_cache_subdir(val),
+                    f"ops/gpu/Dockerfile.gpu deve redirecionar `{var_name}` para um subdiretório "
+                    f"sob `/tmp/...` (nunca `$HOME` sob `read_only: true`); encontrado: {val!r}.",
+                )
+
+        dockerfile_tmpdir = dockerfile_env.get("TMPDIR", "")
+        self.assertTrue(
+            _is_tmp_root_or_subdir(dockerfile_tmpdir),
+            f"ops/gpu/Dockerfile.gpu deve definir `TMPDIR` sob `/tmp` (encontrado: {dockerfile_tmpdir!r}).",
+        )
+
+        self.assertTrue(
+            GPU_COMPOSE_FILE.is_file(),
+            "Manifesto GPU esperado não encontrado: ops/gpu/docker-compose.gpu.yml",
+        )
+        parsed = yaml.safe_load(GPU_COMPOSE_FILE.read_text(encoding="utf-8"))
+        self.assertIsInstance(parsed, dict)
+        svc = parsed.get("services", {}).get("arkhe-gpu")
+        self.assertIsInstance(
+            svc, dict, "Serviço 'arkhe-gpu' ausente em ops/gpu/docker-compose.gpu.yml."
+        )
+        assert isinstance(svc, dict)
+
+        self.assertIs(svc.get("read_only"), True)
+        self.assertIn("ALL", svc.get("cap_drop", []))
+        self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
+
+        raw_tmpfs = svc.get("tmpfs", [])
+        self.assertIsInstance(raw_tmpfs, list)
+        tmpfs_by_target = dict(_parse_tmpfs_spec(str(item)) for item in raw_tmpfs)
+        self.assertIn(
+            "/tmp",
+            tmpfs_by_target,
+            f"ops/gpu/docker-compose.gpu.yml deve montar `/tmp` via `tmpfs` (encontrado: {raw_tmpfs!r}).",
+        )
+        tmp_opts = tmpfs_by_target["/tmp"]
+        for required_opt in ("rw", "nosuid", "nodev"):
+            self.assertIn(
+                required_opt,
+                tmp_opts,
+                f"ops/gpu/docker-compose.gpu.yml deve incluir `{required_opt}` no `tmpfs` de `/tmp` "
+                f"(encontrado: {raw_tmpfs!r}).",
+            )
+        self.assertTrue(
+            _has_positive_tmpfs_size(tmp_opts),
+            f"ops/gpu/docker-compose.gpu.yml deve definir `size=<limite>` explícito no `tmpfs` de `/tmp` "
+            f"(encontrado: {raw_tmpfs!r}).",
+        )
+        self.assertNotIn(
+            "noexec",
+            tmp_opts,
+            "ops/gpu/docker-compose.gpu.yml deve preservar `exec` no `tmpfs` de `/tmp` "
+            "para compilação/execução de kernels nvcc/Triton.",
+        )
+
+        compose_env = svc.get("environment", {})
+        self.assertIsInstance(compose_env, dict)
+        for var_name in required_cache_subdir_vars:
+            with self.subTest(source="ops/gpu/docker-compose.gpu.yml", env=var_name):
+                val = str(compose_env.get(var_name, ""))
+                self.assertTrue(
+                    _is_tmp_cache_subdir(val),
+                    f"ops/gpu/docker-compose.gpu.yml deve redirecionar `{var_name}` para um "
+                    f"subdiretório sob `/tmp/...` (encontrado: {val!r}).",
+                )
+
+        compose_tmpdir = str(compose_env.get("TMPDIR", ""))
+        self.assertTrue(
+            _is_tmp_root_or_subdir(compose_tmpdir),
+            f"ops/gpu/docker-compose.gpu.yml deve definir `TMPDIR` sob `/tmp` "
+            f"(encontrado: {compose_tmpdir!r}).",
+        )
+
+        docker = shutil.which("docker")
+        if not docker:
+            return
+        compose_check = subprocess.run(
+            [docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_check.returncode != 0:
+            return
+
+        rendered_res = subprocess.run(
+            [docker, "compose", "-f", str(GPU_COMPOSE_FILE), "config", "--format", "json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rendered_res.returncode, 0, rendered_res.stderr)
+        rendered = json.loads(rendered_res.stdout)
+        rendered_svc = rendered.get("services", {}).get("arkhe-gpu", {})
+        rendered_env = rendered_svc.get("environment", {})
+        for var_name in required_cache_subdir_vars:
+            self.assertTrue(
+                _is_tmp_cache_subdir(str(rendered_env.get(var_name, ""))),
+                f"Serviço renderizado 'arkhe-gpu' sem `{var_name}` sob `/tmp/...`.",
+            )
+        self.assertTrue(
+            _is_tmp_root_or_subdir(str(rendered_env.get("TMPDIR", ""))),
+            "Serviço renderizado 'arkhe-gpu' sem `TMPDIR` sob `/tmp`.",
+        )
+        rendered_tmpfs = dict(
+            _parse_tmpfs_spec(str(item)) for item in rendered_svc.get("tmpfs", [])
+        )
+        self.assertIn("/tmp", rendered_tmpfs)
+        self.assertIn("nosuid", rendered_tmpfs["/tmp"])
+        self.assertIn("nodev", rendered_tmpfs["/tmp"])
+        self.assertTrue(_has_positive_tmpfs_size(rendered_tmpfs["/tmp"]))
 
 
 if __name__ == "__main__":
