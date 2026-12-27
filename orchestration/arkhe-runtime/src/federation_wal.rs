@@ -58,7 +58,7 @@ pub enum DurabilityBackend {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DurabilityPolicyError {
     #[error(
-        "FAIL_CLOSED: perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
+        "FAIL_CLOSED: [ERR_LOCAL_WAL_PROHIBITED_IN_F3 / DB-ASI-I03] perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
     )]
     LocalWalRejectedForF3 {
         component: String,

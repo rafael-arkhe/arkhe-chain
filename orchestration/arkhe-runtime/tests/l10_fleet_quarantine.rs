@@ -286,6 +286,7 @@ fn l10_quarantine_persists_committed_seam_s7_across_restart_and_avoids_prefix_co
         cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
 
     let now_unix = SystemTime::now()
