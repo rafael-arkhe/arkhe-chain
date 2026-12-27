@@ -14,14 +14,15 @@ mod bonsai;
 mod local;
 
 pub use arkhe_zkvm_guest::{
-    afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
-    compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
-    tdx_report_data_commitment, verify_inference_claim, verify_mldsa65_settlement_batch,
-    verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput,
-    BftQuorumPublicValues, GuestBftVote, GuestError, GuestJournalHeader, GuestProvenanceRoute,
-    GuestQuorumCertificate, GuestRequest, GuestValidatorSet, InferenceClaimInput,
-    InferencePublicValues, SettlementBatchInput, SettlementPublicValues, SettlementVoucher,
-    TdxQuoteCollateralInput, ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT,
+    afir_receipt_v2_signing_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
+    compute_vote_signing_digest, execute_guest_request, hash_blake3, hash_keccak256,
+    settlement_canonical_payload, tdx_report_data_commitment, verify_inference_claim,
+    verify_mldsa65_settlement_batch, verify_openclaw_bft_quorum, zkml_public_inputs_commitment,
+    AfirReceiptClaimInput, BftQuorumInput, BftQuorumPublicValues, GuestBftVote, GuestError,
+    GuestJournalHeader, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest,
+    GuestValidatorSet, InferenceClaimInput, InferencePublicValues, SettlementBatchInput,
+    SettlementPublicValues, SettlementVoucher, TdxQuoteCollateralInput, ZkmlVerificationInput,
+    AFIR_INFERENCE_FIPS204_CONTEXT, AFIR_RECEIPT_V2_DOMAIN, AFIR_RECEIPT_VERSION,
     BFT_QUORUM_WORKLOAD_DOMAIN, BFT_QUORUM_WORKLOAD_ID, GUEST_JOURNAL_HEADER_ABI_LEN,
     INFERENCE_CLAIM_WORKLOAD_DOMAIN, INFERENCE_CLAIM_WORKLOAD_ID, SETTLEMENT_DOMAIN,
     SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_DOMAIN, SETTLEMENT_WORKLOAD_ID,
@@ -47,12 +48,12 @@ pub const DEFAULT_MAX_CONCURRENT_PROOFS: usize = 1;
 pub const RISC0_GROTH16_SELECTOR: [u8; 4] = [0xe7, 0x1e, 0x66, 0x20];
 
 /// Pinned deterministic RISC Zero `image_id` of `p2p/crates/common/arkhe-zkvm-guest/elf/arkhe-zkvm-guest.elf`
-/// (`3f52c1aa0f23ce1026da5a1b4a0d1e22b964c19ad3f6b8bc760f25c3332369c6`).
+/// (`e47d8fe12284451a03801e5e7653cb9e28eb9f0d4b30d3ba89c650c97737cedf`).
 ///
 /// Recomputed on native builds by [`guest_image_id`] and validated in unit tests and CI.
 pub const PINNED_GUEST_IMAGE_ID: [u8; 32] = [
-    0x3f, 0x52, 0xc1, 0xaa, 0x0f, 0x23, 0xce, 0x10, 0x26, 0xda, 0x5a, 0x1b, 0x4a, 0x0d, 0x1e, 0x22,
-    0xb9, 0x64, 0xc1, 0x9a, 0xd3, 0xf6, 0xb8, 0xbc, 0x76, 0x0f, 0x25, 0xc3, 0x33, 0x23, 0x69, 0xc6,
+    0xe4, 0x7d, 0x8f, 0xe1, 0x22, 0x84, 0x45, 0x1a, 0x03, 0x80, 0x1e, 0x5e, 0x76, 0x53, 0xcb, 0x9e,
+    0x28, 0xeb, 0x9f, 0x0d, 0x4b, 0x30, 0xd3, 0xba, 0x89, 0xc6, 0x50, 0xc9, 0x77, 0x37, 0xce, 0xdf,
 ];
 
 /// Reproducibly-compiled RISC Zero guest ELF binary for P2P settlement, BFT quorum, and inference.

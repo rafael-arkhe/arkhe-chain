@@ -244,7 +244,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=82e5a0215aad2e790108ef68b178a104d860465d#82e5a0215aad2e790108ef68b178a104d860465d"
 dependencies = [
  "fips204",
  "fips205",
@@ -262,6 +262,7 @@ dependencies = [
  "rand 0.8.8",
  "risc0-zkvm",
  "serde",
+ "sha3",
  "thiserror",
 ]
 
