@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -22,6 +23,11 @@ namespace deepinfer::cuda::utils {
 // (lançando c10::Error / RuntimeError em Python com prefixo "FAIL_CLOSED:").
 inline constexpr size_t kCudaPageSize = 4096;
 inline constexpr size_t kMaxAllocBytes = std::numeric_limits<size_t>::max() - (kCudaPageSize - 1);
+
+// Pré-condições fail-closed:
+// - sz > 0
+// - sz <= kMaxAllocBytes (SIZE_MAX - 4095) para evitar overflow aritmético ao alinhar para kCudaPageSize
+size_t checked_round_up_page_size(size_t sz);
 
 // Pré-condições fail-closed:
 // - size > 0
