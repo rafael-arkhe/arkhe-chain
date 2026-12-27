@@ -1619,6 +1619,7 @@ def _default_json_rpc(
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     req = urllib.request.Request(
         rpc_url,
