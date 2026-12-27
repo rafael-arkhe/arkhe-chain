@@ -146,7 +146,9 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
             exempt = frozenset({legacy_rel, stub_rel})
 
             # Baseline passa com max_stubs=1 quando nenhum arquivo legado foi alterado.
-            ok_report = check_adr_epistemic(root, legacy_exempt=exempt, max_stubs=1)
+            ok_report = check_adr_epistemic(
+                root, legacy_exempt=exempt, max_stubs=1, max_incomplete=2
+            )
             self.assertEqual(ok_report.errors, ())
             self.assertEqual(ok_report.stub_count, 1)
 
@@ -156,6 +158,7 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
                 legacy_exempt=exempt,
                 changed_files=frozenset({legacy_rel}),
                 max_stubs=1,
+                max_incomplete=2,
             )
             self.assertTrue(
                 any(legacy_rel in err for err in mod_report.errors),
@@ -169,6 +172,7 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
                 root,
                 legacy_exempt=exempt | {extra_stub},
                 max_stubs=1,
+                max_incomplete=3,
             )
             self.assertTrue(
                 any(
@@ -207,7 +211,7 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
         )
         self.assertEqual(LEGACY_EPISTEMIC_EXEMPT_ADRS, expected_sealed)
         self.assertEqual(DEFAULT_MAX_STUBS, len(expected_sealed))
-        self.assertEqual(DEFAULT_MAX_INCOMPLETE, len(expected_sealed))
+        self.assertEqual(DEFAULT_MAX_INCOMPLETE, 0)
 
         manifest_lines = (ROOT / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
         manifest_hashes: dict[str, str] = {}
@@ -230,19 +234,17 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
             )
 
     def test_real_repository_passes_epistemic_ratchet(self) -> None:
-        """O repositório real deve passar no ratchet com 22/31 ADRs completos e <=9 stubs selados."""
+        """O repositório real deve passar no ratchet com 100% de completude e <=9 stubs selados."""
         report = check_adr_epistemic(ROOT)
         self.assertEqual(report.errors, (), msg=f"erros no repositório real: {report.errors}")
         self.assertLessEqual(report.stub_count, DEFAULT_MAX_STUBS)
         self.assertLessEqual(report.total_adrs - report.complete_adrs, DEFAULT_MAX_INCOMPLETE)
-        self.assertGreaterEqual(report.complete_adrs, 22)
-        by_path = {item.rel_path: item for item in report.results}
-        for rel_path, item in by_path.items():
-            if rel_path not in LEGACY_EPISTEMIC_EXEMPT_ADRS:
-                self.assertTrue(
-                    item.is_complete,
-                    msg=f"{rel_path} deveria estar 100% completo: {item}",
-                )
+        self.assertEqual(report.complete_adrs, report.total_adrs)
+        for item in report.results:
+            self.assertTrue(
+                item.is_complete,
+                msg=f"{item.rel_path} deveria estar 100% completo: {item}",
+            )
 
 
 class TestAdrEpistemic(unittest.TestCase):
@@ -324,7 +326,10 @@ class TestAdrEpistemic(unittest.TestCase):
             )
             self.assertEqual(report.complete_adrs, 0)
             self.assertTrue(
-                any(companion_rel in err and "Premissas & Incertezas" in err for err in report.errors),
+                any(
+                    companion_rel in err and "Premissas & Incertezas" in err
+                    for err in report.errors
+                ),
                 msg=f"esperado erro fail-closed em cláusula ausente no addendum, obtido: {report.errors}",
             )
 
