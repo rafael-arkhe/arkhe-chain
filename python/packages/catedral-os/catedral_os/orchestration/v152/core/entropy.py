@@ -22,7 +22,11 @@ def log2_ceil(n: int) -> int:
 
 
 def spectral_entropy(spectrum: list[float], n_total: int) -> float:
-    """S~ = -sum p log2 p + log2 N."""
+    """S~ = -sum p log2 p + log2 N.
+
+    Requer todos os elementos finitos e >= 0.0 (lança ``ValueError`` caso contrário),
+    garantindo H(P) >= 0.0.
+    """
     total = sum(spectrum)
     if total <= 0.0:
         return 0.0

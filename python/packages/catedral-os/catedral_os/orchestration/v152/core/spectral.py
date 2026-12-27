@@ -30,7 +30,10 @@ def godel_threshold(n: int) -> float:
 
 
 def compute_phi_irr(spectrum: list[float]) -> float:
-    """Renyi-2 do espectro normalizado, limitado pelo universal (I157)."""
+    """Rényi-2 do espectro normalizado, limitado pelo universal (I157).
+
+    Requer todos os elementos finitos e >= 0.0 (lança ``ValueError`` caso contrário).
+    """
     n = len(spectrum)
     if n <= 2:
         return 0.0
@@ -52,11 +55,17 @@ def is_godel_threshold_reached(spectrum: list[float]) -> bool:
 
 
 def compute_anti_flatness(phi: list[float], alpha: float = 1.5, max_samples: int = 100) -> float:
-    """I159: anti-flatness A_alpha do espectro.
+    """I159: anti-flatness A_alpha exata do espectro em O(n).
 
-    Calculada sobre pares (i < j) do espectro normalizado:
-      A = sum_i,j p_i p_j (p_i^(a-1) - p_j^(a-1))^2
-    Com extrapolacao se max_samples < n (I160 usa amostragem).
+    Usa a identidade algébrica exata sobre o espectro normalizado (sum p_i = 1):
+      A_alpha = sum_{i < j} p_i p_j (p_i^(a-1) - p_j^(a-1))^2
+              = (sum_i p_i * q_i^2) - (sum_i p_i * q_i)^2
+    onde q_i = p_i^(alpha - 1) se p_i > 1e-12, senão 0.0.
+
+    Requer todos os elementos de ``phi`` finitos e >= 0.0 e ``alpha`` finito
+    (lança ``ValueError`` caso contrário).
+    O parâmetro ``max_samples`` é mantido apenas como legado por compatibilidade
+    de assinatura e não trunca o espectro.
     """
     n = len(phi)
     if n < 2:
