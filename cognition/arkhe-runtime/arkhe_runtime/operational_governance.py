@@ -30,7 +30,6 @@ import hmac
 import math
 import re
 import socket
-import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -2228,10 +2227,6 @@ class ConstitutionalReceipt:
         )
 
 
-_ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK = threading.RLock()
-_ISSUED_CONSTITUTIONAL_RECEIPTS: dict[str, ConstitutionalReceipt] = {}
-
-
 def issue_constitutional_receipt(
     *,
     phi_c: float | None,
@@ -2242,8 +2237,10 @@ def issue_constitutional_receipt(
 ) -> ConstitutionalReceipt:
     """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
 
-    Apenas recibos aprovados em ambos os portões discretos (`PhiCBoundaryVerdict.PASS`)
-    são registrados como digests válidos para verificação pelo `L4MetacognitiveGate`.
+    O digest resultante vincula deterministicamente `constitution_policy_id`,
+    `constitution_sha256`, `phi_c`, `phi_c_verdict`, `declared_effect`,
+    `non_predatory_verdict` e `target_scope`, permitindo verificação stateless
+    entre processos pelo `MetacognitiveGate` e por adaptadores de persistência.
     """
     phi_verdict = evaluate_phi_c_boundary(phi_c)
     if anchor is not None:
@@ -2263,16 +2260,23 @@ def issue_constitutional_receipt(
             non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
 
     normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
-    payload = {
-        "constitution_policy_id": non_predatory.constitution_policy_id,
-        "constitution_sha256": non_predatory.constitution_sha256,
-        "declared_effect": normalized_effect,
-        "non_predatory_verdict": non_predatory.verdict.value,
-        "phi_c_verdict": phi_verdict.value,
-        "target_scope": target_scope,
-    }
-    digest = f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
-    receipt = ConstitutionalReceipt(
+    digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=non_predatory.constitution_policy_id,
+        constitution_sha256=non_predatory.constitution_sha256,
+        phi_c=phi_c,
+        phi_c_verdict=phi_verdict,
+        declared_effect=normalized_effect,
+        non_predatory_verdict=non_predatory.verdict,
+        target_scope=target_scope,
+    )
+    finite_phi_c = (
+        float(phi_c)
+        if not isinstance(phi_c, bool)
+        and isinstance(phi_c, (int, float))
+        and math.isfinite(float(phi_c))
+        else None
+    )
+    return ConstitutionalReceipt(
         phi_c_verdict=phi_verdict,
         non_predatory_verdict=non_predatory.verdict,
         constitution_policy_id=non_predatory.constitution_policy_id,
@@ -2280,22 +2284,61 @@ def issue_constitutional_receipt(
         declared_effect=normalized_effect,
         target_scope=target_scope,
         receipt_digest=digest,
+        phi_c=finite_phi_c,
     )
-    if receipt.is_valid_pass:
-        with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-            _ISSUED_CONSTITUTIONAL_RECEIPTS[digest] = receipt
-    return receipt
 
 
-def verify_constitutional_receipt_digest(receipt_digest: Any) -> bool:
-    """Valida em modo fail-closed se o digest corresponde a um recibo constitucional PASS emitido."""
+def verify_constitutional_receipt_digest(
+    receipt_digest: Any,
+    *,
+    phi_c: float | None,
+    declared_effect: str,
+    constitution_sha256: str,
+    target_scope: str | None = None,
+    anchor: Camada0ConstitutionAnchor | None = None,
+    constitution_path: Path | None = None,
+) -> bool:
+    """Valida em modo stateless e fail-closed a correspondência exata do recibo constitucional PASS."""
     if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
         receipt_digest
     ):
         return False
-    with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-        receipt = _ISSUED_CONSTITUTIONAL_RECEIPTS.get(receipt_digest)
-    return receipt is not None and receipt.is_valid_pass
+    if not isinstance(constitution_sha256, str) or not _CONSTITUTION_SHA256_RE.match(
+        constitution_sha256
+    ):
+        return False
+    if not isinstance(declared_effect, str) or not declared_effect.strip():
+        return False
+    if target_scope is not None and (not isinstance(target_scope, str) or not target_scope.strip()):
+        return False
+    if evaluate_phi_c_boundary(phi_c) is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    if anchor is not None:
+        resolved_anchor = anchor
+    else:
+        try:
+            resolved_anchor = Camada0ConstitutionAnchor.load_canonical(constitution_path)
+        except ValueError:
+            return False
+
+    if not hmac.compare_digest(constitution_sha256, resolved_anchor.sha256):
+        return False
+
+    non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
+    if non_predatory.verdict is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    expected_digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=resolved_anchor.policy_id,
+        constitution_sha256=resolved_anchor.sha256,
+        phi_c=phi_c,
+        phi_c_verdict=PhiCBoundaryVerdict.PASS,
+        declared_effect=declared_effect,
+        non_predatory_verdict=PhiCBoundaryVerdict.PASS,
+        target_scope=target_scope,
+    )
+    return hmac.compare_digest(receipt_digest, expected_digest)
 
 
 @dataclass(frozen=True)

@@ -4698,12 +4698,16 @@ def test_orchestrator_couples_constitutional_self_reference_and_rejects_none_or_
     assert ro_none["error"] is not None
     assert "self_reference_missing" in ro_none["error"]
 
+    from arkhe_runtime.operational_governance import Camada0ConstitutionAnchor
+
     forged_env = SelfReferenceEnvelope(
         recursion_depth=0,
         lineage_hashes=("sha256:forged-orch",),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest="sha256:" + "0" * 64,
+        constitution_sha256=Camada0ConstitutionAnchor.load_canonical().sha256,
+        target_scope="test:forged-orch",
     )
     ro_forged = cycle.evaluate_l4_gate_readonly(decision, self_reference=forged_env)
     assert ro_forged["allowed"] is False

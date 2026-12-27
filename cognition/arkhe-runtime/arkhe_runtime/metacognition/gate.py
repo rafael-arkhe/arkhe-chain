@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import hmac
 import threading
 import time
 import uuid
@@ -76,7 +77,7 @@ class SelfReferenceEnvelope:
             anchor = _load_canonical_constitution_anchor()
         except Exception:
             return VerificationOutcome.INCONCLUSIVE
-        check_result = anchor.check_non_predatory(self.declared_effect)
+        check_result = anchor.check_non_predatory(self.declared_effect, self.target_scope)
         if check_result.verdict is PhiCBoundaryVerdict.PASS:
             return VerificationOutcome.PASS
         if check_result.verdict is PhiCBoundaryVerdict.FAIL:
@@ -147,6 +148,14 @@ class SelfReferenceEnvelope:
                 "constitucional Gap-1 (0.577350 < phi_c <= 0.999900)."
             )
 
+        if self.target_scope is not None and (
+            not isinstance(self.target_scope, str) or not self.target_scope.strip()
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_target_scope: target_scope deve ser None ou str não vazia, "
+                f"obtido {self.target_scope!r}."
+            )
+
         try:
             anchor = _load_canonical_constitution_anchor()
         except Exception as exc:
@@ -154,7 +163,7 @@ class SelfReferenceEnvelope:
                 f"self_reference_constitution_anchor_unavailable: {exc}"
             ) from exc
 
-        check_result = anchor.check_non_predatory(self.declared_effect)
+        check_result = anchor.check_non_predatory(self.declared_effect, self.target_scope)
         if check_result.verdict is not PhiCBoundaryVerdict.PASS:
             violation_kind = (
                 check_result.violation_kind.value
@@ -164,6 +173,16 @@ class SelfReferenceEnvelope:
             violation_detail = check_result.violation_detail or repr(self.declared_effect)
             raise SelfReferenceViolationError(
                 f"self_reference_predatory_verdict: {violation_kind} ({violation_detail})."
+            )
+        if not isinstance(self.constitution_sha256, str) or not self.constitution_sha256.strip():
+            raise SelfReferenceViolationError(
+                "self_reference_missing_constitution_sha256: constitution_sha256 "
+                "obrigatório ausente ou vazio."
+            )
+        if not hmac.compare_digest(self.constitution_sha256, anchor.sha256):
+            raise SelfReferenceViolationError(
+                "self_reference_constitution_sha256_mismatch: constitution_sha256 "
+                f"{self.constitution_sha256!r} diverge da âncora Camada 0 canônica."
             )
         if (
             not isinstance(self.constitutional_receipt_digest, str)
@@ -175,11 +194,18 @@ class SelfReferenceEnvelope:
             )
         from ..operational_governance import verify_constitutional_receipt_digest
 
-        if not verify_constitutional_receipt_digest(self.constitutional_receipt_digest):
+        if not verify_constitutional_receipt_digest(
+            self.constitutional_receipt_digest,
+            phi_c=self.phi_c,
+            declared_effect=self.declared_effect,
+            constitution_sha256=self.constitution_sha256,
+            target_scope=self.target_scope,
+            anchor=anchor,
+        ):
             raise SelfReferenceViolationError(
                 "self_reference_invalid_constitutional_receipt: constitutional_receipt_digest "
-                f"{self.constitutional_receipt_digest!r} não corresponde a um recibo "
-                "constitucional PASS emitido por evaluate_phi_c_boundary/Camada0ConstitutionAnchor."
+                f"{self.constitutional_receipt_digest!r} não corresponde ao recibo "
+                "constitucional PASS vinculado a phi_c, declared_effect, target_scope e constitution_sha256."
             )
         return VerificationOutcome.PASS
 
