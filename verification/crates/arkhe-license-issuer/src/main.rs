@@ -82,17 +82,17 @@ fn validate_creem_base(raw: &str) -> anyhow::Result<String> {
         .host_str()
         .context("CREEM_API_BASE must include a host")?;
     let bare = host
-        .trim_end_matches('.')
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host.trim_end_matches('.'));
-    let host_lower = bare.to_ascii_lowercase();
+        .unwrap_or(host);
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
     anyhow::ensure!(
-        !host_lower.is_empty() && !arkhe_core::egress::is_metadata_hostname(&host_lower),
+        !lower.is_empty() && !arkhe_core::egress::is_metadata_hostname(&lower),
         "CREEM_API_BASE targets forbidden metadata host"
     );
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        arkhe_core::egress::validate_outbound_ip(ip, true).map_err(anyhow::Error::msg)?;
+        arkhe_core::egress::validate_outbound_ip(ip, true)
+            .map_err(|reason| anyhow::anyhow!("CREEM_API_BASE targets forbidden IP: {reason}"))?;
     }
     match url.scheme() {
         "https" => {}
@@ -795,6 +795,22 @@ mod tests {
             true,
         )
         .unwrap();
+
+        // 1b. SafeEgressResolver com allow_loopback=false bloqueia resolução DNS para localhost.
+        let strict_http = arkhe_core::egress::build_hardened_http_client(
+            CREEM_REQUEST_TIMEOUT,
+            CREEM_CONNECT_TIMEOUT,
+            false,
+        )
+        .unwrap();
+        assert!(
+            strict_http
+                .get(format!("http://localhost:{}/healthz", issuer_addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "build_hardened_http_client(..., false) deve bloquear localhost via SafeEgressResolver"
+        );
 
         // 2a. Redirect 302 não pode ser seguido nem vazar x-api-key.
         let redir_resp = http

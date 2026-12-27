@@ -1,6 +1,7 @@
 //! Controles compartilhados de egresso HTTP endurecido (anti-SSRF, bloqueio de redirecionamentos
 //! e leitura limitada de corpo de resposta) para serviços do workspace Arkhe.
 
+use arkhe_core::egress::{is_metadata_hostname, validate_outbound_ip};
 use std::time::Duration;
 
 /// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP de provedores externos,
@@ -12,49 +13,6 @@ pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout padrão total de requisição HTTP quando o chamador não especifica timeout explícito.
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn is_forbidden_egress_host(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    let lower = normalized.to_ascii_lowercase();
-    if lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&lower) {
-        return true;
-    }
-    let bare = normalized
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(normalized);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => {
-            if arkhe_core::egress::validate_outbound_ip(ip, true).is_err() {
-                return true;
-            }
-            if let std::net::IpAddr::V6(v6) = ip {
-                let segs = v6.segments();
-                let is_v4_compat = segs[0] == 0
-                    && segs[1] == 0
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && segs[5] == 0;
-                if is_v4_compat && (segs[6] != 0 || segs[7] > 1) {
-                    let v4 = std::net::Ipv4Addr::new(
-                        (segs[6] >> 8) as u8,
-                        (segs[6] & 0xff) as u8,
-                        (segs[7] >> 8) as u8,
-                        (segs[7] & 0xff) as u8,
-                    );
-                    return arkhe_core::egress::validate_outbound_ip(
-                        std::net::IpAddr::V4(v4),
-                        true,
-                    )
-                    .is_err();
-                }
-            }
-            false
-        }
-        Err(_) => false,
-    }
-}
 
 fn is_strict_loopback_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.');
@@ -107,13 +65,20 @@ pub fn validate_service_url_with_loopback(
     let host = parsed
         .host_str()
         .ok_or_else(|| "external endpoint URL missing host".to_string())?;
-    if host.trim_end_matches('.').is_empty() {
+    let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty() {
         return Err("external endpoint URL missing host".into());
     }
-    if is_forbidden_egress_host(host) {
-        return Err(
-            "external endpoint URL targets forbidden private, link-local, or metadata host".into(),
-        );
+    if is_metadata_hostname(&normalized_host) {
+        return Err("external endpoint URL targets forbidden link-local or metadata host".into());
+    }
+    let bare = normalized_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&normalized_host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        validate_outbound_ip(ip, allow_loopback_http)
+            .map_err(|reason| format!("external endpoint URL targets forbidden IP: {reason}"))?;
     }
     if scheme == "http" && (!allow_loopback_http || !is_strict_loopback_host(host)) {
         if allow_loopback_http {
@@ -131,11 +96,22 @@ pub fn build_hardened_http_client(
     timeout: Option<Duration>,
     label: &str,
 ) -> Result<reqwest::Client, String> {
+    build_hardened_http_client_with_loopback(timeout, label, true)
+}
+
+/// Constrói um `reqwest::Client` endurecido delegando ao construtor canônico
+/// [`arkhe_core::egress::build_hardened_http_client`] com controle explícito de loopback no
+/// `SafeEgressResolver`.
+pub fn build_hardened_http_client_with_loopback(
+    timeout: Option<Duration>,
+    label: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
     let effective_timeout = timeout.unwrap_or(DEFAULT_HTTP_REQUEST_TIMEOUT);
     arkhe_core::egress::build_hardened_http_client(
         effective_timeout,
         DEFAULT_HTTP_CONNECT_TIMEOUT,
-        true,
+        allow_loopback,
     )
     .map_err(|e| format!("failed building {label} HTTP client: {e}"))
 }
@@ -183,8 +159,8 @@ mod tests {
         Arc,
     };
 
-    #[test]
-    fn validate_service_url_rejects_ssrf_metadata_userinfo_and_plain_http() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn validate_service_url_rejects_ssrf_metadata_userinfo_and_plain_http() {
         for forbidden in [
             "",
             "   ",
@@ -228,6 +204,26 @@ mod tests {
         assert!(validate_service_url_with_loopback("https://api.example.com/v1", false).is_ok());
         assert!(validate_service_url_with_loopback("http://127.0.0.1:8080/v1", false).is_err());
         assert!(validate_service_url_with_loopback("http://localhost:8080/v1", false).is_err());
+
+        // SafeEgressResolver com allow_loopback=false deve bloquear conexão local via DNS.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route("/", get(|| async { (StatusCode::OK, "ok") }));
+            let _ = axum::serve(listener, app).await;
+        });
+        let strict_client =
+            build_hardened_http_client_with_loopback(Some(Duration::from_secs(2)), "strict", false)
+                .unwrap();
+        assert!(
+            strict_client
+                .get(format!("http://localhost:{}/", addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "SafeEgressResolver(allow_loopback=false) deve bloquear localhost"
+        );
+        server.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -322,49 +322,6 @@ fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(arkhe_core::egress::is_loopback_ip)
 }
 
-fn is_forbidden_stripe_host(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    let bare = normalized
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(normalized);
-    let lower = bare.to_ascii_lowercase();
-    if lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&lower) {
-        return true;
-    }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => {
-            if arkhe_core::egress::validate_outbound_ip(ip, true).is_err() {
-                return true;
-            }
-            if let std::net::IpAddr::V6(v6) = ip {
-                let segs = v6.segments();
-                let is_v4_compatible = segs[0] == 0
-                    && segs[1] == 0
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && segs[5] == 0;
-                if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
-                    let v4 = std::net::Ipv4Addr::new(
-                        (segs[6] >> 8) as u8,
-                        (segs[6] & 0xff) as u8,
-                        (segs[7] >> 8) as u8,
-                        (segs[7] & 0xff) as u8,
-                    );
-                    return arkhe_core::egress::validate_outbound_ip(
-                        std::net::IpAddr::V4(v4),
-                        true,
-                    )
-                    .is_err();
-                }
-            }
-            false
-        }
-        Err(_) => false,
-    }
-}
-
 enum BoundedBodyError {
     TooLarge(u64),
     Transport(reqwest::Error),
@@ -419,8 +376,18 @@ impl HttpStripeClient {
         let host = parsed
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("stripe api_base_url deve incluir um host válido"))?;
-        if is_forbidden_stripe_host(host) {
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&lower) {
             anyhow::bail!("stripe api_base_url bloqueada por proteção anti-SSRF (host proibido)");
+        }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            arkhe_core::egress::validate_outbound_ip(ip, true).map_err(|reason| {
+                anyhow::anyhow!("stripe api_base_url bloqueada por proteção anti-SSRF: {reason}")
+            })?;
         }
         if scheme == "http" && !is_loopback_host(host) {
             anyhow::bail!("stripe api_base_url com http em texto claro só é permitida em loopback");
@@ -448,6 +415,11 @@ impl HttpStripeClient {
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
     }
 
     async fn get_json(
