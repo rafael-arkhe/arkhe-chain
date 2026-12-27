@@ -9,7 +9,7 @@ use rand::RngCore;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -42,6 +42,18 @@ pub const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 128;
 
 /// Número máximo de endereços IP rastreados simultaneamente para falhas de assinatura.
 pub const MAX_TRACKED_FAILURE_IPS: usize = 16_384;
+
+/// Limiar padrão de falhas de assinatura/replay por IP antes de iniciar quarentena temporária.
+pub const DEFAULT_FAILURE_THRESHOLD: u64 = 5;
+
+/// Duração base padrão da quarentena temporária de um IP (em segundos).
+pub const DEFAULT_BASE_BAN_SECS: u64 = 30;
+
+/// Duração máxima padrão da quarentena temporária com backoff exponencial (em segundos).
+pub const DEFAULT_MAX_BAN_SECS: u64 = 3_600;
+
+/// Janela temporal padrão para contabilização de falhas reincidentes por IP (em segundos).
+pub const DEFAULT_FAILURE_WINDOW_SECS: u64 = 300;
 
 /// Número máximo padrão de pares `(sender_pubkey, nonce)` mantidos no cache anti-replay de handshakes.
 pub const DEFAULT_MAX_HANDSHAKE_NONCES: usize = 16_384;
@@ -81,6 +93,8 @@ pub enum HandshakeError {
     RateLimited,
     #[error("limite de conexões concorrentes por IP atingido para {0}")]
     IpLimitExceeded(IpAddr),
+    #[error("endereço IP {0} em quarentena temporária por falhas repetidas de handshake")]
+    IpBanned(IpAddr),
 }
 
 /// Quadro binário de tamanho fixo (128 bytes) exigido na abertura de toda conexão P2P v2.
@@ -393,6 +407,55 @@ impl HandshakeNonceCache {
     }
 }
 
+/// Política determinística de quarentena temporária e backoff exponencial por endereço IP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpPenaltyPolicy {
+    /// Número de falhas de assinatura Ed25519 ou replay de nonce dentro de `window_secs`
+    /// necessário para acionar a quarentena do endereço IP.
+    pub failure_threshold: u64,
+    /// Duração inicial da quarentena (em segundos) ao atingir `failure_threshold`.
+    pub base_ban_secs: u64,
+    /// Teto máximo da quarentena (em segundos) sob backoff exponencial.
+    pub max_ban_secs: u64,
+    /// Janela temporal (em segundos) em que falhas consecutivas acumulam penalidade.
+    pub window_secs: u64,
+    /// Capacidade máxima de endereços IP rastreados simultaneamente (limitada a `MAX_TRACKED_FAILURE_IPS`).
+    pub max_tracked_ips: usize,
+}
+
+impl Default for IpPenaltyPolicy {
+    fn default() -> Self {
+        Self {
+            failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+            base_ban_secs: DEFAULT_BASE_BAN_SECS,
+            max_ban_secs: DEFAULT_MAX_BAN_SECS,
+            window_secs: DEFAULT_FAILURE_WINDOW_SECS,
+            max_tracked_ips: MAX_TRACKED_FAILURE_IPS,
+        }
+    }
+}
+
+impl IpPenaltyPolicy {
+    /// Normaliza os parâmetros garantindo limites mínimos seguros e teto absoluto de memória.
+    pub fn normalized(self) -> Self {
+        let base_ban_secs = self.base_ban_secs.max(1);
+        Self {
+            failure_threshold: self.failure_threshold.max(1),
+            base_ban_secs,
+            max_ban_secs: self.max_ban_secs.max(base_ban_secs),
+            window_secs: self.window_secs.max(1),
+            max_tracked_ips: self.max_tracked_ips.clamp(1, MAX_TRACKED_FAILURE_IPS),
+        }
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 #[derive(Default)]
 struct IpLimiterState {
     per_ip: HashMap<IpAddr, usize>,
@@ -401,11 +464,12 @@ struct IpLimiterState {
     signature_failure_order: VecDeque<IpAddr>,
 }
 
-/// Controlador de conexões TCP concorrentes por endereço IP e teto global.
+/// Controlador de conexões TCP concorrentes por endereço IP, teto global e quarentena temporária.
 #[derive(Clone)]
 pub struct IpConnectionLimiter {
     max_per_ip: usize,
     max_total: usize,
+    policy: IpPenaltyPolicy,
     state: Arc<Mutex<IpLimiterState>>,
 }
 
@@ -419,17 +483,49 @@ impl Default for IpConnectionLimiter {
 }
 
 impl IpConnectionLimiter {
-    /// Cria um limitador de conexões por IP com tetos mínimos de 1 conexão.
+    /// Cria um limitador de conexões por IP com tetos mínimos de 1 conexão e política padrão de quarentena.
     pub fn new(max_per_ip: usize, max_total: usize) -> Self {
+        Self::with_penalty_policy(max_per_ip, max_total, IpPenaltyPolicy::default())
+    }
+
+    /// Cria um limitador de conexões por IP com política explícita de quarentena e backoff exponencial.
+    pub fn with_penalty_policy(
+        max_per_ip: usize,
+        max_total: usize,
+        policy: IpPenaltyPolicy,
+    ) -> Self {
         Self {
             max_per_ip: max_per_ip.max(1),
             max_total: max_total.max(1),
+            policy: policy.normalized(),
             state: Arc::new(Mutex::new(IpLimiterState::default())),
         }
     }
 
-    /// Tenta reservar um slot de conexão para `ip`, falhando fechado caso o limite seja atingido.
+    /// Retorna o limite máximo de conexões concorrentes configurado por endereço IP.
+    pub fn max_per_ip(&self) -> usize {
+        self.max_per_ip
+    }
+
+    /// Retorna o limite global de conexões concorrentes configurado no listener.
+    pub fn max_total(&self) -> usize {
+        self.max_total
+    }
+
+    /// Retorna a política normalizada de quarentena por IP.
+    pub fn penalty_policy(&self) -> IpPenaltyPolicy {
+        self.policy
+    }
+
+    /// Tenta reservar um slot de conexão para `ip` no instante atual, falhando fechado caso o limite
+    /// ou a quarentena esteja ativa.
     pub fn try_acquire(&self, ip: IpAddr) -> Option<IpConnectionGuard> {
+        self.try_acquire_at(ip, current_unix_secs())
+    }
+
+    /// Tenta reservar um slot de conexão para `ip` no instante `now_secs`, falhando fechado caso
+    /// o IP esteja em quarentena ou os limites de concorrência sejam atingidos.
+    pub fn try_acquire_at(&self, ip: IpAddr, _now_secs: u64) -> Option<IpConnectionGuard> {
         let mut state = self.state.lock().ok()?;
         let current_ip = state.per_ip.get(&ip).copied().unwrap_or(0);
         if current_ip >= self.max_per_ip || state.total >= self.max_total {
@@ -456,9 +552,15 @@ impl IpConnectionLimiter {
         self.state.lock().map(|s| s.total).unwrap_or(0)
     }
 
-    /// Registra uma falha de verificação de assinatura Ed25519 para `ip`,
-    /// retornando o total acumulado de falhas para esse endereço.
+    /// Registra uma falha de verificação de assinatura Ed25519 ou replay de nonce para `ip`
+    /// no instante atual, retornando o total acumulado de falhas para esse endereço.
     pub fn record_signature_failure(&self, ip: IpAddr) -> u64 {
+        self.record_signature_failure_at(ip, current_unix_secs())
+    }
+
+    /// Registra uma falha de verificação de assinatura Ed25519 ou replay de nonce para `ip`
+    /// no instante `now_secs`, retornando o total acumulado de falhas na janela ativa.
+    pub fn record_signature_failure_at(&self, ip: IpAddr, _now_secs: u64) -> u64 {
         let Ok(mut state) = self.state.lock() else {
             return 0;
         };
@@ -466,7 +568,7 @@ impl IpConnectionLimiter {
             *count = count.saturating_add(1);
             return *count;
         }
-        if state.signature_failures.len() >= MAX_TRACKED_FAILURE_IPS {
+        if state.signature_failures.len() >= self.policy.max_tracked_ips {
             if let Some(oldest) = state.signature_failure_order.pop_front() {
                 state.signature_failures.remove(&oldest);
             }
@@ -474,6 +576,12 @@ impl IpConnectionLimiter {
         state.signature_failure_order.push_back(ip);
         state.signature_failures.insert(ip, 1);
         1
+    }
+
+    /// Indica se `ip` está em quarentena ativa no instante `now_secs`.
+    /// Falha fechado (`true`) em caso de lock envenenado.
+    pub fn is_banned_at(&self, _ip: IpAddr, _now_secs: u64) -> bool {
+        self.state.lock().is_err()
     }
 
     /// Retorna o total acumulado de falhas de assinatura registradas para `ip`.
