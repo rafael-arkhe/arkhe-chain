@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -805,9 +806,20 @@ def _find_missing_pr_template_decision_checks(content: str) -> list[str]:
     if PR_TEMPLATE_DECISION_SECTION not in content:
         return [f"missing section '{PR_TEMPLATE_DECISION_SECTION}'"]
     _, after_heading = content.split(PR_TEMPLATE_DECISION_SECTION, 1)
-    section_body = after_heading.split("\n## ", 1)[0]
-    missing = [item for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS if item not in section_body]
-    return [f"missing decision check item '{item}'" for item in missing]
+    next_heading = re.search(r"^##\s+", after_heading, flags=re.MULTILINE)
+    section_body = after_heading[: next_heading.start()] if next_heading else after_heading
+    checkbox_lines = [
+        line.strip() for line in section_body.splitlines() if line.strip().startswith("- [ ]")
+    ]
+    errors: list[str] = []
+    if len(checkbox_lines) < 3:
+        errors.append(
+            f"expected at least 3 checklist items ('- [ ]') in '{PR_TEMPLATE_DECISION_SECTION}', found {len(checkbox_lines)}"
+        )
+    for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
+        if not any(item in line for line in checkbox_lines):
+            errors.append(f"missing decision check item '{item}'")
+    return errors
 
 
 class PrTemplateDecisionChecksTests(unittest.TestCase):
