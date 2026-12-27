@@ -187,7 +187,8 @@ ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
 ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
 ADR_STATUS_LINE_RE = re.compile(r"^\s*(?:\*\*)?Status(?:\*\*)?\s*:\s*(.+?)\s*$", re.IGNORECASE)
 ADR_REVERSIBILITY_LINE_RE = re.compile(
-    r"^\s*(?:\*\*)?Reversibilidade(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*$", re.IGNORECASE
+    r"^\s*(?:\*\*)?(?:Reversibilidade|Reversibility)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*$",
+    re.IGNORECASE,
 )
 ADR_SCOPE_DIRS = {
     "ADR": "docs/adr",
@@ -229,6 +230,7 @@ REQUIRED_ADR_SECTION_MATCHERS = (
             "analise estrutural",
             "pre-mortem",
             "premortem",
+            "pré-mortem",
             "vieses",
         ),
     ),
@@ -237,7 +239,7 @@ REQUIRED_ADR_SECTION_MATCHERS = (
         ("validação", "validacao", "testes consumidores", "validation"),
     ),
 )
-# Historical and MANIFEST.sha256-sealed ADRs predating ADR-032 reversibility/pre-mortem enforcement (ADR-021).
+# Historical and MANIFEST.sha256-sealed ADRs predating ADR-032 reversibility/pre-mortem enforcement (ADR-001..ADR-031, ADR-021).
 # These are still validated for catalog indexing, existence, and ID uniqueness,
 # but are exempt from retroactive section/header rewrites so sealed hashes remain intact.
 LEGACY_EXEMPT_ADRS = frozenset(
