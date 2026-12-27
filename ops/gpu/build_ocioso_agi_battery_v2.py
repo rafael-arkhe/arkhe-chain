@@ -16,10 +16,10 @@ import argparse
 import base64
 import hashlib
 import json
+import lzma
 import math
 import subprocess
 import sys
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -211,21 +211,28 @@ def parse_strict_json(raw: str) -> Any:
 def render_v2_source() -> str:
     oracle_bytes = ORACLE_PATH.read_bytes()
     fixtures_bytes = FIXTURES_PATH.read_bytes()
+    oracle_text = oracle_bytes.decode("utf-8")
+    fixtures_text = fixtures_bytes.decode("utf-8")
+    if (
+        oracle_text.encode("utf-8") != oracle_bytes
+        or fixtures_text.encode("utf-8") != fixtures_bytes
+    ):
+        raise ValueError("oracle ou fixtures nao sao UTF-8 canonicos")
     oracle_sha = sha256_bytes(oracle_bytes)
     fixtures_sha = sha256_bytes(fixtures_bytes)
-    oracle_b64 = base64.b64encode(zlib.compress(oracle_bytes, 9)).decode("ascii")
-    fixtures_b64 = base64.b64encode(zlib.compress(fixtures_bytes, 9)).decode("ascii")
+    oracle_lit = json.dumps(oracle_text)
+    fixtures_lit = json.dumps(fixtures_text)
 
     return f'''
-import base64, hashlib, json, math, platform, time, zlib
+import hashlib, json, math, platform, time
 
 t0_all = time.perf_counter()
 
 # AUD-02: Single canonical oracle & fixtures embedded directly from repo files
-oracle_src = zlib.decompress(base64.b64decode("{oracle_b64}")).decode("utf-8")
+oracle_src = {oracle_lit}
 oracle_sha = hashlib.sha256(oracle_src.encode("utf-8")).hexdigest()
-fixtures_raw = zlib.decompress(base64.b64decode("{fixtures_b64}"))
-fixtures_sha = hashlib.sha256(fixtures_raw).hexdigest()
+fixtures_txt = {fixtures_lit}
+fixtures_sha = hashlib.sha256(fixtures_txt.encode("utf-8")).hexdigest()
 oracle_ns = {{}}
 exec(oracle_src, oracle_ns)
 evaluate_copresence = oracle_ns["evaluate_copresence"]
@@ -244,7 +251,7 @@ def _strict_loads(raw_text):
     return json.loads(raw_text, parse_constant=_bad_const, object_pairs_hook=_no_dups)
 
 
-bundle = _strict_loads(fixtures_raw.decode("utf-8"))
+bundle = _strict_loads(fixtures_txt)
 
 fp = fn = passed = 0
 for fx in bundle["fixtures"]:
@@ -306,7 +313,9 @@ try:
     result["cuda_available"] = use_cuda
     dev = torch.device("cuda:0" if use_cuda else "cpu")
 
-    if use_cuda:
+    if not use_cuda:
+        result["roofline"]["skip_reason"] = "cuda_unavailable"
+    else:
         p = torch.cuda.get_device_properties(0)
         result["gpu"] = {{
             "name": p.name,
@@ -315,6 +324,118 @@ try:
             "sm_count": p.multi_processor_count,
             "cuda_runtime": torch.version.cuda,
         }}
+        if hasattr(torch.cuda, "mem_get_info"):
+            free_b, total_b = torch.cuda.mem_get_info(0)
+        else:
+            total_b = int(p.total_memory)
+            free_b = int(total_b * 0.8)
+        free_b, total_b = int(free_b), int(total_b)
+        budget_b = int(free_b * {ROOFLINE_MAX_VRAM_FRACTION})
+        w_it, m_it = {ROOFLINE_D2D_WARMUP_ITERS}, {ROOFLINE_D2D_MEASURE_ITERS}
+        d2d, skipped_gib = {{}}, []
+
+        def _bench_d2d(lbl, sz_b):
+            ne = sz_b // 4
+            x = torch.empty(ne, device=dev, dtype=torch.float32)
+            y = torch.empty(ne, device=dev, dtype=torch.float32)
+            x.fill_(1.0)
+            for _ in range(w_it):
+                y.copy_(x)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(m_it):
+                y.copy_(x)
+            torch.cuda.synchronize()
+            dt_s = max(time.perf_counter() - t0, 1e-9)
+            d2d[lbl] = round((2.0 * sz_b * m_it) / dt_s / 1e9, 2)
+            del x, y
+            torch.cuda.empty_cache()
+
+        for gb in {ROOFLINE_D2D_CANDIDATE_SIZES_GIB}:
+            sz_b = gb * (1024 ** 3)
+            if 2 * sz_b > budget_b:
+                skipped_gib.append(gb)
+                continue
+            _bench_d2d(f"{{gb}}GiB", sz_b)
+
+        if not d2d and budget_b >= 32 * (1024 ** 2):
+            fb_mb = min(256, max(16, (budget_b // 2) // (1024 ** 2)))
+            _bench_d2d(f"{{fb_mb}}MiB", fb_mb * (1024 ** 2))
+
+        vram_safety = {{
+            "free_bytes_before": free_b,
+            "total_bytes": total_b,
+            "max_budget_fraction": {ROOFLINE_MAX_VRAM_FRACTION},
+            "warmup_iters": w_it,
+            "measure_iters": m_it,
+            "skipped_sizes_gib": skipped_gib,
+        }}
+        if not d2d:
+            result["roofline"] = {{
+                "schema_version": "{ROOFLINE_SCHEMA_VERSION}",
+                "status": "skipped",
+                "skip_reason": "insufficient_free_vram",
+                "vram_safety": vram_safety,
+                "ridge_point_flops_per_byte": None,
+                "peak_compute_tflops": None,
+                "peak_bandwidth_gbps": None,
+                "d2d_bandwidth_gbps": {{}},
+                "kernels": {{}},
+            }}
+        else:
+            rf_dt = torch.float16
+            rf_lbl = "fp16"
+            rn = 4096 if free_b >= 512 * (1024 ** 2) else 2048
+
+            def _bench_mm(m, k, n_col, iters):
+                a = torch.randn(m, k, device=dev, dtype=rf_dt)
+                b = torch.randn(k, n_col, device=dev, dtype=rf_dt)
+                es = a.element_size()
+                for _ in range(w_it):
+                    c = a @ b
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    c = a @ b
+                torch.cuda.synchronize()
+                dt_s = max(time.perf_counter() - t0, 1e-9)
+                flops = 2.0 * m * n_col * k
+                nbytes = int(es * (m * k + k * n_col + m * n_col))
+                oi = flops / nbytes
+                tflops = (flops * iters) / dt_s / 1e12
+                bw_gbps = (nbytes * iters) / dt_s / 1e9
+                del a, b, c
+                torch.cuda.empty_cache()
+                return {{
+                    "shape": [m, k, n_col],
+                    "dtype": rf_lbl,
+                    "flops": round(flops, 1),
+                    "bytes": nbytes,
+                    "operational_intensity_flops_per_byte": round(oi, 4),
+                    "achieved_tflops": round(tflops, 4),
+                    "achieved_bandwidth_gbps": round(bw_gbps, 2),
+                }}
+
+            gemm = _bench_mm(rn, rn, rn, 15)
+            gemv = _bench_mm(rn, rn, 1, 50)
+            peak_bw = round(max(d2d.values()), 2)
+            peak_comp = round(gemm["achieved_tflops"], 4)
+            ridge = round((peak_comp * 1e3) / peak_bw, 4)
+            for ke in (gemm, gemv):
+                oi = ke["operational_intensity_flops_per_byte"]
+                ke["attainable_tflops"] = round(min(peak_comp, (peak_bw * oi) / 1e3), 4)
+                ke["classification"] = "compute_bound" if oi >= ridge else "memory_bound"
+            result["roofline"] = {{
+                "schema_version": "{ROOFLINE_SCHEMA_VERSION}",
+                "status": "measured",
+                "dtype": rf_lbl,
+                "vram_safety": vram_safety,
+                "d2d_bandwidth_gbps": d2d,
+                "peak_bandwidth_gbps": peak_bw,
+                "peak_compute_tflops": peak_comp,
+                "ridge_point_flops_per_byte": ridge,
+                "kernels": {{"gemm": gemm, "gemv": gemv}},
+            }}
 
     def det_sha(seed):
         torch.manual_seed(seed)
@@ -439,13 +560,25 @@ print("ARKHE_BATTERY_V2_JSON_END")
 '''
 
 
+def _compact_python_source(src: str) -> str:
+    """Remove linhas vazias/comentarios e reduz indentacao de 4 para 1 espaco sem alterar literais."""
+    out: list[str] = []
+    for line in src.splitlines():
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = (len(line) - len(stripped)) // 4
+        out.append((" " * indent) + stripped)
+    return "\n".join(out) + "\n"
+
+
 def build_command() -> str:
-    src = render_v2_source()
+    src = _compact_python_source(render_v2_source())
     compile(src, "<arkhe_ocioso_agi_battery_v2>", "exec")
-    zb64 = base64.b64encode(zlib.compress(src.encode("utf-8"), 9)).decode("ascii")
+    lb64 = base64.b64encode(lzma.compress(src.encode("utf-8"), preset=9)).decode("ascii")
     cmd = (
         "nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader; "
-        f"python3 -c \"import base64,zlib;exec(zlib.decompress(base64.b64decode('{zb64}')).decode())\""
+        f"python3 -c \"import base64,lzma;exec(lzma.decompress(base64.b64decode('{lb64}')).decode())\""
     )
     if len(cmd) > MAX_OCIOSO_CMD_LEN:
         raise ValueError(f"comando v2 excede limite de {MAX_OCIOSO_CMD_LEN} chars: {len(cmd)}")
