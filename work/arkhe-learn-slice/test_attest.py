@@ -17,12 +17,22 @@ import copy
 import json
 import os
 import sys
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+for _extra_path in (
+    HERE,
+    os.path.join(REPO_ROOT, "python", "arkhe-attestation", "src"),
+    os.path.join(REPO_ROOT, "python", "arkhe-native", "python"),
+):
+    if os.path.isdir(_extra_path) and _extra_path not in sys.path:
+        sys.path.insert(0, _extra_path)
 
 import attest_progress as A  # noqa: E402
+import scheduler as S  # noqa: E402
 from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+from specs import SPECS  # noqa: E402
 
 _passed, _failed = [], []
 
@@ -54,6 +64,181 @@ def build():
         "attempts": attempts,
     }
     return ovb, leaves
+
+
+class TestSpacedActiveRecall(unittest.TestCase):
+    """Testes consumidores de repetição espaçada e recordação ativa por falso_aprovado."""
+
+    def _make_bank(self):
+        by_spec = {s["id"]: s for s in SPECS}
+        return [
+            {
+                "item_id": "item-mastered",
+                "spec": "clamp",
+                "source": by_spec["clamp"]["source"],
+                "correto": True,
+                "tipo": "baseline",
+                "erro_nomeado": None,
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-falso-aprovado",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "spec_fraca",
+                "erro_nomeado": "constante 0 no lugar de lo",
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-unseen",
+                "spec": "binary_search",
+                "source": by_spec["binary_search"]["source"],
+                "correto": True,
+                "tipo": "baseline",
+                "erro_nomeado": None,
+                "budget": 2000,
+            },
+        ]
+
+    def test_falso_aprovado_requeued_before_mastered_items(self):
+        bank = self._make_bank()
+        sched = S.SpacedRepetitionScheduler(bank)
+
+        # Item dominado passa pelo Feynman Gate duas vezes e ganha estabilidade/intervalo alto.
+        valid_witness = S.FeynmanGateResult(passed=True, reason="testemunha_invariante_valida")
+        s1 = sched.record_outcome(
+            "item-mastered", step=0, acertou=True, reject_reason=None, feynman_result=valid_witness
+        )
+        s2 = sched.record_outcome(
+            "item-mastered", step=1, acertou=True, reject_reason=None, feynman_result=valid_witness
+        )
+        self.assertGreater(s2.stability, s1.stability)
+        self.assertGreater(s2.due_step, 3)
+
+        # Item com falso_aprovado tem estabilidade penalizada e entra na janela imediata de recordacao ativa.
+        initial_stability = sched.cards["item-falso-aprovado"].stability
+        penalized = sched.record_outcome(
+            "item-falso-aprovado",
+            step=2,
+            acertou=False,
+            reject_reason="falso_aprovado",
+            feynman_result=None,
+        )
+        self.assertLess(penalized.stability, initial_stability)
+        self.assertEqual(penalized.falso_aprovado_count, 1)
+        self.assertEqual(penalized.last_error_kind, "falso_aprovado")
+        self.assertLessEqual(penalized.due_step - 2, S.ACTIVE_RECALL_WINDOW)
+        self.assertFalse(penalized.consolidated)
+
+        # Na janela de recordacao ativa, o item com falso_aprovado deve ser re-selecionado antes de itens dominados.
+        picked = sched.select_next(step=penalized.due_step)
+        self.assertEqual(picked["item_id"], "item-falso-aprovado")
+
+    def test_deterministic_selection_without_random_choice(self):
+        bank = self._make_bank()
+        s_a = S.SpacedRepetitionScheduler(bank)
+        s_b = S.SpacedRepetitionScheduler(bank)
+        seq_a = [s_a.select_next(step=k)["item_id"] for k in range(3)]
+        seq_b = [s_b.select_next(step=k)["item_id"] for k in range(3)]
+        self.assertEqual(seq_a, seq_b)
+
+
+class TestFeynmanGate(unittest.TestCase):
+    """Testes consumidores do Feynman Gate executável contra specs.py e exercícios de paradoxo."""
+
+    def _buggy_clamp_item(self):
+        return {
+            "item_id": "item-clamp-bug",
+            "spec": "clamp",
+            "source": (
+                "def clamp(n, lo, hi):\n"
+                "    if n < lo:\n"
+                "        return 0\n"
+                "    if n > hi:\n"
+                "        return hi\n"
+                "    return n"
+            ),
+            "correto": False,
+            "tipo": "paradoxo_tensao",
+            "erro_nomeado": "piso fixo 0 viola intervalo deslocado",
+            "budget": 2000,
+        }
+
+    def test_attempt_without_counterexample_cannot_promote_stability(self):
+        item = self._buggy_clamp_item()
+        sched = S.SpacedRepetitionScheduler([item])
+        initial_stability = sched.cards[item["item_id"]].stability
+
+        gate_missing = S.verify_feynman_counterexample(item, None)
+        self.assertFalse(gate_missing.passed)
+
+        state = sched.record_outcome(
+            item["item_id"],
+            step=0,
+            acertou=True,
+            reject_reason=None,
+            feynman_result=gate_missing,
+        )
+        self.assertLessEqual(state.stability, initial_stability)
+        self.assertFalse(state.feynman_passed)
+        self.assertFalse(state.consolidated)
+
+        # Mesmo com contraexemplo falso (nao refuta o candidato), nao pode promover nem consolidar.
+        fake_ce = {
+            "invariant_violated": "tenta usar entrada onde candidato concorda com a spec",
+            "args": [-3, 0, 10],
+            "expected": 0,
+        }
+        gate_fake = S.verify_feynman_counterexample(item, fake_ce)
+        self.assertFalse(gate_fake.passed)
+        state2 = sched.record_outcome(
+            item["item_id"],
+            step=1,
+            acertou=True,
+            reject_reason=None,
+            feynman_result=gate_fake,
+        )
+        self.assertLessEqual(state2.stability, initial_stability)
+        self.assertFalse(state2.consolidated)
+
+    def test_valid_executable_counterexample_promotes_and_consolidates(self):
+        item = self._buggy_clamp_item()
+        sched = S.SpacedRepetitionScheduler([item])
+        valid_ce = {
+            "invariant_violated": "quando lo != 0 e n < lo, retornar 0 viola n in [lo, hi]",
+            "args": [1, 2, 5],
+            "expected": 2,
+        }
+        gate_ok = S.verify_feynman_counterexample(item, valid_ce)
+        self.assertTrue(gate_ok.passed)
+        self.assertEqual(gate_ok.expected, 2)
+        self.assertEqual(gate_ok.observed, 0)
+
+        prev_stability = sched.cards[item["item_id"]].stability
+        for step in range(3):
+            st = sched.record_outcome(
+                item["item_id"],
+                step=step,
+                acertou=True,
+                reject_reason=None,
+                feynman_result=gate_ok,
+            )
+            self.assertGreater(st.stability, prev_stability)
+            prev_stability = st.stability
+        self.assertTrue(sched.is_consolidated(item["item_id"]))
+
+    def test_paradox_tension_exercises_exist_in_bank(self):
+        bank, _ = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
+        paradoxes = [i for i in bank if i["tipo"] == "paradoxo_tensao"]
+        self.assertGreaterEqual(len(paradoxes), 2)
 
 
 def main():
@@ -250,6 +435,15 @@ def main():
     print("     CONSISTENCIA INTERNA. Pra credencial valer pra terceiro, o")
     print("     agent_identity tem de ser publicado num log de transparencia")
     print("     no fim da sessao, por quem nao e o aluno.")
+
+    print("\nrepeticao espacada, recordacao ativa e Feynman Gate (unittest)")
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    check(
+        "TestSpacedActiveRecall + TestFeynmanGate passam",
+        result.wasSuccessful(),
+        f"{result.testsRun} testes, {len(result.failures)} falhas, {len(result.errors)} erros",
+    )
 
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")

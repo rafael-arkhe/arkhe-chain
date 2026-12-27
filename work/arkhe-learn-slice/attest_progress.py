@@ -36,19 +36,30 @@ import os
 import random
 import sys
 
-from arkhe_attestation import (
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+for _extra_path in (
+    HERE,
+    os.path.join(REPO_ROOT, "python", "arkhe-attestation", "src"),
+    os.path.join(REPO_ROOT, "python", "arkhe-native", "python"),
+):
+    if os.path.isdir(_extra_path) and _extra_path not in sys.path:
+        sys.path.insert(0, _extra_path)
+
+from arkhe_attestation import (  # noqa: E402
     BUNDLE_VERSION,
     Attestation,
     SignedAttestation,
     evaluate_signed,
     generate_ed25519_keypair,
 )
-from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-
+from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E402
+from scheduler import (  # noqa: E402
+    FeynmanGateResult,
+    MemoryCardState,
+    SpacedRepetitionScheduler,
+    verify_feynman_counterexample,
+)
 from specs import SPECS  # noqa: E402
 
 DOM_SPEC = b"ARKHE/LEARN/SPEC/v1"
@@ -214,7 +225,7 @@ def build_node(
     }
 
 
-def run_session(bank, bank_fp, n_attempts, seed=99):
+def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
     rng = random.Random(seed)
     student = StudentModel(seed=seed)
 
@@ -279,6 +290,9 @@ def run_session(bank, bank_fp, n_attempts, seed=99):
                 "acertou": certo,
                 "verdict": verdict,
                 "reject_reason": reason,
+                "feynman_counterexample": None,
+                "feynman_gate_passed": False,
+                "card_state": MemoryCardState(item_id=item["item_id"], spec=item["spec"]).to_dict(),
                 "node_id": node["node_id"],
             }
         )
