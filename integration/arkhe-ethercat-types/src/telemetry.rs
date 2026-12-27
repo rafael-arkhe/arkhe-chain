@@ -274,6 +274,8 @@ impl NonBlockingBusMailbox {
 
 /// Assinatura mágica canônica do container MCAP v0 (`\x89MCAP0\r\n`).
 pub const MCAP_MAGIC: [u8; 8] = [0x89, b'M', b'C', b'A', b'P', 0x30, 0x0d, 0x0a];
+/// Limite máximo padrão em bytes para leitura de arquivos MCAP em disco (64 MiB).
+pub const MAX_MCAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Perfil canônico MCAP gravado no cabeçalho para episódios robóticos determinísticos.
 pub const MCAP_PROFILE_ROBOTICS: &str = "arkhe-robotics-mcap-v1";
 /// Tópico canônico MCAP/Foxglove e ROS 2 somente-leitura para quadros de telemetria robótica.
@@ -560,6 +562,18 @@ pub enum McapReplayError {
     UnknownChannel { channel_id: u16 },
     #[error("inconsistência de integridade CRC32 na seção de dados MCAP: esperado=0x{expected:08x}, calculado=0x{actual:08x}")]
     ChecksumMismatch { expected: u32, actual: u32 },
+    #[error(
+        "checksum CRC32 obrigatório ausente (0x00000000) na seção '{section}' do container MCAP"
+    )]
+    MissingChecksum { section: &'static str },
+    #[error("chave JSON duplicada rejeitada fail-closed (AACA F0.1): '{0}'")]
+    DuplicateJsonKey(String),
+    #[error(
+        "arquivo MCAP excede o limite máximo permitido: atual={actual} bytes, máximo={max} bytes"
+    )]
+    FileTooLarge { actual: u64, max: u64 },
+    #[error("caminho MCAP não corresponde a um arquivo regular")]
+    NonRegularFile,
     #[error("contagem de mensagens divergente nas estatísticas MCAP: esperado={expected}, reproduzido={actual}")]
     MessageCountMismatch { expected: u64, actual: u64 },
     #[error("falha de serialização/desserialização de quadro MCAP: {0}")]

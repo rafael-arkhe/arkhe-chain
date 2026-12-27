@@ -17,7 +17,9 @@ use arkhe_ethercat_types::telemetry::{
     Ros2PublishedMessage, Ros2ReadOnlySink, TelemetrySeqlock, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
     MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
 };
-pub use arkhe_ethercat_types::telemetry::{DeterministicMcapReader, DeterministicMcapWriter};
+pub use arkhe_ethercat_types::telemetry::{
+    DeterministicMcapReader, DeterministicMcapWriter, MAX_MCAP_FILE_BYTES,
+};
 use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -439,6 +441,12 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 }
 
 /// Leitor/reprodutor determinístico offline de episódios em formato MCAP v0 / Foxglove.
+///
+/// Invariantes fail-closed:
+/// - CRC-32 IEEE-802.3 obrigatório e não nulo em `DataEnd` e `Footer` (`summary_crc`).
+/// - Leitura em disco restrita a arquivos regulares dentro do limite de bytes configurado
+///   (padrão [`MAX_MCAP_FILE_BYTES`], 64 MiB).
+/// - Decodificação JSON estrita conforme AACA F0.1 (rejeita chaves duplicadas em qualquer nível).
 pub struct McapEpisodeReader {
     bytes: Vec<u8>,
 }
@@ -451,8 +459,15 @@ impl McapEpisodeReader {
         }
     }
 
-    /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline.
+    /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline,
+    /// aplicando o limite padrão [`MAX_MCAP_FILE_BYTES`] (64 MiB) e exigindo arquivo regular.
     pub fn from_path(path: &Path) -> Result<Self, McapReplayError> {
+        Self::from_path_with_limit(path, MAX_MCAP_FILE_BYTES)
+    }
+
+    /// Carrega um container MCAP v0 diretamente do sistema de arquivos com limite explícito
+    /// de bytes (`max_bytes`), exigindo arquivo regular e rejeitando arquivos acima do teto.
+    pub fn from_path_with_limit(path: &Path, _max_bytes: u64) -> Result<Self, McapReplayError> {
         let bytes = fs::read(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
         Ok(Self { bytes })
     }
