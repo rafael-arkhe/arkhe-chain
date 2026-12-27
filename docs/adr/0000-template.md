@@ -1,3 +1,14 @@
+---
+reversibility: reversible
+confidence_p: 0.75
+premortem_failure_modes:
+  - "Modo de falha concreto assumindo que esta decisão falhou em produção e qual sinal a detecta."
+second_order_effects:
+  - "Efeito de segunda ordem, deslocamento de incentivos ou externalidade operacional prevista."
+steelman_alternative: "Melhor argumento técnico a favor da principal alternativa rejeitada e sob qual premissa ela seria superior."
+revisit_trigger: "Métrica objetiva, prazo ou evento verificável que dispara a revisão ou reversão desta decisão."
+---
+
 # ADR-XXXX — Título Conciso da Decisão Arquitetural
 
 Status: Proposto
@@ -10,6 +21,8 @@ Reversibilidade: 1-way | 2-way
 > **Valores válidos de `Reversibilidade:`:**
 > - `1-way` (*porta de mão única*): decisão irreversível ou com custo elevado de reversão (por exemplo, alterações de formato criptográfico, migrações destrutivas de schema, quebra de ABI/contrato on-chain ou protocolo público). Exige análise rigorosa antes da aprovação.
 > - `2-way` (*porta de mão dupla*): decisão reversível com baixo custo operacional (por exemplo, ajuste de configuração, *feature flag*, refatoração interna sem quebra de contrato externo).
+>
+> **Frontmatter YAML obrigatório (`>= ADR-032`):** todo novo ADR deve declarar o bloco YAML acima conforme o contrato fechado [`schemas/adr-decision-record.v1.schema.json`](../../schemas/adr-decision-record.v1.schema.json) (`additionalProperties: false`), validado automaticamente por `scripts/check_architecture.py`.
 >
 > **Numeração e registro:** todos os novos ADRs são criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`). Consulte [`docs/adr/README.md`](README.md) e registre toda nova entrada na tabela mestra antes de abrir o pull request.
 
