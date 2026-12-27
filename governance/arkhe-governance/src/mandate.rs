@@ -107,7 +107,8 @@ pub enum MandateError {
 
 impl Constitution {
     /// Reject a constitution that cannot be applied: wrong schema, no effects,
-    /// an effect it also reserves, a non-positive delegation window.
+    /// an effect it also reserves, empty or malformed ISO-3166-1 alpha-2
+    /// jurisdictions, or a non-positive delegation window.
     pub fn validate(&self) -> Result<(), MandateError> {
         if self.schema != CONSTITUTION_SCHEMA {
             return Err(MandateError::SchemaMismatch {
@@ -123,6 +124,7 @@ impl Constitution {
                 return Err(MandateError::ReservedDecisionDelegated(effect.clone()));
             }
         }
+        validate_jurisdictions(&self.jurisdictions)?;
         if self.max_mandate_seconds <= 0 {
             return Err(MandateError::WindowTooLong {
                 maximum: self.max_mandate_seconds,
@@ -131,6 +133,23 @@ impl Constitution {
         }
         Ok(())
     }
+}
+
+/// Valida que a lista de jurisdições não é vazia e contém apenas códigos ISO-3166-1 alpha-2 maiúsculos.
+pub(crate) fn validate_jurisdictions(jurisdictions: &[String]) -> Result<(), MandateError> {
+    if jurisdictions.is_empty() {
+        return Err(MandateError::EmptyJurisdictions);
+    }
+    for code in jurisdictions {
+        if !is_iso3166_1_alpha2(code) {
+            return Err(MandateError::InvalidJurisdiction(code.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn is_iso3166_1_alpha2(code: &str) -> bool {
+    code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 /// A mandate issued directly under the constitution.
