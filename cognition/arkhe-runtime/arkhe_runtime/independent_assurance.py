@@ -6319,9 +6319,11 @@ class AGIValidationGate:
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
             EstablishmentStatus,
+            EvidenceClassId,
         )
         from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
         from arkhe_runtime.aaca_est001_metrics_contracts import (
+            Est001EvidenceManifest,
             Est001MetricsContractError,
         )
 
@@ -6499,6 +6501,22 @@ class AGIValidationGate:
                             hold_reasons.extend((readiness.status, *readiness.reasons))
                         else:
                             hard_failure_reasons.extend((readiness.status, *readiness.reasons))
+
+        if isinstance(ev14_receipt, Ev14AdversarialReceipt) and isinstance(
+            evidence_manifest, Est001EvidenceManifest
+        ):
+            manifest_ev14 = evidence_manifest.get_artifact(EvidenceClassId.EV_14)
+            est_metadata["est001_ev14_manifest_digest"] = (
+                manifest_ev14.sha256_digest if manifest_ev14 is not None else None
+            )
+            if manifest_ev14 is None or not hmac.compare_digest(
+                manifest_ev14.sha256_digest,
+                ev14_receipt.sha256_digest,
+            ):
+                est_metadata["est001_ev14_manifest_bound"] = False
+                hard_failure_reasons.append(EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH)
+            else:
+                est_metadata["est001_ev14_manifest_bound"] = True
 
         if hard_failure_reasons or hold_reasons:
             est_metadata["est001_established"] = False

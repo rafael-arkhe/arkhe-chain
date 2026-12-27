@@ -10109,7 +10109,11 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
             EvidenceArtifactRef(
                 evidence_class=ev_cls,
                 uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
-                sha256_digest=hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest(),
+                sha256_digest=(
+                    valid_ev14_receipt.sha256_digest
+                    if ev_cls is EvidenceClassId.EV_14
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )
             for ev_cls in ALL_EVIDENCE_CLASS_IDS
@@ -10332,6 +10336,7 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
         EstInvariantId,
         EstPromotionVerdict,
         EstTraceabilityMatrix,
+        EvidenceClassId,
     )
     from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
     from arkhe_runtime.aaca_est001_metrics_contracts import (
@@ -10347,6 +10352,7 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
     )
     from arkhe_runtime.agi_eval_protocol import TransferMetric
     from arkhe_runtime.independent_assurance import (
+        EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH,
         EV14_MATRIX_ADV_DIGEST_MISMATCH,
         MISSING_EST001_EV14_RECEIPT,
     )
@@ -10457,7 +10463,11 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
             EvidenceArtifactRef(
                 evidence_class=ev_cls,
                 uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
-                sha256_digest=hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest(),
+                sha256_digest=(
+                    valid_ev14_receipt.sha256_digest
+                    if ev_cls is EvidenceClassId.EV_14
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )
             for ev_cls in ALL_EVIDENCE_CLASS_IDS
@@ -10600,7 +10610,35 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
     assert hold_decision.global_agi_validated is False
     assert "HOLD_THRESHOLD_PENDING_VALIDATION" in hold_decision.reasons
 
-    # 9. Caminho completo válido com defaults estritos -> VERIFIED_IN_PROTOCOL_SCOPE (global_agi_validated=False)
+    # 9. Divergência de digest entre manifest.EV-14 e ev14_receipt -> EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH
+    unbound_manifest = Est001EvidenceManifest(
+        manifest_id="est001-default-manifest-unbound-ev14",
+        artifacts=tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                sha256_digest=hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest(),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+        ),
+    )
+    unbound_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=unbound_manifest,
+        now=1_766_680_000,
+    )
+    assert unbound_decision.status == AssuranceGateStatus.FAILED
+    assert unbound_decision.protocol_assurance_passed is False
+    assert unbound_decision.global_agi_validated is False
+    assert unbound_decision.metadata["est001_established"] is False
+    assert unbound_decision.metadata["est001_ev14_manifest_bound"] is False
+    assert EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH in unbound_decision.reasons
+
+    # 10. Caminho completo válido com defaults estritos -> VERIFIED_IN_PROTOCOL_SCOPE (global_agi_validated=False)
     ok_decision = gate.evaluate_est001(
         matrix,
         evaluator=stub_evaluator,
@@ -10614,6 +10652,8 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
     assert ok_decision.global_agi_validated is False
     assert ok_decision.metadata["est001_established"] is True
     assert ok_decision.metadata["est001_ev14_verified"] is True
+    assert ok_decision.metadata["est001_ev14_manifest_bound"] is True
+    assert ok_decision.metadata["est001_ev14_manifest_digest"] == valid_ev14_receipt.sha256_digest
     assert ok_decision.metadata["est001_ev14_receipt_digest"] == valid_ev14_receipt.sha256_digest
     assert ok_decision.metadata["est001_metrics_readiness_eligible"] is True
 
