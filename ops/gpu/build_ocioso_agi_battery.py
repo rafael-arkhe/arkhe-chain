@@ -229,6 +229,27 @@ print("ARKHE_BATTERY_JSON_END")
 '''
 
 
+def _reject_non_finite_constant(value: str) -> Any:
+    raise ValueError(f"valor JSON nao finito: {value}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"chave JSON duplicada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def parse_strict_json(raw: str) -> Any:
+    return json.loads(
+        raw,
+        parse_constant=_reject_non_finite_constant,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+
+
 def build_command(source: str = BATTERY_SOURCE) -> str:
     compile(source, "<arkhe_ocioso_agi_battery>", "exec")
     zb64 = base64.b64encode(zlib.compress(source.encode("utf-8"), 9)).decode("ascii")
@@ -265,7 +286,7 @@ def run_local(output_dir: Path | None = None) -> dict[str, Any]:
     )
     out = proc.stdout
     raw = out.split("ARKHE_BATTERY_JSON_BEGIN", 1)[1].split("ARKHE_BATTERY_JSON_END", 1)[0].strip()
-    data = json.loads(raw)
+    data = parse_strict_json(raw)
     # Verify canonical payload_sha256
     expected_sha = data.pop("payload_sha256")
     canon = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -294,7 +315,17 @@ def main(argv: list[str] | None = None) -> int:
             args.output_dir.mkdir(parents=True, exist_ok=True)
             (args.output_dir / "payload.json").write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
             (args.output_dir / "command.txt").write_text(payload["comando"] + "\n", encoding="utf-8")
-        print(json.dumps({"command_length": payload["command_length"], "limit": MAX_OCIOSO_CMD_LEN, "imagem": payload["imagem"]}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "command_length": payload["command_length"],
+                    "limit": MAX_OCIOSO_CMD_LEN,
+                    "imagem": payload["imagem"],
+                },
+                indent=2,
+                allow_nan=False,
+            )
+        )
         return 0
 
     data = run_local(args.output_dir)

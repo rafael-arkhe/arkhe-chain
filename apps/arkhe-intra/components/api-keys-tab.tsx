@@ -8,7 +8,10 @@ import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   DEFAULT_API_KEY_FILTERS,
   filterApiKeys,
+  hasActiveApiKeyFilters,
+  loadApiKeyFilters,
   parseApiKeyFiltersFromSearchParams,
+  saveApiKeyFilters,
   serializeApiKeyFiltersToSearchParams,
   type ApiKeyEnvironmentFilter,
   type ApiKeyFilterState,
@@ -119,15 +122,24 @@ export function ApiKeysTab() {
   const [rotateGraceSeconds, setRotateGraceSeconds] = useState<number>(
     DEFAULT_ROTATE_GRACE_SECONDS,
   );
-  const [filters, setFilters] = useState<ApiKeyFilterState>(() =>
-    parseApiKeyFiltersFromSearchParams(searchParams),
-  );
+  const [filters, setFilters] = useState<ApiKeyFilterState>(() => {
+    const fromUrl = parseApiKeyFiltersFromSearchParams(searchParams);
+    return hasActiveApiKeyFilters(fromUrl) ? fromUrl : loadApiKeyFilters();
+  });
   const latestFiltersRef = useRef<ApiKeyFilterState>(filters);
   latestFiltersRef.current = filters;
+  const prevSearchParamsKeyRef = useRef<string>(searchParams.toString());
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
+    saveApiKeyFilters(filters);
+  }, [filters]);
+
+  useEffect(() => {
+    const currentKey = searchParams.toString();
+    if (currentKey === prevSearchParamsKeyRef.current) return;
+    prevSearchParamsKeyRef.current = currentKey;
     const parsed = parseApiKeyFiltersFromSearchParams(searchParams);
     setFilters(prev => {
       if (
