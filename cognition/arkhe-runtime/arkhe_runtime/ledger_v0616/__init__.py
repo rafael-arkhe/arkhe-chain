@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE,
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SCHEMA,
     ANCHOR_SIGN_DOMAIN,
     ANCHOR_STATUSES,
@@ -14,6 +15,7 @@ from .contracts import (
     BRANCH_B_RESUMABLE_APPROVAL_PHASES,
     EVENT_SIGN_DOMAIN,
     MANIFEST_SCHEMA,
+    NCA_001_CONTROLLED_PROFILE,
     OPERATION_ROLES,
     POLICY_VERSION,
     RECOVERY_OP_SCHEMA,
@@ -22,10 +24,12 @@ from .contracts import (
     VALID_ROLES,
     AdjudicationError,
     AnchorAuthorityServiceProtocol,
+    AntiRollbackPolicy,
     AuthorityTrustStoreProtocol,
     FaultInjectedError,
     IntegrityError,
     LedgerV0616Protocol,
+    MonotonicEpochWitnessProtocol,
     PrincipalSignerProtocol,
 )
 from .crypto_and_locks_v0616 import (
@@ -79,6 +83,7 @@ from .ledger_v0616 import (
 __all__ = [
     "ALLOWED_HYP_TRANSITIONS",
     "ANCHOR_DEPLOYMENT_SCOPE",
+    "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
     "ANCHOR_SCHEMA",
     "ANCHOR_SIGN_DOMAIN",
     "ANCHOR_STATUSES",
@@ -89,6 +94,7 @@ __all__ = [
     "AdjudicationError",
     "AnchorAuthorityService",
     "AnchorAuthorityServiceProtocol",
+    "AntiRollbackPolicy",
     "AuthorityTrustStore",
     "AuthorityTrustStoreProtocol",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
@@ -99,8 +105,10 @@ __all__ = [
     "LedgerV0616",
     "LedgerV0616Protocol",
     "MANIFEST_SCHEMA",
+    "MonotonicEpochWitnessProtocol",
     "MultiKernelFileLock",
     "NAMESPACE_ENUM",
+    "NCA_001_CONTROLLED_PROFILE",
     "OPERATION_ROLES",
     "POLARITY_ENUM",
     "POLICY_VERSION",
