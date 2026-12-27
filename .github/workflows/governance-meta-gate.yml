@@ -60,9 +60,12 @@ jobs:
             scripts/tests/test_check_l2_manifest_audit.py \
             scripts/tests/test_check_repo_hygiene.py \
             scripts/tests/test_postgres_readiness.py \
+            scripts/tests/test_static_audit.py \
             scripts/tests/test_evidence_harnesses.py \
             scripts/tests/test_orin_trt_vision_worker.py \
             ops/multicloud/tests/test_admission_policy.py -v
+      - name: Run static structure and hardened HTTP egress audit
+        run: python3 scripts/static_audit.py
       - name: Audit L2 model manifests (expressivity_class & permutation composition)
         run: python3 scripts/check_l2_manifest_audit.py
       - name: Verify release gate manifest and docs/STATUS.md drift
@@ -73,8 +76,19 @@ jobs:
         run: |
           python3 -c 'import pathlib, tomllib; tomllib.loads(pathlib.Path("p2p/crates/common/arkhe-zkvm-guest/Cargo.toml").read_text(encoding="utf-8"))'
           python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
+      - name: Sparse-checkout rafael-arkhe/quadratic-agi constitutional targets
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/quadratic-agi
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN || github.token }}
+          path: .quadratic-agi
+          sparse-checkout: |
+            locales/
+            docs/ARCHITECTURE.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Verify constitutional invariants manifest synchronization
-        run: python3 scripts/sync_constitutional_invariants.py --check
+        run: python3 scripts/sync_constitutional_invariants.py --check --quadratic-agi-root .quadratic-agi
       - name: Verify CI ignored-test inventory
         run: python3 scripts/check_ci_ignored_tests.py
       - name: Verify repository hygiene guard

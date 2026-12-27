@@ -239,11 +239,22 @@ async fn disallowed_origin_credentials_and_wrong_locator_are_rejected_before_net
             Err(Error::InvalidInput)
         ));
     }
-    assert!(BlossomTransport::new(
-        vec![Url::parse("http://127.0.0.1/").unwrap()],
-        EndpointPolicy::default()
-    )
-    .is_err());
+    for disallowed_origin in [
+        "http://127.0.0.1/",
+        "https://127.0.0.1/",
+        "https://169.254.169.254/",
+        "https://10.0.0.1/",
+        "https://metadata.google.internal/",
+    ] {
+        assert!(
+            BlossomTransport::new(
+                vec![Url::parse(disallowed_origin).unwrap()],
+                EndpointPolicy::default()
+            )
+            .is_err(),
+            "EndpointPolicy::default deve rejeitar origem SSRF/loopback: {disallowed_origin}"
+        );
+    }
 }
 
 #[tokio::test]

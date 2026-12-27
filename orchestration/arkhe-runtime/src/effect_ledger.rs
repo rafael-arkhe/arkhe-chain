@@ -407,6 +407,7 @@ pub fn quarantine_operation_id_hex(order_id: &str) -> String {
 /// Representação JSON serializável e canônica de uma `NetworkQuarantineOrder` assinada
 /// para persistência durável no ledger transacional de quarentena L10.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuarantineOrderSnapshot {
     pub protocol_version: String,
     pub order_id: String,
@@ -429,6 +430,7 @@ pub struct QuarantineOrderSnapshot {
 /// Governa o ciclo de vida `Prepare -> Execute -> Commit | ReconciliationRequired | Compensate`
 /// por `order_id` e lista determinística de `peer_hub_ids` pendentes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuarantineLedgerEntry {
     pub order_id: String,
     pub operation_id: String,

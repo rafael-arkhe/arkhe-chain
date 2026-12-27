@@ -1,7 +1,9 @@
 # Estabelecimento — Alinhamento AACA-EST-001
 
+> Versão em inglês disponível em [README.en.md](README.en.md).
+
 Este diretório ancora a camada de aceitação do **AACA-AGI-ASI-ESTABLISHMENT-PROTOCOL**
-(`AACA-EST-001 v1.0-draft`, fail-closed) dentro do `arkhe-chain`,
+(`AACA-EST-001 v1.1-draft`, fail-closed) dentro do `arkhe-chain`,
 alinhada ao repositório completo do Arkhe (painel fullstack v12.1.0 + suítes do kernel).
 
 ## Conteúdo deste diretório
@@ -9,7 +11,7 @@ alinhada ao repositório completo do Arkhe (painel fullstack v12.1.0 + suítes d
 | Arquivo | Papel |
 |:---|:---|
 | `AACA-EST-001-claim-contract.json` | Contrato de Reivindicação EV-01 v1.0.0 — definição versionada da reivindicação, escopo, condições e critérios (Bloco 0) |
-| `block0-assessments.json` | Retrato de avaliação do Bloco 0: 19/20 PASS com evidências, verificação 0.20 (revisão independente) **NOT_RUN** — G0 permanece INCOMPLETE por projeto |
+| `block0-assessments.json` | Retrato de avaliação do Bloco 0: 19/20 PASS com evidências, verificação `B0-20` (revisão independente) **NOT_RUN** — G0 permanece INCOMPLETE por projeto |
 | `sweep-evidence.json` | Evidência candidata EV-14: varredura semente×defeito, 24/24 células em conformidade (ADV-14) |
 
 ## Regra de promoção (fail-closed)
