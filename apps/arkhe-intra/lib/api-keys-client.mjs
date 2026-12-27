@@ -26,6 +26,11 @@
  * @property {(callback: () => void, delayMs: number) => TimerHandle} schedule
  * @property {(handle: TimerHandle) => void} cancel
  *
+ * @typedef {Object} StorageLike
+ * @property {(key: string) => string | null} getItem
+ * @property {(key: string, value: string) => void} setItem
+ * @property {(key: string) => void} removeItem
+ *
  * @typedef {URLSearchParams | { get: (name: string) => string | null; toString?: () => string } | string | Record<string, string | string[] | null | undefined> | null | undefined} ApiKeySearchParamsInput
  * @typedef {URLSearchParams | { toString: () => string } | string | null | undefined} ApiKeyBaseSearchParamsInput
  */
@@ -83,6 +88,116 @@ export const DEFAULT_API_KEY_FILTERS = Object.freeze({
   status: 'all',
   hideRevoked: false,
 });
+
+export const API_KEY_FILTERS_STORAGE_KEY = 'arkhe:intra:api-keys:filters:v1';
+
+const VALID_ENVIRONMENTS = new Set(['all', 'live', 'test']);
+const VALID_STATUSES = new Set(['all', 'active', 'rotating', 'revoked']);
+
+/**
+ * Resolve o `sessionStorage` do navegador de forma segura para SSR e modos restritos.
+ * @returns {StorageLike | null}
+ */
+function resolveDefaultSessionStorage() {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Faz o parse e a sanitização de um estado de filtro de chaves de API a partir de JSON ou objeto parcial.
+ * Sempre retorna um objeto `ApiKeyFilterState` válido sem lançar exceções.
+ * @param {unknown} raw
+ * @returns {ApiKeyFilterState}
+ */
+export function parseApiKeyFilters(raw) {
+  let candidate = raw;
+  if (typeof candidate === 'string') {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return { ...DEFAULT_API_KEY_FILTERS };
+    }
+  }
+
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return { ...DEFAULT_API_KEY_FILTERS };
+  }
+
+  const record = /** @type {Record<string, unknown>} */ (candidate);
+  const query = typeof record.query === 'string' ? record.query : DEFAULT_API_KEY_FILTERS.query;
+  const environment =
+    typeof record.environment === 'string' && VALID_ENVIRONMENTS.has(record.environment)
+      ? /** @type {ApiKeyEnvironmentFilter} */ (record.environment)
+      : DEFAULT_API_KEY_FILTERS.environment;
+  const status =
+    typeof record.status === 'string' && VALID_STATUSES.has(record.status)
+      ? /** @type {ApiKeyStatusFilter} */ (record.status)
+      : DEFAULT_API_KEY_FILTERS.status;
+  const rawHideRevoked =
+    typeof record.hideRevoked === 'boolean'
+      ? record.hideRevoked
+      : DEFAULT_API_KEY_FILTERS.hideRevoked;
+  const hideRevoked = status === 'revoked' ? false : rawHideRevoked;
+
+  return { query, environment, status, hideRevoked };
+}
+
+/**
+ * Carrega `ApiKeyFilterState` persistido em `sessionStorage` com fallback seguro para o padrão.
+ * @param {Pick<StorageLike, 'getItem'> | null} [storage]
+ * @param {string} [key]
+ * @returns {ApiKeyFilterState}
+ */
+export function loadApiKeyFilters(
+  storage = resolveDefaultSessionStorage(),
+  key = API_KEY_FILTERS_STORAGE_KEY,
+) {
+  if (!storage || typeof storage.getItem !== 'function') {
+    return { ...DEFAULT_API_KEY_FILTERS };
+  }
+  try {
+    return parseApiKeyFilters(storage.getItem(key));
+  } catch {
+    return { ...DEFAULT_API_KEY_FILTERS };
+  }
+}
+
+/**
+ * Persiste `ApiKeyFilterState` em `sessionStorage` ou remove a entrada quando volta ao estado padrão.
+ * @param {Partial<ApiKeyFilterState> | null | undefined} filters
+ * @param {Pick<StorageLike, 'setItem' | 'removeItem'> | null} [storage]
+ * @param {string} [key]
+ * @returns {boolean} `true` quando a persistência ou limpeza foi concluída com sucesso.
+ */
+export function saveApiKeyFilters(
+  filters,
+  storage = resolveDefaultSessionStorage(),
+  key = API_KEY_FILTERS_STORAGE_KEY,
+) {
+  if (
+    !storage ||
+    typeof storage.setItem !== 'function' ||
+    typeof storage.removeItem !== 'function'
+  ) {
+    return false;
+  }
+
+  const normalized = parseApiKeyFilters(filters);
+  try {
+    if (!hasActiveApiKeyFilters(normalized)) {
+      storage.removeItem(key);
+    } else {
+      storage.setItem(key, JSON.stringify(normalized));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Lê um parâmetro de consulta a partir de URLSearchParams, string ou objeto simples.

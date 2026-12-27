@@ -17,6 +17,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isApiNotFoundError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
 export type ParsedApiBody =
   | { kind: 'empty'; rawText: string }
   | { kind: 'json'; value: unknown; rawText: string }
