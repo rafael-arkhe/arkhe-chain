@@ -402,6 +402,11 @@ class ExecutionEvidenceReceipt:
                 "payload de ExecutionEvidenceReceipt deve ser um mapeamento JSON",
                 reason="invalid_execution_receipt_payload",
             )
+        _reject_unknown_fields(
+            data,
+            _EXECUTION_RECEIPT_ALLOWED_FIELDS,
+            context="ExecutionEvidenceReceipt",
+        )
         raw_passed = data.get("passed_tests")
         raw_failed = data.get("failed_tests", ())
         if not isinstance(raw_passed, Sequence) or isinstance(raw_passed, (str, bytes)):
@@ -420,14 +425,26 @@ class ExecutionEvidenceReceipt:
                 "receipt_digest obrigatório ausente em ExecutionEvidenceReceipt serializado",
                 reason="missing_or_unverified_execution_receipt",
             )
+        raw_multi_seed = data.get("multi_seed", False)
+        if not isinstance(raw_multi_seed, bool):
+            raise PatchworkAuditError(
+                "multi_seed deve ser booleano explícito em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        raw_cross_domain = data.get("cross_domain", False)
+        if not isinstance(raw_cross_domain, bool):
+            raise PatchworkAuditError(
+                "cross_domain deve ser booleano explícito em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
         return cls(
             suite_command=data.get("suite_command", ""),  # type: ignore[arg-type]
             git_commit=data.get("git_commit", ""),  # type: ignore[arg-type]
             passed_tests=tuple(raw_passed),
             failed_tests=tuple(raw_failed),
             receipt_digest=receipt_digest,
-            multi_seed=bool(data.get("multi_seed", False)),
-            cross_domain=bool(data.get("cross_domain", False)),
+            multi_seed=raw_multi_seed,
+            cross_domain=raw_cross_domain,
         )
 
 
@@ -484,7 +501,17 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
         raw,
         error_reason="invalid_execution_receipt_payload",
     )
-    if isinstance(parsed, Mapping) and "receipts" in parsed:
+    if isinstance(parsed, Mapping):
+        _reject_unknown_fields(
+            parsed,
+            _EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS,
+            context="execution_receipts_file",
+        )
+        if "receipts" not in parsed:
+            raise PatchworkAuditError(
+                "arquivo de recibos de execução deve conter uma lista JSON ou objeto com chave 'receipts'",
+                reason="invalid_execution_receipt_payload",
+            )
         raw_items = parsed["receipts"]
     else:
         raw_items = parsed
