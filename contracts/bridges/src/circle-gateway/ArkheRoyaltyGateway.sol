@@ -54,7 +54,6 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
     bytes32 public constant RELAYER_ROLE = keccak256("RELAYER_ROLE");
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
-    bytes32 public constant TREASURY_ROLE = keccak256("TREASURY_ROLE");
 
     uint16 public constant TOTAL_BPS = 10_000;
     uint256 public constant MAX_SPLITS = 16;
@@ -184,7 +183,6 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(PAUSER_ROLE, admin);
-        _grantRole(TREASURY_ROLE, admin);
 
         usdc = IERC20(usdcToken);
         tokenMessenger = ITokenMessenger(cctpTokenMessenger);
@@ -289,7 +287,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (workId == bytes32(0)) revert InvalidWorkId();
         if (provenanceHash == bytes32(0)) revert InvalidProvenanceHash();
 
-        _verifyCctpV2Message(cctpMessage, workId, provenanceHash, sourceDomain, sourceNonce);
+        (uint256 amount, bytes32 splitsHash) =
+            _verifyCctpV2Message(cctpMessage, workId, provenanceHash, sourceDomain, sourceNonce);
 
         bytes32 sourceAndNonce = keccak256(abi.encode(sourceDomain, sourceNonce));
         receiptId = computeReceiptId(workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash);
@@ -324,7 +323,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         });
 
         emit RoyaltySettlementCompleted(
-            receiptId, workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash, msg.sender, 0, bytes32(0)
+            receiptId, workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash, msg.sender, amount, splitsHash
         );
     }
 
@@ -343,7 +342,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 expectedProvenanceHash,
         uint32 expectedSourceDomain,
         bytes32 expectedSourceNonce
-    ) internal view {
+    ) internal view returns (uint256 amount, bytes32 splitsHash) {
         if (cctpMessage.length < CCTP_V2_HOOK_OFFSET + ARKHE_HOOK_DATA_LEN) {
             revert InvalidCctpMessage("message shorter than CCTP V2 BurnMessage with Arkhe hook");
         }
@@ -365,6 +364,9 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (uint32(bytes4(cctpMessage[CCTP_V2_HEADER_LEN:CCTP_V2_HEADER_LEN + 4])) != CCTP_V2_VERSION) {
             revert InvalidCctpMessage("unsupported CCTP BurnMessage version");
         }
+
+        // BurnMessageV2.amount is at offset 68..100 within messageBody (216..248 overall).
+        amount = uint256(bytes32(cctpMessage[CCTP_V2_HEADER_LEN + 68:CCTP_V2_HEADER_LEN + 100]));
 
         // BurnMessageV2.messageSender is at offset 100..132 within messageBody (248..280 overall).
         bytes32 msgSender = bytes32(cctpMessage[CCTP_V2_HEADER_LEN + 100:CCTP_V2_HEADER_LEN + 132]);
@@ -389,6 +391,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (hookWorkId != expectedWorkId || hookProvenanceHash != expectedProvenanceHash) {
             revert CctpProvenanceMismatch(expectedWorkId, hookWorkId, expectedProvenanceHash, hookProvenanceHash);
         }
+
+        splitsHash = hookSplitsHash;
     }
 
     function _verifyCircleAttestation(bytes calldata cctpMessage, bytes calldata attestation) internal view {
