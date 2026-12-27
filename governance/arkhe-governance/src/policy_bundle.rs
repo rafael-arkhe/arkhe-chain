@@ -242,6 +242,7 @@ pub struct GovernanceTrustRegistry {
     pub threshold: u16,
     pub min_distinct_orgs: u32,
     pub min_distinct_jurisdictions: u32,
+    pub min_independent_custody: u32,
     pub revocation_epoch: u64,
     pub snapshot_issued_at: i64,
     pub snapshot_ttl_seconds: u64,
@@ -262,6 +263,7 @@ pub struct VerifiedQuorum {
     pub approval_valid_until_ms: i64,
     pub distinct_orgs: u32,
     pub distinct_jurisdictions: u32,
+    pub independent_custody_signers: u32,
     pub revocation_epoch: u64,
 }
 
@@ -284,6 +286,10 @@ pub enum TrustRegistryError {
         found: u32,
     },
     InsufficientJurisdictionalDiversity {
+        required: u32,
+        found: u32,
+    },
+    InsufficientCustodyIndependence {
         required: u32,
         found: u32,
     },
@@ -322,6 +328,10 @@ impl std::fmt::Display for TrustRegistryError {
             Self::InsufficientJurisdictionalDiversity { required, found } => write!(
                 f,
                 "diversidade jurisdicional insuficiente: exigido {required} jurisdições distintas, obtido {found}"
+            ),
+            Self::InsufficientCustodyIndependence { required, found } => write!(
+                f,
+                "independência de custódia insuficiente: exigido {required} signatários com custódia independente, obtido {found}"
             ),
             Self::StaleRevocationEpoch {
                 pinned_min_epoch,
@@ -372,6 +382,7 @@ impl GovernanceTrustRegistry {
                 "threshold": self.threshold,
                 "min_distinct_orgs": self.min_distinct_orgs,
                 "min_distinct_jurisdictions": self.min_distinct_jurisdictions,
+                "min_independent_custody": self.min_independent_custody,
                 "revocation_epoch": self.revocation_epoch,
                 "snapshot_issued_at": self.snapshot_issued_at,
                 "snapshot_ttl_seconds": self.snapshot_ttl_seconds,
@@ -391,11 +402,12 @@ impl GovernanceTrustRegistry {
             || self.min_distinct_orgs < 1
             || (self.min_distinct_orgs as usize) > self.keys.len()
             || (self.min_distinct_jurisdictions as usize) > self.keys.len()
+            || (self.min_independent_custody as usize) > self.keys.len()
             || self.snapshot_issued_at < 0
             || self.snapshot_ttl_seconds == 0
         {
             return Err(TrustRegistryError::InvalidRegistry(
-                "registro v2 exige versão 2, quórum >= 2, min_distinct_orgs >= 1, snapshot_ttl_seconds > 0 e chaves suficientes",
+                "registro v2 exige versão 2, quórum >= 2, min_distinct_orgs >= 1, min_independent_custody <= total de chaves, snapshot_ttl_seconds > 0 e chaves suficientes",
             ));
         }
         for (i, key) in self.keys.iter().enumerate() {
@@ -567,6 +579,7 @@ impl GovernanceTrustRegistry {
             approval_valid_until_ms,
             distinct_orgs: found_orgs,
             distinct_jurisdictions: found_jurisdictions,
+            independent_custody_signers: 0,
             revocation_epoch: self.revocation_epoch,
         })
     }
