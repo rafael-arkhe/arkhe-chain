@@ -1,0 +1,364 @@
+//! Testes de consumidor e integração para gravação/replay determinístico MCAP/Foxglove
+//! e ponte ROS 2 estritamente somente-leitura isolada do laço determinístico de 1 kHz.
+
+#[cfg(feature = "sim-test-only")]
+use arkhe_ethercat_bus::{read_telemetry_frame_from_seqlock, DaemonConfig, EtherCatDaemonHandle};
+use arkhe_ethercat_bus::{
+    ActuatorGroup, BoundedReadOnlyRos2Bridge, BusTelemetrySnapshot, DeterministicMcapReader,
+    DeterministicMcapWriter, GroupRingCycleReport, InMemoryRos2ReadOnlySink, JointFeedback,
+    JointId, McapEpisodeReader, McapEpisodeWriter, ReadOnlyRos2Bridge, RingCycleReport, RingHealth,
+    RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, TransportMode,
+    DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
+    MAX_JITTER_BUDGET_NS, MCAP_MAGIC, NOMINAL_CYCLE_PERIOD_US,
+};
+#[cfg(feature = "sim-test-only")]
+use ed25519_dalek::SigningKey;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn sample_frame(episode_id: &str, cycle_seq: u64) -> RoboticsTelemetryFrame {
+    let base_ns = 1_000_000_000u64 + cycle_seq * NOMINAL_CYCLE_PERIOD_US * 1_000;
+    let mut joints: Vec<JointFeedback> = JointId::ALL
+        .iter()
+        .map(|&id| {
+            let mut fb = JointFeedback::initial(id);
+            fb.position_rad = (cycle_seq as f32) * 0.001 + (id.index() as f32) * 0.01;
+            fb.velocity_rad_s = 0.05;
+            fb.torque_nm = 1.25;
+            fb.temperature_c = 34.5;
+            fb
+        })
+        .collect();
+    joints[0].position_rad = (cycle_seq as f32) * 0.002;
+
+    let upper_group = GroupRingCycleReport::initial(ActuatorGroup::UpperBody);
+    let lower_group = GroupRingCycleReport::initial(ActuatorGroup::LowerBody);
+
+    let ring = RingCycleReport {
+        cycle_seq,
+        primary_wkc: EXPECTED_RING_WKC,
+        secondary_wkc: EXPECTED_RING_WKC,
+        reconciled_wkc: EXPECTED_RING_WKC,
+        expected_wkc: EXPECTED_RING_WKC,
+        health: RingHealth::Healthy,
+        bidirectional_active: false,
+        dc_offset_ns: 120,
+        upper: upper_group,
+        lower: lower_group,
+    };
+    let upper_ring = RingCycleReport {
+        expected_wkc: EXPECTED_UPPER_WKC,
+        primary_wkc: EXPECTED_UPPER_WKC,
+        secondary_wkc: EXPECTED_UPPER_WKC,
+        reconciled_wkc: EXPECTED_UPPER_WKC,
+        ..ring
+    };
+    let lower_ring = RingCycleReport {
+        expected_wkc: EXPECTED_LOWER_WKC,
+        primary_wkc: EXPECTED_LOWER_WKC,
+        secondary_wkc: EXPECTED_LOWER_WKC,
+        reconciled_wkc: EXPECTED_LOWER_WKC,
+        ..ring
+    };
+
+    let snapshot = BusTelemetrySnapshot {
+        cycle_seq,
+        transport_mode: TransportMode::InMemorySimulation,
+        upper_dof_count: 18,
+        lower_dof_count: 15,
+        energized: true,
+        barrier_permitted: true,
+        transport_kind: "in-memory-simulation".to_string(),
+        hardware_connected: false,
+        watchdog_stage: "NOMINAL".to_string(),
+        ring,
+        upper_ring,
+        lower_ring,
+        last_cycle_duration_ns: 18_500,
+        max_jitter_ns: 4_200,
+        joints,
+        fault_events_recorded: 0,
+        pending_reconciliations: 0,
+    };
+
+    RoboticsTelemetryFrame::from_snapshot(episode_id, base_ns, base_ns + 5_000, snapshot)
+}
+
+#[test]
+fn mcap_episode_record_and_offline_replay_are_byte_deterministic() {
+    let frames: Vec<RoboticsTelemetryFrame> = (1..=32)
+        .map(|seq| sample_frame("ep-humanoid-walk-001", seq))
+        .collect();
+
+    // Duas gravações independentes do mesmo episódio devem produzir bytes e digests idênticos.
+    let mut writer_a =
+        McapEpisodeWriter::new_canonical("ep-humanoid-walk-001").expect("writer A válido");
+    let mut writer_b =
+        McapEpisodeWriter::new_canonical("ep-humanoid-walk-001").expect("writer B válido");
+    for frame in &frames {
+        writer_a.record_frame(frame).expect("gravação A");
+        writer_b.record_frame(frame).expect("gravação B");
+    }
+
+    let (bytes_a, summary_a) = writer_a.finish().expect("finalização A");
+    let (bytes_b, summary_b) = writer_b.finish().expect("finalização B");
+
+    assert_eq!(&bytes_a[..8], &MCAP_MAGIC);
+    assert_eq!(&bytes_a[bytes_a.len() - 8..], &MCAP_MAGIC);
+    assert_eq!(
+        bytes_a, bytes_b,
+        "container MCAP deve ser determinístico byte a byte"
+    );
+    assert_eq!(
+        summary_a, summary_b,
+        "resumo e digests BLAKE3 devem ser idênticos"
+    );
+    assert_eq!(summary_a.frame_count, 32);
+    assert_eq!(summary_a.topic, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC);
+
+    // Replay offline via arquivo em disco valida integridade estrutural, CRC32 e digest.
+    let tmp = tempfile::tempdir().expect("diretório temporário");
+    let mcap_path = tmp.path().join("episode-001.mcap");
+    let mut writer_disk =
+        McapEpisodeWriter::new_canonical("ep-humanoid-walk-001").expect("writer disco");
+    for frame in &frames {
+        writer_disk.record_frame(frame).expect("gravação disco");
+    }
+    let disk_summary = writer_disk
+        .finish_to_path(&mcap_path)
+        .expect("gravação em disco");
+    assert_eq!(disk_summary, summary_a);
+
+    let reader = McapEpisodeReader::from_path(&mcap_path).expect("leitura MCAP em disco");
+    let (replayed_frames, replay_summary) = reader.replay_frames().expect("replay determinístico");
+    assert_eq!(replayed_frames, frames);
+    assert_eq!(replay_summary, summary_a);
+
+    // Adulteração de 1 bit na seção de dados deve falhar fail-closed na verificação CRC32.
+    let mut tampered = bytes_a.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    let err = McapEpisodeReader::from_bytes(tampered)
+        .replay_frames()
+        .expect_err("adulteração MCAP deve ser rejeitada fail-closed");
+    assert!(
+        matches!(
+            err,
+            arkhe_ethercat_bus::McapReplayError::ChecksumMismatch { .. }
+                | arkhe_ethercat_bus::McapReplayError::Serialization(_)
+                | arkhe_ethercat_bus::McapReplayError::TruncatedRecord
+        ),
+        "erro inesperado ao detectar adulteração: {err:?}"
+    );
+
+    // Timestamp não monotônico deve ser rejeitado fail-closed já na gravação.
+    let mut writer_mono =
+        McapEpisodeWriter::new_canonical("ep-mono-check").expect("writer monotonicidade");
+    let f1 = sample_frame("ep-mono-check", 10);
+    let mut f2 = sample_frame("ep-mono-check", 11);
+    f2.log_time_ns = f1.log_time_ns - 1;
+    writer_mono
+        .record_frame(&f1)
+        .expect("primeiro quadro válido");
+    let mono_err = writer_mono
+        .record_frame(&f2)
+        .expect_err("timestamp regressivo deve falhar fail-closed");
+    assert!(matches!(
+        mono_err,
+        arkhe_ethercat_bus::McapReplayError::NonMonotonicTimestamp { .. }
+    ));
+}
+
+#[test]
+fn ros2_readonly_bridge_is_non_blocking_under_queue_saturation_at_1khz() {
+    // Consumidor deliberadamente lento (5 ms/quadro, 5x mais lento que 1 kHz) + fila pequena (8).
+    let slow_sink = Arc::new(InMemoryRos2ReadOnlySink::with_delay(Duration::from_millis(
+        5,
+    )));
+    let bridge = BoundedReadOnlyRos2Bridge::new(
+        DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
+        42,
+        8,
+        Arc::clone(&slow_sink) as Arc<dyn arkhe_ethercat_bus::Ros2ReadOnlySink>,
+    )
+    .expect("ponte ROS 2 somente-leitura válida");
+
+    let total_frames = 400u64;
+    let producer_start = Instant::now();
+    let mut max_enqueue_ns = 0u64;
+
+    for seq in 1..=total_frames {
+        let frame = sample_frame("ep-saturation-1khz", seq);
+        let t0 = Instant::now();
+        let _accepted = bridge.try_enqueue_telemetry(frame);
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        if elapsed_ns > max_enqueue_ns {
+            max_enqueue_ns = elapsed_ns;
+        }
+    }
+
+    let total_enqueue_elapsed = producer_start.elapsed();
+    let metrics_mid = bridge.metrics();
+
+    assert_eq!(metrics_mid.queue_capacity, 8);
+    assert_eq!(
+        metrics_mid.enqueued_frames + metrics_mid.dropped_frames,
+        total_frames,
+        "cada quadro deve ser contabilizado como enfileirado ou descartado"
+    );
+    assert!(
+        metrics_mid.dropped_frames > 0,
+        "sob saturação com consumidor lento, a fila bounded deve descartar quadros em vez de bloquear"
+    );
+    // Se bloqueasse no sink de 5 ms * 400 quadros, levaria >= 2.000 ms; non-blocking conclui em poucos ms.
+    assert!(
+        total_enqueue_elapsed < Duration::from_millis(250),
+        "produtor de 1 kHz não pode sofrer bloqueio sob saturação (levou {:?})",
+        total_enqueue_elapsed
+    );
+    assert!(
+        max_enqueue_ns < NOMINAL_CYCLE_PERIOD_US * 1_000,
+        "enfileiramento não-bloqueante excedeu período de 1 kHz: {} ns (orçamento de jitter {} ns)",
+        max_enqueue_ns,
+        MAX_JITTER_BUDGET_NS
+    );
+
+    // Encerramento ordenado drena os quadros já aceitos na fila bounded.
+    let expected_enqueued = metrics_mid.enqueued_frames;
+    bridge.shutdown();
+    let published = slow_sink.published_messages();
+    assert_eq!(
+        published.len() as u64,
+        expected_enqueued,
+        "worker isolado deve publicar todos os quadros aceitos sem perder os enfileirados"
+    );
+}
+
+#[test]
+fn ros2_readonly_bridge_rejects_all_actuator_write_paths_fail_closed() {
+    let sink = Arc::new(InMemoryRos2ReadOnlySink::new());
+    let bridge = BoundedReadOnlyRos2Bridge::new(
+        DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
+        7,
+        16,
+        Arc::clone(&sink) as Arc<dyn arkhe_ethercat_bus::Ros2ReadOnlySink>,
+    )
+    .expect("ponte ROS 2 válida");
+
+    assert_eq!(
+        bridge.direction(),
+        Ros2BridgeDirection::ReadOnlyObservability
+    );
+    assert_eq!(bridge.topic(), DEFAULT_FOXGLOVE_TELEMETRY_TOPIC);
+    assert_eq!(bridge.dds_domain_id(), 7);
+
+    let forbidden_topics = [
+        "/cmd_vel",
+        "/arkhe/actuators/command",
+        "/arkhe/ethercat/rx_pdo",
+        "/arkhe/safety_mcu/override",
+    ];
+    for topic in forbidden_topics {
+        let err = bridge
+            .reject_actuator_write(topic, b"{\"target_torque_nm\": 12.0}")
+            .expect_err("qualquer caminho de escrita/comando deve ser rejeitado fail-closed");
+        assert!(
+            matches!(err, Ros2BridgeError::WritePathForbidden { topic: ref t, .. } if t == topic),
+            "erro inesperado para tópico proibido {topic}: {err:?}"
+        );
+    }
+
+    let metrics = bridge.metrics();
+    assert_eq!(
+        metrics.rejected_write_attempts,
+        forbidden_topics.len() as u64
+    );
+    assert_eq!(metrics.enqueued_frames, 0);
+    assert_eq!(metrics.published_frames, 0);
+
+    // Configurações inválidas também falham fail-closed na construção.
+    assert!(matches!(
+        BoundedReadOnlyRos2Bridge::new("sem_barra_inicial", 0, 8, Arc::clone(&sink) as _),
+        Err(Ros2BridgeError::InvalidTopic { .. })
+    ));
+    assert!(matches!(
+        BoundedReadOnlyRos2Bridge::new(
+            DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
+            0,
+            0,
+            Arc::clone(&sink) as _,
+        ),
+        Err(Ros2BridgeError::InvalidQueueCapacity)
+    ));
+}
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn daemon_1khz_seqlock_feeds_mcap_and_readonly_ros2_without_blocking_rt_loop() {
+    let tmp = tempfile::tempdir().expect("diretório temporário");
+    let socket_path = tmp.path().join("ethercat-mcap-ros2.sock");
+    let signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let cfg = DaemonConfig::simulation(socket_path, verifying_key);
+
+    let daemon = EtherCatDaemonHandle::spawn(cfg).expect("daemon EtherCAT simulado em 1 kHz");
+    let seqlock = daemon.telemetry_seqlock();
+
+    let sink = Arc::new(InMemoryRos2ReadOnlySink::new());
+    let ros2_bridge = BoundedReadOnlyRos2Bridge::new(
+        DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
+        0,
+        32,
+        Arc::clone(&sink) as Arc<dyn arkhe_ethercat_bus::Ros2ReadOnlySink>,
+    )
+    .expect("ponte ROS 2 somente-leitura");
+
+    let mut writer =
+        McapEpisodeWriter::new_canonical("ep-daemon-1khz-live").expect("gravador MCAP");
+
+    let mut last_seq = None;
+    let mut captured = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while captured < 12 && Instant::now() < deadline {
+        let state = seqlock.read();
+        if last_seq.is_none_or(|prev| state.cycle_seq > prev) {
+            let ts = 10_000_000_000u64 + captured * NOMINAL_CYCLE_PERIOD_US * 1_000;
+            let frame =
+                read_telemetry_frame_from_seqlock(&seqlock, "ep-daemon-1khz-live", ts, ts + 2_000);
+            if last_seq.is_none_or(|prev| frame.cycle_seq >= prev) {
+                writer
+                    .record_frame(&frame)
+                    .expect("gravação de quadro ao vivo");
+                let _ = ros2_bridge.try_enqueue_telemetry(frame.clone());
+                last_seq = Some(frame.cycle_seq);
+                captured += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    daemon.shutdown();
+
+    assert_eq!(
+        captured, 12,
+        "deve capturar 12 quadros reais do seqlock de 1 kHz"
+    );
+    let (mcap_bytes, write_summary) = writer.finish().expect("finalização MCAP");
+    let (replayed, replay_summary) = McapEpisodeReader::from_bytes(mcap_bytes)
+        .replay_frames()
+        .expect("replay offline dos quadros capturados");
+    assert_eq!(replayed.len(), 12);
+    assert_eq!(replay_summary, write_summary);
+
+    // Valida que qualquer escrita na ponte ROS 2 permanece bloqueada fail-closed.
+    assert!(matches!(
+        ros2_bridge.reject_actuator_write("/arkhe/actuators/command", b"stop"),
+        Err(Ros2BridgeError::WritePathForbidden { .. })
+    ));
+
+    let expected_enqueued = ros2_bridge.metrics().enqueued_frames;
+    ros2_bridge.shutdown();
+    assert_eq!(sink.published_messages().len() as u64, expected_enqueued);
+    assert!(expected_enqueued > 0);
+}

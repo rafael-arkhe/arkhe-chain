@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod clock;
+pub mod depth;
 pub mod encoder;
 pub mod engine;
 pub mod fusion;
@@ -23,6 +24,9 @@ use arkhe_cognition_sdk::{
 pub use clock::{
     CaptureTiming, MonotonicClock, SkewRejectionEvent, TemporalAlignmentValidator,
     DEFAULT_MAX_SKEW_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
+};
+pub use depth::{
+    DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D, MAX_INVALID_DEPTH_RATIO,
 };
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
@@ -53,10 +57,14 @@ pub use pc5::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
-    fuse_proprioceptive_and_vision, EkfState, FusedProprioceptiveState, ImuCaptureAdapter,
-    ImuFrameSource, ImuSample, ProprioceptiveEkf, RecordedImuFrameSource, FLAG_IMU_INVALID,
-    FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
-    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
+    fuse_proprioceptive_33dof_and_vision, fuse_proprioceptive_and_vision, EkfState,
+    FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource, ImuSample, JointEncoderVector33,
+    ProprioceptiveEkf, RecordedImuFrameSource, SensorFusionError as ProprioceptiveFusionError,
+    DEFAULT_ENCODER_MAX_STALE_NS, DEFAULT_JOINT_STALE_THRESHOLD_NS, FLAG_ENCODERS_AVAILABLE,
+    FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_JOINTS_AVAILABLE,
+    FLAG_JOINTS_INVALID, FLAG_JOINTS_STALE, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE,
+    FLAG_VISION_STALE, FUSED_STATE_WORDS, JOINT_DOF_COUNT, MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS,
+    MAX_PHYSICAL_DT_S,
 };
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -579,15 +587,6 @@ fn observe_with_optional_timing(
         }
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ProprioceptiveSample {
-    pub capture_timestamp_ns: u64,
-    pub imu_accel_mps2: f64,
-    pub encoder_position_rad: f64,
-    pub encoder_velocity_radps: f64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisionHint {
     pub capture_timestamp_ns: u64,
@@ -599,81 +598,80 @@ pub struct VisionHint {
 pub struct ProprioceptiveEkfState {
     pub cycle_index: u64,
     pub capture_timestamp_ns: u64,
-    pub estimated_position_rad: f64,
-    pub estimated_velocity_radps: f64,
-    pub covariance: f64,
+    pub encoder_timestamp_ns: u64,
+    pub roll_rad: f64,
+    pub pitch_rad: f64,
+    pub yaw_rad: f64,
+    pub imu_covariance_trace: f64,
+    pub encoder_covariance_trace: f64,
+    pub joint_positions_rad: [f32; arkhe_ethercat_types::DOF_COUNT],
+    pub joint_velocities_rad_s: [f32; arkhe_ethercat_types::DOF_COUNT],
     pub vision_online: bool,
     pub latest_vision_hint: Option<VisionHint>,
 }
 
-/// Decoupled 1 kHz proprioceptive EKF loop (PC-3, PC-6).
-/// Never blocks on camera frames and continues delivering MCU state when cameras are offline.
+/// Loop proprioceptivo desacoplado de 1 kHz com fusão IMU 6-eixos + 33 encoders (`PC-3`, `PC-6`).
+/// Nunca bloqueia em quadros de câmera e continua entregando estado ao MCU quando câmeras estão offline.
 #[derive(Debug, Clone)]
 pub struct DecoupledPerceptionLoop {
     dt_s: f64,
-    process_noise: f64,
-    measurement_noise: f64,
-    position_rad: f64,
-    velocity_radps: f64,
-    covariance: f64,
+    max_encoder_stale_ns: u64,
+    ekf: ProprioceptiveEkf,
     cycle_index: u64,
     latest_vision: Option<VisionHint>,
 }
 
 impl Default for DecoupledPerceptionLoop {
     fn default() -> Self {
-        Self::new(0.001, 1e-4, 5e-4)
+        Self::new(0.001, DEFAULT_ENCODER_MAX_STALE_NS)
     }
 }
 
 impl DecoupledPerceptionLoop {
-    pub fn new(dt_s: f64, process_noise: f64, measurement_noise: f64) -> Self {
+    /// Cria o loop desacoplado com período nominal `dt_s` e limite de obsolescência de encoders.
+    pub fn new(dt_s: f64, max_encoder_stale_ns: u64) -> Self {
         Self {
             dt_s,
-            process_noise,
-            measurement_noise,
-            position_rad: 0.0,
-            velocity_radps: 0.0,
-            covariance: 1e-2,
+            max_encoder_stale_ns,
+            ekf: ProprioceptiveEkf::new(),
             cycle_index: 0,
             latest_vision: None,
         }
     }
 
+    /// Atualiza de forma assíncrona o último indício de visão sem bloquear o laço de 1 kHz.
     pub fn update_vision_async(&mut self, hint: Option<VisionHint>) {
         self.latest_vision = hint.filter(|h| h.camera_online);
     }
 
-    pub fn tick_mcu(&mut self, sample: ProprioceptiveSample) -> ProprioceptiveEkfState {
-        if sample.imu_accel_mps2.is_finite() && sample.imu_accel_mps2.abs() <= MAX_IMU_ACCEL_MPS2 {
-            let pred_pos = self.position_rad
-                + self.velocity_radps * self.dt_s
-                + 0.5 * sample.imu_accel_mps2 * self.dt_s * self.dt_s;
-            let pred_vel = self.velocity_radps + sample.imu_accel_mps2 * self.dt_s;
-            let pred_cov = self.covariance + self.process_noise;
-
-            if sample.encoder_position_rad.is_finite() && sample.encoder_velocity_radps.is_finite()
-            {
-                let gain = pred_cov / (pred_cov + self.measurement_noise);
-                self.position_rad = pred_pos + gain * (sample.encoder_position_rad - pred_pos);
-                self.velocity_radps = pred_vel + gain * (sample.encoder_velocity_radps - pred_vel);
-                self.covariance = (1.0 - gain) * pred_cov;
-            } else {
-                self.position_rad = pred_pos;
-                self.velocity_radps = pred_vel;
-                self.covariance = pred_cov;
-            }
-        }
-
+    /// Executa um ciclo determinístico de fusão IMU + 33 encoders em modo fail-closed.
+    pub fn tick_mcu(
+        &mut self,
+        imu: &ImuSample,
+        encoders: &JointEncoderVector33,
+        now_ns: u64,
+    ) -> Result<ProprioceptiveEkfState, ProprioceptiveFusionError> {
+        let ekf_state = self.ekf.step_with_encoders(
+            imu,
+            encoders,
+            self.dt_s,
+            now_ns,
+            self.max_encoder_stale_ns,
+        )?;
         self.cycle_index += 1;
-        ProprioceptiveEkfState {
+        Ok(ProprioceptiveEkfState {
             cycle_index: self.cycle_index,
-            capture_timestamp_ns: sample.capture_timestamp_ns,
-            estimated_position_rad: self.position_rad,
-            estimated_velocity_radps: self.velocity_radps,
-            covariance: self.covariance,
+            capture_timestamp_ns: imu.timing.captured_at_ns,
+            encoder_timestamp_ns: encoders.captured_at_ns,
+            roll_rad: ekf_state.roll_rad,
+            pitch_rad: ekf_state.pitch_rad,
+            yaw_rad: ekf_state.yaw_rad,
+            imu_covariance_trace: ekf_state.covariance_trace,
+            encoder_covariance_trace: ekf_state.encoder_covariance_trace,
+            joint_positions_rad: ekf_state.joint_positions_rad,
+            joint_velocities_rad_s: ekf_state.joint_velocities_rad_s,
             vision_online: self.latest_vision.is_some(),
             latest_vision_hint: self.latest_vision,
-        }
+        })
     }
 }

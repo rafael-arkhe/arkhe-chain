@@ -2247,8 +2247,44 @@ class Camada0ConstitutionAnchor:
         )
 
 
-CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v1\x00"
+CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v2\x00"
 _CONSTITUTIONAL_RECEIPT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONSTITUTION_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _canonical_phi_c_value(phi_c: Any) -> float | str | None:
+    if phi_c is None:
+        return None
+    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return repr(phi_c)
+    value = float(phi_c)
+    if math.isfinite(value):
+        return 0.0 if value == 0.0 else value
+    return str(value)
+
+
+def compute_constitutional_receipt_digest(
+    *,
+    constitution_policy_id: str,
+    constitution_sha256: str,
+    phi_c: float | None,
+    phi_c_verdict: PhiCBoundaryVerdict,
+    declared_effect: str,
+    non_predatory_verdict: PhiCBoundaryVerdict,
+    target_scope: str | None = None,
+) -> str:
+    """Computa deterministicamente o digest SHA-256 canônico do recibo constitucional."""
+    normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+    payload = {
+        "constitution_policy_id": constitution_policy_id,
+        "constitution_sha256": constitution_sha256,
+        "declared_effect": normalized_effect,
+        "non_predatory_verdict": non_predatory_verdict.value,
+        "phi_c": _canonical_phi_c_value(phi_c),
+        "phi_c_verdict": phi_c_verdict.value,
+        "target_scope": target_scope,
+    }
+    return f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
 
 
 @dataclass(frozen=True)
@@ -2262,6 +2298,7 @@ class ConstitutionalReceipt:
     declared_effect: str
     target_scope: str | None
     receipt_digest: str
+    phi_c: float | None = None
 
     @property
     def is_valid_pass(self) -> bool:
@@ -2269,21 +2306,9 @@ class ConstitutionalReceipt:
         return (
             self.phi_c_verdict is PhiCBoundaryVerdict.PASS
             and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
-            and bool(self.constitution_sha256)
+            and bool(_CONSTITUTION_SHA256_RE.match(self.constitution_sha256))
             and bool(_CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(self.receipt_digest))
         )
-
-
-def _canonical_phi_c_for_receipt(phi_c: Any) -> float | str | None:
-    """Normaliza `Φ_C` de forma determinística para o payload canônico do recibo constitucional."""
-    if phi_c is None:
-        return None
-    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
-        return repr(phi_c)
-    value = float(phi_c)
-    if math.isfinite(value):
-        return 0.0 if value == 0.0 else value
-    return str(value)
 
 
 def issue_constitutional_receipt(
@@ -2296,10 +2321,10 @@ def issue_constitutional_receipt(
 ) -> ConstitutionalReceipt:
     """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
 
-    O digest vincula deterministicamente o valor canônico de `phi_c`, o `declared_effect`
-    normalizado, o `target_scope`, o hash da constituição (`constitution_sha256`) e os
-    veredictos discretos, permitindo verificação stateless e reproduzível entre processos
-    distintos via `verify_constitutional_receipt_digest`.
+    O digest resultante vincula deterministicamente `constitution_policy_id`,
+    `constitution_sha256`, `phi_c`, `phi_c_verdict`, `declared_effect`,
+    `non_predatory_verdict` e `target_scope`, permitindo verificação stateless
+    entre processos pelo `MetacognitiveGate` e por adaptadores de persistência.
     """
     phi_verdict = evaluate_phi_c_boundary(phi_c)
     if anchor is not None:
@@ -2319,16 +2344,22 @@ def issue_constitutional_receipt(
             non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
 
     normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
-    payload = {
-        "constitution_policy_id": non_predatory.constitution_policy_id,
-        "constitution_sha256": non_predatory.constitution_sha256,
-        "declared_effect": normalized_effect,
-        "non_predatory_verdict": non_predatory.verdict.value,
-        "phi_c": _canonical_phi_c_for_receipt(phi_c),
-        "phi_c_verdict": phi_verdict.value,
-        "target_scope": target_scope,
-    }
-    digest = f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
+    digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=non_predatory.constitution_policy_id,
+        constitution_sha256=non_predatory.constitution_sha256,
+        phi_c=phi_c,
+        phi_c_verdict=phi_verdict,
+        declared_effect=normalized_effect,
+        non_predatory_verdict=non_predatory.verdict,
+        target_scope=target_scope,
+    )
+    finite_phi_c = (
+        float(phi_c)
+        if not isinstance(phi_c, bool)
+        and isinstance(phi_c, (int, float))
+        and math.isfinite(float(phi_c))
+        else None
+    )
     return ConstitutionalReceipt(
         phi_c_verdict=phi_verdict,
         non_predatory_verdict=non_predatory.verdict,
@@ -2337,6 +2368,7 @@ def issue_constitutional_receipt(
         declared_effect=normalized_effect,
         target_scope=target_scope,
         receipt_digest=digest,
+        phi_c=finite_phi_c,
     )
 
 
@@ -2345,31 +2377,52 @@ def verify_constitutional_receipt_digest(
     *,
     phi_c: float | None,
     declared_effect: str,
+    constitution_sha256: str,
     target_scope: str | None = None,
     anchor: Camada0ConstitutionAnchor | None = None,
     constitution_path: Path | None = None,
 ) -> bool:
-    """Valida em modo stateless e fail-closed se o digest corresponde a um recibo constitucional PASS.
-
-    Recomputa deterministicamente o recibo a partir de `phi_c`, `declared_effect`,
-    `target_scope` opcional e da âncora canônica `Camada0ConstitutionAnchor`
-    (`governance/camada0/CONSTITUTION-v1.json`), rejeitando qualquer divergência
-    de `phi_c`, efeito declarado, escopo, constituição ou veredicto não-PASS.
-    """
+    """Valida em modo stateless e fail-closed a correspondência exata do recibo constitucional PASS."""
     if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
         receipt_digest
     ):
         return False
-    expected = issue_constitutional_receipt(
-        phi_c=phi_c,
-        declared_effect=declared_effect,
-        target_scope=target_scope,
-        anchor=anchor,
-        constitution_path=constitution_path,
-    )
-    if not expected.is_valid_pass:
+    if not isinstance(constitution_sha256, str) or not _CONSTITUTION_SHA256_RE.match(
+        constitution_sha256
+    ):
         return False
-    return hmac.compare_digest(receipt_digest, expected.receipt_digest)
+    if not isinstance(declared_effect, str) or not declared_effect.strip():
+        return False
+    if target_scope is not None and (not isinstance(target_scope, str) or not target_scope.strip()):
+        return False
+    if evaluate_phi_c_boundary(phi_c) is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    if anchor is not None:
+        resolved_anchor = anchor
+    else:
+        try:
+            resolved_anchor = Camada0ConstitutionAnchor.load_canonical(constitution_path)
+        except ValueError:
+            return False
+
+    if not hmac.compare_digest(constitution_sha256, resolved_anchor.sha256):
+        return False
+
+    non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
+    if non_predatory.verdict is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    expected_digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=resolved_anchor.policy_id,
+        constitution_sha256=resolved_anchor.sha256,
+        phi_c=phi_c,
+        phi_c_verdict=PhiCBoundaryVerdict.PASS,
+        declared_effect=declared_effect,
+        non_predatory_verdict=PhiCBoundaryVerdict.PASS,
+        target_scope=target_scope,
+    )
+    return hmac.compare_digest(receipt_digest, expected_digest)
 
 
 @dataclass(frozen=True)
@@ -7576,13 +7629,131 @@ class OperationalGovernanceController:
                 invariant=exc.invariant or "F0-I08",
             ) from exc
 
+    def _enforce_human_escalation_budget(
+        self,
+        *,
+        target_autonomy: AutonomyStage,
+        requested_c2_level: int,
+        human_escalation_budget: Any | None = None,
+        escalation_now_unix_ms: int | None = None,
+        now: int | None = None,
+        hold_prefix: str = "stage_promotion_hold",
+        operation_label: str = "promoção de estágio",
+    ) -> None:
+        """Enforça `HumanEscalationBudget` em modo fail-closed (`HOLD`) para `ASI-2`/`ASI-3` (`C2 >= 2`)."""
+        c2_requires_budget = (
+            isinstance(requested_c2_level, int)
+            and not isinstance(requested_c2_level, bool)
+            and requested_c2_level >= 2
+        )
+        requires_escalation_budget = (
+            target_autonomy.level >= AutonomyStage.ASI_2.level or c2_requires_budget
+        )
+        if (
+            requires_escalation_budget
+            and human_escalation_budget is None
+            and self._human_escalation_tracker is None
+        ):
+            from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+            raise AgiToAsiTransitionError(
+                f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                f"HumanEscalationBudget obrigatório em HOLD para {operation_label} "
+                f"{target_autonomy.value} (C2={requested_c2_level}).",
+                reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                invariant="F0-I07",
+                missing_preconditions=("human_escalation_budget",),
+            )
+        if not (requires_escalation_budget or human_escalation_budget is not None):
+            return
+
+        from arkhe_runtime.fleet_quarantine import (
+            HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            HumanEscalationBudgetError,
+            coerce_human_escalation_tracker,
+        )
+
+        if escalation_now_unix_ms is not None:
+            resolved_now_ms = escalation_now_unix_ms
+        elif now is not None:
+            resolved_now_ms = (
+                _require_strict_int(
+                    now,
+                    "now",
+                    error_cls=AgiToAsiTransitionError,
+                    invariant="F0-I07",
+                )
+                * 1000
+            )
+        else:
+            resolved_now_ms = int(time.time() * 1000)
+
+        trackers_to_evaluate: list[Any] = []
+        if self._human_escalation_tracker is not None:
+            trackers_to_evaluate.append(self._human_escalation_tracker)
+        if (
+            human_escalation_budget is not None
+            and human_escalation_budget is not self._human_escalation_tracker
+        ):
+            try:
+                coerced_tracker = coerce_human_escalation_tracker(human_escalation_budget)
+            except HumanEscalationBudgetError as exc:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{exc.reason_code}: {exc}",
+                    reason=exc.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                ) from exc
+            if coerced_tracker is None:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                    "rastreador de HumanEscalationBudget indisponível em HOLD.",
+                    reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                )
+            trackers_to_evaluate.append(coerced_tracker)
+        for tracker in trackers_to_evaluate:
+            try:
+                escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
+            except HumanEscalationBudgetError as exc:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{exc.reason_code}: {exc}",
+                    reason=exc.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                ) from exc
+            if not escalation_decision.allowed:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{escalation_decision.reason_code}: "
+                    f"{operation_label} bloqueada em HOLD "
+                    f"(window={escalation_decision.window_escalation_count}/"
+                    f"{escalation_decision.max_escalations_per_window}, "
+                    f"pending={escalation_decision.pending_review_count}/"
+                    f"{escalation_decision.max_pending_reviews}, "
+                    f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
+                    f"{escalation_decision.review_sla_ms}).",
+                    reason=escalation_decision.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                )
+
     def prepare_action(
         self,
         request: OperationalActionRequest,
         *,
         now: int | None = None,
     ) -> ActionGateDecision:
-        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`."""
+        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`.
+
+        Regras fail-closed de transição AGI -> ASI:
+        - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
+          `OperationalActionRequest` não aceita `current_autonomy_stage` (delete-first) para
+          eliminar spoofing na borda do `ActionGate`.
+        - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
+          `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
+          e não exaurido em modo fail-closed (`HOLD`).
+        """
         if not isinstance(request, OperationalActionRequest):
             raise ActionGateRejectedError(
                 "OperationalActionRequest válido é obrigatório.",
@@ -7773,15 +7944,17 @@ class OperationalGovernanceController:
             or request.requested_c2_level != 0
             or request.non_shadow_authority_token
             or request.transition_gate_preconditions is not None
+            or request.human_escalation_budget is not None
         )
         if requires_agi_to_asi_gate:
-            current_autonomy = self._autonomy_stage
             effective_target_autonomy = (
-                detected_autonomy_stage if detected_autonomy_stage is not None else current_autonomy
+                detected_autonomy_stage
+                if detected_autonomy_stage is not None
+                else self._autonomy_stage
             )
             autonomy_transition_decision = (
                 self._agi_to_asi_transition_gate.evaluate_stage_transition(
-                    current_stage=current_autonomy,
+                    current_stage=self._autonomy_stage,
                     target_stage=effective_target_autonomy,
                     requested_c2_level=request.requested_c2_level,
                     preconditions=request.transition_gate_preconditions,
@@ -7802,21 +7975,18 @@ class OperationalGovernanceController:
                 human_escalation_budget=request.human_escalation_budget,
                 escalation_now_unix_ms=request.escalation_now_unix_ms,
                 now=decided_at,
-                context_prefix="action_gate_hold",
-                operation_label="ação operacional em estágio",
+                hold_prefix="action_gate_hold",
+                operation_label="ação operacional",
             )
-        elif (
-            self._autonomy_stage.level >= AutonomyStage.ASI_2.level
-            or request.human_escalation_budget is not None
-        ):
+        elif self._autonomy_stage.level >= AutonomyStage.ASI_2.level:
             self._enforce_human_escalation_budget(
                 target_autonomy=self._autonomy_stage,
                 requested_c2_level=request.requested_c2_level,
                 human_escalation_budget=request.human_escalation_budget,
                 escalation_now_unix_ms=request.escalation_now_unix_ms,
                 now=decided_at,
-                context_prefix="action_gate_hold",
-                operation_label="ação operacional em estágio",
+                hold_prefix="action_gate_hold",
+                operation_label="ação operacional",
             )
 
         l7_target_stage = (
@@ -8543,113 +8713,6 @@ class OperationalGovernanceController:
             revoked_token_ids=revoked,
         )
 
-    def _enforce_human_escalation_budget(
-        self,
-        *,
-        target_autonomy: AutonomyStage,
-        requested_c2_level: int,
-        human_escalation_budget: Any | None,
-        escalation_now_unix_ms: int | None,
-        now: int | None,
-        context_prefix: str = "stage_promotion_hold",
-        operation_label: str = "promoção de estágio",
-    ) -> None:
-        """Enforça `HumanEscalationBudget` fail-closed para `ASI-2/ASI-3` ou `C2 >= 2`."""
-        c2_requires_budget = (
-            isinstance(requested_c2_level, int)
-            and not isinstance(requested_c2_level, bool)
-            and requested_c2_level >= 2
-        )
-        requires_escalation_budget = (
-            target_autonomy.level >= AutonomyStage.ASI_2.level or c2_requires_budget
-        )
-        if (
-            requires_escalation_budget
-            and human_escalation_budget is None
-            and self._human_escalation_tracker is None
-        ):
-            from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
-
-            raise AgiToAsiTransitionError(
-                f"{context_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                f"HumanEscalationBudget obrigatório para {operation_label} "
-                f"{target_autonomy.value} (C2={requested_c2_level}).",
-                reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                invariant="F0-I07",
-                missing_preconditions=("human_escalation_budget",),
-            )
-        if requires_escalation_budget or human_escalation_budget is not None:
-            from arkhe_runtime.fleet_quarantine import (
-                HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                HumanEscalationBudgetError,
-                coerce_human_escalation_tracker,
-            )
-
-            if escalation_now_unix_ms is not None:
-                resolved_now_ms = escalation_now_unix_ms
-            elif now is not None:
-                resolved_now_ms = (
-                    _require_strict_int(
-                        now,
-                        "now",
-                        error_cls=AgiToAsiTransitionError,
-                        invariant="F0-I07",
-                    )
-                    * 1000
-                )
-            else:
-                resolved_now_ms = int(time.time() * 1000)
-
-            trackers_to_evaluate: list[Any] = []
-            if self._human_escalation_tracker is not None:
-                trackers_to_evaluate.append(self._human_escalation_tracker)
-            if (
-                human_escalation_budget is not None
-                and human_escalation_budget is not self._human_escalation_tracker
-            ):
-                try:
-                    coerced_tracker = coerce_human_escalation_tracker(human_escalation_budget)
-                except HumanEscalationBudgetError as exc:
-                    raise AgiToAsiTransitionError(
-                        f"{context_prefix}:{exc.reason_code}: {exc}",
-                        reason=exc.reason_code,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    ) from exc
-                if coerced_tracker is None:
-                    raise AgiToAsiTransitionError(
-                        f"{context_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                        "rastreador de HumanEscalationBudget indisponível.",
-                        reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    )
-                trackers_to_evaluate.append(coerced_tracker)
-            for tracker in trackers_to_evaluate:
-                try:
-                    escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
-                except HumanEscalationBudgetError as exc:
-                    raise AgiToAsiTransitionError(
-                        f"{context_prefix}:{exc.reason_code}: {exc}",
-                        reason=exc.reason_code,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    ) from exc
-                if not escalation_decision.allowed:
-                    raise AgiToAsiTransitionError(
-                        f"{context_prefix}:{escalation_decision.reason_code}: "
-                        f"{operation_label} bloqueada em HOLD "
-                        f"(window={escalation_decision.window_escalation_count}/"
-                        f"{escalation_decision.max_escalations_per_window}, "
-                        f"pending={escalation_decision.pending_review_count}/"
-                        f"{escalation_decision.max_pending_reviews}, "
-                        f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
-                        f"{escalation_decision.review_sla_ms}).",
-                        reason=escalation_decision.reason_code,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    )
-
     def authorize_stage_promotion(
         self,
         *,
@@ -8676,6 +8739,21 @@ class OperationalGovernanceController:
         antes de avaliar qualquer promoção de estágio ou o estado `self._authority_status`;
         caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
         `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
+
+        Contrato de vinculação de época e digests de transição (`AuthorityToken` não-shadow):
+        - Quando `self._kill_switch_provider is not None`, `self._last_kill_switch_epoch` é a
+          época autoritativa: se `authority_expected_epoch_id is None`, impõe
+          `effective_expected_epoch_id = self._last_kill_switch_epoch`; se
+          `authority_expected_epoch_id` explícito divergir de `self._last_kill_switch_epoch`,
+          rejeita fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+        - Após obter `AgiToAsiTransitionDecision` de `evaluate_stage_transition()` (e
+          `evaluate_authority_token_emission()`), todos os digests de transição do
+          `non_shadow_authority_token` (`transition_preconditions_digest`,
+          `go_no_go_snapshot_digest`, `aaca_receipt_ref_digest`, `constitution_sha256`,
+          `cascade_revocation_sla_digest` e `asi3_supervised_rsi_evidence_digest`) devem
+          coincidir em tempo constante (`hmac.compare_digest`) com os da decisão atual;
+          qualquer divergência rejeita fail-closed com
+          `AuthorityTokenError("authority_token_transition_digest_mismatch: ...")`.
         """
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         self.enforce_kill_switch(now=decided_at)
@@ -8733,11 +8811,33 @@ class OperationalGovernanceController:
                         revoked_pubkeys=self._key_registry.revoked_pubkeys,
                     )
                 )
-                effective_expected_epoch_id = (
-                    non_shadow_authority_token.epoch_id
-                    if authority_expected_epoch_id is None
-                    else authority_expected_epoch_id
-                )
+                if isinstance(non_shadow_authority_token.token_id, str) and (
+                    non_shadow_authority_token.token_id in self._revoked_token_ids
+                    or non_shadow_authority_token.token_id in self._revoked_authority_token_ids
+                ):
+                    raise AuthorityTokenError(
+                        f"authority_token_revoked: token "
+                        f"'{non_shadow_authority_token.token_id}' is revoked."
+                    )
+                if self._kill_switch_provider is not None:
+                    if authority_expected_epoch_id is not None and (
+                        isinstance(authority_expected_epoch_id, bool)
+                        or not isinstance(authority_expected_epoch_id, int)
+                        or authority_expected_epoch_id != self._last_kill_switch_epoch
+                    ):
+                        raise AuthorityTokenError(
+                            f"authority_token_epoch_mismatch: "
+                            f"authority_expected_epoch_id={authority_expected_epoch_id!r} "
+                            f"diverge da época autoritativa do GlobalKillSwitch "
+                            f"(expected={self._last_kill_switch_epoch})."
+                        )
+                    effective_expected_epoch_id: Any = self._last_kill_switch_epoch
+                else:
+                    effective_expected_epoch_id = (
+                        non_shadow_authority_token.epoch_id
+                        if authority_expected_epoch_id is None
+                        else authority_expected_epoch_id
+                    )
                 effective_asi3_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
                 if isinstance(asi3_supervised_rsi_evidence, Asi3SupervisedRsiEvidence):
                     effective_asi3_rsi_evidence = asi3_supervised_rsi_evidence
@@ -8795,24 +8895,95 @@ class OperationalGovernanceController:
                 human_escalation_budget=human_escalation_budget,
                 escalation_now_unix_ms=escalation_now_unix_ms,
                 now=now,
-                context_prefix="stage_promotion_hold",
+                hold_prefix="stage_promotion_hold",
                 operation_label="promoção de estágio",
             )
-            self._agi_to_asi_transition_gate.evaluate_stage_transition(
+            transition_decision = self._agi_to_asi_transition_gate.evaluate_stage_transition(
                 current_stage=self._autonomy_stage,
                 target_stage=target_autonomy,
                 requested_c2_level=requested_c2_level,
                 preconditions=transition_gate_preconditions,
                 asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
             )
+            emission_decision: AgiToAsiTransitionDecision | None = None
             if require_non_shadow:
-                self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
-                    shadow_only=False,
-                    autonomy_stage=target_autonomy,
-                    requested_c2_level=requested_c2_level,
-                    preconditions=transition_gate_preconditions,
-                    asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
+                emission_decision = (
+                    self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
+                        shadow_only=False,
+                        autonomy_stage=target_autonomy,
+                        requested_c2_level=requested_c2_level,
+                        preconditions=transition_gate_preconditions,
+                        asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
+                    )
                 )
+            if has_authority_token:
+                active_decision = (
+                    transition_decision
+                    if transition_decision.non_shadow_authority_allowed
+                    else emission_decision
+                )
+                if active_decision is None:
+                    raise AuthorityTokenError(
+                        "authority_token_transition_digest_mismatch: decisão de transição "
+                        "indisponível para validação cruzada de AuthorityToken."
+                    )
+                required_digest_pairs: tuple[tuple[str, Any, Any], ...] = (
+                    (
+                        "transition_preconditions_digest",
+                        non_shadow_authority_token.transition_preconditions_digest,
+                        active_decision.preconditions_digest,
+                    ),
+                    (
+                        "go_no_go_snapshot_digest",
+                        non_shadow_authority_token.go_no_go_snapshot_digest,
+                        active_decision.go_no_go_snapshot_digest,
+                    ),
+                    (
+                        "aaca_receipt_ref_digest",
+                        non_shadow_authority_token.aaca_receipt_ref_digest,
+                        active_decision.aaca_receipt_ref_digest,
+                    ),
+                    (
+                        "constitution_sha256",
+                        non_shadow_authority_token.constitution_sha256,
+                        active_decision.constitution_sha256,
+                    ),
+                )
+                for field_name, token_digest, decision_digest in required_digest_pairs:
+                    if (
+                        not isinstance(token_digest, str)
+                        or not isinstance(decision_digest, str)
+                        or not hmac.compare_digest(token_digest, decision_digest)
+                    ):
+                        raise AuthorityTokenError(
+                            f"authority_token_transition_digest_mismatch: {field_name} "
+                            f"do AuthorityToken '{non_shadow_authority_token.token_id}' "
+                            f"diverge da decisão atual do AgiToAsiTransitionGate."
+                        )
+                conditional_digest_pairs: tuple[tuple[str, Any, Any], ...] = (
+                    (
+                        "cascade_revocation_sla_digest",
+                        non_shadow_authority_token.cascade_revocation_sla_digest,
+                        active_decision.cascade_revocation_sla_digest,
+                    ),
+                    (
+                        "asi3_supervised_rsi_evidence_digest",
+                        non_shadow_authority_token.asi3_supervised_rsi_evidence_digest,
+                        active_decision.asi3_supervised_rsi_evidence_digest,
+                    ),
+                )
+                for field_name, token_digest, decision_digest in conditional_digest_pairs:
+                    if token_digest is not None or decision_digest is not None:
+                        if (
+                            not isinstance(token_digest, str)
+                            or not isinstance(decision_digest, str)
+                            or not hmac.compare_digest(token_digest, decision_digest)
+                        ):
+                            raise AuthorityTokenError(
+                                f"authority_token_transition_digest_mismatch: {field_name} "
+                                f"do AuthorityToken '{non_shadow_authority_token.token_id}' "
+                                f"diverge da decisão atual do AgiToAsiTransitionGate."
+                            )
             next_autonomy_stage = target_autonomy
 
         if not isinstance(promotion_gate, CapabilityVsAuthorityGate):
@@ -8870,7 +9041,14 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`."""
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`.
+
+        Contrato de vinculação de época (`GlobalKillSwitch`):
+        - Após `self.enforce_kill_switch(...)`, quando `self._kill_switch_provider is not None`,
+          `self._last_kill_switch_epoch` é a época autoritativa e `epoch_id` deve ser inteiro
+          estrito igual a `self._last_kill_switch_epoch`; qualquer divergência rejeita
+          fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+        """
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
             if isinstance(issued_at_unix_secs, (int, float))
@@ -8891,6 +9069,16 @@ class OperationalGovernanceController:
             AuthorityToken,
             AuthorityTokenError,
         )
+
+        if self._kill_switch_provider is not None and (
+            isinstance(epoch_id, bool)
+            or not isinstance(epoch_id, int)
+            or epoch_id != self._last_kill_switch_epoch
+        ):
+            raise AuthorityTokenError(
+                f"authority_token_epoch_mismatch: epoch_id={epoch_id!r} diverge da época "
+                f"autoritativa do GlobalKillSwitch (expected={self._last_kill_switch_epoch})."
+            )
 
         if (
             isinstance(shadow_only, bool)

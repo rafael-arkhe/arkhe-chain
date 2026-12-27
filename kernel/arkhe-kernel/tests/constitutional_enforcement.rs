@@ -2276,3 +2276,88 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
         ))
     ));
 }
+
+#[test]
+fn test_strict_constitutional_enforcer_contract_enforces_phi_c_and_camada0_signals() {
+    use arkhe_kernel::constitutional::{
+        attach_constitutional_signals, strict_constitutional_enforcer,
+    };
+
+    let enforcer = strict_constitutional_enforcer();
+    let pol = policy();
+
+    for (label, intent_type, effect) in [
+        (
+            "release",
+            WorkIntentType::ReleaseSoftware,
+            "prepare_release",
+        ),
+        (
+            "agent",
+            WorkIntentType::AgentRegistration,
+            "prepare_evidence_bundle",
+        ),
+    ] {
+        let (mut intent, worker, _, _, _, _, _) = admitted_fixture(intent_type, 100, vec![], false);
+        intent.request_identity =
+            RequestIdentity::new(format!("strict-{label}-missing").as_bytes());
+        intent.context.retain(|entry| {
+            !matches!(
+                entry.kind,
+                ContextKind::Named(ref name)
+                    if name.starts_with(PHI_C_SIGNAL_PREFIX)
+                        || name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+            )
+        });
+
+        let missing_ctx = ConstitutionalContext {
+            operation_class: OperationClass::from_intent_type(&intent.intent_type),
+            intent: &intent,
+            worker_record: Some(&worker),
+            policy_id: pol.policy_id.as_str(),
+            policy_digest: pol.policy_digest,
+            evidence_admitted: true,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(150),
+            signals: verified_signals(),
+        };
+        let (verdict_missing, outcomes_missing) = enforcer.evaluate_outcomes(&missing_ctx);
+        assert!(
+            matches!(verdict_missing, ConstitutionalVerdict::Denied { .. }),
+            "strict_constitutional_enforcer deve negar omissão de sinais para '{label}', obtido: {verdict_missing:?}"
+        );
+        assert_eq!(
+            outcomes_missing.get(&ArkheInvariant::InvArkhe17),
+            Some(&VerificationOutcome::Inconclusive),
+            "INV-ARKHE-17 deve retornar Inconclusive sem sinais para '{label}'"
+        );
+
+        intent.request_identity = RequestIdentity::new(format!("strict-{label}-valid").as_bytes());
+        attach_constitutional_signals(&mut intent, 0.85, effect);
+        let valid_ctx = ConstitutionalContext {
+            operation_class: OperationClass::from_intent_type(&intent.intent_type),
+            intent: &intent,
+            worker_record: Some(&worker),
+            policy_id: pol.policy_id.as_str(),
+            policy_digest: pol.policy_digest,
+            evidence_admitted: true,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(150),
+            signals: verified_signals(),
+        };
+        let (verdict_valid, outcomes_valid) = enforcer.evaluate_outcomes(&valid_ctx);
+        assert!(
+            matches!(verdict_valid, ConstitutionalVerdict::Allowed { .. }),
+            "strict_constitutional_enforcer deve aprovar sinais válidos para '{label}', obtido: {verdict_valid:?}"
+        );
+        assert_eq!(
+            outcomes_valid.get(&ArkheInvariant::InvArkhe17),
+            Some(&VerificationOutcome::Pass),
+            "INV-ARKHE-17 deve retornar Pass com sinais válidos para '{label}'"
+        );
+    }
+}

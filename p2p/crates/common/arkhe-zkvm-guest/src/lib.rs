@@ -1,6 +1,7 @@
 use arkhe_pqc_core::MlDsa65PublicKey;
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha3::{Digest as Sha3Digest, Keccak256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
@@ -11,7 +12,11 @@ pub const AFIR_INFERENCE_FIPS204_CONTEXT: &[u8] = b"arkhe-afir-v2";
 pub const VALIDATOR_SET_DOMAIN: &str = "ARKHE:OPENCLAW:VALIDATOR_SET:v1";
 pub const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v2";
 pub const QUORUM_CERTIFICATE_DOMAIN: &str = "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1";
-pub const AFIR_RECEIPT_DOMAIN: &[u8] = b"ARKHE:AFIR:INFERENCE_CLAIM:v1";
+/// Domínio canônico do payload assinado de um recibo AFiR v2
+/// (paridade estrita com `arkhe_afir::AfirReceipt::compute_signing_payload`).
+pub const AFIR_RECEIPT_V2_DOMAIN: &[u8] = b"AFIR:RECEIPT:v2:";
+/// Versão canônica do protocolo de recibo AFiR verificada no guest zkVM.
+pub const AFIR_RECEIPT_VERSION: u8 = 2;
 pub const TDX_REPORT_DATA_DOMAIN: &[u8] = b"ARKHE:TDX:INFERENCE_CLAIM:v1";
 pub const ZKML_PUBLIC_INPUTS_DOMAIN: &[u8] = b"ARKHE:ZKML:INFERENCE_CLAIM:v1";
 
@@ -115,6 +120,13 @@ pub enum GuestError {
 
 pub fn hash_blake3(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
+}
+
+/// Calcula o resumo canônico **Keccak-256** (EVM `keccak256(...)`), utilizado para
+/// `model_weights_cid_hash = keccak256(bytes(model_weights_cid))` em paridade estrita com
+/// `contracts/p2p/InferenceAttestation.sol:151-153`.
+pub fn hash_keccak256(data: &[u8]) -> [u8; 32] {
+    Keccak256::digest(data).into()
 }
 
 pub fn hash_domain(domain: &str, data: &[u8]) -> [u8; 32] {
@@ -745,6 +757,7 @@ pub enum GuestProvenanceRoute {
 
 /// Colateral Intel TDX DCAP estruturado exigido para validação criptográfica em guest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TdxQuoteCollateralInput {
     /// Cadeia de certificados PCK (PEM ou DER) vinculada ao Intel Root CA fixado.
     pub pck_certificate_chain: Vec<u8>,
@@ -770,6 +783,7 @@ pub struct TdxQuoteCollateralInput {
 
 /// Entrada estruturada de verificação ZKML com chave de verificação fixada e compromisso público.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZkmlVerificationInput {
     /// Identificador do sistema de prova (ex.: `"Halo2-KZG"`, `"RISC0-STARK"`).
     pub proof_system: String,
@@ -781,11 +795,41 @@ pub struct ZkmlVerificationInput {
     pub public_inputs_commitment: [u8; 32],
 }
 
+/// Campos estruturados de um recibo AFiR v2 (`arkhe_afir::AfirReceipt`) para verificação
+/// criptográfica determinística da assinatura ML-DSA-65 dentro do guest zkVM.
+///
+/// Contrato de entrada fechado (`#[serde(deny_unknown_fields)]`, alinhamento AACA F0.1):
+/// - `version` deve ser [`AFIR_RECEIPT_VERSION`] (`2`).
+/// - `nonce` não pode ser todo zerado.
+/// - `keccak256(bytes(model_weights_cid))` deve coincidir com
+///   [`InferenceClaimInput::model_weights_cid_hash`] (paridade estrita com
+///   `contracts/p2p/InferenceAttestation.sol:151-153`).
+/// - A assinatura ML-DSA-65 (`signature_or_evidence`) sob contexto FIPS 204
+///   [`AFIR_INFERENCE_FIPS204_CONTEXT`] (`b"arkhe-afir-v2"`) é verificada sobre o payload
+///   canônico `b"AFIR:RECEIPT:v2:"` emitido por `AfirSigner::issue_receipt`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AfirReceiptClaimInput {
+    pub version: u8,
+    pub session_id: String,
+    pub sequence_number: u64,
+    pub timestamp: u64,
+    pub nonce: [u8; 16],
+    pub model_weights_cid: String,
+    pub input_digest: [u8; 32],
+    pub output_digest: [u8; 32],
+}
+
+/// Contrato de entrada fechado (`#[serde(deny_unknown_fields)]`, alinhamento AACA F0.1) para
+/// reivindicações de atestação de inferência verificadas pelo guest zkVM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceClaimInput {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
     pub inference_root: [u8; 32],
+    /// Resumo canônico **Keccak-256** de `model_weights_cid` (`keccak256(bytes(model_weights_cid))`),
+    /// em paridade estrita com `contracts/p2p/InferenceAttestation.sol:151-153`.
     pub model_weights_cid_hash: [u8; 32],
     pub provenance_route: GuestProvenanceRoute,
     pub proof_digest: [u8; 32],
@@ -793,17 +837,23 @@ pub struct InferenceClaimInput {
     pub prover_pubkey: Vec<u8>,
     pub signature_or_evidence: Vec<u8>,
     #[serde(default)]
+    pub afir_receipt: Option<AfirReceiptClaimInput>,
+    #[serde(default)]
     pub tdx_collateral: Option<TdxQuoteCollateralInput>,
     #[serde(default)]
     pub zkml_input: Option<ZkmlVerificationInput>,
 }
 
+/// Valores públicos ABI-codificados emitidos no journal do guest zkVM para
+/// `contracts/p2p/InferenceAttestation.sol`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferencePublicValues {
     pub header: GuestJournalHeader,
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
     pub inference_root: [u8; 32],
+    /// Resumo canônico **Keccak-256** de `model_weights_cid` (`keccak256(bytes(model_weights_cid))`),
+    /// verificado on-chain por `InferenceAttestation.sol:151-153` (`ModelWeightsCidMismatch`).
     pub model_weights_cid_hash: [u8; 32],
     pub provenance_route: GuestProvenanceRoute,
     pub proof_digest: [u8; 32],
@@ -812,9 +862,12 @@ pub struct InferencePublicValues {
 }
 
 impl InferencePublicValues {
+    /// Tamanho exato em bytes do journal ABI-codificado (10 palavras de 32 bytes = 320 bytes).
+    pub const ABI_ENCODED_LEN: usize = GUEST_JOURNAL_HEADER_ABI_LEN + 8 * 32;
+
     /// Codificação Solidity ABI alinhada a `InferenceAttestation.InferencePublicValues` (10 x 32 bytes).
     pub fn abi_encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(GUEST_JOURNAL_HEADER_ABI_LEN + 8 * 32);
+        let mut out = Vec::with_capacity(Self::ABI_ENCODED_LEN);
         out.extend_from_slice(&self.header.abi_encode());
         out.extend_from_slice(&abi_word_u64(self.chain_id));
         out.extend_from_slice(&abi_word_address(&self.verifying_contract));
@@ -826,23 +879,131 @@ impl InferencePublicValues {
         out.extend_from_slice(&self.prover_pubkey_hash);
         out
     }
+
+    /// Decodifica um journal ABI de 320 bytes alinhado a `InferenceAttestation.InferencePublicValues`.
+    pub fn abi_decode(bytes: &[u8]) -> Result<Self, GuestError> {
+        if bytes.len() != Self::ABI_ENCODED_LEN {
+            return Err(GuestError::InvalidInferenceClaim(format!(
+                "tamanho do journal ABI de inferência inválido: esperado {} bytes, obtido {}",
+                Self::ABI_ENCODED_LEN,
+                bytes.len()
+            )));
+        }
+        let header = GuestJournalHeader::abi_decode_prefix(bytes)?;
+        let word = |idx: usize| -> &[u8] { &bytes[idx * 32..(idx + 1) * 32] };
+
+        let chain_word = word(2);
+        if chain_word[..24].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidInferenceClaim(
+                "palavra ABI chainId excede u64".into(),
+            ));
+        }
+        let chain_id = u64::from_be_bytes(chain_word[24..32].try_into().unwrap());
+
+        let contract_word = word(3);
+        if contract_word[..12].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidInferenceClaim(
+                "palavra ABI verifyingContract possui padding não zerado".into(),
+            ));
+        }
+        let mut verifying_contract = [0u8; 20];
+        verifying_contract.copy_from_slice(&contract_word[12..32]);
+
+        let mut inference_root = [0u8; 32];
+        inference_root.copy_from_slice(word(4));
+        let mut model_weights_cid_hash = [0u8; 32];
+        model_weights_cid_hash.copy_from_slice(word(5));
+
+        let route_word = word(6);
+        if route_word[..31].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidInferenceClaim(
+                "palavra ABI provenanceRoute possui padding não zerado".into(),
+            ));
+        }
+        let provenance_route = match route_word[31] {
+            0 => GuestProvenanceRoute::AfirDefault,
+            1 => GuestProvenanceRoute::TeeAccelerated,
+            2 => GuestProvenanceRoute::ZkmlCertified,
+            other => {
+                return Err(GuestError::InvalidInferenceClaim(format!(
+                    "valor de provenanceRoute desconhecido no journal ABI: {other}"
+                )));
+            }
+        };
+
+        let mut proof_digest = [0u8; 32];
+        proof_digest.copy_from_slice(word(7));
+        let mut measurement_digest = [0u8; 32];
+        measurement_digest.copy_from_slice(word(8));
+        let mut prover_pubkey_hash = [0u8; 32];
+        prover_pubkey_hash.copy_from_slice(word(9));
+
+        Ok(Self {
+            header,
+            chain_id,
+            verifying_contract,
+            inference_root,
+            model_weights_cid_hash,
+            provenance_route,
+            proof_digest,
+            measurement_digest,
+            prover_pubkey_hash,
+        })
+    }
 }
 
-pub fn afir_claim_payload(
-    chain_id: u64,
-    verifying_contract: &[u8; 20],
+fn put_u32_be_field(
+    out: &mut Vec<u8>,
+    field_name: &'static str,
+    field: &[u8],
+) -> Result<(), GuestError> {
+    let len = u32::try_from(field.len()).map_err(|_| {
+        GuestError::InvalidInferenceClaim(format!(
+            "campo `{field_name}` do recibo AFiR v2 excede o comprimento máximo u32"
+        ))
+    })?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(field);
+    Ok(())
+}
+
+/// Constrói o payload binário canônico assinado de um recibo AFiR v2 (`b"AFIR:RECEIPT:v2:"`),
+/// byte-a-byte idêntico a `arkhe_afir::AfirReceipt::compute_signing_payload`.
+pub fn afir_receipt_v2_signing_payload(
+    receipt: &AfirReceiptClaimInput,
     inference_root: &[u8; 32],
-    model_weights_cid_hash: &[u8; 32],
-    proof_digest: &[u8; 32],
-) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(AFIR_RECEIPT_DOMAIN.len() + 8 + 20 + 96);
-    payload.extend_from_slice(AFIR_RECEIPT_DOMAIN);
-    payload.extend_from_slice(&chain_id.to_be_bytes());
-    payload.extend_from_slice(verifying_contract);
-    payload.extend_from_slice(inference_root);
-    payload.extend_from_slice(model_weights_cid_hash);
-    payload.extend_from_slice(proof_digest);
-    payload
+    prover_pubkey: &[u8],
+) -> Result<Vec<u8>, GuestError> {
+    let mut data = Vec::with_capacity(
+        AFIR_RECEIPT_V2_DOMAIN.len()
+            + 4
+            + receipt.session_id.len()
+            + 8
+            + 8
+            + 16
+            + 4
+            + receipt.model_weights_cid.len()
+            + 32
+            + 32
+            + 32
+            + 4
+            + prover_pubkey.len(),
+    );
+    data.extend_from_slice(AFIR_RECEIPT_V2_DOMAIN);
+    put_u32_be_field(&mut data, "session_id", receipt.session_id.as_bytes())?;
+    data.extend_from_slice(&receipt.sequence_number.to_be_bytes());
+    data.extend_from_slice(&receipt.timestamp.to_be_bytes());
+    data.extend_from_slice(&receipt.nonce);
+    put_u32_be_field(
+        &mut data,
+        "model_weights_cid",
+        receipt.model_weights_cid.as_bytes(),
+    )?;
+    data.extend_from_slice(&receipt.input_digest);
+    data.extend_from_slice(&receipt.output_digest);
+    data.extend_from_slice(inference_root);
+    put_u32_be_field(&mut data, "signer_public_key", prover_pubkey)?;
+    Ok(data)
 }
 
 /// Deriva o `report_data` canônico de 64 bytes esperado em cotações Intel TDX DCAP,
@@ -885,6 +1046,11 @@ pub fn zkml_public_inputs_commitment(
 pub fn verify_inference_claim(
     input: &InferenceClaimInput,
 ) -> Result<InferencePublicValues, GuestError> {
+    if input.chain_id == 0 || input.verifying_contract == [0u8; 20] {
+        return Err(GuestError::InvalidInferenceClaim(
+            "chain_id ou verifying_contract zerado na reivindicação de inferência".into(),
+        ));
+    }
     if input.inference_root == [0u8; 32] || input.proof_digest == [0u8; 32] {
         return Err(GuestError::InvalidInferenceClaim(
             "raiz de inferência ou resumo de prova vazio".into(),
@@ -905,16 +1071,47 @@ pub fn verify_inference_claim(
                     "tamanho inválido de chave ou assinatura ML-DSA-65 para AFiR".into(),
                 ));
             }
+            if hash_blake3(&input.signature_or_evidence) != input.proof_digest {
+                return Err(GuestError::InvalidInferenceClaim(
+                    "proof_digest diverge do resumo BLAKE3 da assinatura ML-DSA-65 do recibo AFiR"
+                        .into(),
+                ));
+            }
+            let receipt = input.afir_receipt.as_ref().ok_or_else(|| {
+                GuestError::InvalidInferenceClaim(
+                    "campos estruturados do recibo AFiR v2 (`afir_receipt`) ausentes".into(),
+                )
+            })?;
+            if receipt.version != AFIR_RECEIPT_VERSION {
+                return Err(GuestError::InvalidInferenceClaim(format!(
+                    "versão de recibo AFiR não suportada: esperado {}, obtido {}",
+                    AFIR_RECEIPT_VERSION, receipt.version
+                )));
+            }
+            if receipt.nonce == [0u8; 16] {
+                return Err(GuestError::InvalidInferenceClaim(
+                    "nonce do recibo AFiR v2 não pode ser composto apenas por zeros".into(),
+                ));
+            }
+            if receipt.model_weights_cid.is_empty() {
+                return Err(GuestError::InvalidInferenceClaim(
+                    "model_weights_cid do recibo AFiR v2 não pode ser vazio".into(),
+                ));
+            }
+            let expected_cid_hash = hash_keccak256(receipt.model_weights_cid.as_bytes());
+            if input.model_weights_cid_hash != expected_cid_hash {
+                return Err(GuestError::InvalidInferenceClaim(
+                    "model_weights_cid_hash diverge de keccak256(bytes(model_weights_cid))".into(),
+                ));
+            }
             let pk = MlDsa65PublicKey::from_bytes(&input.prover_pubkey).map_err(|_| {
                 GuestError::InvalidInferenceClaim("chave pública ML-DSA-65 malformada".into())
             })?;
-            let payload = afir_claim_payload(
-                input.chain_id,
-                &input.verifying_contract,
+            let payload = afir_receipt_v2_signing_payload(
+                receipt,
                 &input.inference_root,
-                &input.model_weights_cid_hash,
-                &input.proof_digest,
-            );
+                &input.prover_pubkey,
+            )?;
             if pk
                 .verify(
                     &payload,
@@ -924,7 +1121,7 @@ pub fn verify_inference_claim(
                 .is_err()
             {
                 return Err(GuestError::InvalidInferenceClaim(
-                    "assinatura ML-DSA-65 do recibo AFiR falhou".into(),
+                    "assinatura ML-DSA-65 do recibo AFiR v2 falhou".into(),
                 ));
             }
         }
@@ -1110,6 +1307,7 @@ fn verify_zkml_claim(input: &InferenceClaimInput) -> Result<(), GuestError> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum GuestRequest {
     SettlementBatch(SettlementBatchInput),
     BftQuorum(BftQuorumInput),

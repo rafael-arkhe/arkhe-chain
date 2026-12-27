@@ -84,9 +84,11 @@ jobs:
             echo "::error::Caminho de testes não encontrado: '${INPUT_TESTS_PATH}' nem '${INPUT_PACKAGE_DIR}/${INPUT_TESTS_PATH}'."
             exit 1
           fi
-          echo "package_dir=${INPUT_PACKAGE_DIR}" >> "${GITHUB_OUTPUT}"
-          echo "tests_path=${resolved_tests}" >> "${GITHUB_OUTPUT}"
-          echo "python_version=${INPUT_PYTHON_VERSION}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "package_dir=${INPUT_PACKAGE_DIR}"
+            echo "tests_path=${resolved_tests}"
+            echo "python_version=${INPUT_PYTHON_VERSION}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Configurar Python (${{ inputs.python_version }})
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
