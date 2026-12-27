@@ -49,8 +49,14 @@ route:
 inhibit_rules:
   - source_matchers:
       - severity="critical"
+      - soc!="true"
+      - slo=~".+"
+      - service_name=~".+"
     target_matchers:
       - severity="warning"
+      - soc!="true"
+      - slo=~".+"
+      - service_name=~".+"
     equal: ["service_name", "slo"]
 
 receivers:
