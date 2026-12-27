@@ -11,8 +11,9 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn run_eval_worker_from_path(dataset_path: &Path, tag: &str) -> String {
     let tmp_dir =
@@ -530,4 +531,108 @@ fn eval_worker_v2_suite_digest_matches_baseline_json() {
         actual_digest, expected_digest,
         "suite_digest emitido por arkhe-eval-worker divergiu de cognition/benchmarks/v2/baseline.json"
     );
+}
+
+#[test]
+fn eval_worker_rejects_unknown_fields_duplicate_keys_and_nfc_collisions() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-eval-worker");
+
+    // 1. `--single-seed --case-json` com campo extra desconhecido deve falhar fail-closed.
+    let case_extra_field = r#"{"case_id":"strict-extra","protocol":"gwt_hot","lesion_target":"none","seed_count":32,"initial_seed":1,"expect_fail_closed":false,"tau_status":"DerivadoSimulacaoEmMemoria","unexpected_field":true}"#;
+    let out_extra = Command::new(bin)
+        .args([
+            "--single-seed",
+            "--seed-index",
+            "0",
+            "--case-json",
+            case_extra_field,
+        ])
+        .output()
+        .expect("executar arkhe-eval-worker --case-json com campo extra");
+    assert!(
+        !out_extra.status.success(),
+        "--case-json com campo extra desconhecido deve retornar saída não-zero"
+    );
+
+    // 2. `--single-seed --case-json` com chave duplicada deve falhar fail-closed.
+    let case_dup_key = r#"{"case_id":"strict-dup","protocol":"gwt_hot","lesion_target":"none","seed_count":32,"seed_count":19,"initial_seed":1,"expect_fail_closed":false,"tau_status":"DerivadoSimulacaoEmMemoria"}"#;
+    let out_dup = Command::new(bin)
+        .args([
+            "--single-seed",
+            "--seed-index",
+            "0",
+            "--case-json",
+            case_dup_key,
+        ])
+        .output()
+        .expect("executar arkhe-eval-worker --case-json com chave duplicada");
+    assert!(
+        !out_dup.status.success(),
+        "--case-json com chave duplicada deve retornar saída não-zero"
+    );
+    let stderr_dup = String::from_utf8_lossy(&out_dup.stderr);
+    assert!(
+        stderr_dup.contains("chave JSON duplicada"),
+        "erro esperado de chave duplicada em --case-json, obteve: {stderr_dup}"
+    );
+
+    // 3. `--single-seed --case-json` com colisão Unicode NFC (`caf\u{00e9}` vs `cafe\u{0301}`)
+    //    deve falhar fail-closed por chave duplicada antes da desserialização tipada.
+    let case_nfc = "{\"case_id\":\"strict-nfc\",\"protocol\":\"gwt_hot\",\"lesion_target\":\"none\",\"seed_count\":32,\"initial_seed\":1,\"expect_fail_closed\":false,\"tau_status\":\"DerivadoSimulacaoEmMemoria\",\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
+    let out_nfc = Command::new(bin)
+        .args([
+            "--single-seed",
+            "--seed-index",
+            "0",
+            "--case-json",
+            case_nfc,
+        ])
+        .output()
+        .expect("executar arkhe-eval-worker --case-json com colisão NFC");
+    assert!(
+        !out_nfc.status.success(),
+        "--case-json com colisão NFC deve retornar saída não-zero"
+    );
+    let stderr_nfc = String::from_utf8_lossy(&out_nfc.stderr);
+    assert!(
+        stderr_nfc.contains("chave JSON duplicada"),
+        "erro esperado de colisão NFC em --case-json, obteve: {stderr_nfc}"
+    );
+
+    // 4. Modo interativo (stdin) com chave duplicada e com colisão NFC deve falhar fail-closed.
+    for (label, payload) in [
+        (
+            "stdin-duplicate-key",
+            "{\"id\":\"req-1\",\"id\":\"req-2\",\"task\":{\"kind\":\"arithmetic_expression\",\"expression\":\"1 + 1\"},\"observations\":[]}\n",
+        ),
+        (
+            "stdin-nfc-collision",
+            "{\"id\":\"req-nfc\",\"task\":{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2},\"observations\":[]}\n",
+        ),
+    ] {
+        let mut child = Command::new(bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("falha ao iniciar worker interativo ({label}): {e}"));
+        {
+            let mut stdin = child.stdin.take().expect("stdin do worker");
+            stdin
+                .write_all(payload.as_bytes())
+                .unwrap_or_else(|e| panic!("falha ao gravar stdin ({label}): {e}"));
+        }
+        let output = child
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("falha ao aguardar worker ({label}): {e}"));
+        assert!(
+            !output.status.success(),
+            "stdin ({label}) deve encerrar com saída não-zero fail-closed"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("chave JSON duplicada"),
+            "stdin ({label}) deve reportar chave JSON duplicada, obteve: {stderr}"
+        );
+    }
 }

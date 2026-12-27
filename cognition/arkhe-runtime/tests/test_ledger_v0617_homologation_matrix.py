@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""Suíte consumidora da matriz verificável de homologação G0–G12 do LedgerV0616 (v0.6.17).
+
+Valida integralmente (sem mocks de autoridade, trava ou persistência):
+  - Disciplina epistêmica estrita:
+    ``IMPLEMENTED != STATIC_VERIFIED != TESTED_PASS != HOMOLOGATED`` e
+    ``READY_FOR_INTEGRATION_TESTING != INTEGRATION_TESTS_PASSED != HOMOLOGATED_WITH_SCOPE != FROZEN``;
+    ``agi_status == "NOT_DEMONSTRATED"``.
+  - Guardrail #1: bloqueio fail-closed de ``G12`` quando qualquer pré-requisito ``G0–G11``
+    não está em ``TESTED_PASS``, rejeição de evidência declarada sem ``artifact_sha256``,
+    bloqueio de fechamento sem qualquer campo obrigatório, ``NFS/SMB = NOT_ESTABLISHED``,
+    exigência das 4 plataformas obrigatórias em ``G9``, rejeição de auto-aprovação em ``G12``
+    e inspeção real do baseline de ``ledger_v0616`` em ``main``.
+  - Compatibilidade com ``python -O`` (zero ``assert`` em ``homologation.py``) e agregação
+    determinística ``O(G + E)``.
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from arkhe_runtime.ledger_v0616 import (
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    NCA_001_CONTROLLED_PROFILE,
+    AuthorityTrustStore,
+    IntegrityError,
+    KernelFileLock,
+    NCA001GateStatus,
+    NCA001LedgerAdapter,
+    PrincipalSigner,
+    canonical_bytes,
+    evaluate_platform_lock_matrix,
+    sha256_json,
+    sign_platform_attestation,
+    strict_json_loads,
+    write_atomic_replace,
+)
+from arkhe_runtime.ledger_v0616 import homologation as hom_mod
+from arkhe_runtime.ledger_v0616.homologation import (
+    AGI_STATUS_NOT_DEMONSTRATED,
+    ALL_CHECKLIST_IDS,
+    ALL_GATE_IDS,
+    CHECKLIST_CATALOG,
+    GATE_CATALOG,
+    MANIFEST_CATALOG,
+    MANIFEST_ITEM_IDS,
+    NETWORK_FS_SUPPORT_STATUS,
+    PREREQUISITE_GATE_IDS,
+    REQUIRED_CLOSING_EVIDENCE_FIELDS,
+    REQUIRED_G9_PLATFORMS,
+    ChecklistItemState,
+    EvidenceRecord,
+    G12ApprovalRecord,
+    GateId,
+    HomologationMatrixReport,
+    PlatformDurabilityEvidence,
+    ReleaseReadinessStatus,
+    evaluate_homologation_matrix,
+    inspect_ledger_v0616_baseline,
+)
+
+_COMMIT_SHA = "98f2aba7a1234567890abcdef1234567890abcdef"
+
+
+def _sha(tag: str) -> str:
+    return sha256_json({"tag": tag})
+
+
+def _valid_evidence(
+    gate_id: GateId,
+    *,
+    state: ChecklistItemState = ChecklistItemState.TESTED_PASS,
+    suffix: str = "01",
+) -> EvidenceRecord:
+    desc = GATE_CATALOG[gate_id]
+    return EvidenceRecord(
+        evidence_id=f"ev-{gate_id.value.lower()}-{suffix}",
+        gate_id=gate_id,
+        claimed_state=state,
+        artifact_sha256=_sha(f"{gate_id.value}-{suffix}"),
+        artifact_path=f"artifacts/{gate_id.value.lower()}_{suffix}.json",
+        commit_sha=_COMMIT_SHA,
+        verifier_id="verificador-independente-ci",
+        command=f"pytest -v -k {gate_id.value.lower()}",
+        summary=f"Evidência verificada do gate {gate_id.value}.",
+        checklist_id=desc.checklist_id,
+        manifest_ids=desc.manifest_ids,
+    )
+
+
+def _all_four_g9_platforms() -> list[PlatformDurabilityEvidence]:
+    return [
+        PlatformDurabilityEvidence(
+            platform_id=plat,
+            state=ChecklistItemState.TESTED_PASS,
+            artifact_sha256=_sha(f"g9-{plat}"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id=f"runner-{plat}",
+            notes=f"Durabilidade e trava verificadas em {plat}.",
+        )
+        for plat in REQUIRED_G9_PLATFORMS
+    ]
+
+
+def _all_prereq_passing_evidence() -> list[EvidenceRecord]:
+    return [_valid_evidence(gid) for gid in PREREQUISITE_GATE_IDS]
+
+
+def _valid_independent_g12_approval(*, approved_for_freeze: bool = False) -> G12ApprovalRecord:
+    return G12ApprovalRecord(
+        author_id="autora-engenharia",
+        executor_id="executor-ci-dedicado",
+        approver_id="auditora-independente-g12",
+        scope_statement=(
+            "Escopo restrito ao LedgerV0616 em filesystems locais suportados; "
+            "NFS/SMB = NOT_ESTABLISHED; AGI = NOT_DEMONSTRATED."
+        ),
+        artifact_sha256=_sha("g12-approval"),
+        commit_sha=_COMMIT_SHA,
+        approved_for_freeze=approved_for_freeze,
+    )
+
+
+class _DiskMonotonicEpochWitness:
+    """Testemunha monotônica real em disco (sem mock) para validação de NCA001LedgerAdapter."""
+
+    def __init__(self, state_path: str) -> None:
+        self.state_path = os.path.abspath(state_path)
+        self.lock_path = self.state_path + ".lock"
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        if not os.path.exists(self.state_path):
+            write_atomic_replace(
+                self.state_path,
+                canonical_bytes({"min_epoch": 0, "history": []}),
+            )
+
+    def _read_state_unlocked(self) -> dict[str, Any]:
+        with open(self.state_path, encoding="utf-8") as fh:
+            doc = strict_json_loads(fh.read())
+        if not isinstance(doc, dict) or not isinstance(doc.get("min_epoch"), int):
+            raise IntegrityError("WITNESS_STATE_CORRUPT")
+        return doc
+
+    def read_min_epoch(self) -> int:
+        with KernelFileLock(self.lock_path, timeout_sec=5.0):
+            return int(self._read_state_unlocked()["min_epoch"])
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None:
+        with KernelFileLock(self.lock_path, timeout_sec=5.0):
+            state = self._read_state_unlocked()
+            current_min = int(state["min_epoch"])
+            if new_epoch < current_min:
+                raise IntegrityError("WITNESS_NON_MONOTONIC_ADVANCE")
+            history = list(state.get("history", []))
+            history.append({"epoch": new_epoch, "registry_digest": registry_digest})
+            write_atomic_replace(
+                self.state_path,
+                canonical_bytes({"min_epoch": new_epoch, "history": history}),
+            )
+
+
+def _make_real_pki() -> tuple[dict[str, PrincipalSigner], AuthorityTrustStore]:
+    signers = {
+        "anchor": PrincipalSigner.generate("hom-anchor-v0617", "anchor_authority"),
+        "approver": PrincipalSigner.generate("hom-approver-v0617", "recovery_approver"),
+        "observer": PrincipalSigner.generate("hom-observer-v0617", "observer"),
+        "adjudicator": PrincipalSigner.generate("hom-adjudicator-v0617", "adjudicator"),
+        "m4_gate": PrincipalSigner.generate("hom-m4-gate-v0617", "m4_gate"),
+        "orchestrator": PrincipalSigner.generate("hom-orchestrator-v0617", "orchestrator"),
+        "operator": PrincipalSigner.generate("hom-operator-v0617", "operator"),
+    }
+    ts = AuthorityTrustStore()
+    for signer in signers.values():
+        ts.register_principal(
+            principal_id=signer.principal_id,
+            public_key_hex=signer.public_key_hex(),
+            roles=[signer.role],
+            active=True,
+        )
+    return signers, ts
+
+
+# ---------------------------------------------------------------------------
+# Guardrail #1 — Testes consumidores obrigatórios
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("failing_gate", PREREQUISITE_GATE_IDS)
+@pytest.mark.parametrize(
+    "non_pass_state",
+    [
+        ChecklistItemState.IMPLEMENTED,
+        ChecklistItemState.STATIC_VERIFIED,
+        ChecklistItemState.PARTIAL,
+        ChecklistItemState.NOT_STARTED,
+        ChecklistItemState.TESTED_FAIL,
+    ],
+)
+def test_homologation_matrix_blocks_g12_when_any_prerequisite_gate_not_tested_pass(
+    failing_gate: GateId,
+    non_pass_state: ChecklistItemState,
+) -> None:
+    """Guardrail #1: qualquer pré-requisito G0–G11 fora de TESTED_PASS bloqueia G12 e FROZEN."""
+    evidence = [
+        _valid_evidence(
+            gid, state=non_pass_state if gid is failing_gate else ChecklistItemState.TESTED_PASS
+        )
+        for gid in PREREQUISITE_GATE_IDS
+    ]
+    g9_platforms = (
+        [
+            PlatformDurabilityEvidence(
+                platform_id=plat,
+                state=non_pass_state if plat == "windows_ntfs" else ChecklistItemState.TESTED_PASS,
+                artifact_sha256=_sha(f"g9-{plat}"),
+                commit_sha=_COMMIT_SHA,
+                verifier_id=f"runner-{plat}",
+            )
+            for plat in REQUIRED_G9_PLATFORMS
+        ]
+        if failing_gate is GateId.G9
+        else _all_four_g9_platforms()
+    )
+
+    report = evaluate_homologation_matrix(
+        evidence,
+        g9_platforms=g9_platforms,
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+    assert report.readiness_status not in {
+        ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE,
+        ReleaseReadinessStatus.FROZEN,
+    }
+    assert any(
+        reason.startswith("G12_BLOCKED_PREREQUISITE_NOT_TESTED_PASS:")
+        and failing_gate.value in reason
+        for reason in report.gates[GateId.G12].blocking_reasons
+    )
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+def test_homologation_matrix_rejects_declared_only_evidence_without_artifact_sha256() -> None:
+    """Guardrail #1: evidência declarada sem artifact_sha256 válido é rejeitada fail-closed."""
+    evidence = _all_prereq_passing_evidence()
+    # Substitui G4 por evidência declarada sem artifact_sha256
+    evidence = [rec for rec in evidence if rec.gate_id is not GateId.G4]
+    evidence.append(
+        EvidenceRecord(
+            evidence_id="ev-g4-declared-only",
+            gate_id=GateId.G4,
+            claimed_state=ChecklistItemState.TESTED_PASS,
+            artifact_sha256=None,
+            artifact_path="artifacts/g4_declared.json",
+            commit_sha=_COMMIT_SHA,
+            verifier_id="declaracao-manual",
+            command="manual",
+            summary="Apenas declarado sem hash SHA-256.",
+            declared_only=True,
+        )
+    )
+
+    report = evaluate_homologation_matrix(
+        evidence,
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+
+    assert report.gates[GateId.G4].state is ChecklistItemState.BLOCKED
+    assert (
+        "DECLARED_ONLY_EVIDENCE_WITHOUT_ARTIFACT_SHA256" in report.gates[GateId.G4].blocking_reasons
+    )
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "evidence_id",
+        "artifact_sha256",
+        "artifact_path",
+        "commit_sha",
+        "verifier_id",
+        "command",
+        "summary",
+    ],
+)
+def test_homologation_matrix_blocks_closing_without_any_required_field(
+    missing_field: str,
+) -> None:
+    """Bloqueio fail-closed de fechamento sem qualquer campo obrigatório de evidência."""
+    assert missing_field in REQUIRED_CLOSING_EVIDENCE_FIELDS
+
+    kwargs: dict[str, Any] = {
+        "evidence_id": "ev-g6-closing",
+        "gate_id": GateId.G6,
+        "claimed_state": ChecklistItemState.TESTED_PASS,
+        "artifact_sha256": _sha("g6-closing"),
+        "artifact_path": "artifacts/g6_closing.json",
+        "commit_sha": _COMMIT_SHA,
+        "verifier_id": "verificador-g6",
+        "command": "pytest -v -k g6",
+        "summary": "Fechamento do gate G6.",
+    }
+    kwargs[missing_field] = "" if missing_field in {"evidence_id", "summary"} else None
+
+    evidence = [rec for rec in _all_prereq_passing_evidence() if rec.gate_id is not GateId.G6]
+    evidence.append(EvidenceRecord(**kwargs))
+
+    report = evaluate_homologation_matrix(
+        evidence,
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+
+    assert report.gates[GateId.G6].state is ChecklistItemState.BLOCKED
+    assert (
+        f"MISSING_REQUIRED_CLOSING_FIELD:{missing_field}"
+        in report.gates[GateId.G6].blocking_reasons
+    )
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+
+
+@pytest.mark.parametrize("net_fs", ["nfs", "nfs4", "smb", "smb3", "cifs"])
+def test_homologation_matrix_blocks_nfs_and_smb_as_not_established(net_fs: str) -> None:
+    """Filesystems de rede (NFS/SMB/CIFS) permanecem NOT_ESTABLISHED e bloqueiam promoção."""
+    g9_platforms = [
+        *_all_four_g9_platforms(),
+        PlatformDurabilityEvidence(
+            platform_id=net_fs,
+            state=ChecklistItemState.TESTED_PASS,
+            artifact_sha256=_sha(f"netfs-{net_fs}"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id="runner-netfs",
+        ),
+    ]
+
+    report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_platforms,
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+
+    assert report.network_fs_status["nfs"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.network_fs_status["smb"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.network_fs_status[net_fs] == NETWORK_FS_SUPPORT_STATUS
+    assert report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert f"G9_NETWORK_FS_NOT_ESTABLISHED:{net_fs}" in report.gates[GateId.G9].blocking_reasons
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+
+
+@pytest.mark.parametrize("omitted_platform", REQUIRED_G9_PLATFORMS)
+def test_homologation_matrix_g9_requires_all_four_platforms(omitted_platform: str) -> None:
+    """Gate G9 exige todas as 4 plataformas (linux_ext4, linux_xfs, macos_apfs, windows_ntfs)."""
+    partial_platforms = [
+        plat for plat in _all_four_g9_platforms() if plat.platform_id != omitted_platform
+    ]
+
+    report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=partial_platforms,
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+
+    assert report.g9_platform_matrix[omitted_platform] is ChecklistItemState.NOT_STARTED
+    assert report.gates[GateId.G9].state is ChecklistItemState.PARTIAL
+    assert f"G9_PLATFORM_INCOMPLETE:{omitted_platform}" in report.gates[GateId.G9].blocking_reasons
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+
+
+@pytest.mark.parametrize(
+    ("author_id", "executor_id", "approver_id"),
+    [
+        ("eng-alice", "ci-runner", "eng-alice"),
+        ("eng-alice", "ci-runner", "  ENG-ALICE  "),
+        ("eng-alice", "ci-runner", "ci-runner"),
+        ("eng-alice", "ci-runner", "CI-RUNNER"),
+    ],
+)
+def test_homologation_matrix_rejects_g12_self_approval(
+    author_id: str,
+    executor_id: str,
+    approver_id: str,
+) -> None:
+    """Gate G12 rejeita auto-aprovação (approver == author ou approver == executor)."""
+    self_approval = G12ApprovalRecord(
+        author_id=author_id,
+        executor_id=executor_id,
+        approver_id=approver_id,
+        scope_statement="Tentativa de auto-aprovação.",
+        artifact_sha256=_sha("self-approval"),
+        commit_sha=_COMMIT_SHA,
+        approved_for_freeze=True,
+    )
+
+    report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=self_approval,
+    )
+
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert "G12_SELF_APPROVAL_FORBIDDEN" in report.gates[GateId.G12].blocking_reasons
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+    assert report.readiness_status is ReleaseReadinessStatus.INTEGRATION_TESTS_PASSED
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+def test_homologation_matrix_distinguishes_epistemic_states_and_readiness_levels() -> None:
+    """Verifica separação estrita dos níveis de prontidão e invariantes de HomologationMatrixReport."""
+    # 1. READY_FOR_INTEGRATION_TESTING (G0/G1 implementados/verificados estaticamente, sem falhas)
+    ready_report = evaluate_homologation_matrix(
+        [
+            _valid_evidence(GateId.G0, state=ChecklistItemState.STATIC_VERIFIED),
+            _valid_evidence(GateId.G1, state=ChecklistItemState.IMPLEMENTED),
+        ]
+    )
+    assert ready_report.readiness_status is ReleaseReadinessStatus.READY_FOR_INTEGRATION_TESTING
+    assert ready_report.g12_homologated is False
+    assert ready_report.frozen_allowed is False
+
+    # 2. INTEGRATION_TESTS_PASSED (G0–G11 em TESTED_PASS, sem aprovação G12)
+    tested_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=None,
+    )
+    assert tested_report.readiness_status is ReleaseReadinessStatus.INTEGRATION_TESTS_PASSED
+    assert tested_report.g12_homologated is False
+    assert tested_report.frozen_allowed is False
+
+    # 3. HOMOLOGATED_WITH_SCOPE (G0–G11 TESTED_PASS + aprovação independente, approved_for_freeze=False)
+    homologated_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+    )
+    assert homologated_report.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert homologated_report.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+    assert homologated_report.g12_homologated is True
+    assert homologated_report.frozen_allowed is False
+    assert homologated_report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    # 4. FROZEN (apenas com G12 homologado e approved_for_freeze=True, ainda AGI=NOT_DEMONSTRATED)
+    frozen_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+    assert frozen_report.readiness_status is ReleaseReadinessStatus.FROZEN
+    assert frozen_report.g12_homologated is True
+    assert frozen_report.frozen_allowed is True
+    assert frozen_report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    # 5. Invariante de construção bloqueia violação de fronteira epistêmica AGI
+    with pytest.raises(IntegrityError, match="AGI_EPISTEMIC_BOUNDARY_VIOLATION"):
+        HomologationMatrixReport(
+            gates=frozen_report.gates,
+            readiness_status=ReleaseReadinessStatus.FROZEN,
+            g12_homologated=True,
+            frozen_allowed=True,
+            g9_platform_matrix=frozen_report.g9_platform_matrix,
+            network_fs_status=frozen_report.network_fs_status,
+            agi_status="DEMONSTRATED",
+        )
+
+
+def test_homologation_matrix_consumes_real_nca001_adapter_and_platform_lock_matrix(
+    tmp_path: Path,
+) -> None:
+    """Consome diretamente NCA001LedgerAdapter e evaluate_platform_lock_matrix() reais em disco."""
+    signers, ts = _make_real_pki()
+
+    # Caso A: adaptador em LOCAL_DEV_ONLY + lock matrix sem atestação Windows -> G2 FAIL, G3 PARTIAL, G10 BLOCKED
+    local_adapter = NCA001LedgerAdapter(
+        workspace_dir=str(tmp_path / "local_adapter"),
+        signers=signers,
+        trust_store=ts,
+        deployment_profile=ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    )
+    local_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        nca001_adapter=local_adapter,
+        platform_lock_work_dir=str(tmp_path / "lock_probe_local"),
+    )
+    assert local_report.gates[GateId.G2].state is ChecklistItemState.TESTED_FAIL
+    assert local_report.gates[GateId.G10].state is ChecklistItemState.BLOCKED
+    assert local_report.gates[GateId.G3].state is ChecklistItemState.PARTIAL
+    assert local_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert local_report.g12_homologated is False
+    assert local_report.frozen_allowed is False
+    assert local_report.anti_rollback_verdict is not None
+    assert local_report.anti_rollback_verdict["g2_status"] == "TESTED_FAIL"
+    assert local_report.anti_rollback_verdict["g10_status"] == "NOT_APPROVED"
+    assert local_report.platform_lock_matrix is not None
+    assert local_report.platform_lock_matrix["nfs_negative"] == "PASS"
+
+    # Caso B: adaptador controlado com testemunha monotônica real + atestação Windows Ed25519 assinada
+    witness = _DiskMonotonicEpochWitness(str(tmp_path / "controlled_witness.json"))
+    controlled_adapter = NCA001LedgerAdapter(
+        workspace_dir=str(tmp_path / "controlled_adapter"),
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=witness,
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
+    )
+    win_att = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-NTFS-Runner",
+        commit_sha=_COMMIT_SHA,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=_sha("win-lock-probe"),
+        signer=signers["m4_gate"],
+    )
+    lock_status, lock_matrix, lock_detail = evaluate_platform_lock_matrix(
+        str(tmp_path / "lock_probe_controlled"),
+        windows_attestation=win_att,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert lock_status is NCA001GateStatus.PASS
+
+    controlled_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        nca001_adapter=controlled_adapter,
+        platform_lock_result=(lock_status, lock_matrix, lock_detail),
+    )
+    assert controlled_report.gates[GateId.G2].state is ChecklistItemState.TESTED_PASS
+    assert controlled_report.gates[GateId.G3].state is ChecklistItemState.TESTED_PASS
+    assert controlled_report.gates[GateId.G10].state is ChecklistItemState.TESTED_PASS
+    assert controlled_report.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert controlled_report.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+    assert controlled_report.g12_homologated is True
+    assert controlled_report.frozen_allowed is False
+    assert controlled_report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+def test_homologation_matrix_real_baseline_inspection_keeps_g12_and_frozen_blocked(
+    tmp_path: Path,
+) -> None:
+    """Inspeção real do baseline ledger_v0616 em main mantém G12/FROZEN bloqueados e AGI=NOT_DEMONSTRATED."""
+    report = inspect_ledger_v0616_baseline(str(tmp_path / "baseline"), commit_sha=_COMMIT_SHA)
+
+    assert set(report.gates.keys()) == set(ALL_GATE_IDS)
+    assert len(report.gates) == 13
+    assert set(report.checklist_states.keys()) == set(ALL_CHECKLIST_IDS)
+    assert len(CHECKLIST_CATALOG) == 13
+    assert set(report.manifest_coverage.keys()) == set(MANIFEST_ITEM_IDS)
+    assert len(MANIFEST_CATALOG) == 24
+
+    assert report.gates[GateId.G2].state is ChecklistItemState.TESTED_FAIL
+    assert report.gates[GateId.G3].state is ChecklistItemState.PARTIAL
+    assert report.gates[GateId.G10].state is ChecklistItemState.BLOCKED
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+    assert report.readiness_status is ReleaseReadinessStatus.BLOCKED_INCOMPLETE_GATES
+    assert report.network_fs_status["nfs"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.network_fs_status["smb"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    serialized = report.to_dict()
+    assert serialized["agi_status"] == AGI_STATUS_NOT_DEMONSTRATED
+    assert serialized["g12_homologated"] is False
+    assert serialized["frozen_allowed"] is False
+
+
+def test_homologation_module_has_zero_assert_statements_and_linear_aggregation() -> None:
+    """Guardrail #2: zero `assert` em produção (compatível com `python -O`) e agregação O(G + E)."""
+    source = inspect.getsource(hom_mod)
+    tree = ast.parse(source)
+    assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_nodes == [], f"Encontrado assert proibido em homologation.py: {assert_nodes}"
+
+    # Agregação determinística O(G + E) sobre grande volume de evidências
+    bulk_evidence: list[EvidenceRecord] = []
+    for idx in range(2_000):
+        gid = PREREQUISITE_GATE_IDS[idx % len(PREREQUISITE_GATE_IDS)]
+        bulk_evidence.append(_valid_evidence(gid, suffix=f"bulk-{idx}"))
+
+    report = evaluate_homologation_matrix(
+        bulk_evidence,
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+    )
+    assert report.g12_homologated is True
+    assert report.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+    assert sum(len(report.gates[gid].evidence_ids) for gid in PREREQUISITE_GATE_IDS) == 2_000
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED

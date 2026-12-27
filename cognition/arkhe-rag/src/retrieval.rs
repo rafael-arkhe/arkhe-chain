@@ -1200,7 +1200,8 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     {
         let mut seen = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
+            let normalized: String = key.nfc().collect();
+            if !seen.insert(normalized) {
                 *self.duplicate_key = Some(key);
                 return Err(serde::de::Error::custom("chave JSON duplicada"));
             }
@@ -1212,8 +1213,11 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     }
 }
 
-/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa um slice JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC (ex.: `"caf\u{00e9}"`
+/// vs `"cafe\u{0301}"`) em qualquer nível de aninhamento antes da desserialização
+/// tipada.
 pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, String> {
     let mut duplicate_key: Option<String> = None;
     let mut deserializer = serde_json::Deserializer::from_slice(slice);
@@ -1234,8 +1238,10 @@ pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> R
     serde_json::from_slice(slice).map_err(|e| e.to_string())
 }
 
-/// Desserializa uma string JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa uma string JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC em qualquer nível
+/// de aninhamento antes da desserialização tipada.
 pub fn from_strict_json_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     from_strict_json_slice(raw.as_bytes())
 }
@@ -1336,11 +1342,7 @@ pub struct CrossEncoderHttpReranker {
 impl CrossEncoderHttpReranker {
     pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Result<Self, String> {
         let endpoint = endpoint.into().trim().to_string();
-        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-            return Err(
-                "endpoint do CrossEncoderHttpReranker deve iniciar com http:// ou https://".into(),
-            );
-        }
+        let _ = parse_and_validate_endpoint(&endpoint, None)?;
         if timeout.is_zero() {
             return Err("timeout do CrossEncoderHttpReranker deve ser > 0".into());
         }
@@ -1435,31 +1437,154 @@ fn is_stale_io_kind(kind: ErrorKind) -> bool {
     )
 }
 
-fn parse_http_endpoint(endpoint: &str) -> Result<(&str, &str), String> {
-    let Some(rest) = endpoint.strip_prefix("http://") else {
-        return Err("endpoint https:// exige transporte TLS explícito via with_transport".into());
-    };
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if host_port.is_empty() {
-        return Err("host ausente no endpoint do CrossEncoderHttpReranker".into());
-    }
-    Ok((host_port, path))
+struct ParsedCrossEncoderEndpoint {
+    scheme: String,
+    connect_host: String,
+    port: u16,
+    host_header: String,
+    request_target: String,
 }
 
-fn open_http_stream(host_port: &str, timeout: Duration) -> Result<TcpStream, String> {
-    let addr_str = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
+fn contains_control_or_whitespace(raw: &str) -> bool {
+    raw.bytes()
+        .any(|b| b <= 0x1F || b == 0x7F || b.is_ascii_whitespace())
+}
+
+fn validate_bearer_token(token: &str) -> Result<(), String> {
+    if token.is_empty() || contains_control_or_whitespace(token) {
+        return Err(
+            "bearer_token do CrossEncoderHttpReranker contém caracteres de controle ou espaços inválidos"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_and_validate_endpoint(
+    endpoint: &str,
+    bearer_token: Option<&str>,
+) -> Result<ParsedCrossEncoderEndpoint, String> {
+    let policy = arkhe_core::egress::EgressUrlPolicy::HTTPS_OR_LOOPBACK_HTTP;
+    if endpoint.is_empty() || contains_control_or_whitespace(endpoint) {
+        return Err(
+            "endpoint do CrossEncoderHttpReranker vazio ou com caracteres de controle/espaços"
+                .into(),
+        );
+    }
+    let parsed = url::Url::parse(endpoint)
+        .map_err(|e| format!("endpoint do CrossEncoderHttpReranker inválido: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "endpoint do CrossEncoderHttpReranker não pode conter credenciais (userinfo)".into(),
+        );
+    }
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(
+            "endpoint do CrossEncoderHttpReranker deve iniciar com http:// ou https://".into(),
+        );
+    }
+    if scheme == "http" && !policy.allow_loopback_http {
+        return Err("endpoint http:// bloqueado por política de egresso".into());
+    }
+
+    let (connect_host, host_for_header, is_loopback) = match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let host_lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host_lower.is_empty() {
+                return Err("host ausente no endpoint do CrossEncoderHttpReranker".into());
+            }
+            if arkhe_core::egress::is_metadata_hostname(&host_lower) {
+                return Err(format!(
+                    "host de metadata bloqueado por política anti-SSRF: {host_lower}"
+                ));
+            }
+            let is_localhost = host_lower == "localhost" || host_lower.ends_with(".localhost");
+            (domain.to_string(), domain.to_string(), is_localhost)
+        }
+        Some(url::Host::Ipv4(v4)) => {
+            let ip = std::net::IpAddr::V4(v4);
+            arkhe_core::egress::validate_outbound_ip(ip, true)?;
+            let text = v4.to_string();
+            (text.clone(), text, arkhe_core::egress::is_loopback_ip(ip))
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            let ip = std::net::IpAddr::V6(v6);
+            arkhe_core::egress::validate_outbound_ip(ip, true)?;
+            let text = v6.to_string();
+            (
+                text.clone(),
+                format!("[{text}]"),
+                arkhe_core::egress::is_loopback_ip(ip),
+            )
+        }
+        None => return Err("host ausente no endpoint do CrossEncoderHttpReranker".into()),
     };
-    let addr = addr_str
+
+    if let Some(token) = bearer_token {
+        validate_bearer_token(token)?;
+        if scheme == "http" && !is_loopback {
+            return Err(
+                "Authorization: Bearer sobre http:// não-loopback é proibido; use https:// ou loopback"
+                    .into(),
+            );
+        }
+    }
+
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "porta ausente no endpoint do CrossEncoderHttpReranker".to_string())?;
+    let host_header = match parsed.port() {
+        Some(explicit_port) => format!("{host_for_header}:{explicit_port}"),
+        None => host_for_header,
+    };
+
+    let mut request_target = parsed.path().to_string();
+    if request_target.is_empty() {
+        request_target.push('/');
+    }
+    if let Some(query) = parsed.query() {
+        request_target.push('?');
+        request_target.push_str(query);
+    }
+    if contains_control_or_whitespace(&request_target)
+        || contains_control_or_whitespace(&host_header)
+    {
+        return Err(
+            "alvo HTTP ou Host do CrossEncoderHttpReranker contém caracteres de controle/espaços"
+                .into(),
+        );
+    }
+
+    Ok(ParsedCrossEncoderEndpoint {
+        scheme: scheme.to_string(),
+        connect_host,
+        port,
+        host_header,
+        request_target,
+    })
+}
+
+fn open_http_stream(
+    endpoint: &ParsedCrossEncoderEndpoint,
+    require_loopback: bool,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let resolved: Vec<std::net::SocketAddr> = (endpoint.connect_host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|e| format!("falha ao resolver endpoint cross-encoder: {e}"))?
-        .next()
-        .ok_or_else(|| "nenhum endereço resolvido para endpoint cross-encoder".to_string())?;
+        .collect();
+    let validated = arkhe_core::egress::SafeEgressResolver::new(true).validate_addrs(resolved)?;
+    if require_loopback
+        && validated
+            .iter()
+            .any(|addr| !arkhe_core::egress::is_loopback_ip(addr.ip()))
+    {
+        return Err(
+            "resolução DNS retornou IP não-loopback para endpoint http:// com Bearer token".into(),
+        );
+    }
+    let addr = validated[0];
 
     let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("falha ao conectar ao cross-encoder: {e}"))?;
@@ -1701,12 +1826,18 @@ fn post_http_json_with_pool(
     pool: &KeepAliveHttpPool,
     request: &CrossEncoderRequest,
 ) -> Result<CrossEncoderResponse, String> {
-    let (host_port, path) = parse_http_endpoint(endpoint)?;
+    let parsed = parse_and_validate_endpoint(endpoint, bearer_token)?;
+    if parsed.scheme != "http" {
+        return Err("endpoint https:// exige transporte TLS explícito via with_transport".into());
+    }
+    let require_loopback = bearer_token.is_some();
     let body = serde_json::to_vec(request)
         .map_err(|e| format!("falha ao serializar requisição cross-encoder: {e}"))?;
 
     let mut req_head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+        parsed.request_target,
+        parsed.host_header,
         body.len()
     );
     if let Some(token) = bearer_token {
@@ -1724,7 +1855,7 @@ fn post_http_json_with_pool(
             }
             Err(HttpExchangeError::StaleConnection(_)) => {
                 drop(pooled_stream);
-                let mut fresh_stream = open_http_stream(host_port, timeout)?;
+                let mut fresh_stream = open_http_stream(&parsed, require_loopback, timeout)?;
                 let (status, resp_body, keep_alive) =
                     exchange_http_json(&mut fresh_stream, req_head.as_bytes(), &body, false)
                         .map_err(HttpExchangeError::into_message)?;
@@ -1736,7 +1867,7 @@ fn post_http_json_with_pool(
             Err(HttpExchangeError::Fatal(msg)) => return Err(msg),
         }
     } else {
-        let mut fresh_stream = open_http_stream(host_port, timeout)?;
+        let mut fresh_stream = open_http_stream(&parsed, require_loopback, timeout)?;
         let (status, resp_body, keep_alive) =
             exchange_http_json(&mut fresh_stream, req_head.as_bytes(), &body, false)
                 .map_err(HttpExchangeError::into_message)?;
@@ -2705,5 +2836,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fallback_ranked, expected_calibrated);
+    }
+
+    #[test]
+    fn test_cross_encoder_rejects_crlf_userinfo_and_non_loopback_private_ip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let index = Bm25Index::new(
+            vec![Document::new("doc1", "Documento de auditoria segura.")],
+            1.2,
+            0.75,
+        )
+        .unwrap();
+        let hits = vec![Hit {
+            id: "doc1".into(),
+            score: 1.0,
+        }];
+
+        // 1. URLs com CRLF, espaços, userinfo (@) e IPs privados/link-local/metadata devem falhar fechado.
+        for bad_url in [
+            "http://127.0.0.1:8080/score\r\nX-Injected: 1",
+            "http://127.0.0.1:8080/score HTTP/1.1",
+            "http://127.0.0.1@169.254.169.254/latest/meta-data/",
+            "http://user:pass@127.0.0.1:8080/score",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/score",
+            "http://10.0.0.1:8080/score",
+            "http://[fe80::1]:8080/score",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let result = CrossEncoderHttpReranker::new(bad_url, Duration::from_millis(200))
+                .and_then(|r| r.rerank("auditoria", hits.clone(), &index));
+            assert!(
+                result.is_err(),
+                "endpoint cross-encoder inseguro deve ser rejeitado fail-closed: {bad_url}"
+            );
+        }
+
+        // 2. Bearer token com CRLF ou espaço deve ser rejeitado antes de enviar requisição ao socket.
+        let crlf_hit = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let crlf_hit_clone = Arc::clone(&crlf_hit);
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    crlf_hit_clone.store(true, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"results":[{"id":"doc1","score":0.9}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        for bad_token in [
+            "tok\r\nX-Injected: evil",
+            "tok\nX-Injected: evil",
+            "tok with space",
+        ] {
+            let reranker = CrossEncoderHttpReranker::new(
+                format!("http://{addr}/score"),
+                Duration::from_millis(250),
+            )
+            .unwrap()
+            .with_bearer_token(bad_token);
+            let res = reranker.rerank("auditoria", hits.clone(), &index);
+            assert!(
+                res.is_err(),
+                "bearer token com caracteres de controle/espaço deve ser rejeitado fail-closed: {bad_token:?}"
+            );
+        }
+        server.join().unwrap();
+        assert!(
+            !crlf_hit.load(Ordering::SeqCst),
+            "nenhuma conexão TCP deve ser enviada quando bearer_token contém CRLF ou espaço"
+        );
+
+        // 3. Authorization: Bearer sobre http:// não-loopback deve ser rejeitado fail-closed.
+        let cleartext_res =
+            CrossEncoderHttpReranker::new("http://93.184.216.34/score", Duration::from_millis(200))
+                .and_then(|r| {
+                    r.with_bearer_token("secret-prod-token").rerank(
+                        "auditoria",
+                        hits.clone(),
+                        &index,
+                    )
+                });
+        assert!(
+            cleartext_res.is_err(),
+            "Authorization: Bearer sobre http:// não-loopback deve ser rejeitado fail-closed"
+        );
+        let err_msg = cleartext_res.unwrap_err().to_ascii_lowercase();
+        assert!(
+            err_msg.contains("loopback") || err_msg.contains("https") || err_msg.contains("bearer"),
+            "erro deve indicar rejeição de política de transporte/bearer (não erro genérico de rede), obteve: {err_msg}"
+        );
     }
 }

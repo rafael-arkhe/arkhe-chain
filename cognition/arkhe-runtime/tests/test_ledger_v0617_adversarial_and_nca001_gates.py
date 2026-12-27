@@ -36,6 +36,7 @@ from arkhe_runtime.ledger_v0616 import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SIGN_DOMAIN,
     APPROVAL_SIGN_DOMAIN,
+    CLI_EVIDENCE_EXECUTION_REQUIRED,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
     EVENT_ALLOWED_KEYS_BY_KIND,
@@ -55,9 +56,11 @@ from arkhe_runtime.ledger_v0616 import (
     PRINCIPAL_ALREADY_REVOKED,
     PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR,
     PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
+    REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT,
     RESTRICTED_PROMOTION_STATUSES,
     SEGMENT_EVENT_LIMIT_EXCEEDED,
     TRUST_STORE_SEALED_ERROR,
+    WITNESS_DIRECTORY_NOT_DISJOINT,
     WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     AdjudicationError,
     AnchorAuthorityService,
@@ -86,6 +89,7 @@ from arkhe_runtime.ledger_v0616 import (
     apply_event_semantic,
     approval_op_journal_path,
     approval_record_path,
+    assert_disjoint_directories,
     assert_safe_path_no_symlinks,
     canonical_bytes,
     canonical_json,
@@ -1441,7 +1445,7 @@ def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_
     assert matrix_promoted["windows"] == "EXECUTED_PASS"
     assert matrix_promoted["nfs_negative"] == "PASS"
 
-    # (d) Utilitário CLI emite bundle v0.6.17 com G3=PARTIAL e promotion_status=VERIFIED_IN_SCOPE_ONLY
+    # (d) Utilitário CLI sem --adversarial-results mantém G1/G2/G4 bloqueados e witness em diretório disjunto
     cli_out = tmp_path / "cli_v0617_bundle"
     rc = emit_v0617_evidence_bundle_cli(["--output-dir", str(cli_out), "--cycle-id", "cli01"])
     assert rc == 0
@@ -1449,10 +1453,15 @@ def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_
     manifest_file = cli_out / "MANIFEST.sha256"
     assert report_file.is_file()
     assert manifest_file.is_file()
+    assert not (cli_out / "nca001_monotonic_witness.json").exists()
+    assert (tmp_path / "cli_v0617_bundle_witness" / "nca001_monotonic_witness.json").is_file()
     cli_report = strict_json_loads(report_file.read_text(encoding="utf-8"))
     if os.name == "posix":
         assert cli_report["gates"]["G3"] == "PARTIAL"
-        assert cli_report["promotion_status"] == "VERIFIED_IN_SCOPE_ONLY"
+        assert cli_report["gates"]["G1"] in {"PARTIAL", "FAIL"}
+        assert cli_report["gates"]["G2"] in {"PARTIAL", "FAIL"}
+        assert cli_report["gates"]["G4"] in {"PARTIAL", "FAIL"}
+        assert cli_report["promotion_status"] == "BLOCKED_INCOMPLETE_GATES"
         assert cli_report["can_promote"] is False
     cli_manifest = verify_v0617_sha256_manifest(str(cli_out))
     assert "nca001-gate-report-v0.6.17.json" in cli_manifest
@@ -2339,6 +2348,287 @@ def test_nca001_adapter_rejects_snapshot_rollback_against_monotonic_witness(
             signer=signers["m4_gate"],
             output_dir=nca_ws,
         )
+
+
+def test_cli_rejects_unverified_promotion_and_enforces_disjoint_witness_and_zero_ast_asserts(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: bloqueia promoção CLI sem H-173..H-184 reais, exige witness disjunto,
+    zero nós `ast.Assert` em `ledger_v0616/*.py` e ausência de constantes duplicadas em `contracts.py`."""
+    signers, ts = _make_real_pki()
+    commit_sha = "a" * 40
+    ts_path = tmp_path / "trust_store.json"
+    ts_path.write_text(canonical_json(ts.to_dict()), encoding="utf-8")
+
+    # Prepara atestação assinada de plataforma externa (Windows em POSIX ou POSIX em Windows)
+    other_os = "nt" if os.name == "posix" else "posix"
+    other_att = sign_platform_attestation(
+        os_name=other_os,
+        platform_info="Windows-11-10.0.22631-SP0" if other_os == "nt" else "Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256="b" * 64,
+        signer=signers["m4_gate"],
+    )
+    other_att_path = tmp_path / f"{other_os}_att.json"
+    other_att_path.write_text(canonical_json(other_att.to_dict()), encoding="utf-8")
+    att_flag = "--windows-attestation" if other_os == "nt" else "--posix-attestation"
+
+    # 1. Mesmo COM atestação externa válida (G3=PASS), omitir --adversarial-results NÃO pode promover
+    out_no_adv = tmp_path / "cli_no_adv"
+    wit_no_adv = tmp_path / "cli_no_adv_witness"
+    rc = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_no_adv),
+            "--witness-dir",
+            str(wit_no_adv),
+            "--cycle-id",
+            "cli_noadv",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            att_flag,
+            str(other_att_path),
+        ]
+    )
+    assert rc == 0
+    rep_no_adv = strict_json_loads(
+        (out_no_adv / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+    )
+    assert rep_no_adv["gates"]["G3"] == "PASS"
+    assert rep_no_adv["gates"]["G1"] in {"PARTIAL", "FAIL"}
+    assert rep_no_adv["gates"]["G2"] in {"PARTIAL", "FAIL"}
+    assert rep_no_adv["gates"]["G4"] in {"PARTIAL", "FAIL"}
+    assert rep_no_adv["promotion_status"] == EpistemicPromotionStatus.BLOCKED_INCOMPLETE_GATES.value
+    assert rep_no_adv["can_promote"] is False
+    assert all(rep_no_adv["h173_h184_results"][c] is False for c in H173_H184_CHECK_IDS)
+    assert rep_no_adv["fault_injection_outcomes"] == {}
+    assert not (out_no_adv / "nca001_monotonic_witness.json").exists()
+    assert (wit_no_adv / "nca001_monotonic_witness.json").is_file()
+
+    # 2. --adversarial-results incompleto (falta H-184 ou apenas 2 fronteiras de falha) falha fechado
+    bad_missing_h = tmp_path / "bad_missing_h.json"
+    bad_missing_h.write_text(
+        json.dumps(
+            {
+                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS[:-1]},
+                "fault_injection_outcomes": {
+                    f"f:{i}": "CONSISTENT" for i in range(REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT)
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(IntegrityError, match=CLI_EVIDENCE_EXECUTION_REQUIRED):
+        emit_v0617_evidence_bundle_cli(
+            [
+                "--output-dir",
+                str(tmp_path / "cli_bad_h"),
+                "--witness-dir",
+                str(tmp_path / "cli_bad_h_w"),
+                "--adversarial-results",
+                str(bad_missing_h),
+            ]
+        )
+
+    bad_short_faults = tmp_path / "bad_short_faults.json"
+    bad_short_faults.write_text(
+        json.dumps(
+            {
+                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
+                "fault_injection_outcomes": {
+                    "tx:DURING_APPEND_PARTIAL_WRITE": "FAIL_CLOSED",
+                    "recovery:AFTER_ANCHOR_COMMITTED": "CONSISTENT",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(IntegrityError, match=CLI_EVIDENCE_EXECUTION_REQUIRED):
+        emit_v0617_evidence_bundle_cli(
+            [
+                "--output-dir",
+                str(tmp_path / "cli_bad_f"),
+                "--witness-dir",
+                str(tmp_path / "cli_bad_f_w"),
+                "--adversarial-results",
+                str(bad_short_faults),
+            ]
+        )
+
+    # 3. --adversarial-results completo (12 checks + 16 fronteiras) + atestação válida promove honestamente
+    good_adv = tmp_path / "good_adv.json"
+    good_adv.write_text(
+        json.dumps(
+            {
+                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
+                "fault_injection_outcomes": {
+                    f"boundary:{idx}": ("FAIL_CLOSED" if idx == 0 else "CONSISTENT")
+                    for idx in range(REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT)
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_good = tmp_path / "cli_good_adv"
+    wit_good = tmp_path / "cli_good_adv_witness"
+    rc_good = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_good),
+            "--witness-dir",
+            str(wit_good),
+            "--cycle-id",
+            "cli_good",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(good_adv),
+        ]
+    )
+    assert rc_good == 0
+    rep_good = strict_json_loads(
+        (out_good / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+    )
+    assert rep_good["promotion_status"] == EpistemicPromotionStatus.ALL_P0_RESOLVED.value
+    assert rep_good["can_promote"] is True
+    assert len(rep_good["fault_injection_outcomes"]) == REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT
+
+    # 4. Disjunção witness vs anchor (mesmo dir, descendente e ancestral devem falhar fechado)
+    overlap_base = tmp_path / "overlap_out"
+    overlap_child = overlap_base / "nested_witness"
+    for bad_witness in (overlap_base, overlap_child, tmp_path):
+        with pytest.raises(IntegrityError, match=WITNESS_DIRECTORY_NOT_DISJOINT):
+            assert_disjoint_directories(str(overlap_base), str(bad_witness))
+        with pytest.raises(IntegrityError, match=WITNESS_DIRECTORY_NOT_DISJOINT):
+            emit_v0617_evidence_bundle_cli(
+                [
+                    "--output-dir",
+                    str(overlap_base),
+                    "--witness-dir",
+                    str(bad_witness),
+                ]
+            )
+
+    # 5. Zero nós ast.Assert em todo ledger_v0616/*.py
+    pkg_dir = Path(inspect.getfile(cl_mod)).resolve().parent
+    assert_locations: list[str] = []
+    for py_file in sorted(pkg_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                assert_locations.append(f"{py_file.name}:{node.lineno}")
+    assert assert_locations == [], f"ast.Assert encontrado em produção: {assert_locations}"
+
+    # 6. Ausência de atribuições top-level duplicadas em contracts.py (DEFAULT_MAX_JSON_BYTES/DEPTH)
+    contracts_file = pkg_dir / "contracts.py"
+    contracts_tree = ast.parse(
+        contracts_file.read_text(encoding="utf-8"), filename=str(contracts_file)
+    )
+    top_level_counts: dict[str, int] = {}
+    for stmt in contracts_tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    top_level_counts[target.id] = top_level_counts.get(target.id, 0) + 1
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            top_level_counts[stmt.target.id] = top_level_counts.get(stmt.target.id, 0) + 1
+    duplicates = {name: cnt for name, cnt in top_level_counts.items() if cnt > 1}
+    assert duplicates == {}, f"Constantes top-level duplicadas em contracts.py: {duplicates}"
+    assert top_level_counts.get("DEFAULT_MAX_JSON_BYTES") == 1
+    assert top_level_counts.get("DEFAULT_MAX_JSON_DEPTH") == 1
+
+
+def test_ledger_v0616_package_has_zero_ast_assert_nodes(tmp_path: Path) -> None:
+    """Guardrail #1 (V617-I12): garante zero nós `ast.Assert` em `ledger_v0616/*.py`
+    e guarda fail-closed ativa sob `python -O` quando `lk.token is None`."""
+    pkg_dir = Path(inspect.getfile(cl_mod)).resolve().parent
+    py_files = sorted(pkg_dir.glob("*.py"))
+    assert len(py_files) >= 5
+    found_asserts: list[str] = []
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                found_asserts.append(f"{py_file.name}:{node.lineno}")
+    assert found_asserts == [], f"Nós ast.Assert proibidos encontrados: {found_asserts}"
+
+    # Verifica comportamento fail-closed real (sem assert) quando token de trava está ausente
+    class _BrokenTokenLock:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.token = None
+
+        def __enter__(self) -> _BrokenTokenLock:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    import arkhe_runtime.ledger_v0616.nca001_adapter as nca_mod
+
+    with mock.patch.object(nca_mod, "KernelFileLock", _BrokenTokenLock):
+        g3_status, matrix, _ = evaluate_platform_lock_matrix(str(tmp_path / "broken_lock_probe"))
+    assert g3_status is NCA001GateStatus.FAIL
+    if os.name == "posix":
+        assert matrix["posix"] == "EXECUTED_FAIL"
+    else:
+        assert matrix["windows"] == "EXECUTED_FAIL"
+
+
+def test_sync_parent_dir_uses_f_fullfsync_on_darwin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1 (G5/G9): valida `fcntl.fcntl(dfd, F_FULLFSYNC)` em `darwin` e fallback `os.fsync`."""
+    target_file = tmp_path / "durable.json"
+    target_file.write_text('{"ok": true}\n', encoding="utf-8")
+
+    # 1. Execução real no SO POSIX corrente (Linux) não quebra e sincroniza o diretório pai
+    cl_mod.sync_parent_dir(str(target_file))
+
+    if os.name != "posix":
+        return
+
+    # 2. Em darwin com F_FULLFSYNC disponível: invoca fcntl.fcntl(dfd, F_FULLFSYNC) e não os.fsync
+    fcntl_calls: list[tuple[int, int]] = []
+    fsync_calls: list[int] = []
+    fake_fullfsync_cmd = 51
+
+    monkeypatch.setattr(cl_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(cl_mod.fcntl, "F_FULLFSYNC", fake_fullfsync_cmd, raising=False)
+    monkeypatch.setattr(
+        cl_mod.fcntl,
+        "fcntl",
+        lambda fd, cmd, *_a: fcntl_calls.append((fd, cmd)) or 0,
+    )
+    monkeypatch.setattr(cl_mod.os, "fsync", lambda fd: fsync_calls.append(fd))
+
+    cl_mod.sync_parent_dir(str(target_file))
+    assert len(fcntl_calls) == 1
+    assert fcntl_calls[0][1] == fake_fullfsync_cmd
+    assert fsync_calls == []
+
+    # 3. Em darwin sem atributo F_FULLFSYNC: fallback explícito para os.fsync(dfd)
+    fcntl_calls.clear()
+    monkeypatch.setattr(cl_mod.fcntl, "F_FULLFSYNC", None, raising=False)
+    cl_mod.sync_parent_dir(str(target_file))
+    assert fcntl_calls == []
+    assert len(fsync_calls) == 1
+
+    # 4. Em Linux POSIX: usa os.fsync(dfd) diretamente sem chamar F_FULLFSYNC
+    fsync_calls.clear()
+    monkeypatch.setattr(cl_mod.sys, "platform", "linux")
+    monkeypatch.setattr(cl_mod.fcntl, "F_FULLFSYNC", fake_fullfsync_cmd, raising=False)
+    cl_mod.sync_parent_dir(str(target_file))
+    assert fcntl_calls == []
+    assert len(fsync_calls) == 1
 
 
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:

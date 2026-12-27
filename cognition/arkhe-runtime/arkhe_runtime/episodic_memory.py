@@ -3295,10 +3295,12 @@ class EpisodicMemoryWormGraphAdapter:
 
         effective_env = caller_env if caller_env is not None else token_env
         if effective_env is not None and self._last_self_reference is not None:
-            prior_lineage = self._last_self_reference.lineage_hashes
-            if (
-                token.anchor_hash in prior_lineage
-                or effective_env.lineage_hashes[-1] in prior_lineage
+            prior_lineage_set = frozenset(self._last_self_reference.lineage_hashes)
+            latest_lineage_hash = (
+                effective_env.lineage_hashes[-1] if effective_env.lineage_hashes else None
+            )
+            if token.anchor_hash in prior_lineage_set or (
+                latest_lineage_hash is not None and latest_lineage_hash in prior_lineage_set
             ):
                 raise SelfReferenceContinuityError(
                     "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"

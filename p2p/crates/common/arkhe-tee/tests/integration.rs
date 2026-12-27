@@ -1819,3 +1819,190 @@ fn test_mtace_rejects_untrimmed_cluster_and_threat_summary() {
         );
     }
 }
+
+#[test]
+fn test_collateral_cache_rejects_path_traversal_and_oversized_file() {
+    let scratch = Scratch::new("harden-traversal-oversized");
+    let cache_dir = scratch.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Cria um arquivo fora do diretório de cache que seria alcançável por path traversal.
+    let outside = scratch.path().join("collateral-escape.json");
+    let valid_entry = CachedCollateral::new(
+        collateral_with_tcb_info(TCB_INFO_JSON),
+        1_700_000_000_000_000,
+        CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+    );
+    std::fs::write(
+        &outside,
+        serde_json::to_string_pretty(&valid_entry).unwrap(),
+    )
+    .unwrap();
+
+    // 1. validate_cache_key e load_by_key devem rejeitar path traversal e chaves inválidas.
+    let too_long = "a".repeat(65);
+    for invalid_key in [
+        "",
+        "../collateral-escape",
+        "../escape",
+        "sub/key",
+        "sub\\key",
+        "..",
+        ".",
+        "FMSPC-00906EA10000",
+        "key with space",
+        too_long.as_str(),
+    ] {
+        assert!(
+            matches!(
+                collateral_cache::validate_cache_key(invalid_key),
+                Err(TeeError::CacheCorrupt { .. })
+            ),
+            "validate_cache_key deveria rejeitar {invalid_key:?}"
+        );
+        assert!(
+            matches!(
+                collateral_cache::load_by_key(&cache_dir, invalid_key),
+                Err(TeeError::CacheCorrupt { .. })
+            ),
+            "load_by_key deveria rejeitar {invalid_key:?} com CacheCorrupt"
+        );
+    }
+
+    // 2. fmspc malicioso ou inválido em tcb_info deve cair no fallback determinístico tcbinfo-<blake3[..16]>.
+    for bad_fmspc in ["../../escape", "00906EA1", "ZZZZZZZZZZZZ", "00906ea10000/x"] {
+        let bad_tcb = format!(
+            r#"{{
+                "id": "TDX",
+                "version": 3,
+                "issueDate": "2024-01-01T00:00:00Z",
+                "nextUpdate": "2030-01-01T00:00:00Z",
+                "fmspc": "{bad_fmspc}",
+                "pceId": "0000",
+                "tcbType": 0,
+                "tcbEvaluationDataNumber": 17,
+                "tcbLevels": []
+            }}"#
+        );
+        let entry = CachedCollateral::new(
+            collateral_with_tcb_info(&bad_tcb),
+            1_700_000_000_000_000,
+            CollateralSource::Pccs {
+                url: "https://pccs.phala.network".into(),
+            },
+        );
+        let key = entry.cache_key();
+        assert!(
+            key.starts_with("tcbinfo-") && key.len() == "tcbinfo-".len() + 16,
+            "fmspc inválido {bad_fmspc:?} deveria usar fallback tcbinfo-<blake3[..16]>, obtido {key:?}"
+        );
+        assert!(
+            collateral_cache::validate_cache_key(&key).is_ok(),
+            "chave de fallback {key:?} deve ser válida"
+        );
+        let saved = entry.save(&cache_dir).expect("save com fallback seguro");
+        assert_eq!(saved.parent(), Some(cache_dir.as_path()));
+    }
+
+    // Garante que a escrita atômica não deixou arquivos temporários órfãos.
+    for entry in std::fs::read_dir(&cache_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".tmp."),
+            "arquivo temporário residual encontrado no diretório de cache: {name}"
+        );
+    }
+
+    // 3. Arquivo excedendo MAX_COLLATERAL_FILE_BYTES deve falhar fechado com CacheCorrupt.
+    let oversized_dir = scratch.path().join("oversized");
+    std::fs::create_dir_all(&oversized_dir).unwrap();
+    let oversized_path = oversized_dir.join("collateral-oversized-entry.json");
+    let oversized_payload = vec![b' '; collateral_cache::MAX_COLLATERAL_FILE_BYTES + 1];
+    std::fs::write(&oversized_path, oversized_payload).unwrap();
+
+    match collateral_cache::load_by_key(&oversized_dir, "oversized-entry") {
+        Err(TeeError::CacheCorrupt { reason, .. }) => {
+            assert!(
+                reason.contains("exceeds")
+                    || reason.contains("maximum")
+                    || reason.contains("limite"),
+                "motivo inesperado para arquivo acima do limite: {reason}"
+            );
+        }
+        other => {
+            panic!("esperava CacheCorrupt para arquivo oversized em load_by_key, obtido {other:?}")
+        }
+    }
+
+    match collateral_cache::load_newest(&oversized_dir) {
+        Err(TeeError::CacheCorrupt { reason, .. }) => {
+            assert!(
+                reason.contains("exceeds")
+                    || reason.contains("maximum")
+                    || reason.contains("limite"),
+                "motivo inesperado para arquivo acima do limite em load_newest: {reason}"
+            );
+        }
+        other => {
+            panic!("esperava CacheCorrupt para arquivo oversized em load_newest, obtido {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_cached_collateral_and_provenance_binding_reject_unknown_fields() {
+    // 1. CachedCollateral deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let entry = CachedCollateral::new(
+        collateral_with_tcb_info(TCB_INFO_JSON),
+        1_700_000_000_123_456,
+        CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+    );
+    let mut entry_json = serde_json::to_value(&entry).expect("serializa CachedCollateral");
+    assert!(
+        serde_json::from_value::<CachedCollateral>(entry_json.clone()).is_ok(),
+        "CachedCollateral válido deve desserializar normalmente"
+    );
+    entry_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<CachedCollateral>(entry_json).is_err(),
+        "CachedCollateral deve rejeitar campos desconhecidos"
+    );
+
+    // 2. ProvenanceBinding deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let binding = ProvenanceBinding::new(
+        "gdid:arkhe:f01-strict-schema",
+        ProvenanceBinding::hash_binary(b"agent-binary-v1"),
+        4,
+        Digest48::from([0xaa; 48]),
+        [
+            Digest48::from([0x01; 48]),
+            Digest48::from([0x02; 48]),
+            Digest48::from([0x03; 48]),
+            Digest48::from([0x04; 48]),
+        ],
+        ReportData64::from([0x55; 64]),
+        1_700_000_000_000_000,
+    )
+    .expect("constroi ProvenanceBinding");
+    let mut binding_json = serde_json::to_value(&binding).expect("serializa ProvenanceBinding");
+    assert!(
+        serde_json::from_value::<ProvenanceBinding>(binding_json.clone()).is_ok(),
+        "ProvenanceBinding válido deve desserializar normalmente"
+    );
+    binding_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("bypass_binding".to_string(), serde_json::Value::Bool(true));
+    let injected_str = serde_json::to_string(&binding_json).expect("serializa JSON adulterado");
+    assert!(
+        ProvenanceBinding::from_json(&injected_str).is_err(),
+        "ProvenanceBinding::from_json deve rejeitar campos desconhecidos"
+    );
+}

@@ -1,11 +1,11 @@
 # `AACA-EXT-ORCH-AGI-001-V0617-INDEPENDENT-STATIC-AUDIT-v0.1`
 
 **Estado documental:** `DRAFT | STATIC_AUDIT_RECONCILIATION | BASELINE_FROZEN_UNMODIFIED | NOT_HOMOLOGATED`  
-**Objeto auditado (congelado):** `LedgerV0617` (`v0.6.17-draft`) em [orch_m1_m4_recovery_v0617.py](file:///C:/Users/Lemes/.gemini/antigravity/brain/4dc2645d-ab57-4b0f-b41a-d9a314580eca/v0617-audit-upload-pack/orch_m1_m4_recovery_v0617.py)  
+**Objeto auditado (congelado):** `LedgerV0617` (`v0.6.17-draft`) em [orch_m1_m4_recovery_v0617.py](./orch_m1_m4_recovery_v0617.py)  
 **SHA-256 canônico da baseline (inalterado):** `92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43` (`253.701` bytes)  
 **Commit público de referência da auditoria estática:** `97c469e8f41c2d7dadd55d4f66d32974b64a5e3b` (`rafael-arkhe/arkhe-chain`, `2026-12-27`)  
-**Suplemento corretivo externo (`v0.2`):** [test_v0617_homologation_supplement_v02.py](file:///C:/Users/Lemes/.gemini/antigravity/brain/4dc2645d-ab57-4b0f-b41a-d9a314580eca/v0617-audit-upload-pack/test_v0617_homologation_supplement_v02.py) (`SHA-256: a047b88e6a92ecced7fde6ac044258e62c96fe54ec629cfc69b017717a625633`)  
-**Relatório suplementar (`v0.2`):** [homologation-supplement-report-v0.6.17-v0.2.json](file:///C:/Users/Lemes/.gemini/antigravity/brain/4dc2645d-ab57-4b0f-b41a-d9a314580eca/v0617-audit-upload-pack/homologation-supplement-report-v0.6.17-v0.2.json) (`SHA-256: 3802339f0d9993d7eea05a1d3e444ac8fd4de5081cbcd2695a4db0f362344e1b`)
+**Suplemento corretivo externo (`v0.2`):** [test_v0617_homologation_supplement_v02.py](./test_v0617_homologation_supplement_v02.py) (`SHA-256: a047b88e6a92ecced7fde6ac044258e62c96fe54ec629cfc69b017717a625633`)  
+**Relatório suplementar (`v0.2`):** [homologation-supplement-report-v0.6.17-v0.2.json](./homologation-supplement-report-v0.6.17-v0.2.json) (`SHA-256: 3802339f0d9993d7eea05a1d3e444ac8fd4de5081cbcd2695a4db0f362344e1b`)
 
 > [!IMPORTANT]
 > **Regra de imutabilidade da baseline:** Nenhum byte de `orch_m1_m4_recovery_v0617.py` foi modificado após o commit `97c469e8f41c2d7dadd55d4f66d32974b64a5e3b`, e nenhuma versão `v0.6.18` foi criada. Todas as correções de verificação (`V617-I09` a `V617-I14`) foram implementadas exclusivamente na suíte externa portátil `v0.2`, que valida o SHA-256 da baseline congelada antes e depois de cada execução.

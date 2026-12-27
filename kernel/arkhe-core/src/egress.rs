@@ -5,6 +5,40 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+/// Política canônica de validação de URLs de egresso HTTP/HTTPS anti-SSRF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressUrlPolicy {
+    /// Permite esquema `http://` em texto claro para hosts de loopback explícitos.
+    pub allow_loopback_http: bool,
+    /// Permite apenas hosts de loopback (rejeita hosts públicos e privados).
+    pub loopback_only: bool,
+    /// Permite query string (`?`) e fragmento (`#`) na URL base.
+    pub allow_query_and_fragment: bool,
+}
+
+impl EgressUrlPolicy {
+    /// Política estrita para sidecars locais em loopback (`http://` somente loopback, sem query/fragmento).
+    pub const LOOPBACK_SIDECAR: Self = Self {
+        allow_loopback_http: true,
+        loopback_only: true,
+        allow_query_and_fragment: false,
+    };
+
+    /// Política para endpoints HTTPS públicos ou loopback HTTP local (ex.: cross-encoder / remote signer).
+    pub const HTTPS_OR_LOOPBACK_HTTP: Self = Self {
+        allow_loopback_http: true,
+        loopback_only: false,
+        allow_query_and_fragment: true,
+    };
+
+    /// Política estrita somente HTTPS sem query ou fragmento (ex.: endpoint base AWS KMS).
+    pub const STRICT_HTTPS_NO_QUERY: Self = Self {
+        allow_loopback_http: false,
+        loopback_only: false,
+        allow_query_and_fragment: false,
+    };
+}
+
 /// Erros fail-closed de validação de endpoint HTTP/RPC contra SSRF.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EgressError {

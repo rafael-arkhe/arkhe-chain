@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-agi-invariant-plane = { workspace = true }
+arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
@@ -15,6 +16,7 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tokio = { workspace = true, features = ["rt"] }
+url.workspace = true
 unicode-normalization = "0.1"
 llguidance = "1.2"
 # C++ binding: server target only, behind a feature so the default build

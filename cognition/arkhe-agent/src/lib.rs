@@ -356,6 +356,7 @@ pub struct AcalBaselineComparison {
 
 /// Contrato versionado de entrada para um caso do domínio `acal_ablation` em `cognition-bench/v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalBenchmarkCase {
     /// Identificador único do caso no dataset JSONL.
     pub case_id: String,
@@ -385,6 +386,7 @@ pub struct AcalBenchmarkCase {
 
 /// Resumo consolidado da contabilidade externa de recursos entre todas as seeds medidas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComputeAccountingSummary {
     /// Quantidade total de seeds executadas e contabilizadas em subprocessos isolados.
     pub measured_seeds: usize,

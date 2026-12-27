@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Agregador leve e fail-closed de testes Rust mapeados para protocolos DB-T01..DB-T31 + DB-T14b.
 
-Valida o manifesto declarativo (`config/rust-db-t-mapping.json`, schema v1.2) contra os
-arquivos de teste Rust reais no repositório e agrega os resultados de execução via
-`cargo test`, calculando `mapped_coverage` e `failure_injection_coverage` sem inflar
-cenários `NOT_RUN`, `IGNORED` ou reutilizar a mesma função de teste Rust entre múltiplos
-protocolos `DB-T`.
+Valida o manifesto declarativo (`config/rust-db-t-mapping.json`, schema v1.3) contra os
+arquivos de teste Rust reais e a especificação canônica (`docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md`),
+agregando resultados de execução via `cargo test` e calculando `mapped_coverage` e
+`failure_injection_coverage` sem inflar cenários `NOT_RUN`, `IGNORED` ou reutilizar a mesma
+função de teste Rust entre múltiplos protocolos `DB-T`.
 
-Contrato de unicidade (schema v1.2): cada tupla `(package, source_file, test_function)`
-mapeada em protocolos `MAPPED` deve ser única (1:1 sem sobreposição); reutilizações
-falham fechado com `ERR_DUPLICATE_RUST_TEST_MAPPING`.
+Contratos fail-closed (schema v1.3):
+- Unicidade 1:1: cada tupla `(package, source_file, test_function)` mapeada em protocolos
+  `MAPPED` deve ser única; reutilizações falham fechado com `ERR_DUPLICATE_RUST_TEST_MAPPING`.
+- Guarda semântica: cada protocolo `MAPPED` deve declarar explicitamente `invariant_ids` e
+  `threat_id` coerentes com a tabela canônica de `docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md`;
+  qualquer divergência falha fechado com `ERR_SEMANTIC_SPEC_MISMATCH`.
 
 Usa apenas a biblioteca padrão do Python 3.10+.
 """
@@ -28,8 +31,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA_VERSION = "1.2"
+SCHEMA_VERSION = "1.3"
 DEFAULT_MANIFEST_REL = "config/rust-db-t-mapping.json"
+DEFAULT_CANONICAL_SPEC_REL = "docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md"
 EXPECTED_TOTAL_PROTOCOLS = 32
 EXPECTED_PROTOCOL_IDS: tuple[str, ...] = (
     *(f"DB-T{idx:02d}" for idx in range(1, 15)),
@@ -49,6 +53,13 @@ ERR_MAPPED_FILE_MISSING = "DB_T_MAPPED_TEST_FILE_MISSING"
 ERR_MAPPED_TEST_MISSING = "DB_T_MAPPED_TEST_FUNCTION_MISSING"
 ERR_IGNORED_MISMATCH = "DB_T_MAPPED_TEST_IGNORE_MISMATCH"
 ERR_DUPLICATE_RUST_TEST_MAPPING = "DB_T_DUPLICATE_RUST_TEST_MAPPING"
+ERR_SEMANTIC_SPEC_MISMATCH = "ERR_SEMANTIC_SPEC_MISMATCH"
+
+_SPEC_PROTOCOL_ROW_RE = re.compile(
+    r"^\|\s*`(DB-T\d{2}b?)`\s*\|[^|]+\|\s*([^|]+?)\s*\|",
+)
+_INVARIANT_ID_RE = re.compile(r"\bDB-ASI-I\d{2}\b")
+_THREAT_ID_RE = re.compile(r"\bTM-DB-\d{2}\b")
 
 _TEST_ATTR_RE = re.compile(
     r"^#\[\s*(?:(?:tokio|async_std|core::prelude::v1)::)?test(?:\s*\([^]]*\))?\s*\]$",
@@ -302,16 +313,73 @@ def _load_manifest_bytes_and_doc(
     return digest, doc, []
 
 
+def load_canonical_protocol_expectations(
+    spec_path: Path,
+) -> dict[str, tuple[frozenset[str], str]]:
+    """Carrega em passada única `O(S)` o mapa `protocol_id -> (invariant_ids, threat_id)`.
+
+    Faz varredura linear sobre a tabela canônica de protocolos (`DB-T01..DB-T31` + `DB-T14b`)
+    em `docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md`, retornando tabela hash para lookup `O(1)`.
+    Falha fechado (`FileNotFoundError` ou `ValueError`) se o arquivo estiver ausente, contiver
+    linhas malformadas/duplicadas ou não cobrir integralmente os 32 protocolos canônicos.
+    """
+    spec_text = spec_path.read_text(encoding="utf-8")
+    expectations: dict[str, tuple[frozenset[str], str]] = {}
+    in_protocol_section = False
+
+    for line in spec_text.splitlines():
+        if line.startswith("## 9. "):
+            in_protocol_section = True
+            continue
+        if in_protocol_section and line.startswith("## "):
+            break
+        if not in_protocol_section or not line.startswith("| `DB-T"):
+            continue
+
+        match = _SPEC_PROTOCOL_ROW_RE.match(line)
+        if match is None:
+            raise ValueError(
+                f"FAIL_CLOSED: linha de protocolo malformada na especificação canônica: {line!r}"
+            )
+        protocol_id = match.group(1)
+        if protocol_id in expectations:
+            raise ValueError(
+                f"FAIL_CLOSED: protocolo duplicado '{protocol_id}' na especificação canônica."
+            )
+        target_col = match.group(2)
+        invariants = frozenset(_INVARIANT_ID_RE.findall(target_col))
+        threats = _THREAT_ID_RE.findall(target_col)
+        if not invariants or len(threats) != 1:
+            raise ValueError(
+                f"FAIL_CLOSED: alvo (DB-ASI / TM-DB) inválido para '{protocol_id}': {target_col!r}"
+            )
+        expectations[protocol_id] = (invariants, threats[0])
+
+    expected_set = set(EXPECTED_PROTOCOL_IDS)
+    found_set = set(expectations.keys())
+    if found_set != expected_set:
+        missing = sorted(expected_set - found_set)
+        unexpected = sorted(found_set - expected_set)
+        raise ValueError(
+            "FAIL_CLOSED: tabela canônica de protocolos incompleta na especificação "
+            f"(ausentes={missing}, inesperados={unexpected})."
+        )
+    return expectations
+
+
 def validate_manifest(
     repo_root: Path,
     manifest_path: Path | None = None,
+    spec_path: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, list[MappingViolation]]:
-    """Valida estaticamente o manifesto DB-T -> cargo test (schema v1.2) em modo fail-closed.
+    """Valida estaticamente o manifesto DB-T -> cargo test (schema v1.3) em modo fail-closed.
 
     Além de integridade estrutural, existência real das funções `#[test]`/`#[tokio::test]`
     e paridade de `#[ignore]`, enforça unicidade fail-closed da tupla
     `(package, source_file, test_function)` entre protocolos `MAPPED` via
-    `ERR_DUPLICATE_RUST_TEST_MAPPING`.
+    `ERR_DUPLICATE_RUST_TEST_MAPPING` e valida semanticamente `invariant_ids` e `threat_id`
+    contra a tabela canônica de `docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md` via
+    `ERR_SEMANTIC_SPEC_MISMATCH`.
     """
     resolved_root = repo_root.resolve()
     resolved_manifest = (
@@ -319,16 +387,41 @@ def validate_manifest(
         if manifest_path is not None
         else (resolved_root / DEFAULT_MANIFEST_REL).resolve()
     )
+    resolved_spec = (
+        spec_path.resolve()
+        if spec_path is not None
+        else (resolved_root / DEFAULT_CANONICAL_SPEC_REL).resolve()
+    )
     try:
         manifest_rel = resolved_manifest.relative_to(resolved_root).as_posix()
     except ValueError:
         manifest_rel = str(resolved_manifest)
+    try:
+        spec_rel = resolved_spec.relative_to(resolved_root).as_posix()
+    except ValueError:
+        spec_rel = str(resolved_spec)
 
     digest, doc, load_violations = _load_manifest_bytes_and_doc(resolved_manifest)
     if load_violations or doc is None:
         return None, digest, load_violations
 
     violations: list[MappingViolation] = []
+
+    canonical_expectations: dict[str, tuple[frozenset[str], str]] | None = None
+    try:
+        canonical_expectations = load_canonical_protocol_expectations(resolved_spec)
+    except (OSError, ValueError) as exc:
+        violations.append(
+            MappingViolation(
+                protocol_id="SPEC",
+                code=ERR_SEMANTIC_SPEC_MISMATCH,
+                message=(
+                    "FAIL_CLOSED: falha ao carregar expectativas semânticas da "
+                    f"especificação canônica '{spec_rel}': {exc}"
+                ),
+                file=spec_rel,
+            )
+        )
 
     if doc.get("schema_version") != SCHEMA_VERSION:
         violations.append(
@@ -436,6 +529,78 @@ def validate_manifest(
                     )
                 )
             continue
+
+        invariant_ids = entry.get("invariant_ids")
+        if (
+            not isinstance(invariant_ids, list)
+            or not invariant_ids
+            or not all(
+                isinstance(inv, str) and _INVARIANT_ID_RE.fullmatch(inv) is not None
+                for inv in invariant_ids
+            )
+            or len(set(invariant_ids)) != len(invariant_ids)
+        ):
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message=(
+                        "FAIL_CLOSED: protocolo MAPPED exige 'invariant_ids' como lista "
+                        "não vazia e sem duplicatas de identificadores DB-ASI-Ixx."
+                    ),
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        threat_id = entry.get("threat_id")
+        if not isinstance(threat_id, str) or _THREAT_ID_RE.fullmatch(threat_id) is None:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_SCHEMA_VIOLATION,
+                    message=(
+                        "FAIL_CLOSED: protocolo MAPPED exige 'threat_id' no formato "
+                        "canônico TM-DB-xx."
+                    ),
+                    file=manifest_rel,
+                )
+            )
+            continue
+
+        if canonical_expectations is not None:
+            expected_pair = canonical_expectations.get(protocol_id)
+            if expected_pair is None:
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_SEMANTIC_SPEC_MISMATCH,
+                        message=(
+                            f"FAIL_CLOSED: protocolo '{protocol_id}' ausente na tabela "
+                            f"canônica de '{spec_rel}'."
+                        ),
+                        file=manifest_rel,
+                    )
+                )
+            else:
+                expected_invariants, expected_threat = expected_pair
+                declared_invariants = frozenset(invariant_ids)
+                if declared_invariants != expected_invariants or threat_id != expected_threat:
+                    violations.append(
+                        MappingViolation(
+                            protocol_id=protocol_id,
+                            code=ERR_SEMANTIC_SPEC_MISMATCH,
+                            message=(
+                                f"FAIL_CLOSED: desalinhamento semântico para '{protocol_id}' "
+                                f"contra '{spec_rel}': declarado "
+                                f"(invariant_ids={sorted(declared_invariants)}, "
+                                f"threat_id={threat_id!r}), esperado "
+                                f"(invariant_ids={sorted(expected_invariants)}, "
+                                f"threat_id={expected_threat!r})."
+                            ),
+                            file=manifest_rel,
+                        )
+                    )
 
         if not isinstance(cargo_test, dict):
             violations.append(
@@ -747,6 +912,7 @@ def collect_results(
     repo_root: Path,
     *,
     manifest_path: Path | None = None,
+    spec_path: Path | None = None,
     run_cargo: bool = False,
     include_ignored: bool = False,
     selected_protocols: Sequence[str] | None = None,
@@ -764,7 +930,11 @@ def collect_results(
     except ValueError:
         manifest_rel = str(resolved_manifest)
 
-    doc, digest, violations = validate_manifest(resolved_root, resolved_manifest)
+    doc, digest, violations = validate_manifest(
+        resolved_root,
+        resolved_manifest,
+        spec_path=spec_path,
+    )
     selected_set = set(selected_protocols) if selected_protocols else None
 
     if violations or doc is None:
@@ -818,6 +988,8 @@ def collect_results(
             continue
 
         mapped_count += 1
+        invariant_ids: list[str] = list(entry["invariant_ids"])
+        threat_id: str = str(entry["threat_id"])
         cargo_cfg = entry["cargo_test"]
         package = cargo_cfg["package"]
         test_kind: str = cargo_cfg["test_kind"]
@@ -834,6 +1006,8 @@ def collect_results(
                     "protocol_id": protocol_id,
                     "manifest_status": "MAPPED",
                     "execution_status": "NOT_RUN",
+                    "invariant_ids": invariant_ids,
+                    "threat_id": threat_id,
                     "package": package,
                     "test_kind": test_kind,
                     "test_target": test_target,
@@ -865,6 +1039,8 @@ def collect_results(
                     "protocol_id": protocol_id,
                     "manifest_status": "MAPPED",
                     "execution_status": "IGNORED",
+                    "invariant_ids": invariant_ids,
+                    "threat_id": threat_id,
                     "package": package,
                     "test_kind": test_kind,
                     "test_target": test_target,
@@ -950,6 +1126,8 @@ def collect_results(
                 "protocol_id": protocol_id,
                 "manifest_status": "MAPPED",
                 "execution_status": exec_status,
+                "invariant_ids": invariant_ids,
+                "threat_id": threat_id,
                 "package": package,
                 "test_kind": test_kind,
                 "test_target": test_target,
@@ -1008,6 +1186,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Caminho para o manifesto JSON (padrão: <repo-root>/{DEFAULT_MANIFEST_REL}).",
     )
     parser.add_argument(
+        "--spec",
+        type=Path,
+        default=None,
+        help=(
+            "Caminho para a especificação canônica Markdown "
+            f"(padrão: <repo-root>/{DEFAULT_CANONICAL_SPEC_REL})."
+        ),
+    )
+    parser.add_argument(
         "--validate-only",
         action="store_true",
         help="Valida apenas o manifesto e a existência dos testes Rust sem executar cargo test.",
@@ -1046,6 +1233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = collect_results(
         args.repo_root,
         manifest_path=args.manifest,
+        spec_path=args.spec,
         run_cargo=not args.validate_only,
         include_ignored=args.include_ignored,
         selected_protocols=args.protocols,

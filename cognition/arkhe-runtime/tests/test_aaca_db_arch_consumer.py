@@ -1130,3 +1130,41 @@ def test_monotonic_seq_and_snapshot_entry_reject_invalid_types() -> None:
     wm = _build_complete_bundle().safe_reclaim_watermark
     assert isinstance(wm, SafeReclaimWatermark)
     validate_db_arch_schema("SafeReclaimWatermark", wm.to_dict())
+
+
+def test_failover_f3_scales_linearly_on_large_log() -> None:
+    """Comprova exatidão determinística de `lost_commits`/`rpo` e ausência de regressão quadrática em 5.000 registros."""
+    from arkhe_runtime.aaca_db_arch_adversarial_runner import HermeticDbArchEngine
+
+    class _CountingStr(str):
+        comparisons: int = 0
+
+        def __eq__(self, other: object) -> bool:
+            type(self).comparisons += 1
+            return super().__eq__(other)
+
+        def __hash__(self) -> int:
+            return super().__hash__()
+
+    record_count = 5_000
+    committed_records = tuple(_CountingStr(f"commit-rec-{idx:05d}") for idx in range(record_count))
+
+    for engine in (AacaDbArchEngine(), HermeticDbArchEngine()):
+        _CountingStr.comparisons = 0
+        result_first = engine.execute_failover_f3(committed_records=committed_records, seed=101)
+        comparisons = _CountingStr.comparisons
+        result_second = engine.execute_failover_f3(committed_records=committed_records, seed=101)
+
+        assert result_first == result_second
+        assert result_first["committed_count"] == record_count
+        assert result_first["recovered_count"] == record_count
+        assert result_first["lost_commits"] == 0
+        assert result_first["rpo"] == 0
+        assert result_first["primary_crashed"] is True
+        assert result_first["promoted_epoch"] == (101 % 97) + 2
+
+        # Pré-indexação com set garante O(N + M) em vez de O(N * M) (~12,5M comparações)
+        assert comparisons <= record_count * 4, (
+            f"Regressão quadrática detectada em {type(engine).__name__}.execute_failover_f3(): "
+            f"{comparisons} comparações para {record_count} registros"
+        )
