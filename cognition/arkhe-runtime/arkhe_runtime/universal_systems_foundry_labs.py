@@ -786,6 +786,10 @@ class IsolatedFileSystemLab:
     PLANE: str = "P4"
     ZONE: str = "Z4"
     JOURNAL_FILENAME: str = ".usf_journal.jsonl"
+    _PREPARE_JOURNAL_KEYS: frozenset[str] = frozenset(
+        {"phase", "payload_b64", "rel_path", "seq", "sha256"}
+    )
+    _COMMIT_JOURNAL_KEYS: frozenset[str] = frozenset({"phase", "rel_path", "seq", "sha256"})
 
     def __init__(
         self,
@@ -836,6 +840,21 @@ class IsolatedFileSystemLab:
             ),
         )
         self.manifest.to_dict()
+
+    def _read_journal_entries(self) -> list[dict[str, Any]]:
+        """Lê e valida o journal `.usf_journal.jsonl` de forma fail-closed.
+
+        Contrato de segurança e esquema fechado (AACA F0.1/F0.2):
+        - Rejeita symlinks no diretório raiz e em `.usf_journal.jsonl` via
+          `os.O_RDONLY | os.O_NOFOLLOW` + `stat.S_ISREG(os.fstat(fd).st_mode)`,
+          levantando `UsfFilesystemSecurityError(..., reason_code="SYMLINK_FORBIDDEN")`.
+        - Rejeita JSON não-canônico (chaves duplicadas, `NaN`/`Infinity`/`-Infinity`,
+          linhas malformadas), fases desconhecidas, campos extras/ausentes, `seq <= 0`
+          ou `bool` disfarçado de `int`, levantando
+          `UsfFilesystemSecurityError(..., reason_code="JOURNAL_CORRUPTED")`.
+        - Retorna `[]` quando `.usf_journal.jsonl` ainda não existe.
+        """
+        raise NotImplementedError("Contrato _read_journal_entries aguardando implementação.")
 
     def _load_last_seq(self) -> int:
         if not self._journal_path.exists():
