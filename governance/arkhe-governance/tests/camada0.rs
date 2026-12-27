@@ -362,3 +362,146 @@ fn the_constitution_digest_the_mandates_cite_is_the_committed_one() {
         assert_eq!(mandate.constitution_digest, digest);
     }
 }
+
+#[test]
+fn a_mandate_cannot_exceed_constitution_jurisdictions() {
+    let (constitution, digest) = constitution();
+    let (mandate, bundle) = mandate(MANDATE_ENGINEERING);
+
+    // Jurisdição fora da Constituição ("US" quando a Constituição só autoriza ["BR"]).
+    let mut foreign = mandate.clone();
+    foreign.jurisdictions = vec!["BR".into(), "US".into()];
+    assert_eq!(
+        mandate_within_constitution(
+            &constitution,
+            &digest,
+            &foreign,
+            bundle.issued_at,
+            bundle.expires_at,
+        ),
+        Err(MandateError::JurisdictionNotPermitted("US".into()))
+    );
+
+    // Lista de jurisdições vazia em mandato é recusada fail-closed.
+    let mut empty = mandate.clone();
+    empty.jurisdictions.clear();
+    assert_eq!(
+        mandate_within_constitution(
+            &constitution,
+            &digest,
+            &empty,
+            bundle.issued_at,
+            bundle.expires_at,
+        ),
+        Err(MandateError::EmptyJurisdictions)
+    );
+
+    // Código inválido em mandato é recusado fail-closed.
+    let mut malformed = mandate;
+    malformed.jurisdictions = vec!["br".into()];
+    assert_eq!(
+        mandate_within_constitution(
+            &constitution,
+            &digest,
+            &malformed,
+            bundle.issued_at,
+            bundle.expires_at,
+        ),
+        Err(MandateError::InvalidJurisdiction("br".into()))
+    );
+}
+
+#[test]
+fn a_subdelegation_cannot_widen_parent_jurisdictions() {
+    let (mut constitution, digest) = constitution();
+    constitution.jurisdictions = vec!["BR".into(), "US".into(), "EU".into()];
+
+    let (mut parent, parent_bundle) = mandate(MANDATE_ENGINEERING);
+    parent.jurisdictions = vec!["BR".into(), "EU".into()];
+    let parent_digest = format!("blake3:{}", parent_bundle.payload_digest().to_hex());
+
+    // Subdelegação que estreita as jurisdições do pai ("BR" ⊂ ["BR", "EU"]) é aceita.
+    let mut narrowed_child = parent.clone();
+    narrowed_child.parent_mandate_digest = Some(parent_digest.clone());
+    narrowed_child.cell = "engineering/br".into();
+    narrowed_child.jurisdictions = vec!["BR".into()];
+    assert_eq!(
+        mandate_within_mandate(
+            &constitution,
+            &digest,
+            &parent,
+            &parent_digest,
+            &narrowed_child,
+            parent_bundle.issued_at,
+            parent_bundle.expires_at,
+        ),
+        Ok(())
+    );
+
+    // Subdelegação que solicita "US" (permitido na Constituição, mas ausente no pai) é recusada.
+    let mut widened_child = narrowed_child.clone();
+    widened_child.jurisdictions = vec!["BR".into(), "US".into()];
+    assert_eq!(
+        mandate_within_mandate(
+            &constitution,
+            &digest,
+            &parent,
+            &parent_digest,
+            &widened_child,
+            parent_bundle.issued_at,
+            parent_bundle.expires_at,
+        ),
+        Err(MandateError::JurisdictionNotPermitted("US".into())),
+        "subdelegation cannot reclaim a jurisdiction the parent mandate does not hold"
+    );
+
+    // Subdelegação com lista de jurisdições vazia é recusada.
+    let mut empty_child = narrowed_child;
+    empty_child.jurisdictions.clear();
+    assert_eq!(
+        mandate_within_mandate(
+            &constitution,
+            &digest,
+            &parent,
+            &parent_digest,
+            &empty_child,
+            parent_bundle.issued_at,
+            parent_bundle.expires_at,
+        ),
+        Err(MandateError::EmptyJurisdictions)
+    );
+}
+
+#[test]
+fn an_empty_or_invalid_constitution_jurisdiction_is_refused() {
+    let (base, _) = constitution();
+
+    // Lista vazia.
+    let mut empty = base.clone();
+    empty.jurisdictions.clear();
+    assert_eq!(empty.validate(), Err(MandateError::EmptyJurisdictions));
+
+    // Códigos inválidos (minúsculas, tamanho != 2, caracteres não-alfabéticos, vazio).
+    for invalid in ["br", "BRA", "B", "B1", "", "BR "] {
+        let mut c = base.clone();
+        c.jurisdictions = vec![invalid.into()];
+        assert_eq!(
+            c.validate(),
+            Err(MandateError::InvalidJurisdiction(invalid.into())),
+            "invalid jurisdiction code '{invalid}' must be refused"
+        );
+    }
+
+    // Duplicatas.
+    let mut duplicate = base.clone();
+    duplicate.jurisdictions = vec!["BR".into(), "US".into(), "BR".into()];
+    assert_eq!(
+        duplicate.validate(),
+        Err(MandateError::InvalidJurisdiction("BR".into()))
+    );
+
+    // Múltiplos códigos ISO-3166-1 alpha-2 em caixa alta (BR, US, EU) são aceitos.
+    let mut valid_multi = base;
+    valid_multi.jurisdictions = vec!["BR".into(), "US".into(), "EU".into()];
+    assert_eq!(valid_multi.validate(), Ok(()));
+}

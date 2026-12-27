@@ -12,7 +12,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::mandate::{mandate_within_constitution, Ceilings, Constitution, Mandate, MandateError};
+use crate::mandate::{
+    mandate_within_constitution, validate_jurisdictions, Ceilings, Constitution, Mandate,
+    MandateError,
+};
 use crate::policy_bundle::{PolicyBundleError, SignaturePolicy, SignedPolicyBundle, TrustStore};
 use crate::PolicyBinding;
 
@@ -159,7 +162,7 @@ pub fn compute_authority_policy_digest(
     allowed_effects: &[String],
     reserved_decisions: &[String],
     ceilings: &Ceilings,
-    _jurisdictions: &[String],
+    jurisdictions: &[String],
     kill_switch_epoch: u64,
     kill_switch_engaged: bool,
     session_identity: Option<&SessionIdentityBinding>,
@@ -168,12 +171,15 @@ pub fn compute_authority_policy_digest(
     sorted_effects.sort();
     let mut sorted_reserved = reserved_decisions.to_vec();
     sorted_reserved.sort();
+    let mut sorted_jurisdictions = jurisdictions.to_vec();
+    sorted_jurisdictions.sort();
     let payload = json!({
         "constitution_digest": constitution_digest,
         "mandate_digest": mandate_digest,
         "allowed_effects": sorted_effects,
         "reserved_decisions": sorted_reserved,
         "ceilings": ceilings,
+        "jurisdictions": sorted_jurisdictions,
         "kill_switch_epoch": kill_switch_epoch,
         "kill_switch_engaged": kill_switch_engaged,
         "session_identity": session_identity,
@@ -347,6 +353,8 @@ impl GovernanceAuthoritySnapshot {
                 ));
             }
         }
+        validate_jurisdictions(&self.jurisdictions)
+            .map_err(AuthoritySnapshotError::MandateContainment)?;
         if self.issued_at >= self.expires_at {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
@@ -432,12 +440,21 @@ impl GovernanceAuthoritySnapshot {
         &self,
         intent: &WorkIntent,
         workload: &WorkloadIdentity,
-        _jurisdiction: &str,
+        jurisdiction: &str,
         trust_store: &TrustStore,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
         let policy_binding = self.verify(trust_store, signature_policy, now)?;
+        if !self
+            .jurisdictions
+            .iter()
+            .any(|permitted| permitted == jurisdiction)
+        {
+            return Err(AuthoritySnapshotError::JurisdictionNotPermitted(
+                jurisdiction.to_owned(),
+            ));
+        }
         let Some(ref session_binding) = self.session_identity else {
             return Err(AuthoritySnapshotError::InvalidWorkloadIdentity(
                 WorkloadIdentityError::MissingSessionIdentityBinding,

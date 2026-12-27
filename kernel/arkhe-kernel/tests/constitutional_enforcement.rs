@@ -2365,3 +2365,245 @@ fn test_strict_constitutional_enforcer_contract_enforces_phi_c_and_camada0_signa
         );
     }
 }
+
+#[test]
+fn authority_snapshot_rejects_intent_outside_authorized_jurisdiction() {
+    use arkhe_core::workload_identity::{
+        SessionIdentityBinding, WorkloadAttestationKind, WorkloadIdentity,
+    };
+    use arkhe_governance::{
+        authority_snapshot::{
+            compute_authority_policy_digest, AuthoritySnapshotError, GovernanceAuthoritySnapshot,
+            KillSwitchStateProvider, KillSwitchStatus,
+        },
+        mandate::{
+            Ceilings, Constitution, Mandate, MandateError, CONSTITUTION_SCHEMA, MANDATE_SCHEMA,
+        },
+        policy_bundle::{sign_policy_bundle, PolicyPayload, SignaturePolicy, TrustStore},
+    };
+
+    struct StaticKillSwitch(KillSwitchStatus);
+    impl KillSwitchStateProvider for StaticKillSwitch {
+        fn kill_switch_status(&self) -> Result<KillSwitchStatus, String> {
+            Ok(self.0)
+        }
+    }
+
+    let founder_key = SigningKey::from_bytes(&[0x63; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("founder-jurisdiction-key", &founder_key)
+        .unwrap();
+
+    let now = 1_700_000_200i64;
+    let constitution = Constitution {
+        schema: CONSTITUTION_SCHEMA.into(),
+        effects: vec!["read_state".into(), "prepare_release".into()],
+        reserved: vec!["sign_constitution".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 50_000,
+            daily_minor: 200_000,
+        },
+        jurisdictions: vec!["BR".into(), "EU".into()],
+        max_mandate_seconds: 86_400,
+    };
+    let constitution_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "constitution-jurisdiction".into(),
+            statements: serde_json::to_value(&constitution).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-jurisdiction-key",
+        now - 10,
+        now + 86_400,
+        &founder_key,
+    );
+    let constitution_digest = format!("blake3:{}", constitution_bundle.payload_digest().to_hex());
+
+    let workload = WorkloadIdentity {
+        workload_id: "wk-jur-agent-01".into(),
+        binary_digest: Digest32::blake3(b"TEST:JUR:BIN", b"arkhe-kernel-bin"),
+        model_digest: Some(Digest32::blake3(b"TEST:JUR:MODEL", b"arkhe-model-v1")),
+        attestation_kind: WorkloadAttestationKind::AfirMlDsa65,
+        attestation_quote_digest: Digest32::blake3(b"TEST:JUR:QUOTE", b"afir-quote-jur"),
+    };
+    let session_identity = SessionIdentityBinding::from_workload(
+        "agent-jur-01",
+        "run-jur-001",
+        "model-v1.0.0",
+        &workload,
+    )
+    .expect("vínculo de sessão válido");
+
+    // Mandato estreitado apenas para "BR" dentro da Constituição ["BR", "EU"].
+    let br_mandate = Mandate {
+        schema: MANDATE_SCHEMA.into(),
+        constitution_digest: constitution_digest.clone(),
+        parent_mandate_digest: None,
+        cell: "cell-br".into(),
+        purpose: "operacao-restrita-br".into(),
+        effects: vec!["prepare_release".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 10_000,
+            daily_minor: 50_000,
+        },
+        jurisdictions: vec!["BR".into()],
+        responsible: "operador-br".into(),
+    };
+    let br_mandate_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-br".into(),
+            statements: serde_json::to_value(&br_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-jurisdiction-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+
+    let ks_nominal = StaticKillSwitch(KillSwitchStatus {
+        engaged: false,
+        epoch: 1,
+    });
+    let snapshot = GovernanceAuthoritySnapshot::emit(
+        &constitution_bundle,
+        &br_mandate_bundle,
+        &trust_store,
+        1,
+        1,
+        SignaturePolicy::Required,
+        &ks_nominal,
+        Some(session_identity.clone()),
+        Some(&workload),
+        "camada0-rust-ssot",
+        "founder-jurisdiction-key",
+        &founder_key,
+        now,
+    )
+    .expect("snapshot com jurisdição BR deve ser emitido");
+
+    assert_eq!(snapshot.jurisdictions, vec!["BR".to_string()]);
+
+    let mut bound_intent = WorkIntent {
+        requested_by: "agent-jur-01".into(),
+        intent_type: WorkIntentType::ReleaseSoftware,
+        target: Digest32::blake3(b"TEST:JUR:TARGET", b"release-target"),
+        parameters_digest: Digest32::blake3(b"TEST:JUR:PARAMS", b"release-params"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-jur-001"),
+        claimed_created_at: now,
+    };
+    bound_intent
+        .bind_session_identity(&session_identity)
+        .expect("vinculação de sessão válida");
+
+    // 1. Intenção dentro da jurisdição autorizada ("BR") é aprovada.
+    snapshot
+        .verify_for_intent(
+            &bound_intent,
+            &workload,
+            "BR",
+            &trust_store,
+            SignaturePolicy::Required,
+            now,
+        )
+        .expect("intenção em BR deve ser aceita pelo snapshot restrito a BR");
+
+    // 2. Intenções fora da jurisdição autorizada ("EU" — presente na Constituição mas não no mandato,
+    //    "US" — ausente em ambos, "br" — caixa baixa, "" — vazia) são rejeitadas fail-closed.
+    for rejected in ["EU", "US", "br", ""] {
+        assert_eq!(
+            snapshot.verify_for_intent(
+                &bound_intent,
+                &workload,
+                rejected,
+                &trust_store,
+                SignaturePolicy::Required,
+                now,
+            ),
+            Err(AuthoritySnapshotError::JurisdictionNotPermitted(
+                rejected.to_owned()
+            )),
+            "jurisdição não autorizada '{rejected}' deve ser recusada por verify_for_intent"
+        );
+    }
+
+    // 3. Mandato que solicita jurisdição fora da Constituição ("US") é recusado na emissão.
+    let us_mandate = Mandate {
+        jurisdictions: vec!["BR".into(), "US".into()],
+        ..br_mandate.clone()
+    };
+    let us_mandate_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-us".into(),
+            statements: serde_json::to_value(&us_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-jurisdiction-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+    assert_eq!(
+        GovernanceAuthoritySnapshot::emit(
+            &constitution_bundle,
+            &us_mandate_bundle,
+            &trust_store,
+            1,
+            1,
+            SignaturePolicy::Required,
+            &ks_nominal,
+            Some(session_identity.clone()),
+            Some(&workload),
+            "camada0-rust-ssot",
+            "founder-jurisdiction-key",
+            &founder_key,
+            now,
+        ),
+        Err(AuthoritySnapshotError::MandateContainment(
+            MandateError::JurisdictionNotPermitted("US".into())
+        ))
+    );
+
+    // 4. `policy_digest` inclui `jurisdictions` de forma canônica (independente de ordem) e sensível a mudanças.
+    let digest_br_eu = compute_authority_policy_digest(
+        &snapshot.constitution_digest,
+        &snapshot.mandate_digest,
+        &snapshot.allowed_effects,
+        &snapshot.reserved_decisions,
+        &snapshot.ceilings,
+        &["BR".into(), "EU".into()],
+        snapshot.kill_switch_epoch,
+        snapshot.kill_switch_engaged,
+        snapshot.session_identity.as_ref(),
+    );
+    let digest_eu_br = compute_authority_policy_digest(
+        &snapshot.constitution_digest,
+        &snapshot.mandate_digest,
+        &snapshot.allowed_effects,
+        &snapshot.reserved_decisions,
+        &snapshot.ceilings,
+        &["EU".into(), "BR".into()],
+        snapshot.kill_switch_epoch,
+        snapshot.kill_switch_engaged,
+        snapshot.session_identity.as_ref(),
+    );
+    assert_eq!(
+        digest_br_eu, digest_eu_br,
+        "compute_authority_policy_digest deve ordenar jurisdictions canonicamente"
+    );
+    assert_ne!(
+        digest_br_eu, snapshot.policy_digest,
+        "alterar jurisdictions deve alterar o policy_digest BLAKE3"
+    );
+}
