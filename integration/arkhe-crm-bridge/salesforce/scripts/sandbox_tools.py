@@ -13,43 +13,59 @@ from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
+def _reject_non_finite_constant(token: str) -> NoReturn:
     """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
     raise ValueError(
-        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token!r}"
     )
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"FAIL_CLOSED: float JSON não-finito proibido pela disciplina AACA/F0.1: {token!r}"
+        )
+    return value
+
+
+def _normalize_utf8_nfc(value: str) -> str:
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: string UTF-8 inválida proibida pela disciplina AACA/F0.1: {exc}"
+        ) from exc
+    return unicodedata.normalize("NFC", value)
+
+
+def _normalize_nfc_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _normalize_utf8_nfc(value)
+    if isinstance(value, list):
+        return [_normalize_nfc_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _normalize_nfc_value(v) for k, v in value.items()}
+    return value
+
+
+def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
     result: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
-    for key, value in pairs:
-        try:
-            key.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
+    for raw_key, raw_value in pairs:
+        key = _normalize_utf8_nfc(raw_key)
+        if key in result:
             raise ValueError(
-                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
-            ) from exc
-        nfc_key = unicodedata.normalize("NFC", key)
-        if key in result or nfc_key in seen_nfc:
-            raise ValueError(
-                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+                f"FAIL_CLOSED: chave JSON duplicada ou colisão NFC proibida pela disciplina AACA/F0.1: {key!r}"
             )
-        seen_nfc.add(nfc_key)
-        result[key] = value
+        result[key] = raw_value
     return result
 
 
 def _validate_strict_json_value(value: Any) -> None:
     """Valida recursivamente valores para serialização JSON estrita (AACA/F0.1)."""
     if isinstance(value, str):
-        try:
-            value.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(
-                "FAIL_CLOSED: string JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
-            ) from exc
+        _normalize_utf8_nfc(value)
         return
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -61,13 +77,7 @@ def _validate_strict_json_value(value: Any) -> None:
         seen_nfc: set[str] = set()
         for key, item in value.items():
             if isinstance(key, str):
-                try:
-                    key.encode("utf-8", errors="strict")
-                except UnicodeEncodeError as exc:
-                    raise ValueError(
-                        "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
-                    ) from exc
-                nfc_key = unicodedata.normalize("NFC", key)
+                nfc_key = _normalize_utf8_nfc(key)
                 if nfc_key in seen_nfc:
                     raise ValueError(
                         f"FAIL_CLOSED: colisão NFC em chave JSON proibida pela disciplina AACA/F0.1: {key!r}"
@@ -83,22 +93,22 @@ def _validate_strict_json_value(value: Any) -> None:
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Desserializa JSON em modo estrito fail-closed (AACA/F0.1, stdlib-only).
 
-    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
-    e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`),
+    overflow de float e chaves duplicadas em objetos JSON (incluindo colisões NFC).
     """
     if isinstance(raw, (bytes, bytearray)):
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise ValueError(
-                "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+                f"FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1: {exc}"
             ) from exc
     elif isinstance(raw, str):
         try:
             raw.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
             raise ValueError(
-                "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+                f"FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1: {exc}"
             ) from exc
         text = raw
     else:
@@ -106,32 +116,22 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
             "FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str/bytes, "
             f"obtido {type(raw).__name__}"
         )
-
-    return json.loads(
+    parsed = json.loads(
         text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_non_finite_json_constant,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_finite_float,
+        object_pairs_hook=_strict_object_pairs_hook,
     )
+    return _normalize_nfc_value(parsed)
 
 
-def strict_json_dumps(
-    value: Any,
-    *,
-    indent: int | None = None,
-    sort_keys: bool = False,
-    separators: tuple[str, str] | None = None,
-    ensure_ascii: bool = True,
-) -> str:
+def strict_json_dumps(value: Any, **kwargs: Any) -> str:
     """Serializa JSON em modo estrito fail-closed (AACA/F0.1, `allow_nan=False`)."""
+    if kwargs.get("allow_nan") is True:
+        raise ValueError("FAIL_CLOSED: allow_nan=True é proibido em strict_json_dumps")
     _validate_strict_json_value(value)
-    return json.dumps(
-        value,
-        indent=indent,
-        sort_keys=sort_keys,
-        separators=separators,
-        ensure_ascii=ensure_ascii,
-        allow_nan=False,
-    )
+    kwargs["allow_nan"] = False
+    return json.dumps(value, **kwargs)
 
 
 class Sandbox:
