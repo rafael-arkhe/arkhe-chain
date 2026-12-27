@@ -172,7 +172,12 @@ class SelfReferenceEnvelope:
             )
         from ..operational_governance import verify_constitutional_receipt_digest
 
-        if not verify_constitutional_receipt_digest(self.constitutional_receipt_digest):
+        if not verify_constitutional_receipt_digest(
+            self.constitutional_receipt_digest,
+            phi_c=self.phi_c,
+            declared_effect=self.declared_effect,
+            anchor=anchor,
+        ):
             raise SelfReferenceViolationError(
                 "self_reference_invalid_constitutional_receipt: constitutional_receipt_digest "
                 f"{self.constitutional_receipt_digest!r} não corresponde a um recibo "
