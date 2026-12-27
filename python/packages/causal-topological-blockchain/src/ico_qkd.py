@@ -45,13 +45,21 @@ class ICOQKDProtocol:
     """
 
     def __init__(
-        self, n_qubits: int = 500, p_detect_honest: float = 0.001, p_detect_eve: float = 0.15
+        self,
+        n_qubits: int = 500,
+        p_detect_honest: float = 0.001,
+        p_detect_eve: float = 0.15,
+        seed: int | None = None,
+        rng: np.random.Generator | None = None,
     ):
+        if seed is not None and rng is not None:
+            raise ValueError("Forneça apenas 'seed' ou 'rng', não ambos.")
         self.n_qubits = n_qubits
         self.p_detect_honest = p_detect_honest
         self.p_detect_eve = p_detect_eve
         self.detection_threshold = 1
         self.n_detected_total = 0
+        self._rng = rng if rng is not None else np.random.default_rng(seed)
 
     def calibrate_threshold(self, alpha: float = 0.01) -> int:
         """Calibra k tal que P(Bin(n, p_honest) >= k) <= alpha."""
@@ -61,33 +69,16 @@ class ICOQKDProtocol:
         self.detection_threshold = max(1, k)
         return self.detection_threshold
 
-    def _quantum_switch_amplitude(
-        self, phase_control: float, eve_perturbation: float = 0.0
-    ) -> tuple[complex, complex]:
-        """
-        Modela o quantum switch com amplitudes complexas.
-
-        α = amplitude de |A antes de B⟩
-        β = amplitude de |B antes de A⟩
-
-        Eve, ao interceptar, introduz uma perturbação de fase
-        que reduz a visibilidade da interferência.
-        """
-        alpha = np.exp(1j * phase_control) / np.sqrt(2)
-        beta = np.exp(-1j * phase_control) / np.sqrt(2)
-
-        if eve_perturbation > 0:
-            alpha = alpha * np.exp(1j * eve_perturbation)
-            beta = beta * np.exp(-1j * eve_perturbation)
-
-        return alpha, beta
-
     def _detection_probability(self, has_eve: bool, eve_strength: float = 0.3) -> float:
         """
-        Probabilidade de detecção baseada na visibilidade.
+        Probabilidade de detecção baseada na visibilidade e no ruído do switch.
 
-        Sem Eve: V = 1 → p_det = p_detect_honest (ruído do switch)
-        Com Eve: V = 1 - eve_strength → p_det = (1 - V) / 2
+        Contrato:
+        - Requer ``0.0 <= eve_strength <= 1.0``.
+        - Sem Eve: ``p_det = p_detect_honest`` (ruído honesto do switch).
+        - Com Eve: compõe ``p_detect_honest`` com ``p_eve_only = 0.5 * eve_strength``
+          via ``1 - (1 - p_detect_honest) * (1 - p_eve_only)``, garantindo
+          monotonicidade ``p_det(Eve) >= p_detect_honest``.
         """
         if not has_eve:
             return self.p_detect_honest
@@ -95,7 +86,12 @@ class ICOQKDProtocol:
         return (1.0 - V) / 2.0
 
     def run_session(
-        self, has_eve: bool = False, eve_intercept_prob: float = 0.0, eve_strength: float = 0.3
+        self,
+        has_eve: bool = False,
+        eve_intercept_prob: float = 0.0,
+        eve_strength: float = 0.3,
+        seed: int | None = None,
+        rng: np.random.Generator | None = None,
     ) -> ICOQKDResult:
         """
         Executa uma sessão de QKD-ICO.
@@ -103,8 +99,12 @@ class ICOQKDProtocol:
         Args:
             has_eve: se True, Eve está presente
             eve_intercept_prob: fração de qubits interceptados
-            eve_strength: força da perturbação de fase de Eve
+            eve_strength: força da perturbação de fase de Eve em [0.0, 1.0]
+            seed: semente opcional para gerador reproduzível desta sessão
+            rng: instância opcional de ``np.random.Generator`` para esta sessão
         """
+        if seed is not None and rng is not None:
+            raise ValueError("Forneça apenas 'seed' ou 'rng', não ambos.")
         control_measurements = []
         key_bits = []
         n_detected = 0
