@@ -190,20 +190,15 @@ struct BlockManager : public deepinfer::Lockable {
 
 struct BlockManagerMutexAcquire {
     BlockManagerMutexAcquire(std::shared_ptr<BlockManager> &_block_manager, std::shared_ptr<BlockManager> &_state_manager)
-        : block_manager(_block_manager), state_manager(_state_manager) {
-        if (state_manager) {
-            state_manager->lock();
-        }
-        block_manager->lock();
-    }
+        : block_manager(_block_manager),
+          state_manager(_state_manager),
+          state_lock_(state_manager ? state_manager->acquire_lock() : std::unique_lock<std::timed_mutex>{}),
+          block_lock_(acquire_block_manager_lock(block_manager, state_manager)) {}
     BlockManagerMutexAcquire(const BlockManagerMutexAcquire &) = delete;
     BlockManagerMutexAcquire(BlockManagerMutexAcquire &&) = delete;
-    ~BlockManagerMutexAcquire() {
-        block_manager->unlock();
-        if (state_manager) {
-            state_manager->unlock();
-        }
-    }
+    BlockManagerMutexAcquire &operator=(const BlockManagerMutexAcquire &) = delete;
+    BlockManagerMutexAcquire &operator=(BlockManagerMutexAcquire &&) = delete;
+    ~BlockManagerMutexAcquire() noexcept = default;
 
     /// 调用者需要自行保证存在充足资源
     void allocate_seq(Sequence &seq) {
@@ -242,4 +237,17 @@ struct BlockManagerMutexAcquire {
 
     std::shared_ptr<BlockManager> &block_manager;
     std::shared_ptr<BlockManager> &state_manager;
+
+private:
+    static std::unique_lock<std::timed_mutex> acquire_block_manager_lock(
+        const std::shared_ptr<BlockManager> &bm, const std::shared_ptr<BlockManager> &sm) {
+        TORCH_CHECK(bm != nullptr, "FAIL_CLOSED: block_manager nulo em BlockManagerMutexAcquire");
+        TORCH_CHECK(bm.get() != sm.get(),
+            "FAIL_CLOSED: block_manager e state_manager nao podem apontar para o mesmo BlockManager");
+        return bm->acquire_lock();
+    }
+
+    // Ordem de declaracao garante aquisicao (state_lock_ -> block_lock_) e liberacao LIFO (block_lock_ -> state_lock_).
+    std::unique_lock<std::timed_mutex> state_lock_;
+    std::unique_lock<std::timed_mutex> block_lock_;
 };
