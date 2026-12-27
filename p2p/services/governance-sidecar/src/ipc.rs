@@ -1184,6 +1184,7 @@ mod tests {
             trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
             policy_manifest: None,
             gateway_policy: GatewayTrustPolicy::default(),
+            allowed_weights_dir: None,
         })
         .expect("construir GovernanceEngine de teste");
         let health_ctx = HealthProbeContext::from_engine(&engine);

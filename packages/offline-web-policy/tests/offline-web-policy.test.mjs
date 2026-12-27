@@ -42,6 +42,7 @@ import {
   evaluateTrustedTypesPromotion3Sources,
   exportCspTelemetry7d,
   extractCspViolations,
+  normalizeForCspPiiScan,
   parseCsp,
   redactCspSample,
   sanitizeCspUri,
@@ -1463,4 +1464,86 @@ test("evaluateTrustedTypesPromotion3Sources aprova apenas com 3 fontes independe
   });
   assert.equal(spoofedE2e.decision.eligible_for_enforce, false);
   assert.ok(spoofedE2e.decision.blocking_reasons.includes("e2e_playwright:invalid_evidence"));
+});
+
+test("extractCspViolations redacts Unicode Cf, dashes, fullwidth digits, and percent-encoded Cf in document_uri and script_sample", () => {
+  // Contrato direto de normalizeForCspPiiScan
+  assert.equal(
+    normalizeForCspPiiScan("１２３\u200b.456%E2%80%8B.789\u201300\u00ad\u2060\ufeff"),
+    "123.456.789-00",
+  );
+  assert.equal(
+    normalizeForCspPiiScan("(11)\u00a098765\u20144321%C2%AD%E2%80%8C%E2%80%8D%E2%81%A0%EF%BB%BF"),
+    "(11) 98765-4321",
+  );
+
+  // Casos de consumidor via extractCspViolations (CSP legado + Reporting API v1)
+  const obfuscatedJwt =
+    "eyJ\u200bhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIi\u200dOiIxMjM0NTY3ODkwIn0.SflKxw\ufeffRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+
+  const [vLiteralCf] = extractCspViolations({
+    "csp-report": {
+      "document-uri":
+        "https://app.arkhe.local/perfil/123\u200b.456.789-00?token=abc#sec",
+      "violated-directive": "require-trusted-types-for 'script'",
+      "blocked-uri": "https://app.arkhe.local/doc/１２３.４５６.７８９\u201300",
+      "source-file": "https://app.arkhe.local/src/123.456.789%E2%80%9300.js",
+      "script-sample": `cpf="１２３\u200b.456\u00ad.789\u201400"; email="ana\u200b@corp\u2060.br"; jwt="${obfuscatedJwt}"`,
+    },
+  });
+
+  assert.ok(vLiteralCf);
+  assert.equal(
+    vLiteralCf.documentUri,
+    "https://app.arkhe.local/perfil/[REDACTED_CPF]",
+  );
+  assert.doesNotMatch(vLiteralCf.documentUri, /123|%E2%80%8B|456|789/i);
+  assert.equal(
+    vLiteralCf.blockedUri,
+    "https://app.arkhe.local/doc/[REDACTED_CPF]",
+  );
+  assert.equal(
+    vLiteralCf.sourceFile,
+    "https://app.arkhe.local/src/[REDACTED_CPF].js",
+  );
+  assert.match(vLiteralCf.scriptSample, /\[REDACTED_CPF\]/);
+  assert.match(vLiteralCf.scriptSample, /\[REDACTED_EMAIL\]/);
+  assert.match(vLiteralCf.scriptSample, /\[REDACTED_JWT\]/);
+  assert.doesNotMatch(vLiteralCf.scriptSample, /123|456|789|ana@corp|eyJ/);
+
+  const [vPercentCf] = extractCspViolations([
+    {
+      type: "csp-violation",
+      body: {
+        documentURL:
+          "https://app.arkhe.local/conta/123%E2%80%8B.456%E2%80%8C.789%C2%AD-00",
+        effectiveDirective: "require-trusted-types-for",
+        blockedURL:
+          "https://app.arkhe.local/item/12%E2%81%A0.345%EF%BB%BF.678/0001%E2%80%8D-99",
+        sample:
+          'cnpj="１２.345\u200c.678/0001\u201399"; tel="(11)\u00a098765\u20134321"; auth="Bearer\u00a0secret_token_99"',
+      },
+    },
+  ]);
+
+  assert.ok(vPercentCf);
+  assert.equal(
+    vPercentCf.documentUri,
+    "https://app.arkhe.local/conta/[REDACTED_CPF]",
+  );
+  assert.doesNotMatch(
+    vPercentCf.documentUri,
+    /123|%E2%80%8B|%E2%80%8C|%C2%AD|456|789/i,
+  );
+  assert.equal(
+    vPercentCf.blockedUri,
+    "https://app.arkhe.local/item/[REDACTED_CNPJ]",
+  );
+  assert.match(vPercentCf.scriptSample, /\[REDACTED_CNPJ\]/);
+  assert.match(vPercentCf.scriptSample, /\[REDACTED_PHONE\]/);
+  assert.match(vPercentCf.scriptSample, /Bearer \[REDACTED_TOKEN\]/);
+  assert.doesNotMatch(
+    vPercentCf.scriptSample,
+    /345|678|98765|4321|secret_token_99/,
+  );
 });
