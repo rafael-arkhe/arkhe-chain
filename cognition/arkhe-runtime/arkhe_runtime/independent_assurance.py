@@ -810,6 +810,31 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
     return value.strip()
 
 
+def _require_strict_str(
+    value: Any,
+    field_name: str,
+    *,
+    allow_empty: bool = False,
+    strip: bool = False,
+    lower: bool = False,
+    reason: str | None = None,
+) -> str:
+    """Valida contrato F0.2 fail-closed: exige primitivo JSON `str` sem coerção `str(...)`."""
+    if not isinstance(value, str):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser string JSON estrita "
+            f"(recebido {type(value).__name__}).",
+            reason=reason or f"invalid_{field_name}",
+        )
+    normalized = value.strip() if strip else value
+    if not allow_empty and not normalized.strip():
+        raise AssurancePreconditionError(
+            f"F6: campo obrigatório '{field_name}' deve ser string não vazia.",
+            reason=reason or f"missing_{field_name}",
+        )
+    return normalized.lower() if lower else normalized
+
+
 def _require_non_neg_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise AssurancePreconditionError(

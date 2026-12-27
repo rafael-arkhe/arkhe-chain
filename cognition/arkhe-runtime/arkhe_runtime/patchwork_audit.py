@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -684,6 +685,67 @@ def _reject_unknown_fields(
             reason=reason,
             item_id=item_id,
         )
+
+
+def _require_strict_bool(
+    value: Any,
+    field_name: str,
+    *,
+    context: str,
+    item_id: str | None = None,
+) -> bool:
+    """Valida contrato F0.2 fail-closed: exige primitivo JSON `bool` sem coerção."""
+    if not isinstance(value, bool):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser booleano JSON estrito "
+            f"(recebido {type(value).__name__})",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    return value
+
+
+def _require_strict_int(
+    value: Any,
+    field_name: str,
+    *,
+    context: str,
+    item_id: str | None = None,
+) -> int:
+    """Valida contrato F0.2 fail-closed: exige primitivo JSON `int` (rejeitando `bool`)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser inteiro JSON estrito sem bool "
+            f"(recebido {type(value).__name__})",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    return value
+
+
+def _require_strict_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    context: str,
+    item_id: str | None = None,
+) -> float:
+    """Valida contrato F0.2 fail-closed: exige `int`/`float` finito (rejeitando `bool`)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser número finito JSON estrito sem bool "
+            f"(recebido {type(value).__name__})",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser float finito",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    return fval
 
 
 def _serialize_key_registry(registry: EvaluatorKeyRegistry) -> dict[str, Any]:
