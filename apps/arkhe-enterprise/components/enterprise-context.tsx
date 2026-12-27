@@ -10,8 +10,7 @@ import {
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
-import { api, formatUiError } from '@intra/lib/client';
-import { resolveSessionBootstrapState } from '@intra/lib/session-bootstrap-state.mjs';
+import { api, formatUiError, resolveSessionBootstrapState } from '@intra/lib/client';
 import type { EnterpriseState, Persona, Preferences } from '@intra/lib/enterprise-types';
 import type { User } from '@intra/lib/types';
 import {
@@ -167,11 +166,12 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     queryKey: ['me'],
     queryFn: () => api<User>('me'),
   });
+  const sessionState = resolveSessionBootstrapState(userQuery);
 
   const enterpriseQuery = useQuery({
     queryKey: ['enterprise'],
     queryFn: () => api<EnterpriseState>('enterprise'),
-    enabled: Boolean(userQuery.data),
+    enabled: sessionState === 'ready' && Boolean(userQuery.data),
   });
 
   const mutation = useMutation({
@@ -199,8 +199,6 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
-  const sessionState = resolveSessionBootstrapState(userQuery);
-
   if (sessionState === 'loading') {
     return (
       <main className="loading" role="status">
@@ -211,7 +209,26 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     );
   }
 
-  if (sessionState === 'unauthenticated') {
+  if (sessionState === 'session_error') {
+    return (
+      <main className="loading" role="alert" aria-live="assertive" aria-atomic="true">
+        <ShieldCheck size={40} aria-hidden="true" />
+        <h1>Não foi possível verificar sua sessão</h1>
+        <p>{formatUiError(userQuery.error, 'Não foi possível verificar sua sessão agora.')}</p>
+        <button
+          type="button"
+          className="ent-button secondary"
+          disabled={userQuery.isFetching}
+          aria-busy={userQuery.isFetching || undefined}
+          onClick={() => void userQuery.refetch()}
+        >
+          {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+        </button>
+      </main>
+    );
+  }
+
+  if (sessionState === 'unauthenticated' || !userQuery.data) {
     const loginHref = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
     return (
       <main className="loading">
@@ -221,29 +238,6 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
         <a className="ent-button" href={loginHref}>
           Entrar no Arkhe Enterprise
         </a>
-      </main>
-    );
-  }
-
-  if (sessionState === 'session_error' || !userQuery.data) {
-    return (
-      <main className="loading" role="alert" aria-live="assertive" aria-atomic="true">
-        <ShieldCheck size={40} aria-hidden="true" />
-        <h1>Não foi possível verificar sua sessão</h1>
-        <p>
-          {formatUiError(
-            userQuery.error,
-            'Serviço temporariamente indisponível ao consultar sua sessão.',
-          )}
-        </p>
-        <button
-          type="button"
-          className="ent-button secondary"
-          disabled={userQuery.isFetching}
-          onClick={() => void userQuery.refetch()}
-        >
-          {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-        </button>
       </main>
     );
   }

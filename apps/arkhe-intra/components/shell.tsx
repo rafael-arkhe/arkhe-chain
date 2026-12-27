@@ -33,9 +33,9 @@ import {
   api,
   buildLoginRedirectHref,
   formatUiError,
+  resolveSessionBootstrapState,
   resolveShellStatusBannerState,
 } from '@/lib/client';
-import { resolveSessionBootstrapState } from '@/lib/session-bootstrap-state.mjs';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
@@ -121,10 +121,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
     queryFn: () => api<User>('me'),
     enabled: !publicAccess,
   });
+  const sessionState = resolveSessionBootstrapState(user);
   const dashboard = useQuery({
     queryKey: ['dashboard', 'status'],
     queryFn: () => api<Dashboard>('dashboard?mode=status'),
-    enabled: Boolean(user.data) && !publicAccess,
+    enabled: sessionState === 'ready' && Boolean(user.data) && !publicAccess,
   });
 
   useEffect(() => {
@@ -168,7 +169,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
   }, []);
 
   if (publicAccess) return <>{children}</>;
-  const sessionState = resolveSessionBootstrapState(user);
   if (sessionState === 'loading')
     return (
       <main className="loading" role="status">
@@ -177,7 +177,24 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <p>Consultando sua sessão e preparando os documentos.</p>
       </main>
     );
-  if (sessionState === 'unauthenticated')
+  if (sessionState === 'session_error')
+    return (
+      <main className="loading" role="alert" aria-live="assertive" aria-atomic="true">
+        <ShieldCheck size={40} aria-hidden="true" />
+        <h1>Não foi possível verificar sua sessão</h1>
+        <p>{formatUiError(user.error, 'Não foi possível verificar sua sessão agora.')}</p>
+        <button
+          type="button"
+          className="button"
+          disabled={user.isFetching}
+          aria-busy={user.isFetching || undefined}
+          onClick={() => void user.refetch()}
+        >
+          {user.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+        </button>
+      </main>
+    );
+  if (sessionState === 'unauthenticated' || !user.data)
     return (
       <main className="loading">
         <ShieldCheck size={40} />
@@ -192,27 +209,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
         >
           Entrar no Arkhe-Intra
         </Link>
-      </main>
-    );
-  if (sessionState === 'session_error' || !user.data)
-    return (
-      <main className="loading" role="alert" aria-live="assertive" aria-atomic="true">
-        <ShieldCheck size={40} aria-hidden="true" />
-        <h1>Não foi possível verificar sua sessão</h1>
-        <p>
-          {formatUiError(
-            user.error,
-            'Serviço temporariamente indisponível ao consultar sua sessão.',
-          )}
-        </p>
-        <button
-          type="button"
-          className="button"
-          disabled={user.isFetching}
-          onClick={() => void user.refetch()}
-        >
-          {user.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-        </button>
       </main>
     );
 

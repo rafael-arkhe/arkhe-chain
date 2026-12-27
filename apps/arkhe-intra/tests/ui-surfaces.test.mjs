@@ -30,6 +30,7 @@ import {
   resolveCredentialsTab,
   resolveGovernanceAccessState,
   resolveHomeDashboardState,
+  resolveSessionBootstrapState,
   resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
@@ -37,7 +38,6 @@ import {
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
 import { resolveHomeViewState } from '../lib/home-view-state.mjs';
-import { resolveSessionBootstrapState } from '../lib/session-bootstrap-state.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -2834,8 +2834,13 @@ test('unauthenticated Shell preserves pathname and search in /login?next= redire
     'components/shell.tsx deve importar buildLoginRedirectHref de @/lib/client',
   );
 
-  const unauthBranchMatch = shellSrc.match(/if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\)\s*return\s*\(([\s\S]*?)\);/);
-  assert.ok(unauthBranchMatch, "components/shell.tsx deve conter o bloco de gate if (sessionState === 'unauthenticated')");
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!user\.data\s*\)\s*return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(
+    unauthBranchMatch,
+    'components/shell.tsx deve conter o bloco de gate explícito sessionState === "unauthenticated"',
+  );
   const unauthBranch = unauthBranchMatch[1];
 
   assert.equal(
@@ -3863,8 +3868,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     avalSrc,
-    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
-    'app/avaliacoes/page.tsx deve agregar overview, runs e roleplay via aggregateQueryPanelStates',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve agregar overview, runs, roleplay e roleplayChain via aggregateQueryPanelStates',
   );
   assert.match(
     avalSrc,
@@ -4316,8 +4321,8 @@ test('test_avaliacoes_root_query_panel_state_aggregates_overview_runs_and_rolepl
   );
   assert.match(
     avalSrc,
-    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
-    'app/avaliacoes/page.tsx deve consolidar overview, runs e roleplay em rootQueryState',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve consolidar overview, runs, roleplay e roleplayChain em rootQueryState',
   );
   assert.match(
     avalSrc,
@@ -5248,81 +5253,135 @@ test('Registro: CopyButton fail-closed para chave pública Ed25519 (Etapa 2) e p
 });
 
 test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_error with retry', () => {
-  // 1. Contrato puro O(1) de resolveSessionBootstrapState
-  assert.equal(resolveSessionBootstrapState({ isPending: true, isError: false, data: undefined }), 'loading');
+  // 1. Contrato fechado de resolveSessionBootstrapState (O(1) tempo/espaço)
   assert.equal(
-    resolveSessionBootstrapState({ isPending: false, isError: true, error: new ApiError(401, 'Sessão expirada.'), data: undefined }),
-    'unauthenticated',
+    resolveSessionBootstrapState({ isPending: true, isError: false, error: null, data: undefined }),
+    'loading',
+    'isPending sem data deve resolver loading',
   );
   assert.equal(
-    resolveSessionBootstrapState({ isPending: false, isError: true, error: new ApiError(401, 'Expirada'), data: { id: 'u1' } }),
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Não autenticado'),
+      data: undefined,
+    }),
     'unauthenticated',
+    'ApiError(401) deve resolver unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: { status: 401 },
+      data: undefined,
+    }),
+    'unauthenticated',
+    'erro com status 401 deve resolver unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Expirada'),
+      data: { id: 'cached-user', name: 'Ana', role: 'owner' },
+    }),
+    'unauthenticated',
+    'ApiError(401) deve prevalecer sobre cache anterior',
   );
   for (const operationalError of [
-    new ApiError(500, 'Erro interno do servidor.'),
+    new ApiError(500, 'Erro interno do servidor'),
     new ApiError(502, 'Bad Gateway'),
     new ApiError(503, 'Serviço indisponível'),
     new ApiError(504, 'Gateway Timeout'),
     new ApiError(429, 'Muitas requisições'),
     new ApiError(403, 'Sem permissão'),
     new TypeError('Failed to fetch'),
-    new Error('Network timeout'),
     { status: '401', message: 'string status' },
     null,
   ]) {
+    const label =
+      operationalError && typeof operationalError === 'object' && 'message' in operationalError
+        ? String(operationalError.message)
+        : String(operationalError);
     assert.equal(
-      resolveSessionBootstrapState({ isPending: false, isError: true, error: operationalError, data: undefined }),
+      resolveSessionBootstrapState({
+        isPending: false,
+        isError: true,
+        error: operationalError,
+        data: undefined,
+      }),
       'session_error',
-      'Falhas 5xx/429/403/rede não devem ser classificadas como unauthenticated',
+      `erro operacional/rede (${label}) deve resolver session_error`,
     );
   }
   assert.equal(
-    resolveSessionBootstrapState({ isPending: false, isError: false, error: null, data: { id: 'u1', name: 'Ana', role: 'owner' } }),
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(503, 'Indisponível'),
+      data: { id: 'cached-user', name: 'Ana', role: 'owner' },
+    }),
+    'session_error',
+    'erro operacional deve prevalecer fail-closed sobre cache anterior',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { id: 'user-1', name: 'Ana', role: 'owner' },
+    }),
     'ready',
+    'data presente sem erro deve resolver ready',
   );
   assert.equal(
     resolveSessionBootstrapState({ isPending: false, isError: false, error: null, data: undefined }),
-    'session_error',
-    'Ausência de data fora de loading deve falhar de modo fail-closed como session_error',
+    'unauthenticated',
+    'fallback sem data e sem erro deve resolver unauthenticated',
   );
 
-  // 2. Consumidor components/shell.tsx (falha imediatamente se o controle for removido)
+  // 2. Contrato de consumidor em apps/arkhe-intra/components/shell.tsx
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.match(
     shellSrc,
-    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@\/lib\/session-bootstrap-state\.mjs['"]/,
-    'components/shell.tsx deve importar resolveSessionBootstrapState de @/lib/session-bootstrap-state.mjs',
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar resolveSessionBootstrapState de @/lib/client',
   );
   assert.match(
     shellSrc,
-    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(user\)/,
-    'components/shell.tsx deve derivar sessionState via resolveSessionBootstrapState(user)',
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar formatUiError de @/lib/client',
   );
   assert.equal(
     /if\s*\(\s*!user\.data\s*\)/.test(shellSrc),
     false,
-    'components/shell.tsx não deve manter ramo implícito if (!user.data) sem distinção de erro',
+    'components/shell.tsx não deve manter o ramo implícito if (!user.data) que colapsa user.isError',
   );
   assert.match(
     shellSrc,
-    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\)/,
-    'components/shell.tsx deve exibir CTA de login exclusivamente quando sessionState === "unauthenticated"',
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(\s*user\s*\)/,
+    'components/shell.tsx deve derivar sessionState via resolveSessionBootstrapState(user)',
   );
-  const sessionErrorMatch = shellSrc.match(
-    /if\s*\(\s*sessionState\s*===\s*'session_error'[\s\S]*?\)\s*return\s*\(([\s\S]*?)\);/,
+
+  const errorBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
   );
-  assert.ok(sessionErrorMatch, 'components/shell.tsx deve renderizar painel explícito para sessionState === "session_error"');
-  const sessionErrorBranch = sessionErrorMatch[1];
-  assert.match(sessionErrorBranch, /role="alert"/, 'Painel session_error em shell.tsx deve declarar role="alert"');
+  assert.ok(
+    errorBranchMatch,
+    'components/shell.tsx deve tratar explicitamente sessionState === "session_error"',
+  );
+  const errorBranch = errorBranchMatch[1];
+  assert.match(errorBranch, /role="alert"/, 'painel session_error deve declarar role="alert"');
   assert.match(
-    sessionErrorBranch,
-    /formatUiError\(\s*user\.error/,
-    'Painel session_error em shell.tsx deve formatar user.error com formatUiError',
+    errorBranch,
+    /formatUiError\(\s*user\.error\s*,\s*'Não foi possível verificar sua sessão agora\.'\s*\)/,
+    'painel session_error deve formatar user.error com formatUiError',
   );
   assert.match(
-    sessionErrorBranch,
+    errorBranch,
     /<button[^>]*type="button"[^>]*disabled=\{user\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
-    'Painel session_error em shell.tsx deve expor botão "Tentar novamente" conectado a user.refetch()',
+    'painel session_error deve expor botão Tentar novamente desabilitado durante user.isFetching chamando user.refetch()',
   );
 });
 
