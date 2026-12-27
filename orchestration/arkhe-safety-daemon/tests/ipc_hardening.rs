@@ -15,8 +15,8 @@ use arkhe_safety_daemon::{
     active_stop::ActiveStopConfig,
     audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     ipc::{
-        send_ipc_command, serve_unix_socket, SafetyIpcCommand, SafetyIpcResponse,
-        SafetyPlaneConfig, MAX_SAFETY_IPC_LINE_BYTES, SAFETY_IPC_READ_TIMEOUT,
+        send_health_probe, send_ipc_command, serve_unix_socket, SafetyIpcCommand,
+        SafetyIpcResponse, SafetyPlaneConfig, MAX_SAFETY_IPC_LINE_BYTES, SAFETY_IPC_READ_TIMEOUT,
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
@@ -32,7 +32,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
+    net::{UnixListener, UnixStream},
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -516,6 +516,144 @@ fn capabilities_file_rejects_unknown_fields_and_duplicate_json_keys_fail_closed(
             err.contains("chave JSON duplicada") && err.contains(expected_key),
             "caso {case_name} deve reportar chave JSON duplicada ({expected_key}), obtido: {err}"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_ipc_helpers_reject_oversized_response_and_timeout_fail_closed() {
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-client-ipc-hardening-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário para testes de cliente IPC");
+
+    // Vetor (a): servidor malicioso envia resposta > MAX_SAFETY_IPC_LINE_BYTES sem '\n' e mantém
+    // a conexão aberta. Ambos `send_ipc_command` e `send_health_probe` devem falhar fechado
+    // imediatamente (antes de SAFETY_IPC_READ_TIMEOUT) com FAIL_CLOSED_PAYLOAD_TOO_LARGE.
+    {
+        let socket_path = dir.join("oversized-server.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind socket oversized");
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line).await;
+                        let oversized = vec![b'X'; MAX_SAFETY_IPC_LINE_BYTES + 256];
+                        let _ = write_half.write_all(&oversized).await;
+                        let _ = write_half.flush().await;
+                        // Mantém a conexão aberta além do timeout para garantir que o cliente
+                        // interrompa por limite de bytes e não por EOF.
+                        tokio::time::sleep(SAFETY_IPC_READ_TIMEOUT + Duration::from_secs(5)).await;
+                    });
+                }
+            }
+        });
+
+        let started_cmd = Instant::now();
+        let cmd_err = tokio::time::timeout(
+            SAFETY_IPC_READ_TIMEOUT + Duration::from_secs(2),
+            send_ipc_command(&socket_path, &SafetyIpcCommand::Status),
+        )
+        .await
+        .expect("send_ipc_command não deve travar em resposta oversized")
+        .expect_err("send_ipc_command deve rejeitar resposta oversized");
+        let elapsed_cmd = started_cmd.elapsed();
+        assert!(
+            cmd_err.contains("FAIL_CLOSED_PAYLOAD_TOO_LARGE"),
+            "send_ipc_command deve reportar FAIL_CLOSED_PAYLOAD_TOO_LARGE, obtido: {cmd_err}"
+        );
+        assert!(
+            elapsed_cmd < SAFETY_IPC_READ_TIMEOUT,
+            "send_ipc_command deve rejeitar resposta oversized antes do timeout (elapsed={elapsed_cmd:?})"
+        );
+
+        let started_health = Instant::now();
+        let health_err = tokio::time::timeout(
+            SAFETY_IPC_READ_TIMEOUT + Duration::from_secs(2),
+            send_health_probe(&socket_path),
+        )
+        .await
+        .expect("send_health_probe não deve travar em resposta oversized")
+        .expect_err("send_health_probe deve rejeitar resposta oversized");
+        let elapsed_health = started_health.elapsed();
+        assert!(
+            health_err.contains("FAIL_CLOSED_PAYLOAD_TOO_LARGE"),
+            "send_health_probe deve reportar FAIL_CLOSED_PAYLOAD_TOO_LARGE, obtido: {health_err}"
+        );
+        assert!(
+            elapsed_health < SAFETY_IPC_READ_TIMEOUT,
+            "send_health_probe deve rejeitar resposta oversized antes do timeout (elapsed={elapsed_health:?})"
+        );
+
+        server_task.abort();
+    }
+
+    // Vetor (b): servidor aceita o comando, envia prefixo parcial sem '\n' e nunca completa a
+    // linha. Ambos `send_ipc_command` e `send_health_probe` devem encerrar fail-closed ao atingir
+    // SAFETY_IPC_READ_TIMEOUT com FAIL_CLOSED_IPC_READ_TIMEOUT.
+    {
+        let socket_path = dir.join("stalled-server.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind socket stalled");
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line).await;
+                        let _ = write_half.write_all(br#"{"ok":true"#).await;
+                        let _ = write_half.flush().await;
+                        tokio::time::sleep(SAFETY_IPC_READ_TIMEOUT + Duration::from_secs(5)).await;
+                    });
+                }
+            }
+        });
+
+        let started_cmd = Instant::now();
+        let cmd_err = tokio::time::timeout(
+            SAFETY_IPC_READ_TIMEOUT + Duration::from_secs(2),
+            send_ipc_command(&socket_path, &SafetyIpcCommand::Status),
+        )
+        .await
+        .expect("send_ipc_command deve aplicar SAFETY_IPC_READ_TIMEOUT internamente")
+        .expect_err("send_ipc_command deve falhar fechado por timeout");
+        let elapsed_cmd = started_cmd.elapsed();
+        assert!(
+            cmd_err.contains("FAIL_CLOSED_IPC_READ_TIMEOUT"),
+            "send_ipc_command deve reportar FAIL_CLOSED_IPC_READ_TIMEOUT, obtido: {cmd_err}"
+        );
+        assert!(
+            elapsed_cmd >= SAFETY_IPC_READ_TIMEOUT.saturating_sub(Duration::from_millis(100)),
+            "timeout de send_ipc_command não deve disparar prematuramente (elapsed={elapsed_cmd:?})"
+        );
+
+        let started_health = Instant::now();
+        let health_err = tokio::time::timeout(
+            SAFETY_IPC_READ_TIMEOUT + Duration::from_secs(2),
+            send_health_probe(&socket_path),
+        )
+        .await
+        .expect("send_health_probe deve aplicar SAFETY_IPC_READ_TIMEOUT internamente")
+        .expect_err("send_health_probe deve falhar fechado por timeout");
+        let elapsed_health = started_health.elapsed();
+        assert!(
+            health_err.contains("FAIL_CLOSED_IPC_READ_TIMEOUT"),
+            "send_health_probe deve reportar FAIL_CLOSED_IPC_READ_TIMEOUT, obtido: {health_err}"
+        );
+        assert!(
+            elapsed_health >= SAFETY_IPC_READ_TIMEOUT.saturating_sub(Duration::from_millis(100)),
+            "timeout de send_health_probe não deve disparar prematuramente (elapsed={elapsed_health:?})"
+        );
+
+        server_task.abort();
     }
 
     let _ = std::fs::remove_dir_all(&dir);
