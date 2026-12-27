@@ -443,8 +443,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 _, _, violations = agg.validate_manifest(repo)
                 self.assertTrue(any(v.code == agg.ERR_PROTOCOL_SET_MISMATCH for v in violations))
 
-            # Caso 1b: substituição indevida de DB-T14b por DB-T32 deve falhar fechado
-            with self.subTest(case="unexpected_db_t32_replaces_db_t14b"):
+            # Caso 1b: substituição de DB-T14b pelo ID inválido DB-T32 deve falhar fechado
+            with self.subTest(case="invalid_db_t32_rejected"):
                 broken = json.loads(json.dumps(base_doc))
                 for entry in broken["protocols"]:
                     if entry["protocol_id"] == "DB-T14b":

@@ -2243,11 +2243,18 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
         SelfReferenceEnvelope,
         generate_authority_keypair,
     )
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
     valid_self_ref = SelfReferenceEnvelope(
         recursion_depth=0,
         lineage_hashes=("sha256:test-interrupt-ro",),
         phi_c=0.85,
         declared_effect="simulate",
+        constitutional_receipt_digest=issue_constitutional_receipt(
+            phi_c=0.85,
+            declared_effect="simulate",
+            target_scope="test:interrupt:ro",
+        ).receipt_digest,
     )
 
     now = time.time()
@@ -2347,11 +2354,18 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         SelfReferenceEnvelope,
         generate_authority_keypair,
     )
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
     valid_self_ref = SelfReferenceEnvelope(
         recursion_depth=0,
         lineage_hashes=("sha256:test-interrupt-ditl",),
         phi_c=0.85,
         declared_effect="simulate",
+        constitutional_receipt_digest=issue_constitutional_receipt(
+            phi_c=0.85,
+            declared_effect="simulate",
+            target_scope="test:interrupt:ditl",
+        ).receipt_digest,
     )
 
     now = time.time()

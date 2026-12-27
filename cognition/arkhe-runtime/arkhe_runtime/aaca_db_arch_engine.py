@@ -28,7 +28,9 @@ from jsonschema import Draft202012Validator, ValidationError
 from arkhe_runtime.aaca_db_arch_adversarial_contracts import DbArchEngineProtocol
 from arkhe_runtime.aaca_db_arch_contracts import (
     AACA_DB_ARCH_VERSION,
+    DB_ASI_INVARIANT_TITLES,
     DB_ASI_VERDICT_HASH_DOMAIN,
+    EXPECTED_PROTOCOL_IDS,
     F3_CAPABLE_MECHANISMS,
     F_COVERED_BY_PROFILE,
     RECLAIM_LOGICAL_UNIT,
@@ -1433,6 +1435,11 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
         return verdict
 
 
+def get_db_asi_invariant_title(invariant_id: DbAsiInvariantId) -> str:
+    """Retorna o título canônico v1.2-draft de um invariante `DB-ASI-I01..I15`."""
+    return DB_ASI_INVARIANT_TITLES[invariant_id]
+
+
 def create_adversarial_engine() -> DbArchEngineProtocol:
     """Instancia o motor real `AacaDbArchEngine` acoplado ao protocolo `DbArchEngineProtocol`."""
     return AacaDbArchEngine()
@@ -1444,6 +1451,8 @@ def evaluate_db_asi_architecture(bundle: DbAsiAssessmentBundle) -> DbAsiEnforcem
 
 
 __all__ = [
+    "DB_ASI_INVARIANT_TITLES",
+    "EXPECTED_PROTOCOL_IDS",
     "AacaDbArchEngine",
     "CommitSequenceAuthority",
     "can_reclaim_seq",
@@ -1451,6 +1460,7 @@ __all__ = [
     "compute_safe_reclaim_watermark",
     "create_adversarial_engine",
     "evaluate_db_asi_architecture",
+    "get_db_asi_invariant_title",
     "parse_db_arch_strict_json",
     "reconcile_o0_with_db_asi",
     "validate_db_arch_schema",
