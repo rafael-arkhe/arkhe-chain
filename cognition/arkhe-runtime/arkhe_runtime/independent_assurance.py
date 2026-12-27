@@ -862,6 +862,39 @@ def _require_finite_float(value: Any, field_name: str) -> float:
     return normalize_canonical_float(round(fval, 6), field_name=field_name)
 
 
+def _require_strict_str_tuple(value: Any, field_name: str) -> tuple[str, ...]:
+    """Valida contrato F0.2 fail-closed: exige sequência não-escalar de strings estritas."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser sequência de strings (não escalar), "
+            f"recebido {type(value).__name__}.",
+            reason=f"invalid_{field_name}",
+        )
+    result: list[str] = []
+    for index, element in enumerate(value):
+        if not isinstance(element, str):
+            raise AssurancePreconditionError(
+                f"F6: elemento {index} de '{field_name}' deve ser string estrita "
+                f"(recebido {type(element).__name__}).",
+                reason=f"invalid_{field_name}",
+            )
+        result.append(element)
+    return tuple(result)
+
+
+def _require_optional_strict_bool(value: Any, field_name: str) -> bool | None:
+    """Valida contrato F0.2 fail-closed: aceita apenas `None` ou `bool` estrito."""
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser booleano estrito ou nulo "
+            f"(recebido {type(value).__name__}).",
+            reason=f"invalid_{field_name}",
+        )
+    return value
+
+
 def _is_forecast_artifact(artifact: Any) -> bool:
     if isinstance(artifact, (AvcConditionalForecast, ForecastRecord)):
         return True
