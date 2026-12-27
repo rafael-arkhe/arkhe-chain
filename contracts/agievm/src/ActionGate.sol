@@ -1948,7 +1948,8 @@ contract ActionGate {
     }
 
     /// @dev Avalia o estado composicional acumulado (`cumulativeRiskBps`, `trajectoryMask`) antes de `chat()`,
-    ///      propagando revert `PlanHorizonHalted` quando a composição viola a política on-chain.
+    ///      retornando `(false, reasonCode)` em violações composicionais para que `ActionGate` persista
+    ///      `planHalted[planId] = true` via `_haltPlanHorizon` e emita `_shortCircuitGFail` sem rollback.
     function _verifyCompositionalTrajectory(ActionRequestV2 memory req)
         internal
         view
@@ -1975,14 +1976,19 @@ contract ActionGate {
             bool compOk, uint256, uint256, bytes32 reason
         ) {
             if (!compOk) {
-                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION : reason);
+                return (false, reason == bytes32(0) ? keccak256("REJECTED_COMPOSITIONAL_RISK") : reason);
             }
             return (true, ReasonCodes.APPROVED);
         } catch (bytes memory revertData) {
-            if (revertData.length >= 4 && bytes4(revertData) == IHTNStepVerifier.PlanHorizonHalted.selector) {
+            if (revertData.length >= 164 && bytes4(revertData) == IHTNStepVerifier.PlanHorizonHalted.selector) {
+                bytes32 revertReason;
                 assembly ("memory-safe") {
-                    revert(add(revertData, 32), mload(revertData))
+                    revertReason := mload(add(revertData, 164))
                 }
+                return (false, revertReason == bytes32(0) ? keccak256("REJECTED_COMPOSITIONAL_RISK") : revertReason);
+            }
+            if (revertData.length >= 4 && bytes4(revertData) == IHTNStepVerifier.PlanHorizonHalted.selector) {
+                return (false, keccak256("REJECTED_COMPOSITIONAL_RISK"));
             }
             // Retrocompatibilidade para implementações legadas de IHTNStepVerifier sem extensão composicional.
             if (revertData.length == 0) {

@@ -4,6 +4,7 @@
 //! conexões RPC independentes (`HttpWitnessSigner`).
 
 use crate::GatewayError;
+use arkhe_core::egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip};
 use arkhe_verify_core::anchor_attestation::AnchorWitnessSignature;
 use arkhe_verify_core::release_keyset::message_with_domain;
 use async_trait::async_trait;
@@ -44,64 +45,23 @@ fn is_loopback_host(host: &str) -> bool {
         .trim_end_matches('.')
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host.trim_end_matches('.'));
-    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
+        .unwrap_or(host);
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(arkhe_core::egress::is_loopback_ip)
+    bare.parse::<std::net::IpAddr>().is_ok_and(is_loopback_ip)
 }
 
 pub(crate) fn is_loopback_endpoint(raw: &str) -> bool {
     reqwest::Url::parse(raw.trim())
         .ok()
-        .and_then(|u| u.host_str().map(is_loopback_host))
+        .and_then(|url| url.host_str().map(is_loopback_host))
         .unwrap_or(false)
 }
 
-fn is_forbidden_witness_host(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&lower) {
-        return true;
-    }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => {
-            if arkhe_core::egress::validate_outbound_ip(ip, true).is_err() {
-                return true;
-            }
-            if let std::net::IpAddr::V6(v6) = ip {
-                let segs = v6.segments();
-                let is_v4_compatible = segs[0] == 0
-                    && segs[1] == 0
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && segs[5] == 0;
-                if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
-                    let v4 = std::net::Ipv4Addr::new(
-                        (segs[6] >> 8) as u8,
-                        (segs[6] & 0xff) as u8,
-                        (segs[7] >> 8) as u8,
-                        (segs[7] & 0xff) as u8,
-                    );
-                    return arkhe_core::egress::validate_outbound_ip(
-                        std::net::IpAddr::V4(v4),
-                        true,
-                    )
-                    .is_err();
-                }
-            }
-            false
-        }
-        Err(_) => false,
-    }
-}
-
 /// Valida um endpoint HTTP de egresso contra SSRF: rejeita `userinfo`,
+/// IPs privados RFC1918, CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`),
 /// endereços link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
 /// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
 pub(crate) fn validate_egress_endpoint(raw: &str, label: &str) -> Result<String, String> {
@@ -122,10 +82,16 @@ pub(crate) fn validate_egress_endpoint(raw: &str, label: &str) -> Result<String,
     let host = parsed
         .host_str()
         .ok_or_else(|| format!("{label} deve incluir host válido"))?;
-    if is_forbidden_witness_host(host) {
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
         return Err(format!(
             "{label} bloqueado por proteção anti-SSRF (host proibido)"
         ));
+    }
+    let bare = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        validate_outbound_ip(ip, true)
+            .map_err(|e| format!("{label} bloqueado por proteção anti-SSRF: {e}"))?;
     }
     if scheme == "http" && !is_loopback_host(host) {
         return Err(format!(
@@ -214,9 +180,9 @@ impl HttpWitnessSigner {
     ) -> Result<Self, GatewayError> {
         let raw_endpoint = endpoint.into();
         let validated_endpoint = validate_witness_endpoint(&raw_endpoint)?;
+        let allow_loopback = is_loopback_endpoint(&validated_endpoint);
         let timeout = Duration::from_millis(timeout_ms.max(500));
         let health_timeout = Duration::from_millis(timeout_ms.clamp(250, 1_500));
-        let allow_loopback = is_loopback_endpoint(&validated_endpoint);
         let client = build_hardened_http_client(timeout, allow_loopback)
             .map_err(GatewayError::WitnessQuorum)?;
         Ok(Self {

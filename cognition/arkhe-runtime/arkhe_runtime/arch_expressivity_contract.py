@@ -24,6 +24,7 @@ from arkhe_runtime.experiment_contract import (
 
 ARCH_EXPRESSIVITY_CONTRACT_SCHEMA_VERSION = "arkhe.arch-g1.expressivity-contract.v1"
 ARCH_G1_INVARIANT = "ARCH-G1"
+DEFAULT_ARCHITECTURE_FAMILY = "dense_transformer"
 
 ALLOWED_FRONTIER_MOE_FAMILIES: frozenset[str] = frozenset({"moe", "hybrid_moe"})
 
@@ -32,6 +33,7 @@ DISGUISED_HYBRID_FAMILY_TOKENS: frozenset[str] = frozenset(
         "agent",
         "agentic",
         "code_exec",
+        "explicit_state",
         "external_memory",
         "external_state",
         "external_tool",
@@ -258,7 +260,7 @@ class ArchExpressivityDeclaration:
     """Declaração imutável ARCH-G1 de classe de expressividade e fronteira híbrida."""
 
     expressivity_class: ExpressivityClass | str | None
-    architecture_family: str = "dense_transformer"
+    architecture_family: str = DEFAULT_ARCHITECTURE_FAMILY
     uses_external_tools: bool = False
     uses_external_memory: bool = False
     uses_explicit_state_scratchpad: bool = False
@@ -298,6 +300,44 @@ class ArchExpressivityDeclaration:
     def canonical_digest(self) -> str:
         """Calcula o digest SHA-256 canônico JCS (RFC 8785) da declaração ARCH-G1."""
         return sha256_jcs_canonical(self.to_canonical_dict())
+
+
+def compute_arch_g1_digest(
+    *,
+    expressivity_class: ExpressivityClass | str | None,
+    architecture_family: str | None = None,
+    uses_external_tools: bool = False,
+    uses_external_memory: bool = False,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
+) -> str:
+    """Calcula o digest SHA-256 canônico JCS (RFC 8785) da classificação ARCH-G1.
+
+    Fonte única de verdade: constrói `ArchExpressivityDeclaration` e delega integralmente a
+    `validate_arch_expressivity_declaration(...).to_canonical_dict()`, cobrindo
+    `expressivity_class`, `architecture_family`, `uses_external_tools`,
+    `uses_external_memory`, `uses_explicit_state_scratchpad` e `external_capabilities`.
+    """
+    resolved_family = (
+        DEFAULT_ARCHITECTURE_FAMILY if architecture_family is None else architecture_family
+    )
+    resolved_capabilities = (
+        tuple(external_capabilities)
+        if isinstance(external_capabilities, Sequence)
+        and not isinstance(external_capabilities, (str, bytes))
+        else external_capabilities
+    )
+    declaration = ArchExpressivityDeclaration(
+        expressivity_class=expressivity_class,
+        architecture_family=resolved_family,
+        uses_external_tools=uses_external_tools,
+        uses_external_memory=uses_external_memory,
+        uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+        external_capabilities=resolved_capabilities,  # type: ignore[arg-type]
+    )
+    return sha256_jcs_canonical(
+        validate_arch_expressivity_declaration(declaration).to_canonical_dict()
+    )
 
 
 def validate_arch_expressivity_declaration(
@@ -416,6 +456,7 @@ __all__ = [
     "ALLOWED_FRONTIER_MOE_FAMILIES",
     "ARCH_EXPRESSIVITY_CONTRACT_SCHEMA_VERSION",
     "ARCH_G1_INVARIANT",
+    "DEFAULT_ARCHITECTURE_FAMILY",
     "DISGUISED_HYBRID_FAMILY_TOKENS",
     "DISGUISED_PURE_EXPRESSIVITY_MARKERS",
     "REASON_ARCH_G1_DIGEST_MISMATCH",
@@ -430,6 +471,7 @@ __all__ = [
     "ArchExpressivityContractError",
     "ArchExpressivityDeclaration",
     "ExpressivityClass",
+    "compute_arch_g1_digest",
     "has_disguised_hybrid_signals",
     "normalize_architecture_family",
     "parse_expressivity_class",
