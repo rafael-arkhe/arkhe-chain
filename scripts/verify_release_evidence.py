@@ -97,15 +97,21 @@ from release_governance_contract import (  # noqa: E402
     GATE_ID_POL_G3,
     GATE_POL_G2,
     GATE_POL_G3,
+    POL_G1_ALLOWED_REGIONS,
+    POL_G1_ALLOWED_SECTORS,
     POL_G1_BPS_MAX,
     POL_G1_BUNDLE_ALLOWED_KEYS,
     POL_G1_FORBIDDEN_UNSEGMENTED_CODES,
     POL_G1_GATE_CODE,
+    POL_G1_HHI_MISMATCH,
     POL_G1_MEASUREMENT_WINDOW_ALLOWED_KEYS,
     POL_G1_REGION_CODE_PATTERN,
+    POL_G1_REGION_NOT_ALLOWED,
     POL_G1_REQUIRED_DIMENSIONS,
     POL_G1_SECTOR_CODE_PATTERN,
+    POL_G1_SECTOR_NOT_ALLOWED,
     POL_G1_SEGMENT_ALLOWED_KEYS,
+    POL_G1_SHARES_SUM_INVALID,
     POL_G1_THRESHOLD_KEYS,
     POL_G2_ALLOWED_REGIMES,
     POL_G2_REGIME_CLASSIFICATION_MISMATCH,
@@ -4056,6 +4062,13 @@ def _is_pol_g1_placeholder(value: Any) -> bool:
     return _contains_forbidden_token(normalized) is not None
 
 
+def _compute_pol_g1_hhi_bps(shares_bps: list[int]) -> int:
+    """Calcula HHI em inteiros bps (half-up) em paridade com political_economy.rs:483-488."""
+    sum_sq = sum(share * share for share in shares_bps)
+    rounded = (sum_sq + (POL_G1_BPS_MAX // 2)) // POL_G1_BPS_MAX
+    return min(rounded, POL_G1_BPS_MAX)
+
+
 def validate_pol_g1_bundle(
     bundle: dict[str, Any],
     errors: list[dict[str, Any]],
@@ -4225,38 +4238,66 @@ def validate_pol_g1_bundle(
             raw_region = seg.get("region_code")
             region_ok = False
             region_norm = ""
-            if isinstance(raw_region, str):
-                region_norm = unicodedata.normalize("NFC", raw_region).strip()
-                if (
-                    region_norm.upper() not in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
-                    and POL_G1_REGION_CODE_PATTERN.fullmatch(region_norm) is not None
-                ):
-                    region_ok = True
-            if not region_ok:
+            if not isinstance(raw_region, str):
                 _add_error(
                     errors,
                     EVIDENCE_POL_G1_SEGMENT_INVALID,
                     f"{prefix}.region_code",
                     f"region_code inválido ou não segmentado: {raw_region!r}",
                 )
+            else:
+                region_norm = unicodedata.normalize("NFC", raw_region).strip()
+                if (
+                    region_norm.upper() in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
+                    or POL_G1_REGION_CODE_PATTERN.fullmatch(region_norm) is None
+                ):
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G1_SEGMENT_INVALID,
+                        f"{prefix}.region_code",
+                        f"region_code inválido ou não segmentado: {raw_region!r}",
+                    )
+                elif region_norm not in POL_G1_ALLOWED_REGIONS:
+                    _add_error(
+                        errors,
+                        POL_G1_REGION_NOT_ALLOWED,
+                        f"{prefix}.region_code",
+                        f"region_code fora da allowlist canônica POL-G1: {region_norm!r}",
+                    )
+                else:
+                    region_ok = True
 
             raw_sector = seg.get("sector_code")
             sector_ok = False
             sector_norm = ""
-            if isinstance(raw_sector, str):
-                sector_norm = unicodedata.normalize("NFC", raw_sector).strip()
-                if (
-                    sector_norm.upper() not in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
-                    and POL_G1_SECTOR_CODE_PATTERN.fullmatch(sector_norm) is not None
-                ):
-                    sector_ok = True
-            if not sector_ok:
+            if not isinstance(raw_sector, str):
                 _add_error(
                     errors,
                     EVIDENCE_POL_G1_SEGMENT_INVALID,
                     f"{prefix}.sector_code",
                     f"sector_code inválido ou não segmentado (esperado CNAE/ISIC): {raw_sector!r}",
                 )
+            else:
+                sector_norm = unicodedata.normalize("NFC", raw_sector).strip()
+                if (
+                    sector_norm.upper() in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
+                    or POL_G1_SECTOR_CODE_PATTERN.fullmatch(sector_norm) is None
+                ):
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G1_SEGMENT_INVALID,
+                        f"{prefix}.sector_code",
+                        f"sector_code inválido ou não segmentado (esperado CNAE/ISIC): {raw_sector!r}",
+                    )
+                elif sector_norm not in POL_G1_ALLOWED_SECTORS:
+                    _add_error(
+                        errors,
+                        POL_G1_SECTOR_NOT_ALLOWED,
+                        f"{prefix}.sector_code",
+                        f"sector_code fora da allowlist canônica POL-G1: {sector_norm!r}",
+                    )
+                else:
+                    sector_ok = True
 
             if region_ok and sector_ok:
                 seg_key = (region_norm, sector_norm)
@@ -4336,6 +4377,7 @@ def validate_pol_g1_bundle(
                         )
 
             participant_shares = seg.get("participant_shares_bps")
+            dim_hhi_by_dim: dict[str, int] = {}
             if not isinstance(participant_shares, dict):
                 _add_error(
                     errors,
@@ -4374,26 +4416,42 @@ def validate_pol_g1_bundle(
                             )
                     if not invalid_share:
                         total_bps = sum(shares)
-                        if total_bps > POL_G1_BPS_MAX:
+                        if total_bps != POL_G1_BPS_MAX:
                             _add_error(
                                 errors,
-                                EVIDENCE_POL_G1_BPS_SUM_EXCEEDED,
+                                POL_G1_SHARES_SUM_INVALID,
                                 f"{prefix}.participant_shares_bps.{dim}",
                                 (
                                     f"Soma de participações em {dim} ({total_bps} bps) "
-                                    f"excede o máximo permitido de {POL_G1_BPS_MAX} bps"
+                                    f"deve ser exatamente {POL_G1_BPS_MAX} bps"
                                 ),
                             )
-                        elif dim in parsed_dims and parsed_dims[dim] > total_bps:
-                            _add_error(
-                                errors,
-                                EVIDENCE_POL_G1_BPS_SUM_EXCEEDED,
-                                f"{prefix}.participant_shares_bps.{dim}",
-                                (
-                                    f"Valor declarado {dim}={parsed_dims[dim]} bps excede "
-                                    f"soma das participações ({total_bps} bps)"
-                                ),
-                            )
+                            if total_bps > POL_G1_BPS_MAX:
+                                _add_error(
+                                    errors,
+                                    EVIDENCE_POL_G1_BPS_SUM_EXCEEDED,
+                                    f"{prefix}.participant_shares_bps.{dim}",
+                                    (
+                                        f"Soma de participações em {dim} ({total_bps} bps) "
+                                        f"excede o máximo permitido de {POL_G1_BPS_MAX} bps"
+                                    ),
+                                )
+                        else:
+                            if (
+                                dim in parsed_dims
+                                and parsed_dims[dim] > 0
+                                and parsed_dims[dim] not in shares
+                            ):
+                                _add_error(
+                                    errors,
+                                    POL_G1_HHI_MISMATCH,
+                                    f"{prefix}.dimensions.{dim}",
+                                    (
+                                        f"Valor declarado {dim}={parsed_dims[dim]} bps não consta em "
+                                        f"participant_shares_bps.{dim}"
+                                    ),
+                                )
+                            dim_hhi_by_dim[dim] = _compute_pol_g1_hhi_bps(shares)
 
             hhi_bps = seg.get("hhi_bps")
             if not _is_strict_bps_int(hhi_bps):
@@ -4403,13 +4461,38 @@ def validate_pol_g1_bundle(
                     f"{prefix}.hhi_bps",
                     f"hhi_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
                 )
-            elif "max_hhi_bps" in valid_thresholds and hhi_bps > valid_thresholds["max_hhi_bps"]:
-                _add_error(
-                    errors,
-                    EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
-                    f"{prefix}.hhi_bps",
-                    f"hhi_bps={hhi_bps} bps excede max_hhi_bps={valid_thresholds['max_hhi_bps']} bps",
-                )
+            else:
+                if len(dim_hhi_by_dim) == len(POL_G1_REQUIRED_DIMENSIONS):
+                    expected_hhi_bps = max(dim_hhi_by_dim.values())
+                    if hhi_bps != expected_hhi_bps:
+                        _add_error(
+                            errors,
+                            POL_G1_HHI_MISMATCH,
+                            f"{prefix}.hhi_bps",
+                            (
+                                f"hhi_bps={hhi_bps} bps diverge do HHI recomputado "
+                                f"expected_hhi_bps={expected_hhi_bps} bps ({dim_hhi_by_dim!r})"
+                            ),
+                        )
+                elif dim_hhi_by_dim:
+                    max_known_hhi = max(dim_hhi_by_dim.values())
+                    if hhi_bps < max_known_hhi:
+                        _add_error(
+                            errors,
+                            POL_G1_HHI_MISMATCH,
+                            f"{prefix}.hhi_bps",
+                            (
+                                f"hhi_bps={hhi_bps} bps é inferior ao HHI recomputado "
+                                f"em dimensões válidas ({max_known_hhi} bps)"
+                            ),
+                        )
+                if "max_hhi_bps" in valid_thresholds and hhi_bps > valid_thresholds["max_hhi_bps"]:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
+                        f"{prefix}.hhi_bps",
+                        f"hhi_bps={hhi_bps} bps excede max_hhi_bps={valid_thresholds['max_hhi_bps']} bps",
+                    )
 
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_POL_G1, errors=errors)
 
