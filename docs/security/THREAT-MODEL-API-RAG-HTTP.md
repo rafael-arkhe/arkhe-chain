@@ -1,7 +1,7 @@
 # Threat Model STRIDE — APIs, RAG, Runtime Cognitivo e Superfícies HTTP/IPC
 
 **Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py` + `docs/security/security-boundaries.manifest.json`).  
-**Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `integrations/arkhe-python-runtime` (`arkhe_serving_gateway`), `cognition/arkhe-runtime` (`aaca_operational_seams`, `operational_governance`, `self_modification`, `metacognition/gate.py::SelfReferenceEnvelope`, `inner_probing.py::DeterministicInnerProbeEvaluator`), `cognition/arkhe-metacognition`, `cognition/arkhe-rag`, `orchestration/arkhe-broker-daemon` (`temporal_guard`, `kill_switch.rs::KillSwitchController`), `integration/arkhe-ethercat-types` (`ipc.rs::decode_json_line`), `ops/multicloud/scripts/strict_io.py::strict_json_loads`, `verification/crates/photonic-h5-verifier` (`verify_bundle_json_text` — verificador TCB Rust sem rede Ring 5 H5), `scripts/verify_charge_receipt_v1_h5.py` e `scripts/verify_photonic_receipt_v1_h5.py` (verificadores offline `H5 -> V2` RFC 8785 JCS), `p2p/services/governance-sidecar` (`ipc.rs::SidecarIpcClient`, `policy.rs::GatePolicy`), `packaging/core/crates/arkhe-provenance-mcp`, `integration/arkhe-crm-bridge`, malha mTLS/L7 unificada de `ops/multicloud/charts/arkhe-service` (`cilium-network-policy.yaml` + `service-mesh-mtls.yaml`) e superfícies consumidoras HTTP/IPC/agênticas e de cadeia de suprimentos de modelos em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar`, `ContainmentGate`, `BrowserDomTool`, `code_interpreter`, `graph_contract.py::from_dict`, `langgraph_contract.py::strict_json_loads`, `DesktopAction`/`DesktopSandboxPolicy`, `VisionGatewayClient`, `ActionGateCopilotClient`/`SqliteProposalEffectLedger`, `ModelVersionRegistryClient`/`AibomDocument`/`verify_aibom_document` e `anti_pickle_guard::assert_not_pickle_artifact` em `agi-n1-stages`).  
+**Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `integrations/arkhe-python-runtime` (`arkhe_serving_gateway`), `cognition/arkhe-runtime` (`gate.py::ConstitutionalEnforcementMode`, `model_artifact_manifest.py::ModelArtifactManifest`, `aaca_operational_seams`, `operational_governance` com `UnixSocketKillSwitchProvider`, `self_modification`, `metacognition/gate.py::SelfReferenceEnvelope`, `inner_probing.py::DeterministicInnerProbeEvaluator`), `cognition/arkhe-metacognition` (`gate.rs::ConstitutionalEnforcementMode`), `cognition/arkhe-cognition-sdk` (`model_provider.rs::VerifiedModelPinConfig`), `cognition/arkhe-rag`, `kernel/arkhe-kernel` (`broker_sqlite.rs::GlobalKillSwitchState`), `orchestration/arkhe-broker-daemon` (`temporal_guard`, `kill_switch.rs::KillSwitchController`), `integration/arkhe-ethercat-types` (`ipc.rs::decode_json_line`), `ops/multicloud/scripts/strict_io.py::strict_json_loads`, `verification/crates/photonic-h5-verifier` (`verify_bundle_json_text` — verificador TCB Rust sem rede Ring 5 H5), `scripts/verify_charge_receipt_v1_h5.py` e `scripts/verify_photonic_receipt_v1_h5.py` (verificadores offline `H5 -> V2` RFC 8785 JCS), `p2p/services/governance-sidecar` (`ipc.rs::SidecarIpcClient`, `policy.rs::GatePolicy`), `packaging/core/crates/arkhe-provenance-mcp`, `integration/arkhe-crm-bridge`, malha mTLS/L7 unificada de `ops/multicloud/charts/arkhe-service` (`cilium-network-policy.yaml` + `service-mesh-mtls.yaml`) e superfícies consumidoras HTTP/IPC/agênticas e de cadeia de suprimentos de modelos em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar`, `ContainmentGate`, `BrowserDomTool`, `code_interpreter`, `graph_contract.py::from_dict`, `langgraph_contract.py::strict_json_loads`, `DesktopAction`/`DesktopSandboxPolicy`, `VisionGatewayClient`, `ActionGateCopilotClient`/`SqliteProposalEffectLedger`, `ModelVersionRegistryClient`/`AibomDocument`/`verify_aibom_document` e `anti_pickle_guard::assert_not_pickle_artifact` em `agi-n1-stages`).  
 **Referências relacionadas:** [`docs/AI-SECURITY-CONTROLS.md`](../AI-SECURITY-CONTROLS.md) | [`docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](THREAT-MODEL-P2P-ONCHAIN-SIGNER.md)
 
 ## 1. Superfície, Ativos e Fronteiras de Confiança
@@ -175,6 +175,8 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
         "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
         "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
         "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::Gov2Mandate",
+        "cognition/arkhe-cognition-sdk/src/model_provider.rs::VerifiedModelPinConfig",
+        "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py::ModelArtifactManifest",
         "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py::validate_jinja_template",
         "integration/arkhe-ethercat-types/src/ipc.rs::decode_json_line",
         "ops/multicloud/scripts/strict_io.py::strict_json_loads"
@@ -182,6 +184,8 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       "verification_test": [
         "cognition/arkhe-rag/tests/adversarial.rs::rag_chaff_spam_and_duplicate_flood_fail_closed",
         "cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py::test_recall_for_planning_blocks_untrusted_l2_context_poisoning_and_emits_tw5_drift",
+        "orchestration/arkhe-runtime/tests/canonical_agi_pipeline.rs::test_m2_rejects_unpinned_or_mutably_aliased_model_pin_fail_closed",
+        "cognition/arkhe-runtime/tests/test_aaca_e2e_seams_s1_to_s6.py::test_orchestrator_consumes_pinned_model_manifest_and_rejects_unpinned",
         "cognition/arkhe-runtime/tests/test_jinja_ssti_guard.py::test_jinja_ssti_guard_rejects_dunder_traversal",
         "cognition/arkhe-runtime/tests/test_jinja_ssti_guard.py::test_jinja_ssti_guard_rejects_dynamic_dunder_synthesis_and_rce_chains",
         "integration/arkhe-ethercat-types/src/ipc.rs::decode_ethercat_ipc_json_rejects_unknown_fields_and_duplicate_keys",
@@ -310,9 +314,13 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       "entry_point": "Tentativa de escalada de autoridade via proposta cognitiva ou colapso recursivo/ciclo de auto-referência cross-instância (SelfReferenceEnvelope) em cognition/arkhe-runtime, violação da paridade off-chain MG-6 em GatePolicy (cognition/arkhe-metacognition / governance-sidecar), bypass de ContainmentGate via arkhe-jules-daemon / arkhe-jules-safety-sidecar ou retenção de tráfego por pod em quarentena (arkhe.io/quarantine=true)",
       "mitigation_ref": [
         "cognition/arkhe-runtime/arkhe_runtime/gate.py",
+        "cognition/arkhe-runtime/arkhe_runtime/gate.py::ConstitutionalEnforcementMode",
         "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
         "cognition/arkhe-runtime/arkhe_runtime/broker_service.py",
+        "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::UnixSocketKillSwitchProvider",
         "cognition/arkhe-metacognition/src/gate.rs::GatePolicy",
+        "cognition/arkhe-metacognition/src/gate.rs::ConstitutionalEnforcementMode",
+        "kernel/arkhe-kernel/src/broker_sqlite.rs::GlobalKillSwitchState",
         "orchestration/arkhe-broker-daemon/src/kill_switch.rs::KillSwitchController",
         "p2p/services/governance-sidecar/src/policy.rs::GatePolicy",
         "ops/multicloud/charts/arkhe-service/templates/cilium-network-policy.yaml",
@@ -320,11 +328,15 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       ],
       "verification_test": [
         "cognition/arkhe-runtime/tests/test_gate_invariants.py",
+        "cognition/arkhe-runtime/tests/test_gate_invariants.py::test_production_profile_enforces_strict_constitutional_signals_fail_closed",
+        "cognition/arkhe-metacognition/tests/gate_invariants.rs::test_strict_mode_blocks_missing_constitutional_signals",
         "cognition/arkhe-runtime/tests/test_gate_consumer_contracts.py",
         "cognition/arkhe-runtime/tests/test_l4_gate.py::test_gate_blocks_self_reference_excess_depth_and_rolls_back",
         "cognition/arkhe-runtime/tests/test_l4_gate.py::test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and_rolls_back",
         "cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py::test_working_memory_asm_cross_instance_handoff_validates_self_reference_envelope_and_rolls_back",
         "cognition/arkhe-runtime/tests/test_broker_service.py",
+        "cognition/arkhe-runtime/tests/test_operational_governance.py::test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_event_records_asi0_downgrade",
+        "kernel/arkhe-kernel/tests/global_kill_switch.rs::kill_switch_missing_singleton_row_fails_closed",
         "orchestration/arkhe-broker-daemon/tests/daemon_isolation_e2e.rs::unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain",
         "orchestration/arkhe-broker-daemon/tests/supervisor_shutdown.rs::sigterm_drains_reconcile_task_and_ks_task_preserving_fail_closed_kill_switch",
         "ops/multicloud/tests/test_ir_tabletop_chaos.py::test_quarantined_pod_excluded_from_allow_policies_and_service_endpoints"

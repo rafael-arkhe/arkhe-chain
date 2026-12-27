@@ -11,7 +11,9 @@ pub mod clock;
 pub mod depth;
 pub mod encoder;
 pub mod engine;
+pub mod fusion;
 pub mod lockfree;
+pub mod pc5;
 pub mod proprioceptive;
 pub mod structured;
 pub mod vision;
@@ -24,8 +26,7 @@ pub use clock::{
     DEFAULT_MAX_SKEW_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
 };
 pub use depth::{
-    DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D,
-    DEFAULT_DEPTH_MAX_AGE_NS, MAX_INVALID_DEPTH_RATIO,
+    DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D, MAX_INVALID_DEPTH_RATIO,
 };
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
@@ -38,16 +39,32 @@ pub use engine::{
     HybridSpinPacer, PacerProfile, PosixRealTimePacer, RealTimePacer, SensoryAnomalySignal,
     MCU_RING_CAPACITY,
 };
+pub use fusion::{
+    is_symmetric_psd, DepthCloudSample, DeterministicSensorFusionEkf, FusedPoseState,
+    JointEncoderSample, SensorFreshnessPolicy, SensorFusionError, SensorFusionFilter,
+    SensorModality, DEFAULT_DEPTH_MAX_AGE_NS, DEFAULT_ENCODER_MAX_AGE_NS, DEFAULT_IMU_MAX_AGE_NS,
+    DEFAULT_MAX_FUTURE_SKEW_NS, DEFAULT_MAX_STEP_DT_NS, FUSION_STATE_DIM, MAX_DEPTH_CLOUD_POINTS,
+    MAX_DEPTH_RANGE_M, MAX_JOINT_ENCODERS, MAX_JOINT_POSITION_RAD, MAX_JOINT_VELOCITY_RADPS,
+    MAX_ODOMETRY_VELOCITY_MPS, MAX_POSE_OBSERVATION_M, MIN_DEPTH_RANGE_M,
+};
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
+pub use pc5::{
+    DefaultPc5ContractVerifier, Pc5AcceleratorContract, Pc5ContractVerifier,
+    Pc5ExecutionEnvironment, Pc5PrecisionProfile, Pc5RuntimeObservation, Pc5TensorRtManifest,
+    Pc5VerificationResult, Pc5VerificationStatus, PC5_CONTRACT_VERSION, PC5_MAX_LATENCY_P95_MS,
+    PC5_MAX_LATENCY_P99_MS, PC5_MIN_ORIN_CUDA_MAJOR, PC5_MIN_TENSORRT_MAJOR,
+};
 #[cfg(any(test, feature = "test-utils"))]
 pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
     fuse_proprioceptive_33dof_and_vision, fuse_proprioceptive_and_vision, EkfState,
     FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource, ImuSample, JointEncoderVector33,
-    ProprioceptiveEkf, RecordedImuFrameSource, SensorFusionError, DEFAULT_ENCODER_MAX_STALE_NS,
-    FLAG_ENCODERS_AVAILABLE, FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID,
-    FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
-    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
+    ProprioceptiveEkf, RecordedImuFrameSource, SensorFusionError as ProprioceptiveFusionError,
+    DEFAULT_ENCODER_MAX_STALE_NS, DEFAULT_JOINT_STALE_THRESHOLD_NS, FLAG_ENCODERS_AVAILABLE,
+    FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_JOINTS_AVAILABLE,
+    FLAG_JOINTS_INVALID, FLAG_JOINTS_STALE, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE,
+    FLAG_VISION_STALE, FUSED_STATE_WORDS, JOINT_DOF_COUNT, MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS,
+    MAX_PHYSICAL_DT_S,
 };
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -570,7 +587,6 @@ fn observe_with_optional_timing(
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisionHint {
     pub capture_timestamp_ns: u64,
@@ -634,7 +650,7 @@ impl DecoupledPerceptionLoop {
         imu: &ImuSample,
         encoders: &JointEncoderVector33,
         now_ns: u64,
-    ) -> Result<ProprioceptiveEkfState, SensorFusionError> {
+    ) -> Result<ProprioceptiveEkfState, ProprioceptiveFusionError> {
         let ekf_state = self.ekf.step_with_encoders(
             imu,
             encoders,
