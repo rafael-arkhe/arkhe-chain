@@ -9,10 +9,10 @@ Este diretório prepara o `rafael-arkhe/arkhe-chain` para ser testado de forma *
 | Arquivo | Finalidade |
 | --- | --- |
 | [`bootstrap.sh`](bootstrap.sh) | Checagem *fail-closed* de `python3`, `nvidia-smi`, disco mínimo, integridade do handoff externo e SHA-256 do modelo |
-| [`Dockerfile.gpu`](Dockerfile.gpu) | Imagem CUDA 12.4.1 runtime + Python 3 + usuário não-root (`arkhe`, UID `10001`), sem segredos nem pesos |
+| [`Dockerfile.gpu`](Dockerfile.gpu) | Imagem CUDA 12.4.1 `devel` (`nvcc`, `cuda-nsight-compute-12-4`, `cuda-nsight-systems-12-4`) + Python 3 + usuário não-root (`arkhe`, UID `10001`), sem segredos nem pesos |
 | [`docker-compose.gpu.yml`](docker-compose.gpu.yml) | Execução isolada com `read_only: true`, `no-new-privileges:true`, reserva de GPU e mounts separados para `/models` e `/output` |
 | [`gpu-eval-manifest.example.json`](gpu-eval-manifest.example.json) | Manifesto declarativo de orçamento (`max_tokens`, `output_cap`, `max_wall_clock_seconds`), VRAM mínima e digest esperado dos pesos |
-| [`run_gpu_validation.py`](run_gpu_validation.py) | Runner stdlib com modos `probe`, `dry-run`, `run` e `kernel-parity` (`arkhe-gpu-kernel-parity/v1`), emitindo `environment.json`, `run-summary.json`, `kernel-parity.json` e `MANIFEST.sha256` |
+| [`run_gpu_validation.py`](run_gpu_validation.py) | Runner stdlib com modos `probe`, `dry-run`, `run`, `profile` (ou flag `--nsight`) e `kernel-parity` (`arkhe-gpu-kernel-parity/v1`), emitindo `environment.json`, `run-summary.json`, `kernel-parity.json`, `nsight-profile.json` (`arkhe-nsight-profile/v1`), artefatos `.ncu-rep`/`.nsys-rep` e `MANIFEST.sha256` |
 | [`kernels/tiled_matmul.cu`](kernels/tiled_matmul.cu) | Kernel CUDA Stage 2 (`TILE=32`, `__shared__ float As[32][33]` / `Bs[32][33]`, leitura coalescente por *warp*, `__syncthreads()` fora de ramos divergentes e guarda `row < M && col < N`) |
 | [`kernels/triton_matmul.py`](kernels/triton_matmul.py) | Kernel Triton Stage 2 com `@triton.autotune` + `@triton.jit`, mascaramento de borda e comparação de latência/paridade contra `torch.matmul` e CUDA |
 | [`ocioso_runner.py`](ocioso_runner.py) | Adaptador stdlib *fail-closed* para a API do [Ocioso](https://ocioso.genesisinnovation.io/docs) (`GET /api/gpus`, `POST /api/tarefas/orcamento`, `POST /api/tarefas` com confirmação explícita de preço e log + `MANIFEST.sha256` local) |
@@ -72,6 +72,11 @@ python3 ops/gpu/run_gpu_validation.py \
   --manifest /workspace/seu-manifesto.json \
   --model /workspace/models/seu-modelo.gguf \
   --output-dir /workspace/output/run-01
+
+# 4. Profiling deterministico fail-closed com NVIDIA Nsight (ncu + nsys)
+python3 ops/gpu/run_gpu_validation.py \
+  --mode profile \
+  --output-dir /workspace/output/profile-01
 ```
 
 ## 3. Uso via Docker + NVIDIA Container Toolkit
@@ -87,9 +92,10 @@ ARKHE_MODELS_DIR=/workspace/models ARKHE_OUTPUT_DIR=/workspace/output \
 
 ## 4. Saídas geradas
 
-- `environment.json`: commit Git, SO, Python, CPUs, disco livre, GPUs (`nvidia-smi`) e runtimes Python opcionais (`torch`, `jax`, `llama_cpp`, `transformers`, `vllm`).
+- `environment.json`: commit Git, SO, Python, CPUs, disco livre, GPUs (`nvidia-smi`), runtimes Python opcionais (`torch`, `jax`, `llama_cpp`, `transformers`, `vllm`, `triton`) e `toolchain` (`nvcc`, `ncu`, `nsys`, `triton`).
 - `run-summary.json`: status da validação, verificação SHA-256 do modelo e hashes/contagens dos benchmarks (`allow_nan=False`).
-- `MANIFEST.sha256`: digests SHA-256 dos artefatos emitidos para auditoria offline.
+- `nsight-profile.json` + `profile.ncu-rep` + `profile.nsys-rep` (no modo `profile` ou com `--nsight` fora de `dry-run`): relatório `arkhe-nsight-profile/v1` com métricas obrigatórias de roofline/latência (`sm_occupancy_pct`, `dram_throughput_pct`, `achieved_tflops`, `warp_stall_long_scoreboard_pct`, `kernel_launch_overhead_us`).
+- `MANIFEST.sha256`: digests SHA-256 de todos os artefatos emitidos (incluindo `.ncu-rep` e `.nsys-rep`) para auditoria offline.
 
 ## 5. Encerramento seguro da GPU alugada
 

@@ -95,6 +95,8 @@ HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE: str = "HUMAN_ESCALATION_BUDGET_EXCEEDED"
 HUMAN_ESCALATION_SLA_EXCEEDED_CODE: str = "HUMAN_ESCALATION_SLA_EXCEEDED"
 HUMAN_ESCALATION_CLOCK_REGRESSION_CODE: str = "HUMAN_ESCALATION_CLOCK_REGRESSION"
 HUMAN_ESCALATION_INVALID_BUDGET_CODE: str = "HUMAN_ESCALATION_INVALID_BUDGET"
+HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE: str = "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED"
+HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE: str = "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT"
 
 #: Fontes epistêmicas admitidas para telemetria white-box (`τ` ACAL — auto-relato proibido).
 INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES: tuple[str, ...] = ("DERIVADO", "HIPOTESE")
@@ -937,6 +939,8 @@ class HumanEscalationBudget:
     max_pending_reviews: int | None = None
     min_deliberation_ms: int = DEFAULT_MIN_DELIBERATION_MS
     max_reviewer_resolutions_per_window: int | None = None
+    max_resolutions_per_reviewer_per_window: int | None = None
+    enforce_min_deliberation: bool = False
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -971,6 +975,19 @@ class HumanEscalationBudget:
         if not _is_strict_int(self.min_deliberation_ms) or self.min_deliberation_ms < 0:
             raise HumanEscalationBudgetError(
                 "FAIL_CLOSED: min_deliberation_ms deve ser inteiro estrito >= 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if self.max_resolutions_per_reviewer_per_window is not None and (
+            not _is_strict_int(self.max_resolutions_per_reviewer_per_window)
+            or self.max_resolutions_per_reviewer_per_window <= 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: max_resolutions_per_reviewer_per_window deve ser inteiro estrito > 0 quando configurado.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if not isinstance(self.enforce_min_deliberation, bool):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: enforce_min_deliberation deve ser bool estrito.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
         resolved_reviewer_max = (
@@ -1011,8 +1028,14 @@ class HumanEscalationBudget:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "enforce_min_deliberation": bool(self.enforce_min_deliberation),
             "max_escalations_per_window": int(self.max_escalations_per_window),
             "max_pending_reviews": int(self.effective_max_pending_reviews),
+            "max_resolutions_per_reviewer_per_window": (
+                None
+                if self.max_resolutions_per_reviewer_per_window is None
+                else int(self.max_resolutions_per_reviewer_per_window)
+            ),
             "max_reviewer_resolutions_per_window": int(
                 self.effective_max_reviewer_resolutions_per_window
             ),
@@ -1180,6 +1203,36 @@ class HumanEscalationWindowTracker:
             self._window_counts[window_id] = self._window_counts.get(window_id, 0) + 1
             return self._evaluate_locked(now_unix_ms=now_unix_ms, scope=None)
 
+    def _build_resolution_hold_decision_locked(
+        self,
+        *,
+        escalation_id: str,
+        reason_code: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationDecision:
+        window_id = now_unix_ms // self.budget.window_duration_ms
+        window_count = self._window_counts.get(window_id, 0)
+        pending_records = [rec for rec in self._records.values() if not rec.is_resolved]
+        pending_count = len(pending_records)
+        oldest_age = max(
+            (
+                now_unix_ms - rec.submitted_at_unix_ms
+                for rec in pending_records
+                if now_unix_ms >= rec.submitted_at_unix_ms
+            ),
+            default=0,
+        )
+        return self._build_decision(
+            allowed=False,
+            reason_code=reason_code,
+            window_id=window_id,
+            window_escalation_count=window_count,
+            pending_review_count=pending_count,
+            oldest_pending_age_ms=oldest_age,
+            breached_escalation_ids=(escalation_id,),
+            now_unix_ms=now_unix_ms,
+        )
+
     def resolve_escalation(
         self,
         escalation_id: str,
@@ -1224,12 +1277,48 @@ class HumanEscalationWindowTracker:
                     f"({now_unix_ms} < {self._last_seen_unix_ms}).",
                     reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
                 )
-            self._last_seen_unix_ms = now_unix_ms
-            window_id = self.budget.window_id_for(now_unix_ms)
             deliberation_ms = now_unix_ms - existing.submitted_at_unix_ms
-            reviewer_key = (window_id, cleaned_reviewer)
-            reviewer_count = self._reviewer_window_counts.get(reviewer_key, 0) + 1
-            self._reviewer_window_counts[reviewer_key] = reviewer_count
+            if (
+                self.budget.enforce_min_deliberation
+                and self.budget.min_deliberation_ms > 0
+                and deliberation_ms < self.budget.min_deliberation_ms
+            ):
+                hold_decision = self._build_resolution_hold_decision_locked(
+                    escalation_id=cleaned_id,
+                    reason_code=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
+                    now_unix_ms=now_unix_ms,
+                )
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: resolução rejeitada por deliberação abaixo do mínimo "
+                    f"({deliberation_ms} ms < {self.budget.min_deliberation_ms} ms).",
+                    reason_code=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
+                    decision=hold_decision,
+                )
+            resolution_window_id = self.budget.window_id_for(now_unix_ms)
+            reviewer_window_key = (resolution_window_id, cleaned_reviewer)
+            reviewer_resolutions = self._reviewer_window_counts.get(reviewer_window_key, 0)
+            if (
+                self.budget.max_resolutions_per_reviewer_per_window is not None
+                and reviewer_resolutions >= self.budget.max_resolutions_per_reviewer_per_window
+            ):
+                hold_decision = self._build_resolution_hold_decision_locked(
+                    escalation_id=cleaned_id,
+                    reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+                    now_unix_ms=now_unix_ms,
+                )
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: revisor '{cleaned_reviewer}' excedeu o limite de resoluções na janela "
+                    f"({reviewer_resolutions}/{self.budget.max_resolutions_per_reviewer_per_window}); "
+                    f"rotação de revisor obrigatória.",
+                    reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+                    decision=hold_decision,
+                )
+            self._last_seen_unix_ms = now_unix_ms
+            if not existing.is_resolved:
+                reviewer_count = reviewer_resolutions + 1
+                self._reviewer_window_counts[reviewer_window_key] = reviewer_count
+            else:
+                reviewer_count = reviewer_resolutions
             resolved = HumanEscalationRecord(
                 escalation_id=existing.escalation_id,
                 scope=existing.scope,
@@ -2321,11 +2410,18 @@ class QuarantineController:
                 "FAIL_CLOSED: HumanEscalationBudget não configurado no QuarantineController L10.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        resolved = self.human_escalation_tracker.resolve_escalation(
-            escalation_id,
-            reviewer_id=reviewer_id,
-            now_unix_ms=now_unix_ms,
-        )
+        try:
+            resolved = self.human_escalation_tracker.resolve_escalation(
+                escalation_id,
+                reviewer_id=reviewer_id,
+                now_unix_ms=now_unix_ms,
+            )
+        except HumanEscalationBudgetError as exc:
+            if exc.decision is not None:
+                self._sync_hold_state_from_decision(exc.decision)
+            elif self._ood_hold_state is not OodHoldState.QUARANTINED:
+                self._ood_hold_state = OodHoldState.OOD_HOLD
+            raise
         decision = self.human_escalation_tracker.evaluate(now_unix_ms=now_unix_ms)
         self._sync_hold_state_from_decision(decision)
         return resolved
@@ -2668,6 +2764,8 @@ __all__ = [
     "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
     "HUMAN_ESCALATION_DECISION_DOMAIN",
     "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
+    "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE",
+    "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE",
     "HUMAN_ESCALATION_SLA_EXCEEDED_CODE",
     "INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES",
     "INNER_PROBE_TELEMETRY_DOMAIN",

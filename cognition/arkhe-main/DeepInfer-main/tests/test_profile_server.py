@@ -273,3 +273,41 @@ def test_start_http_server_defaults_to_loopback_and_refuses_non_loopback_without
     mgr_remote = _make_manager(monkeypatch, tmp_path, token="remote-secret")
     mgr_remote.start_http_server()
     assert bound_addresses == [("0.0.0.0", 6070)]
+
+
+def test_profile_manager_emits_balanced_nvtx_ranges_for_nsys_correlation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, str]] = []
+
+    class _FakeProfiler:
+        def start(self) -> None:
+            events.append(("profiler", "start"))
+
+        def stop(self) -> None:
+            events.append(("profiler", "stop"))
+
+    fake_nvtx = types.SimpleNamespace(
+        range_push=lambda label: events.append(("nvtx_push", label)),
+        range_pop=lambda: events.append(("nvtx_pop", "")),
+    )
+    fake_torch = types.SimpleNamespace(
+        profiler=types.SimpleNamespace(profile=_FakeProfiler),
+        cuda=types.SimpleNamespace(nvtx=fake_nvtx),
+    )
+    monkeypatch.setattr(profile_server, "torch", fake_torch)
+
+    mgr = _make_manager(monkeypatch, tmp_path)
+    req = profile_server._ProfileRequest(output_dir=str(tmp_path), num_steps=1)
+    mgr._pending_req = req
+    mgr._req_ready.set()
+
+    # Step 1: starts profiler and pushes NVTX range, decrements remaining_steps 1 -> 0.
+    mgr.step()
+    # Step 2: finishes profiling, pops NVTX range, stops profiler.
+    mgr.step()
+
+    assert events == [
+        ("profiler", "start"),
+        ("nvtx_push", "deepinfer.profile.gpu0.rank0"),
+        ("nvtx_pop", ""),
+        ("profiler", "stop"),
+    ]

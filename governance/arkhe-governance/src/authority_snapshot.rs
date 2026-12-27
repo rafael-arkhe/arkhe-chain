@@ -87,6 +87,8 @@ pub enum AuthoritySnapshotError {
     UnknownSignerKey(String),
     /// Assinatura Ed25519 inválida ou malformada.
     InvalidSignature,
+    /// Jurisdição alvo da intenção não pertence às jurisdições autorizadas pelo snapshot.
+    JurisdictionNotPermitted(String),
 }
 
 /// Snapshot canônico e assinado da autoridade raiz da Camada 0 (SSOT Rust ↔ Python).
@@ -108,7 +110,7 @@ pub struct GovernanceAuthoritySnapshot {
     pub reserved_decisions: Vec<String>,
     /// Tetos financeiros efetivos (nunca superiores aos da `Constitution`).
     pub ceilings: Ceilings,
-    /// Conjunto canônico de jurisdições ISO-3166-1 alpha-2 autorizadas pela `Constitution`.
+    /// Jurisdições ISO-3166-1 alpha-2 efetivamente autorizadas (sempre subconjunto não vazio da `Constitution` e do `Mandate`).
     pub jurisdictions: Vec<String>,
     /// Época monotônica persistida do `GlobalKillSwitch` no instante da emissão.
     pub kill_switch_epoch: u64,
@@ -281,7 +283,7 @@ impl GovernanceAuthoritySnapshot {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
 
-        let mut jurisdictions = constitution.jurisdictions;
+        let mut jurisdictions = mandate.jurisdictions;
         jurisdictions.sort();
         jurisdictions.dedup();
 
@@ -437,17 +439,27 @@ impl GovernanceAuthoritySnapshot {
         Ok(binding)
     }
 
-    /// Verifica o snapshot e valida o vínculo imutável de identidade entre `WorkloadIdentity`,
-    /// `SessionIdentityBinding` e `WorkIntent`.
+    /// Verifica o snapshot, a jurisdição alvo e o vínculo imutável de identidade entre
+    /// `WorkloadIdentity`, `SessionIdentityBinding` e `WorkIntent`.
     pub fn verify_for_intent(
         &self,
         intent: &WorkIntent,
         workload: &WorkloadIdentity,
+        jurisdiction: &str,
         trust_store: &TrustStore,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
         let policy_binding = self.verify(trust_store, signature_policy, now)?;
+        if !self
+            .jurisdictions
+            .iter()
+            .any(|permitted| permitted == jurisdiction)
+        {
+            return Err(AuthoritySnapshotError::JurisdictionNotPermitted(
+                jurisdiction.to_owned(),
+            ));
+        }
         let Some(ref session_binding) = self.session_identity else {
             return Err(AuthoritySnapshotError::InvalidWorkloadIdentity(
                 WorkloadIdentityError::MissingSessionIdentityBinding,

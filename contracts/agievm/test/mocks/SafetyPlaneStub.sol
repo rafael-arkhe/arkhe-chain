@@ -36,6 +36,8 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     AtomicPolicyEpoch private _currentPolicyEpoch;
     uint256 public stubMaxGas = 1_500_000;
     bool public revertEffectiveMaxGas;
+    uint256 public override defaultWindowGasBudget;
+    mapping(bytes32 => uint256) public lastRecordedGas;
 
     constructor() {
         deployer = msg.sender;
@@ -403,10 +405,20 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
         revertEffectiveMaxGas = shouldRevert;
     }
 
+    /// @notice Configura o orçamento padrão de gás por janela no stub para testes Stage 0.
+    function setDefaultWindowGasBudget(uint256 gasBudget) external onlyDeployer {
+        defaultWindowGasBudget = gasBudget;
+    }
+
     /// @inheritdoc ISafetyPlaneV2
-    function effectiveMaxGas(bytes32) external view override returns (uint256) {
+    function effectiveMaxGas(bytes32) public view virtual override returns (uint256) {
         if (revertEffectiveMaxGas) revert EffectiveMaxGasUnavailable();
         return stubMaxGas;
+    }
+
+    /// @inheritdoc ISafetyPlaneV2
+    function recordGasConsumption(bytes32 modelId, uint256 gasUsed) external override {
+        lastRecordedGas[modelId] = gasUsed;
     }
 
     /// @inheritdoc ISafetyPlane
@@ -420,9 +432,8 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc ISafetyPlane
-    function getEffectiveMaxGas(bytes32) external view override returns (uint256) {
-        if (revertEffectiveMaxGas) revert EffectiveMaxGasUnavailable();
-        return stubMaxGas;
+    function getEffectiveMaxGas(bytes32 modelId) external view override returns (uint256) {
+        return effectiveMaxGas(modelId);
     }
 
     /// @inheritdoc ISafetyPlane

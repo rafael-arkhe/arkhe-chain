@@ -607,8 +607,8 @@ pub fn validate_urdf_mjcf_parity(
     Ok((urdf, mjcf))
 }
 
-/// Valida os artefatos canônicos versionados em `docs/humanoid/models/humanoid_33dof.{urdf,mjcf}`
-/// contra [`ActuatorMap::humanoid_33dof`].
+/// Valida os artefatos canônicos versionados (`docs/humanoid/humanoid-33dof.urdf` e
+/// `docs/humanoid/models/humanoid_33dof.mjcf`) contra [`ActuatorMap::humanoid_33dof`].
 pub fn validate_canonical_humanoid_33dof_models(
 ) -> Result<(KinematicModelSpec, KinematicModelSpec), Vec<ParityViolation>> {
     let actuator_map = ActuatorMap::humanoid_33dof();
@@ -625,7 +625,9 @@ fn validate_single_model(
     violations: &mut Vec<ParityViolation>,
 ) {
     use arkhe_safety_core::CANONICAL_JOINT_ACTUATOR_IDS;
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    const CANONICAL_LINKS: usize = 34;
 
     let format = model.format;
 
@@ -637,14 +639,19 @@ fn validate_single_model(
         });
     }
 
-    // 1. Links e inércias finitas (> 0)
-    let mut link_map: BTreeMap<&str, &LinkInertialSpec> = BTreeMap::new();
+    // 1. Links e inércias finitas (> 0) indexados em O(V) via HashMap<&str, usize>
+    let mut link_index: HashMap<&str, usize> = HashMap::with_capacity(model.links.len());
+    let mut unique_link_names: Vec<&str> = Vec::with_capacity(model.links.len());
     for link in &model.links {
-        if link_map.insert(link.name.as_str(), link).is_some() {
+        if link_index.contains_key(link.name.as_str()) {
             violations.push(ParityViolation::DuplicateLink {
                 format,
                 link: link.name.clone(),
             });
+        } else {
+            let idx = unique_link_names.len();
+            link_index.insert(link.name.as_str(), idx);
+            unique_link_names.push(link.name.as_str());
         }
         if !link.mass_kg.is_finite() || link.mass_kg <= 0.0 {
             violations.push(ParityViolation::InvalidInertial {
@@ -677,13 +684,15 @@ fn validate_single_model(
         .map(|s| (s.id.name(), s))
         .collect();
 
+    let node_count = unique_link_names.len();
     let mut joint_map: BTreeMap<&str, &KinematicJointSpec> = BTreeMap::new();
-    let mut children_by_parent: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut in_degree: BTreeMap<&str, usize> = BTreeMap::new();
-
-    for link_name in link_map.keys() {
-        in_degree.insert(*link_name, 0);
-    }
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    let mut in_degree_fixed = [0u8; CANONICAL_LINKS];
+    let mut in_degree_extra: Vec<u8> = if node_count > CANONICAL_LINKS {
+        vec![0u8; node_count]
+    } else {
+        Vec::new()
+    };
 
     for joint in &model.joints {
         if joint_map.insert(joint.name.as_str(), joint).is_some() {
@@ -699,14 +708,16 @@ fn validate_single_model(
             });
         }
 
-        if !link_map.contains_key(joint.parent_link.as_str()) {
+        let parent_idx = link_index.get(joint.parent_link.as_str()).copied();
+        let child_idx = link_index.get(joint.child_link.as_str()).copied();
+        if parent_idx.is_none() {
             violations.push(ParityViolation::MissingLink {
                 format,
                 joint: joint.name.clone(),
                 link: joint.parent_link.clone(),
             });
         }
-        if !link_map.contains_key(joint.child_link.as_str()) {
+        if child_idx.is_none() {
             violations.push(ParityViolation::MissingLink {
                 format,
                 joint: joint.name.clone(),
@@ -714,12 +725,13 @@ fn validate_single_model(
             });
         }
 
-        children_by_parent
-            .entry(joint.parent_link.as_str())
-            .or_default()
-            .push(joint.child_link.as_str());
-        if let Some(deg) = in_degree.get_mut(joint.child_link.as_str()) {
-            *deg += 1;
+        if let (Some(p_idx), Some(c_idx)) = (parent_idx, child_idx) {
+            adjacency[p_idx].push(c_idx);
+            if node_count <= CANONICAL_LINKS {
+                in_degree_fixed[c_idx] = in_degree_fixed[c_idx].saturating_add(1);
+            } else {
+                in_degree_extra[c_idx] = in_degree_extra[c_idx].saturating_add(1);
+            }
         }
 
         let norm_sq = joint.axis[0] * joint.axis[0]
@@ -778,17 +790,24 @@ fn validate_single_model(
         }
     }
 
-    // 3. Integridade da árvore cinemática (enraizada, acíclica e conectada)
-    if !link_map.contains_key(model.root_link.as_str()) {
+    // 3. Integridade da árvore cinemática em O(V + E) = O(34) via DFS indexado + array [u8; 34]
+    let Some(&root_idx) = link_index.get(model.root_link.as_str()) else {
         violations.push(ParityViolation::CycleOrDisconnectedTree {
             format,
             detail: format!("link raiz '{}' não declarado", model.root_link),
         });
         return;
-    }
+    };
 
-    for (&link_name, &deg) in &in_degree {
-        if link_name == model.root_link.as_str() {
+    let in_degree_slice: &[u8] = if node_count <= CANONICAL_LINKS {
+        &in_degree_fixed[..node_count]
+    } else {
+        &in_degree_extra[..node_count]
+    };
+
+    for (idx, &deg) in in_degree_slice.iter().enumerate() {
+        let link_name = unique_link_names[idx];
+        if idx == root_idx {
             if deg != 0 {
                 violations.push(ParityViolation::CycleOrDisconnectedTree {
                     format,
@@ -803,34 +822,55 @@ fn validate_single_model(
         }
     }
 
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut queue: VecDeque<&str> = VecDeque::new();
-    visited.insert(model.root_link.as_str());
-    queue.push_back(model.root_link.as_str());
+    // DFS iterativo em O(V + E) com estados de visita (0 = não visitado, 1 = em pilha, 2 = concluído)
+    let mut color_fixed = [0u8; CANONICAL_LINKS];
+    let mut color_extra: Vec<u8> = if node_count > CANONICAL_LINKS {
+        vec![0u8; node_count]
+    } else {
+        Vec::new()
+    };
+    let color: &mut [u8] = if node_count <= CANONICAL_LINKS {
+        &mut color_fixed[..node_count]
+    } else {
+        &mut color_extra[..node_count]
+    };
 
-    while let Some(current) = queue.pop_front() {
-        if let Some(children) = children_by_parent.get(current) {
-            for &child in children {
-                if !visited.insert(child) {
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(node_count);
+    color[root_idx] = 1;
+    stack.push((root_idx, 0));
+    let mut visited_count = 1usize;
+
+    while let Some((node, next_edge)) = stack.pop() {
+        if next_edge < adjacency[node].len() {
+            let child = adjacency[node][next_edge];
+            stack.push((node, next_edge + 1));
+            match color[child] {
+                0 => {
+                    color[child] = 1;
+                    visited_count += 1;
+                    stack.push((child, 0));
+                }
+                _ => {
                     violations.push(ParityViolation::CycleOrDisconnectedTree {
                         format,
-                        detail: format!("ciclo detectado envolvendo o link '{child}'"),
+                        detail: format!(
+                            "ciclo detectado envolvendo o link '{}'",
+                            unique_link_names[child]
+                        ),
                     });
-                } else {
-                    queue.push_back(child);
                 }
             }
+        } else {
+            color[node] = 2;
         }
     }
 
-    if visited.len() != link_map.len() {
+    if visited_count != node_count {
         violations.push(ParityViolation::CycleOrDisconnectedTree {
             format,
             detail: format!(
                 "árvore desconexa: alcançados {} de {} links a partir de '{}'",
-                visited.len(),
-                link_map.len(),
-                model.root_link
+                visited_count, node_count, model.root_link
             ),
         });
     }
@@ -1425,6 +1465,24 @@ mod tests {
                 format: ModelFormat::Urdf,
                 ..
             }
+        )));
+    }
+
+    #[test]
+    fn tampered_mass_or_inertia_triggers_cross_model_inertial_mismatch() {
+        let tampered_mjcf =
+            CANONICAL_HUMANOID_33DOF_MJCF.replacen(r#"mass="4.000000""#, r#"mass="4.500000""#, 1);
+        assert_ne!(tampered_mjcf, CANONICAL_HUMANOID_33DOF_MJCF);
+        let err = validate_urdf_mjcf_parity(
+            CANONICAL_HUMANOID_33DOF_URDF,
+            &tampered_mjcf,
+            &ActuatorMap::humanoid_33dof(),
+        )
+        .expect_err("divergência de massa entre URDF e MJCF deve falhar fechado");
+        assert!(err.iter().any(|v| matches!(
+            v,
+            ParityViolation::InertialMismatch { link, field, .. }
+                if link == "base_link" && field == "mass_kg"
         )));
     }
 
