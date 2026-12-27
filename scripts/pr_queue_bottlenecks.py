@@ -140,6 +140,8 @@ DEFAULT_REPOS: tuple[str, ...] = (
 
 _NON_BLOCKING_CI_CONCLUSIONS: frozenset[str] = frozenset({"success", "skipped", "neutral"})
 _CONFLICTING_MERGE_STATES: frozenset[str] = frozenset({"dirty", "conflicting"})
+_RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
+_MAX_RETRY_BACKOFF_SECONDS: float = 60.0
 _MIN_BRANCH_PREFIX_LEN: int = 10
 _MIN_TITLE_PREFIX_LEN: int = 16
 _MIN_TITLE_PREFIX_TOKENS: int = 3
@@ -706,14 +708,27 @@ def analyze_queue_snapshot(
     for repo, repo_indices in indices_by_repo.items():
         repo_merged = merged_by_repo.get(repo, [])
 
-        # 1) Detectar PRs abertos subsumidos por PRs recém-mergeados
+        # 1) Detectar PRs abertos subsumidos por PRs recém-mergeados via índice invertido de arquivos
+        merged_file_index: dict[str, list[int]] = {}
+        for m_idx, (_merged_num, merged_files) in enumerate(repo_merged):
+            for path in merged_files:
+                merged_file_index.setdefault(path, []).append(m_idx)
+
         for idx in repo_indices:
             cand_files = pr_fingerprints[idx][0]
-            if not cand_files or not repo_merged:
+            if not cand_files or not merged_file_index:
+                continue
+            candidate_merged_indices: set[int] = set()
+            for path in cand_files:
+                matched_indices = merged_file_index.get(path)
+                if matched_indices:
+                    candidate_merged_indices.update(matched_indices)
+            if not candidate_merged_indices:
                 continue
             current = entries[idx]
             superseded_matches: list[int] = []
-            for merged_num, merged_files in repo_merged:
+            for m_idx in candidate_merged_indices:
+                merged_num, merged_files = repo_merged[m_idx]
                 if merged_num == current.number:
                     continue
                 score = _file_overlap_score(
@@ -742,16 +757,35 @@ def analyze_queue_snapshot(
                     ),
                 )
 
-        # 2) Detectar PRs duplicados abertos preservando PR canônico (menor número não vazio)
+        # 2) Detectar PRs duplicados abertos via índice invertido preservando PR canônico (menor número não vazio)
         sorted_indices = sorted(
             repo_indices,
             key=lambda i: (entries[i].changed_files == 0, entries[i].number),
         )
         canonicals: list[int] = []
+        canon_file_index: dict[str, list[int]] = {}
+        canon_branch_index: dict[str, list[int]] = {}
+        canon_title_index: dict[tuple[str, ...], list[int]] = {}
         for idx in sorted_indices:
             cand_files, cand_branch, cand_title = pr_fingerprints[idx]
+            cand_title_key = tuple(cand_title.split()) if cand_title else ()
+            candidate_positions: set[int] = set()
+            for path in cand_files:
+                hits = canon_file_index.get(path)
+                if hits:
+                    candidate_positions.update(hits)
+            if cand_branch:
+                branch_hits = canon_branch_index.get(cand_branch)
+                if branch_hits:
+                    candidate_positions.update(branch_hits)
+            if cand_title_key:
+                title_hits = canon_title_index.get(cand_title_key)
+                if title_hits:
+                    candidate_positions.update(title_hits)
+
             matched_canonical: int | None = None
-            for canon_idx in canonicals:
+            for canon_pos in sorted(candidate_positions):
+                canon_idx = canonicals[canon_pos]
                 canon_files, canon_branch, canon_title = pr_fingerprints[canon_idx]
                 if _is_duplicate_pair(
                     files_a=cand_files,
@@ -782,7 +816,14 @@ def analyze_queue_snapshot(
                     ),
                 )
             else:
+                canon_pos = len(canonicals)
                 canonicals.append(idx)
+                for path in cand_files:
+                    canon_file_index.setdefault(path, []).append(canon_pos)
+                if cand_branch:
+                    canon_branch_index.setdefault(cand_branch, []).append(canon_pos)
+                if cand_title_key:
+                    canon_title_index.setdefault(cand_title_key, []).append(canon_pos)
 
     entries_by_repo: dict[str, list[PrQueueEntry]] = {repo: [] for repo in ordered_repos}
     for entry in entries:
@@ -856,6 +897,24 @@ def analyze_queue_snapshot(
     )
 
 
+def _compute_retry_delay_seconds(
+    attempt: int,
+    backoff_base_seconds: float,
+    headers: Any = None,
+) -> float:
+    """Calcula atraso de retry respeitando Retry-After com teto seguro."""
+    if headers is not None and hasattr(headers, "get"):
+        raw_retry_after = headers.get("Retry-After")
+        if isinstance(raw_retry_after, str) and raw_retry_after.strip():
+            try:
+                parsed_delay = float(raw_retry_after.strip())
+            except ValueError:
+                parsed_delay = -1.0
+            if parsed_delay >= 0.0:
+                return min(parsed_delay, _MAX_RETRY_BACKOFF_SECONDS)
+    return min(float(backoff_base_seconds) * (2**attempt), _MAX_RETRY_BACKOFF_SECONDS)
+
+
 def _github_request_json(
     url: str,
     *,
@@ -877,7 +936,6 @@ def _github_request_json(
         raise ValueError(
             f"backoff_base_seconds deve ser número >= 0 (recebido: {backoff_base_seconds!r})."
         )
-    _ = sleep_fn
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "arkhe-pr-queue-bottlenecks/1.0",
@@ -891,15 +949,25 @@ def _github_request_json(
         data = json.dumps(payload, allow_nan=False).encode("utf-8")
 
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
-            body = response.read().decode("utf-8")
-            return strict_json_loads(body, source=url) if body else {}
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"Erro HTTP {exc.code} ao consultar {url}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Falha de rede ao consultar {url}: {exc.reason}") from exc
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+                body = response.read().decode("utf-8")
+                return strict_json_loads(body, source=url) if body else {}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            if exc.code in _RETRYABLE_HTTP_STATUS_CODES and attempt < max_retries:
+                delay = _compute_retry_delay_seconds(attempt, backoff_base_seconds, exc.headers)
+                sleep_fn(delay)
+                continue
+            raise RuntimeError(f"Erro HTTP {exc.code} ao consultar {url}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < max_retries:
+                delay = _compute_retry_delay_seconds(attempt, backoff_base_seconds)
+                sleep_fn(delay)
+                continue
+            raise RuntimeError(f"Falha de rede ao consultar {url}: {exc.reason}") from exc
+    raise RuntimeError(f"Falha ao consultar {url} após {max_retries + 1} tentativas.")
 
 
 def _fetch_pr_changed_files(
@@ -943,6 +1011,7 @@ def collect_github_queue(
     base = api_base.rstrip("/")
     now_utc = (now or datetime.now(UTC)).astimezone(UTC)
     collected: list[dict[str, Any]] = []
+    job_fetches = 0
 
     for repo in repos:
         pulls_url = f"{base}/repos/{repo}/pulls?state=open&per_page=100"
@@ -968,16 +1037,19 @@ def collect_github_queue(
 
             jobs: list[dict[str, Any]] = []
             head_sha = (detail.get("head") or {}).get("sha")
-            if isinstance(head_sha, str) and head_sha:
+            if isinstance(head_sha, str) and head_sha and job_fetches < max_job_fetches:
                 query = urllib.parse.urlencode({"head_sha": head_sha, "per_page": 20})
                 runs_url = f"{base}/repos/{repo}/actions/runs?{query}"
                 runs_resp = _github_request_json(
                     runs_url, token=token, timeout_seconds=timeout_seconds
                 )
                 for run in (runs_resp.get("workflow_runs") or [])[:5]:
+                    if job_fetches >= max_job_fetches:
+                        break
                     run_id = run.get("id")
                     if not run_id:
                         continue
+                    job_fetches += 1
                     jobs_url = f"{base}/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
                     jobs_resp = _github_request_json(
                         jobs_url, token=token, timeout_seconds=timeout_seconds
@@ -1120,7 +1192,7 @@ def render_markdown_summary(report: PrQueueReport) -> str:
         sla_status = f"ATENÇÃO ({ratio_pct:.1f}% — meta < {target_pct:.0f}%)"
 
     lines: list[str] = [
-        "## Auditoria de Gargalos da Fila de PRs (5 Repositórios Arkhe)",
+        f"## Auditoria de Gargalos da Fila de PRs ({len(report.repos)} Repositórios Arkhe)",
         "",
         f"- **Gerado em (UTC):** `{report.generated_at}`",
         f"- **PRs abertos:** `{report.total_open_prs}`",
