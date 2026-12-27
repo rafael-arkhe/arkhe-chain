@@ -925,6 +925,26 @@ impl GovernanceEngine {
         Ok(lease)
     }
 
+    fn build_strict_weight_gate(
+        policy: WeightGatePolicy,
+        initial_weights: Option<&WeightPayload>,
+        initial_model_hash: Option<String>,
+        context: &str,
+    ) -> Result<WeightMetacognitiveGate, GovernanceError> {
+        let gate = WeightMetacognitiveGate::with_policy_strict(
+            policy,
+            initial_weights,
+            initial_model_hash,
+        )
+        .map_err(|err| GovernanceError::WeightGate(err.to_string()))?;
+        if !gate.constitutional_enforcement_mode().is_strict() {
+            return Err(GovernanceError::WeightGate(format!(
+                "FAIL_CLOSED: WeightMetacognitiveGate ({context}) exige modo Strict"
+            )));
+        }
+        Ok(gate)
+    }
+
     fn build_promotion_weight_gate(&self) -> Result<WeightMetacognitiveGate, GovernanceError> {
         let gate_policy = WeightGatePolicy::new(
             self.policy.max_delta_norm,
@@ -939,14 +959,7 @@ impl GovernanceEngine {
                 "Política do WeightMetacognitiveGate inválida na promoção: {err}"
             ))
         })?;
-        let gate = WeightMetacognitiveGate::with_policy(gate_policy, None, None)
-            .map_err(|err| GovernanceError::WeightGate(err.to_string()))?;
-        if !gate.constitutional_enforcement_mode().is_strict() {
-            return Err(GovernanceError::WeightGate(
-                "FAIL_CLOSED: WeightMetacognitiveGate de promoção exige modo Strict".to_string(),
-            ));
-        }
-        Ok(gate)
+        Self::build_strict_weight_gate(gate_policy, None, None, "promoção")
     }
 
     /// Unified RSI promotion verification: resolves weights (inline/content-addressed/chunked),
@@ -1382,9 +1395,7 @@ impl GovernanceEngine {
                 "portão '{id}' já inicializado; política é imutável (MG-6)"
             )));
         }
-        let gate =
-            WeightMetacognitiveGate::with_policy(policy, initial_weights, initial_model_hash)
-                .map_err(|e| GovernanceError::WeightGate(e.to_string()))?;
+        let gate = Self::build_strict_weight_gate(policy, initial_weights, initial_model_hash, id)?;
         let snapshot = WeightGateStateSnapshot {
             gate_id: id.to_string(),
             active_model_hash: gate.active_model_hash().map(ToString::to_string),
@@ -1411,13 +1422,24 @@ impl GovernanceEngine {
             ));
         }
         if id == DEFAULT_WEIGHT_GATE_ID && !self.weight_gates.contains_key(id) {
-            self.weight_gates
-                .insert(id.to_string(), WeightMetacognitiveGate::default());
+            let default_gate =
+                Self::build_strict_weight_gate(WeightGatePolicy::default(), None, None, id)?;
+            self.weight_gates.insert(id.to_string(), default_gate);
         }
         let gate = self
             .weight_gates
             .get_mut(id)
             .ok_or_else(|| GovernanceError::WeightGate(format!("portão '{id}' não encontrado")))?;
+        if !gate.constitutional_enforcement_mode().is_strict() {
+            return Err(GovernanceError::WeightGate(format!(
+                "FAIL_CLOSED: WeightMetacognitiveGate '{id}' fora do modo Strict"
+            )));
+        }
+
+        let phi_c_verdict = evaluate_phi_c_boundary(proposal.phi_c);
+        let constitution_sha256 = Camada0ConstitutionAnchor::embedded()
+            .ok()
+            .map(|anchor| anchor.sha256);
 
         let decision = gate.evaluate_proposal(proposal);
         let active_model_hash = gate.active_model_hash().map(ToString::to_string);
@@ -1437,6 +1459,10 @@ impl GovernanceEngine {
                 "model_hash_after": decision.model_hash_after,
                 "cumulative_delta_norm": cumulative_delta_norm,
                 "proof_hash": decision.proof_hash,
+                "phi_c": proposal.phi_c,
+                "phi_c_verdict": phi_c_verdict,
+                "declared_effect": proposal.declared_effect,
+                "constitution_sha256": constitution_sha256,
             }),
             now,
         )?;
