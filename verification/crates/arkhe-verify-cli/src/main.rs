@@ -533,11 +533,19 @@ fn post_license_activation(url: &str, body: &serde_json::Value) -> anyhow::Resul
     use arkhe_verify_core::entitlement::MAX_TOKEN;
     use std::io::Read;
 
-    let response = match ureq::post(url)
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(std::time::Duration::from_secs(30))
+        .build();
+    let response = match agent
+        .post(url)
         .set("content-type", "application/json")
         .send_string(&body.to_string())
     {
+        Ok(r) if (300..400).contains(&r.status()) => anyhow::bail!(
+            "activation refused: redirect ({}) blocked by egress policy",
+            r.status()
+        ),
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => anyhow::bail!(
             "activation refused ({code}): {}",
