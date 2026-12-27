@@ -2007,6 +2007,43 @@ GAP1_UPPER: float = 0.999900
 CAMADA0_CONSTITUTION_PATH: str = "governance/camada0/CONSTITUTION-v1.json"
 CAMADA0_CONSTITUTION_SCHEMA: str = "arkhe.governance.constitution/1"
 CAMADA0_CONSTITUTION_POLICY_ID: str = "arkhe-constitution"
+# Esquema fechado F0.1 em paridade 1:1 com `RawCamada0Constitution*` (`#[serde(deny_unknown_fields)]`)
+# em `cognition/arkhe-metacognition/src/gate.rs`.
+CAMADA0_ALLOWED_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "payload",
+        "version",
+        "min_version",
+        "issuer",
+        "key_id",
+        "issued_at",
+        "expires_at",
+        "signature",
+    }
+)
+CAMADA0_ALLOWED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "policy_id",
+        "statements",
+    }
+)
+CAMADA0_ALLOWED_STATEMENTS_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "effects",
+        "reserved",
+        "ceilings",
+        "jurisdictions",
+        "max_mandate_seconds",
+    }
+)
+CAMADA0_ALLOWED_CEILINGS_KEYS: frozenset[str] = frozenset(
+    {
+        "currency",
+        "per_action_minor",
+        "daily_minor",
+    }
+)
 REASON_REJECTED_PHI_C_OUT_OF_BAND: str = "REJECTED_PHI_C_OUT_OF_BAND"
 REASON_REJECTED_PHI_C_INCONCLUSIVE: str = "REJECTED_PHI_C_INCONCLUSIVE"
 REASON_REJECTED_NON_PREDATORY_VIOLATION: str = "REJECTED_NON_PREDATORY_VIOLATION"
