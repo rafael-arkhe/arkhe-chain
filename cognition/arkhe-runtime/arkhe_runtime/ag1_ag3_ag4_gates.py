@@ -20,7 +20,6 @@ entre gates (AACA-I12) e os portões fail-closed:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import random
 from collections import deque
@@ -51,6 +50,7 @@ from arkhe_runtime.aaca_calibration_conformal import (
     evaluate_conformal_shift,
     evaluate_ece,
 )
+from arkhe_runtime.experiment_contract import JCS_MAX_SAFE_INT, jcs_canonical_bytes
 
 # Aliases explícitos apontando para a fonte única canônica em `aaca_algorithm_card`.
 GateId = AdmissionGateId
@@ -384,13 +384,7 @@ def _compute_decision_proof_hash(
         "card_artifact_hash": card_artifact_hash,
         "diagnostics": diagnostics,
     }
-    encoded = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-        default=str,
-    ).encode("utf-8")
+    encoded = jcs_canonical_bytes(payload)
     return hashlib.sha256(_AACA_PROOF_DOMAIN.encode("utf-8") + encoded).hexdigest()
 
 
@@ -1539,7 +1533,12 @@ class Ag3InstanceProbabilisticGate:
         dimensionality_rate = n ** (-1.0 / d)
 
         log_req = d * math.log(1.0 / data.target_resolution)
-        required_n: int | str = math.ceil(math.exp(log_req)) if log_req < 50.0 else "overflow"
+        raw_required_n = math.ceil(math.exp(log_req)) if log_req < 50.0 else None
+        required_n: int | str = (
+            raw_required_n
+            if raw_required_n is not None and raw_required_n <= JCS_MAX_SAFE_INT
+            else "overflow"
+        )
 
         # Concentração de distâncias: razão média d_min / d_max
         probe_limit = min(n, 80)

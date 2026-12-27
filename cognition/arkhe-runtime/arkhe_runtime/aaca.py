@@ -13,7 +13,6 @@ Define os contratos canônicos `arkhe.aaca.v1` para os cinco planos da AACA:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import time
@@ -36,6 +35,7 @@ from arkhe_runtime.aaca_calibration_conformal import (
     evaluate_conformal_shift,
     evaluate_ece,
 )
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 if TYPE_CHECKING:
     from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
@@ -55,12 +55,7 @@ AACA_RECONCILIATION_DOMAIN = b"ARKHE:AACA:RECONCILIATION:v1\x00"
 
 
 def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
+    return jcs_canonical_bytes(dict(payload))
 
 
 class AlgorithmId(str, Enum):
