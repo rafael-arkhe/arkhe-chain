@@ -693,6 +693,12 @@ def evaluate_permutation_composition_gate(
                     "composição de permutação (classificação obrigatória: OUT_OF_CLASS).",
                     reason=REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS,
                 )
+        if negative_benchmark_report.measured_accuracy >= 1.0:
+            raise ModelArtifactManifestError(
+                "ARCH-G2: evidência de fronteira negativa para classe sub-NC1 (TC0/TC0_SSM_LINEAR) "
+                "exige falha empírica observada (measured_accuracy < 1.0).",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
         allowed = not negative_benchmark_report.claims_permutation_composition
         reason = (
             "tc0_out_of_class_acknowledged"
@@ -702,12 +708,16 @@ def evaluate_permutation_composition_gate(
     else:
         if negative_benchmark_report.measured_accuracy <= negative_benchmark_report.chance_baseline:
             classification = PermutationCompositionVerdict.OUT_OF_CLASS
-            allowed = not negative_benchmark_report.claims_permutation_composition
-            reason = (
-                "empirical_out_of_class_acknowledged"
-                if allowed
-                else REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
-            )
+            if parsed_class is ExpressivityClass.NC1:
+                allowed = False
+                reason = REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+            else:
+                allowed = not negative_benchmark_report.claims_permutation_composition
+                reason = (
+                    "empirical_out_of_class_acknowledged"
+                    if allowed
+                    else REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+                )
         else:
             classification = PermutationCompositionVerdict.IN_CLASS
             allowed = True

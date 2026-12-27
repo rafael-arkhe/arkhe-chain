@@ -961,6 +961,93 @@ class TestGpuRentalKit(unittest.TestCase):
         self.assertIn("cuda-nsight-compute-12-4", dockerfile)
         self.assertIn("cuda-nsight-systems-12-4", dockerfile)
 
+    def test_nsight_parser_does_not_treat_ffma_per_cycle_as_tflops(self) -> None:
+        # Alias enganoso deve ser removido: FFMA/ciclo nao equivale a TFLOP/s.
+        self.assertNotEqual(
+            runner.NCU_METRIC_ALIASES.get(
+                "sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed"
+            ),
+            "achieved_tflops",
+        )
+
+        # Sem clock SM (sm__cycles_elapsed.avg.per_second), achieved_tflops deve ficar None
+        # e ffma_per_cycle deve ser registrado separadamente.
+        csv_without_clock = (
+            '"ID","Metric Name","Metric Unit","Metric Value"\n'
+            '"0","sm__warps_active.avg.pct_of_peak_sustained_active","%","75.0"\n'
+            '"0","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","60.0"\n'
+            '"0","sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed","inst/cycle","1024.0"\n'
+            '"0","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","82.5"\n'
+            '"0","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","9.5"\n'
+        )
+        parsed_no_clock = runner.parse_ncu_csv_metrics(csv_without_clock)
+        self.assertEqual(parsed_no_clock.get("ffma_per_cycle"), 1024.0)
+        self.assertEqual(parsed_no_clock.get("sm_throughput_pct"), 82.5)
+        self.assertIsNone(parsed_no_clock.get("achieved_tflops"))
+
+        # Com clock SM presente, achieved_tflops = ffma_per_cycle * 2.0 * sm_clock_hz / 1e12.
+        csv_with_clock = (
+            csv_without_clock + '"0","sm__cycles_elapsed.avg.per_second","GHz","1.41"\n'
+        )
+        parsed_with_clock = runner.parse_ncu_csv_metrics(csv_with_clock)
+        expected_tflops = round(1024.0 * 2.0 * 1.41e9 / 1e12, 4)
+        self.assertEqual(parsed_with_clock.get("ffma_per_cycle"), 1024.0)
+        self.assertEqual(parsed_with_clock.get("achieved_tflops"), expected_tflops)
+
+        # Preflight de ERR_NVGPUCTRPERM deve detectar RmProfilingAdminOnly: 1 para usuario nao-root.
+        with tempfile.TemporaryDirectory() as tmp:
+            params_file = Path(tmp) / "params"
+            params_file.write_text("RmProfilingAdminOnly: 1\n", encoding="utf-8")
+            perm = runner.check_ncu_profiling_permissions(params_file, euid=10001)
+            self.assertFalse(perm["allowed"])
+            self.assertIn("ERR_NVGPUCTRPERM", perm["reason"])
+            self.assertIn("NVreg_RestrictProfilingToAdminUsers=0", perm["reason"])
+
+    def test_triton_autotune_configs_respect_shared_memory_budget_and_ieee_fp32(self) -> None:
+        triton_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "triton_matmul.py"
+        triton_src = triton_path.read_text(encoding="utf-8")
+
+        # tl.dot deve exigir input_precision="ieee" para evitar truncamento TF32 em fp32.
+        self.assertIn('input_precision="ieee"', triton_src)
+        # shared_mem_bytes em run_triton_parity nao pode usar multiplicador fixo "* 4".
+        self.assertNotIn("(tile_m * tile_k + tile_k * tile_n) * 4 * num_stages", triton_src)
+        self.assertIn("element_size()", triton_src)
+
+        mod = runner.load_triton_matmul_module()
+        self.assertLessEqual(mod.MAX_SHARED_MEM_BYTES_FP32, 99 * 1024)
+        configs = mod.get_autotune_config_specs()
+        self.assertGreaterEqual(len(configs), 4)
+        for idx, cfg in enumerate(configs):
+            smem_fp32 = mod.estimate_shared_mem_bytes(cfg, element_size=4)
+            self.assertLessEqual(
+                smem_fp32,
+                mod.MAX_SHARED_MEM_BYTES_FP32,
+                msg=f"config[{idx}] excede teto de shared memory fp32 ({smem_fp32} > {mod.MAX_SHARED_MEM_BYTES_FP32}): {cfg}",
+            )
+
+    def test_tiled_matmul_uses_64bit_indexing_and_dockerfile_installs_torch_triton(self) -> None:
+        cu_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "tiled_matmul.cu"
+        cu_src = cu_path.read_text(encoding="utf-8")
+
+        # Nao deve manter multiplicacoes int32 nos indices globais de A, B e C.
+        self.assertNotIn("A[row * K + a_col]", cu_src)
+        self.assertNotIn("B[b_row * N + col]", cu_src)
+        self.assertNotIn("C[row * N + col]", cu_src)
+        self.assertIn("static_cast<size_t>(row)", cu_src)
+        self.assertIn("static_cast<size_t>(b_row)", cu_src)
+
+        # Dockerfile.gpu deve instalar torch e triton versionados e documentar ERR_NVGPUCTRPERM.
+        dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        self.assertRegex(dockerfile, r"torch==[0-9]+\.[0-9]+|TORCH_VERSION=[0-9]+\.[0-9]+")
+        self.assertRegex(dockerfile, r"triton==[0-9]+\.[0-9]+|TRITON_VERSION=[0-9]+\.[0-9]+")
+        self.assertIn("ERR_NVGPUCTRPERM", dockerfile)
+        self.assertIn("NVreg_RestrictProfilingToAdminUsers=0", dockerfile)
+
+        # docker-compose.gpu.yml tambem deve documentar ERR_NVGPUCTRPERM / NVreg_RestrictProfilingToAdminUsers=0.
+        compose = (REPO_ROOT / "ops" / "gpu" / "docker-compose.gpu.yml").read_text(encoding="utf-8")
+        self.assertIn("ERR_NVGPUCTRPERM", compose)
+        self.assertIn("NVreg_RestrictProfilingToAdminUsers=0", compose)
+
     def test_probe_gpu_topology_parses_nvlink_pcie_rdma_and_degrades_honestly(self) -> None:
         nvlink_rdma_topo = (
             "\tGPU0\tGPU1\tGPU2\tGPU3\tNIC0\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\n"

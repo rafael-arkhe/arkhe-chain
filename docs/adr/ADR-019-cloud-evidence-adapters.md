@@ -57,6 +57,24 @@ política, autorização e journal de execução próprios. Este ADR não a habi
 | Consumir apenas CloudTrail | Insuficiente para atestar postura: evento de API e avaliação de configuração respondem perguntas distintas. |
 | Adaptadores + admissão existente | Proposta: preserva as fronteiras e permite declarar exatamente o que cada fonte sustenta. |
 
+## Premissas & Incertezas
+
+- **Premissas verificadas:** AWS Config e Security Hub (ASFF) possuem atrasos de avaliação e cobertura próprios e não oferecem assinatura criptográfica offline equivalente à cadeia de digests do CloudTrail; portanto, o coletor autenticado integra a fronteira de confiança declarada.
+- **Incertezas declaradas:** políticas de retenção, custos de coleta em contas AWS de grande porte, paginação sob falhas parciais e aprovação das fases F0/F1/F2 do roadmap ainda não foram validados em ambiente real.
+
+## Tensões / Paradoxos Aceitos
+
+- **Transparência epistêmica sobre a confiança no coletor vs. comodidade de integração direta:** aceitamos exigir manifesto assinado do coletor, preservação do payload bruto e passagem pelo committer de evidências (`ADR-002`) em vez de gravar findings diretamente no `WormGraph` ou tratá-los como prova offline nativa da AWS.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** cenário em que erro de coleta, dado ausente ou avaliação inconclusiva (`INSUFFICIENT_DATA`) seja convertido em conformidade, ou em que um finding AWS dispare remediação/autorização automática sem `WorkIntent`, política e journal próprios.
+- **Gatilho de revisão:** conclusão da qualificação F1/F2 do roadmap `Arkhe Cloud`, ativação do primeiro adaptador em sandbox, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Arquitetura Cloud & Admissão de Evidências (`evidence/` e `Arkhe Cloud`), com revisão semestral.
+
 ## Consequências e critérios de aceite
 
 É necessário versionar schemas, suportar paginação/checkpoints de coleta,

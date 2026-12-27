@@ -492,7 +492,7 @@ def verify_urdf_parity(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Verifica paridade entre docs/humanoid/humanoid-33dof.urdf, "
+            "Verifica paridade entre docs/humanoid/models/humanoid_33dof.urdf, "
             "docs/humanoid/models/humanoid_33dof.mjcf e ActuatorMap::humanoid_33dof()."
         )
     )

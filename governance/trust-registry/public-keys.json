@@ -4,6 +4,7 @@
   "threshold": 2,
   "min_distinct_orgs": 2,
   "min_distinct_jurisdictions": 2,
+  "min_independent_custody": 1,
   "revocation_epoch": 0,
   "snapshot_issued_at": 0,
   "snapshot_ttl_seconds": 86400,

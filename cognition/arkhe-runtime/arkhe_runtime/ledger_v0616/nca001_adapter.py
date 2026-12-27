@@ -16,12 +16,17 @@ import json
 import os
 import platform
 import subprocess
+import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 from .contracts import (
+    ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
+    ADVERSARIAL_ATTESTATION_SCHEMA,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    CANONICAL_FAULT_BOUNDARY_IDS,
+    CANONICAL_H173_H184_IDS,
     CLI_EVIDENCE_EXECUTION_REQUIRED,
     FAULT_RECOVERY_OUTCOMES,
     H173_H184_CHECK_IDS,
@@ -32,7 +37,6 @@ from .contracts import (
     PLATFORM_ATTESTATION_SCHEMA,
     PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
-    REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT,
     RESTRICTED_PROMOTION_STATUSES,
     WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     AntiRollbackPolicy,
@@ -45,7 +49,9 @@ from .contracts import (
     NCA001GateStatus,
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
+    SignedAdversarialResultsAttestation,
     SignedPlatformAttestation,
+    V0617ManifestFailureReason,
     V0617ManifestVerificationResult,
     assert_disjoint_directories,
 )
@@ -66,95 +72,191 @@ from .crypto_and_locks_v0616 import (
 from .ledger_v0616 import AnchorAuthorityService, LedgerV0616, register_new_ledger
 
 
+def _manifest_error(reason: V0617ManifestFailureReason, detail: str) -> IntegrityError:
+    return IntegrityError(f"V0617_MANIFEST_{reason.value} ({detail})")
+
+
+def _assert_safe_manifest_path(
+    target: str,
+    *,
+    allowed_root: str | None,
+    label: str,
+    detail: str,
+) -> str:
+    try:
+        return assert_safe_path_no_symlinks(target, allowed_root=allowed_root, label=label)
+    except IntegrityError as exc:
+        msg = str(exc)
+        if "SYMLINK" in msg:
+            raise _manifest_error(
+                V0617ManifestFailureReason.SYMLINK_REJECTED, f"{detail}: {msg}"
+            ) from exc
+        raise _manifest_error(
+            V0617ManifestFailureReason.PATH_TRAVERSAL, f"{detail}: {msg}"
+        ) from exc
+
+
+def _validate_manifest_relative_path(rel_path: str) -> list[str]:
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    if (
+        os.path.isabs(rel_path)
+        or rel_path.startswith(("/", "\\"))
+        or PureWindowsPath(rel_path).is_absolute()
+        or bool(PureWindowsPath(rel_path).drive)
+    ):
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    raw_parts = rel_path.replace("\\", "/").split("/")
+    if ".." in raw_parts:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    clean_parts = [part for part in raw_parts if part and part != "."]
+    if not clean_parts:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    return clean_parts
+
+
 def write_v0617_sha256_manifest(evidence_root: str) -> str:
-    """Gera `MANIFEST.sha256` determinístico para todos os artefatos sob `evidence_root`."""
+    """Gera `MANIFEST.sha256` determinístico para todos os arquivos regulares sob `evidence_root`."""
+    root_abs = _assert_safe_manifest_path(
+        os.path.abspath(evidence_root),
+        allowed_root=None,
+        label="evidence_root",
+        detail=repr(evidence_root),
+    )
     entries: list[str] = []
-    for root, _, files in os.walk(evidence_root):
-        if "__pycache__" in root:
-            continue
+    for root, dirs, files in os.walk(root_abs, followlinks=False):
+        dirs.sort()
         for fn in sorted(files):
-            if fn == "MANIFEST.sha256" or fn.endswith(".lock"):
-                continue
             full = os.path.join(root, fn)
-            rel = os.path.relpath(full, evidence_root).replace("\\", "/")
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, root_abs).replace("\\", "/")
+            if rel == "MANIFEST.sha256":
+                continue
             entries.append(f"{sha256_file(full)}  {rel}")
     entries.sort(key=lambda line: line.split("  ", 1)[1])
-    mf_path = os.path.join(evidence_root, "MANIFEST.sha256")
+    mf_path = os.path.join(root_abs, "MANIFEST.sha256")
     write_atomic_replace(mf_path, ("\n".join(entries) + "\n").encode("utf-8"))
     return mf_path
 
 
 def verify_v0617_sha256_manifest(evidence_root: str) -> V0617ManifestVerificationResult:
-    """Verifica cada entrada de `MANIFEST.sha256` contra o conteúdo em disco (fail-closed).
+    """Verifica `MANIFEST.sha256` contra `evidence_root` em modo estritamente fail-closed (`M1–M24` / `G11`).
 
-    Bloqueia path traversal (`../`), caminhos absolutos, symlinks (na raiz, no manifesto
-    ou em qualquer componente de entrada), entradas duplicadas e digests fora de `is_hex64`.
-    Arquivos extras presentes sob `evidence_root` fora do manifesto são registrados em
-    `unmanifested_files` e `warnings` sem falha dura.
+    Contrato de interface e razões canônicas de falha (`V0617ManifestFailureReason`):
+      - `PATH_TRAVERSAL`: caminho absoluto, segmento `..`, caractere nulo ou escape fora de `evidence_root`.
+      - `SYMLINK_REJECTED`: symlink detectado na raiz, no manifesto, em componente intermediário ou em arquivo alvo/diretório.
+      - `INVALID_SHA256_FORMAT`: digest que não satisfaz `is_hex64(digest)` (64 dígitos hexadecimais minúsculos).
+      - `DUPLICATE_ENTRY`: mesmo caminho relativo normalizado listado mais de uma vez no manifesto.
+      - `UNMANIFESTED_EXTRA_FILE`: arquivo regular presente em `evidence_root` (exceto `MANIFEST.sha256`) ausente do manifesto.
+      - `MISSING_FILE`: arquivo listado no manifesto ausente em disco ou que não é arquivo regular.
+      - `DIGEST_MISMATCH`: divergência entre o SHA-256 calculado em disco e o digest declarado no manifesto.
+
+    Retorna `V0617ManifestVerificationResult` (compatível com leitura como mapeamento sobre
+    `verified_files`) quando a bijeção e todos os digests são válidos; caso contrário, levanta
+    `IntegrityError` contendo o código correspondente de `V0617ManifestFailureReason`.
     """
-    root_abs = assert_safe_path_no_symlinks(
+    if not isinstance(evidence_root, str) or not evidence_root or "\x00" in evidence_root:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(evidence_root))
+
+    root_abs = _assert_safe_manifest_path(
         os.path.abspath(evidence_root),
+        allowed_root=None,
         label="evidence_root",
+        detail=repr(evidence_root),
     )
-    mf_path = assert_safe_path_no_symlinks(
+    if not os.path.isdir(root_abs):
+        raise _manifest_error(
+            V0617ManifestFailureReason.MISSING_FILE, f"evidence_root={evidence_root!r}"
+        )
+
+    mf_path = _assert_safe_manifest_path(
         os.path.join(root_abs, "MANIFEST.sha256"),
         allowed_root=root_abs,
         label="manifest_path",
+        detail="MANIFEST.sha256",
     )
     if not os.path.isfile(mf_path):
-        raise IntegrityError("V0617_MANIFEST_MISSING")
-    verified: dict[str, str] = {}
+        raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, "MANIFEST.sha256")
     seen_canonical_paths: set[str] = set()
     with open(mf_path, encoding="utf-8") as mf:
         lines = [line.rstrip("\r\n") for line in mf if line.strip()]
     if not lines:
         raise IntegrityError("V0617_MANIFEST_EMPTY")
+
+    verified: dict[str, str] = {}
     for line in lines:
         if "  " not in line:
             raise IntegrityError(f"V0617_MANIFEST_MALFORMED_LINE ({line!r})")
         expected_hex, rel_path = line.split("  ", 1)
         if not is_hex64(expected_hex):
-            raise IntegrityError(f"V0617_MANIFEST_INVALID_HEX64 ({expected_hex!r})")
-        if not rel_path or "\x00" in rel_path:
-            raise IntegrityError(f"V0617_MANIFEST_INVALID_REL_PATH ({rel_path!r})")
-        if os.path.isabs(rel_path) or rel_path.startswith(("/", "\\")):
-            raise IntegrityError(f"V0617_MANIFEST_ABSOLUTE_PATH_REJECTED ({rel_path!r})")
-        rel_parts = rel_path.replace("\\", "/").split("/")
-        if ".." in rel_parts:
-            raise IntegrityError(f"V0617_MANIFEST_PARENT_TRAVERSAL ({rel_path!r})")
-        full_path = assert_safe_path_no_symlinks(
-            os.path.join(root_abs, rel_path),
+            raise _manifest_error(
+                V0617ManifestFailureReason.INVALID_SHA256_FORMAT,
+                f"digest={expected_hex!r}, path={rel_path!r}",
+            )
+
+        clean_parts = _validate_manifest_relative_path(rel_path)
+        target = os.path.join(root_abs, *clean_parts)
+        safe_target = _assert_safe_manifest_path(
+            target,
             allowed_root=root_abs,
             label=f"manifest_entry:{rel_path}",
+            detail=repr(rel_path),
         )
-        canon_rel = os.path.relpath(full_path, root_abs).replace("\\", "/")
-        canon_key = os.path.normcase(full_path)
-        if rel_path in verified or canon_rel in verified or canon_key in seen_canonical_paths:
-            raise IntegrityError(f"V0617_MANIFEST_DUPLICATE_ENTRY ({rel_path!r})")
+        norm_rel = os.path.relpath(safe_target, root_abs).replace("\\", "/")
+        if norm_rel == "MANIFEST.sha256":
+            raise _manifest_error(
+                V0617ManifestFailureReason.PATH_TRAVERSAL,
+                "manifest_self_reference=MANIFEST.sha256",
+            )
+        canon_key = os.path.normcase(safe_target)
+        if norm_rel in verified or canon_key in seen_canonical_paths:
+            raise _manifest_error(V0617ManifestFailureReason.DUPLICATE_ENTRY, repr(norm_rel))
         seen_canonical_paths.add(canon_key)
-        if not os.path.isfile(full_path):
-            raise IntegrityError(f"V0617_MANIFEST_MISSING_FILE ({rel_path})")
-        actual_hex = sha256_file(full_path)
+        if not os.path.lexists(safe_target):
+            raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, repr(norm_rel))
+        if os.path.islink(safe_target):
+            raise _manifest_error(V0617ManifestFailureReason.SYMLINK_REJECTED, repr(norm_rel))
+        if not os.path.isfile(safe_target):
+            raise _manifest_error(
+                V0617ManifestFailureReason.MISSING_FILE,
+                f"{norm_rel!r}: not a regular file",
+            )
+        actual_hex = sha256_file(safe_target)
         if actual_hex != expected_hex:
-            raise IntegrityError(f"V0617_MANIFEST_HASH_MISMATCH ({rel_path})")
-        verified[canon_rel] = actual_hex
+            raise _manifest_error(V0617ManifestFailureReason.DIGEST_MISMATCH, repr(norm_rel))
+        verified[norm_rel] = actual_hex
 
-    unmanifested: list[str] = []
-    for root, dirs, files in os.walk(root_abs, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
-        for fn in sorted(files):
-            if fn == "MANIFEST.sha256" or fn.endswith(".lock"):
+    # Correspondência bijetiva estrita contra todos os arquivos regulares sob `evidence_root`
+    # (excluindo apenas o próprio arquivo `MANIFEST.sha256` na raiz).
+    disk_files: set[str] = set()
+    for cur_root, dirs, files in os.walk(root_abs, followlinks=False):
+        for dname in dirs:
+            dpath = os.path.join(cur_root, dname)
+            if os.path.islink(dpath):
+                drel = os.path.relpath(dpath, root_abs).replace("\\", "/")
+                raise _manifest_error(V0617ManifestFailureReason.SYMLINK_REJECTED, repr(drel))
+        for fname in files:
+            fpath = os.path.join(cur_root, fname)
+            frel = os.path.relpath(fpath, root_abs).replace("\\", "/")
+            if os.path.islink(fpath):
+                raise _manifest_error(V0617ManifestFailureReason.SYMLINK_REJECTED, repr(frel))
+            if frel == "MANIFEST.sha256":
                 continue
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, root_abs).replace("\\", "/")
-            if rel not in verified:
-                unmanifested.append(rel)
-    unmanifested.sort()
-    warnings_tuple = tuple(f"V0617_MANIFEST_UNMANIFESTED_FILE ({rel})" for rel in unmanifested)
+            if os.path.isfile(fpath):
+                disk_files.add(frel)
+
+    extra_files = sorted(disk_files - set(verified.keys()))
+    if extra_files:
+        raise _manifest_error(V0617ManifestFailureReason.UNMANIFESTED_EXTRA_FILE, repr(extra_files))
+    missing_files = sorted(set(verified.keys()) - disk_files)
+    if missing_files:
+        raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, repr(missing_files))
+
     return V0617ManifestVerificationResult(
         verified_files=verified,
-        unmanifested_files=tuple(unmanifested),
-        warnings=warnings_tuple,
+        unmanifested_files=(),
+        warnings=(),
     )
 
 
@@ -915,73 +1017,155 @@ class _LocalFileMonotonicEpochWitness:
             )
 
 
-_EXPECTED_H173_H184_IDS: frozenset[str] = frozenset(H173_H184_CHECK_IDS)
+def sign_adversarial_results_attestation(
+    *,
+    commit_sha: str,
+    h173_h184_results: dict[str, bool],
+    fault_matrix: dict[str, FaultRecoveryStatus | str],
+    signer: PrincipalSignerProtocol,
+) -> SignedAdversarialResultsAttestation:
+    """Assina em Ed25519 uma `SignedAdversarialResultsAttestation` com domínio dedicado e fronteiras canônicas."""
+    if (
+        not isinstance(h173_h184_results, dict)
+        or frozenset(h173_h184_results.keys()) != CANONICAL_H173_H184_IDS
+    ):
+        raise IntegrityError("ADVERSARIAL_ATTESTATION_H173_H184_INCOMPLETE_OR_EXTRA")
+    for check_id, passed in h173_h184_results.items():
+        if not isinstance(passed, bool):
+            raise IntegrityError(
+                f"ADVERSARIAL_ATTESTATION_H173_H184_MUST_BE_BOOL ({check_id}={passed!r})"
+            )
+
+    if (
+        not isinstance(fault_matrix, dict)
+        or frozenset(fault_matrix.keys()) != CANONICAL_FAULT_BOUNDARY_IDS
+    ):
+        raise IntegrityError("ADVERSARIAL_ATTESTATION_FAULT_MATRIX_NON_CANONICAL")
+    normalized_faults: dict[str, FaultRecoveryStatus] = {}
+    for boundary, outcome in fault_matrix.items():
+        if isinstance(outcome, FaultRecoveryStatus):
+            normalized_faults[boundary] = outcome
+        elif isinstance(outcome, str) and outcome in FAULT_RECOVERY_OUTCOMES:
+            normalized_faults[boundary] = FaultRecoveryStatus(outcome)
+        else:
+            raise IntegrityError(
+                f"ADVERSARIAL_ATTESTATION_INVALID_FAULT_OUTCOME ({boundary}={outcome!r})"
+            )
+
+    unsigned_payload = {
+        "schema": ADVERSARIAL_ATTESTATION_SCHEMA,
+        "policy_version": POLICY_VERSION,
+        "domain_tag": ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
+        "commit_sha": commit_sha,
+        "h173_h184_results": {c: h173_h184_results[c] for c in H173_H184_CHECK_IDS},
+        "fault_matrix": {k: normalized_faults[k].value for k in sorted(normalized_faults)},
+        "signer_key_id": signer.principal_id,
+        "signer_role": signer.role,
+    }
+    signature_hex = signer.sign_obj(ADVERSARIAL_ATTESTATION_DOMAIN_TAG, unsigned_payload)
+    return SignedAdversarialResultsAttestation(
+        commit_sha=commit_sha,
+        h173_h184_results=dict(h173_h184_results),
+        fault_matrix=normalized_faults,
+        signer_key_id=signer.principal_id,
+        signature_hex=signature_hex,
+        signer_role=signer.role,
+    )
 
 
-def _load_and_validate_cli_adversarial_results(
-    results_path: str,
-) -> tuple[dict[str, bool], dict[str, FaultRecoveryStatus]]:
-    """Carrega e valida evidência adversarial real (`H-173..H-184` + matriz de falhas) em O(|H| + |F|).
+def verify_adversarial_results_attestation(
+    attestation: SignedAdversarialResultsAttestation | str | bytes | bytearray,
+    trust_store: AuthorityTrustStoreProtocol | None,
+    *,
+    expected_commit_sha: str | None = None,
+) -> SignedAdversarialResultsAttestation:
+    """Valida fail-closed uma `SignedAdversarialResultsAttestation` em O(|H| + |F|) + Ed25519 O(1).
 
-    Rejeita fail-closed com `IntegrityError(CLI_EVIDENCE_EXECUTION_REQUIRED)` qualquer
-    JSON malformado, conjunto incompleto ou extra de `H-173..H-184`, valores não-booleanos
-    ou matriz de falhas abaixo de `REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT`.
+    Rejeita qualquer envelope não assinado, sem trust store confiável, com `commit_sha`
+    divergente, `domain_tag` inválido, conjunto de checks `H-173..H-184` divergente ou
+    fronteiras fora da bijeção exata `CANONICAL_FAULT_BOUNDARY_IDS`.
     """
-    raw_doc = strict_json_loads(Path(results_path).read_bytes())
-    if not isinstance(raw_doc, dict):
-        raise IntegrityError(f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: ADVERSARIAL_RESULTS_MUST_BE_DICT")
+    if trust_store is None:
+        raise IntegrityError(
+            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: ADVERSARIAL_ATTESTATION_REQUIRES_TRUST_STORE"
+        )
+    if expected_commit_sha is None:
+        raise IntegrityError(
+            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: ADVERSARIAL_ATTESTATION_COMMIT_SHA_REQUIRED"
+        )
 
-    raw_h = raw_doc.get("h173_h184_results")
-    if not isinstance(raw_h, dict) or frozenset(raw_h.keys()) != _EXPECTED_H173_H184_IDS:
+    if isinstance(attestation, SignedAdversarialResultsAttestation):
+        parsed_att = attestation
+    elif isinstance(attestation, (str, bytes, bytearray)):
+        raw_obj = strict_json_loads(attestation)
+        parsed_att = SignedAdversarialResultsAttestation.from_dict(raw_obj)
+    else:
+        raise IntegrityError(
+            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: "
+            f"UNSIGNED_ADVERSARIAL_ATTESTATION_REJECTED (got={type(attestation).__name__})"
+        )
+
+    if parsed_att.commit_sha != expected_commit_sha:
+        raise IntegrityError(
+            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: ADVERSARIAL_ATTESTATION_COMMIT_SHA_MISMATCH "
+            f"(expected={expected_commit_sha!r}, got={parsed_att.commit_sha!r})"
+        )
+    if frozenset(parsed_att.h173_h184_results.keys()) != CANONICAL_H173_H184_IDS:
         raise IntegrityError(
             f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: H173_H184_RESULTS_INCOMPLETE_OR_EXTRA"
         )
-    validated_h: dict[str, bool] = {}
-    for check_id in H173_H184_CHECK_IDS:
-        passed = raw_h[check_id]
-        if not isinstance(passed, bool):
-            raise IntegrityError(
-                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: H173_H184_RESULT_MUST_BE_BOOL ({check_id})"
-            )
-        validated_h[check_id] = passed
-
-    raw_faults = raw_doc.get("fault_injection_outcomes")
-    if not isinstance(raw_faults, dict) or len(raw_faults) < REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT:
+    if frozenset(parsed_att.fault_matrix.keys()) != CANONICAL_FAULT_BOUNDARY_IDS:
         raise IntegrityError(
-            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: FAULT_MATRIX_INCOMPLETE "
-            f"(min={REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT}, "
-            f"got={len(raw_faults) if isinstance(raw_faults, dict) else 0})"
+            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: FAULT_MATRIX_NON_CANONICAL_BOUNDARIES"
         )
-    validated_faults: dict[str, FaultRecoveryStatus] = {}
-    for boundary, outcome_str in raw_faults.items():
-        if not isinstance(boundary, str) or not boundary.strip():
-            raise IntegrityError(
-                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: INVALID_FAULT_BOUNDARY_KEY ({boundary!r})"
-            )
-        if not isinstance(outcome_str, str) or outcome_str not in FAULT_RECOVERY_OUTCOMES:
-            raise IntegrityError(
-                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: INVALID_FAULT_OUTCOME "
-                f"({boundary}={outcome_str!r})"
-            )
-        validated_faults[boundary] = FaultRecoveryStatus(outcome_str)
 
-    return validated_h, validated_faults
+    trust_store.verify_action_signature(
+        operation="SIGN_ADVERSARIAL_RESULTS",
+        principal_id=parsed_att.signer_key_id,
+        claimed_role=parsed_att.signer_role,
+        domain_tag=ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
+        signed_payload=parsed_att.unsigned_payload_dict(),
+        signature_hex=parsed_att.signature_hex,
+    )
+    return parsed_att
+
+
+def _load_trusted_keys_store(path: str) -> AuthorityTrustStore:
+    """Carrega trust store Ed25519 a partir de arquivo JSON (`principals` ou mapa `key_id -> pubkey_hex`)."""
+    raw_doc = strict_json_loads(Path(path).read_bytes())
+    if not isinstance(raw_doc, dict) or not raw_doc:
+        raise IntegrityError("INVALID_TRUST_STORE_FILE_FORMAT")
+    if isinstance(raw_doc.get("principals"), dict):
+        return AuthorityTrustStore(raw_doc["principals"])
+    store = AuthorityTrustStore()
+    for key_id, pubkey_hex in raw_doc.items():
+        if not isinstance(key_id, str) or not isinstance(pubkey_hex, str):
+            raise IntegrityError("INVALID_TRUSTED_KEYS_MAP_FORMAT")
+        store.register_principal(
+            principal_id=key_id,
+            public_key_hex=pubkey_hex,
+            roles=["m4_gate", "anchor_authority"],
+            active=True,
+        )
+    return store
 
 
 def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     """Utilitário CLI que emite o bundle `v0.6.17` (`nca001-gate-report-v0.6.17.json` + `MANIFEST.sha256`).
 
-    Sem `--adversarial-results` verificado (12 checks `H-173..H-184` e matriz completa de
-    fronteiras de falha), marca explicitamente `G1/G2/G4` como `PARTIAL`/`FAIL`, mantendo
-    `promotion_status=BLOCKED_INCOMPLETE_GATES` e `can_promote=False`. Impõe ainda disjunção
-    lógica de caminhos (`assert_disjoint_directories`, V617-I13) entre `--output-dir` e
-    `--witness-dir`.
+    Exige `SignedAdversarialResultsAttestation` assinada em Ed25519 (vinculada a `commit_sha`,
+    `ADVERSARIAL_ATTESTATION_DOMAIN_TAG` e `CANONICAL_FAULT_BOUNDARY_IDS`) quando
+    `--adversarial-results` é fornecido, falhando fechado com código de saída não-zero em caso
+    de rejeição. Sem `--adversarial-results`, marca explicitamente `G1/G2/G4` como
+    `PARTIAL`/`FAIL`, mantendo `promotion_status=BLOCKED_INCOMPLETE_GATES` e `can_promote=False`.
+    Impõe ainda disjunção lógica de caminhos (`assert_disjoint_directories`, V617-I13) entre
+    `--output-dir` e `--witness-dir`.
     """
     parser = argparse.ArgumentParser(
         description=(
             "Emite o bundle de evidência v0.6.17 (nca001-gate-report-v0.6.17.json + MANIFEST.sha256) "
-            "com testemunha monotônica em diretório disjunto e exigência de evidência adversarial "
-            "real para promoção de G1/G2/G4."
+            "com testemunha monotônica em diretório disjunto e exigência de atestação adversarial "
+            "assinada em Ed25519 para promoção dos gates."
         )
     )
     parser.add_argument(
@@ -1001,8 +1185,8 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         "--adversarial-results",
         default=None,
         help=(
-            "Caminho para arquivo JSON com resultados verificados de H-173..H-184 "
-            "(`h173_h184_results`) e matriz completa de falhas (`fault_injection_outcomes`)."
+            "Caminho para arquivo JSON contendo SignedAdversarialResultsAttestation assinada "
+            "em Ed25519 com H-173..H-184 e as 16 fronteiras canônicas de persistência."
         ),
     )
     parser.add_argument(
@@ -1013,7 +1197,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--commit-sha",
         default=None,
-        help="SHA de commit git esperado para validação de atestações de plataforma.",
+        help="SHA de commit git esperado para validação de atestações de plataforma e adversariais.",
     )
     parser.add_argument(
         "--windows-attestation",
@@ -1029,6 +1213,14 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         "--trust-store",
         default=None,
         help="Caminho para JSON de AuthorityTrustStore usado na verificação de atestações externas.",
+    )
+    parser.add_argument(
+        "--trusted-keys",
+        default=None,
+        help=(
+            "Caminho para JSON de chaves públicas Ed25519 confiáveis (AuthorityTrustStore ou mapa "
+            "key_id -> pubkey_hex) usado na verificação de --adversarial-results."
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -1047,13 +1239,45 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         label_b="witness_dir",
     )
 
+    attestation_trust_store: AuthorityTrustStore | None = None
+    if args.trust_store is not None:
+        raw_ts = strict_json_loads(Path(args.trust_store).read_bytes())
+        if not isinstance(raw_ts, dict) or not isinstance(raw_ts.get("principals"), dict):
+            raise IntegrityError("INVALID_TRUST_STORE_FILE_FORMAT")
+        attestation_trust_store = AuthorityTrustStore(raw_ts["principals"])
+
+    expected_sha = args.commit_sha or _detect_git_commit_sha()
+
     h_results: dict[str, bool]
     fault_outcomes: dict[str, FaultRecoveryStatus]
     adversarial_provided = args.adversarial_results is not None
     if adversarial_provided:
-        h_results, fault_outcomes = _load_and_validate_cli_adversarial_results(
-            args.adversarial_results
-        )
+        try:
+            adversarial_trust_store = (
+                _load_trusted_keys_store(args.trusted_keys)
+                if args.trusted_keys is not None
+                else attestation_trust_store
+            )
+            verified_adv = verify_adversarial_results_attestation(
+                Path(args.adversarial_results).read_bytes(),
+                adversarial_trust_store,
+                expected_commit_sha=expected_sha,
+            )
+        except (IntegrityError, OSError) as exc:
+            print(
+                json.dumps(
+                    {
+                        "code": CLI_EVIDENCE_EXECUTION_REQUIRED,
+                        "error": str(exc),
+                        "adversarial_results_path": args.adversarial_results,
+                    },
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        h_results = dict(verified_adv.h173_h184_results)
+        fault_outcomes = dict(verified_adv.fault_matrix)
     else:
         h_results = {check_id: False for check_id in H173_H184_CHECK_IDS}
         fault_outcomes = {}
@@ -1061,13 +1285,6 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(witness_dir, exist_ok=True)
     signers, ts = _build_local_ephemeral_pki()
-
-    attestation_trust_store: AuthorityTrustStore | None = None
-    if args.trust_store is not None:
-        raw_ts = strict_json_loads(Path(args.trust_store).read_bytes())
-        if not isinstance(raw_ts, dict) or not isinstance(raw_ts.get("principals"), dict):
-            raise IntegrityError("INVALID_TRUST_STORE_FILE_FORMAT")
-        attestation_trust_store = AuthorityTrustStore(raw_ts["principals"])
 
     win_att_bytes = (
         Path(args.windows_attestation).read_bytes()
@@ -1077,7 +1294,6 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     posix_att_bytes = (
         Path(args.posix_attestation).read_bytes() if args.posix_attestation is not None else None
     )
-    expected_sha = args.commit_sha or _detect_git_commit_sha()
 
     g3_status, platform_matrix, g3_detail = evaluate_platform_lock_matrix(
         os.path.join(output_dir, "platform_matrix"),
@@ -1103,30 +1319,41 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         NCA001GateStatus.PASS if cycle_res["writable_audit"]["verified"] else NCA001GateStatus.FAIL
     )
     if adversarial_provided:
-        h173_h182_pass = all(h_results[f"H-{idx}"] for idx in range(173, 183))
-        g4_pass = (
-            h_results["H-183"] and len(fault_outcomes) >= REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT
+        g1_pass = all(
+            h_results[check_id]
+            for check_id in ("H-173", "H-176", "H-177", "H-178", "H-179", "H-182", "H-184")
         )
+        g2_pass = (
+            h_results["H-180"]
+            and h_results["H-183"]
+            and frozenset(fault_outcomes.keys()) == CANONICAL_FAULT_BOUNDARY_IDS
+        )
+        g4_pass = h_results["H-175"]
+        g5_pass = h_results["H-174"]
+        g6_pass = h_results["H-181"]
         gates: dict[str, NCA001GateStatus] = {
-            "G1": NCA001GateStatus.PASS if h173_h182_pass else NCA001GateStatus.FAIL,
-            "G2": NCA001GateStatus.PASS if h173_h182_pass else NCA001GateStatus.FAIL,
+            "G1": NCA001GateStatus.PASS if g1_pass else NCA001GateStatus.FAIL,
+            "G2": NCA001GateStatus.PASS if g2_pass else NCA001GateStatus.FAIL,
             "G3": g3_status,
             "G4": NCA001GateStatus.PASS if g4_pass else NCA001GateStatus.FAIL,
-            "G5": NCA001GateStatus.PASS if h_results["H-180"] else NCA001GateStatus.FAIL,
-            "G6": NCA001GateStatus.PASS if h_results["H-184"] else NCA001GateStatus.FAIL,
+            "G5": NCA001GateStatus.PASS if g5_pass else NCA001GateStatus.FAIL,
+            "G6": NCA001GateStatus.PASS if g6_pass else NCA001GateStatus.FAIL,
             "G7": g7_status,
             "G8": NCA001GateStatus.PASS,
         }
         gate_details = {
-            "G1": "Evidência adversarial H-173..H-182 validada via --adversarial-results.",
-            "G2": "Contratos adversariais H-173..H-182 validados a partir de execução real.",
-            "G3": g3_detail,
-            "G4": (
-                f"Matriz de falhas validada com {len(fault_outcomes)} fronteiras em "
-                "{CONSISTENT, FAIL_CLOSED} (H-183)."
+            "G1": (
+                "Evidência adversarial assinada Ed25519 (H-173, H-176..H-179, H-182, H-184) "
+                "validada via --adversarial-results."
             ),
-            "G5": "Concorrência multiprocesso e MultiKernelFileLock validados (H-180).",
-            "G6": "Guarda epistêmico de promoção validado (H-184).",
+            "G2": (
+                f"Matriz canônica de falhas ({len(fault_outcomes)}/16 fronteiras reais) e "
+                "concorrência multiprocesso validadas (H-180, H-183)."
+            ),
+            "G3": g3_detail,
+            "G4": "Anti-rollback validado via atestação adversarial assinada (H-175).",
+            "G5": "Autoridade independente validada via atestação adversarial assinada (H-174).",
+            "G6": "Integridade read-only validada via atestação adversarial assinada (H-181).",
             "G7": (
                 f"Ciclo controlado NCA-001 {cycle_res['cycle_id']} concluído sem mocks "
                 f"({cycle_res['event_count']} eventos)."
@@ -1145,15 +1372,21 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
             "G8": NCA001GateStatus.PASS,
         }
         gate_details = {
-            "G1": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: --adversarial-results não fornecido.",
-            "G2": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: bateria H-173..H-182 não fornecida via CLI.",
-            "G3": g3_detail,
-            "G4": (
-                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: matriz completa de falhas "
-                f"(>= {REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT} fronteiras) não fornecida."
+            "G1": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: --adversarial-results assinado não fornecido.",
+            "G2": (
+                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: matriz canônica de falhas "
+                f"({len(CANONICAL_FAULT_BOUNDARY_IDS)} fronteiras reais, H-180/H-183) não fornecida."
             ),
-            "G5": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: resultado de H-180 não fornecido via CLI.",
-            "G6": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: resultado de H-184 não fornecido via CLI.",
+            "G3": g3_detail,
+            "G4": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: anti-rollback (H-175) não fornecido via CLI.",
+            "G5": (
+                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: autoridade independente (H-174) "
+                "não fornecida via CLI."
+            ),
+            "G6": (
+                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: integridade read-only (H-181) "
+                "não fornecida via CLI."
+            ),
             "G7": (
                 f"Ciclo controlado NCA-001 {cycle_res['cycle_id']} concluído sem mocks "
                 f"({cycle_res['event_count']} eventos)."
@@ -1188,9 +1421,13 @@ __all__ = [
     "ALLOWED_NCA001_DEPLOYMENT_PROFILES",
     "NCA001AntiRollbackGateResult",
     "NCA001LedgerAdapter",
+    "V0617ManifestFailureReason",
+    "V0617ManifestVerificationResult",
     "emit_v0617_evidence_bundle_cli",
     "evaluate_platform_lock_matrix",
+    "sign_adversarial_results_attestation",
     "sign_platform_attestation",
+    "verify_adversarial_results_attestation",
     "verify_platform_attestation",
     "verify_signed_nca001_report",
     "verify_v0617_sha256_manifest",

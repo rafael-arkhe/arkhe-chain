@@ -1006,6 +1006,14 @@
           },
           "human_review": {
             "type": ["object", "null"]
+          },
+          "phi_c": {
+            "type": ["number", "null"],
+            "description": "Sinal opcional de coerência constitucional Φ_C na banda Gap-1 (0.577350 < Φ_C <= 0.999900) para avaliação estrita de INV-ARKHE-17."
+          },
+          "declared_effect": {
+            "type": ["string", "null"],
+            "description": "Efeito constitucional não-predatório opcional declarado na Camada 0 (ex.: prepare_release) para avaliação estrita de INV-ARKHE-17."
           }
         }
       },

@@ -8,6 +8,10 @@ import {
   EPISTEMIC_TAU_WCAG_PALETTE,
   PreflightVerificationReport,
 } from './models/arkhe.types';
+import {
+  CANONICAL_TAU_LABELS,
+  EPISTEMIC_STATE_TO_CANONICAL_TAU,
+} from './models/epistemic-tau.contract';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 
 function parseHexColor(hex: string): [number, number, number] {
@@ -69,18 +73,20 @@ describe('Integração Estado Epistêmico τ (Preflight UI + WCAG 2.2 AA + pt-BR
     const getCard = () => el.querySelector('[data-testid="preflight-epistemic-tau-card"]') as HTMLElement;
     const getBadge = () => el.querySelector('[data-testid="preflight-epistemic-tau-badge"]') as HTMLElement;
     const getLabel = () => el.querySelector('[data-testid="preflight-epistemic-tau-label"]') as HTMLElement;
+    const getDescription = () => el.querySelector('[data-testid="preflight-epistemic-tau-description"]') as HTMLElement;
     const getEvidence = () => el.querySelector('[data-testid="preflight-epistemic-tau-evidence"]') as HTMLElement;
     const getHeaderBadge = () => el.querySelector('[data-testid="header-epistemic-tau-badge"]') as HTMLElement;
 
     // 1. Estado NAO_DEMONSTRADO (cenário valid-release offline em modo release: I6/I7 Solana NOT_CHECKED -> fail-closed)
     expect(app.epistemicTau().state).toBe('NAO_DEMONSTRADO');
     expect(getCard().getAttribute('data-tau-state')).toBe('NAO_DEMONSTRADO');
-    expect(getBadge().textContent?.trim()).toBe('τ = NÃO DEMONSTRADO');
-    expect(getLabel().textContent).toContain('NÃO DEMONSTRADO');
+    expect(getBadge().textContent?.trim()).toBe('τ = NÃO ENCONTRADO');
+    expect(getLabel().textContent).toContain('NÃO ENCONTRADO');
     expect(getHeaderBadge().getAttribute('data-tau-state')).toBe('NAO_DEMONSTRADO');
+    expect(getHeaderBadge().textContent?.trim()).toBe('τ = NÃO ENCONTRADO');
     expect(getEvidence().textContent).toContain('Evidência ausente');
     expect(announceSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Estado epistêmico tau: NÃO DEMONSTRADO.'),
+      expect.stringContaining('Estado epistêmico tau: NÃO ENCONTRADO.'),
       'polite',
     );
 
@@ -97,12 +103,14 @@ describe('Integração Estado Epistêmico τ (Preflight UI + WCAG 2.2 AA + pt-BR
     fixture.detectChanges();
 
     expect(getCard().getAttribute('data-tau-state')).toBe('HOLD');
-    expect(getBadge().textContent?.trim()).toBe('τ = HOLD');
-    expect(getLabel().textContent).toContain('HOLD');
+    expect(getBadge().textContent?.trim()).toBe('τ = HIPÓTESE');
+    expect(getLabel().textContent).toContain('HIPÓTESE');
+    expect(getDescription().textContent).toContain('Retido');
     expect(getHeaderBadge().getAttribute('data-tau-state')).toBe('HOLD');
+    expect(getHeaderBadge().textContent?.trim()).toBe('τ = HIPÓTESE');
     expect(getEvidence().textContent).toContain('falha(s) impeditiva(s)');
     expect(announceSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Estado epistêmico tau: HOLD.'),
+      expect.stringContaining('Estado epistêmico tau: HIPÓTESE.'),
       'polite',
     );
 
@@ -122,12 +130,14 @@ describe('Integração Estado Epistêmico τ (Preflight UI + WCAG 2.2 AA + pt-BR
     fixture.detectChanges();
 
     expect(getCard().getAttribute('data-tau-state')).toBe('INDETERMINATE');
-    expect(getBadge().textContent?.trim()).toBe('τ = INDETERMINATE');
-    expect(getLabel().textContent).toContain('INDETERMINATE');
+    expect(getBadge().textContent?.trim()).toBe('τ = HIPÓTESE');
+    expect(getLabel().textContent).toContain('HIPÓTESE');
+    expect(getDescription().textContent).toContain('Indeterminado');
     expect(getHeaderBadge().getAttribute('data-tau-state')).toBe('INDETERMINATE');
+    expect(getHeaderBadge().textContent?.trim()).toBe('τ = HIPÓTESE');
     expect(getEvidence().textContent).toContain('Evidência parcial em modo sanity');
     expect(announceSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Estado epistêmico tau: INDETERMINATE.'),
+      expect.stringContaining('Estado epistêmico tau: HIPÓTESE.'),
       'polite',
     );
 
@@ -166,14 +176,55 @@ describe('Integração Estado Epistêmico τ (Preflight UI + WCAG 2.2 AA + pt-BR
 
     expect(app.epistemicTau().state).toBe('VERIFICADO');
     expect(getCard().getAttribute('data-tau-state')).toBe('VERIFICADO');
-    expect(getBadge().textContent?.trim()).toBe('τ = VERIFICADO');
-    expect(getLabel().textContent).toContain('VERIFICADO');
+    expect(getBadge().textContent?.trim()).toBe('τ = CONFIRMADO');
+    expect(getLabel().textContent).toContain('CONFIRMADO');
     expect(getHeaderBadge().getAttribute('data-tau-state')).toBe('VERIFICADO');
+    expect(getHeaderBadge().textContent?.trim()).toBe('τ = CONFIRMADO');
     expect(getEvidence().textContent).toContain('invariantes aprovados');
     expect(announceSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Estado epistêmico tau: VERIFICADO.'),
+      expect.stringContaining('Estado epistêmico tau: CONFIRMADO.'),
       'polite',
     );
+  });
+
+  it('garante conformidade canônica de EPISTEMIC_TAU_STATES com CANONICAL_TAU_LABELS sem literais crus em inglês', () => {
+    expect(CANONICAL_TAU_LABELS).toEqual([
+      'CONFIRMADO',
+      'REPORTADO',
+      'DERIVADO',
+      'HIPÓTESE',
+      'NÃO ENCONTRADO',
+    ]);
+
+    expect(EPISTEMIC_STATE_TO_CANONICAL_TAU).toEqual({
+      VERIFICADO: 'CONFIRMADO',
+      HOLD: 'HIPÓTESE',
+      INDETERMINATE: 'HIPÓTESE',
+      NAO_DEMONSTRADO: 'NÃO ENCONTRADO',
+    });
+
+    const forbiddenEnglishLiterals = ['HOLD', 'INDETERMINATE'] as const;
+
+    for (const state of EPISTEMIC_TAU_STATES) {
+      const canonicalLabel = EPISTEMIC_STATE_TO_CANONICAL_TAU[state];
+      expect(CANONICAL_TAU_LABELS).toContain(canonicalLabel);
+
+      const desc = EPISTEMIC_TAU_DESCRIPTORS[state];
+      expect(desc.state).toBe(state);
+      expect(desc.canonicalTauLabel).toBe(canonicalLabel);
+      expect(desc.labelPtBr).toBe(canonicalLabel);
+      expect(desc.shortBadgePtBr).toBe(`τ = ${canonicalLabel}`);
+      expect(desc.ariaAnnouncementPrefixPtBr).toBe(`Estado epistêmico tau: ${canonicalLabel}.`);
+
+      for (const forbidden of forbiddenEnglishLiterals) {
+        expect(desc.labelPtBr).not.toContain(forbidden);
+        expect(desc.shortBadgePtBr).not.toContain(forbidden);
+        expect(desc.ariaAnnouncementPrefixPtBr).not.toContain(forbidden);
+      }
+    }
+
+    expect(EPISTEMIC_TAU_DESCRIPTORS.HOLD.descriptionPtBr).toContain('Retido');
+    expect(EPISTEMIC_TAU_DESCRIPTORS.INDETERMINATE.descriptionPtBr).toContain('Indeterminado');
   });
 
   it('garante semântica WCAG 2.2 AA (role=status aria-live=polite, contraste >= 4.5:1 / >= 3:1, alvos >= 24px e sem antropomorfismo)', async () => {

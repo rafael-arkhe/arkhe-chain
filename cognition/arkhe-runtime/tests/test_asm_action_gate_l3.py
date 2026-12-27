@@ -529,3 +529,145 @@ def test_belief_state_separates_observation_hypothesis_inference_verified_fact_a
                 telemetry=telemetry,
                 required_verified_beliefs=(forbidden_id,),
             )
+
+
+def test_asm_b2_retropropagation_preserves_bfs_order_and_linear_queue() -> None:
+    """ASM-B2: BFS multi-hop larga preserva ordem determinística por nível e usa fila O(1) (sem list.pop(0))."""
+    import ast
+    import inspect
+    import textwrap
+
+    asm, _, _ = _make_asm(max_active_states=16, uncertainty_threshold=0.40, decay=0.50)
+
+    # Nível 3 (raízes): r_a, r_b, r_c
+    r_a = asm.admit_state(
+        state_id="r_a",
+        content="raiz A",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+    )
+    r_b = asm.admit_state(
+        state_id="r_b",
+        content="raiz B",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+    )
+    r_c = asm.admit_state(
+        state_id="r_c",
+        content="raiz C",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+    )
+
+    # Nível 2 (intermediários com pais compartilhados / diamantes): m_1, m_2, m_3
+    m_1 = asm.admit_state(
+        state_id="m_1",
+        content="intermediário 1",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+        causal_parents=(r_a.action_gate_receipt_hash, r_b.action_gate_receipt_hash),
+    )
+    m_2 = asm.admit_state(
+        state_id="m_2",
+        content="intermediário 2",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+        causal_parents=(r_b.action_gate_receipt_hash, r_c.action_gate_receipt_hash),
+    )
+    m_3 = asm.admit_state(
+        state_id="m_3",
+        content="intermediário 3",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+        causal_parents=(r_c.action_gate_receipt_hash,),
+    )
+
+    # Nível 1 (ramos): b_1, b_2
+    b_1 = asm.admit_state(
+        state_id="b_1",
+        content="ramo 1",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+        causal_parents=(m_1.action_gate_receipt_hash, m_2.action_gate_receipt_hash),
+    )
+    b_2 = asm.admit_state(
+        state_id="b_2",
+        content="ramo 2",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.10,
+        relevance=0.10,
+        causal_parents=(m_2.action_gate_receipt_hash, m_3.action_gate_receipt_hash),
+    )
+
+    # Nível 0 (folha origem da retropropagação)
+    asm.admit_state(
+        state_id="leaf",
+        content="observação final",
+        goal="g-bfs",
+        anchor_state="a-bfs",
+        uncertainty=0.05,
+        relevance=0.90,
+        causal_parents=(b_1.action_gate_receipt_hash, b_2.action_gate_receipt_hash),
+    )
+
+    retro = asm.retropropagate_relevance(
+        source_state_id="leaf",
+        relevance_delta=0.80,
+        goal="g-bfs",
+        anchor_state="a-bfs",
+    )
+
+    expected_bfs_order = ["b_1", "b_2", "m_1", "m_2", "m_3", "r_a", "r_b", "r_c"]
+    assert [r.candidate_act.state_id for r in retro] == expected_bfs_order
+
+    # Profundidade 1: 0.10 + 0.80 * 0.5 = 0.50
+    for sid in ("b_1", "b_2"):
+        entry = asm.get_state(sid)
+        assert entry is not None and entry.relevance == pytest.approx(0.50, abs=1e-6)
+    # Profundidade 2: 0.10 + 0.80 * 0.25 = 0.30
+    for sid in ("m_1", "m_2", "m_3"):
+        entry = asm.get_state(sid)
+        assert entry is not None and entry.relevance == pytest.approx(0.30, abs=1e-6)
+    # Profundidade 3: 0.10 + 0.80 * 0.125 = 0.20
+    for sid in ("r_a", "r_b", "r_c"):
+        entry = asm.get_state(sid)
+        assert entry is not None and entry.relevance == pytest.approx(0.20, abs=1e-6)
+
+    assert all(asm.verify_invariants().values())
+    assert asm.replay_verify() is True
+
+    # Guardrail estrutural: garante fila linear (deque.popleft) e ausência de list.pop(0) O(V²).
+    src = textwrap.dedent(inspect.getsource(WormGraphAsmStateManager.retropropagate_relevance))
+    tree = ast.parse(src)
+    has_pop_zero = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "pop"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == 0
+        for node in ast.walk(tree)
+    )
+    has_popleft = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "popleft"
+        for node in ast.walk(tree)
+    )
+    assert not has_pop_zero, "retropropagate_relevance não deve usar list.pop(0) O(V²)"
+    assert has_popleft, "retropropagate_relevance deve usar deque.popleft() O(1)"

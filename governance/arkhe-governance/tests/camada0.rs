@@ -394,6 +394,7 @@ fn build_trust_registry_fixture(
         threshold: 2,
         min_distinct_orgs,
         min_distinct_jurisdictions,
+        min_independent_custody: 1,
         revocation_epoch,
         snapshot_issued_at,
         snapshot_ttl_seconds,
@@ -493,6 +494,136 @@ fn quorum_from_single_jurisdiction_fails_diversity_policy() {
         .expect("política com min_distinct_jurisdictions=1 aceita mesma jurisdição");
     assert_eq!(verified.distinct_orgs, 2);
     assert_eq!(verified.distinct_jurisdictions, 1);
+    assert_eq!(verified.independent_custody_signers, 2);
+}
+
+#[test]
+fn quorum_with_only_self_custody_fails_independence_policy() {
+    use arkhe_governance::policy_bundle::{CustodyModel, QuorumApproval, TrustRegistryError};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signer_a = SigningKey::from_bytes(&[11u8; 32]);
+    let signer_b = SigningKey::from_bytes(&[22u8; 32]);
+    let sign_all = |registry_digest: arkhe_core::Digest32| -> Vec<QuorumApproval> {
+        [("key-a", &signer_a), ("key-b", &signer_b)]
+            .into_iter()
+            .map(|(key_id, signer)| {
+                let msg = format!("approval:{}:{}", registry_digest.to_hex(), key_id);
+                QuorumApproval {
+                    key_id: key_id.into(),
+                    signature_hex: hex::encode(signer.sign(msg.as_bytes()).to_bytes()),
+                }
+            })
+            .collect()
+    };
+
+    // 2-de-2 organizações e jurisdições distintas, mas 100% SelfCustody quando a política exige >= 1 independente.
+    let (mut self_only_registry, _) =
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "CH", 2, 2, 5, NOW, 3_600);
+    self_only_registry.keys[0].custody_model = CustodyModel::SelfCustody;
+    self_only_registry.keys[1].custody_model = CustodyModel::SelfCustody;
+    self_only_registry.min_independent_custody = 1;
+    let self_only_digest = self_only_registry.digest();
+    let self_only_approvals = sign_all(self_only_digest);
+    let result = self_only_registry.verify_quorum(
+        "arkhe-constitution",
+        &self_only_approvals,
+        self_only_digest,
+        5,
+        NOW,
+        |id| format!("approval:{}:{}", self_only_digest.to_hex(), id).into_bytes(),
+    );
+    assert_eq!(
+        result,
+        Err(TrustRegistryError::InsufficientCustodyIndependence {
+            required: 1,
+            found: 0,
+        })
+    );
+
+    // Quando o registro declara explicitamente min_independent_custody = 0, o mesmo quórum passa e expõe 0 signatários independentes.
+    let mut explicit_self_registry = self_only_registry.clone();
+    explicit_self_registry.min_independent_custody = 0;
+    let explicit_self_digest = explicit_self_registry.digest();
+    assert_ne!(
+        explicit_self_digest, self_only_digest,
+        "min_independent_custody deve integrar o digest canônico do registro"
+    );
+    let explicit_self_approvals = sign_all(explicit_self_digest);
+    let verified_self = explicit_self_registry
+        .verify_quorum(
+            "arkhe-constitution",
+            &explicit_self_approvals,
+            explicit_self_digest,
+            5,
+            NOW,
+            |id| format!("approval:{}:{}", explicit_self_digest.to_hex(), id).into_bytes(),
+        )
+        .expect("min_independent_custody=0 aceita quórum SelfCustody explicitamente");
+    assert_eq!(verified_self.independent_custody_signers, 0);
+
+    // 1 SelfCustody + 1 IndependentCustodian satisfaz min_independent_custody = 1, mas falha para 2.
+    let mut mixed_registry = self_only_registry.clone();
+    mixed_registry.keys[1].custody_model = CustodyModel::IndependentCustodian;
+    mixed_registry.min_independent_custody = 1;
+    let mixed_digest = mixed_registry.digest();
+    let mixed_approvals = sign_all(mixed_digest);
+    let verified_mixed = mixed_registry
+        .verify_quorum(
+            "arkhe-constitution",
+            &mixed_approvals,
+            mixed_digest,
+            5,
+            NOW,
+            |id| format!("approval:{}:{}", mixed_digest.to_hex(), id).into_bytes(),
+        )
+        .expect("um signatário com custódia independente satisfaz min_independent_custody=1");
+    assert_eq!(verified_mixed.independent_custody_signers, 1);
+
+    let mut strict_mixed_registry = mixed_registry;
+    strict_mixed_registry.min_independent_custody = 2;
+    let strict_mixed_digest = strict_mixed_registry.digest();
+    let strict_mixed_approvals = sign_all(strict_mixed_digest);
+    assert_eq!(
+        strict_mixed_registry.verify_quorum(
+            "arkhe-constitution",
+            &strict_mixed_approvals,
+            strict_mixed_digest,
+            5,
+            NOW,
+            |id| format!("approval:{}:{}", strict_mixed_digest.to_hex(), id).into_bytes(),
+        ),
+        Err(TrustRegistryError::InsufficientCustodyIndependence {
+            required: 2,
+            found: 1,
+        })
+    );
+
+    // IndependentCustodian + HsmQuorum conta 2 signatários independentes.
+    let (mut both_independent_registry, _) =
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "CH", 2, 2, 5, NOW, 3_600);
+    both_independent_registry.min_independent_custody = 2;
+    let both_digest = both_independent_registry.digest();
+    let both_approvals = sign_all(both_digest);
+    let verified_both = both_independent_registry
+        .verify_quorum(
+            "arkhe-constitution",
+            &both_approvals,
+            both_digest,
+            5,
+            NOW,
+            |id| format!("approval:{}:{}", both_digest.to_hex(), id).into_bytes(),
+        )
+        .expect("IndependentCustodian + HsmQuorum satisfaz min_independent_custody=2");
+    assert_eq!(verified_both.independent_custody_signers, 2);
+
+    // min_independent_custody acima do número total de chaves falha em validate().
+    let mut impossible_registry = both_independent_registry;
+    impossible_registry.min_independent_custody = 3;
+    assert!(matches!(
+        impossible_registry.validate(),
+        Err(TrustRegistryError::InvalidRegistry(_))
+    ));
 }
 
 #[test]
@@ -555,6 +686,7 @@ fn committed_unprovisioned_trust_registry_parses_v2_and_fails_closed() {
         registry.registry_id,
         "UNPROVISIONED-INDEPENDENT-GOVERNANCE-REGISTRY"
     );
+    assert_eq!(registry.min_independent_custody, 1);
     assert!(registry.keys.is_empty());
     assert!(
         registry.validate().is_err(),

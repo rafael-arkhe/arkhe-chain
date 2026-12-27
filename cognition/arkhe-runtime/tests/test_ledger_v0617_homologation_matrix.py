@@ -24,22 +24,32 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from arkhe_runtime import ledger_v0616 as ledger_pkg
 from arkhe_runtime.ledger_v0616 import (
+    ADVERSARIAL_CATALOG_IDS,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     NCA_001_CONTROLLED_PROFILE,
+    SUITE_I_IMPLEMENTED_IDS,
+    AdversarialExecutionResult,
+    AdversarialTestState,
     AuthorityTrustStore,
     IntegrityError,
     KernelFileLock,
     NCA001GateStatus,
     NCA001LedgerAdapter,
     PrincipalSigner,
+    V0617ManifestVerificationResult,
     canonical_bytes,
+    evaluate_adversarial_coverage,
     evaluate_platform_lock_matrix,
     sha256_json,
     sign_platform_attestation,
     strict_json_loads,
+    verify_v0617_sha256_manifest,
     write_atomic_replace,
+    write_v0617_sha256_manifest,
 )
+from arkhe_runtime.ledger_v0616 import adversarial_catalog as adv_mod
 from arkhe_runtime.ledger_v0616 import homologation as hom_mod
 from arkhe_runtime.ledger_v0616.homologation import (
     AGI_STATUS_NOT_DEMONSTRATED,
@@ -610,3 +620,253 @@ def test_homologation_module_has_zero_assert_statements_and_linear_aggregation()
     assert report.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
     assert sum(len(report.gates[gid].evidence_ids) for gid in PREREQUISITE_GATE_IDS) == 2_000
     assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+def test_homologation_matrix_blocks_g11_and_g12_with_partial_20_of_115_adversarial_coverage() -> (
+    None
+):
+    """Guardrail #1: G11 bloqueia/rebaixa com cobertura adversarial parcial 20/115 e bloqueia G12."""
+    partial_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-{tid}"),
+            detail=f"Execução real do cenário {tid}.",
+        )
+        for tid in SUITE_I_IMPLEMENTED_IDS
+    ]
+    partial_report = evaluate_adversarial_coverage(partial_results)
+    assert partial_report.tested_pass_count == 20
+    assert partial_report.not_started_count == 95
+
+    report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=partial_report,
+    )
+
+    assert report.gates[GateId.G11].state is ChecklistItemState.PARTIAL
+    assert "G11_ADVERSARIAL_COVERAGE_INCOMPLETE:20/115" in report.gates[GateId.G11].blocking_reasons
+    assert partial_report.report_sha256 in report.gates[GateId.G11].artifact_sha256s
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+    assert report.readiness_status not in {
+        ReleaseReadinessStatus.INTEGRATION_TESTS_PASSED,
+        ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE,
+        ReleaseReadinessStatus.FROZEN,
+    }
+    assert report.adversarial_coverage is not None
+    assert report.adversarial_coverage["tested_pass_count"] == 20
+    assert report.to_dict()["adversarial_coverage"]["not_started_count"] == 95
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+def test_homologation_matrix_g11_fails_on_failures_blocks_on_zero_and_passes_on_115_of_115() -> (
+    None
+):
+    """G11 falha com failed_ids não vazio, bloqueia com 0/115 e só passa com 115/115 sem falhas."""
+    # 1. Falha explícita em 1 de 115 -> G11 = TESTED_FAIL e G12 bloqueado
+    failing_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=(
+                AdversarialTestState.TESTED_FAIL
+                if tid == "T-115"
+                else AdversarialTestState.TESTED_PASS
+            ),
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-fail-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    fail_adv_report = evaluate_adversarial_coverage(failing_results)
+    fail_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=fail_adv_report,
+    )
+    assert fail_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert "G11_ADVERSARIAL_TESTED_FAIL:1/115" in fail_matrix.gates[GateId.G11].blocking_reasons
+    assert fail_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert fail_matrix.g12_homologated is False
+    assert fail_matrix.frozen_allowed is False
+
+    # 2. Caso 0/115 com evidência tentando fechar G11 -> G11 = BLOCKED
+    empty_adv_report = evaluate_adversarial_coverage([])
+    empty_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=empty_adv_report,
+    )
+    assert empty_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert (
+        "G11_ADVERSARIAL_COVERAGE_INCOMPLETE:0/115"
+        in empty_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert empty_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert empty_matrix.g12_homologated is False
+
+    # 3. Caso bloqueado em 1 de 115 -> G11 = BLOCKED
+    blocked_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=(
+                AdversarialTestState.BLOCKED if tid == "T-114" else AdversarialTestState.TESTED_PASS
+            ),
+            executed_real=(tid != "T-114"),
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-blk-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    blocked_adv_report = evaluate_adversarial_coverage(blocked_results)
+    blocked_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=blocked_adv_report,
+    )
+    assert blocked_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert "G11_ADVERSARIAL_BLOCKED:1/115" in blocked_matrix.gates[GateId.G11].blocking_reasons
+    assert blocked_matrix.g12_homologated is False
+
+    # 4. Cobertura integral 115/115 sem falhas -> G11 = TESTED_PASS e G12 = HOMOLOGATED
+    full_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-full-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    full_adv_report = evaluate_adversarial_coverage(full_results)
+    assert full_adv_report.tested_pass_count == 115
+    assert full_adv_report.failed_ids == ()
+
+    full_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        adversarial_report=full_adv_report,
+    )
+    assert full_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_PASS
+    assert full_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert full_matrix.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+    assert full_matrix.g12_homologated is True
+    assert full_matrix.frozen_allowed is False
+    assert full_matrix.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+def test_homologation_matrix_blocks_g8_with_unmanifested_file_and_passes_clean_manifest(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: G8 bloqueia com arquivo não manifestado ou verificação falha e passa com manifesto íntegro."""
+    evidence_dir = tmp_path / "evidence_bundle"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    report_file = evidence_dir / "nca001-gate-report-v0.6.17.json"
+    report_file.write_text('{"schema": "v0.6.17", "ok": true}\n', encoding="utf-8")
+
+    write_v0617_sha256_manifest(str(evidence_dir))
+    baseline_mf = verify_v0617_sha256_manifest(str(evidence_dir))
+
+    # 1. Arquivo extra não manifestado em disco -> verify_v0617_sha256_manifest falha fechado
+    # e a matriz G8 também bloqueia defensivamente qualquer resultado com unmanifested_files.
+    extra_file = evidence_dir / "rogue_unmanifested.txt"
+    extra_file.write_text("fora do manifesto", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="V0617_MANIFEST_UNMANIFESTED_EXTRA_FILE"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+
+    dirty_mf = V0617ManifestVerificationResult(
+        verified_files=dict(baseline_mf.verified_files),
+        unmanifested_files=("rogue_unmanifested.txt",),
+        warnings=("V0617_MANIFEST_UNMANIFESTED_FILE (rogue_unmanifested.txt)",),
+    )
+    assert dirty_mf.unmanifested_files == ("rogue_unmanifested.txt",)
+
+    dirty_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        manifest_verification=dirty_mf,
+    )
+    assert dirty_matrix.gates[GateId.G8].state is ChecklistItemState.BLOCKED
+    assert (
+        "G8_MANIFEST_UNMANIFESTED_FILES:rogue_unmanifested.txt"
+        in dirty_matrix.gates[GateId.G8].blocking_reasons
+    )
+    assert dirty_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert dirty_matrix.g12_homologated is False
+    assert dirty_matrix.frozen_allowed is False
+    assert dirty_matrix.manifest_verification is not None
+    assert dirty_matrix.manifest_verification["unmanifested_files"] == ["rogue_unmanifested.txt"]
+
+    # 2. Verificação vazia/falha (0 arquivos verificados) -> G8 = TESTED_FAIL e G12 bloqueado
+    empty_mf = V0617ManifestVerificationResult(verified_files={})
+    empty_mf_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        manifest_verification=empty_mf,
+    )
+    assert empty_mf_matrix.gates[GateId.G8].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "G8_MANIFEST_VERIFICATION_FAILED:NO_VERIFIED_FILES"
+        in empty_mf_matrix.gates[GateId.G8].blocking_reasons
+    )
+    assert empty_mf_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert empty_mf_matrix.g12_homologated is False
+
+    # 3. Manifesto íntegro sem arquivos extras -> G8 = TESTED_PASS e G12 = HOMOLOGATED
+    extra_file.unlink()
+    clean_mf = verify_v0617_sha256_manifest(str(evidence_dir))
+    assert clean_mf.unmanifested_files == ()
+    assert clean_mf.warnings == ()
+
+    clean_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        manifest_verification=clean_mf,
+    )
+    assert clean_matrix.gates[GateId.G8].state is ChecklistItemState.TESTED_PASS
+    assert clean_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert clean_matrix.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+    assert clean_matrix.g12_homologated is True
+    assert clean_matrix.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+
+def test_homologation_matrix_rejects_invalid_adversarial_or_manifest_types() -> None:
+    """Tipos inválidos para adversarial_report ou manifest_verification falham fechado com IntegrityError."""
+    with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_REPORT_TYPE"):
+        evaluate_homologation_matrix(
+            _all_prereq_passing_evidence(),
+            adversarial_report={"tested_pass_count": 115},  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(IntegrityError, match="INVALID_MANIFEST_VERIFICATION_TYPE"):
+        evaluate_homologation_matrix(
+            _all_prereq_passing_evidence(),
+            manifest_verification={"verified_files": {}},  # type: ignore[arg-type]
+        )
+
+
+def test_ledger_v0616_public_package_exports_homologation_and_adversarial_catalog() -> None:
+    """Valida reexportação completa da API pública de homologation e adversarial_catalog em ledger_v0616."""
+    pkg_all = set(ledger_pkg.__all__)
+
+    for symbol in hom_mod.__all__:
+        assert symbol in pkg_all, f"Símbolo ausente em ledger_v0616.__all__: {symbol}"
+        assert getattr(ledger_pkg, symbol) is getattr(hom_mod, symbol)
+
+    for symbol in adv_mod.__all__:
+        assert symbol in pkg_all, f"Símbolo ausente em ledger_v0616.__all__: {symbol}"
+        assert getattr(ledger_pkg, symbol) is getattr(adv_mod, symbol)

@@ -257,6 +257,15 @@ test("findUnmanagedStitchScreens and runBuildOrCheck fail with exact uncovered f
 });
 
 test("stitch-cockpit.pt-BR.json enforces ACAL epistemic clarity and pt-BR CONFIRMADO labels", () => {
+  const CANONICAL_TAU_LABELS = new Set([
+    "CONFIRMADO",
+    "REPORTADO",
+    "DERIVADO",
+    "HIPÓTESE",
+    "NÃO ENCONTRADO",
+  ]);
+  const INLINE_TAU_LABEL_RE =
+    /τ\s*:\s*([A-ZÀ-Ý]{2,}[A-ZÀ-Ý0-9_-]*(?:\s+[A-ZÀ-Ý]{2,}[A-ZÀ-Ý0-9_-]*)*)/g;
   const catalogPath = path.resolve(
     import.meta.dirname,
     "..",
@@ -270,6 +279,22 @@ test("stitch-cockpit.pt-BR.json enforces ACAL epistemic clarity and pt-BR CONFIR
   const catalog = JSON.parse(raw);
   const messages = catalog.messages ?? {};
   const values = Object.values(messages).filter((v) => typeof v === "string");
+
+  const nonCanonicalTau = [];
+  for (const [key, value] of Object.entries(messages)) {
+    if (typeof value !== "string") continue;
+    for (const match of value.matchAll(INLINE_TAU_LABEL_RE)) {
+      const candidate = match[1].trim();
+      if (!CANONICAL_TAU_LABELS.has(candidate)) {
+        nonCanonicalTau.push(`${key}: "${candidate}"`);
+      }
+    }
+  }
+  assert.deepEqual(
+    nonCanonicalTau,
+    [],
+    `stitch-cockpit.pt-BR.json contém rótulos τ não canônicos (use apenas CONFIRMADO, REPORTADO, DERIVADO, HIPÓTESE, NÃO ENCONTRADO): ${nonCanonicalTau.join("; ")}`,
+  );
 
   assert.equal(
     raw.includes("CONSCIÊNCIA:"),
@@ -305,6 +330,26 @@ test("stitch-cockpit.pt-BR.json enforces ACAL epistemic clarity and pt-BR CONFIR
   assert.equal(
     messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mmr_confirmed"],
     "MMR CONFIRMADO",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_l4_l7_protocol_strata_triad_triang.system_ready_stratum_pipeline_l4_l7"],
+    "SISTEMA PRONTO: Pipeline de estratos L4–L7 resolvido com estado τ: CONFIRMADO. Nenhum gatilho de refutação detectado.",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_alerta_fatal_fail_closed_split_vie.refuted"],
+    "REFUTADO [τ: CONFIRMADO]",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.lema_verificado"],
+    "τ: CONFIRMADO",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_1.conjecture"],
+    "τ: HIPÓTESE",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_1.pendente"],
+    "τ: HIPÓTESE",
   );
 });
 

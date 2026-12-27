@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import math
-from collections.abc import AsyncIterator
+import socket
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime
 from enum import Enum
 from http import HTTPStatus
@@ -50,15 +51,96 @@ _BLOCKED_METADATA_HOSTS = frozenset(
     }
 )
 
+_ALWAYS_BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("169.254.0.0/16"),  # link-local / cloud IMDS (169.254.169.254)
+    ipaddress.IPv4Network("0.0.0.0/8"),  # unspecified / "this network"
+    ipaddress.IPv4Network("224.0.0.0/4"),  # multicast
+)
 
-def validate_upstream_url(url: str, *, field_name: str = "upstream_url") -> str:
-    """Valida URLs upstream HTTP(S) rejeitando credenciais embutidas e hosts link-local/metadados."""
+_ALWAYS_BLOCKED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
+    ipaddress.IPv6Network("fe80::/10"),  # link-local
+    ipaddress.IPv6Network("::/128"),  # unspecified
+    ipaddress.IPv6Network("ff00::/8"),  # multicast
+)
+
+_PRIVATE_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),  # RFC1918
+    ipaddress.IPv4Network("172.16.0.0/12"),  # RFC1918
+    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC1918
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+)
+
+_PRIVATE_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fc00::/7"),  # ULA (RFC 4193)
+)
+
+
+def _assert_safe_ip_address(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool,
+    field_name: str = "upstream_url",
+) -> None:
+    """Valida um endereço IP em O(1) bloqueando IMDS/link-local/multicast e redes privadas por padrão."""
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            candidates.append(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            candidates.append(ip.sixtofour)
+        if ip.teredo is not None:
+            candidates.extend(ip.teredo)
+
+    for candidate in candidates:
+        if isinstance(candidate, ipaddress.IPv4Address):
+            if (
+                any(candidate in net for net in _ALWAYS_BLOCKED_IPV4_NETWORKS)
+                or candidate.is_link_local
+                or candidate.is_unspecified
+                or candidate.is_multicast
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: {field_name} aponta para endereço link-local/IMDS/reservado bloqueado ({candidate})."
+                )
+            if not allow_private and any(candidate in net for net in _PRIVATE_IPV4_NETWORKS):
+                raise ValueError(
+                    f"FAIL_CLOSED: {field_name} aponta para endereço privado/CGNAT bloqueado ({candidate}); "
+                    "habilite allow_private_upstreams=True apenas para clusters internos confiáveis."
+                )
+        else:
+            if (
+                any(candidate in net for net in _ALWAYS_BLOCKED_IPV6_NETWORKS)
+                or candidate.is_link_local
+                or candidate.is_unspecified
+                or candidate.is_multicast
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: {field_name} aponta para endereço link-local/IMDS/reservado bloqueado ({candidate})."
+                )
+            if not allow_private and any(candidate in net for net in _PRIVATE_IPV6_NETWORKS):
+                raise ValueError(
+                    f"FAIL_CLOSED: {field_name} aponta para endereço ULA/privado bloqueado ({candidate}); "
+                    "habilite allow_private_upstreams=True apenas para clusters internos confiáveis."
+                )
+
+
+def validate_upstream_url(
+    url: str,
+    *,
+    field_name: str = "upstream_url",
+    allow_private: bool = False,
+    resolve_dns: bool = False,
+    dns_resolver: Callable[[str, int], Sequence[tuple[Any, ...]]] | None = None,
+) -> str:
+    """Valida URLs upstream HTTP(S) rejeitando credenciais embutidas, IMDS, redes privadas e DNS rebinding."""
     normalized = url.strip()
     if not normalized:
         raise ValueError(f"FAIL_CLOSED: {field_name} não pode ser vazio.")
 
     parsed = urlsplit(normalized)
-    if parsed.scheme.lower() not in {"http", "https"}:
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
         raise ValueError(f"FAIL_CLOSED: {field_name} exige esquema http:// ou https://.")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError(f"FAIL_CLOSED: {field_name} não pode conter credenciais embutidas na URL.")
@@ -71,22 +153,48 @@ def validate_upstream_url(url: str, *, field_name: str = "upstream_url") -> str:
     if normalized_host in _BLOCKED_METADATA_HOSTS:
         raise ValueError(f"FAIL_CLOSED: {field_name} aponta para host de metadados bloqueado.")
 
+    ip_literal = normalized_host.split("%", 1)[0]
     try:
         ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
-            normalized_host
+            ip_literal
         )
     except ValueError:
         ip_obj = None
 
     if ip_obj is not None:
-        candidate_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            candidate_ips.append(ip_obj.ipv4_mapped)
-        for candidate in candidate_ips:
-            if candidate.is_link_local or candidate.is_unspecified or candidate.is_multicast:
+        _assert_safe_ip_address(ip_obj, allow_private=allow_private, field_name=field_name)
+    elif resolve_dns:
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError as exc:
+            raise ValueError(f"FAIL_CLOSED: {field_name} possui porta inválida.") from exc
+
+        resolver = dns_resolver or socket.getaddrinfo
+        try:
+            addrinfos = resolver(normalized_host, port)
+        except OSError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: {field_name} falhou ao resolver DNS para '{normalized_host}'."
+            ) from exc
+
+        if not addrinfos:
+            raise ValueError(
+                f"FAIL_CLOSED: {field_name} não retornou endereços DNS para '{normalized_host}'."
+            )
+
+        for entry in addrinfos:
+            try:
+                raw_ip = str(entry[4][0]).split("%", 1)[0]
+                resolved_ip = ipaddress.ip_address(raw_ip)
+            except (IndexError, TypeError, ValueError) as exc:
                 raise ValueError(
-                    f"FAIL_CLOSED: {field_name} aponta para endereço link-local/metadados bloqueado."
-                )
+                    f"FAIL_CLOSED: {field_name} retornou registro DNS inválido para '{normalized_host}'."
+                ) from exc
+            _assert_safe_ip_address(
+                resolved_ip,
+                allow_private=allow_private,
+                field_name=field_name,
+            )
 
     return normalized.rstrip("/")
 
@@ -243,6 +351,35 @@ class CitationVerificationResult(BaseModel):
     http_status: int = Field(default=200, ge=200, le=599)
 
 
+QuantizationProfile = Literal[
+    "fp16",
+    "bf16",
+    "fp8",
+    "int8",
+    "int4",
+    "awq",
+    "gptq",
+    "q4_k_m",
+    "q5_k_m",
+    "q8_0",
+]
+
+ALLOWED_QUANTIZATION_PROFILES: frozenset[str] = frozenset(
+    {
+        "fp16",
+        "bf16",
+        "fp8",
+        "int8",
+        "int4",
+        "awq",
+        "gptq",
+        "q4_k_m",
+        "q5_k_m",
+        "q8_0",
+    }
+)
+
+
 class ServingStreamRequest(BaseModel):
     """Contrato de requisição para inferência em streaming (SSE ou WebSocket)."""
 
@@ -255,18 +392,31 @@ class ServingStreamRequest(BaseModel):
     messages: list[ChatMessage] = Field(default_factory=list)
     evidence: list[EvidenceChunk] = Field(default_factory=list)
     claims: list[CitationClaim] = Field(default_factory=list)
-    quantization: str | None = Field(default=None, max_length=64)
+    quantization: QuantizationProfile | None = Field(default=None)
     max_context_tokens: int = Field(default=4096, ge=128, le=1_048_576)
     max_tokens: int = Field(default=512, ge=1, le=32_768)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
     buffer_until_verified: bool = Field(default=False)
 
+    @field_validator("quantization", mode="before")
+    @classmethod
+    def _normalize_quantization(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     @model_validator(mode="after")
     def _validate_prompt_or_messages(self) -> ServingStreamRequest:
         has_prompt = bool(self.prompt and self.prompt.strip())
         if not has_prompt and not self.messages:
             raise ValueError("Informe 'prompt' não vazio ou ao menos uma mensagem em 'messages'.")
+        if self.max_tokens >= self.max_context_tokens:
+            raise ValueError(
+                "FAIL_CLOSED: 'max_tokens' deve ser estritamente menor que 'max_context_tokens'."
+            )
         return self
 
     def effective_query(self) -> str:
@@ -285,6 +435,16 @@ class ServingStreamRequest(BaseModel):
         assert self.prompt is not None
         return [{"role": "user", "content": self.prompt}]
 
+    def effective_prompt_text(self) -> str:
+        """Concatena todos os turnos de `effective_messages()` em complexidade O(N) linear."""
+        parts: list[str] = []
+        for msg in self.effective_messages():
+            role = msg["role"].strip()
+            content = msg["content"].strip()
+            if content:
+                parts.append(f"{role}: {content}" if role else content)
+        return "\n".join(parts)
+
 
 class StreamEvent(BaseModel):
     """Evento serializado em JSON para transmissão via SSE ou WebSocket."""
@@ -302,6 +462,7 @@ class StreamEvent(BaseModel):
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)
     ttft_ms: float | None = Field(default=None, ge=0.0)
+    tpot_ms: float | None = Field(default=None, ge=0.0)
     fail_closed: bool = Field(default=True)
 
     @field_validator("algorithm_card_digest")
