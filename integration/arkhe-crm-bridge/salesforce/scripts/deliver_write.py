@@ -2,14 +2,13 @@
 
 import argparse
 import hashlib
-import json
 import re
 import sqlite3
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sandbox_tools import Sandbox
+from sandbox_tools import Sandbox, strict_json_dumps, strict_json_loads
 
 FIELDS = (
     "Event_Id__c",
@@ -51,7 +50,7 @@ def rust(binary, intent, policy, org, historical=False):
     if result.returncode:
         # Do not forward arbitrary subprocess output or paths into shared CI logs.
         raise RuntimeError("Rust rejected write intent/policy, scope or freshness")
-    return None if historical else json.loads(result.stdout)
+    return None if historical else strict_json_loads(result.stdout)
 
 
 def same_approval(saved, payload):
@@ -139,8 +138,10 @@ def main():
     )
     rust(binary, intent, policy, sandbox.org_id, historical=True)
     fingerprint = hashlib.sha256(
-        json.dumps(
-            json.loads(intent.read_text(encoding="utf-8")), sort_keys=True, separators=(",", ":")
+        strict_json_dumps(
+            strict_json_loads(intent.read_text(encoding="utf-8")),
+            sort_keys=True,
+            separators=(",", ":"),
         ).encode()
     ).hexdigest()
     args.journal.parent.mkdir(parents=True, exist_ok=True)
@@ -157,14 +158,14 @@ def main():
         if existing:
             if existing[0] != sandbox.org_id:
                 raise RuntimeError("Journal org mismatch")
-            payload = json.loads(existing[1])
+            payload = strict_json_loads(existing[1])
         else:
             if args.reconcile_only:
                 raise RuntimeError("Reconciliation requires the original persistent journal")
             payload = rust(binary, intent, policy, sandbox.org_id)
             db.execute(
                 "INSERT INTO deliveries VALUES (?,?,?,?)",
-                (fingerprint, sandbox.org_id, json.dumps(payload), "pending"),
+                (fingerprint, sandbox.org_id, strict_json_dumps(payload), "pending"),
             )
         db.commit()  # Durable intent before the first remote mutation.
         db.execute("BEGIN IMMEDIATE")
@@ -181,7 +182,9 @@ def main():
             db.rollback()  # Committed pending record survives ambiguous transport failures.
             raise
     print(
-        json.dumps({"fingerprint": fingerprint, "state": result, "sandbox_org_id": sandbox.org_id})
+        strict_json_dumps(
+            {"fingerprint": fingerprint, "state": result, "sandbox_org_id": sandbox.org_id}
+        )
     )
     return 0 if result in {"consumed_value_observed", "noop_unconsumed"} else 2
 

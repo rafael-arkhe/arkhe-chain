@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import random
 
+import pytest
 from arkhe_runtime.ag1_ag3_ag4_gates import (
     AacaGateStatus,
     AdversarialTestSpec,
@@ -38,6 +39,7 @@ from arkhe_runtime.ag1_ag3_ag4_gates import (
     LassoSupportInput,
     LinearLeverageInput,
     RidgeScaleInput,
+    _compute_decision_proof_hash,
     is_d_separated,
 )
 
@@ -662,3 +664,34 @@ def test_aaca_card_invariants_and_gate_inference_rejection() -> None:
     assert res_claim.admitted is False
     assert res_claim.status is AacaGateStatus.REJECTED_UNLABELED_CLAIM
     assert res_claim.epistemic_state is EpistemicState.UNVERIFIED
+
+
+def test_ag1_ag3_ag4_proof_hash_rejects_non_json_objects() -> None:
+    """Fail-closed: _compute_decision_proof_hash rejeita objetos não-JSON nativos sem coerção via default=str."""
+
+    class _OpaqueDiagnostic:
+        def __str__(self) -> str:
+            return "coerced-opaque-value"
+
+    valid_hash = _compute_decision_proof_hash(
+        gate_id=GateId.A_G1,
+        algorithm_id=AlgorithmId.A1,
+        admitted=True,
+        status=AacaGateStatus.ADMITTED,
+        epistemic_state=EpistemicState.EMPIRICALLY_VALIDATED,
+        card_artifact_hash="a" * 64,
+        diagnostics={"max_leverage": 0.25, "indices": [0, 1]},
+    )
+    assert len(valid_hash) == 64
+
+    for non_json_value in (object(), {"x", "y"}, _OpaqueDiagnostic()):
+        with pytest.raises(TypeError):
+            _compute_decision_proof_hash(
+                gate_id=GateId.A_G1,
+                algorithm_id=AlgorithmId.A1,
+                admitted=True,
+                status=AacaGateStatus.ADMITTED,
+                epistemic_state=EpistemicState.EMPIRICALLY_VALIDATED,
+                card_artifact_hash="a" * 64,
+                diagnostics={"opaque": non_json_value},
+            )

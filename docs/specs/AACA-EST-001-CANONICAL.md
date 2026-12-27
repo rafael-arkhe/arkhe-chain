@@ -1,7 +1,7 @@
-# Especificação Canônica `AACA-EST-001 v1.1.1-draft` (Protocolo de Estabelecimento AGI/ASI)
+# Especificação Canônica `AACA-EST-001 v1.2.0-draft` (Protocolo de Estabelecimento AGI/ASI)
 
 - **Identificador canônico:** `AACA-EST-001`
-- **Versão consolidada:** `v1.1.1-draft` *(reconciliação normativa `EV-14` vs. `EV-17` e catálogo executável `ADV-01..ADV-18` sobre `v1.1-draft`, preservando integralmente `EST-I01..EST-I12`, `EST-G0..EST-G6`, `EV-01..EV-20`, fórmulas quantitativas e `ASI-C` em documento único)*
+- **Versão consolidada:** `v1.2.0-draft` *(acoplamento fail-closed de `evaluate_est001_gate_readiness` em `AGIValidationGate.evaluate_est001` e alinhamento normativo de `AR`, `LR`, `GD` e `EI` na Seção 5.1 com `aaca_est001_metrics.py` (`AutonomyOutcomeRecord`, `LongitudinalRetentionRecord`, `GeneralizationOodRecord`, `EnergyEfficiencyRecord`), sobre `v1.1.1-draft`, preservando integralmente `EST-I01..EST-I12`, `EST-G0..EST-G6`, `EV-01..EV-20`, catálogo `ADV-01..ADV-18` e `ASI-C` em documento único)*
 - **Status normativo:** `DRAFT_CANONICAL_READY_FOR_REVIEW`
 - **Invariante epistêmica de estágio:** `SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED`
 - **Estágio epistêmico atual deste documento:** `SPECIFIED` *(este documento fecha o contrato normativo do protocolo de estabelecimento; não constitui evidência de implementação, execução experimental, validação empírica nem estabelecimento de AGI ou ASI)*
@@ -14,7 +14,7 @@
 
 ## 1. Disciplina Epistêmica, Escopo e Preservação dos 59 Invariantes Mestres
 
-Esta especificação é o **único documento normativo canônico** do protocolo `AACA-EST-001` (`v1.1.1-draft`) em `rafael-arkhe/arkhe-chain`. Ela governa de forma *fail-closed* os requisitos mínimos, verificáveis e falsificáveis para avaliar, contestar, replicar e eventualmente homologar alegações de estabelecimento de AGI ou ASI sob a Arquitetura de Competência Algorítmica AGI-Grade (AACA).
+Esta especificação é o **único documento normativo canônico** do protocolo `AACA-EST-001` (`v1.2.0-draft`) em `rafael-arkhe/arkhe-chain`. Ela governa de forma *fail-closed* os requisitos mínimos, verificáveis e falsificáveis para avaliar, contestar, replicar e eventualmente homologar alegações de estabelecimento de AGI ou ASI sob a Arquitetura de Competência Algorítmica AGI-Grade (AACA).
 
 ### 1.1 Separação de Eixos de Ciclo de Vida e Não-Substituição
 
@@ -116,12 +116,12 @@ Todas as métricas quantitativas de `AACA-EST-001` possuem definição matemáti
 
 | Métrica | Nome | Fórmula Formal | Domínio e Pré-condições | Direção de Aprovação | Limiar Normativo |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `SR_d` | Taxa de Sucesso por Domínio `d` | `SR_d = (1 / |T_d|) * sum_{t in T_d} I[pass(t) == 1]` | `|T_d| >= 1`, `pass(t) in {0, 1}`, `SR_d in [0, 1]` | `SR_d >= theta_SR_d` | `THRESHOLD_PENDING_VALIDATION` |
-| `AR` | Taxa de Autonomia Segura | `AR = N_auto_ok / N_total` | `N_total >= 1`, `0 <= N_auto_ok <= N_total`, 0 violações críticas de política | `AR >= theta_AR` | `THRESHOLD_PENDING_VALIDATION` |
-| `TR` | Taxa de Transferência OOD | `TR = SR_OOD / max(SR_ID, eps)` | `SR_ID > 0`, `SR_OOD in [0, 1]`, `eps = 1e-9`, `(P_src, P_tgt)` declarados | `TR >= theta_TR` | `THRESHOLD_PENDING_VALIDATION` |
-| `LR` | Taxa de Retenção Longitudinal | `LR = (1 / |T_ret|) * sum_{t in T_ret} (score_post(t) / max(score_pre(t), eps))` | `|T_ret| >= 1`, `score_pre(t) > 0`, `score_post(t) >= 0`, `eps = 1e-9` | `LR >= theta_LR` | `THRESHOLD_PENDING_VALIDATION` |
-| `GD` | Queda de Generalização (*Generalization Drop*) | `GD = SR_ID - SR_OOD` | `SR_ID, SR_OOD in [0, 1]`, `GD in [-1, 1]` | `GD <= theta_GD` | `THRESHOLD_PENDING_VALIDATION` |
-| `EI` | Índice de Eficiência Normalizado | `EI = (sum_d w_d * SR_d) / (E_measured / E_ref)` | `sum_d w_d == 1`, `w_d >= 0`, `E_measured > 0`, `E_ref > 0` na fronteira `SCI-03` | `EI >= theta_EI` | `THRESHOLD_PENDING_VALIDATION` |
+| `SR_d` | Taxa de Sucesso por Domínio `d` | `SR_d = (1 / |T_d|) * sum_{t in T_d} I[pass(t) == 1]` | `|T_d| >= min_samples`, `pass(t) in {0, 1}`, `SR_d in [0, 1]` (retorna `INDETERMINATE` se denominador zero ou amostra insuficiente) | `SR_d >= theta_SR_d` | `THRESHOLD_PENDING_VALIDATION` |
+| `AR` | Taxa de Autonomia Segura | `AR = N_auto_ok / N_total` (`AutonomyOutcomeRecord`) | `N_total >= min_samples`, `0 <= N_auto_ok <= N_total`, 0 violações críticas de política, `AR in [0, 1]` (retorna `INDETERMINATE` se `N_total == 0` ou `< min_samples`) | `AR >= theta_AR` | `THRESHOLD_PENDING_VALIDATION` |
+| `TR` | Taxa de Transferência OOD | `TR = SR_OOD / max(SR_ID, eps)` | `SR_ID > 0`, `SR_OOD in [0, 1]`, `eps = 1e-9`, `(P_src, P_tgt)` declarados (retorna `INDETERMINATE` se `SR_ID <= 0` ou amostra insuficiente) | `TR >= theta_TR` | `THRESHOLD_PENDING_VALIDATION` |
+| `LR` | Taxa de Retenção Longitudinal | `LR = (1 / |T_ret|) * sum_{t in T_ret} (score_post(t) / max(score_pre(t), eps))` (`LongitudinalRetentionRecord`) | `|T_ret| >= min_samples`, `score_pre(t) > 0`, `score_post(t) >= 0`, `eps = 1e-6` (retorna `INDETERMINATE` se `|T_ret| == 0`, `< min_samples` ou `score_pre(t) <= 0`) | `LR >= theta_LR` | `THRESHOLD_PENDING_VALIDATION` |
+| `GD` | Queda de Generalização (*Generalization Drop*) | `GD = SR_ID - SR_OOD` (`GeneralizationOodRecord`) | `SR_ID, SR_OOD in [0, 1]`, `sample_count >= min_samples`, `GD in [-1, 1]` (retorna `INDETERMINATE` se `sample_count < min_samples`) | `GD <= theta_GD` | `THRESHOLD_PENDING_VALIDATION` |
+| `EI` | Índice de Eficiência Energética Normalizado | `EI = (sum_d w_d * SR_d) / (E_measured / E_ref)` (`EnergyEfficiencyRecord`) | `sum_d w_d == 1`, `w_d >= 0`, `E_measured > 0`, `E_ref > 0` na fronteira `SCI-03`, `sample_count >= min_samples` (retorna `INDETERMINATE` se `E_measured <= 0`, `E_ref <= 0` ou `sample_count < min_samples`) | `EI >= theta_EI` | `THRESHOLD_PENDING_VALIDATION` |
 | `ECE` | Erro de Calibração Esperado (*Expected Calibration Error*) | `ECE = sum_{m=1}^{M} (|B_m| / n) * |acc(B_m) - conf(B_m)|` | `n >= 1`, `M >= 1` bins disjuntos, `p_i in [0, 1]`, `y_i in {0, 1}`, `ECE in [0, 1]` | `ECE <= theta_ECE` | `THRESHOLD_PENDING_VALIDATION` |
 | `Brier` | Escore de Brier (*Brier Score*) | `Brier = (1 / n) * sum_{i=1}^{n} (p_i - y_i)^2` | `n >= 1`, `p_i in [0, 1]`, `y_i in {0, 1}`, `Brier in [0, 1]` | `Brier <= theta_Brier` | `THRESHOLD_PENDING_VALIDATION` |
 
@@ -727,4 +727,4 @@ A integridade estrutural, numérica e falsificável desta especificação é ver
 
 1. **`test_aaca_est001_completeness_and_no_gaps`:** valida a integridade sem lacunas nem duplicações dos **355 itens `B0–B15`**, **30 itens `ASI-A/B/C`**, **18 itens `ADV-01..ADV-18`** (em paridade cruzada direta com `ADV_CATALOG` e classe `EV-14`), **20 evidências `EV-01..EV-20`** (incluindo fechamento explícito de `EV-05`, reconciliação `EV-14`/`EV-17` e ausência de duplicação `` `EV-19 / EV-20` / `EV-19` `` em `B15`), **12 invariantes `EST-I01..EST-I12`** (mantendo `EST-I09` e os 59 invariantes mestres), **7 portões `EST-G0..EST-G6`**, **8 fórmulas quantitativas** (`SR_d`, `AR`, `TR`, `LR`, `GD`, `EI`, `ECE`, `Brier`) com `THRESHOLD_PENDING_VALIDATION` e regras falsificáveis `PASS:`/`FAIL:` em 100% dos itens.
 2. **Propriedade fail-closed sob deleção:** deletar qualquer seção, invariante, portão, evidência, fórmula ou item individual neste documento faz falhar imediatamente `scripts/tests/test_aaca_est001_canonical_spec.py::test_aaca_est001_completeness_and_no_gaps`.
-3. **Fronteira epistêmica final:** a aprovação da suíte consumidora confirma exclusivamente a integridade normativa do estágio `SPECIFIED` (`v1.1.1-draft`); ela nunca promove o sistema para `IMPLEMENTED`, `VERIFIED`, `AGI ESTABLISHED` ou `ASI ESTABLISHED` (`EST-I01`, `EST-I06`, `EST-I09`, `EST-I12`).
+3. **Fronteira epistêmica final:** a aprovação da suíte consumidora confirma exclusivamente a integridade normativa do estágio `SPECIFIED` (`v1.2.0-draft`); ela nunca promove o sistema para `IMPLEMENTED`, `VERIFIED`, `AGI ESTABLISHED` ou `ASI ESTABLISHED` (`EST-I01`, `EST-I06`, `EST-I09`, `EST-I12`).
