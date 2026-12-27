@@ -473,8 +473,8 @@ def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5() -> None:
 
     content = workflow_path.read_text(encoding="utf-8")
     required_entries = (
-        "scripts.tests.test_aaca_merge_action_gate",
-        "scripts/tests/test_aaca_merge_action_gate.py",
+        "scripts.tests.test_merge_protocol_f1_f5",
+        "scripts/tests/test_merge_protocol_f1_f5.py",
         "schemas/merge-protocol/merge-readiness-manifest.schema.json",
         "schemas/merge-protocol/invariant-impact-matrix.schema.json",
         "schemas/merge-protocol/authorization-record.schema.json",
@@ -483,10 +483,10 @@ def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5() -> None:
     missing = [entry for entry in required_entries if entry not in content]
     assert not missing, (
         "Workflow `.github/workflows/aaca-merge-gate-tests.yml` deve cobrir "
-        f"`test_aaca_merge_action_gate` e os 4 schemas canônicos em `schemas/merge-protocol/`; ausentes: {missing}"
+        f"`test_merge_protocol_f1_f5` e os 4 schemas canônicos em `schemas/merge-protocol/`; ausentes: {missing}"
     )
     forbidden_entries = (
-        "test_merge_protocol_f1_f5",
+        "test_aaca_merge_action_gate",
         "schemas/merge-readiness-manifest-v1.schema.json",
         "schemas/invariant-impact-matrix-v1.schema.json",
         "schemas/merge-decision-record-v1.schema.json",

@@ -517,6 +517,158 @@ fn onnx_reranker_scores_query_document_pairs() {
         .is_err());
 }
 
+#[cfg(feature = "cross-encoder-onnx")]
+#[test]
+fn onnx_reranker_session_pool_concurrent_inference() {
+    use arkhe_rag::onnx_reranker::{
+        build_canonical_cross_encoder_onnx_bytes, canonical_cross_encoder_onnx_sha256,
+        extract_pair_features, OnnxCrossEncoderReranker, OnnxRerankerConfig,
+        DEFAULT_SESSION_POOL_SIZE,
+    };
+    use arkhe_rag::retrieval::{AsyncReranker, PinnedRerankerModel, RerankerError};
+    use std::sync::Arc;
+
+    let onnx_bytes = build_canonical_cross_encoder_onnx_bytes();
+    let expected_sha256 = canonical_cross_encoder_onnx_sha256();
+
+    // 1. Fail-closed: session_pool_size == 0 e max_seq_len == 0 devem ser rejeitados.
+    assert!(matches!(
+        OnnxCrossEncoderReranker::from_bytes_with_config(
+            &onnx_bytes,
+            &expected_sha256,
+            OnnxRerankerConfig::default().with_session_pool_size(0),
+        ),
+        Err(RerankerError::Inference(_))
+    ));
+    assert!(matches!(
+        OnnxCrossEncoderReranker::from_bytes_with_config(
+            &onnx_bytes,
+            &expected_sha256,
+            OnnxRerankerConfig::default().with_max_seq_len(0),
+        ),
+        Err(RerankerError::Inference(_))
+    ));
+
+    // 2. Default preserva session_pool_size == 1 para compatibilidade de memória.
+    let single = OnnxCrossEncoderReranker::from_bytes(&onnx_bytes, &expected_sha256, 256)
+        .expect("reranker default deve carregar");
+    assert_eq!(single.session_pool_size(), DEFAULT_SESSION_POOL_SIZE);
+    assert_eq!(single.session_pool_size(), 1);
+
+    // 3. Carregamento via PinnedRerankerModel com pool bounded configurado.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "arkhe-rag-cross-encoder-pool-{}.onnx",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &onnx_bytes).expect("gravar artefato ONNX temporário");
+    let pin = PinnedRerankerModel::new(&tmp_path, &expected_sha256).expect("pin SHA-256 válido");
+    let pooled = Arc::new(
+        OnnxCrossEncoderReranker::from_pin_with_pool_size(&pin, 4)
+            .expect("carregar reranker ONNX com pool bounded de 4 sessões"),
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(pooled.session_pool_size(), 4);
+
+    // 4. Baseline single-thread para validar paridade exata sob concorrência multi-task.
+    let index = Arc::new(Bm25Index::new(corpus(), 1.2, 0.75).unwrap());
+    let cases = [
+        ("pagamento aprovação", "logs", "pay"),
+        ("consentimento exportação", "pay", "export"),
+        ("logs evidência", "export", "logs"),
+    ];
+    let baseline: Vec<Vec<Hit>> = cases
+        .iter()
+        .map(|(query, wrong, relevant)| {
+            let hits = vec![
+                Hit {
+                    id: (*wrong).into(),
+                    score: 0.02,
+                },
+                Hit {
+                    id: (*relevant).into(),
+                    score: 0.01,
+                },
+            ];
+            single
+                .rerank_checked(query, hits, &index)
+                .expect("baseline single-thread deve suceder")
+        })
+        .collect();
+
+    // 5. Execução concorrente multi-task compartilhando o pool bounded via AsyncReranker e score_pairs.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .build()
+        .expect("runtime tokio multi-thread");
+
+    rt.block_on(async {
+        let mut handles = Vec::with_capacity(24);
+        for task_idx in 0..24usize {
+            let case_idx = task_idx % cases.len();
+            let (query, wrong, relevant) = cases[case_idx];
+            let expected = baseline[case_idx].clone();
+            let reranker = Arc::clone(&pooled);
+            let idx = Arc::clone(&index);
+
+            handles.push(tokio::spawn(async move {
+                let hits = vec![
+                    Hit {
+                        id: wrong.into(),
+                        score: 0.02,
+                    },
+                    Hit {
+                        id: relevant.into(),
+                        score: 0.01,
+                    },
+                ];
+                let ranked = reranker
+                    .rerank_async(query, hits, &idx)
+                    .await
+                    .expect("rerank_async concorrente deve suceder");
+                assert_eq!(ranked.len(), expected.len());
+                assert_eq!(ranked[0].id, relevant);
+                for (got, want) in ranked.iter().zip(expected.iter()) {
+                    assert_eq!(got.id, want.id);
+                    assert!(got.score.is_finite());
+                    assert!(
+                        (got.score - want.score).abs() <= 1e-12,
+                        "divergência numérica sob concorrência: got={} want={}",
+                        got.score,
+                        want.score
+                    );
+                }
+
+                // Também exercita a via síncrona `score_pairs` no mesmo pool.
+                let doc_rel = idx.document(relevant).unwrap().text.as_str();
+                let doc_wrong = idx.document(wrong).unwrap().text.as_str();
+                let scores = reranker
+                    .score_pairs(query, &[doc_wrong, doc_rel])
+                    .expect("score_pairs concorrente deve suceder");
+                assert_eq!(scores.len(), 2);
+                assert!(scores[1] > scores[0]);
+            }));
+        }
+
+        for handle in handles {
+            handle
+                .await
+                .expect("tarefa concorrente não deve entrar em pânico");
+        }
+    });
+
+    // 6. Sanidade determinística de extract_pair_features (vazio, curto < 3 chars, Unicode).
+    assert_eq!(extract_pair_features("", "documento"), [0.0; 8]);
+    assert_eq!(extract_pair_features("consulta", ""), [0.0; 8]);
+    let short_match = extract_pair_features("oi", "oi");
+    assert_eq!(short_match[0], 1.0);
+    assert_eq!(short_match[7], 1.0);
+    let short_diff = extract_pair_features("oi", "ok");
+    assert_eq!(short_diff[7], 0.0);
+    let unicode_match = extract_pair_features("aprovação ação", "aprovação ação válida");
+    assert!(unicode_match[0] > 0.99);
+    assert!(unicode_match[7] > 0.0 && unicode_match[7] <= 1.0);
+}
+
 #[test]
 fn hybrid_retrieval_excludes_expired_tombstoned_and_redacts_pii_chunks() {
     use arkhe_rag::{

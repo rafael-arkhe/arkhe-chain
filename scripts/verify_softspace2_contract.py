@@ -17,6 +17,14 @@ Consolida em um relatório JSON canônico e determinístico:
 Contrato de canonicalização (`F0-I03`): todo hash estruturado do bundle `SS-I19`
 obedece estritamente à disciplina `UTF-8 -> NFC -> RFC 8785 JCS`, rejeitando em
 modo fail-closed valores não finitos (`NaN`/`Inf`) e colisões de chave após NFC.
+
+Pré-requisitos Python obrigatórios (fail-closed):
+- `cryptography`: exigido por `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py`
+  (`PiiMaskVault` / `AESGCM`);
+- `numpy`: exigido por `cognition/arkhe-runtime/arkhe_runtime/orchestrator.py`, importado
+  por `test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr`
+  em `cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py`
+  (instale via `cognition/arkhe-runtime/pyproject.toml` ou `formal/requirements-proofs.lock`).
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ from verify_federation_contract import loads_strict_json_object  # noqa: E402
 SCHEMA_VERSION = "arkhe.softspace2.contract-verification.v1"
 INVARIANT_ID = "SS-I19"
 REQUIRED_PHASE0_DECISIONS = 25
+REQUIRED_PYTHON_PREREQUISITES: tuple[str, ...] = ("cryptography", "numpy")
 
 SOFTSPACE2_MANIFEST_SCOPE = "softspace2"
 SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
@@ -167,6 +176,9 @@ CONTRACT_OUTPUT_SCHEMA: dict[str, Any] = {
             "failed_count",
             "skipped_count",
             "errors_count",
+            "required_prerequisites",
+            "missing_prerequisites",
+            "prerequisite_error",
         ],
         "m7_governance": [
             "claimed_state",
@@ -570,10 +582,32 @@ def _resolve_pytest_invocation(repo_root: Path) -> tuple[list[str], dict[str, st
     return cmd, env
 
 
+def _check_python_prerequisites(
+    required: tuple[str, ...] = REQUIRED_PYTHON_PREREQUISITES,
+) -> dict[str, Any]:
+    """Verifica em modo fail-closed os pré-requisitos Python explícitos do verificador `SS-I19`."""
+    missing = [pkg for pkg in required if importlib.util.find_spec(pkg) is None]
+    error: str | None = None
+    if missing:
+        joined = ", ".join(missing)
+        error = (
+            f"Pré-requisito Python obrigatório ausente para SS-I19: {joined}. "
+            "Instale as dependências de cognition/arkhe-runtime/pyproject.toml "
+            "(incluindo numpy>=1.26) ou formal/requirements-proofs.lock."
+        )
+    return {
+        "required": list(required),
+        "missing": missing,
+        "satisfied": len(missing) == 0,
+        "error": error,
+    }
+
+
 def _collect_test_suite(repo_root: Path) -> dict[str, Any]:
     tests_dir = repo_root / "cognition" / "arkhe-runtime" / "tests"
     test_files = sorted(tests_dir.glob("test_softspace2_*.py"))
     rel_files = [_rel_posix(path, repo_root) for path in test_files]
+    prereqs = _check_python_prerequisites()
 
     if not rel_files:
         return {
@@ -585,6 +619,24 @@ def _collect_test_suite(repo_root: Path) -> dict[str, Any]:
             "failed_count": 0,
             "skipped_count": 0,
             "errors_count": 1,
+            "required_prerequisites": prereqs["required"],
+            "missing_prerequisites": prereqs["missing"],
+            "prerequisite_error": prereqs["error"],
+        }
+
+    if not prereqs["satisfied"]:
+        return {
+            "command": "pytest -q " + " ".join(rel_files),
+            "files": rel_files,
+            "returncode": 2,
+            "passed": False,
+            "passed_count": 0,
+            "failed_count": 0,
+            "skipped_count": 0,
+            "errors_count": len(prereqs["missing"]),
+            "required_prerequisites": prereqs["required"],
+            "missing_prerequisites": prereqs["missing"],
+            "prerequisite_error": prereqs["error"],
         }
 
     base_cmd, env = _resolve_pytest_invocation(repo_root)
@@ -640,6 +692,9 @@ def _collect_test_suite(repo_root: Path) -> dict[str, Any]:
         "failed_count": failed_count,
         "skipped_count": skipped_count,
         "errors_count": errors_count,
+        "required_prerequisites": prereqs["required"],
+        "missing_prerequisites": prereqs["missing"],
+        "prerequisite_error": prereqs["error"],
     }
 
 
@@ -768,7 +823,12 @@ def _build_m7_governance(
         )
         claimed_state = EvidenceState.IMPLEMENTED
 
-    tested_ok = claimed_state is EvidenceState.IMPLEMENTED and test_suite["passed"] is True
+    missing_prerequisites = list(test_suite.get("missing_prerequisites") or [])
+    tested_ok = (
+        claimed_state is EvidenceState.IMPLEMENTED
+        and test_suite["passed"] is True
+        and not missing_prerequisites
+    )
     if tested_ok:
         artifacts[EvidenceState.TESTED] = EvidenceArtifact(
             artifact_id="softspace2-ss-i19-tested",
@@ -950,6 +1010,7 @@ def _evaluate_exit_code(
         isinstance(arch_registry, Mapping) and arch_registry.get("verified") is True
     )
 
+    missing_prerequisites = suite.get("missing_prerequisites") or []
     core_ok = (
         phase0["contract_status"] == "FROZEN"
         and phase0["promotion_allowed"] is True
@@ -958,6 +1019,7 @@ def _evaluate_exit_code(
         and sm_section["signature_label_valid"] is True
         and formal["tla_invariants_present"] is True
         and formal["kani_harness_present"] is True
+        and not missing_prerequisites
         and suite["passed"] is True
         and m7["allowed"] is True
         and m7["demoted"] is False
@@ -983,7 +1045,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Executa e consolida o relatório determinístico SS-I19 do contrato Softspace² "
-            "compatível com M7GovernanceGate."
+            "compatível com M7GovernanceGate. Requer pré-requisitos Python explícitos "
+            "(cryptography e numpy, exigido por test_softspace2_persistence_continuity.py "
+            "via arkhe_runtime.orchestrator)."
         )
     )
     parser.add_argument(
@@ -1034,12 +1098,17 @@ def main(argv: list[str] | None = None) -> int:
         manifest_root=args.manifest_root,
         independent_run_path=args.independent_run_json,
     )
-    rendered = json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    rendered = (
+        json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    )
 
     if args.out is not None:
         out_path = args.out.resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(rendered, encoding="utf-8")
+
+    if bundle["test_suite"].get("prerequisite_error"):
+        sys.stderr.write(f"FAIL_CLOSED: {bundle['test_suite']['prerequisite_error']}\n")
 
     if args.json:
         sys.stdout.write(rendered)

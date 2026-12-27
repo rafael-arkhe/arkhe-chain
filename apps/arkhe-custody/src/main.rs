@@ -48,8 +48,21 @@ impl HttpRekorKmsSigner {
     ) -> Result<Self, arkhe_chain::ChainError> {
         let validated_url = validate_custody_service_url(endpoint)
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
+        let allow_loopback = validated_url.host_str().is_some_and(|host| {
+            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+            host_lower == "localhost"
+                || host_lower.ends_with(".localhost")
+                || host_lower
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(arkhe_core::egress::is_loopback_ip)
+        });
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(arkhe_core::egress::SafeEgressResolver::new(
+                allow_loopback,
+            )))
             .connect_timeout(REKOR_KMS_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(10))
             .build()
