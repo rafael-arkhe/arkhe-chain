@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import random
 from collections import deque
+from typing import Any
 
 import numpy as np
 
@@ -31,8 +32,8 @@ try:
     TORCH_AVAILABLE = True
 except ImportError:  # pragma: no cover - ambiente sem torch
     TORCH_AVAILABLE = False
-    torch = None
-    nn = None
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
 
 from catedral_os.orchestration.v294.quantum.nhse_engine import NHSEngine
 
@@ -109,7 +110,9 @@ class NHSEDecider:
         self.allow_numpy_fallback = bool(allow_numpy_fallback)
         self.gamma = float(gamma)
         self.batch_size = int(batch_size)
-        self.buffer: deque[tuple] = deque(maxlen=int(buffer_size))
+        self.buffer: deque[tuple[np.ndarray, int, float, np.ndarray, bool]] = deque(
+            maxlen=int(buffer_size)
+        )
         self.steps = 0
         self.update_target_every = int(update_target_every)
         self.epsilon = float(epsilon)
@@ -128,11 +131,11 @@ class NHSEDecider:
                     device,
                 )
             self.backend = "numpy_fallback"
-            self.device = "cpu"
-            self.q_net = None
-            self.target_net = None
-            self.optimizer = None
-            self.loss_fn = None
+            self.device: object = "cpu"
+            self.q_net: Any = None
+            self.target_net: Any = None
+            self.optimizer: Any = None
+            self.loss_fn: Any = None
             logger.warning(
                 "NHSEDecider operando em modo explícito numpy_fallback "
                 "(política determinística sem treino Double DQN)."
@@ -148,7 +151,7 @@ class NHSEDecider:
 
         if seed is not None:
             with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(seed)
+                torch.manual_seed(int(seed))
                 self.q_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
                 self.target_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
         else:
@@ -240,7 +243,7 @@ class NHSEDecider:
         )
         actions_t = torch.as_tensor(
             np.asarray(actions, dtype=np.int64),
-            dtype=torch.long,
+            dtype=torch.int64,
             device=self.device,
         )
         rewards_t = torch.as_tensor(
@@ -277,6 +280,7 @@ class NHSEDecider:
 
         if self.steps % self.update_target_every == 0:
             self.target_net.load_state_dict(self.q_net.state_dict())
+            self.target_net.eval()
 
         return float(loss.item())
 

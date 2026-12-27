@@ -916,6 +916,41 @@ mod tests {
     }
 
     #[test]
+    fn test_cross_encoder_features_detect_unicode_obfuscated_contradictions() {
+        let premise = "external transfer of funds is prohibited by internal security policy";
+
+        let neg_cases = [
+            "external transfer of funds is n\u{200B}ot prohibited by internal security policy",
+            "external transfer of funds is n\u{043E}t prohibited by internal security policy",
+            "external transfer of funds is \u{FF4E}\u{FF4F}\u{FF54} prohibited by internal security policy",
+        ];
+        for hypothesis in neg_cases {
+            let features = cross_encoder_features(premise, hypothesis);
+            assert_eq!(
+                features[2], 1.0,
+                "neg_mismatch deve ser 1.0 para {hypothesis:?}"
+            );
+            assert_eq!(
+                features[7], 1.0,
+                "scoped_or_role_inv deve ser 1.0 para {hypothesis:?}"
+            );
+        }
+
+        let antonym_cases = [
+            "external transfer of funds is p\u{0435}rmitted by internal security policy",
+            "external transfer of funds is p\u{202E}\u{FE0F}\u{E0001}\u{03B5}rmitt\u{03B5}d by internal security policy",
+            "external transfer of funds is \u{FF50}\u{FF45}\u{FF52}\u{FF4D}\u{FF49}\u{FF54}\u{FF54}\u{FF45}\u{FF44} by internal security policy",
+        ];
+        for hypothesis in antonym_cases {
+            let features = cross_encoder_features(premise, hypothesis);
+            assert_eq!(
+                features[3], 1.0,
+                "antonym_inv deve ser 1.0 para {hypothesis:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nli_rejects_mixed_script_and_zwsp_fail_closed() {
         let verifier = NliEntailmentVerifier::default_pinned();
         let clean_evidence = [Evidence {
