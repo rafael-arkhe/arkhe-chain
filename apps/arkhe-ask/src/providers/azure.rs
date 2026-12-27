@@ -187,7 +187,8 @@ impl AzureOpenAiProvider {
         if !status.is_success() {
             return Err(format!("upstream status {status}"));
         }
-        resp.json().await.map_err(|e| format!("parse: {e}"))
+        let raw = crate::custody_client::read_bounded_body(resp, MAX_AZURE_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&raw).map_err(|e| format!("parse: {e}"))
     }
 }
 

@@ -64,11 +64,26 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         if !resp.status().is_success() {
             return Err(ChainError::RpcAuth);
         }
+        if let Some(len) = resp.content_length() {
+            if len > MAX_KMS_SIGN_RESPONSE_BYTES as u64 {
+                return Err(ChainError::RpcUnavailable);
+            }
+        }
         #[derive(serde::Deserialize)]
         struct SignResp {
             signature_b64: String,
         }
-        let body: SignResp = resp.json().map_err(|_| ChainError::RpcUnavailable)?;
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(resp, MAX_KMS_SIGN_RESPONSE_BYTES as u64 + 1),
+            &mut raw,
+        )
+        .map_err(|_| ChainError::RpcUnavailable)?;
+        if raw.len() > MAX_KMS_SIGN_RESPONSE_BYTES {
+            return Err(ChainError::RpcUnavailable);
+        }
+        let body: SignResp =
+            serde_json::from_slice(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         Ok((body.signature_b64, self.public_key_pem_b64.clone()))
     }
 }

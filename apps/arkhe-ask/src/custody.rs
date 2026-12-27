@@ -280,8 +280,10 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
                 last_err = format!("OTS calendar {calendar} returned HTTP {}", resp.status());
                 continue;
             }
-            let ops = match resp.bytes().await {
-                Ok(b) => b.to_vec(),
+            let ops = match crate::custody_client::read_bounded_body(resp, MAX_OTS_RESPONSE_BYTES)
+                .await
+            {
+                Ok(b) => b,
                 Err(err) => {
                     last_err = format!("OTS calendar {calendar} body read failed: {err}");
                     continue;
@@ -349,14 +351,13 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
                 resp.status()
             ));
         }
-        let bytes = resp
-            .bytes()
+        let bytes = crate::custody_client::read_bounded_body(resp, MAX_OTS_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("OTS upgrade response read failed: {e}"))?;
         if bytes.is_empty() {
             return Ok(None);
         }
-        Ok(Some(bytes.to_vec()))
+        Ok(Some(bytes))
     }
 }
 
