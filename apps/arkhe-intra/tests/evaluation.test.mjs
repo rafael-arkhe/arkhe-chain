@@ -1779,6 +1779,49 @@ test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
   }),/variação de harness detectada entre splits \(held_out\)/);
 });
 
+test('evaluationOverview invoca resolveEvaluator no máximo uma vez por chamada independentemente do número de estudos',async()=>{
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+  const {evaluatorIdentity}=await import('../lib/evaluation-core.mjs');
+  const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
+  evaluationTables();
+  const expectedEvaluator=hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()});
+  const staleEvaluator=hash({core:'stale-core',worker:'stale-worker'});
+  const insertedIds=[];
+  for(let index=0;index<5;index++) {
+    const id=randomUUID();
+    insertedIds.push(id);
+    const study={
+      id,
+      name:`Estudo hoist ${index+1}`,
+      state:'ready',
+      baseline:hash(`baseline-${index}`),
+      head:hash(`baseline-${index}`),
+      revision:0,
+      evaluator:index%2===0?expectedEvaluator:staleEvaluator,
+    };
+    db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
+  }
+
+  let calls=0;
+  const countingEvaluator=()=>{
+    calls+=1;
+    return expectedEvaluator;
+  };
+
+  const firstOverview=evaluationOverview({role:'owner'},countingEvaluator);
+  assert.ok(firstOverview.studies.length>=insertedIds.length);
+  assert.equal(calls,1,'evaluationOverview deve calcular a identidade do avaliador no máximo 1 vez por chamada');
+  for(let index=0;index<insertedIds.length;index++) {
+    const study=firstOverview.studies.find(row=>row.id===insertedIds[index]);
+    assert.ok(study);
+    assert.equal(study.compatible,index%2===0);
+  }
+
+  const secondOverview=evaluationOverview({role:'owner'},countingEvaluator);
+  assert.ok(secondOverview.studies.length>=insertedIds.length);
+  assert.equal(calls,2,'evaluationOverview deve recalcular a identidade a cada chamada sem cache global de processo');
+});
+
 test('test_avaliacoes_session_guard_and_format_ui_error',()=>{
   const pageSource=readFileSync(new URL('../app/avaliacoes/page.tsx',import.meta.url),'utf8');
 

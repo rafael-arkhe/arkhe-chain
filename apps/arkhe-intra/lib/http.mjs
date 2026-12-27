@@ -1,4 +1,4 @@
-import { govState, govCreate, govSettings, govChallenge, govAction, govExport, govPilot } from './govtech.mjs';
+import { govState, govRead, govCreate, govSettings, govChallenge, govAction, govExport, govPilot } from './govtech.mjs';
 import { pixPolicy, evaluatePixReceipt } from './pix.mjs';
 import { metricsAuthorized, metricsResponse, observeRequest, operationRoute } from './observability.mjs';
 import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery} from './account-management.mjs';
@@ -349,10 +349,13 @@ async function dispatch(request, segments = []) {
     if (path === 'govtech/cases' && method === 'POST') return json(govCreate(user, await body(request)), 201);
     if (path === 'govtech/settings' && method === 'POST') return json(govSettings(user, await body(request)));
     if (path === 'govtech/pilot' && method === 'POST') return json(govPilot(user, await body(request)));
-    if (segments[0] === 'govtech' && segments[1] === 'cases' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 4) {
-      if (segments[3] === 'challenge' && method === 'GET') return json(govChallenge(user, segments[2]));
-      if (segments[3] === 'action' && method === 'POST') return json(govAction(user, segments[2], await body(request)));
-      if (segments[3] === 'export' && method === 'GET') return json(govExport(user, segments[2]), 200, { 'Content-Disposition': `attachment; filename="arkhe-govtech-${segments[2]}.json"` });
+    if (segments[0] === 'govtech' && segments[1] === 'cases' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
+      if (segments.length === 3 && method === 'GET') return json(govRead(user, segments[2]));
+      if (segments.length === 4) {
+        if (segments[3] === 'challenge' && method === 'GET') return json(govChallenge(user, segments[2]));
+        if (segments[3] === 'action' && method === 'POST') return json(govAction(user, segments[2], await body(request)));
+        if (segments[3] === 'export' && method === 'GET') return json(govExport(user, segments[2]), 200, { 'Content-Disposition': `attachment; filename="arkhe-govtech-${segments[2]}.json"` });
+      }
     }
     if (path === 'enterprise/receipts/policy' && method === 'GET') return json(pixPolicy(user));
     if (path === 'enterprise/receipts/verify' && method === 'POST') return json(await evaluatePixReceipt(user, await body(request)));

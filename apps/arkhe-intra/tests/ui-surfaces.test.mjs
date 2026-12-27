@@ -1177,6 +1177,75 @@ test('test_recovery_page_uses_password_field_for_token', () => {
   );
 });
 
+test('test_recovery_page_uses_password_field_for_token_and_copy_button_for_public_key', () => {
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  const clipboardHookSrc = readFileSync(join(root, 'lib/use-clipboard-copy.ts'), 'utf8');
+
+  // 1. Contrato de importação do barrel @/components/ui (PasswordField + CopyButton)
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar CopyButton de @/components/ui',
+  );
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bPasswordField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar PasswordField de @/components/ui',
+  );
+
+  // 2. Token de recuperação deve usar PasswordField (sem <input name="token" type="password"> cru)
+  assert.equal(
+    /<input\b[^>]*name=["']token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']token["']/.test(
+      recoverySrc,
+    ),
+    false,
+    '/recuperar não deve renderizar <input name="token" type="password"> cru',
+  );
+  assert.match(
+    recoverySrc,
+    /<PasswordField\b[\s\S]*?id=["']recovery-token["'][\s\S]*?showLabel=["']Mostrar código de recuperação["'][\s\S]*?hideLabel=["']Ocultar código de recuperação["'][\s\S]*?name:\s*['"]token['"]/,
+    '/recuperar deve renderizar PasswordField para o código de recuperação com showLabel/hideLabel em pt-BR',
+  );
+
+  // 3. Bloco da chave pública deve expor CopyButton fail-closed com onCopyError -> setError(...)
+  assert.match(
+    recoverySrc,
+    /\{signingKey\.publicKey\s*\?[\s\S]*?<textarea\s+readOnly\s+rows=\{3\}\s+value=\{signingKey\.publicKey\}\s*\/>[\s\S]*?<CopyButton\b[\s\S]*?value=\{signingKey\.publicKey\}[\s\S]*?label=["']Copiar chave pública["'][\s\S]*?copiedLabel=["']Chave pública copiada["'][\s\S]*?copiedAnnouncement=["'][^"']*chave pública[^"']*["'][\s\S]*?failedAnnouncement=["'][^"']*chave pública[^"']*["'][\s\S]*?disabled=\{isBusy\}[\s\S]*?onCopyError=\{[\s\S]*?setError\([\s\S]*?\)\s*\}[\s\S]*?\/>[\s\S]*?:\s*null\}/i,
+    '/recuperar deve renderizar CopyButton no bloco da chave pública com rótulos/anúncios em pt-BR, disabled={isBusy} e onCopyError populando setError(...)',
+  );
+
+  // 4. Fail-closed: erro de clipboard não pode limpar silenciosamente o estado da chave ou do token
+  const copyButtonMatch = recoverySrc.match(/<CopyButton\b[\s\S]*?\/>/);
+  assert.ok(copyButtonMatch, '/recuperar deve conter <CopyButton ... />');
+  assert.equal(
+    copyButtonMatch[0].includes('signingKey.reset('),
+    false,
+    'onCopyError do CopyButton não deve limpar signingKey silenciosamente',
+  );
+  assert.equal(
+    copyButtonMatch[0].includes("setToken('')"),
+    false,
+    'onCopyError do CopyButton não deve limpar token silenciosamente',
+  );
+  assert.equal(
+    copyButtonMatch[0].includes('setSaved(false)'),
+    false,
+    'onCopyError do CopyButton não deve limpar saved silenciosamente',
+  );
+
+  // 5. Garantia de acessibilidade: CopyButton mantém região aria-live="polite" via useClipboardCopy
+  assert.ok(
+    copyButtonSrc.includes('liveRegionProps'),
+    'CopyButton deve espalhar liveRegionProps para anúncio acessível',
+  );
+  assert.match(
+    clipboardHookSrc,
+    /['"]aria-live['"]\s*:\s*['"]polite['"]/,
+    'useClipboardCopy deve definir aria-live="polite" na região de status do CopyButton',
+  );
+});
+
 test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem_input', () => {
   const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
 

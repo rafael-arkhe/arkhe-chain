@@ -443,10 +443,9 @@ pub trait PhotonicTelemetrySource: Send + Sync {
 /// Configuração do coletor assíncrono desacoplado de telemetria fotônica.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotonicTelemetryCollectorConfig {
-    /// Intervalo entre ciclos de coleta gNMI (padrão `100 ms`, teto canônico `GNMI_TELEMETRY_CADENCE_MS`).
+    /// Intervalo entre ciclos de coleta gNMI (padrão `100 ms`; limitado de forma fail-closed ao
+    /// intervalo `[1 ms, GNMI_TELEMETRY_CADENCE_MS]` em [`PhotonicTelemetryCollector::start`]).
     pub poll_interval: Duration,
-    /// Quando `true` (padrão), qualquer erro de coleta marca o buffer como indisponível (fail-closed).
-    pub fail_closed_on_source_error: bool,
     /// Identificador do stream gNMI propagado em [`GnmiTelemetrySample::stream_id`].
     pub stream_id: String,
     /// Identificador do network tap óptico propagado em [`OpticalIoFingerprint::tap_id`].
@@ -457,7 +456,6 @@ impl Default for PhotonicTelemetryCollectorConfig {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
-            fail_closed_on_source_error: true,
             stream_id: DEFAULT_LOCK_FREE_GNMI_STREAM_ID.to_owned(),
             tap_id: DEFAULT_LOCK_FREE_OPTICAL_TAP_ID.to_owned(),
         }
@@ -489,8 +487,10 @@ impl PhotonicTelemetryCollector {
         let worker_buffer = Arc::clone(&buffer);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_notify = Arc::clone(&shutdown_notify);
-        let poll_interval = config.poll_interval.max(Duration::from_millis(1));
-        let fail_closed_on_source_error = config.fail_closed_on_source_error;
+        let poll_interval = config.poll_interval.clamp(
+            Duration::from_millis(1),
+            Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
+        );
 
         let worker = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
@@ -514,14 +514,7 @@ impl PhotonicTelemetryCollector {
                                 worker_buffer.publish(sample);
                             }
                             Err(err) => {
-                                if fail_closed_on_source_error {
-                                    worker_buffer.record_source_error(err);
-                                } else {
-                                    worker_buffer
-                                        .telemetry
-                                        .source_errors
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
+                                worker_buffer.record_source_error(err);
                             }
                         }
                     }

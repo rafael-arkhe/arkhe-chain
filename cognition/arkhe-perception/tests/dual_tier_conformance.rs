@@ -1838,3 +1838,100 @@ mod perception_acal_ablation {
         );
     }
 }
+
+#[test]
+fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail_closed() {
+    use arkhe_perception::CalibratedStereoDatasetReader;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-strict-manifest-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).expect("criar diretório temporário de dataset");
+
+    // Cria um par estéreo 2x2 válido (4 bytes cada) para que apenas o contrato JSON decida o resultado.
+    std::fs::write(base_dir.join("left.raw"), [16u8; 4]).expect("gravar left.raw");
+    std::fs::write(base_dir.join("right.raw"), [16u8; 4]).expect("gravar right.raw");
+
+    // Controle positivo: manifesto estrito válido carrega normalmente.
+    let valid_manifest = r#"{
+        "calibration": {
+            "width": 2,
+            "height": 2,
+            "baseline_m": 0.12,
+            "focal_px": 525.0,
+            "cx_px": 1.0,
+            "cy_px": 1.0,
+            "rectified": true
+        },
+        "frames": [
+            { "left_path": "left.raw", "right_path": "right.raw" }
+        ]
+    }"#;
+    std::fs::write(base_dir.join("dataset_manifest.json"), valid_manifest)
+        .expect("gravar manifesto válido");
+    let reader = CalibratedStereoDatasetReader::from_directory(&base_dir)
+        .expect("manifesto estéreo válido deve carregar");
+    assert_eq!(reader.frame_count(), 1);
+
+    // Vetores negativos: campos desconhecidos em StereoDatasetManifest, StereoCalibration
+    // e StereoDatasetFrameEntry, além de chaves JSON duplicadas na raiz e aninhadas.
+    let negative_vectors: &[(&str, &str, &str)] = &[
+        (
+            "manifest-unknown-field",
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+                "frames": [{"left_path":"left.raw","right_path":"right.raw"}],
+                "unexpected_root": true
+            }"#,
+            "unknown field",
+        ),
+        (
+            "calibration-unknown-field",
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true,"spoof_gain":9.9},
+                "frames": [{"left_path":"left.raw","right_path":"right.raw"}]
+            }"#,
+            "unknown field",
+        ),
+        (
+            "frame-entry-unknown-field",
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+                "frames": [{"left_path":"left.raw","right_path":"right.raw","injected":"x"}]
+            }"#,
+            "unknown field",
+        ),
+        (
+            "calibration-duplicate-key",
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"baseline_m":0.99,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+                "frames": [{"left_path":"left.raw","right_path":"right.raw"}]
+            }"#,
+            "chave JSON duplicada",
+        ),
+        (
+            "frame-entry-duplicate-key",
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+                "frames": [{"left_path":"left.raw","left_path":"right.raw","right_path":"right.raw"}]
+            }"#,
+            "chave JSON duplicada",
+        ),
+    ];
+
+    for (case_name, manifest_json, expected_err_fragment) in negative_vectors {
+        std::fs::write(base_dir.join("dataset_manifest.json"), manifest_json)
+            .expect("gravar manifesto negativo");
+        let err = CalibratedStereoDatasetReader::from_directory(&base_dir).expect_err(&format!(
+            "caso {case_name} deve falhar fechado ao carregar dataset_manifest.json"
+        ));
+        assert!(
+            err.contains(expected_err_fragment),
+            "caso {case_name} deve conter '{expected_err_fragment}', obtido: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
