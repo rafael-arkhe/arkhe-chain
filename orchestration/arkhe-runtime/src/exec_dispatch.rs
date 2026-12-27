@@ -698,6 +698,9 @@ pub enum OutboxWalFaultPoint {
     /// Falha determinística imediatamente após o `rename` atômico do WAL compactado,
     /// antes de confirmar o término da compactação ao chamador.
     CompactionAfterRename,
+    /// Falha determinística após `file.sync_data()` de um append no WAL e
+    /// imediatamente antes de persistir atomicamente o sidecar de âncora da cauda.
+    AfterAppendSyncBeforeAnchorPersist,
 }
 
 /// Hook determinístico de falha para testes de crash/recovery e compactação do WAL
@@ -1524,10 +1527,16 @@ impl FileDurableDispatchOutbox {
     /// validação fail-closed de [`DurabilityProfile`] e hook determinístico opcional
     /// para injeção de falha em recovery e compactação.
     ///
-    /// Quando o arquivo sidecar de âncora da cauda ([`OutboxWalTailAnchor::sidecar_path`])
-    /// existir em disco, a abertura valida a continuidade da cauda do WAL via
-    /// [`verify_outbox_wal_tail_continuity`] e falha fechado com
-    /// [`ERR_WAL_TAIL_SUPPRESSION`] caso detecte supressão silenciosa ou adulteração.
+    /// Política fail-closed de âncora da cauda (`DB-T02`):
+    /// - Se `loaded.format == OutboxStorageFormat::AppendOnlyWal && loaded.wal_record_count > 0`,
+    ///   a ausência do sidecar [`OutboxWalTailAnchor::sidecar_path`] **DEVE** falhar fechado com
+    ///   [`DispatchOutboxError::Storage`] contendo `FAIL_CLOSED` e [`ERR_WAL_TAIL_SUPPRESSION`].
+    /// - Sempre que o sidecar existir em disco, a abertura valida a continuidade da cauda do WAL
+    ///   via [`verify_outbox_wal_tail_continuity`] e falha fechado com [`ERR_WAL_TAIL_SUPPRESSION`]
+    ///   em caso de supressão silenciosa ou adulteração.
+    /// - Arquivos inexistentes/vazios (`OutboxStorageFormat::Empty`) ou snapshots legados
+    ///   (`OutboxStorageFormat::LegacyJsonSnapshot`) sem sidecar continuam permitidos até o
+    ///   upgrade atômico que gera o WAL e o sidecar.
     pub fn open_with_compaction_profile_and_fault_hook(
         path: impl AsRef<Path>,
         compaction_config: OutboxWalCompactionConfig,
