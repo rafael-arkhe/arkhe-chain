@@ -32,10 +32,13 @@ from unittest import mock
 
 import pytest
 from arkhe_runtime.ledger_v0616 import (
+    ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
     ANCHOR_DEPLOYMENT_SCOPE,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SIGN_DOMAIN,
     APPROVAL_SIGN_DOMAIN,
+    CANONICAL_FAULT_BOUNDARY_IDS,
+    CANONICAL_H173_H184_IDS,
     CLI_EVIDENCE_EXECUTION_REQUIRED,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
@@ -82,6 +85,7 @@ from arkhe_runtime.ledger_v0616 import (
     PlatformLockMatrixEvaluatorProtocol,
     PrincipalSigner,
     ProjectionV0616,
+    SignedAdversarialResultsAttestation,
     SignedPlatformAttestation,
     TrustStoreMutationError,
     V0617ManifestVerificationResult,
@@ -102,10 +106,12 @@ from arkhe_runtime.ledger_v0616 import (
     register_new_ledger,
     reserve_new_ledger,
     sha256_bytes,
+    sign_adversarial_results_attestation,
     sign_and_finalize_event,
     sign_platform_attestation,
     strict_json_loads,
     tx_intent_journal_path,
+    verify_adversarial_results_attestation,
     verify_platform_attestation,
     verify_signed_nca001_report,
     verify_v0617_sha256_manifest,
@@ -2422,17 +2428,23 @@ def test_cli_rejects_unverified_promotion_and_enforces_disjoint_witness_and_zero
         ),
         encoding="utf-8",
     )
-    with pytest.raises(IntegrityError, match=CLI_EVIDENCE_EXECUTION_REQUIRED):
-        emit_v0617_evidence_bundle_cli(
-            [
-                "--output-dir",
-                str(tmp_path / "cli_bad_h"),
-                "--witness-dir",
-                str(tmp_path / "cli_bad_h_w"),
-                "--adversarial-results",
-                str(bad_missing_h),
-            ]
-        )
+    out_bad_h = tmp_path / "cli_bad_h"
+    rc_bad_h = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_bad_h),
+            "--witness-dir",
+            str(tmp_path / "cli_bad_h_w"),
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--adversarial-results",
+            str(bad_missing_h),
+        ]
+    )
+    assert rc_bad_h != 0
+    assert not (out_bad_h / "nca001-gate-report-v0.6.17.json").exists()
 
     bad_short_faults = tmp_path / "bad_short_faults.json"
     bad_short_faults.write_text(
@@ -2447,32 +2459,41 @@ def test_cli_rejects_unverified_promotion_and_enforces_disjoint_witness_and_zero
         ),
         encoding="utf-8",
     )
-    with pytest.raises(IntegrityError, match=CLI_EVIDENCE_EXECUTION_REQUIRED):
-        emit_v0617_evidence_bundle_cli(
-            [
-                "--output-dir",
-                str(tmp_path / "cli_bad_f"),
-                "--witness-dir",
-                str(tmp_path / "cli_bad_f_w"),
-                "--adversarial-results",
-                str(bad_short_faults),
-            ]
-        )
-
-    # 3. --adversarial-results completo (12 checks + 16 fronteiras) + atestação válida promove honestamente
-    good_adv = tmp_path / "good_adv.json"
-    good_adv.write_text(
-        json.dumps(
-            {
-                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
-                "fault_injection_outcomes": {
-                    f"boundary:{idx}": ("FAIL_CLOSED" if idx == 0 else "CONSISTENT")
-                    for idx in range(REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT)
-                },
-            }
-        ),
-        encoding="utf-8",
+    out_bad_f = tmp_path / "cli_bad_f"
+    rc_bad_f = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_bad_f),
+            "--witness-dir",
+            str(tmp_path / "cli_bad_f_w"),
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--adversarial-results",
+            str(bad_short_faults),
+        ]
     )
+    assert rc_bad_f != 0
+    assert not (out_bad_f / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 3. --adversarial-results assinado (12 checks + 16 fronteiras canônicas) + atestação válida promove honestamente
+    canonical_faults = {
+        boundary: (
+            FaultRecoveryStatus.FAIL_CLOSED
+            if boundary == "tx:DURING_APPEND_PARTIAL_WRITE"
+            else FaultRecoveryStatus.CONSISTENT
+        )
+        for boundary in sorted(CANONICAL_FAULT_BOUNDARY_IDS)
+    }
+    good_adv_att = sign_adversarial_results_attestation(
+        commit_sha=commit_sha,
+        h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+        fault_matrix=canonical_faults,
+        signer=signers["m4_gate"],
+    )
+    good_adv = tmp_path / "good_adv.json"
+    good_adv.write_text(canonical_json(good_adv_att.to_dict()), encoding="utf-8")
     out_good = tmp_path / "cli_good_adv"
     wit_good = tmp_path / "cli_good_adv_witness"
     rc_good = emit_v0617_evidence_bundle_cli(
@@ -2499,7 +2520,7 @@ def test_cli_rejects_unverified_promotion_and_enforces_disjoint_witness_and_zero
     )
     assert rep_good["promotion_status"] == EpistemicPromotionStatus.ALL_P0_RESOLVED.value
     assert rep_good["can_promote"] is True
-    assert len(rep_good["fault_injection_outcomes"]) == REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT
+    assert frozenset(rep_good["fault_injection_outcomes"].keys()) == CANONICAL_FAULT_BOUNDARY_IDS
 
     # 4. Disjunção witness vs anchor (mesmo dir, descendente e ancestral devem falhar fechado)
     overlap_base = tmp_path / "overlap_out"
@@ -2544,6 +2565,292 @@ def test_cli_rejects_unverified_promotion_and_enforces_disjoint_witness_and_zero
     assert duplicates == {}, f"Constantes top-level duplicadas em contracts.py: {duplicates}"
     assert top_level_counts.get("DEFAULT_MAX_JSON_BYTES") == 1
     assert top_level_counts.get("DEFAULT_MAX_JSON_DEPTH") == 1
+
+
+def _make_canonical_fault_matrix() -> dict[str, FaultRecoveryStatus]:
+    return {
+        boundary: (
+            FaultRecoveryStatus.FAIL_CLOSED
+            if boundary == "tx:DURING_APPEND_PARTIAL_WRITE"
+            else FaultRecoveryStatus.CONSISTENT
+        )
+        for boundary in sorted(CANONICAL_FAULT_BOUNDARY_IDS)
+    }
+
+
+def test_cli_rejects_unsigned_adversarial_results_and_fictitious_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1 (consumidor): rejeita JSON não assinado com fake_boundary_0..15,
+    envelope assinado com fronteiras fictícias, commit_sha divergente e chave não confiável."""
+    signers, ts = _make_real_pki()
+    commit_sha = "c" * 40
+    ts_path = tmp_path / "trust_store.json"
+    ts_path.write_text(canonical_json(ts.to_dict()), encoding="utf-8")
+
+    trusted_keys_path = tmp_path / "trusted_keys.json"
+    trusted_keys_path.write_text(
+        canonical_json({signers["m4_gate"].principal_id: signers["m4_gate"].public_key_hex()}),
+        encoding="utf-8",
+    )
+
+    other_os = "nt" if os.name == "posix" else "posix"
+    other_att = sign_platform_attestation(
+        os_name=other_os,
+        platform_info="Windows-11-10.0.22631-SP0" if other_os == "nt" else "Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256="d" * 64,
+        signer=signers["m4_gate"],
+    )
+    other_att_path = tmp_path / f"{other_os}_att.json"
+    other_att_path.write_text(canonical_json(other_att.to_dict()), encoding="utf-8")
+    att_flag = "--windows-attestation" if other_os == "nt" else "--posix-attestation"
+
+    # 1. JSON não assinado contendo fake_boundary_0..15: "CONSISTENT" + atestação de plataforma válida
+    unsigned_fake_path = tmp_path / "unsigned_fake_boundaries.json"
+    unsigned_fake_path.write_text(
+        json.dumps(
+            {
+                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
+                "fault_injection_outcomes": {f"fake_boundary_{i}": "CONSISTENT" for i in range(16)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_unsigned = tmp_path / "cli_unsigned_fake"
+    rc_unsigned = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_unsigned),
+            "--witness-dir",
+            str(tmp_path / "cli_unsigned_fake_witness"),
+            "--cycle-id",
+            "cli_unsigned",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(unsigned_fake_path),
+        ]
+    )
+    assert rc_unsigned != 0
+    assert not (out_unsigned / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 2. Envelope com assinatura Ed25519 válida sobre fronteiras fictícias fake_boundary_0..15 DEVE falhar fechado
+    forged_fake_payload = {
+        "schema": "aaca-adversarial-results-attestation-v0.6.17",
+        "policy_version": POLICY_VERSION,
+        "domain_tag": ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
+        "commit_sha": commit_sha,
+        "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
+        "fault_matrix": {f"fake_boundary_{i}": "CONSISTENT" for i in range(16)},
+        "signer_key_id": signers["m4_gate"].principal_id,
+        "signer_role": signers["m4_gate"].role,
+    }
+    forged_fake_envelope = {
+        **forged_fake_payload,
+        "signature_hex": signers["m4_gate"].sign_obj(
+            ADVERSARIAL_ATTESTATION_DOMAIN_TAG, forged_fake_payload
+        ),
+    }
+    signed_fake_path = tmp_path / "signed_fake_boundaries.json"
+    signed_fake_path.write_text(canonical_json(forged_fake_envelope), encoding="utf-8")
+    out_signed_fake = tmp_path / "cli_signed_fake"
+    rc_signed_fake = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_signed_fake),
+            "--witness-dir",
+            str(tmp_path / "cli_signed_fake_witness"),
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--trusted-keys",
+            str(trusted_keys_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(signed_fake_path),
+        ]
+    )
+    assert rc_signed_fake != 0
+    assert not (out_signed_fake / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 3. Atestação canônica válida com commit_sha divergente DEVE falhar fechado
+    canonical_att = sign_adversarial_results_attestation(
+        commit_sha=commit_sha,
+        h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+        fault_matrix=_make_canonical_fault_matrix(),
+        signer=signers["m4_gate"],
+    )
+    assert isinstance(canonical_att, SignedAdversarialResultsAttestation)
+    assert CANONICAL_H173_H184_IDS == frozenset(H173_H184_CHECK_IDS)
+    assert len(CANONICAL_FAULT_BOUNDARY_IDS) == 16
+    canonical_att_path = tmp_path / "canonical_adv_att.json"
+    canonical_att_path.write_text(canonical_json(canonical_att.to_dict()), encoding="utf-8")
+
+    out_wrong_sha = tmp_path / "cli_wrong_sha"
+    rc_wrong_sha = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_wrong_sha),
+            "--witness-dir",
+            str(tmp_path / "cli_wrong_sha_witness"),
+            "--commit-sha",
+            "e" * 40,
+            "--trusted-keys",
+            str(trusted_keys_path),
+            "--adversarial-results",
+            str(canonical_att_path),
+        ]
+    )
+    assert rc_wrong_sha != 0
+    assert not (out_wrong_sha / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 4. Atestação assinada por chave não confiável DEVE falhar fechado
+    rogue_att = sign_adversarial_results_attestation(
+        commit_sha=commit_sha,
+        h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+        fault_matrix=_make_canonical_fault_matrix(),
+        signer=signers["rogue"],
+    )
+    rogue_att_path = tmp_path / "rogue_adv_att.json"
+    rogue_att_path.write_text(canonical_json(rogue_att.to_dict()), encoding="utf-8")
+    out_rogue = tmp_path / "cli_rogue"
+    rc_rogue = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_rogue),
+            "--witness-dir",
+            str(tmp_path / "cli_rogue_witness"),
+            "--commit-sha",
+            commit_sha,
+            "--trusted-keys",
+            str(trusted_keys_path),
+            "--adversarial-results",
+            str(rogue_att_path),
+        ]
+    )
+    assert rc_rogue != 0
+    assert not (out_rogue / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 5. Verificador direto também rejeita ausência de trust store e aceita atestação válida
+    with pytest.raises(IntegrityError, match=CLI_EVIDENCE_EXECUTION_REQUIRED):
+        verify_adversarial_results_attestation(canonical_att, None, expected_commit_sha=commit_sha)
+    verified = verify_adversarial_results_attestation(
+        canonical_att_path.read_bytes(), ts, expected_commit_sha=commit_sha
+    )
+    assert verified == canonical_att
+
+    # 6. Atestação canônica válida via --trusted-keys (mapa compacto) + atestação de plataforma promove
+    out_valid = tmp_path / "cli_valid_trusted_keys"
+    rc_valid = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_valid),
+            "--witness-dir",
+            str(tmp_path / "cli_valid_trusted_keys_witness"),
+            "--cycle-id",
+            "cli_tk",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--trusted-keys",
+            str(trusted_keys_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(canonical_att_path),
+        ]
+    )
+    assert rc_valid == 0
+    rep_valid = strict_json_loads(
+        (out_valid / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+    )
+    assert rep_valid["promotion_status"] == EpistemicPromotionStatus.ALL_P0_RESOLVED.value
+    assert rep_valid["can_promote"] is True
+
+
+def test_cli_gate_mapping_g4_g5_g6_semantic_alignment(tmp_path: Path) -> None:
+    """Guardrail #1 (consumidor): valida alinhamento semântico canônico de G4 (H-175 Anti-rollback),
+    G5 (H-174 Autoridade independente) e G6 (H-181 Integridade read-only) sem inversão."""
+    signers, ts = _make_real_pki()
+    commit_sha = "f" * 40
+    ts_path = tmp_path / "trust_store.json"
+    ts_path.write_text(canonical_json(ts.to_dict()), encoding="utf-8")
+
+    other_os = "nt" if os.name == "posix" else "posix"
+    other_att = sign_platform_attestation(
+        os_name=other_os,
+        platform_info="Windows-11-10.0.22631-SP0" if other_os == "nt" else "Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256="1" * 64,
+        signer=signers["m4_gate"],
+    )
+    other_att_path = tmp_path / f"{other_os}_att.json"
+    other_att_path.write_text(canonical_json(other_att.to_dict()), encoding="utf-8")
+    att_flag = "--windows-attestation" if other_os == "nt" else "--posix-attestation"
+
+    scenarios = (
+        ("H-175", "G4", ("G5", "G6")),
+        ("H-174", "G5", ("G4", "G6")),
+        ("H-181", "G6", ("G4", "G5")),
+    )
+    for failing_check, expected_failing_gate, expected_passing_gates in scenarios:
+        h_map = {c: True for c in H173_H184_CHECK_IDS}
+        h_map[failing_check] = False
+        att = sign_adversarial_results_attestation(
+            commit_sha=commit_sha,
+            h173_h184_results=h_map,
+            fault_matrix=_make_canonical_fault_matrix(),
+            signer=signers["m4_gate"],
+        )
+        att_path = tmp_path / f"adv_fail_{failing_check}.json"
+        att_path.write_text(canonical_json(att.to_dict()), encoding="utf-8")
+
+        out_dir = tmp_path / f"cli_out_{failing_check}"
+        wit_dir = tmp_path / f"cli_wit_{failing_check}"
+        rc = emit_v0617_evidence_bundle_cli(
+            [
+                "--output-dir",
+                str(out_dir),
+                "--witness-dir",
+                str(wit_dir),
+                "--cycle-id",
+                f"align_{failing_check.replace('-', '').lower()}",
+                "--commit-sha",
+                commit_sha,
+                "--trust-store",
+                str(ts_path),
+                att_flag,
+                str(other_att_path),
+                "--adversarial-results",
+                str(att_path),
+            ]
+        )
+        assert rc == 0
+        report = strict_json_loads(
+            (out_dir / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+        )
+        assert report["gates"][expected_failing_gate] == NCA001GateStatus.FAIL.value
+        for passing_gate in expected_passing_gates:
+            assert report["gates"][passing_gate] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G1"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G2"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G3"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G7"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G8"] == NCA001GateStatus.PASS.value
+        assert report["can_promote"] is False
+        assert report["promotion_status"] != EpistemicPromotionStatus.ALL_P0_RESOLVED.value
 
 
 def test_ledger_v0616_package_has_zero_ast_assert_nodes(tmp_path: Path) -> None:
