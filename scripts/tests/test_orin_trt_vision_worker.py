@@ -182,6 +182,55 @@ class TestShmProtocolStdlib(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.unpack_ipc_resp_header(b"BADR" + hdr[4:])
 
+    def test_shm_header_rejects_invalid_magic_and_dimensions_fail_closed(self) -> None:
+        buf = bytearray(worker.SHM_HEADER_BYTES + 64)
+        worker.SHM_HEADER_STRUCT.pack_into(
+            buf,
+            0,
+            b"BAD!",
+            worker.SHM_PROTOCOL_VERSION,
+            2,
+            len(buf),
+            1,
+            4,
+            4,
+            520.0,
+            0.12,
+            16,
+            16,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 0, len(buf))
+
+        # Magic válido, mas dimensões inconsistentes (left_len < width * height).
+        worker.SHM_HEADER_STRUCT.pack_into(
+            buf,
+            0,
+            worker.SHM_MAGIC,
+            worker.SHM_PROTOCOL_VERSION,
+            2,
+            len(buf),
+            2,
+            8,
+            8,
+            520.0,
+            0.12,
+            4,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 0, len(buf))
+
 
 @unittest.skipIf(np is None, "optional hardware dependency 'numpy' not installed")
 class OrinTrtVisionWorkerTests(unittest.TestCase):

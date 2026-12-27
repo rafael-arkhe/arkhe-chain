@@ -8726,6 +8726,353 @@ def test_recovered_controller_rejects_pre_estop_authority_token_in_stage_promoti
     assert ctrl.autonomy_stage is AutonomyStage.ASI_1
 
 
+def test_prepare_action_rejects_forged_current_autonomy_stage_jump() -> None:
+    """Teste consumidor fail-closed: `prepare_action()` não permite forjar `current_autonomy_stage` para saltar `ASI-0 -> ASI-2`."""
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub])
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-forged-stage-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_2_actuate",),
+        allowed_actions=("execute_asi_2_task",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-forged-current-autonomy-stage")
+    manifest_digest = manifest.artifact_digest()
+    envelope = OperationalEnvelope(
+        envelope_id="env-forged-stage-v1",
+        scope="asi_2_actuate",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("execute_asi_2_task",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    cap_token = issue_capability_token(
+        token_id="cap-tok-forged-stage",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-forged",
+        allowed_scopes=("asi_2_actuate",),
+        allowed_actions=("execute_asi_2_task",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-forged-stage",
+        issuer_private_key_hex=authority_priv,
+    )
+    preconditions = _make_full_agi_preconditions()
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=10_000,
+        )
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        human_escalation_budget=healthy_tracker,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    forged_request = OperationalActionRequest(
+        operation_id=_hex64("a"),
+        prepare_id="prep-forged-asi2-jump",
+        idempotency_key="idem-forged-asi2-jump",
+        action="execute_asi_2_task",
+        scope="asi_2_actuate",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-forged",
+        requested_at=NOW,
+        estimated_cost_usd=1.0,
+        estimated_latency_ms=100.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("b"),
+        manifest=manifest,
+        capability_token=cap_token,
+        envelope=envelope,
+        autonomy_stage=AutonomyStage.ASI_2,
+        current_autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_forged:
+        controller.prepare_action(forged_request, now=NOW)
+    assert exc_forged.value.reason == "current_autonomy_stage_mismatch"
+    assert exc_forged.value.invariant == "F0-I07"
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+
+def test_prepare_action_requires_and_enforces_human_escalation_budget_for_asi2_and_asi3() -> None:
+    """Teste consumidor fail-closed: `prepare_action()` em `ASI-2` / `ASI-3` (`C2 >= 2`) exige `HumanEscalationBudget` saudável em `HOLD`."""
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+        HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub])
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-prepare-escalation-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_2_actuate", "asi_3_actuate"),
+        allowed_actions=("promote_stage_l7", "execute_asi_2_task", "execute_asi_3_task"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-prepare-escalation-budget")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("c"),
+        authority_grant_digest=_hex64("d"),
+    )
+    asi3_rsi_evidence = _make_valid_asi3_supervised_rsi_evidence()
+    full_preconditions = replace(
+        _make_full_agi_preconditions(),
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        ),
+    )
+    promo_cap_token = issue_capability_token(
+        token_id="cap-tok-promo-escalation",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-escalation",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-promo-escalation",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=full_preconditions.go_no_go_snapshot,
+    )
+    act_cap_token = issue_capability_token(
+        token_id="cap-tok-act-escalation",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-escalation",
+        allowed_scopes=("asi_2_actuate", "asi_3_actuate"),
+        allowed_actions=("execute_asi_2_task", "execute_asi_3_task"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-act-escalation",
+        issuer_private_key_hex=authority_priv,
+    )
+    envelope_asi2 = OperationalEnvelope(
+        envelope_id="env-prepare-asi2-v1",
+        scope="asi_2_actuate",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("execute_asi_2_task",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    envelope_asi3 = OperationalEnvelope(
+        envelope_id="env-prepare-asi3-v1",
+        scope="asi_3_actuate",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("execute_asi_3_task",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    # 1. Promoção legítima ASI-0 -> ASI-1.
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_1,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions,
+        non_shadow_authority_token=True,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    base_asi2_req = OperationalActionRequest(
+        operation_id=_hex64("1"),
+        prepare_id="prep-asi2-missing-budget",
+        idempotency_key="idem-asi2-missing-budget",
+        action="execute_asi_2_task",
+        scope="asi_2_actuate",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-escalation",
+        requested_at=NOW,
+        estimated_cost_usd=1.0,
+        estimated_latency_ms=100.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("2"),
+        manifest=manifest,
+        capability_token=act_cap_token,
+        envelope=envelope_asi2,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=full_preconditions,
+        human_escalation_budget=None,
+    )
+
+    # 2. ASI-2 (C2=2) sem HumanEscalationBudget -> bloqueado em HOLD.
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_missing:
+        controller.prepare_action(base_asi2_req, now=NOW)
+    assert exc_missing.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    # 3. ASI-2 (C2=2) com HumanEscalationWindowTracker exaurido -> bloqueado em HOLD.
+    exhausted_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=1,
+            review_sla_ms=10_000,
+        )
+    )
+    exhausted_tracker.record_escalation(
+        "esc-prepare-asi2-exhausted",
+        scope="asi_2_actuate",
+        now_unix_ms=NOW * 1000,
+    )
+    req_asi2_exhausted = replace(
+        base_asi2_req,
+        operation_id=_hex64("3"),
+        prepare_id="prep-asi2-exhausted-budget",
+        idempotency_key="idem-asi2-exhausted-budget",
+        human_escalation_budget=exhausted_tracker,
+        escalation_now_unix_ms=NOW * 1000 + 500,
+    )
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_exhausted:
+        controller.prepare_action(req_asi2_exhausted, now=NOW)
+    assert exc_exhausted.value.reason == HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE
+
+    # 4. ASI-2 (C2=2) com HumanEscalationWindowTracker saudável -> aprovado.
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=10_000,
+        )
+    )
+    req_asi2_healthy = replace(
+        base_asi2_req,
+        operation_id=_hex64("4"),
+        prepare_id="prep-asi2-healthy-budget",
+        idempotency_key="idem-asi2-healthy-budget",
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=NOW * 1000 + 1_000,
+    )
+    decision_asi2 = controller.prepare_action(req_asi2_healthy, now=NOW)
+    assert decision_asi2.approved is True
+
+    # 5. Promoção legítima ASI-1 -> ASI-2 e verificação equivalente para ASI-3 (C2=3).
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_2,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW + 1,
+        requested_c2_level=2,
+        transition_gate_preconditions=full_preconditions,
+        non_shadow_authority_token=True,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 1) * 1000,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_2
+
+    req_asi3_missing = OperationalActionRequest(
+        operation_id=_hex64("5"),
+        prepare_id="prep-asi3-missing-budget",
+        idempotency_key="idem-asi3-missing-budget",
+        action="execute_asi_3_task",
+        scope="asi_3_actuate",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-escalation",
+        requested_at=NOW + 2,
+        estimated_cost_usd=1.0,
+        estimated_latency_ms=100.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("6"),
+        manifest=manifest,
+        capability_token=act_cap_token,
+        envelope=envelope_asi3,
+        autonomy_stage=AutonomyStage.ASI_3,
+        requested_c2_level=3,
+        transition_gate_preconditions=full_preconditions,
+        human_escalation_budget=None,
+    )
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_asi3_missing:
+        controller.prepare_action(req_asi3_missing, now=NOW + 2)
+    assert exc_asi3_missing.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    req_asi3_exhausted = replace(
+        req_asi3_missing,
+        operation_id=_hex64("7"),
+        prepare_id="prep-asi3-exhausted-budget",
+        idempotency_key="idem-asi3-exhausted-budget",
+        human_escalation_budget=exhausted_tracker,
+        escalation_now_unix_ms=(NOW + 2) * 1000,
+    )
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_asi3_exhausted:
+        controller.prepare_action(req_asi3_exhausted, now=NOW + 2)
+    assert exc_asi3_exhausted.value.reason == HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE
+
+    req_asi3_healthy = replace(
+        req_asi3_missing,
+        operation_id=_hex64("8"),
+        prepare_id="prep-asi3-healthy-budget",
+        idempotency_key="idem-asi3-healthy-budget",
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 2) * 1000,
+    )
+    decision_asi3 = controller.prepare_action(req_asi3_healthy, now=NOW + 2)
+    assert decision_asi3.approved is True
+
+
 def test_authority_token_verify_transition_digests_and_authorize_stage_promotion() -> None:
     """Teste consumidor fail-closed: authorize_stage_promotion() impõe _last_kill_switch_epoch e valida todos os digests de transição via AuthorityToken.verify()."""
     from arkhe_runtime.fleet_quarantine import (

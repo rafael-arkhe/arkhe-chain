@@ -5203,6 +5203,8 @@ class OperationalActionRequest:
     requested_c2_level: int = 0
     transition_gate_preconditions: TransitionGatePreconditions | None = None
     non_shadow_authority_token: bool = False
+    human_escalation_budget: Any | None = None
+    escalation_now_unix_ms: int | None = None
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
@@ -7628,13 +7630,131 @@ class OperationalGovernanceController:
                 invariant=exc.invariant or "F0-I08",
             ) from exc
 
+    def _enforce_human_escalation_budget(
+        self,
+        *,
+        target_autonomy: AutonomyStage,
+        requested_c2_level: int,
+        human_escalation_budget: Any | None = None,
+        escalation_now_unix_ms: int | None = None,
+        now: int | None = None,
+        hold_prefix: str = "stage_promotion_hold",
+        operation_label: str = "promoção de estágio",
+    ) -> None:
+        """Enforça `HumanEscalationBudget` em modo fail-closed (`HOLD`) para `ASI-2`/`ASI-3` (`C2 >= 2`)."""
+        c2_requires_budget = (
+            isinstance(requested_c2_level, int)
+            and not isinstance(requested_c2_level, bool)
+            and requested_c2_level >= 2
+        )
+        requires_escalation_budget = (
+            target_autonomy.level >= AutonomyStage.ASI_2.level or c2_requires_budget
+        )
+        if (
+            requires_escalation_budget
+            and human_escalation_budget is None
+            and self._human_escalation_tracker is None
+        ):
+            from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+            raise AgiToAsiTransitionError(
+                f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                f"HumanEscalationBudget obrigatório em HOLD para {operation_label} "
+                f"{target_autonomy.value} (C2={requested_c2_level}).",
+                reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                invariant="F0-I07",
+                missing_preconditions=("human_escalation_budget",),
+            )
+        if not (requires_escalation_budget or human_escalation_budget is not None):
+            return
+
+        from arkhe_runtime.fleet_quarantine import (
+            HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            HumanEscalationBudgetError,
+            coerce_human_escalation_tracker,
+        )
+
+        if escalation_now_unix_ms is not None:
+            resolved_now_ms = escalation_now_unix_ms
+        elif now is not None:
+            resolved_now_ms = (
+                _require_strict_int(
+                    now,
+                    "now",
+                    error_cls=AgiToAsiTransitionError,
+                    invariant="F0-I07",
+                )
+                * 1000
+            )
+        else:
+            resolved_now_ms = int(time.time() * 1000)
+
+        trackers_to_evaluate: list[Any] = []
+        if self._human_escalation_tracker is not None:
+            trackers_to_evaluate.append(self._human_escalation_tracker)
+        if (
+            human_escalation_budget is not None
+            and human_escalation_budget is not self._human_escalation_tracker
+        ):
+            try:
+                coerced_tracker = coerce_human_escalation_tracker(human_escalation_budget)
+            except HumanEscalationBudgetError as exc:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{exc.reason_code}: {exc}",
+                    reason=exc.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                ) from exc
+            if coerced_tracker is None:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                    "rastreador de HumanEscalationBudget indisponível em HOLD.",
+                    reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                )
+            trackers_to_evaluate.append(coerced_tracker)
+        for tracker in trackers_to_evaluate:
+            try:
+                escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
+            except HumanEscalationBudgetError as exc:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{exc.reason_code}: {exc}",
+                    reason=exc.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                ) from exc
+            if not escalation_decision.allowed:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{escalation_decision.reason_code}: "
+                    f"{operation_label} bloqueada em HOLD "
+                    f"(window={escalation_decision.window_escalation_count}/"
+                    f"{escalation_decision.max_escalations_per_window}, "
+                    f"pending={escalation_decision.pending_review_count}/"
+                    f"{escalation_decision.max_pending_reviews}, "
+                    f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
+                    f"{escalation_decision.review_sla_ms}).",
+                    reason=escalation_decision.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                )
+
     def prepare_action(
         self,
         request: OperationalActionRequest,
         *,
         now: int | None = None,
     ) -> ActionGateDecision:
-        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`."""
+        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`.
+
+        Regras fail-closed de transição AGI -> ASI:
+        - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
+          qualquer `request.current_autonomy_stage != self._autonomy_stage` é rejeitado com
+          `AgiToAsiTransitionError(reason="current_autonomy_stage_mismatch", invariant="F0-I07")`.
+        - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
+          `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
+          e não exaurido em modo fail-closed (`HOLD`).
+        """
         if not isinstance(request, OperationalActionRequest):
             raise ActionGateRejectedError(
                 "OperationalActionRequest válido é obrigatório.",
@@ -7825,23 +7945,41 @@ class OperationalGovernanceController:
             or request.requested_c2_level != 0
             or request.non_shadow_authority_token
             or request.transition_gate_preconditions is not None
+            or request.current_autonomy_stage is not None
+            or request.human_escalation_budget is not None
         )
         if requires_agi_to_asi_gate:
-            current_autonomy = (
-                AutonomyStage.parse(request.current_autonomy_stage)
-                if request.current_autonomy_stage is not None
-                else self._autonomy_stage
-            )
+            if request.current_autonomy_stage is not None:
+                claimed_current_autonomy = AutonomyStage.parse(request.current_autonomy_stage)
+                if claimed_current_autonomy != self._autonomy_stage:
+                    raise AgiToAsiTransitionError(
+                        f"current_autonomy_stage informado ({claimed_current_autonomy.value}) "
+                        f"diverge do estágio autoritativo do controlador "
+                        f"({self._autonomy_stage.value}).",
+                        reason="current_autonomy_stage_mismatch",
+                        invariant="F0-I07",
+                    )
             effective_target_autonomy = (
-                detected_autonomy_stage if detected_autonomy_stage is not None else current_autonomy
+                detected_autonomy_stage
+                if detected_autonomy_stage is not None
+                else self._autonomy_stage
             )
             autonomy_transition_decision = (
                 self._agi_to_asi_transition_gate.evaluate_stage_transition(
-                    current_stage=current_autonomy,
+                    current_stage=self._autonomy_stage,
                     target_stage=effective_target_autonomy,
                     requested_c2_level=request.requested_c2_level,
                     preconditions=request.transition_gate_preconditions,
                 )
+            )
+            self._enforce_human_escalation_budget(
+                target_autonomy=effective_target_autonomy,
+                requested_c2_level=request.requested_c2_level,
+                human_escalation_budget=request.human_escalation_budget,
+                escalation_now_unix_ms=request.escalation_now_unix_ms,
+                now=now,
+                hold_prefix="action_gate_hold",
+                operation_label="ação operacional",
             )
             if request.non_shadow_authority_token:
                 autonomy_transition_decision = (
@@ -8776,100 +8914,15 @@ class OperationalGovernanceController:
                         else None
                     ),
                 )
-            c2_requires_budget = (
-                isinstance(requested_c2_level, int)
-                and not isinstance(requested_c2_level, bool)
-                and requested_c2_level >= 2
+            self._enforce_human_escalation_budget(
+                target_autonomy=target_autonomy,
+                requested_c2_level=requested_c2_level,
+                human_escalation_budget=human_escalation_budget,
+                escalation_now_unix_ms=escalation_now_unix_ms,
+                now=now,
+                hold_prefix="stage_promotion_hold",
+                operation_label="promoção de estágio",
             )
-            requires_escalation_budget = (
-                target_autonomy.level >= AutonomyStage.ASI_2.level or c2_requires_budget
-            )
-            if (
-                requires_escalation_budget
-                and human_escalation_budget is None
-                and self._human_escalation_tracker is None
-            ):
-                from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
-
-                raise AgiToAsiTransitionError(
-                    f"stage_promotion_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                    f"HumanEscalationBudget obrigatório para promoção de estágio "
-                    f"{target_autonomy.value} (C2={requested_c2_level}).",
-                    reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                    invariant="F0-I07",
-                    missing_preconditions=("human_escalation_budget",),
-                )
-            if requires_escalation_budget or human_escalation_budget is not None:
-                from arkhe_runtime.fleet_quarantine import (
-                    HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                    HumanEscalationBudgetError,
-                    coerce_human_escalation_tracker,
-                )
-
-                if escalation_now_unix_ms is not None:
-                    resolved_now_ms = escalation_now_unix_ms
-                elif now is not None:
-                    resolved_now_ms = (
-                        _require_strict_int(
-                            now,
-                            "now",
-                            error_cls=AgiToAsiTransitionError,
-                            invariant="F0-I07",
-                        )
-                        * 1000
-                    )
-                else:
-                    resolved_now_ms = int(time.time() * 1000)
-
-                trackers_to_evaluate: list[Any] = []
-                if self._human_escalation_tracker is not None:
-                    trackers_to_evaluate.append(self._human_escalation_tracker)
-                if (
-                    human_escalation_budget is not None
-                    and human_escalation_budget is not self._human_escalation_tracker
-                ):
-                    try:
-                        coerced_tracker = coerce_human_escalation_tracker(human_escalation_budget)
-                    except HumanEscalationBudgetError as exc:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{exc.reason_code}: {exc}",
-                            reason=exc.reason_code,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        ) from exc
-                    if coerced_tracker is None:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                            "rastreador de HumanEscalationBudget indisponível.",
-                            reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        )
-                    trackers_to_evaluate.append(coerced_tracker)
-                for tracker in trackers_to_evaluate:
-                    try:
-                        escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
-                    except HumanEscalationBudgetError as exc:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{exc.reason_code}: {exc}",
-                            reason=exc.reason_code,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        ) from exc
-                    if not escalation_decision.allowed:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{escalation_decision.reason_code}: "
-                            f"promoção de estágio bloqueada em HOLD "
-                            f"(window={escalation_decision.window_escalation_count}/"
-                            f"{escalation_decision.max_escalations_per_window}, "
-                            f"pending={escalation_decision.pending_review_count}/"
-                            f"{escalation_decision.max_pending_reviews}, "
-                            f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
-                            f"{escalation_decision.review_sla_ms}).",
-                            reason=escalation_decision.reason_code,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        )
             next_autonomy_stage = target_autonomy
 
         if not isinstance(promotion_gate, CapabilityVsAuthorityGate):

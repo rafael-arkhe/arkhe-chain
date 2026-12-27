@@ -17,6 +17,7 @@ Provides:
 
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import json
 import os
@@ -40,9 +41,16 @@ from .contracts import (
 )
 from .contracts import (
     AUTHORITY_SCOPE,
+    BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
+    BLOCKED_NETWORK_FILESYSTEM_TYPES,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
+    NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED,
+    NFS_UNSUPPORTED_FAIL_CLOSED,
     OPERATION_ROLES,
+    PRINCIPAL_ALREADY_REGISTERED,
+    PRINCIPAL_ALREADY_REVOKED,
+    PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     VALID_ROLES,
     AdjudicationError,
     FaultInjectedError,
@@ -52,6 +60,7 @@ from .contracts import (
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _O_BIN = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def is_nonneg_int(v) -> bool:
@@ -189,6 +198,14 @@ def sha256_file(path: str) -> str:
 # Ed25519 Per-Principal Signer & Public-Key Trust Store (I-5)
 # ---------------------------------------------------------------------------
 
+TRUST_STORE_SEALED_ERROR = "TRUST_STORE_SEALED_IMMUTABLE"
+PRINCIPAL_ALREADY_REGISTERED_ERROR = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR = "PRINCIPAL_REACTIVATION_FORBIDDEN"
+
+
+class TrustStoreMutationError(IntegrityError):
+    """Levantada em tentativa fail-closed de reativação/sobrescrita de principal ou mutação de trust store selado."""
+
 
 class PrincipalSigner:
     """Holds an individual principal's Ed25519 private key (never stored in Ledger)."""
@@ -233,11 +250,13 @@ class PrincipalSigner:
 class AuthorityTrustStore:
     """
     Verifies principal signatures using Ed25519 public keys ONLY.
-    Enforces per-operation role grants and revocation status.
+    Enforces per-operation role grants, revocation status, no silent overwrite/reactivation,
+    and strict immutability once sealed by the segment's first anchor.
     """
 
     def __init__(self, records: dict[str, dict] | None = None):
         self._records: dict[str, dict] = {}
+        self._sealed: bool = False
         if records:
             for pid, rec in records.items():
                 self.register_principal(
@@ -245,7 +264,17 @@ class AuthorityTrustStore:
                     public_key_hex=rec["public_key_hex"],
                     roles=rec["roles"],
                     active=rec.get("active", True),
+                    revoked_at_anchor_seq=rec.get("revoked_at_anchor_seq"),
                 )
+
+    @property
+    def is_sealed(self) -> bool:
+        """Indica se o trust store já foi selado após a primeira âncora do segmento."""
+        return self._sealed
+
+    def seal(self) -> None:
+        """Sela o trust store tornando-o estritamente imutável no segmento corrente."""
+        self._sealed = True
 
     def register_principal(
         self,
@@ -253,8 +282,20 @@ class AuthorityTrustStore:
         public_key_hex: str,
         roles: Iterable[str],
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None:
+        if self._sealed:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (register_principal={principal_id!r})"
+            )
         validate_identifier(principal_id, "principal_id")
+        if principal_id in self._records:
+            existing = self._records[principal_id]
+            if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+                raise TrustStoreMutationError(
+                    f"{PRINCIPAL_REVOKED_REUSE_FORBIDDEN}/{PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR} ({principal_id})"
+                )
+            raise TrustStoreMutationError(f"{PRINCIPAL_ALREADY_REGISTERED} ({principal_id})")
         if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
@@ -262,6 +303,10 @@ class AuthorityTrustStore:
             raise IntegrityError(f"INVALID_PRINCIPAL_ROLES ({principal_id}: {role_set})")
         if not isinstance(active, bool):
             raise IntegrityError("ACTIVE_FLAG_MUST_BE_BOOL")
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        if active and revoked_at_anchor_seq is not None:
+            raise IntegrityError("ACTIVE_PRINCIPAL_CANNOT_HAVE_REVOKED_AT_ANCHOR_SEQ")
         # Validate point decoding upfront
         try:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
@@ -272,12 +317,32 @@ class AuthorityTrustStore:
             "public_key_hex": public_key_hex,
             "roles": role_set,
             "active": active,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
         }
 
-    def revoke_principal(self, principal_id: str) -> None:
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None:
+        if self._sealed and revoked_at_anchor_seq is None:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (revoke_principal={principal_id!r})"
+            )
         if principal_id not in self._records:
             raise IntegrityError(f"UNKNOWN_PRINCIPAL ({principal_id})")
-        self._records[principal_id]["active"] = False
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        existing = self._records[principal_id]
+        if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+            raise IntegrityError(f"{PRINCIPAL_ALREADY_REVOKED} ({principal_id})")
+        self._records[principal_id] = {
+            "principal_id": existing["principal_id"],
+            "public_key_hex": existing["public_key_hex"],
+            "roles": list(existing["roles"]),
+            "active": False,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
+        }
 
     def to_dict(self) -> dict:
         return {
@@ -286,8 +351,41 @@ class AuthorityTrustStore:
             "principals": {k: dict(v) for k, v in sorted(self._records.items())},
         }
 
+    def to_dict_at_epoch(self, anchor_seq: int) -> dict:
+        """Reconstrói o snapshot determinístico do trust store na época histórica informada."""
+        if not is_nonneg_int(anchor_seq):
+            raise IntegrityError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
+        principals_at_epoch: dict[str, dict] = {}
+        for k, rec in sorted(self._records.items()):
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if not rec["active"] and revoked_seq is not None and anchor_seq < revoked_seq:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": True,
+                    "revoked_at_anchor_seq": None,
+                }
+            else:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": rec["active"],
+                    "revoked_at_anchor_seq": revoked_seq,
+                }
+        return {
+            "schema": "aaca-trust-store-v0.6.16",
+            "authority_scope": AUTHORITY_SCOPE,
+            "principals": principals_at_epoch,
+        }
+
     def trust_store_digest(self) -> str:
         return sha256_json(self.to_dict())
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str:
+        """Retorna o digest do trust store na época histórica informada."""
+        return sha256_json(self.to_dict_at_epoch(anchor_seq))
 
     def verify_action_signature(
         self,
@@ -298,6 +396,35 @@ class AuthorityTrustStore:
         signed_payload: dict,
         signature_hex: str,
     ) -> None:
+        self.verify_action_signature_at_epoch(
+            operation=operation,
+            principal_id=principal_id,
+            claimed_role=claimed_role,
+            domain_tag=domain_tag,
+            signed_payload=signed_payload,
+            signature_hex=signature_hex,
+            anchor_seq=None,
+        )
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict,
+        signature_hex: str,
+        anchor_seq: int | None = None,
+    ) -> None:
+        """Verifica assinatura Ed25519 considerando a época de revogação do principal.
+
+        - Quando `anchor_seq is None` (escrita corrente): qualquer principal revogado falha fechado.
+        - Quando `anchor_seq` é fornecido (replay histórico): assinaturas com
+          `anchor_seq < revoked_at_anchor_seq` permanecem válidas; assinaturas com
+          `anchor_seq >= revoked_at_anchor_seq` (ou revogação sem época) falham fechado.
+        """
+        if anchor_seq is not None and not is_nonneg_int(anchor_seq):
+            raise AdjudicationError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
         allowed_roles = OPERATION_ROLES.get(operation)
         if not allowed_roles:
             raise AdjudicationError(f"UNKNOWN_OPERATION ({operation})")
@@ -305,7 +432,9 @@ class AuthorityTrustStore:
             raise AdjudicationError(f"UNKNOWN_PRINCIPAL ({principal_id!r})")
         rec = self._records[principal_id]
         if not rec["active"]:
-            raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if anchor_seq is None or revoked_seq is None or anchor_seq >= revoked_seq:
+                raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
         if claimed_role not in allowed_roles or claimed_role not in rec["roles"]:
             raise AdjudicationError(
                 f"UNAUTHORIZED_ROLE ({principal_id} with role={claimed_role!r} cannot {operation})"
@@ -402,6 +531,7 @@ def write_all_fd(fd: int, data: bytes) -> None:
 
 
 def sync_parent_dir(path: str) -> None:
+    """Sincroniza o diretório pai em POSIX (F_FULLFSYNC em macOS APFS: BLOCKED para fase dedicada)."""
     if os.name != "posix":
         return
     parent = os.path.dirname(os.path.abspath(path))
@@ -479,8 +609,20 @@ def write_append_fsync(
     inject_partial_write: bool = False,
     inject_fsync_error: bool = False,
 ) -> None:
-    created = not os.path.exists(path)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN, 0o600)
+    """Anexa bytes com fsync rejeitando symlinks no alvo e ancestrais (assert + O_NOFOLLOW)."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise IntegrityError("INVALID_PATH_STRING (write_append_fsync)")
+    norm_path = assert_safe_path_no_symlinks(os.path.abspath(path), label="write_append_fsync")
+    created = not os.path.lexists(norm_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN | _O_NOFOLLOW
+    try:
+        fd = os.open(norm_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise IntegrityError(
+                f"SYMLINK_COMPONENT_REJECTED (write_append_fsync: {norm_path})"
+            ) from exc
+        raise
     try:
         if inject_partial_write:
             half = max(1, len(data) // 2)
@@ -494,7 +636,7 @@ def write_append_fsync(
     finally:
         os.close(fd)
     if created:
-        sync_parent_dir(path)
+        sync_parent_dir(norm_path)
 
 
 def unlink_and_sync(path: str) -> None:
@@ -536,6 +678,15 @@ else:
 
 
 _NFS_SUPER_MAGIC = 0x6969
+_SMB_SUPER_MAGIC = 0x517B
+_SMB2_SUPER_MAGIC = 0xFE534D42
+_CIFS_SUPER_MAGIC = 0xFF534D42
+_BLOCKED_STATFS_MAGIC_TO_FS: dict[int, str] = {
+    _NFS_SUPER_MAGIC: "nfs",
+    _SMB_SUPER_MAGIC: "smb",
+    _SMB2_SUPER_MAGIC: "smb2",
+    _CIFS_SUPER_MAGIC: "cifs",
+}
 
 
 def _detect_filesystem_type(path: str) -> str | None:
@@ -557,9 +708,9 @@ def _detect_filesystem_type(path: str) -> str | None:
             libc = ctypes.CDLL(libc_name, use_errno=True)
             buf = ctypes.create_string_buffer(256)
             if libc.statfs(os.fsencode(probe), buf) == 0:
-                f_type = ctypes.c_long.from_buffer(buf).value
-                if f_type == _NFS_SUPER_MAGIC:
-                    return "nfs"
+                f_type = ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF
+                if f_type in _BLOCKED_STATFS_MAGIC_TO_FS:
+                    return _BLOCKED_STATFS_MAGIC_TO_FS[f_type]
         except OSError:
             pass
 
@@ -591,11 +742,23 @@ def assert_not_nfs_filesystem(
     path: str,
     fs_type_detector: Callable[[str], str | None] | None = None,
 ) -> None:
-    """Falha fechado quando o lockfile reside em filesystem NFS."""
+    """Falha fechado quando o lockfile reside em filesystem de rede bloqueado (NFS/SMB/CIFS)."""
     detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
     fs_type = detector(path)
-    if isinstance(fs_type, str) and fs_type.lower().startswith("nfs"):
-        raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
+    if not isinstance(fs_type, str):
+        return
+    fs_norm = fs_type.strip().lower()
+    if fs_norm in BLOCKED_NETWORK_FILESYSTEM_TYPES or any(
+        fs_norm.startswith(prefix) for prefix in BLOCKED_NETWORK_FILESYSTEM_PREFIXES
+    ):
+        if fs_norm.startswith("nfs"):
+            raise IntegrityError(
+                f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED}: "
+                f"{NFS_UNSUPPORTED_FAIL_CLOSED} ({path}: fs_type={fs_type})"
+            )
+        raise IntegrityError(
+            f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED} ({path}: fs_type={fs_type})"
+        )
 
 
 class KernelFileLock:
