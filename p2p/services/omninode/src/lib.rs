@@ -1,7 +1,6 @@
 pub mod admission;
 pub mod health;
 pub mod libp2p_transport;
-pub mod prover;
 pub mod router_config;
 pub mod server;
 pub mod storage;

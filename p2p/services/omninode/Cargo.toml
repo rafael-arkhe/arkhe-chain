@@ -24,7 +24,6 @@ arkhe-omninode-client.workspace = true
 arkhe-openclaw.workspace = true
 arkhe-consensus-core.workspace = true
 arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
-arkhe-sp1-prover.workspace = true
 arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }
 async-trait = { workspace = true, optional = true }
 futures = "0.3"

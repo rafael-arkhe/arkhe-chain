@@ -262,7 +262,6 @@ dependencies = [
  "rand 0.8.8",
  "risc0-zkvm",
  "serde",
- "sp1-zkvm",
  "thiserror",
 ]
 
@@ -1781,23 +1780,6 @@ dependencies = [
  "p3-symmetric",
  "serde",
  "sha2",
-]
-
-[[package]]
-name = "sp1-zkvm"
-version = "5.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6247de4d980d1f3311fa877cc5d2d3b7e111258878c8196a8bb9728aec98c8c"
-dependencies = [
- "cfg-if",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "lazy_static",
- "libm",
- "rand 0.8.8",
- "sha2",
- "sp1-lib",
- "sp1-primitives",
 ]
 
 [[package]]
