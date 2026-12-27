@@ -1865,6 +1865,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         )
         self.assertFalse(res_low["ok"])
         self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_low["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_THRESHOLD_EXCEEDED, res_low["error_codes"])
 
         # 2. HHI declarado divergente (mesmo abaixo de max_hhi_bps) deve falhar fechado.
         forged_drift = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
