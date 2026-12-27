@@ -54,6 +54,8 @@ std::optional<torch::Tensor> import_ipc_tensor(py::bytes data) {
 }
 
 py::bytes export_ipc_tensor(size_t ptr, ssize_t nbytes) {
+    TORCH_CHECK(
+        ptr != 0 && nbytes > 0, "export_ipc_tensor requires non-null ptr and positive nbytes, got ptr=", (void *)ptr, ", nbytes=", nbytes);
     // ACL 要求被导出的地址 2MB 对齐，否则 aclrtIpcMemGetExportKey 返回
     // ACL_ERROR_RT_DRV_INTERNAL_ERROR(507899)，且不区分大小写仅看地址。
     // 生产环境 KV cache 均为大块分配，天然对齐；这里显式校验以便快速定位。
@@ -86,8 +88,9 @@ static size_t round_up_page_size(size_t sz) {
 }
 
 std::optional<torch::Tensor> alloc_tensor(ssize_t size) {
+    TORCH_CHECK_GT(size, 0) << "alloc_tensor requires positive size, got " << size;
     void *ptr = nullptr;
-    aclError ret = aclrtMalloc(&ptr, round_up_page_size(size), ACL_MEM_MALLOC_HUGE_FIRST);
+    aclError ret = aclrtMalloc(&ptr, round_up_page_size(static_cast<size_t>(size)), ACL_MEM_MALLOC_HUGE_FIRST);
     if (ret == ACL_SUCCESS && ptr != nullptr) {
         LOG_INFO("aclrtMalloc: allocated NPU memory of size {} at {}", size, ptr);
         return {make_from_blob(

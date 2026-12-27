@@ -19,6 +19,7 @@ const CONSTITUTION: &str = include_str!("../../camada0/CONSTITUTION-v1.json");
 const MANDATE_ENGINEERING: &str = include_str!("../../camada0/MANDATE-engineering-v1.json");
 const MANDATE_EVIDENCE: &str = include_str!("../../camada0/MANDATE-evidence-v1.json");
 const TRUST_STORE: &str = include_str!("../../camada0/DEV-TRUST-STORE.json");
+const TRUST_REGISTRY: &str = include_str!("../../trust-registry/public-keys.json");
 
 /// Inside every window of the committed files.
 const NOW: i64 = 1_795_200_000;
@@ -363,6 +364,204 @@ fn the_constitution_digest_the_mandates_cite_is_the_committed_one() {
     }
 }
 
+const COMMITTED_TRUST_REGISTRY: &str = include_str!("../../trust-registry/public-keys.json");
+
+#[allow(clippy::too_many_arguments)]
+fn build_trust_registry_fixture(
+    org_a: &str,
+    org_b: &str,
+    jurisdiction_a: &str,
+    jurisdiction_b: &str,
+    min_distinct_orgs: u32,
+    min_distinct_jurisdictions: u32,
+    revocation_epoch: u64,
+    snapshot_issued_at: i64,
+    snapshot_ttl_seconds: u64,
+) -> (
+    arkhe_governance::policy_bundle::GovernanceTrustRegistry,
+    Vec<arkhe_governance::policy_bundle::QuorumApproval>,
+) {
+    use arkhe_governance::policy_bundle::{
+        CustodyModel, GovernanceTrustRegistry, QuorumApproval, TrustedGovernanceKey,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signer_a = SigningKey::from_bytes(&[11u8; 32]);
+    let signer_b = SigningKey::from_bytes(&[22u8; 32]);
+    let registry = GovernanceTrustRegistry {
+        version: 2,
+        registry_id: "camada0-test-registry".into(),
+        threshold: 2,
+        min_distinct_orgs,
+        min_distinct_jurisdictions,
+        revocation_epoch,
+        snapshot_issued_at,
+        snapshot_ttl_seconds,
+        keys: vec![
+            TrustedGovernanceKey {
+                key_id: "key-a".into(),
+                public_key: signer_a.verifying_key().to_bytes(),
+                active: true,
+                policy_ids: vec!["arkhe-constitution".into()],
+                valid_from_ms: (NOW - 3_600) * 1_000,
+                valid_until_ms: (NOW + 86_400) * 1_000,
+                org_id: org_a.into(),
+                custody_model: CustodyModel::IndependentCustodian,
+                jurisdiction: jurisdiction_a.into(),
+            },
+            TrustedGovernanceKey {
+                key_id: "key-b".into(),
+                public_key: signer_b.verifying_key().to_bytes(),
+                active: true,
+                policy_ids: vec!["arkhe-constitution".into()],
+                valid_from_ms: (NOW - 3_600) * 1_000,
+                valid_until_ms: (NOW + 86_400) * 1_000,
+                org_id: org_b.into(),
+                custody_model: CustodyModel::HsmQuorum,
+                jurisdiction: jurisdiction_b.into(),
+            },
+        ],
+    };
+    let registry_digest = registry.digest();
+    let approvals = [("key-a", &signer_a), ("key-b", &signer_b)]
+        .into_iter()
+        .map(|(key_id, signer)| {
+            let msg = format!("approval:{}:{}", registry_digest.to_hex(), key_id);
+            QuorumApproval {
+                key_id: key_id.into(),
+                signature_hex: hex::encode(signer.sign(msg.as_bytes()).to_bytes()),
+            }
+        })
+        .collect();
+    (registry, approvals)
+}
+
+#[test]
+fn quorum_from_same_org_fails_institutional_separation() {
+    use arkhe_governance::policy_bundle::TrustRegistryError;
+
+    // 2-de-2 chaves distintas em jurisdições diferentes, mas sob o mesmo org_id:
+    // redundância de custódia não pode passar como separação institucional.
+    let (registry, approvals) =
+        build_trust_registry_fixture("org-alpha", "org-alpha", "BR", "CH", 2, 2, 5, NOW, 3_600);
+    let digest = registry.digest();
+    let result = registry.verify_quorum("arkhe-constitution", &approvals, digest, 5, NOW, |id| {
+        format!("approval:{}:{}", digest.to_hex(), id).into_bytes()
+    });
+    assert_eq!(
+        result,
+        Err(TrustRegistryError::InsufficientInstitutionalSeparation {
+            required: 2,
+            found: 1,
+        })
+    );
+}
+
+#[test]
+fn quorum_from_single_jurisdiction_fails_diversity_policy() {
+    use arkhe_governance::policy_bundle::TrustRegistryError;
+
+    // 2 organizações distintas, mas na mesma jurisdição quando a política exige >= 2.
+    let (registry, approvals) =
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "BR", 2, 2, 5, NOW, 3_600);
+    let digest = registry.digest();
+    let result = registry.verify_quorum("arkhe-constitution", &approvals, digest, 5, NOW, |id| {
+        format!("approval:{}:{}", digest.to_hex(), id).into_bytes()
+    });
+    assert_eq!(
+        result,
+        Err(TrustRegistryError::InsufficientJurisdictionalDiversity {
+            required: 2,
+            found: 1,
+        })
+    );
+
+    // Quando a política torna a diversidade jurisdicional opcional (min_distinct_jurisdictions = 1),
+    // o mesmo quórum multi-org passa.
+    let (optional_registry, optional_approvals) =
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "BR", 2, 1, 5, NOW, 3_600);
+    let optional_digest = optional_registry.digest();
+    let verified = optional_registry
+        .verify_quorum(
+            "arkhe-constitution",
+            &optional_approvals,
+            optional_digest,
+            5,
+            NOW,
+            |id| format!("approval:{}:{}", optional_digest.to_hex(), id).into_bytes(),
+        )
+        .expect("política com min_distinct_jurisdictions=1 aceita mesma jurisdição");
+    assert_eq!(verified.distinct_orgs, 2);
+    assert_eq!(verified.distinct_jurisdictions, 1);
+}
+
+#[test]
+fn expired_snapshot_or_stale_revocation_epoch_is_rejected() {
+    use arkhe_governance::policy_bundle::TrustRegistryError;
+
+    let (registry, approvals) =
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "CH", 2, 2, 4, NOW, 3_600);
+    let digest = registry.digest();
+    let msg = |id: &str| format!("approval:{}:{}", digest.to_hex(), id).into_bytes();
+
+    // Época de revogação abaixo do piso pinado é recusada.
+    assert_eq!(
+        registry.verify_quorum("arkhe-constitution", &approvals, digest, 5, NOW, msg),
+        Err(TrustRegistryError::StaleRevocationEpoch {
+            pinned_min_epoch: 5,
+            found_epoch: 4,
+        })
+    );
+
+    // Fronteira exata do TTL (`now == snapshot_issued_at + snapshot_ttl_seconds`) ainda é válida.
+    let verified = registry
+        .verify_quorum(
+            "arkhe-constitution",
+            &approvals,
+            digest,
+            4,
+            NOW + 3_600,
+            msg,
+        )
+        .expect("fronteira inclusiva do TTL deve passar");
+    assert_eq!(verified.revocation_epoch, 4);
+
+    // Um segundo após o TTL (`now > snapshot_issued_at + snapshot_ttl_seconds`) é recusado.
+    assert_eq!(
+        registry.verify_quorum(
+            "arkhe-constitution",
+            &approvals,
+            digest,
+            4,
+            NOW + 3_601,
+            msg,
+        ),
+        Err(TrustRegistryError::SnapshotExpired {
+            snapshot_issued_at: NOW,
+            snapshot_ttl_seconds: 3_600,
+            now: NOW + 3_601,
+        })
+    );
+}
+
+#[test]
+fn committed_unprovisioned_trust_registry_parses_v2_and_fails_closed() {
+    use arkhe_governance::policy_bundle::GovernanceTrustRegistry;
+
+    let registry: GovernanceTrustRegistry = serde_json::from_str(COMMITTED_TRUST_REGISTRY)
+        .expect("public-keys.json deve aderir ao esquema v2");
+    assert_eq!(registry.version, 2);
+    assert_eq!(
+        registry.registry_id,
+        "UNPROVISIONED-INDEPENDENT-GOVERNANCE-REGISTRY"
+    );
+    assert!(registry.keys.is_empty());
+    assert!(
+        registry.validate().is_err(),
+        "registro não provisionado deve falhar fechado"
+    );
+}
+
 #[test]
 fn a_mandate_cannot_exceed_constitution_jurisdictions() {
     let (constitution, digest) = constitution();
@@ -504,6 +703,72 @@ fn an_empty_or_invalid_constitution_jurisdiction_is_refused() {
     let mut valid_multi = base;
     valid_multi.jurisdictions = vec!["BR".into(), "US".into(), "EU".into()];
     assert_eq!(valid_multi.validate(), Ok(()));
+}
+
+#[test]
+fn stale_revocation_epoch_or_expired_trust_snapshot_is_rejected() {
+    let registry_doc: Value =
+        serde_json::from_str(TRUST_REGISTRY).expect("committed trust registry parses");
+    let revocation_epoch = registry_doc["revocation_epoch"]
+        .as_u64()
+        .expect("trust registry must declare monotonic revocation_epoch");
+    let snapshot_ttl_seconds = registry_doc["snapshot_ttl_seconds"]
+        .as_u64()
+        .expect("trust registry must declare snapshot_ttl_seconds");
+    assert!(snapshot_ttl_seconds > 0);
+
+    let constitution = bundle(CONSTITUTION);
+    let fresh_store = trust_store()
+        .with_revocation_epoch(revocation_epoch)
+        .with_snapshot_ttl(NOW - 60, snapshot_ttl_seconds);
+    assert!(constitution
+        .verify_with_revocation_epoch(
+            &fresh_store,
+            1,
+            revocation_epoch,
+            SignaturePolicy::Required,
+            NOW,
+        )
+        .is_ok());
+
+    // Rollback ou snapshot com revocation_epoch abaixo do piso monotônico exigido: rejeitado.
+    assert_eq!(
+        constitution.verify_with_revocation_epoch(
+            &fresh_store,
+            1,
+            revocation_epoch + 1,
+            SignaturePolicy::Required,
+            NOW,
+        ),
+        Err(PolicyBundleError::StaleRevocationEpoch)
+    );
+    let store_with_higher_floor = fresh_store
+        .clone()
+        .with_min_revocation_epoch(revocation_epoch + 1);
+    assert_eq!(
+        constitution.verify(&store_with_higher_floor, 1, SignaturePolicy::Required, NOW),
+        Err(PolicyBundleError::StaleRevocationEpoch)
+    );
+
+    // Snapshot expirado (exatamente no limite do TTL e além dele): rejeitado fail-closed.
+    let expired_at = NOW - i64::try_from(snapshot_ttl_seconds).expect("ttl fits i64");
+    let expired_store = trust_store()
+        .with_revocation_epoch(revocation_epoch)
+        .with_snapshot_ttl(expired_at, snapshot_ttl_seconds);
+    assert_eq!(
+        constitution.verify_with_revocation_epoch(
+            &expired_store,
+            1,
+            revocation_epoch,
+            SignaturePolicy::Required,
+            NOW,
+        ),
+        Err(PolicyBundleError::SnapshotExpired)
+    );
+    assert_eq!(
+        constitution.verify(&expired_store, 1, SignaturePolicy::Required, NOW + 1),
+        Err(PolicyBundleError::SnapshotExpired)
+    );
 }
 
 #[test]

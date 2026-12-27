@@ -227,12 +227,22 @@ interface ISafetyPlane is IGuardianHierarchy {
 }
 
 /// @title ISafetyPlaneV2
-/// @notice Extensão retrocompatível de `ISafetyPlane` com consulta `effectiveMaxGas` por modelo.
+/// @notice Extensão retrocompatível de `ISafetyPlane` com consulta `effectiveMaxGas` por modelo
+///         e contabilização econômica de gás consumido por janela temporal.
 interface ISafetyPlaneV2 is ISafetyPlane {
     /// @notice Retorna o limite efetivo de gás (`modelMaxGas[modelId]` ou `defaultMaxGas`) para `IChatModel.chat`.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.
-    /// @return maxGas Teto de gás configurado (0 indica ausência de teto explícito).
+    /// @return maxGas Teto de gás configurado (0 é rejeitado em modo fail-closed pelo ActionGate).
     function effectiveMaxGas(bytes32 modelId) external view returns (uint256 maxGas);
+
+    /// @notice Retorna o orçamento padrão de gás por janela temporal (`0` indica sem teto econômico padrão).
+    function defaultWindowGasBudget() external view returns (uint256);
+
+    /// @notice Contabiliza o gás efetivamente consumido por `IChatModel.chat` na janela temporal atual.
+    /// @dev Deve ser chamada exclusivamente pelo `authorizedGate` após a invocação bem-sucedida de `chat()`.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param gasUsed Quantidade de gás consumida durante `IChatModel.chat`.
+    function recordGasConsumption(bytes32 modelId, uint256 gasUsed) external;
 }
 
 /// @title ISafetyPlaneV3
