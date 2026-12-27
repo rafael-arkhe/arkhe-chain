@@ -21,7 +21,17 @@ void pymodule_init(pybind11::module &m) {
 
     py::class_<GraphHandle>(m, "GraphHandle")
         .def(py::init<py::object>(), py::arg("graph"), "Wrap a captured platform graph; raw handles are extracted per platform.")
-        .def("get_event_record_nodes", &GraphHandle::get_event_record_nodes, "Event-record nodes of the captured graph.")
+        .def(
+            "get_event_record_nodes",
+            [](const py::object &self) {
+                const auto &graph = self.cast<const GraphHandle &>();
+                auto nodes = graph.get_event_record_nodes();
+                for (auto &node : nodes) {
+                    node.retain_graph_owner(self);
+                }
+                return nodes;
+            },
+            "Event-record nodes of the captured graph.")
         .def(
             "__eq__", [](const GraphHandle &self, const GraphHandle &other) { return self == other; }, py::is_operator(),
             "Whether both handles refer to the same graph.")
