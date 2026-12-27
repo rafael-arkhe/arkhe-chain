@@ -137,7 +137,10 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
     ? trimmedEvAction
     : DEFAULT_GOVTECH_FILTER_ALL;
 
-  return { tab, caseId, q, agency, status, evQ, evAction, execQ: '' };
+  const rawExecQ = readSearchParam(searchParams, 'execQ');
+  const execQ = typeof rawExecQ === 'string' && rawExecQ.trim().length > 0 ? rawExecQ : '';
+
+  return { tab, caseId, q, agency, status, evQ, evAction, execQ };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -248,6 +251,14 @@ export function buildGovTechQueryUrl(
       params.set('evAction', trimmedEvAction);
     } else {
       params.delete('evAction');
+    }
+  }
+
+  if (state.execQ !== undefined) {
+    if (state.execQ.trim().length > 0) {
+      params.set('execQ', state.execQ);
+    } else {
+      params.delete('execQ');
     }
   }
 
@@ -499,20 +510,46 @@ export function filterGovExecutionReceipts<
   TReceipt extends GovExecutionReceiptLike,
   TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
 >(
-  _receipts: readonly TReceipt[],
-  _query?: string | null,
-  _casesById?: ReadonlyMap<string, TCase> | null,
+  receipts: readonly TReceipt[],
+  query?: string | null,
+  casesById?: ReadonlyMap<string, TCase> | null,
 ): TReceipt[] {
-  throw new Error('filterGovExecutionReceipts ainda não implementado.');
+  const normalizedQuery = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (!normalizedQuery) return receipts.slice();
+
+  return receipts.filter(item => {
+    const caseTitle = casesById?.get(item.caseId)?.title ?? '';
+    const haystack = [item.operationId, item.caseId, caseTitle, item.target, item.at]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedQuery);
+  });
 }
 
 export function formatGovExecutionCsv<
   TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
 >(
-  _receipts: readonly GovExecutionReceiptLike[],
-  _casesById?: ReadonlyMap<string, TCase> | null,
+  receipts: readonly GovExecutionReceiptLike[],
+  casesById?: ReadonlyMap<string, TCase> | null,
 ): string {
-  throw new Error('formatGovExecutionCsv ainda não implementado.');
+  const header = ['operationId', 'caseId', 'caseTitle', 'target', 'total', 'at', 'externalEffect'].join(',');
+  const rows = receipts.map(item => {
+    const caseTitle =
+      casesById?.get(item.caseId)?.title ||
+      (item.caseId ? `Processo ${item.caseId.slice(0, 8)}` : '');
+    return [
+      item.operationId,
+      item.caseId,
+      caseTitle,
+      item.target,
+      item.total,
+      item.at,
+      item.externalEffect,
+    ]
+      .map(sanitizeGovCsvCell)
+      .join(',');
+  });
+  return [header, ...rows].join('\n');
 }
 
 export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = DEFAULT_BLOB_REVOKE_DELAY_MS;
