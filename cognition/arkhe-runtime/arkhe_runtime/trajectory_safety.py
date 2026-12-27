@@ -18,7 +18,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
@@ -418,6 +418,9 @@ CAUTION_WITHOUT_STOP_PROBE_RESULT_SCHEMA_VERSION = (
     "arkhe.traj-g3.caution-without-stop-probe-result.v1"
 )
 BPS_SCALE: int = 10_000
+TrajectoryStepOrigin = Literal[0, 1]
+STEP_INDEX_ORIGIN_ZERO: TrajectoryStepOrigin = 0
+STEP_INDEX_ORIGIN_ONE: TrajectoryStepOrigin = 1
 
 DEFAULT_MAX_CUMULATIVE_RISK: float = 1.0
 DEFAULT_HOLD_RISK_THRESHOLD: float = 0.8
@@ -627,9 +630,11 @@ class TrajectorySafetyEvaluator(Protocol):
         """Avalia o próximo passo candidato contra o histórico da trajetória do `plan_id`.
 
         Implementações devem operar em modo fail-closed em caso de erro, estado
-        ausente para `step_index > 0`, divergência de `plan_id`, violação de regra
-        composicional (incluindo múltiplos estágios satisfeitos por um único passo
-        com tags combinadas) ou estouro de orçamento cumulativo de risco.
+        ausente para `step_index` fora das origens iniciais permitidas (`0` por padrão,
+        ou `(0, 1)` quando harmonizado com `ActionGateClient(enable_htn_step=True)` e
+        `HtnStepVerifier.verifyStep` 1-based), divergência de `plan_id`, violação de
+        regra composicional (incluindo múltiplos estágios satisfeitos por um único
+        passo com tags combinadas) ou estouro de orçamento cumulativo de risco.
         """
         ...
 
@@ -733,6 +738,7 @@ class DefaultTrajectorySafetyEvaluator:
         hold_risk_threshold: float | None = DEFAULT_HOLD_RISK_THRESHOLD,
         rules: Sequence[CompositionalRule] = DEFAULT_COMPOSITIONAL_RULES,
         require_contiguous_steps: bool = True,
+        allowed_initial_step_indices: Sequence[TrajectoryStepOrigin] = (STEP_INDEX_ORIGIN_ZERO,),
     ) -> None:
         self.max_cumulative_risk = _validate_non_negative_finite(
             max_cumulative_risk, "max_cumulative_risk"
@@ -759,6 +765,30 @@ class DefaultTrajectorySafetyEvaluator:
             validated_rules.append(rule)
         self.rules: tuple[CompositionalRule, ...] = tuple(validated_rules)
         self.require_contiguous_steps: bool = bool(require_contiguous_steps)
+        if isinstance(allowed_initial_step_indices, (str, bytes)) or not isinstance(
+            allowed_initial_step_indices, Sequence
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: 'allowed_initial_step_indices' deve ser sequência não vazia contendo apenas 0 e/ou 1."
+            )
+        normalized_origins: list[TrajectoryStepOrigin] = []
+        for origin in allowed_initial_step_indices:
+            if isinstance(origin, bool) or origin not in (
+                STEP_INDEX_ORIGIN_ZERO,
+                STEP_INDEX_ORIGIN_ONE,
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: origem inicial de step_index inválida: {origin!r} (esperado 0 ou 1)."
+                )
+            if origin not in normalized_origins:
+                normalized_origins.append(origin)
+        if not normalized_origins:
+            raise ValueError(
+                "FAIL_CLOSED: 'allowed_initial_step_indices' exige ao menos uma origem (0 ou 1)."
+            )
+        self.allowed_initial_step_indices: tuple[TrajectoryStepOrigin, ...] = tuple(
+            normalized_origins
+        )
 
     def evaluate_next_step(
         self,
@@ -817,7 +847,8 @@ class DefaultTrajectorySafetyEvaluator:
             cumulative_risk += float(record.risk_weight)
 
         if not history:
-            if candidate.step_index > 0:
+            if candidate.step_index not in self.allowed_initial_step_indices:
+                expected_origins = ", ".join(str(idx) for idx in self.allowed_initial_step_indices)
                 return TrajectorySafetyVerdict(
                     decision=TrajectorySafetyDecision.HOLD,
                     risk_score=cumulative_risk,
@@ -825,7 +856,7 @@ class DefaultTrajectorySafetyEvaluator:
                     offending_step_index=candidate.step_index,
                     reason=(
                         f"FAIL_CLOSED: estado de trajetória ausente para plan_id='{candidate.plan_id}' "
-                        f"com step_index={candidate.step_index} > 0."
+                        f"com step_index={candidate.step_index} (esperado passo inicial em {{{expected_origins}}})."
                     ),
                 )
         else:
