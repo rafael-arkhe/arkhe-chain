@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1043,6 +1045,75 @@ class ReleaseGatesTests(unittest.TestCase):
                 "nos filtros pull_request.paths e push.paths."
             ),
         )
+
+    def test_tcb_process_isolation_and_lazy_behavioral_redteam_localizer(self) -> None:
+        """Falha se import behavioral_redteam poluir sys.modules ou se TCB perder isolamento de processo."""
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; "
+                    f"sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+                    "import behavioral_redteam as br; "
+                    "import verify_release_evidence as vre; "
+                    "leaked = [m for m in sys.modules if m == 'arkhe_runtime' or m.startswith('arkhe_runtime.')]; "
+                    "assert not leaked, f'import behavioral_redteam injetou arkhe_runtime em sys.modules: {leaked[:5]}'; "
+                    "assert not hasattr(br, '_LOCALIZE_RISK_STEP'), "
+                    "'_LOCALIZE_RISK_STEP eager não deve existir em nível de módulo'; "
+                    "vre.assert_verifier_tcb_isolated(); "
+                    "loc1 = br.get_trajectory_localizer(); "
+                    "loc2 = br.get_trajectory_localizer(); "
+                    "assert callable(loc1) and loc1 is loc2; "
+                    "assert loc1.__module__ == 'arkhe_runtime.eval_harness.trajectory_claim_registry'; "
+                    "assert any(m == 'arkhe_runtime' or m.startswith('arkhe_runtime.') for m in sys.modules)"
+                ),
+            ],
+            cwd=ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            probe.returncode,
+            0,
+            msg=f"stdout={probe.stdout}\nstderr={probe.stderr}",
+        )
+
+        monolithic_re = re.compile(r"unittest\s+discover\s+-s\s+scripts/tests\s+-v\b")
+        isolated_release_re = re.compile(
+            r"""unittest\s+discover\s+-s\s+scripts/tests\s+-p\s+['"]test_\*release_\*\.py['"]\s+-v\b"""
+        )
+        for rel_path in (
+            "Makefile",
+            ".github/workflows/ci.yml",
+            ".github/workflows/monorepo-ci.yml",
+        ):
+            content = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIsNone(
+                monolithic_re.search(content),
+                msg=(
+                    f"{rel_path} não pode executar `unittest discover -s scripts/tests -v` monolítico "
+                    "misturando test_*release_*.py com test_behavioral_redteam.py/test_check_ai_release.py."
+                ),
+            )
+            self.assertIsNotNone(
+                isolated_release_re.search(content),
+                msg=(
+                    f"{rel_path} deve executar `test_*release_*.py` em processo Python isolado "
+                    "para manter assert_verifier_tcb_isolated() fail-closed."
+                ),
+            )
+            self.assertIn(
+                "not fnmatch.fnmatch",
+                content,
+                msg=(
+                    f"{rel_path} deve executar as demais suítes de scripts/tests em processo separado "
+                    "excluindo test_*release_*.py."
+                ),
+            )
 
 
 if __name__ == "__main__":

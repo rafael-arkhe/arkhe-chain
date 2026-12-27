@@ -9,6 +9,10 @@ Guardrail "Se eu deletar isto, qual teste falha?":
 - Se o hook `unified-release-manifest-check` for removido de `.pre-commit-config.yaml` ou se
   `scripts/unified_release_packaging.py --check` for removido de `Makefile:verify`,
   `test_release_manifest_check_wired_in_precommit_and_makefile` falha imediatamente.
+- Se qualquer caminho de artefato, `build_paths` ou script de contrato listado em
+  `config/release-manifest.json` ou `scripts/unified_release_packaging.py` deixar de casar com
+  o regex `files:` do hook `unified-release-manifest-check` em `.pre-commit-config.yaml`,
+  `test_precommit_hook_tracks_every_manifest_artifact_path` falha imediatamente.
 - Se `--generate --check --manifest <caminho_externo>` voltar a lançar `ValueError` em
   `relative_to(repo_root)`, `test_generate_and_check_supports_external_manifest_path` falha imediatamente.
 """
@@ -44,12 +48,44 @@ from release_governance_contract import (  # noqa: E402
     verify_release_manifest_checksums,
 )
 
+RELEASE_GOVERNANCE_CONTRACT_REL = "scripts/release_governance_contract.py"
+PRECOMMIT_HOOK_ID = "unified-release-manifest-check"
+
 
 def _load_manifest() -> dict:
     manifest_path = ROOT / RELEASE_MANIFEST_REL
     if not manifest_path.is_file():
         raise AssertionError(f"Manifesto único de release ausente: {manifest_path}")
     return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _load_precommit_hook_fields(hook_id: str) -> dict[str, str] | None:
+    precommit_path = ROOT / ".pre-commit-config.yaml"
+    if not precommit_path.is_file():
+        raise AssertionError(f".pre-commit-config.yaml ausente: {precommit_path}")
+    hook_fields: dict[str, str] | None = None
+    hook_indent: int | None = None
+    for raw_line in precommit_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if hook_fields is None:
+            if stripped == f"- id: {hook_id}":
+                hook_fields = {"id": hook_id}
+                hook_indent = indent
+            continue
+        assert hook_indent is not None
+        if indent <= hook_indent:
+            break
+        key, sep, raw_value = stripped.partition(":")
+        if not sep:
+            continue
+        value = raw_value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        hook_fields[key.strip()] = value
+    return hook_fields
 
 
 def _import_module(module_name: str, rel_path: str):
@@ -202,86 +238,105 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         )
 
         # 2. .pre-commit-config.yaml: deve declarar o hook local `unified-release-manifest-check`.
-        precommit_path = ROOT / ".pre-commit-config.yaml"
-        self.assertTrue(
-            precommit_path.is_file(), msg=f".pre-commit-config.yaml ausente: {precommit_path}"
-        )
-        hook_fields: dict[str, str] | None = None
-        hook_indent: int | None = None
-        for raw_line in precommit_path.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(raw_line) - len(raw_line.lstrip(" "))
-            if hook_fields is None:
-                if stripped == "- id: unified-release-manifest-check":
-                    hook_fields = {"id": "unified-release-manifest-check"}
-                    hook_indent = indent
-                continue
-            assert hook_indent is not None
-            if indent <= hook_indent:
-                break
-            key, sep, raw_value = stripped.partition(":")
-            if not sep:
-                continue
-            value = raw_value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                value = value[1:-1]
-            hook_fields[key.strip()] = value
-
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
         self.assertIsNotNone(
             hook_fields,
-            msg="Hook `unified-release-manifest-check` não encontrado em `.pre-commit-config.yaml`.",
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` não encontrado em `.pre-commit-config.yaml`.",
         )
         assert hook_fields is not None
         self.assertIn(
             expected_check_cmd,
             hook_fields.get("entry", ""),
-            msg=f"Entry inesperada no hook unified-release-manifest-check: {hook_fields!r}",
+            msg=f"Entry inesperada no hook {PRECOMMIT_HOOK_ID}: {hook_fields!r}",
         )
         self.assertEqual(
             hook_fields.get("pass_filenames"),
             "false",
             msg=(
-                "Hook `unified-release-manifest-check` deve definir `pass_filenames: false` "
-                f"({hook_fields!r})."
+                f"Hook `{PRECOMMIT_HOOK_ID}` deve definir `pass_filenames: false` ({hook_fields!r})."
             ),
         )
         self.assertNotIn(
             "manual",
             hook_fields.get("stages", ""),
             msg=(
-                "Hook `unified-release-manifest-check` não pode ficar restrito a "
+                f"Hook `{PRECOMMIT_HOOK_ID}` não pode ficar restrito a "
                 "`stages: [manual]`; deve executar fail-closed em commits normais."
             ),
         )
+
+    def test_precommit_hook_tracks_every_manifest_artifact_path(self) -> None:
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
+        self.assertIsNotNone(
+            hook_fields,
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` não encontrado em `.pre-commit-config.yaml`.",
+        )
+        assert hook_fields is not None
 
         files_regex = hook_fields.get("files")
         self.assertTrue(
             files_regex,
             msg=(
-                "Hook `unified-release-manifest-check` deve definir `files:` cobrindo "
+                f"Hook `{PRECOMMIT_HOOK_ID}` deve definir `files:` cobrindo "
                 f"`{RELEASE_MANIFEST_REL}` e todos os artefatos referenciados no manifesto."
             ),
         )
         assert files_regex is not None
         compiled = re.compile(files_regex)
 
+        # Sonda negativa: o regex não pode ser um catch-all permissivo.
+        self.assertIsNone(
+            compiled.search("packaging/core/crates/untracked-sentinel/Cargo.toml"),
+            msg=(
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` não deve casar com "
+                "caminhos arbitrários fora do manifesto de release."
+            ),
+        )
+
         manifest = _load_manifest()
-        watched_paths = {RELEASE_MANIFEST_REL}
+        manifest_paths: set[str] = set()
         for iface in manifest.get("interfaces", []):
+            for rel_path in iface.get("build_paths", []):
+                if isinstance(rel_path, str) and rel_path:
+                    manifest_paths.add(rel_path)
             for artifact in iface.get("artifacts", []):
                 rel_path = artifact.get("path")
                 if isinstance(rel_path, str) and rel_path:
-                    watched_paths.add(rel_path)
+                    manifest_paths.add(rel_path)
 
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        spec_paths: set[str] = set()
+        for spec in unified.INTERFACE_SPECS:
+            for rel_path in spec.get("build_paths", []):
+                spec_paths.add(rel_path)
+            for _art_id, rel_path, _kind in spec.get("artifacts", []):
+                spec_paths.add(rel_path)
+
+        self.assertEqual(
+            manifest_paths,
+            spec_paths,
+            msg=(
+                "Divergência de caminhos entre `config/release-manifest.json` e "
+                "`scripts/unified_release_packaging.py::INTERFACE_SPECS`."
+            ),
+        )
+
+        watched_paths = (
+            manifest_paths
+            | spec_paths
+            | {
+                RELEASE_MANIFEST_REL,
+                UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+                RELEASE_GOVERNANCE_CONTRACT_REL,
+            }
+        )
         uncovered = sorted(path for path in watched_paths if compiled.search(path) is None)
         self.assertEqual(
             uncovered,
             [],
             msg=(
-                "O filtro `files:` do hook `unified-release-manifest-check` em "
-                "`.pre-commit-config.yaml` não cobre todos os artefatos do manifesto: "
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` em "
+                "`.pre-commit-config.yaml` não cobre todos os artefatos/contratos do manifesto: "
                 f"{uncovered}"
             ),
         )
