@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "5407c33439481c3119acc60ad7a74369a930db762987724956227557cd7d5787"
+    "manifest_content_sha256": "11661af6ca3699d72f6e32473fa2212217b32f419e885faf8ae3de871a6ed27f"
   },
   "interfaces": [
     {
@@ -29,8 +29,8 @@
           "id": "arkhe-verify-cli-manifest",
           "path": "verification/crates/arkhe-verify-cli/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "f016c7fdf868e8998f6926bfee03dae4d9e472f3acf8c52dfd2912293d18a9b9",
-          "size_bytes": 511
+          "sha256": "19205c8d8581c0be5b8b8a0128e4f5bef31d4703a9505be41a726d96f540ac01",
+          "size_bytes": 599
         },
         {
           "id": "arkhe-provenance-mcp-cli-manifest",
@@ -98,8 +98,8 @@
           "id": "windows-artifact-verifier",
           "path": "packaging/windows/verify-artifacts.py",
           "kind": "verification-script",
-          "sha256": "633d7a5010ff4327fb3ad7f621630ec06b09275ab93f3102402b71282ebb09f1",
-          "size_bytes": 4161
+          "sha256": "e7d0a613d2bca885e9f10db1f75ce05fa6a9422a707b8019abba33197af67ff5",
+          "size_bytes": 8534
         }
       ],
       "smoke_test": {
@@ -368,15 +368,15 @@
           "id": "core-python-sdk",
           "path": "packaging/core/sdk/arkhe_sdk.py",
           "kind": "python-sdk",
-          "sha256": "6b6253ca104b07adf785bf1d5e7cd070004f2cc80b94d775a9a179ca2c75a6b4",
-          "size_bytes": 10141
+          "sha256": "f0b077314935f54ccd48b5794676f1a69107135a28ff935da05a612078455d7b",
+          "size_bytes": 10174
         },
         {
           "id": "cognition-rust-sdk",
           "path": "cognition/arkhe-cognition-sdk/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "c3e57a2e0d4b547ded6e7152829c2046eb67fda06798e155b1094f647054d41b",
-          "size_bytes": 400
+          "sha256": "c22ea96794a649313cc776a65fdb7614758868d6ff6aa9790a9d6497f3c4846d",
+          "size_bytes": 430
         },
         {
           "id": "runtime-client-rust-sdk",

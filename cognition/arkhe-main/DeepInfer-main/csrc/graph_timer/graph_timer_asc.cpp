@@ -4,29 +4,59 @@
 
 namespace deepinfer::graph_timer {
 
-EventHandle::EventHandle() { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
-
-void EventHandle::record(int64_t stream, bool capture_external) const {
+void BorrowedEventView::record(int64_t stream, bool capture_external) const {
     throw std::runtime_error("NPU graph timer primitives are not implemented yet");
 }
 
-void EventHandle::synchronize() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+void BorrowedEventView::synchronize() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
 
-bool EventHandle::query() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+bool BorrowedEventView::query() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
 
-float EventHandle::elapsed_time(const EventHandle &end_event) const {
+float BorrowedEventView::elapsed_time(const BorrowedEventView &end_event) const {
     throw std::runtime_error("NPU graph timer primitives are not implemented yet");
 }
 
-bool EventHandle::operator==(const EventHandle &other) const {
+bool BorrowedEventView::operator==(const BorrowedEventView &other) const {
     throw std::runtime_error("NPU graph timer primitives are not implemented yet");
 }
 
-std::size_t EventHandle::hash() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+bool BorrowedEventView::operator==(const OwnedEventHandle &other) const {
+    throw std::runtime_error("NPU graph timer primitives are not implemented yet");
+}
 
-EventHandle EventRecordNodeHandle::get_event() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+std::size_t BorrowedEventView::hash() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
 
-void EventRecordNodeHandle::set_event(const EventHandle &event) {
+OwnedEventHandle::OwnedEventHandle() { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+
+void OwnedEventHandle::record(int64_t stream, bool capture_external) const {
+    throw std::runtime_error("NPU graph timer primitives are not implemented yet");
+}
+
+void OwnedEventHandle::synchronize() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+
+bool OwnedEventHandle::query() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+
+float OwnedEventHandle::elapsed_time(const OwnedEventHandle &end_event) const {
+    throw std::runtime_error("NPU graph timer primitives are not implemented yet");
+}
+
+BorrowedEventView OwnedEventHandle::view() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+
+bool OwnedEventHandle::operator==(const OwnedEventHandle &other) const {
+    throw std::runtime_error("NPU graph timer primitives are not implemented yet");
+}
+
+bool OwnedEventHandle::operator==(const BorrowedEventView &other) const {
+    throw std::runtime_error("NPU graph timer primitives are not implemented yet");
+}
+
+std::size_t OwnedEventHandle::hash() const { throw std::runtime_error("NPU graph timer primitives are not implemented yet"); }
+
+BorrowedEventView EventRecordNodeHandle::get_event() const {
+    throw std::runtime_error("NPU graph timer primitives are not implemented yet");
+}
+
+void EventRecordNodeHandle::set_event(const OwnedEventHandle &event) {
     throw std::runtime_error("NPU graph timer primitives are not implemented yet");
 }
 

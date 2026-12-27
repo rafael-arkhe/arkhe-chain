@@ -23,6 +23,7 @@ pub const ZKML_PUBLIC_INPUTS_DOMAIN: &[u8] = b"ARKHE:ZKML:INFERENCE_CLAIM:v1";
 
 /// Voucher ML-DSA-65 compatível com o formato CBOR de `arkhe-zkvm-guest::SettlementVoucher`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettlementVoucher {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
@@ -35,6 +36,7 @@ pub struct SettlementVoucher {
 
 /// Entrada de lote de liquidação compatível com `arkhe-zkvm-guest::SettlementBatchInput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettlementBatchInput {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
@@ -47,6 +49,7 @@ pub struct SettlementBatchInput {
 
 /// Conjunto de validadores compatível com `arkhe-zkvm-guest::GuestValidatorSet`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestValidatorSet {
     pub chain_id: String,
     pub epoch: u64,
@@ -57,6 +60,7 @@ pub struct GuestValidatorSet {
 
 /// Voto BFT Ed25519 compatível com `arkhe-zkvm-guest::GuestBftVote`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestBftVote {
     pub chain_id: String,
     pub epoch: u64,
@@ -70,6 +74,7 @@ pub struct GuestBftVote {
 
 /// Certificado de quórum BFT compatível com `arkhe-zkvm-guest::GuestQuorumCertificate`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestQuorumCertificate {
     pub chain_id: String,
     pub epoch: u64,
@@ -83,6 +88,7 @@ pub struct GuestQuorumCertificate {
 
 /// Entrada de verificação de quórum BFT compatível com `arkhe-zkvm-guest::BftQuorumInput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BftQuorumInput {
     pub evm_chain_id: u64,
     pub governance_contract: [u8; 20],
@@ -94,6 +100,7 @@ pub struct BftQuorumInput {
 
 /// Rota de proveniência compatível com `arkhe-zkvm-guest::GuestProvenanceRoute`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[repr(u8)]
 pub enum GuestProvenanceRoute {
     AfirDefault = 0,
@@ -103,6 +110,7 @@ pub enum GuestProvenanceRoute {
 
 /// Colateral Intel TDX DCAP estruturado compatível com `arkhe-zkvm-guest::TdxQuoteCollateralInput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TdxQuoteCollateralInput {
     pub pck_certificate_chain: Vec<u8>,
     pub tcb_info: Vec<u8>,
@@ -118,6 +126,7 @@ pub struct TdxQuoteCollateralInput {
 
 /// Entrada estruturada de verificação ZKML compatível com `arkhe-zkvm-guest::ZkmlVerificationInput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZkmlVerificationInput {
     pub proof_system: String,
     pub verifying_key_digest: [u8; 32],
@@ -127,6 +136,7 @@ pub struct ZkmlVerificationInput {
 
 /// Entrada de reivindicação de inferência compatível com `arkhe-zkvm-guest::InferenceClaimInput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceClaimInput {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
@@ -180,6 +190,7 @@ pub fn zkml_public_inputs_commitment(
 
 /// Requisição unificada enviada via `SP1Stdin::write_vec` ao guest `arkhe-zkvm-guest`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum GuestRequest {
     SettlementBatch(SettlementBatchInput),
     BftQuorum(BftQuorumInput),
@@ -199,6 +210,7 @@ impl GuestRequest {
 
 /// Artefato de prova BN254 Groth16 pronto para submissão em `ArkheZkVerifier.verifyProof`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sp1Groth16Proof {
     /// Escalar BN254 `programVKey` (32 bytes big-endian, `< SNARK_SCALAR_FIELD`).
     pub program_vkey: [u8; 32],

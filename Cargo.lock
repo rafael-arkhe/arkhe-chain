@@ -740,6 +740,7 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-p2p-guard",
  "arkhe-pqc-core",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-verify-primitives",
  "async-trait",
@@ -758,6 +759,8 @@ dependencies = [
  "libp2p-tcp",
  "libp2p-yamux",
  "native-tls",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "p256",
  "reqwest 0.12.28",
  "serde",
@@ -769,6 +772,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -809,6 +815,7 @@ dependencies = [
  "arkhe-verify-core",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -869,11 +876,13 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "k256",
+ "libc",
  "rand 0.8.8",
  "serde",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -999,6 +1008,7 @@ dependencies = [
 name = "arkhe-evm-governance-hub"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "axum 0.8.9",
  "hex",
  "reqwest 0.12.28",
@@ -1531,6 +1541,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2154,6 +2165,7 @@ dependencies = [
  "hex",
  "libc",
  "opentelemetry",
+ "opentelemetry_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2400,6 +2412,7 @@ dependencies = [
 name = "arkhe-superapp-pilot"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-verify-core",
  "ed25519-dalek",
  "hex",
@@ -2552,7 +2565,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "ureq 2.12.1",
+ "ureq 3.6.0",
 ]
 
 [[package]]

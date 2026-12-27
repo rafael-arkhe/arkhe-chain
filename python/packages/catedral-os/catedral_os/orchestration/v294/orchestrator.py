@@ -49,6 +49,8 @@ class CatedralOSv294:
         seed: int | None = None,
         ledger_path: str | None = None,
         use_ipfs: bool = False,
+        device: str | None = None,
+        allow_numpy_fallback: bool = False,
     ):
         self.nhse = NHSEngine(N=N, kappa=kappa, gamma=gamma, phi_0=phi_0, seed=seed)
         self.decider = NHSEDecider(
@@ -58,6 +60,8 @@ class CatedralOSv294:
             lr=lr,
             gamma=gamma_dqn,
             seed=seed,
+            device=device,
+            allow_numpy_fallback=allow_numpy_fallback,
         )
         self.ledger = IPFSLedger(
             use_ipfs=use_ipfs, local_path=ledger_path, ledger_name="catedral-os-v294"
@@ -141,6 +145,7 @@ class CatedralOSv294:
                 "reward": reward,
                 "kappa": self.nhse.kappa,
                 "loss": loss,
+                "backend": self.decider.backend,
             }
         )
 
@@ -153,6 +158,7 @@ class CatedralOSv294:
             "action": action,
             "cid": cid,
             "loss": loss,
+            "backend": self.decider.backend,
         }
         self.history.append(entry)
         return entry
@@ -233,6 +239,7 @@ class CatedralOSv294:
         rewards = [e["reward"] for e in self.history] if self.history else [0.0]
         return {
             "version": "v294.0",
+            "backend": self.decider.backend,
             "total_steps": len(self.history),
             "final_phi": phis[-1],
             "max_phi": max(phis),
@@ -310,6 +317,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--block", default="ledger/bloco_0838.json")
     parser.add_argument("--use-ipfs", action="store_true")
+    parser.add_argument("--device", default=None, help="Dispositivo PyTorch (ex.: cpu, cuda)")
+    parser.add_argument(
+        "--allow-numpy-fallback",
+        action="store_true",
+        help="Permite política determinística em NumPy quando torch não está instalado",
+    )
     args = parser.parse_args()
 
     osl = CatedralOSv294(
@@ -319,6 +332,8 @@ def main() -> None:
         phi_0=args.phi0,
         seed=args.seed,
         use_ipfs=args.use_ipfs,
+        device=args.device,
+        allow_numpy_fallback=args.allow_numpy_fallback,
     )
     osl.run(steps=args.steps)
     seal = osl.register_block(args.block)

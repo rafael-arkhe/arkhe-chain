@@ -13,7 +13,7 @@ import torch
 from deepinfer import PLATFORM
 
 if TYPE_CHECKING:
-    from deepinfer._C.graph_timer import EventHandle, EventRecordNodeHandle, GraphHandle
+    from deepinfer._C.graph_timer import BorrowedEventView, EventRecordNodeHandle, GraphHandle, OwnedEventHandle
 
 
 class BaseTimer:
@@ -83,7 +83,7 @@ class CUDAGraphTimer(BaseTimer):
 
     def __init__(self) -> None:
         super().__init__()
-        self.events: list[dict[str, tuple[EventHandle, EventHandle, float | None]]] = [{}, {}]
+        self.events: list[dict[str, tuple[OwnedEventHandle, OwnedEventHandle, float | None]]] = [{}, {}]
         """events[buffer][name] -> (start_event, end_event, scale). Buffer 0 is baked into
         captures (eager records also write it); buffer 1 is created at register_graph()."""
         self.graph_bindings: dict[GraphHandle, _CUDAGraphTimerBinding] = {}
@@ -115,9 +115,9 @@ class CUDAGraphTimer(BaseTimer):
         if name not in self.events[0]:  # record in warmup stage
             # Backend events: capture needs record with the external flag, and
             # register_graph() matches record nodes by event identity.
-            from deepinfer._C.graph_timer import EventHandle
+            from deepinfer._C.graph_timer import OwnedEventHandle
 
-            self.events[0][name] = (EventHandle(), EventHandle(), scale)
+            self.events[0][name] = (OwnedEventHandle(), OwnedEventHandle(), scale)
 
         stream = torch.cuda.current_stream().cuda_stream
         is_capturing = torch.cuda.graphs.is_current_stream_capturing()
@@ -133,11 +133,11 @@ class CUDAGraphTimer(BaseTimer):
         if not self.events[0]:
             return
 
-        start_event_to_probe: dict[EventHandle, str] = {}  # buffer-0 start event -> probe name
-        end_event_to_probe: dict[EventHandle, str] = {}  # buffer-0 end event -> probe name
+        start_event_to_probe: dict[BorrowedEventView, str] = {}  # buffer-0 start event view -> probe name
+        end_event_to_probe: dict[BorrowedEventView, str] = {}  # buffer-0 end event view -> probe name
         for name, (start_event, end_event, _) in self.events[0].items():
-            start_event_to_probe[start_event] = name
-            end_event_to_probe[end_event] = name
+            start_event_to_probe[start_event.view()] = name
+            end_event_to_probe[end_event.view()] = name
 
         nodes = graph.get_event_record_nodes()
 
@@ -159,9 +159,9 @@ class CUDAGraphTimer(BaseTimer):
         record_nodes: dict[str, tuple[EventRecordNodeHandle, EventRecordNodeHandle]] = {}
         for name, start_node in start_nodes.items():
             if name not in self.events[1]:
-                from deepinfer._C.graph_timer import EventHandle
+                from deepinfer._C.graph_timer import OwnedEventHandle
 
-                self.events[1][name] = (EventHandle(), EventHandle(), self.events[0][name][2])
+                self.events[1][name] = (OwnedEventHandle(), OwnedEventHandle(), self.events[0][name][2])
             record_nodes[name] = (start_node, end_nodes[name])
 
         self.graph_bindings[graph] = _CUDAGraphTimerBinding(record_nodes=record_nodes)

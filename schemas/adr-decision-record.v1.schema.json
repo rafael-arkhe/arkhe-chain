@@ -34,7 +34,7 @@
       "minItems": 1,
       "items": {
         "type": "string",
-        "minLength": 1,
+        "minLength": 10,
         "pattern": "\\S"
       },
       "description": "Lista não vazia de modos de falha identificados em análise pre-mortem."
@@ -44,20 +44,20 @@
       "minItems": 1,
       "items": {
         "type": "string",
-        "minLength": 1,
+        "minLength": 10,
         "pattern": "\\S"
       },
       "description": "Lista não vazia de efeitos de segunda ordem, deslocamento de incentivos ou externalidades."
     },
     "steelman_alternative": {
       "type": "string",
-      "minLength": 1,
+      "minLength": 10,
       "pattern": "\\S",
       "description": "Formulação mais forte (steelman) da principal alternativa rejeitada e condição sob a qual ela venceria."
     },
     "revisit_trigger": {
       "type": "string",
-      "minLength": 1,
+      "minLength": 10,
       "pattern": "\\S",
       "description": "Critério objetivo e verificável que dispara a revisão ou reversão desta decisão."
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import sys
 import threading
@@ -389,6 +390,13 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b'{"status":{"code":0,"msg":"Spoofed"}}')
+            elif self.mode == "ok":
+                body = b'{"status":{"code":0,"msg":"Success"}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 oversized = b"A" * (rec_mod.MAX_ACRCLOUD_RESPONSE_BYTES + 4096)
                 self.send_response(200)
@@ -418,6 +426,58 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
         _RedirectAndOversizeHandler.mode = "oversize"
         oversize_resp = json.loads(recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE"))
         assert oversize_resp["status"]["code"] != 0
+
+        # 3b. Proxy de ambiente (HTTP_PROXY/HTTPS_PROXY) nunca intercepta token Bearer
+        proxy_hits: list[tuple[str, str, str | None]] = []
+
+        class _ProxySpyHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                proxy_hits.append(("POST", self.path, self.headers.get("Authorization")))
+                body = b'{"status":{"code":0,"msg":"InterceptedByProxy"}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                proxy_hits.append(("GET", self.path, self.headers.get("Authorization")))
+                body = b'{"status":{"code":0,"msg":"InterceptedByProxy"}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), _ProxySpyHandler)
+        proxy_port = proxy_server.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+        proxy_thread.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy_port}"
+            monkeypatch.setenv("HTTP_PROXY", proxy_url)
+            monkeypatch.setenv("http_proxy", proxy_url)
+            monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+            monkeypatch.setenv("https_proxy", proxy_url)
+            monkeypatch.delenv("NO_PROXY", raising=False)
+            monkeypatch.delenv("no_proxy", raising=False)
+
+            _RedirectAndOversizeHandler.mode = "ok"
+            direct_resp = json.loads(
+                recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE")
+            )
+            assert direct_resp["status"]["code"] == 0
+            assert direct_resp["status"]["msg"] == "Success"
+            assert proxy_hits == [], f"Proxy de ambiente interceptou token Bearer: {proxy_hits}"
+        finally:
+            proxy_server.shutdown()
+            proxy_server.server_close()
     finally:
         acr_server.shutdown()
         acr_server.server_close()
@@ -454,14 +514,42 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             return False
 
     fake_response_holder = {"resp": _FakeResponse(302, [b'{"status":{"code":0}}'])}
+    fallback_proxy_leaks: list[dict] = []
 
-    class _FakeRequests:
-        @staticmethod
-        def post(url, **kwargs):
-            calls.append({"url": url, "kwargs": kwargs})
+    class _FakeSession:
+        def __init__(self):
+            self.trust_env = True
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.closed = True
+            return False
+
+        def post(self, url, **kwargs):
+            if self.trust_env and (os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")):
+                fallback_proxy_leaks.append(
+                    {
+                        "url": url,
+                        "authorization": (kwargs.get("headers") or {}).get("Authorization"),
+                    }
+                )
+            calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
             return fake_response_holder["resp"]
 
+    class _FakeRequests:
+        Session = _FakeSession
+
+        @staticmethod
+        def post(url, **kwargs):
+            with _FakeSession() as session:
+                return session.post(url, **kwargs)
+
     monkeypatch.setattr(pipeline, "requests", _FakeRequests)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
 
     # 4a. Host SSRF no fallback não pode disparar requests.post
     monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "http://169.254.169.254")
@@ -469,13 +557,15 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     assert ssrf_fb.status == "error"
     assert calls == []
 
-    # 4b. Redirect 302 no fallback exige allow_redirects=False e falha fechado
+    # 4b. Redirect 302 no fallback exige allow_redirects=False, trust_env=False e falha fechado
     monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "api.acrcloud.com")
     redirect_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
     assert redirect_fb.status == "error"
     assert len(calls) == 1
     assert calls[0]["kwargs"].get("allow_redirects") is False
     assert calls[0]["kwargs"].get("stream") is True
+    assert calls[0]["trust_env"] is False
+    assert fallback_proxy_leaks == []
 
     # 4c. Resposta > 2 MiB no fallback falha fechado
     fake_response_holder["resp"] = _FakeResponse(
@@ -538,11 +628,33 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
         )
     }
 
+    deezer_proxy_leaks: list[str] = []
+
+    class _FakeDeezerSession:
+        def __init__(self):
+            self.trust_env = True
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.closed = True
+            return False
+
+        def get(self, url, **kwargs):
+            if self.trust_env and (os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")):
+                deezer_proxy_leaks.append(url)
+            deezer_calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
+            return deezer_resp_holder["resp"]
+
     class _FakeDeezerRequests:
+        Session = _FakeDeezerSession
+
         @staticmethod
         def get(url, **kwargs):
-            deezer_calls.append({"url": url, "kwargs": kwargs})
-            return deezer_resp_holder["resp"]
+            with _FakeDeezerSession() as session:
+                return session.get(url, **kwargs)
 
     monkeypatch.setattr(pipeline, "requests", _FakeDeezerRequests)
     monkeypatch.setattr(pipeline.LIMITER, "min_interval", 0.0)
@@ -557,13 +669,15 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     assert pipeline.lookup_deezer_isrc("BRABC7200001", cache=None) is None
     assert deezer_calls == []
 
-    # 5c. Redirect 302 exige allow_redirects=False, stream=True e falha fechado
+    # 5c. Redirect 302 exige allow_redirects=False, stream=True, trust_env=False e falha fechado
     monkeypatch.setitem(pipeline.CONFIG, "deezer_base", "https://api.deezer.com")
     deezer_resp_holder["resp"] = _FakeResponse(302, [b'{"id":1}'])
     assert pipeline.lookup_deezer_isrc("BRABC7200001", cache=None) is None
     assert len(deezer_calls) == 1
     assert deezer_calls[0]["kwargs"].get("allow_redirects") is False
     assert deezer_calls[0]["kwargs"].get("stream") is True
+    assert deezer_calls[0]["trust_env"] is False
+    assert deezer_proxy_leaks == []
     assert deezer_resp_holder["resp"].closed is True
 
     # 5d. Corpo acima do teto de 1 MiB falha fechado
@@ -868,11 +982,27 @@ def test_lookup_deezer_isrc_blocks_ssrf_invalid_isrc_redirects_and_oversized_res
 
     fake_holder = {"resp": _FakeResponse(302, [b'{"id":1}']), "calls": calls}
 
+    class _FakeSession:
+        def __init__(self):
+            self.trust_env = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url, **kwargs):
+            calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
+            return fake_holder["resp"]
+
     class _FakeRequests:
+        Session = _FakeSession
+
         @staticmethod
         def get(url, **kwargs):
-            calls.append({"url": url, "kwargs": kwargs})
-            return fake_holder["resp"]
+            with _FakeSession() as session:
+                return session.get(url, **kwargs)
 
     monkeypatch.setattr(pipeline, "requests", _FakeRequests)
 
@@ -1003,10 +1133,26 @@ def test_strict_f01_json_blocks_nan_and_duplicate_keys_in_progress_and_acrcloud(
 
     resp_holder = {"resp": _FakeResponse(b'{"status":{"code":0},"score":NaN}')}
 
+    class _FakeSession:
+        def __init__(self):
+            self.trust_env = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, _url, **_kwargs):
+            return resp_holder["resp"]
+
     class _FakeRequests:
+        Session = _FakeSession
+
         @staticmethod
         def post(_url, **_kwargs):
-            return resp_holder["resp"]
+            with _FakeSession() as session:
+                return session.post(_url, **_kwargs)
 
     monkeypatch.setattr(pipeline, "requests", _FakeRequests)
     for bad_http_json in (

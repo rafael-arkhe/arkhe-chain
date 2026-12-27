@@ -3,39 +3,34 @@
 //! (AKG-CITE-0001 / AKG-CITE-0002).
 
 use std::collections::{HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 use super::{
-    classify_word_entity, has_antonym_inversion_sets, tokenize, Entity, EntityKind, Evidence,
-    Token, CAPITALIZED_STOPWORDS, NEGATION_TOKENS, STOPWORDS_LOWER,
+    canonicalize_citation_text, classify_word_entity, fold_citation_char,
+    has_antonym_inversion_sets, is_invisible_citation_char, tokenize, tokenize_canonical, Entity,
+    EntityKind, Evidence, Token, CAPITALIZED_STOPWORDS, NEGATION_TOKENS, STOPWORDS_LOWER,
 };
 
-fn fold_latin_diacritics_lower(lower: &str) -> String {
-    if lower.is_ascii() {
-        return lower.to_string();
+/// Canonicaliza um token léxico em passagem linear O(N) para comparação de negação,
+/// antônimos, stopwords e cláusulas: aplica NFKD, remove invisíveis e marcas
+/// combinantes (`Mn`), recompõe via NFKC, dobra fullwidth e homóglifos UTS #39
+/// cirílicos/gregos e converte para minúsculas.
+pub(super) fn canonicalize_lexical_token(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
     }
-    let mut out = String::with_capacity(lower.len());
-    for ch in lower.chars() {
-        if ('\u{0300}'..='\u{036f}').contains(&ch) {
-            continue;
+    let mut out = String::with_capacity(input.len());
+    for ch in input
+        .nfkd()
+        .filter(|&c| !is_invisible_citation_char(c) && !crate::is_combining_mark(c))
+        .nfkc()
+    {
+        let folded = crate::fold_confusable_char(fold_citation_char(ch));
+        for lower in folded.to_lowercase() {
+            out.push(lower);
         }
-        let folded = match ch {
-            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
-            'ý' | 'ÿ' => 'y',
-            other => other,
-        };
-        out.push(folded);
     }
     out
-}
-
-pub(super) fn fold_latin_diacritics(input: &str) -> String {
-    fold_latin_diacritics_lower(&input.to_lowercase())
 }
 
 const CLAUSE_BREAK_CONJUNCTIONS: &[&str] = &[
@@ -138,7 +133,8 @@ pub(super) struct AnalyzedText {
 
 impl AnalyzedText {
     pub(super) fn new(text: &str) -> Self {
-        let raw_tokens = tokenize(text);
+        let canonical = canonicalize_citation_text(text);
+        let raw_tokens = tokenize_canonical(&canonical);
         let mut entities = Vec::new();
         let mut keywords = HashSet::new();
         let mut folded_keywords = HashSet::new();
@@ -173,7 +169,7 @@ impl AnalyzedText {
                         entities.push(entity);
                     }
                     let lower = w.to_lowercase();
-                    let folded = fold_latin_diacritics_lower(&lower);
+                    let folded = canonicalize_lexical_token(&lower);
                     if !STOPWORDS_LOWER.contains(&lower.as_str()) {
                         keywords.insert(lower);
                     }
@@ -191,7 +187,7 @@ impl AnalyzedText {
                                 entities.push(entity);
                             }
                             let suffix_lower = suffix.to_lowercase();
-                            let suffix_folded = fold_latin_diacritics_lower(&suffix_lower);
+                            let suffix_folded = canonicalize_lexical_token(&suffix_lower);
                             if !STOPWORDS_LOWER.contains(&suffix_lower.as_str()) {
                                 keywords.insert(suffix_lower);
                             }
@@ -230,7 +226,7 @@ impl AnalyzedText {
         }
 
         let clauses = build_clauses_from_items(items);
-        let lowercased = text.to_lowercase();
+        let lowercased = canonical.to_lowercase();
 
         Self {
             entities,
@@ -328,7 +324,7 @@ pub(super) fn extract_clauses(text: &str) -> Vec<Clause> {
                 }));
             }
             Token::Word(w) => {
-                let folded = fold_latin_diacritics(w);
+                let folded = canonicalize_lexical_token(w);
                 let is_contraction_neg = idx + 2 < raw_tokens.len()
                     && raw_tokens[idx + 1] == Token::Punct('\'')
                     && matches!(&raw_tokens[idx + 2], Token::Word(suffix) if suffix.eq_ignore_ascii_case("t"))

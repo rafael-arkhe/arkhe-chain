@@ -16,6 +16,7 @@ from check_architecture import (  # noqa: E402
     ADR_TEMPLATE_REL_PATH,
     CONNECTOR_BLUEPRINTS_REL_PATH,
     OPENAPI_SPEC_TO_SLO_SERVICE,
+    PLACEHOLDER_DECISION_VALUES,
     PRIORITY_GEOPOLITICAL_ADRS,
     REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS,
     REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS,
@@ -811,6 +812,268 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 ),
                 msg=f"expected Cromwell upper-bound error for confidence_p=1.0, got: {one_errors}",
             )
+
+    def test_adr_032_rejects_placeholder_frontmatter_values(self):
+        """ADRs >= ADR-032 devem rejeitar placeholders (TBD/TODO/N/A/pendente/etc.) e strings < 10 chars no frontmatter."""
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        schema_obj = json.loads(schema_src.read_text(encoding="utf-8"))
+        props = schema_obj["properties"]
+        self.assertEqual(props["premortem_failure_modes"]["items"].get("minLength"), 10)
+        self.assertEqual(props["second_order_effects"]["items"].get("minLength"), 10)
+        self.assertEqual(props["steelman_alternative"].get("minLength"), 10)
+        self.assertEqual(props["revisit_trigger"].get("minLength"), 10)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            adr_path = "docs/adr/ADR-032-placeholders-frontmatter.md"
+            (root / adr_path).parent.mkdir(parents=True, exist_ok=True)
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-032` | Placeholders Frontmatter | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-placeholders-frontmatter.md](ADR-032-placeholders-frontmatter.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            valid_body = _valid_madr_body(
+                "ADR-032 — Placeholders Frontmatter",
+                reversibility="2-way",
+                include_geopolitical_context=True,
+            )
+
+            # 1. Reprodução adversarial direta: TBD, N/A, 'x' e TODO devem falhar fechado.
+            adversarial_fm = (
+                "---\n"
+                "reversibility: reversible\n"
+                "confidence_p: 0.5\n"
+                "premortem_failure_modes:\n"
+                '  - "TBD"\n'
+                "second_order_effects:\n"
+                '  - "N/A"\n'
+                'steelman_alternative: "x"\n'
+                'revisit_trigger: "TODO"\n'
+                "---\n\n"
+            )
+            (root / adr_path).write_text(adversarial_fm + valid_body, encoding="utf-8")
+            adv_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            for field_path in (
+                "$.premortem_failure_modes[0]",
+                "$.second_order_effects[0]",
+                "$.steelman_alternative",
+                "$.revisit_trigger",
+            ):
+                self.assertTrue(
+                    any(
+                        adr_path in err and field_path in err and "length must be >= 10" in err
+                        for err in adv_errors
+                    ),
+                    msg=f"expected minLength >= 10 error at {field_path}, got: {adv_errors}",
+                )
+            for placeholder_path in (
+                "$.premortem_failure_modes[0]",
+                "$.second_order_effects[0]",
+                "$.revisit_trigger",
+            ):
+                self.assertTrue(
+                    any(
+                        adr_path in err and placeholder_path in err and "placeholder" in err
+                        for err in adv_errors
+                    ),
+                    msg=f"expected placeholder error at {placeholder_path}, got: {adv_errors}",
+                )
+
+            # 2. Placeholders com padding de espaços (>= 10 chars brutos) ainda devem ser bloqueados.
+            expected_placeholders = {
+                "tbd",
+                "todo",
+                "n/a",
+                "na",
+                "pendente",
+                "a definir",
+                "nenhum",
+                "nenhuma",
+                "-",
+                "--",
+                "---",
+                "—",
+            }
+            self.assertEqual(set(PLACEHOLDER_DECISION_VALUES), expected_placeholders)
+            for token in sorted(PLACEHOLDER_DECISION_VALUES):
+                padded = f"    {token.upper()}    "
+                if len(padded) < 10:
+                    padded = f"     {token.upper()}     "
+                padded_fm = (
+                    "---\n"
+                    "reversibility: reversible\n"
+                    "confidence_p: 0.65\n"
+                    "premortem_failure_modes:\n"
+                    '  - "Falha real de sincronização entre schema e validador em CI"\n'
+                    "second_order_effects:\n"
+                    '  - "Maior rigor na revisão de novos ADRs sem aumentar falsos positivos"\n'
+                    f'steelman_alternative: "{padded}"\n'
+                    'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+                    "---\n\n"
+                )
+                (root / adr_path).write_text(padded_fm + valid_body, encoding="utf-8")
+                pad_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+                self.assertTrue(
+                    any(
+                        adr_path in err and "$.steelman_alternative" in err and "placeholder" in err
+                        for err in pad_errors
+                    ),
+                    msg=f"expected placeholder rejection for padded {token!r}, got: {pad_errors}",
+                )
+
+            # 3. String curta com padding de espaços ('    x     ') deve falhar fechado.
+            short_padded_fm = (
+                "---\n"
+                "reversibility: reversible\n"
+                "confidence_p: 0.65\n"
+                "premortem_failure_modes:\n"
+                '  - "Falha real de sincronização entre schema e validador em CI"\n'
+                "second_order_effects:\n"
+                '  - "Maior rigor na revisão de novos ADRs sem aumentar falsos positivos"\n'
+                'steelman_alternative: "Validar apenas revisão manual reduz atrito inicial"\n'
+                'revisit_trigger: "    x     "\n'
+                "---\n\n"
+            )
+            (root / adr_path).write_text(short_padded_fm + valid_body, encoding="utf-8")
+            short_pad_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr_path in err and "$.revisit_trigger" in err and "at least 10" in err
+                    for err in short_pad_errors
+                ),
+                msg=f"expected non-whitespace minLength error for padded 'x', got: {short_pad_errors}",
+            )
+
+            # 4. ADR-032 com frontmatter substantivo (>= 10 chars não-placeholder) passa.
+            valid_fm = (
+                "---\n"
+                "reversibility: reversible\n"
+                "confidence_p: 0.75\n"
+                "premortem_failure_modes:\n"
+                '  - "Falha real de sincronização entre schema e validador em CI"\n'
+                "second_order_effects:\n"
+                '  - "Maior rigor na revisão de novos ADRs sem aumentar falsos positivos"\n'
+                'steelman_alternative: "Validar apenas revisão manual reduz atrito inicial"\n'
+                'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+                "---\n\n"
+            )
+            (root / adr_path).write_text(valid_fm + valid_body, encoding="utf-8")
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+    def test_adr_032_rejects_trivial_one_char_section_bodies(self):
+        """ADRs >= ADR-032 devem rejeitar seções obrigatórias com 1 caractere, placeholders ou apenas comentários HTML."""
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        valid_fm = (
+            "---\n"
+            "reversibility: reversible\n"
+            "confidence_p: 0.75\n"
+            "premortem_failure_modes:\n"
+            '  - "Falha real de sincronização entre schema e validador em CI"\n'
+            "second_order_effects:\n"
+            '  - "Maior rigor na revisão de novos ADRs sem aumentar falsos positivos"\n'
+            'steelman_alternative: "Validar apenas revisão manual reduz atrito inicial"\n'
+            'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+            "---\n\n"
+        )
+        mandatory_labels = (
+            "Contexto",
+            "Contexto Geopolítico, Histórico e de Sistemas de Poder",
+            "Decisão",
+            "Alternativas Rejeitadas",
+            "Consequências",
+            "Análise Estrutural, Pre-mortem e Vieses",
+            "Validação e Testes Consumidores",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            adr_path = "docs/adr/ADR-032-secoes-triviais.md"
+            (root / adr_path).parent.mkdir(parents=True, exist_ok=True)
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-032` | Seções Triviais | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-secoes-triviais.md](ADR-032-secoes-triviais.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            # 1. Seções obrigatórias preenchidas com apenas 1 caractere ('x') devem falhar fechado.
+            one_char_doc = (
+                valid_fm
+                + "# ADR-032 — Seções Triviais\n\n"
+                + "Status: Proposto\n"
+                + "Data: 2026-12-27\n"
+                + "Escopo: GLOBAL\n"
+                + "Reversibilidade: 2-way\n\n"
+                + "\n".join(f"## {label}\n\nx\n" for label in mandatory_labels)
+            )
+            (root / adr_path).write_text(one_char_doc, encoding="utf-8")
+            one_char_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            for label in mandatory_labels:
+                self.assertTrue(
+                    any(
+                        adr_path in err and f"'## {label}'" in err and "at least 10" in err
+                        for err in one_char_errors
+                    ),
+                    msg=f"expected substantive content error for section '## {label}', got: {one_char_errors}",
+                )
+
+            # 2. Seções preenchidas apenas com comentários HTML ou listas de placeholders devem falhar fechado.
+            placeholder_and_comment_doc = (
+                valid_fm
+                + "# ADR-032 — Seções com Placeholders e Comentários\n\n"
+                + "Status: Proposto\n"
+                + "Data: 2026-12-27\n"
+                + "Escopo: GLOBAL\n"
+                + "Reversibilidade: 2-way\n\n"
+                + "## Contexto\n\n<!-- comentário HTML longo que não deve contar como conteúdo -->\n\n"
+                + "## Contexto Geopolítico, Histórico e de Sistemas de Poder\n\n- TBD\n- TODO\n- N/A\n- pendente\n\n"
+                + "## Decisão\n\n- a definir\n\n"
+                + "## Alternativas Rejeitadas\n\n- nenhuma\n\n"
+                + "## Consequências\n\n---\n\n"
+                + "## Análise Estrutural, Pre-mortem e Vieses\n\n<!-- preencher depois -->\n—\n\n"
+                + "## Validação e Testes Consumidores\n\n...\n"
+            )
+            (root / adr_path).write_text(placeholder_and_comment_doc, encoding="utf-8")
+            placeholder_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            for label in mandatory_labels:
+                self.assertTrue(
+                    any(
+                        adr_path in err and f"'## {label}'" in err and "at least 10" in err
+                        for err in placeholder_errors
+                    ),
+                    msg=f"expected placeholder/comment rejection for '## {label}', got: {placeholder_errors}",
+                )
+
+            # 3. ADR-032 com seções substantivas (>= 10 caracteres reais) passa.
+            (root / adr_path).write_text(
+                valid_fm
+                + _valid_madr_body(
+                    "ADR-032 — Seções Substantivas",
+                    reversibility="2-way",
+                    include_geopolitical_context=True,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
 
     def test_adr_template_has_epistemic_sections(self):
         """Garante que docs/adr/0000-template.md mantém as quatro seções epistêmicas obrigatórias (fail-closed)."""

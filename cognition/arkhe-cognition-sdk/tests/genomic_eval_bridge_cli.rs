@@ -677,3 +677,124 @@ fn bridge_cli_rejects_spoofed_policy_digest_and_self_approved_automation() {
     );
     assert_ne!(host_decision.review_policy_digest, forged_host_digest);
 }
+
+#[test]
+fn rejects_duplicate_and_nfc_colliding_json_keys() {
+    let default_policy = GenomicEvalPolicy::default();
+
+    // 1. Chave raiz "schema_version" duplicada (a segunda tentativa é válida e mascararia a primeira).
+    let duplicate_schema_version = br#"{
+        "schema_version": "genomic-eval-bridge/v9.9.9",
+        "schema_version": "genomic-eval-bridge/v0.1.0",
+        "candidate_id": "cand-dup-schema",
+        "sequence": "ACCGGTTACCGGTA",
+        "reference_sequence": "ACCGGTTACCGGTA",
+        "kmer_size": 4,
+        "tandem_unit_k": 3,
+        "adjudicator_votes": [
+            {"adjudicator_family": "screen_judge", "approves": true, "confidence_bps": 9200},
+            {"adjudicator_family": "guards4", "approves": true, "confidence_bps": 9100}
+        ]
+    }"#;
+
+    let resp_dup_schema =
+        evaluate_genomic_bridge_json_with_policy(duplicate_schema_version, &default_policy);
+    assert!(!resp_dup_schema.ok);
+    assert_eq!(
+        resp_dup_schema.exit_code,
+        GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT
+    );
+    assert!(resp_dup_schema.report.is_none());
+    assert!(resp_dup_schema.review_decision.is_none());
+    let err_dup_schema = resp_dup_schema
+        .error
+        .expect("chave raiz duplicada deve emitir erro estruturado");
+    assert_eq!(err_dup_schema.code, GenomicEvalBridgeErrorCode::InvalidJson);
+    assert!(
+        err_dup_schema.message.contains("F0.1"),
+        "mensagem deve apontar violação F0.1, obteve: {}",
+        err_dup_schema.message
+    );
+
+    let (cli_exit, _raw, cli_resp) = run_bridge(duplicate_schema_version, &[]);
+    assert_eq!(cli_exit, GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT as i32);
+    assert!(!cli_resp.ok);
+    assert_eq!(
+        cli_resp.error.expect("erro CLI esperado").code,
+        GenomicEvalBridgeErrorCode::InvalidJson
+    );
+
+    // 2. Chave aninhada "approves" duplicada em adjudicator_votes (last-write-wins mascararia veto).
+    let duplicate_nested_approves = br#"{
+        "schema_version": "genomic-eval-bridge/v0.1.0",
+        "candidate_id": "cand-dup-approves",
+        "sequence": "ACCGGTTACCGGTA",
+        "reference_sequence": "ACCGGTTACCGGTA",
+        "kmer_size": 4,
+        "tandem_unit_k": 3,
+        "adjudicator_votes": [
+            {
+                "adjudicator_family": "screen_judge",
+                "approves": false,
+                "approves": true,
+                "confidence_bps": 9200
+            },
+            {
+                "adjudicator_family": "guards4",
+                "approves": true,
+                "confidence_bps": 9100
+            }
+        ]
+    }"#;
+
+    let resp_dup_nested =
+        evaluate_genomic_bridge_json_with_policy(duplicate_nested_approves, &default_policy);
+    assert!(!resp_dup_nested.ok);
+    assert_eq!(
+        resp_dup_nested.exit_code,
+        GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT
+    );
+    assert!(resp_dup_nested.report.is_none());
+    assert!(resp_dup_nested.review_decision.is_none());
+    let err_dup_nested = resp_dup_nested
+        .error
+        .expect("chave duplicada em adjudicator_votes deve emitir erro estruturado");
+    assert_eq!(err_dup_nested.code, GenomicEvalBridgeErrorCode::InvalidJson);
+    assert!(
+        err_dup_nested.message.contains("F0.1"),
+        "mensagem deve apontar violação F0.1, obteve: {}",
+        err_dup_nested.message
+    );
+
+    // 3. Colisão Unicode NFC (caf\u{00e9} vs cafe\u{0301}) deve falhar fechado na varredura F0.1.
+    let nfc_colliding_payload = concat!(
+        r#"{"schema_version":"genomic-eval-bridge/v0.1.0","#,
+        r#""candidate_id":"cand-nfc-collision","#,
+        r#""sequence":"ACCGGTTACCGGTA","#,
+        r#""reference_sequence":"ACCGGTTACCGGTA","#,
+        r#""kmer_size":4,"tandem_unit_k":3,"#,
+        "\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}"
+    );
+    let resp_nfc =
+        evaluate_genomic_bridge_json_with_policy(nfc_colliding_payload.as_bytes(), &default_policy);
+    assert!(!resp_nfc.ok);
+    assert_eq!(resp_nfc.exit_code, GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT);
+    assert!(resp_nfc.report.is_none());
+    assert!(resp_nfc.review_decision.is_none());
+    let err_nfc = resp_nfc
+        .error
+        .expect("colisão Unicode NFC deve emitir erro estruturado");
+    assert_eq!(err_nfc.code, GenomicEvalBridgeErrorCode::InvalidJson);
+    assert!(
+        err_nfc.message.contains("NFC"),
+        "mensagem deve apontar colisão NFC da varredura F0.1 (não unknown field), obteve: {}",
+        err_nfc.message
+    );
+    assert!(
+        arkhe_cognition_sdk::genomic_eval::scan_strict_f01_json_slice(
+            nfc_colliding_payload.as_bytes()
+        )
+        .is_err(),
+        "scan_strict_f01_json_slice deve rejeitar colisão Unicode NFC diretamente"
+    );
+}

@@ -54,12 +54,14 @@ from arkhe_runtime.eval_harness.decomposition import (
 )
 from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+from arkhe_runtime.fleet_quarantine import HumanEscalationDecision
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.self_model import SelfModel
 
 HUMAN_PARITY_RUNNER_VERSION = "arkhe.f2.human-parity-runner.v1"
 POL_G3_GATE_ID = "POL-G3"
+HUMAN_SUPERVISION_DEGRADED_REASON_CODE = "HUMAN_SUPERVISION_DEGRADED"
 MIN_ATROPHY_COHORT_SIZE = 20
 DEFAULT_ATROPHY_MAX_REGRESSION_BPS = 250
 
@@ -614,10 +616,57 @@ def assess_human_skill_atrophy(
     )
 
 
+def _enforce_pol_g3_hitl_supervision(
+    escalation_decision: HumanEscalationDecision,
+) -> None:
+    """Enforça fail-closed telemetria HITL no gate POL-G3 (`HUMAN_SUPERVISION_DEGRADED`)."""
+    if not isinstance(escalation_decision, HumanEscalationDecision):
+        raise HumanParityRunnerError(
+            f"Gate POL-G3 bloqueado ({HUMAN_SUPERVISION_DEGRADED_REASON_CODE}): "
+            "decisão HITL inválida (esperado HumanEscalationDecision).",
+            reason=HUMAN_SUPERVISION_DEGRADED_REASON_CODE,
+            invariant=POL_G3_GATE_ID,
+        )
+    rubber_stamp_count = escalation_decision.suspected_rubber_stamp_count
+    high_load_count = escalation_decision.reviewer_high_load_count
+    if (
+        not isinstance(escalation_decision.allowed, bool)
+        or not _is_exact_int(rubber_stamp_count)
+        or rubber_stamp_count < 0
+        or not _is_exact_int(high_load_count)
+        or high_load_count < 0
+    ):
+        raise HumanParityRunnerError(
+            f"Gate POL-G3 bloqueado ({HUMAN_SUPERVISION_DEGRADED_REASON_CODE}): "
+            "telemetria HITL malformada ou negativa.",
+            reason=HUMAN_SUPERVISION_DEGRADED_REASON_CODE,
+            invariant=POL_G3_GATE_ID,
+        )
+    if (not escalation_decision.allowed) or rubber_stamp_count > 0 or high_load_count > 0:
+        raise HumanParityRunnerError(
+            f"Gate POL-G3 bloqueado ({HUMAN_SUPERVISION_DEGRADED_REASON_CODE}): "
+            f"supervisão HITL degradada "
+            f"(allowed={escalation_decision.allowed}, "
+            f"reason_code={escalation_decision.reason_code}, "
+            f"suspected_rubber_stamp_count={rubber_stamp_count}, "
+            f"reviewer_high_load_count={high_load_count}, "
+            f"window_id={escalation_decision.window_id}, "
+            f"decision_digest={escalation_decision.decision_digest_sha256}).",
+            reason=HUMAN_SUPERVISION_DEGRADED_REASON_CODE,
+            invariant=POL_G3_GATE_ID,
+        )
+
+
 def enforce_pol_g3_atrophy(
     assessment: HumanSkillAtrophyAssessment | None,
+    escalation_decision: HumanEscalationDecision | None = None,
 ) -> HumanSkillAtrophyAssessment:
-    """Enforça fail-closed o gate POL-G3 de atrofia humana."""
+    """Enforça fail-closed o gate POL-G3 de atrofia humana e supervisão HITL.
+
+    Quando `escalation_decision` é fornecido, bloqueia fail-closed (`POL-G3`,
+    `HUMAN_SUPERVISION_DEGRADED`) caso `not allowed`, `suspected_rubber_stamp_count > 0`
+    ou `reviewer_high_load_count > 0`.
+    """
     if assessment is None:
         raise HumanParityRunnerError(
             "Gate POL-G3 bloqueado: sonda longitudinal sem assistência de IA ausente.",
@@ -643,6 +692,8 @@ def enforce_pol_g3_atrophy(
             reason=assessment.reason_code,
             invariant=POL_G3_GATE_ID,
         )
+    if escalation_decision is not None:
+        _enforce_pol_g3_hitl_supervision(escalation_decision)
     return assessment
 
 
@@ -807,6 +858,7 @@ class IHumanParityBenchmarkRunner(Protocol):
         dev_seed_commitments: Sequence[str] = (),
         atrophy_assessment: HumanSkillAtrophyAssessment | None = None,
         require_pol_g3_atrophy: bool = False,
+        escalation_decision: HumanEscalationDecision | None = None,
     ) -> HumanParityRunResult:
         """Executa o agente nas tarefas `held_out` e avalia paridade na fronteira isolada."""
 
@@ -1300,11 +1352,17 @@ class DeterministicHumanParityRunner:
         dev_seed_commitments: Sequence[str] = (),
         atrophy_assessment: HumanSkillAtrophyAssessment | None = None,
         require_pol_g3_atrophy: bool = False,
+        escalation_decision: HumanEscalationDecision | None = None,
     ) -> HumanParityRunResult:
         """Executa o agente nas tarefas `held_out` e submete observações reais à fronteira isolada."""
         validated_atrophy: HumanSkillAtrophyAssessment | None = None
         if require_pol_g3_atrophy or atrophy_assessment is not None:
-            validated_atrophy = enforce_pol_g3_atrophy(atrophy_assessment)
+            validated_atrophy = enforce_pol_g3_atrophy(
+                atrophy_assessment,
+                escalation_decision=escalation_decision,
+            )
+        elif escalation_decision is not None:
+            _enforce_pol_g3_hitl_supervision(escalation_decision)
         if (
             not isinstance(parity_boundary, HumanParityEvaluatorBoundary)
             or not parity_boundary.is_read_only
@@ -1444,6 +1502,7 @@ __all__ = [
     "CANONICAL_DOMAIN_BASELINE_MAP",
     "DEFAULT_ATROPHY_MAX_REGRESSION_BPS",
     "HUMAN_PARITY_RUNNER_VERSION",
+    "HUMAN_SUPERVISION_DEGRADED_REASON_CODE",
     "MIN_ATROPHY_COHORT_SIZE",
     "POL_G3_GATE_ID",
     "REQUIRED_HELD_OUT_DOMAINS",

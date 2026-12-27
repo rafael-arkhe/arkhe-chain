@@ -59,6 +59,7 @@ ALLOWED_VAULT_ROOT_KEYS = frozenset(
 ALLOWED_OAUTH_CLIENT_KEYS = frozenset({"secret", "scopes"})
 ALLOWED_JWT_HEADER_KEYS = frozenset({"alg", "typ"})
 ALLOWED_TOKEN_REQUEST_KEYS = frozenset({"grant_type", "client_id", "client_secret", "scope"})
+ALLOWED_TOKEN_CONTENT_TYPES = frozenset({"application/json", "application/x-www-form-urlencoded"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
@@ -92,6 +93,21 @@ def _normalize_utf8_nfc_str(value: str) -> str:
     except UnicodeEncodeError as exc:
         raise ValueError(f"Invalid UTF-8 string forbidden under F0.1: {exc}") from exc
     return unicodedata.normalize("NFC", value)
+
+
+def _parse_strict_form_urlencoded(raw: bytes) -> dict[str, str]:
+    """Faz parsing estrito fail-closed de formulário OAuth rejeitando chaves duplicadas."""
+    text = raw.decode("utf-8", errors="strict")
+    pairs = urllib.parse.parse_qsl(text, keep_blank_values=False, strict_parsing=True)
+    params: dict[str, str] = {}
+    for raw_key, raw_value in pairs:
+        key = _normalize_utf8_nfc_str(raw_key)
+        if key in params:
+            raise ValueError(f"FAIL_CLOSED: chave duplicada em formulário OAuth: {key!r}")
+        if key not in ALLOWED_TOKEN_REQUEST_KEYS:
+            raise ValueError(f"FAIL_CLOSED: chave desconhecida em formulário OAuth: {key!r}")
+        params[key] = _normalize_utf8_nfc_str(raw_value)
+    return params
 
 
 def _normalize_nfc_value(value: Any) -> Any:
@@ -775,8 +791,14 @@ def make_handler(app: ReceiptReceiverApp):
 
         def _handle_token(self, raw: bytes, start: float) -> None:
             content_type = self.headers.get("Content-Type", "")
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type not in ALLOWED_TOKEN_CONTENT_TYPES:
+                app.metrics.inc_oauth_failure()
+                self._send_json(415, {"error": "unsupported_media_type"}, "/oauth/token", start)
+                return
+
             params: dict[str, str] = {}
-            if "application/json" in content_type:
+            if media_type == "application/json":
                 try:
                     parsed = _strict_json_loads(raw.decode("utf-8"))
                 except Exception:
@@ -794,16 +816,11 @@ def make_handler(app: ReceiptReceiverApp):
                 params = dict(parsed)
             else:
                 try:
-                    parsed_qs = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=False)
-                except UnicodeDecodeError:
+                    params = _parse_strict_form_urlencoded(raw)
+                except (UnicodeDecodeError, ValueError):
                     app.metrics.inc_oauth_failure()
                     self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
                     return
-                if not set(parsed_qs.keys()).issubset(ALLOWED_TOKEN_REQUEST_KEYS):
-                    app.metrics.inc_oauth_failure()
-                    self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
-                    return
-                params = {k: v[0] for k, v in parsed_qs.items() if v}
 
             if params.get("grant_type") != "client_credentials":
                 app.metrics.inc_oauth_failure()

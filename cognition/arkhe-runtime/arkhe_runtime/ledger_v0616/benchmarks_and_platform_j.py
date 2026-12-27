@@ -33,6 +33,7 @@ from typing import Any, Literal
 from .contracts import (
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
+    G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
     JSON_DOS_LIMIT_EXCEEDED,
     NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED,
     SEGMENT_EVENT_LIMIT_EXCEEDED,
@@ -852,6 +853,7 @@ def collect_native_platform_j_evidence(
     signer: PrincipalSignerProtocol | None = None,
     trust_store: AuthorityTrustStoreProtocol | None = None,
     fs_type_detector: FsTypeDetector | None = None,
+    fs_override_used: bool = False,
 ) -> PlatformNativeProbeResult:
     """Coleta evidências nativas ``J1–J12`` em disco real e emite ``PlatformDurabilityEvidence``.
 
@@ -859,8 +861,11 @@ def collect_native_platform_j_evidence(
     executa travas de kernel e sondas de durabilidade reais e emite
     ``PlatformDurabilityEvidence`` + ``SignedPlatformAttestation`` (quando ``signer`` é
     fornecido). Recusa fail-closed (``BLOCKED`` / ``NOT_ESTABLISHED``) sempre que o
-    filesystem não for um dos 4 suportados (``ext4``, ``xfs``, ``apfs``, ``ntfs``).
+    filesystem não for um dos 4 suportados (``ext4``, ``xfs``, ``apfs``, ``ntfs``) ou
+    quando ``fs_override_used=True``.
     """
+    if not isinstance(fs_override_used, bool):
+        raise IntegrityError("PLATFORM_PROBE_FS_OVERRIDE_USED_MUST_BE_BOOL")
     abs_work = os.path.abspath(work_dir)
     os.makedirs(abs_work, exist_ok=True)
     probe_dir = os.path.join(abs_work, "platform_j_probe")
@@ -875,7 +880,16 @@ def collect_native_platform_j_evidence(
     checks: list[PlatformCheckJResult] = []
 
     # J1: detecção e classificação fail-closed do filesystem montado
-    if fs_supported:
+    if fs_override_used:
+        j1_state = ChecklistItemState.BLOCKED
+        j1_detail = (
+            f"Sobrescrita CLI --fs-type-override={fs_norm!r} proibida para promoção G9 "
+            f"({G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION})."
+        )
+        blocking_reasons.append(G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION)
+        if not fs_supported:
+            blocking_reasons.append(fs_reason)
+    elif fs_supported:
         j1_state = ChecklistItemState.TESTED_PASS
         j1_detail = f"Filesystem real suportado detectado: {fs_norm} -> {target_platform_id}."
     else:
@@ -1195,6 +1209,7 @@ def collect_native_platform_j_evidence(
         verifier_id=verifier_id,
         blocking_reasons=blocking_reasons,
         signer=signer,
+        fs_override_used=fs_override_used,
     )
 
     if result.signed_attestation is not None and trust_store is not None:
@@ -1248,11 +1263,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Identificador do verificador responsável pela execução.",
     )
     parser.add_argument(
-        "--fs-type-override",
-        default=None,
-        help="Sobrescrita opcional do tipo de filesystem para testes negativos reproduzíveis.",
-    )
-    parser.add_argument(
         "--sign-ephemeral",
         action="store_true",
         help="Gera chave Ed25519 efêmera local para assinar SignedPlatformAttestation.",
@@ -1293,18 +1303,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 roles=[signer.role],
                 active=True,
             )
-        fs_detector: FsTypeDetector | None = (
-            (lambda _p, _fs=args.fs_type_override: _fs)
-            if args.fs_type_override is not None
-            else None
-        )
         probe_result = collect_native_platform_j_evidence(
             os.path.join(work_dir, "platform_j1_j12"),
             commit_sha=args.commit_sha,
             verifier_id=args.verifier_id,
             signer=signer,
             trust_store=ts,
-            fs_type_detector=fs_detector,
         )
         write_atomic_replace(
             os.path.join(out_dir, "platform_j1_j12_probe.json"),

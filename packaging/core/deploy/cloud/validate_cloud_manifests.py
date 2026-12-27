@@ -362,6 +362,30 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
                     "and labelSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
                 )
 
+        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
+        pod_seccomp_type = (
+            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
+        )
+        pooler_containers = pooler_pod_spec.get("containers", [])
+        if not isinstance(pooler_containers, list) or not pooler_containers:
+            errors.append(
+                "postgres-ha.yaml Pooler.spec.template.spec.containers must declare pgbouncer with seccompProfile"
+            )
+        else:
+            for container in pooler_containers:
+                if not isinstance(container, dict):
+                    continue
+                c_name = container.get("name", "<unnamed>")
+                c_seccomp_type = (
+                    container.get("securityContext", {}).get("seccompProfile", {}).get("type")
+                )
+                effective_seccomp = c_seccomp_type or pod_seccomp_type
+                if effective_seccomp != "RuntimeDefault":
+                    errors.append(
+                        f"postgres-ha.yaml Pooler container {c_name!r} must enforce "
+                        f"seccompProfile.type == 'RuntimeDefault' (got: {effective_seccomp!r})"
+                    )
+
     return errors
 
 
@@ -981,6 +1005,8 @@ def main() -> int:
         "topologySpreadConstraints:",
         "whenUnsatisfiable: DoNotSchedule",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
+        "seccompProfile:",
+        "type: RuntimeDefault",
     ]:
         if token not in pg_ha:
             errors.append(f"postgres-ha.yaml missing required setting: {token}")

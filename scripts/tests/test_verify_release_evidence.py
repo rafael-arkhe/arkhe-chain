@@ -2858,6 +2858,53 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
     def test_pol_g1_rust_python_allowlist_parity(self) -> None:
         test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
 
+    def test_pol_g1_rejects_zero_dimension_not_in_participant_shares(self) -> None:
+        """Falha fechado quando dimensions[dim] == 0 não consta em participant_shares_bps[dim]."""
+        import copy
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["dimensions"][dim] = 0
+                seg["participant_shares_bps"][dim] = [3000, 1750, 1750, 1750, 1750]
+                seg["hhi_bps"] = max(
+                    ev._compute_pol_g1_hhi_bps(shares)
+                    for shares in seg["participant_shares_bps"].values()
+                )
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_HHI_MISMATCH, res["error_codes"])
+
+    def test_pol_g1_rejects_whitespace_padded_region_and_sector(self) -> None:
+        """Falha fechado quando region_code ou sector_code possui espaços, tabs ou quebras de linha nas bordas."""
+        import copy
+
+        for padded_region in ("  BR  ", "\tBR", "BR\n"):
+            with self.subTest(region_code=padded_region):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["region_code"] = padded_region
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
+
+        for padded_sector in ("\tCNAE-6201\n", "  CNAE-6201  ", "ISIC-J62\n"):
+            with self.subTest(sector_code=padded_sector):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["sector_code"] = padded_sector
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
+
     def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
         test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb()
 

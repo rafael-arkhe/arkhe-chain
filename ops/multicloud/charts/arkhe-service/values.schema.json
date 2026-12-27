@@ -4,6 +4,91 @@
   "type": "object",
   "required": ["admissionPolicy"],
   "properties": {
+    "tmpSizeLimit": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$"
+    },
+    "healthSidecar": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string"
+            },
+            "digest": {
+              "type": "string"
+            }
+          }
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "listen": {
+          "type": "string",
+          "minLength": 1
+        },
+        "probeIntervalMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "shutdownGraceMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dbSecretName": {
+          "type": "string"
+        },
+        "dbSecretKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sharedRunVolume": {
+          "type": "boolean"
+        },
+        "sharedRunMountPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sharedRunSizeLimit": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$"
+        },
+        "nonHttpService": {
+          "type": "boolean"
+        },
+        "probeConfig": {
+          "type": "string"
+        },
+        "resources": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": true },
+              "sharedRunVolume": { "const": true }
+            },
+            "required": ["enabled", "sharedRunVolume"]
+          },
+          "then": {
+            "required": ["sharedRunSizeLimit"]
+          }
+        }
+      ]
+    },
     "autoscaling": {
       "type": "object",
       "additionalProperties": false,
