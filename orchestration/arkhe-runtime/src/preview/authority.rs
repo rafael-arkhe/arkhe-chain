@@ -9,7 +9,9 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
-use arkhe_kernel::{AuthorizationDecision, ContainmentGate, SignedHostTelemetryBundle};
+use arkhe_kernel::{
+    AuthorizationDecision, ContainmentGate, SignedDomainEvidenceBundle, SignedHostTelemetryBundle,
+};
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -74,9 +76,15 @@ pub struct AuthorityAdmission {
     pub evidence_digest: Digest32,
     pub issued_at: i64,
     pub expires_at: i64,
+    /// Coerência constitucional `Φ_C` declarada pela autoridade externa (banda Gap-1 `0.577350 < Φ_C <= 0.999900`).
+    pub phi_c: f64,
+    /// Efeito constitucional não-predatório da Camada 0 declarado para `INV-ARKHE-17` (ex.: `prepare_release`).
+    pub declared_effect: String,
     pub signature: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_evidence: Option<SignedDomainEvidenceBundle>,
 }
 impl AuthorityAdmission {
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -84,6 +92,13 @@ impl AuthorityAdmission {
         let obj = v.as_object_mut().unwrap();
         obj.remove("signature");
         obj.remove("telemetry_attestation");
+        obj.remove("domain_evidence");
+        // AKG-CBOR-v1 (`encode_value`) aceita apenas inteiros; codificamos os bits IEEE-754
+        // canônicos de `phi_c` como `u64` para vinculação determinística sob Ed25519.
+        obj.insert(
+            "phi_c".into(),
+            serde_json::Value::from(self.phi_c.to_bits()),
+        );
         let mut b = b"AKG:RUNTIME:EXTERNAL-AUTHORITY:v1\0".to_vec();
         b.extend(encode_value(&v));
         b
@@ -148,7 +163,10 @@ impl EvidenceReader for Reader {
     }
 }
 /// Calcula deterministicamente a `WorkIntent` e o `WorkerExecutionRecord` vinculados
-/// a uma admissão de autoridade externa para fins de assinatura do pacote de telemetria.
+/// a uma admissão de autoridade externa — incluindo o contrato de sinais constitucionais
+/// `INV-ARKHE-17` (`phi_c` na banda Gap-1 e `declared_effect` não-predatório da Camada 0)
+/// assinados em [`AuthorityAdmission`] — para fins de assinatura do pacote de telemetria
+/// e avaliação em [`admit`].
 pub fn build_authority_intent(
     a: &AuthorityAdmission,
     key: [u8; 32],
