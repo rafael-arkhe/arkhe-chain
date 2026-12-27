@@ -38,8 +38,8 @@ std::optional<torch::Tensor> import_ipc_tensor(py::bytes data) {
     {
         const char *buffer = PYBIND11_BYTES_AS_STRING(data.ptr());
         py::ssize_t size = PYBIND11_BYTES_SIZE(data.ptr());
-        TORCH_CHECK(size >= 0 && static_cast<size_t>(size) == sizeof(info),
-            "FAIL_CLOSED: import_ipc_tensor invalid handle payload size: ", size);
+        TORCH_CHECK(
+            size >= 0 && static_cast<size_t>(size) == sizeof(info), "FAIL_CLOSED: import_ipc_tensor invalid handle payload size: ", size);
         memcpy((void *)&info, buffer, sizeof(info));
     }
     TORCH_CHECK(info.nbytes > 0, "FAIL_CLOSED: import_ipc_tensor requires nbytes > 0, got ", info.nbytes);
