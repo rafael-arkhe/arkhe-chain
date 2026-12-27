@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "5407c33439481c3119acc60ad7a74369a930db762987724956227557cd7d5787"
+    "manifest_content_sha256": "b22fcd002a426c9304f5a0ede22b08165ad5a26eac2cecd4a76c79dc577e48c6"
   },
   "interfaces": [
     {
@@ -29,8 +29,8 @@
           "id": "arkhe-verify-cli-manifest",
           "path": "verification/crates/arkhe-verify-cli/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "f016c7fdf868e8998f6926bfee03dae4d9e472f3acf8c52dfd2912293d18a9b9",
-          "size_bytes": 511
+          "sha256": "19205c8d8581c0be5b8b8a0128e4f5bef31d4703a9505be41a726d96f540ac01",
+          "size_bytes": 599
         },
         {
           "id": "arkhe-provenance-mcp-cli-manifest",
@@ -98,8 +98,8 @@
           "id": "windows-artifact-verifier",
           "path": "packaging/windows/verify-artifacts.py",
           "kind": "verification-script",
-          "sha256": "633d7a5010ff4327fb3ad7f621630ec06b09275ab93f3102402b71282ebb09f1",
-          "size_bytes": 4161
+          "sha256": "e7d0a613d2bca885e9f10db1f75ce05fa6a9422a707b8019abba33197af67ff5",
+          "size_bytes": 8534
         }
       ],
       "smoke_test": {
