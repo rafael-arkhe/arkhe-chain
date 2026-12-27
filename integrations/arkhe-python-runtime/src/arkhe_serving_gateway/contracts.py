@@ -351,6 +351,35 @@ class CitationVerificationResult(BaseModel):
     http_status: int = Field(default=200, ge=200, le=599)
 
 
+QuantizationProfile = Literal[
+    "fp16",
+    "bf16",
+    "fp8",
+    "int8",
+    "int4",
+    "awq",
+    "gptq",
+    "q4_k_m",
+    "q5_k_m",
+    "q8_0",
+]
+
+ALLOWED_QUANTIZATION_PROFILES: frozenset[str] = frozenset(
+    {
+        "fp16",
+        "bf16",
+        "fp8",
+        "int8",
+        "int4",
+        "awq",
+        "gptq",
+        "q4_k_m",
+        "q5_k_m",
+        "q8_0",
+    }
+)
+
+
 class ServingStreamRequest(BaseModel):
     """Contrato de requisição para inferência em streaming (SSE ou WebSocket)."""
 
@@ -363,18 +392,31 @@ class ServingStreamRequest(BaseModel):
     messages: list[ChatMessage] = Field(default_factory=list)
     evidence: list[EvidenceChunk] = Field(default_factory=list)
     claims: list[CitationClaim] = Field(default_factory=list)
-    quantization: str | None = Field(default=None, max_length=64)
+    quantization: QuantizationProfile | None = Field(default=None)
     max_context_tokens: int = Field(default=4096, ge=128, le=1_048_576)
     max_tokens: int = Field(default=512, ge=1, le=32_768)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
     buffer_until_verified: bool = Field(default=False)
 
+    @field_validator("quantization", mode="before")
+    @classmethod
+    def _normalize_quantization(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     @model_validator(mode="after")
     def _validate_prompt_or_messages(self) -> ServingStreamRequest:
         has_prompt = bool(self.prompt and self.prompt.strip())
         if not has_prompt and not self.messages:
             raise ValueError("Informe 'prompt' não vazio ou ao menos uma mensagem em 'messages'.")
+        if self.max_tokens >= self.max_context_tokens:
+            raise ValueError(
+                "FAIL_CLOSED: 'max_tokens' deve ser estritamente menor que 'max_context_tokens'."
+            )
         return self
 
     def effective_query(self) -> str:
@@ -393,6 +435,16 @@ class ServingStreamRequest(BaseModel):
         assert self.prompt is not None
         return [{"role": "user", "content": self.prompt}]
 
+    def effective_prompt_text(self) -> str:
+        """Concatena todos os turnos de `effective_messages()` em complexidade O(N) linear."""
+        parts: list[str] = []
+        for msg in self.effective_messages():
+            role = msg["role"].strip()
+            content = msg["content"].strip()
+            if content:
+                parts.append(f"{role}: {content}" if role else content)
+        return "\n".join(parts)
+
 
 class StreamEvent(BaseModel):
     """Evento serializado em JSON para transmissão via SSE ou WebSocket."""
@@ -410,6 +462,7 @@ class StreamEvent(BaseModel):
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)
     ttft_ms: float | None = Field(default=None, ge=0.0)
+    tpot_ms: float | None = Field(default=None, ge=0.0)
     fail_closed: bool = Field(default=True)
 
     @field_validator("algorithm_card_digest")

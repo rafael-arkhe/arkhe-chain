@@ -99,6 +99,7 @@ BUNDLE_SYMLINK_FORBIDDEN_CODE = "BUNDLE_SYMLINK_FORBIDDEN"
 INCIDENT_METADATA_ALERT_MISSING_CODE = "INCIDENT_METADATA_ALERT_MISSING"
 MULTI_TARGET_COUNT_MISMATCH_CODE = "MULTI_TARGET_COUNT_MISMATCH"
 QUARANTINE_TARGET_MISMATCH_CODE = "QUARANTINE_TARGET_MISMATCH"
+RECOVERY_DRILL_INVALID_CODE = "RECOVERY_DRILL_INVALID"
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
@@ -129,6 +130,16 @@ INCIDENT_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
         "additional_alerts",
     }
 )
+RECOVERY_DRILL_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "at",
+        "scope",
+        "sqliteBackupRestore",
+        "integrityCheck",
+        "syntheticCredentialReplacement",
+        "backupSha256",
+    }
+)
 ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "alertname",
@@ -154,6 +165,7 @@ QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
         "target_scope",
         "applied",
         "target",
+        "tripwire",
         "destructive_actions_prohibited",
         "label_patch",
         "network_policy",
@@ -213,6 +225,68 @@ QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "label",
         "removed_label",
         "quarantined_app_label",
+    }
+)
+QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "apiVersion",
+        "kind",
+        "metadata",
+        "spec",
+    }
+)
+QUARANTINE_NETWORK_POLICY_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "namespace",
+        "labels",
+        "annotations",
+    }
+)
+QUARANTINE_NETWORK_POLICY_SPEC_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "podSelector",
+        "policyTypes",
+        "ingress",
+        "egress",
+    }
+)
+QUARANTINE_LABEL_PATCH_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "metadata",
+    }
+)
+QUARANTINE_LABEL_PATCH_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "namespace",
+        "labels",
+    }
+)
+QUARANTINE_RUNTIME_HALT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "emergency_halt",
+        "planned_only",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+        "halt_file",
+        "session_revocation_file",
+        "session_revocation_action",
+        "target_instance",
+    }
+)
+QUARANTINE_TENANT_CONTAINMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "fail_closed",
+        "planned_only",
+        "tenant_id",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+        "containment_file",
+        "session_revocation_file",
+        "actions",
     }
 )
 TIMELINE_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -803,6 +877,85 @@ def _check_closed_keys(
         )
 
 
+def _verify_recovery_drill(
+    drill: Any,
+    findings: list[VerificationFinding],
+) -> None:
+    """Valida em modo fail-closed o bloco ``recovery_drill`` de ``incident-metadata.json``."""
+    rel = "incident-metadata.json"
+    if not isinstance(drill, dict):
+        findings.append(
+            VerificationFinding(
+                code=RECOVERY_DRILL_INVALID_CODE,
+                path=rel,
+                message=(
+                    "Campo 'recovery_drill' em incident-metadata.json deve ser um objeto JSON "
+                    f"válido (obtido: {type(drill).__name__})."
+                ),
+            )
+        )
+        return
+
+    _check_closed_keys(drill, RECOVERY_DRILL_ALLOWED_KEYS, f"{rel}:recovery_drill", findings)
+
+    for status_key in (
+        "sqliteBackupRestore",
+        "integrityCheck",
+        "syntheticCredentialReplacement",
+    ):
+        status_val = drill.get(status_key)
+        if status_val != "PASS":
+            findings.append(
+                VerificationFinding(
+                    code=RECOVERY_DRILL_INVALID_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo 'recovery_drill.{status_key}' deve ser 'PASS' "
+                        f"(obtido: {status_val!r})."
+                    ),
+                )
+            )
+
+    backup_sha = drill.get("backupSha256")
+    if not isinstance(backup_sha, str) or not _SHA256_HEX_RE.match(backup_sha):
+        findings.append(
+            VerificationFinding(
+                code=RECOVERY_DRILL_INVALID_CODE,
+                path=rel,
+                message=(
+                    "Campo 'recovery_drill.backupSha256' deve ser um hash SHA-256 hexadecimal "
+                    f"minúsculo de 64 caracteres (obtido: {backup_sha!r})."
+                ),
+            )
+        )
+
+    at_raw = drill.get("at")
+    try:
+        parse_utc_timestamp(at_raw)  # type: ignore[arg-type]
+    except ValueError as exc:
+        findings.append(
+            VerificationFinding(
+                code=RECOVERY_DRILL_INVALID_CODE,
+                path=rel,
+                message=f"Campo 'recovery_drill.at' inválido: {exc}",
+            )
+        )
+
+    if "scope" in drill:
+        scope_val = drill.get("scope")
+        if not isinstance(scope_val, str) or not scope_val.strip():
+            findings.append(
+                VerificationFinding(
+                    code=RECOVERY_DRILL_INVALID_CODE,
+                    path=rel,
+                    message=(
+                        "Campo 'recovery_drill.scope' deve ser uma string não vazia "
+                        f"(obtido: {scope_val!r})."
+                    ),
+                )
+            )
+
+
 def _verify_v1_h5_integrity_check(
     check: Any,
     *,
@@ -985,7 +1138,7 @@ def _verify_target_containment_entry(
                 )
             )
 
-    if context_prefix.startswith("additional_targets") and alert_meta is not None:
+    if alert_meta is not None:
         expected_tripwire = alert_meta.get("tripwire")
         actual_tripwire = entry.get("tripwire")
         if (
@@ -1023,6 +1176,66 @@ def _verify_target_containment_entry(
                     f"{entry_path_prefix}:containment_actions[{action_idx}]",
                     findings,
                 )
+
+    network_policy_entry = entry.get("network_policy")
+    if isinstance(network_policy_entry, dict):
+        _check_closed_keys(
+            network_policy_entry,
+            QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS,
+            f"{entry_path_prefix}:network_policy",
+            findings,
+        )
+        netpol_metadata = network_policy_entry.get("metadata")
+        if isinstance(netpol_metadata, dict):
+            _check_closed_keys(
+                netpol_metadata,
+                QUARANTINE_NETWORK_POLICY_METADATA_ALLOWED_KEYS,
+                f"{entry_path_prefix}:network_policy.metadata",
+                findings,
+            )
+        netpol_spec = network_policy_entry.get("spec")
+        if isinstance(netpol_spec, dict):
+            _check_closed_keys(
+                netpol_spec,
+                QUARANTINE_NETWORK_POLICY_SPEC_ALLOWED_KEYS,
+                f"{entry_path_prefix}:network_policy.spec",
+                findings,
+            )
+
+    label_patch_entry = entry.get("label_patch")
+    if isinstance(label_patch_entry, dict):
+        _check_closed_keys(
+            label_patch_entry,
+            QUARANTINE_LABEL_PATCH_ALLOWED_KEYS,
+            f"{entry_path_prefix}:label_patch",
+            findings,
+        )
+        label_patch_metadata = label_patch_entry.get("metadata")
+        if isinstance(label_patch_metadata, dict):
+            _check_closed_keys(
+                label_patch_metadata,
+                QUARANTINE_LABEL_PATCH_METADATA_ALLOWED_KEYS,
+                f"{entry_path_prefix}:label_patch.metadata",
+                findings,
+            )
+
+    runtime_halt_entry = entry.get("runtime_halt")
+    if isinstance(runtime_halt_entry, dict):
+        _check_closed_keys(
+            runtime_halt_entry,
+            QUARANTINE_RUNTIME_HALT_ALLOWED_KEYS,
+            f"{entry_path_prefix}:runtime_halt",
+            findings,
+        )
+
+    tenant_containment_entry = entry.get("tenant_containment")
+    if isinstance(tenant_containment_entry, dict):
+        _check_closed_keys(
+            tenant_containment_entry,
+            QUARANTINE_TENANT_CONTAINMENT_ALLOWED_KEYS,
+            f"{entry_path_prefix}:tenant_containment",
+            findings,
+        )
 
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
 
@@ -2256,6 +2469,8 @@ def verify_forensic_bundle(
         additional_alerts_meta, firing_alerts_count, secondary_alertnames = (
             _reconcile_multi_target_metadata(metadata_doc, findings)
         )
+        if metadata_doc.get("recovery_drill") is not None:
+            _verify_recovery_drill(metadata_doc.get("recovery_drill"), findings)
 
     plan_path = _resolve_bundle_member_path(bundle_dir, "quarantine-plan.json")
     if plan_path is not None and plan_path.is_file():
@@ -3323,9 +3538,9 @@ def execute_incident_response(
         "tenant_containment": primary_entry["tenant_containment"],
         "additional_targets": additional_entries,
     }
-    for l5_key in ("trace_level", "audit_anchor", "v1_h5_integrity_check"):
-        if l5_key in primary_entry:
-            plan_doc_raw[l5_key] = primary_entry[l5_key]
+    for optional_key in ("tripwire", "trace_level", "audit_anchor", "v1_h5_integrity_check"):
+        if optional_key in primary_entry:
+            plan_doc_raw[optional_key] = primary_entry[optional_key]
 
     quarantine_plan = sanitize_structure(plan_doc_raw)
 

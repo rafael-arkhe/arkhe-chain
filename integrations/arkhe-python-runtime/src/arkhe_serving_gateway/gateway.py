@@ -35,6 +35,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .contracts import (
+    ALLOWED_QUANTIZATION_PROFILES,
     METRIC_GATEWAY_QUOTA_REJECTIONS_TOTAL,
     METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
     METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL,
@@ -60,6 +61,7 @@ from .contracts import (
     IdempotencyConflictError,
     JobStatus,
     ProblemDetails,
+    QuantizationProfile,
     QueueUnavailableError,
     QuotaDecision,
     ReceiptEpochHeader,
@@ -1181,7 +1183,7 @@ class GatewayConfig:
     v0_formal_anchor_verified: bool = True
     redis_url: str | None = None
     celery_task_name: str = "arkhe_serving_gateway.run_inference_job"
-    default_quantization: str | None = None
+    default_quantization: QuantizationProfile | None = None
     default_max_context_tokens: int = 4096
     max_vision_payload_bytes: int = 4 * 1024 * 1024
     max_vision_width: int = 4096
@@ -1243,6 +1245,21 @@ class GatewayConfig:
             raise ValueError("FAIL_CLOSED: max_concurrent_streams_per_tenant deve ser >= 1.")
         if self.max_async_jobs_per_tenant < 1:
             raise ValueError("FAIL_CLOSED: max_async_jobs_per_tenant deve ser >= 1.")
+        if self.default_max_context_tokens < 128 or self.default_max_context_tokens > 1_048_576:
+            raise ValueError(
+                "FAIL_CLOSED: default_max_context_tokens deve estar entre 128 e 1048576."
+            )
+        if self.default_quantization is not None:
+            if not isinstance(self.default_quantization, str):
+                raise ValueError(
+                    "FAIL_CLOSED: default_quantization deve ser string da allowlist fechada."
+                )
+            normalized_quant = self.default_quantization.strip().lower()
+            if normalized_quant not in ALLOWED_QUANTIZATION_PROFILES:
+                raise ValueError(
+                    f"FAIL_CLOSED: default_quantization inválido ({self.default_quantization!r})."
+                )
+            object.__setattr__(self, "default_quantization", normalized_quant)
         if self.upstream_max_connections < 1:
             raise ValueError("FAIL_CLOSED: upstream_max_connections deve ser >= 1.")
         if (
@@ -4676,6 +4693,61 @@ def create_serving_gateway_app(
             headers={"Cache-Control": _CACHE_CONTROL_NO_STORE},
         )
 
+    def _validate_inference_budget(
+        payload: ServingStreamRequest,
+        *,
+        route: str,
+    ) -> tuple[int, tuple[str, str] | None]:
+        """Aplica validação fail-closed Stage 3 de quantização e orçamento de contexto/KV cache."""
+        effective_max_context_tokens = min(
+            payload.max_context_tokens, cfg.default_max_context_tokens
+        )
+        if (
+            cfg.default_quantization is not None
+            and payload.quantization is not None
+            and payload.quantization != cfg.default_quantization
+        ):
+            return (
+                effective_max_context_tokens,
+                (
+                    "quantization_mismatch",
+                    f"Perfil de quantização '{payload.quantization}' diverge do perfil fixado "
+                    f"no gateway ('{cfg.default_quantization}').",
+                ),
+            )
+
+        if (
+            "max_context_tokens" in payload.model_fields_set
+            and payload.max_context_tokens > cfg.default_max_context_tokens
+        ):
+            metrics.inc_context_limit_rejection(route=route, reason="max_context_ceiling_exceeded")
+            return (
+                effective_max_context_tokens,
+                (
+                    "context_window_exceeded",
+                    f"max_context_tokens ({payload.max_context_tokens}) excede o teto "
+                    f"configurado no gateway ({cfg.default_max_context_tokens}).",
+                ),
+            )
+
+        estimated_input_tokens = quota_guard.estimate_tokens(payload.effective_prompt_text())
+        if (
+            payload.max_tokens >= effective_max_context_tokens
+            or estimated_input_tokens + payload.max_tokens > effective_max_context_tokens
+        ):
+            metrics.inc_context_limit_rejection(route=route, reason="kv_context_budget_exceeded")
+            return (
+                effective_max_context_tokens,
+                (
+                    "context_window_exceeded",
+                    f"Orçamento da janela de contexto/KV excedido "
+                    f"(entrada_estimada={estimated_input_tokens}, max_tokens={payload.max_tokens}, "
+                    f"limite={effective_max_context_tokens}).",
+                ),
+            )
+
+        return effective_max_context_tokens, None
+
     @app.post(
         "/v1/serving/stream",
         responses={
@@ -4693,28 +4765,48 @@ def create_serving_gateway_app(
         authorization: str | None = Header(default=None),
     ) -> Any:
         _enforce_auth(authorization)
+        effective_max_ctx, budget_error = _validate_inference_budget(
+            payload, route="/v1/serving/stream"
+        )
+        if budget_error is not None:
+            err_code, err_detail = budget_error
+            return _problem_response(
+                status_code=422,
+                error_code=err_code,
+                detail=err_detail,
+                instance=request.url.path,
+            )
         decision, reservation_id = quota_guard.reserve_stream(
             payload.tenant_id,
-            payload.effective_query(),
+            payload.effective_prompt_text(),
             payload.max_tokens,
         )
         if not decision.allowed:
             return _quota_rejection_response(decision, instance=request.url.path)
+        payload_updates: dict[str, Any] = {}
+        if decision.effective_max_tokens < payload.max_tokens:
+            payload_updates["max_tokens"] = decision.effective_max_tokens
+        if effective_max_ctx < payload.max_context_tokens:
+            payload_updates["max_context_tokens"] = effective_max_ctx
         effective_payload = (
-            payload.model_copy(update={"max_tokens": decision.effective_max_tokens})
-            if decision.effective_max_tokens < payload.max_tokens
-            else payload
+            payload.model_copy(update=payload_updates) if payload_updates else payload
         )
         request_started = time.perf_counter()
 
         if effective_payload.buffer_until_verified:
             answer = ""
             refund_all = False
+            first_token_at: float | None = None
+            last_token_at: float | None = None
             try:
                 tokens: list[str] = []
                 collected_bytes = 0
                 async with proxy.open_token_stream(effective_payload) as upstream_tokens:
                     async for token in upstream_tokens:
+                        now = time.perf_counter()
+                        if first_token_at is None:
+                            first_token_at = now
+                        last_token_at = now
                         token_bytes = len(token.encode("utf-8"))
                         if collected_bytes + token_bytes > cfg.max_stream_bytes:
                             return _problem_response(
@@ -4791,7 +4883,26 @@ def create_serving_gateway_app(
                     ),
                 )
 
-            verified_ttft_ms = round((time.perf_counter() - request_started) * 1000.0, 3)
+            verified_ttft_seconds = max(0.0, time.perf_counter() - request_started)
+            verified_ttft_ms = round(verified_ttft_seconds * 1000.0, 3)
+            verified_tpot_ms: float | None = None
+            if first_token_at is not None and last_token_at is not None and tokens:
+                avg_tpot_seconds = (
+                    max(0.0, (last_token_at - first_token_at) / (len(tokens) - 1))
+                    if len(tokens) > 1
+                    else 0.0
+                )
+                verified_tpot_ms = round(avg_tpot_seconds * 1000.0, 3)
+                metrics.observe_ttft(
+                    backend=effective_payload.backend.value,
+                    route="/v1/serving/stream",
+                    ttft_seconds=verified_ttft_seconds,
+                )
+                metrics.observe_tpot(
+                    backend=effective_payload.backend.value,
+                    route="/v1/serving/stream",
+                    tpot_seconds=avg_tpot_seconds,
+                )
 
             async def _buffered_sse() -> AsyncIterator[str]:
                 seq = 0
@@ -4802,6 +4913,7 @@ def create_serving_gateway_app(
                             sequence=seq,
                             delta=tok,
                             ttft_ms=verified_ttft_ms if seq == 0 else None,
+                            tpot_ms=verified_tpot_ms if seq > 0 else None,
                         )
                     )
                     seq += 1
@@ -4830,6 +4942,7 @@ def create_serving_gateway_app(
                         derived_epistemic_state=derived_state,
                         http_status=200,
                         ttft_ms=verified_ttft_ms,
+                        tpot_ms=verified_tpot_ms,
                     )
                 )
 
@@ -4874,6 +4987,8 @@ def create_serving_gateway_app(
             seq = 0
             collected: list[str] = []
             collected_bytes = 0
+            first_token_at: float | None = None
+            last_token_at: float | None = None
             first_token_ttft_ms: float | None = None
             interrupted = False
             dlp_session = active_dlp_scanner.new_stream_session(tenant_id=payload.tenant_id)
@@ -4911,19 +5026,29 @@ def create_serving_gateway_app(
                         )
                         return
                     collected.append(token)
-                    if first_token_ttft_ms is None:
-                        first_token_ttft_ms = round(
-                            (time.perf_counter() - request_started) * 1000.0, 3
+                    now = time.perf_counter()
+                    if first_token_at is None:
+                        first_token_at = now
+                        ttft_seconds = max(0.0, now - request_started)
+                        first_token_ttft_ms = round(ttft_seconds * 1000.0, 3)
+                        metrics.observe_ttft(
+                            backend=effective_payload.backend.value,
+                            route="/v1/serving/stream",
+                            ttft_seconds=ttft_seconds,
                         )
-                        token_ttft = first_token_ttft_ms
+                        token_ttft: float | None = first_token_ttft_ms
+                        token_tpot: float | None = None
                     else:
                         token_ttft = None
+                        token_tpot = round(max(0.0, now - (last_token_at or now)) * 1000.0, 3)
+                    last_token_at = now
                     yield _format_sse(
                         StreamEvent(
                             event=StreamEventType.TOKEN,
                             sequence=seq,
                             delta=token,
                             ttft_ms=token_ttft,
+                            tpot_ms=token_tpot,
                         )
                     )
                     seq += 1
@@ -4931,6 +5056,20 @@ def create_serving_gateway_app(
                 if await request.is_disconnected():
                     interrupted = True
                     return
+
+                avg_tpot_ms: float | None = None
+                if first_token_at is not None and last_token_at is not None and collected:
+                    avg_tpot_seconds = (
+                        max(0.0, (last_token_at - first_token_at) / (len(collected) - 1))
+                        if len(collected) > 1
+                        else 0.0
+                    )
+                    avg_tpot_ms = round(avg_tpot_seconds * 1000.0, 3)
+                    metrics.observe_tpot(
+                        backend=effective_payload.backend.value,
+                        route="/v1/serving/stream",
+                        tpot_seconds=avg_tpot_seconds,
+                    )
 
                 answer = "".join(collected)
                 final_dlp_decision = dlp_session.finalize()
@@ -4980,6 +5119,7 @@ def create_serving_gateway_app(
                             derived_epistemic_state=derived_state,
                             http_status=200,
                             ttft_ms=first_token_ttft_ms,
+                            tpot_ms=avg_tpot_ms,
                         )
                     )
                 else:
@@ -5056,9 +5196,26 @@ def create_serving_gateway_app(
                 await websocket.close(code=1003)
                 return
 
+            effective_max_ctx, budget_error = _validate_inference_budget(
+                payload, route="/v1/serving/ws"
+            )
+            if budget_error is not None:
+                err_code, err_detail = budget_error
+                err_event = StreamEvent(
+                    event=StreamEventType.ERROR,
+                    sequence=seq,
+                    error_code=err_code,
+                    detail=err_detail,
+                    http_status=422,
+                    fail_closed=True,
+                )
+                await websocket.send_json(err_event.model_dump(mode="json", exclude_none=True))
+                await websocket.close(code=1008)
+                return
+
             decision, reservation_id = quota_guard.reserve_stream(
                 payload.tenant_id,
-                payload.effective_query(),
+                payload.effective_prompt_text(),
                 payload.max_tokens,
             )
             if not decision.allowed:
@@ -5074,14 +5231,19 @@ def create_serving_gateway_app(
                 await websocket.close(code=1008)
                 return
 
-            effective_payload = (
-                payload.model_copy(update={"max_tokens": decision.effective_max_tokens})
-                if decision.effective_max_tokens < payload.max_tokens
-                else payload
-            )
+            ws_updates: dict[str, Any] = {}
+            if decision.effective_max_tokens < payload.max_tokens:
+                ws_updates["max_tokens"] = decision.effective_max_tokens
+            if effective_max_ctx < payload.max_context_tokens:
+                ws_updates["max_context_tokens"] = effective_max_ctx
+            effective_payload = payload.model_copy(update=ws_updates) if ws_updates else payload
             collected: list[str] = []
             collected_bytes = 0
             ws_interrupted = False
+            ws_started = time.perf_counter()
+            ws_first_token_at: float | None = None
+            ws_last_token_at: float | None = None
+            ws_first_ttft_ms: float | None = None
             try:
                 async with proxy.open_token_stream(effective_payload) as upstream_tokens:
                     async for token in upstream_tokens:
@@ -5102,15 +5264,49 @@ def create_serving_gateway_app(
                             return
                         collected_bytes += token_bytes
                         collected.append(token)
+                        now = time.perf_counter()
+                        if ws_first_token_at is None:
+                            ws_first_token_at = now
+                            ws_ttft_seconds = max(0.0, now - ws_started)
+                            ws_first_ttft_ms = round(ws_ttft_seconds * 1000.0, 3)
+                            metrics.observe_ttft(
+                                backend=effective_payload.backend.value,
+                                route="/v1/serving/ws",
+                                ttft_seconds=ws_ttft_seconds,
+                            )
+                            ws_token_ttft: float | None = ws_first_ttft_ms
+                            ws_token_tpot: float | None = None
+                        else:
+                            ws_token_ttft = None
+                            ws_token_tpot = round(
+                                max(0.0, now - (ws_last_token_at or now)) * 1000.0, 3
+                            )
+                        ws_last_token_at = now
                         token_event = StreamEvent(
                             event=StreamEventType.TOKEN,
                             sequence=seq,
                             delta=token,
+                            ttft_ms=ws_token_ttft,
+                            tpot_ms=ws_token_tpot,
                         )
                         await websocket.send_json(
                             token_event.model_dump(mode="json", exclude_none=True)
                         )
                         seq += 1
+
+                ws_avg_tpot_ms: float | None = None
+                if ws_first_token_at is not None and ws_last_token_at is not None and collected:
+                    ws_avg_tpot_seconds = (
+                        max(0.0, (ws_last_token_at - ws_first_token_at) / (len(collected) - 1))
+                        if len(collected) > 1
+                        else 0.0
+                    )
+                    ws_avg_tpot_ms = round(ws_avg_tpot_seconds * 1000.0, 3)
+                    metrics.observe_tpot(
+                        backend=effective_payload.backend.value,
+                        route="/v1/serving/ws",
+                        tpot_seconds=ws_avg_tpot_seconds,
+                    )
 
                 answer = "".join(collected)
                 verification = await active_verifier.verify(
@@ -5145,6 +5341,8 @@ def create_serving_gateway_app(
                         algorithm_card_digest=verified_card_digest,
                         derived_epistemic_state=derived_state,
                         http_status=200,
+                        ttft_ms=ws_first_ttft_ms,
+                        tpot_ms=ws_avg_tpot_ms,
                     )
                     await websocket.send_json(done_event.model_dump(mode="json", exclude_none=True))
                 else:
@@ -5803,17 +6001,34 @@ def create_serving_gateway_app(
             )
         resolved_key = header_key or body_key
 
+        effective_max_ctx, budget_error = _validate_inference_budget(
+            job_request.request, route="/v1/serving/jobs"
+        )
+        if budget_error is not None:
+            err_code, err_detail = budget_error
+            return _problem_response(
+                status_code=422,
+                error_code=err_code,
+                detail=err_detail,
+                instance=request.url.path,
+            )
+
         decision, reservation_id = quota_guard.reserve_job(
             job_request.request.tenant_id,
-            job_request.request.effective_query(),
+            job_request.request.effective_prompt_text(),
             job_request.request.max_tokens,
         )
         if not decision.allowed:
             return _quota_rejection_response(decision, instance=request.url.path)
 
+        job_updates: dict[str, Any] = {}
+        if decision.effective_max_tokens < job_request.request.max_tokens:
+            job_updates["max_tokens"] = decision.effective_max_tokens
+        if effective_max_ctx < job_request.request.max_context_tokens:
+            job_updates["max_context_tokens"] = effective_max_ctx
         effective_req = (
-            job_request.request.model_copy(update={"max_tokens": decision.effective_max_tokens})
-            if decision.effective_max_tokens < job_request.request.max_tokens
+            job_request.request.model_copy(update=job_updates)
+            if job_updates
             else job_request.request
         )
         effective_job_request = job_request.model_copy(
