@@ -129,6 +129,7 @@ class TestUrdfParity(unittest.TestCase):
             "nfc_collision": '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
             "nan_value": '{"root_link": "base_link", "value": NaN}',
             "infinity_value": '{"root_link": "base_link", "value": Infinity}',
+            "neg_infinity_value": '{"root_link": "base_link", "value": -Infinity}',
         }
         for case_name, payload in invalid_payloads.items():
             with self.subTest(case=case_name):
