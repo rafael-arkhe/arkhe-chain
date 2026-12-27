@@ -70,6 +70,7 @@ from .nca001_adapter import (
 # ---------------------------------------------------------------------------
 
 HOMOLOGATION_SCHEMA = "aaca-ledger-homologation-matrix-v0.6.17"
+HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH = "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH"
 BENCHMARK_K1_K24_SCHEMA = "aaca-benchmark-k1-k24-report-v0.6.17"
 PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
 G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
@@ -3076,6 +3077,7 @@ __all__ = [
     "GateDescriptor",
     "GateId",
     "GateVerdict",
+    "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH",
     "HOMOLOGATION_SCHEMA",
     "HomologationMatrixReport",
     "MANIFEST_CATALOG",
