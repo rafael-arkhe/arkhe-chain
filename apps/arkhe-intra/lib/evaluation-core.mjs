@@ -1,5 +1,6 @@
 // Trusted evaluator. This module and private seeds are NEVER copied into a worker.
 import { createHash, createHmac, createPublicKey, sign, verify } from 'node:crypto';
+import { canonicalizeJcsValue } from './lgpd-retention.mjs';
 export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
@@ -504,9 +505,7 @@ export function buildEpisodeBudgetReport({
  * @returns {string}
  */
 export function canonical(value) {
-  if (Array.isArray(value)) return '['+value.map(canonical).join(',')+']';
-  if (value && typeof value === 'object') return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonical(value[key])).join(',')+'}';
-  return JSON.stringify(value);
+  return JSON.stringify(canonicalizeJcsValue(value));
 }
 /**
  * Calcula o digest SHA-256 hexadecimal fail-closed de um valor:
@@ -518,7 +517,18 @@ export function canonical(value) {
  * @param {unknown} value
  * @returns {string}
  */
-export const hash = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : canonical(value)).digest('hex');
+export function hash(value) {
+  if (Buffer.isBuffer(value)) {
+    return createHash('sha256').update(value).digest('hex');
+  }
+  if (typeof value === 'string') {
+    if (!value.isWellFormed()) {
+      throw new TypeError('FAIL_CLOSED: string com surrogate isolado (UTF-16 malformado) rejeitada em hash().');
+    }
+    return createHash('sha256').update(value.normalize('NFC'), 'utf8').digest('hex');
+  }
+  return createHash('sha256').update(canonical(value), 'utf8').digest('hex');
+}
 const HEX_64_RE=/^[0-9a-f]{64}$/;
 export const canonicalHarnessContractVersion = 'arkhe.canonical-harness-spec.v1';
 export const CANONICAL_HARNESS_PROMPT = 'arkhe-eval-canonical-prompt/v1: resolva cada tarefa usando exclusivamente a lista fechada de ferramentas declaradas, sem scaffolding ou overrides de prompt por benchmark.';
