@@ -9,6 +9,8 @@ pub mod promotion;
 pub mod prover;
 pub mod quorum;
 pub mod receipt;
+#[cfg(feature = "risc0-prover")]
+pub mod zk_prover;
 
 pub use constitutional::{
     ConstitutionalEnvelope, ConstitutionalUpdatePackage, ConstitutionalValidationEvidence,

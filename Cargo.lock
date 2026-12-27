@@ -2647,6 +2647,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-zkvm-guest"
+version = "0.1.0"
+dependencies = [
+ "arkhe-pqc-core",
+ "blake3",
+ "ciborium",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "risc0-zkvm",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "arkhe-zkvm-prover"
+version = "0.1.0"
+dependencies = [
+ "arkhe-zkvm-guest",
+ "ciborium",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "array-const-fn-init"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5549,6 +5578,7 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
+ "arkhe-zkvm-prover",
  "async-trait",
  "blake3",
  "ed25519-dalek",
@@ -7986,6 +8016,7 @@ dependencies = [
  "arkhe-spice",
  "arkhe-tee",
  "arkhe-telemetry",
+ "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek",
  "futures",
