@@ -401,3 +401,176 @@ def test_evaluate_hybrid_catches_native_exceptions(monkeypatch, exc_cls):
     )
     assert dec_pq.allowed is False
     assert "ML-DSA-65" in dec_pq.reason
+
+
+def _run_unix_ipc_once(raw_response: bytes):
+    """Inicia servidor Unix temporário que devolve `raw_response` para uma única requisição."""
+    import os
+    import socket
+    import tempfile
+    import threading
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "sidecar.sock")
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(sock_path)
+            server.listen(1)
+
+            def _serve() -> None:
+                try:
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.recv(65536)
+                        try:
+                            conn.sendall(raw_response)
+                        except OSError:
+                            pass
+                finally:
+                    server.close()
+
+            thread = threading.Thread(target=_serve, daemon=True)
+            thread.start()
+            try:
+                yield sock_path
+            finally:
+                thread.join(timeout=5.0)
+
+    return _ctx()
+
+
+def _import_sidecar_solidity():
+    pytest.importorskip("cryptography")
+    from arkhe_attestation.solidity import MAX_IPC_FRAME_BYTES, SidecarEd25519Attester
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    return MAX_IPC_FRAME_BYTES, SidecarEd25519Attester, Ed25519PrivateKey, Encoding, PublicFormat
+
+
+def test_sidecar_attester_ipc_rejects_forged_ed25519_signature():
+    _, SidecarEd25519Attester, Ed25519PrivateKey, Encoding, PublicFormat = (
+        _import_sidecar_solidity()
+    )
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x61] * 32))
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    digest = bytes([0xAA] * 32)
+    valid_sig = sk.sign(digest)
+    forged_sig = bytes([valid_sig[0] ^ 0xFF]) + valid_sig[1:]
+
+    raw = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": forged_sig.hex(),
+                "signer_pubkey_hex": pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with _run_unix_ipc_once(raw) as sock_path:
+        attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "forged"})
+
+
+def test_sidecar_attester_ipc_rejects_divergent_expected_pubkey():
+    _, SidecarEd25519Attester, Ed25519PrivateKey, Encoding, PublicFormat = (
+        _import_sidecar_solidity()
+    )
+    expected_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x62] * 32))
+    other_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x63] * 32))
+    expected_pk_hex = expected_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    other_pk_hex = other_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    digest = bytes([0xBB] * 32)
+
+    raw = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": other_sk.sign(digest).hex(),
+                "signer_pubkey_hex": other_pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with _run_unix_ipc_once(raw) as sock_path:
+        attester = SidecarEd25519Attester(
+            socket_path=sock_path,
+            expected_pubkey_hex=expected_pk_hex,
+        )
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "wrong-pk"})
+
+
+def test_sidecar_attester_ipc_rejects_duplicate_json_key_and_nan():
+    _, SidecarEd25519Attester, Ed25519PrivateKey, Encoding, PublicFormat = (
+        _import_sidecar_solidity()
+    )
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x64] * 32))
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    digest = bytes([0xCC] * 32)
+    sig_hex = sk.sign(digest).hex()
+
+    dup_payload = (
+        f'{{"status":"rejected","status":"signed","signature_hex":"{sig_hex}",'
+        f'"signer_pubkey_hex":"{pk_hex}"}}\n'
+    ).encode()
+    with _run_unix_ipc_once(dup_payload) as sock_path:
+        attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "dup-key"})
+
+    nan_payload = (
+        f'{{"status":"signed","signature_hex":"{sig_hex}",'
+        f'"signer_pubkey_hex":"{pk_hex}","score":NaN}}\n'
+    ).encode()
+    with _run_unix_ipc_once(nan_payload) as sock_path:
+        attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "nan-val"})
+
+
+def test_sidecar_attester_ipc_rejects_non_object_and_extra_keys():
+    _, SidecarEd25519Attester, Ed25519PrivateKey, Encoding, PublicFormat = (
+        _import_sidecar_solidity()
+    )
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x65] * 32))
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    digest = bytes([0xDD] * 32)
+    sig_hex = sk.sign(digest).hex()
+
+    with _run_unix_ipc_once(b'["signed"]\n') as sock_path:
+        attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "non-obj"})
+
+    extra_payload = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": sig_hex,
+                "signer_pubkey_hex": pk_hex,
+                "unexpected": True,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with _run_unix_ipc_once(extra_payload) as sock_path:
+        attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "extra-key"})
+
+
+def test_sidecar_attester_ipc_rejects_oversized_response():
+    max_frame_bytes, SidecarEd25519Attester, _, _, _ = _import_sidecar_solidity()
+    assert max_frame_bytes == 262_144
+    digest = bytes([0xEE] * 32)
+    oversized = b"A" * 256  # sem '\n' e acima de max_response_bytes=128
+
+    with _run_unix_ipc_once(oversized) as sock_path:
+        attester = SidecarEd25519Attester(socket_path=sock_path, max_response_bytes=128)
+        with pytest.raises(ValueError, match="FAIL_CLOSED: resposta IPC excede limite máximo"):
+            attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "oversized"})

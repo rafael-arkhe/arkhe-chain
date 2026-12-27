@@ -33,6 +33,7 @@ DEFAULT_MODEL_ADDRESS = "0x0000000000000000000000000000000000000001"
 DEFAULT_GATE_ADDRESS = "0x0000000000000000000000000000000000000002"
 DEFAULT_TARGET_SCOPE = "lifelong_projector.encoder"
 DEFAULT_CHAIN_ID = 421614  # Arbitrum Sepolia
+MAX_IPC_FRAME_BYTES = 262_144  # 256 KiB
 
 # Constantes de rodada do Keccak-f[1600] (Ethereum Keccak-256, padding 0x01).
 _KECCAK_RC: tuple[int, ...] = (
@@ -405,6 +406,8 @@ class SidecarEd25519Attester:
         private_key: Ed25519PrivateKey | None = None,
         socket_path: str | os.PathLike[str] | None = None,
         timeout_secs: float = 5.0,
+        expected_pubkey_hex: str | None = None,
+        max_response_bytes: int = MAX_IPC_FRAME_BYTES,
     ):
         if private_key is None and socket_path is None:
             raise ValueError("informe private_key ou socket_path para SidecarEd25519Attester")
@@ -413,6 +416,8 @@ class SidecarEd25519Attester:
         self._private_key = private_key
         self._socket_path = os.fspath(socket_path) if socket_path is not None else None
         self._timeout_secs = max(0.05, float(timeout_secs))
+        self._expected_pubkey_hex = expected_pubkey_hex
+        self._max_response_bytes = max_response_bytes
 
     @property
     def pubkey_hex(self) -> str | None:
