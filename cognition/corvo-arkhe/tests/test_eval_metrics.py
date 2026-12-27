@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 
 import lexicon  # noqa: E402
 import metrics  # noqa: E402
+import score_blind  # noqa: E402
 
 
 def _write_minimal_lexicon(out_dir, negacao: dict[str, int]) -> None:
@@ -146,3 +147,42 @@ def test_lexicon_zero_denominator_returns_none(tmp_path):
     persisted = json.loads((tmp_path / "persona" / "lexicon.json").read_text(encoding="utf-8"))
     assert persisted["reducoes"]["que"]["preferencia_reduzido_pct"] is None
     assert persisted["acentuacao"]["nao"]["mantem_acento_pct"] is None
+
+
+def test_score_blind_rejects_systematic_inversion_below_lower_bound(tmp_path, monkeypatch):
+    """Teste bilateral: `acc < lo` rejeita H0: p = 0.5 como `inversao_sistematica`."""
+    # n=60 -> lo ~= 0.3735, hi ~= 0.6265
+    inverted_zero = score_blind.classify_blind_accuracy(0, 60)
+    assert inverted_zero["veredito"] == "inversao_sistematica"
+    assert inverted_zero["acuracia"] == 0.0
+    assert inverted_zero["acuracia"] < inverted_zero["ic95_chute"][0]
+
+    inverted_boundary = score_blind.classify_blind_accuracy(22, 60)
+    assert inverted_boundary["veredito"] == "inversao_sistematica"
+
+    chance = score_blind.classify_blind_accuracy(30, 60)
+    assert chance["veredito"] == "indistinguivel_do_chute"
+
+    above_chance = score_blind.classify_blind_accuracy(40, 60)
+    assert above_chance["veredito"] == "acima_do_chute"
+
+    clear_sep = score_blind.classify_blind_accuracy(50, 60)
+    assert clear_sep["veredito"] == "separacao_clara"
+
+    # Verifica persistencia do campo `veredito` em `blind-result.json` via CLI `main()`
+    n = 60
+    key_blob = {
+        "n": n,
+        "key": {str(i + 1): {"label": "R" if i < 30 else "G"} for i in range(n)},
+    }
+    (tmp_path / "blind-key.json").write_text(json.dumps(key_blob), encoding="utf-8")
+    inverted_answers = "G" * 30 + "R" * 30  # 0/60 acertos -> inversao sistematica
+
+    monkeypatch.setattr(score_blind, "HERE", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["score_blind.py", inverted_answers])
+    score_blind.main()
+
+    result = json.loads((tmp_path / "blind-result.json").read_text(encoding="utf-8"))
+    assert result["acertos"] == 0
+    assert result["acuracia"] == 0.0
+    assert result["veredito"] == "inversao_sistematica"

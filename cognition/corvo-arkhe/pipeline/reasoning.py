@@ -114,13 +114,15 @@ def run(out_dir):
         for m, c in move_lines.most_common()
     ]
 
-    hedge_ratio = round(hedged_assertions / max(assertion_lines, 1), 4)
-    fp_hedge_ratio = round(fp_hedged / max(fp_lines, 1), 4)
+    hedge_ratio: float | None = round(hedged_assertions / max(assertion_lines, 1), 4)
+    fp_hedge_ratio: float | None = round(fp_hedged / max(fp_lines, 1), 4)
     # Linhas que carregam ao menos um movimento explicito. O denominador certo
     # pra falar de "dominancia" de um movimento e este, nao o corpus inteiro.
     lines_with_move = n - moves_per_line.get(0, 0)
-    move_coverage = round(lines_with_move / max(n, 1), 4)
-    hedge_among_reasoning = round(move_lines.get("hedge_epistemic", 0) / max(lines_with_move, 1), 4)
+    move_coverage: float | None = round(lines_with_move / max(n, 1), 4)
+    hedge_among_reasoning: float | None = round(
+        move_lines.get("hedge_epistemic", 0) / max(lines_with_move, 1), 4
+    )
 
     profile = {
         "base": {"signal_lines": n, "movimentos_detectados": sum(move_lines.values())},

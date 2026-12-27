@@ -23,6 +23,50 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def classify_blind_accuracy(right: int, n: int) -> dict:
+    """Classifica o acerto no teste cego em torno do chute (p = 0.5, IC 95%)."""
+    if n <= 0:
+        raise ValueError("n deve ser positivo")
+    if right < 0 or right > n:
+        raise ValueError("right deve estar entre 0 e n")
+
+    acc = right / n
+    # IC 95% binomial normal-aproximado em torno de 0.5
+    half = 1.96 * math.sqrt(0.25 / n)
+    lo, hi = 0.5 - half, 0.5 + half
+
+    if acc <= hi:
+        veredito = "indistinguivel_do_chute"
+        mensagem = [
+            "VEREDITO: indistinguivel do chute. A especificacao sobrevive",
+            "a este teste. Isto nao prova que ela e boa -- prova que voce",
+            f"nao conseguiu separar as duas pilhas com {n} itens.",
+        ]
+    elif acc <= 0.75:
+        veredito = "acima_do_chute"
+        mensagem = [
+            "VEREDITO: acima do chute, mas nao muito. A especificacao pega",
+            "a maior parte do estilo e escapa em algo. Os itens que voce",
+            "marcou certo como G sao onde olhar.",
+        ]
+    else:
+        veredito = "separacao_clara"
+        mensagem = [
+            "VEREDITO: voce separa as pilhas com facilidade. A especificacao",
+            "NAO reproduz sua voz. Veja a tabela de desvios em report.md e",
+            "os itens listados abaixo.",
+        ]
+
+    return {
+        "n": n,
+        "acertos": right,
+        "acuracia": round(acc, 4),
+        "ic95_chute": [round(lo, 4), round(hi, 4)],
+        "veredito": veredito,
+        "mensagem": mensagem,
+    }
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit('uso: python -I eval/score_blind.py "RGGR..."')
