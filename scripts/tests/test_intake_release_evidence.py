@@ -765,6 +765,211 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 text, r"(?m)^\s+pull_request(_target)?:", msg=f"{isolated} must not trigger on PRs"
             )
 
+    def test_intake_builders_reject_duplicate_keys_and_nan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = _copy_minimal_repo(tmp / "repo")
+
+            # 1. build_salesforce_bundle_from_validation (duplicate key & NaN)
+            sf_dup = tmp / "sf-dup.json"
+            sf_dup.write_text(
+                '{"passed": false, "passed": true, "is_sandbox": true}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.build_salesforce_bundle_from_validation(
+                    sf_dup,
+                    commit_sha=COMMIT_SHA,
+                    ci_run_id="1",
+                    signer_identity="ci@acme.org",
+                )
+
+            sf_nan = tmp / "sf-nan.json"
+            sf_nan.write_text(
+                '{"passed": true, "is_sandbox": true, "apex_coverage_percent": NaN}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.build_salesforce_bundle_from_validation(
+                    sf_nan,
+                    commit_sha=COMMIT_SHA,
+                    ci_run_id="1",
+                    signer_identity="ci@acme.org",
+                )
+
+            # 2. build_podman_bundle_from_report (duplicate key & NaN)
+            pod_dup = tmp / "podman-dup.json"
+            pod_dup.write_text(
+                '{"runtime_verified": false, "runtime_verified": true}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.build_podman_bundle_from_report(
+                    pod_dup,
+                    release_tag="v0.2.0",
+                    commit_sha=COMMIT_SHA,
+                    ci_run_id="2",
+                    runner_os="Linux",
+                    podman_version="5.2.0",
+                    oci_runtime="crun",
+                    signer_identity="ci@acme.org",
+                )
+
+            pod_nan = tmp / "podman-nan.json"
+            pod_nan.write_text(
+                '{"runtime_verified": true, "vectors_passed": NaN}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.build_podman_bundle_from_report(
+                    pod_nan,
+                    release_tag="v0.2.0",
+                    commit_sha=COMMIT_SHA,
+                    ci_run_id="2",
+                    runner_os="Linux",
+                    podman_version="5.2.0",
+                    oci_runtime="crun",
+                    signer_identity="ci@acme.org",
+                )
+
+            # 3. build_onprem_staging_bundle (duplicate key & Infinity)
+            onprem_dup = tmp / "rehearsals-dup.json"
+            onprem_dup.write_text(
+                '{"ci_postgres_tests": {"passed": false}, "ci_postgres_tests": {"passed": true}}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.build_onprem_staging_bundle(
+                    onprem_dup,
+                    target_commit_sha=COMMIT_SHA,
+                    target_host_id="staging-01",
+                    signer_identity="ci@acme.org",
+                )
+
+            onprem_inf = tmp / "rehearsals-inf.json"
+            onprem_inf.write_text(
+                '{"postgres_restore_rehearsal": {"duration_seconds": Infinity}}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.build_onprem_staging_bundle(
+                    onprem_inf,
+                    target_commit_sha=COMMIT_SHA,
+                    target_host_id="staging-01",
+                    signer_identity="ci@acme.org",
+                )
+
+            # 4. ingest_verified_bundle (duplicate key & NaN)
+            bundle_dup = tmp / "bundle-dup.json"
+            bundle_dup.write_text(
+                '{"gate": "M1", "gate": "M4", "authority": false}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.ingest_verified_bundle(bundle_dup, root=repo, sync_manifest=False)
+
+            bundle_nan = tmp / "bundle-nan.json"
+            bundle_nan.write_text(
+                '{"gate": "M1", "score": NaN}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.ingest_verified_bundle(bundle_nan, root=repo, sync_manifest=False)
+
+            # 5. CLI build-m1 (--prereg-manifest-ref duplicate key & --trusted-base-manifest NaN)
+            good_report = repo / "docs/evidence/2026-12-13-acme/GATE0-REPORT-acme.md"
+            good_report.parent.mkdir(parents=True, exist_ok=True)
+            good_report.write_text(_valid_gate0_report(), encoding="utf-8")
+
+            dup_json = tmp / "dup.json"
+            dup_json.write_text('{"k": 1, "k": 2}', encoding="utf-8")
+            nan_json = tmp / "nan.json"
+            nan_json.write_text('{"k": NaN}', encoding="utf-8")
+            ok_json = tmp / "ok.json"
+            ok_json.write_text('{"k": 1}', encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.main(
+                    [
+                        "build-m1",
+                        "--report",
+                        str(good_report),
+                        "--root",
+                        str(repo),
+                        "--prereg-manifest-ref",
+                        str(dup_json),
+                        "--out",
+                        str(tmp / "m1-out.json"),
+                        "--signer-identity",
+                        "auditor@acme.org",
+                    ]
+                )
+
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.main(
+                    [
+                        "build-m1",
+                        "--report",
+                        str(good_report),
+                        "--root",
+                        str(repo),
+                        "--prereg-manifest-ref",
+                        str(ok_json),
+                        "--trusted-base-manifest",
+                        str(nan_json),
+                        "--out",
+                        str(tmp / "m1-out.json"),
+                        "--signer-identity",
+                        "auditor@acme.org",
+                    ]
+                )
+
+            # 6. CLI build-m4 (--prereg-manifest-ref duplicate key & --trusted-base-manifest NaN)
+            m4_base_args = [
+                "build-m4",
+                "--invoice-id",
+                "inv-1",
+                "--payer-organization",
+                "Acme Corp",
+                "--payment-reference",
+                "wire-1",
+                "--settlement-adapter",
+                "stripe-live",
+                "--settled-at-utc",
+                "2026-12-13T09:00:00Z",
+                "--production-receipt-id",
+                "rcpt-1",
+                "--trust-root-purpose",
+                "acme-prod-v1",
+                "--witness",
+                "CFO Acme",
+                "--out",
+                str(tmp / "m4-out.json"),
+                "--signer-identity",
+                "cfo@acme.org",
+            ]
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.main(
+                    [
+                        *m4_base_args,
+                        "--prereg-manifest-ref",
+                        str(dup_json),
+                        "--trusted-base-manifest",
+                        str(ok_json),
+                    ]
+                )
+
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                intake.main(
+                    [
+                        *m4_base_args,
+                        "--prereg-manifest-ref",
+                        str(ok_json),
+                        "--trusted-base-manifest",
+                        str(nan_json),
+                    ]
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

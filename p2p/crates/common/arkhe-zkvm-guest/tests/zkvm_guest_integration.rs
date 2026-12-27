@@ -592,3 +592,200 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         })
     ));
 }
+
+fn encode_cbor_value(val: &ciborium::Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(val, &mut bytes).expect("serialização CBOR deve suceder");
+    bytes
+}
+
+fn assert_cbor_struct_rejects_unknown_field<T>(value: &T, type_name: &str)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let mut clean_bytes = Vec::new();
+    ciborium::into_writer(value, &mut clean_bytes).expect("serialização CBOR limpa deve suceder");
+    let _: T = ciborium::from_reader(&clean_bytes[..])
+        .unwrap_or_else(|e| panic!("roundtrip CBOR limpo de {type_name} deve suceder: {e}"));
+
+    let mut cbor_val =
+        ciborium::Value::serialized(value).expect("conversão para ciborium::Value deve suceder");
+    match &mut cbor_val {
+        ciborium::Value::Map(entries) => {
+            entries.push((
+                ciborium::Value::Text("campo_desconhecido_injetado".into()),
+                ciborium::Value::Bool(true),
+            ));
+        }
+        other => panic!("{type_name} deveria serializar como CBOR Map, obtido {other:?}"),
+    }
+
+    let poisoned_bytes = encode_cbor_value(&cbor_val);
+    let err = ciborium::from_reader::<T, _>(&poisoned_bytes[..])
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "{type_name} deveria rejeitar campo desconhecido com #[serde(deny_unknown_fields)]"
+            )
+        });
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro inesperado ao rejeitar campo desconhecido em {type_name}: {err}"
+    );
+}
+
+#[test]
+fn zkvm_guest_request_and_headers_reject_unknown_fields() {
+    let header = GuestJournalHeader::new(SETTLEMENT_WORKLOAD_ID);
+    assert_cbor_struct_rejects_unknown_field(&header, "GuestJournalHeader");
+
+    let voucher = SettlementVoucher {
+        chain_id: 31337,
+        verifying_contract: [0xABu8; 20],
+        channel_id: [0x11u8; 32],
+        cumulative_amount: 500,
+        nonce: 1,
+        settlement_digest: [0x22u8; 32],
+        signature: vec![0x33u8; 64],
+    };
+    assert_cbor_struct_rejects_unknown_field(&voucher, "SettlementVoucher");
+
+    let settlement_batch = SettlementBatchInput {
+        chain_id: 31337,
+        verifying_contract: [0xABu8; 20],
+        channel_id: [0x11u8; 32],
+        sender_pubkey: vec![0x44u8; 32],
+        expected_sender_pubkey_hash: [0x55u8; 32],
+        max_deposit: 1000,
+        vouchers: vec![voucher],
+    };
+    assert_cbor_struct_rejects_unknown_field(&settlement_batch, "SettlementBatchInput");
+
+    let settlement_pv = arkhe_zkvm_guest::SettlementPublicValues {
+        header,
+        chain_id: 31337,
+        verifying_contract: [0xABu8; 20],
+        channel_id: [0x11u8; 32],
+        sender_pubkey_hash: [0x55u8; 32],
+        cumulative_amount: 500,
+        nonce: 1,
+    };
+    assert_cbor_struct_rejects_unknown_field(&settlement_pv, "SettlementPublicValues");
+
+    let mut validators = BTreeMap::new();
+    validators.insert("validator-1".to_string(), [0x12u8; 32]);
+    let validator_set = GuestValidatorSet {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        byzantine_nodes: 0,
+        validators,
+        validator_set_hash: [0x66u8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&validator_set, "GuestValidatorSet");
+
+    let vote = GuestBftVote {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        validator_set_hash: [0x66u8; 32],
+        voter_id: "validator-1".into(),
+        proposal_id: [0x77u8; 32],
+        approve: true,
+        round: 1,
+        signature: vec![0x88u8; 64],
+        consensus_core_signature: Vec::new(),
+    };
+    let cert = GuestQuorumCertificate {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        validator_set_hash: [0x66u8; 32],
+        proposal_id: [0x77u8; 32],
+        round: 1,
+        approve: true,
+        votes: vec![vote],
+        certificate_hash: [0x99u8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&cert, "GuestQuorumCertificate");
+
+    let bft_input = BftQuorumInput {
+        evm_chain_id: 31337,
+        governance_contract: [0x11u8; 20],
+        expected_validator_set_hash: [0x66u8; 32],
+        expected_epoch: 1,
+        validator_set,
+        certificate: cert,
+    };
+    assert_cbor_struct_rejects_unknown_field(&bft_input, "BftQuorumInput");
+
+    let bft_pv = arkhe_zkvm_guest::BftQuorumPublicValues {
+        header: GuestJournalHeader::new(BFT_QUORUM_WORKLOAD_ID),
+        chain_id: 31337,
+        governance_contract: [0x11u8; 20],
+        validator_set_hash: [0x66u8; 32],
+        epoch: 1,
+        proposal_id: [0x77u8; 32],
+        round: 1,
+        approve: true,
+        signed_weight: 3,
+        total_weight: 4,
+        certificate_hash: [0x99u8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&bft_pv, "BftQuorumPublicValues");
+
+    let inference_pv = InferencePublicValues {
+        header: GuestJournalHeader::new(INFERENCE_CLAIM_WORKLOAD_ID),
+        chain_id: 31337,
+        verifying_contract: [0x77u8; 20],
+        inference_root: [0xAAu8; 32],
+        model_weights_cid_hash: [0xBBu8; 32],
+        provenance_route: GuestProvenanceRoute::AfirDefault,
+        proof_digest: [0xCCu8; 32],
+        measurement_digest: [0x00u8; 32],
+        prover_pubkey_hash: [0xDDu8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&inference_pv, "InferencePublicValues");
+
+    // GuestProvenanceRoute deve rejeitar variante desconhecida.
+    let bad_route_bytes = encode_cbor_value(&ciborium::Value::Text("UnknownRoute".into()));
+    assert!(
+        ciborium::from_reader::<GuestProvenanceRoute, _>(&bad_route_bytes[..]).is_err(),
+        "GuestProvenanceRoute deve rejeitar variante desconhecida"
+    );
+
+    // GuestRequest deve rejeitar campos extras no envelope externo e no payload interno.
+    let req = GuestRequest::SettlementBatch(settlement_batch);
+    let mut req_val =
+        ciborium::Value::serialized(&req).expect("serialização de GuestRequest deve suceder");
+    if let ciborium::Value::Map(entries) = &mut req_val {
+        entries.push((
+            ciborium::Value::Text("extra_envelope_field".into()),
+            ciborium::Value::Bool(true),
+        ));
+    } else {
+        panic!("GuestRequest deveria serializar como CBOR Map");
+    }
+    let poisoned_outer = encode_cbor_value(&req_val);
+    assert!(
+        ciborium::from_reader::<GuestRequest, _>(&poisoned_outer[..]).is_err(),
+        "GuestRequest deve rejeitar chave extra no envelope externo"
+    );
+
+    let mut req_inner_val =
+        ciborium::Value::serialized(&req).expect("serialização de GuestRequest deve suceder");
+    if let ciborium::Value::Map(entries) = &mut req_inner_val {
+        if let ciborium::Value::Map(inner_entries) = &mut entries[0].1 {
+            inner_entries.push((
+                ciborium::Value::Text("campo_desconhecido_interno".into()),
+                ciborium::Value::Bool(true),
+            ));
+        } else {
+            panic!("payload interno de GuestRequest deveria ser CBOR Map");
+        }
+    }
+    let poisoned_inner = encode_cbor_value(&req_inner_val);
+    let err = ciborium::from_reader::<GuestRequest, _>(&poisoned_inner[..])
+        .expect_err("GuestRequest deve rejeitar campo desconhecido no payload interno");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro inesperado ao rejeitar campo desconhecido em GuestRequest: {err}"
+    );
+}
