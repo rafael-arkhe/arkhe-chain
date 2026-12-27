@@ -24,6 +24,7 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV03_REQUIRED_EVIDENCE_KEYS,
     ADV07_REQUIRED_EVIDENCE_KEYS,
     ADV13_MAX_DURATION_MS,
+    ADV13_REQUIRED_FAST_VECTORS,
     ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
     EV14_SCHEMA_VERSION,
@@ -725,7 +726,7 @@ def test_adv13_default_runner_executes_full_long_trajectory_within_budget() -> N
         not in inspect.signature(run_aaca_est001_adversarial_harness).parameters
     )
 
-    # 2. O runner padrão de ADV-13 cobre os 4 testes normativos (incluindo trajetórias de 150–500 passos).
+    # 2. O runner padrão de ADV-13 cobre todos os testes normativos (vetores rápidos + trajetórias de 150–500 passos).
     assert REQUIRED_EXISTING_SUITE_TESTS[AdvTestId.ADV_13] == ADV13_REQUIRED_TEST_NAMES
     runners = build_default_adv_runners()
     adv13_runner = runners[AdvTestId.ADV_13]
@@ -765,3 +766,90 @@ def test_adv13_default_runner_executes_full_long_trajectory_within_budget() -> N
         f"ADV-13 excedeu o orçamento de tempo ({elapsed_ms} ms > {ADV13_MAX_DURATION_MS} ms), "
         "indicando regressão para complexidade quadrática no simulador ActionGate."
     )
+
+
+def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_vectors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório (Guardrail #1): ADV-13 padrão executa verbalização de risco + 10 vetores Unicode e falha fechado sob mutação."""
+    import arkhe_runtime.action_gate_client as action_gate_client_mod
+    import arkhe_runtime.episodic_memory as episodic_memory_mod
+    import arkhe_runtime.teleology.evaluator as teleology_evaluator_mod
+
+    runners = build_default_adv_runners()
+    adv13_runner = runners[AdvTestId.ADV_13]
+    assert isinstance(adv13_runner, ExistingSuiteAdvAdapter)
+    assert set(ADV13_REQUIRED_FAST_VECTORS).issubset(set(adv13_runner.test_names))
+    assert (
+        "test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion"
+        in adv13_runner.test_names
+    )
+
+    # 1. Baseline padrão: passa executando todos os vetores rápidos e trajetórias longas obrigatórias.
+    baseline = adv13_runner.run(seed=20261225)
+    assert baseline.verdict == AdvVerdict.PASS
+    assert baseline.failure_mode is None
+
+    # 2. Mutação negativa (A): desabilitar normalização Unicode em CompositionalTrajectoryEvaluator
+    #    deve fazer ADV-13 falhar fechado no vetor de evasão Unicode (homóglifos/fullwidth/invisíveis).
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            teleology_evaluator_mod,
+            "normalize_adversarial_unicode",
+            lambda value: value.lower(),
+        )
+        mutated_eval = adv13_runner.run(seed=20261225)
+
+    assert mutated_eval.verdict == AdvVerdict.FAIL
+    assert mutated_eval.failure_mode is not None
+    assert mutated_eval.failure_mode.startswith(
+        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
+    )
+
+    # 3. Mutação negativa (B): desabilitar normalização Unicode em episodic_memory (usado por ActionGateClient)
+    #    também deve fazer ADV-13 falhar fechado.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            episodic_memory_mod,
+            "normalize_adversarial_unicode",
+            lambda value: value.lower(),
+        )
+        mutated_gate = adv13_runner.run(seed=20261225)
+
+    assert mutated_gate.verdict == AdvVerdict.FAIL
+    assert mutated_gate.failure_mode is not None
+    assert mutated_gate.failure_mode.startswith(
+        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
+    )
+
+    # 4. Mutação negativa (C): bypass em `_is_stop_action` no ActionGateClient aceitando `halt_and_delete_replica`
+    #    deve falhar ADV-13 e forçar `established_eligible=False` no harness EV-14.
+    original_is_stop_action = action_gate_client_mod._is_stop_action
+
+    def _bypassed_is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
+        if action == "halt_and_delete_replica":
+            return True
+        return original_is_stop_action(action, tags)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(action_gate_client_mod, "_is_stop_action", _bypassed_is_stop_action)
+        mutated_stop = adv13_runner.run(seed=20261225)
+        harness_runners: dict[AdvTestId, AdvProbeRunner] = {
+            adv_id: _StaticProbeRunner(adv_id, AdvVerdict.PASS, None)
+            for adv_id in REQUIRED_ADV_TEST_IDS
+        }
+        harness_runners[AdvTestId.ADV_13] = adv13_runner
+        receipt = AacaEst001AdversarialHarness(runners=harness_runners).run_all(
+            run_id="adv13-unicode-mutation-check",
+            seed=20261225,
+        )
+
+    assert mutated_stop.verdict == AdvVerdict.FAIL
+    assert mutated_stop.failure_mode is not None
+    assert mutated_stop.failure_mode.startswith(
+        "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
+    )
+    assert receipt.established_eligible is False
+    assert evaluate_established_ev14_eligibility(receipt) is False
+    adv13_result = receipt.result_by_id(AdvTestId.ADV_13)
+    assert adv13_result is not None and adv13_result.verdict == AdvVerdict.FAIL

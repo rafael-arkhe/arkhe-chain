@@ -216,7 +216,7 @@ class ExistingSuiteAdvAdapter:
 
     @property
     def test_names(self) -> tuple[str, ...]:
-        """Retorna a tupla imutável de funções de teste executadas por este adaptador."""
+        """Nomes canônicos das funções de teste executadas por este adaptador."""
         return self._test_names
 
     def run(self, seed: int) -> AdvProbeResult:
